@@ -44,6 +44,67 @@ is a canonical UUID chosen by the operator; reuse it for every retry.
 The readback reports `native_resume_pending` until a turn of the same native
 session completes from the new directory.
 
+## Settle a Claude console topic
+
+`commit` changes only Gateway's directory. A Claude topic on a resident
+console also has a console profile naming its workspace, a console process
+started in the previous directory and a native transcript under the previous
+project key, possibly in several pool configuration directories (a pool move
+copies the transcript into the new slot and keeps the earlier copy). The owner
+finishes the move while the topic is idle:
+
+- `topics workspace settle TOPIC SESSION_ID MIGRATION_ID` requires a
+  committed Claude migration whose target is still the topic's directory, an
+  idle unheld topic and an owner-selected console (`topics.json`) that names
+  this profile for this topic only. Code Mode worker topics are refused; they
+  relocate at their next turn. Gateway runs the selected Claude worker with
+  `--console-workspace-settle`, which hands the request to
+  `console-worker.py --workspace-settle`. Under the writer lease every
+  console turn takes, the worker:
+  1. refuses `console_writer_busy`, `console_turn_active`,
+     `console_not_idle` (working, a dialog or text in the composer),
+     `console_client_attached` (someone is attached and may type) or
+     `console_subagents_active` for a console still started in the previous
+     directory, and `console_workspace_source_ambiguous` when the profile,
+     the recorded console directory and the migration name different previous
+     directories;
+  2. checks the directory serving the session (its pool pin) for a
+     conflicting transcript before any effect
+     (`claude_workspace_relocation_conflict`);
+  3. stops that console and confirms no server remains
+     (`console_stop_unconfirmed` otherwise), which also stops its forwarder;
+  4. relocates the transcript and session directory in every configuration
+     directory that holds them (same inode, link then unlink). An earlier
+     slot copy that conflicts is kept and reported as `conflict`;
+  5. points the forwarder cursor and `transcript-path` at the moved file
+     with the same offset, so no reply is forwarded twice or skipped;
+  6. names the new workspace in the console profile (atomic, mode 0600),
+     after the move, so a retry after a crash finds the transcript already
+     moved;
+  7. restarts the console only when it was resident on that native session,
+     with `--resume` on the pinned slot's configuration and binary and the
+     system prompt options the stopped console ran with. Nothing is typed. A
+     failed restart is recorded privately and the next Gateway turn starts the
+     console.
+  Before running the worker Gateway records `console_settle: settling` on
+  the migration, and the readback upgrades it to `settled`. From the first
+  record `abort` is refused: recover forward. A settle that failed, timed out
+  or was refused is finished by rerunning it with the same ID, which is
+  idempotent. A person who attaches and types between the idle checks and the
+  stop can lose that unsent draft; nothing that reached Claude is lost.
+- `topics workspace repair TOPIC SESSION_ID MIGRATION_ID NATIVE_SESSION PREVIOUS_DIRECTORY`
+  is for a Claude topic whose Gateway directory already names its own folder
+  while its transcript and console still use another directory, without a
+  migration record. It requires the exact latest native session, an existing previous directory
+  and an idle topic and records a committed migration from the previous directory. The
+  turn-time relocation, `native_resume_pending` and settle then apply.
+
+A console turn that arrives with a relocation while its profile still names
+the relocation's previous directory adopts the new workspace under its writer
+lease instead of refusing with `console_workspace_mismatch`, so a committed
+but unsettled topic continues on its next turn. A relocation turn never moves
+the session to another pool slot.
+
 ## Claude resume from the new directory
 
 Claude stores a native transcript under the configuration directory, in
@@ -145,7 +206,14 @@ Synthetic fixtures cover idempotent preparation with a canonical Git
 repository, refusal of other owners, IDs, selections, an active topic, a held
 writer and a dirty checkout, commit and restart readback, abort before input,
 the start-frame relocation, and same-session resume from the new directory in
-the SDK, console and Code Mode workers. A real Claude CLI resume from a moved
+the SDK, console and Code Mode workers. Console fixtures also cover settle on a
+two-slot pool (both copies moved, the served transcript keeping its inode and
+bytes), every idle refusal leaving the profile, transcript and console
+unchanged, a conflicting earlier slot copy kept, restart on the pinned slot
+with `--resume` and the carried identity, a crash between move and profile
+rewrite finished by a retry, and the fixture CLI resuming the same native
+session from the moved transcript after a settle and after an unsettled
+relocation turn. Store tests cover repair and the abort fence after settle. A real Claude CLI resume from a moved
 transcript and the project checkpoint writer for the new checkout have not been
 qualified. No live topic has been migrated.
 

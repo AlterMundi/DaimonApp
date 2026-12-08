@@ -117,19 +117,10 @@ def selected_relocation(start, workspace):
     return value
 
 
-def relocate_transcript(config, source, workspace, native):
-    """Move one native transcript to the new workspace's project directory.
-
-    The transcript keeps its inode: it is hard-linked into the new project and
-    only then unlinked from the previous one, so a retry after a crash finishes
-    the move. The previous path stops naming the transcript, closing it to
-    writes from the earlier directory. Returns unchanged, relocated, already or
-    missing.
-    """
+def _relocation_entries(config, source, workspace, native):
+    """The previous and new names of one native session, checked for a move."""
     old_file = workspace_transcript(config, source, native)
     new_file = workspace_transcript(config, workspace, native)
-    if old_file == new_file:
-        return "unchanged"
     old_dir, new_dir = old_file.with_suffix(""), new_file.with_suffix("")
 
     def entry(path):
@@ -147,6 +138,28 @@ def relocate_transcript(config, source, workspace, native):
         raise RelocationConflict("Native session directory exists in both workspaces")
     if old and new and (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
         raise RelocationConflict("Native transcript exists in both workspaces")
+    return old_file, new_file, old_dir, new_dir, old, new, old_tree
+
+
+def check_relocation(config, source, workspace, native):
+    """Raise RelocationConflict when relocate_transcript would refuse; change nothing."""
+    if workspace_transcript(config, source, native) != workspace_transcript(config, workspace, native):
+        _relocation_entries(config, source, workspace, native)
+
+
+def relocate_transcript(config, source, workspace, native):
+    """Move one native transcript to the new workspace's project directory.
+
+    The transcript keeps its inode: it is hard-linked into the new project and
+    only then unlinked from the previous one, so a retry after a crash finishes
+    the move. The previous path stops naming the transcript, closing it to
+    writes from the earlier directory. Returns unchanged, relocated, already or
+    missing.
+    """
+    if workspace_transcript(config, source, native) == workspace_transcript(config, workspace, native):
+        return "unchanged"
+    old_file, new_file, old_dir, new_dir, old, new, old_tree = _relocation_entries(
+        config, source, workspace, native)
     if not old and not new:
         return "missing"
     new_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -161,6 +174,29 @@ def relocate_transcript(config, source, workspace, native):
             raise RelocationConflict("Native transcript appeared during relocation") from error
     os.unlink(old_file)
     return "relocated"
+
+
+def relocate_everywhere(configs, source, workspace, native):
+    """Relocate one native session in every Claude configuration directory.
+
+    The first directory serves the session: a conflict there refuses before
+    anything changes. A session moved between pool slots keeps an earlier
+    copy in each slot it used; those copies follow when the move is clear and
+    a conflicting one is reported and kept as it is, since a later slot move
+    only accepts a target copy that is a prefix of the served transcript.
+    Returns [(config, result)].
+    """
+    if not configs:
+        return []
+    check_relocation(configs[0], source, workspace, native)
+    moved = [(configs[0], relocate_transcript(configs[0], source, workspace, native))]
+    for config in configs[1:]:
+        try:
+            check_relocation(config, source, workspace, native)
+            moved.append((config, relocate_transcript(config, source, workspace, native)))
+        except RelocationConflict:
+            moved.append((config, "conflict"))
+    return moved
 
 
 def private_bytes(path):

@@ -190,6 +190,9 @@ pub(super) async fn command(
     if let Some(days) = args.strip_prefix("topics list ") {
         return app.shared.store.topic_inventory(human, days.parse()?);
     }
+    if let Some(selected) = args.strip_prefix("topics workspace settle ") {
+        return super::workspace_migration::settle(app, human, selected).await;
+    }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
     }

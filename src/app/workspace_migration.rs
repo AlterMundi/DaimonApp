@@ -3,6 +3,8 @@
 //! See docs/topic-workspace-migration.md. Preparation is idempotent under a
 //! migration ID and changes no execution state; commit switches the topic
 //! directory at one SQLite boundary while keeping the same native session.
+//! Settle then brings a Claude console's profile, transcript and resident
+//! console to the committed directory, only while the topic is idle.
 
 use super::creation::{
     topic_workspace_fixed_worker, topic_workspace_pinned, workspace_for_topic,
@@ -388,4 +390,180 @@ pub(super) fn abort(
     app.shared
         .store
         .abort_workspace_migration(&id, key, human, session)
+}
+
+/// Record a committed Claude migration for a topic whose Gateway directory is
+/// already its own folder while its native transcript and console still use
+/// FROM, so settle and the turn-time relocation can finish the move.
+pub(super) fn repair(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+    id: &str,
+    native: &str,
+    from: &str,
+) -> Result<Value> {
+    let id = migration_id(id)?;
+    let native = uuid::Uuid::parse_str(native)
+        .ok()
+        .map(|value| value.to_string())
+        .filter(|value| value == native)
+        .context("Expected the exact native session ID")?;
+    let from = PathBuf::from(from);
+    anyhow::ensure!(
+        from.is_absolute() && from.to_str().is_some() && from.is_dir(),
+        "The previous directory must be an existing absolute path"
+    );
+    let plan = workspace_migration_plan(app, key, human, session, None)?;
+    anyhow::ensure!(
+        plan["active"] == false && plan["writer_held"] == false,
+        "Topic is active or held"
+    );
+    anyhow::ensure!(
+        plan["harness"] == "claude",
+        "Only a Claude topic is repaired"
+    );
+    let current = app
+        .shared
+        .store
+        .get_session(key)?
+        .filter(|row| row.id == session)
+        .context("Topic session changed")?;
+    let binding = workspace_for_topic(app, key, human, None)?;
+    anyhow::ensure!(binding["folder_ready"] == true, "Topic folder is not ready");
+    let folder = PathBuf::from(
+        binding["conversation_folder"]
+            .as_str()
+            .context("Topic folder is unavailable")?,
+    );
+    anyhow::ensure!(
+        current.cwd.starts_with(&folder),
+        "The topic does not run in its own folder"
+    );
+    app.shared
+        .store
+        .record_workspace_repair(&WorkspaceMigration {
+            id,
+            key,
+            human,
+            session_id: session,
+            harness: "claude".to_owned(),
+            native_session: Some(native),
+            previous_cwd: from,
+            target_cwd: current.cwd,
+            folder,
+            repository: None,
+        })
+}
+
+/// Bring the topic's Claude console to its committed directory: profile,
+/// native transcript in every configuration directory, and a resident console
+/// started in the previous one. The console worker does it under the writer
+/// lease every turn takes and refuses unless the console is idle.
+pub(super) async fn settle(app: &App, human: i64, args: &str) -> Result<Value> {
+    use tokio::io::AsyncWriteExt;
+    let cfg = super::routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
+    let [topic, session, id] = args.split(' ').collect::<Vec<_>>()[..] else {
+        bail!("Expected topics workspace settle TOPIC SESSION_ID MIGRATION_ID");
+    };
+    let topic = topic.parse::<i64>()?;
+    anyhow::ensure!(topic > 0, "A specific topic is required");
+    let session = session.parse::<i64>()?;
+    let id = migration_id(id)?;
+    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    let store = &app.shared.store;
+    let (migration, value) = store
+        .workspace_migration(&id, key, human)?
+        .context("Unknown migration")?;
+    anyhow::ensure!(
+        migration.session_id == session,
+        "Migration belongs to another session"
+    );
+    anyhow::ensure!(value["state"] == "committed", "Migration is not committed");
+    anyhow::ensure!(
+        migration.harness == "claude",
+        "Only a Claude topic is settled"
+    );
+    let plan = workspace_migration_plan(app, key, human, session, None)?;
+    anyhow::ensure!(
+        plan["active"] == false && plan["writer_held"] == false,
+        "Topic is active or held"
+    );
+    anyhow::ensure!(plan["harness"] == "claude", "Topic harness changed");
+    let current = store
+        .get_session(key)?
+        .filter(|row| row.id == session)
+        .context("Topic session changed")?;
+    anyhow::ensure!(
+        current.cwd == migration.target_cwd,
+        "Topic directory changed after the migration"
+    );
+    let (engine, worker) =
+        super::routing::portable_topic(&app.shared, key).context("Topic has no Claude worker")?;
+    anyhow::ensure!(
+        engine == crate::interaction::ForegroundEngine::Claude,
+        "Topic has no Claude worker"
+    );
+    anyhow::ensure!(
+        !worker
+            .worker_command
+            .iter()
+            .any(|part| part.ends_with("code-mode-worker.py")),
+        "A Code Mode worker topic relocates at its next turn"
+    );
+    let position = worker
+        .worker_command
+        .iter()
+        .position(|arg| arg == "--profile")
+        .context("No selected Claude worker profile")?;
+    anyhow::ensure!(position > 0, "No selected Claude launcher");
+    let profile = worker
+        .worker_command
+        .get(position + 1)
+        .context("Claude worker profile missing")?;
+    let mut request = json!({
+        "topicId": session.to_string(),
+        "workspace": migration.target_cwd,
+        "from": migration.previous_cwd,
+    });
+    if let Some(native) = migration.native_session.as_deref() {
+        request["sessionId"] = json!(native);
+    }
+    store.record_workspace_settle(&id, key, human, session, None)?;
+    let mut child = tokio::process::Command::new(&worker.worker_command[0])
+        .args(&worker.worker_command[1..position])
+        .args(["--console-workspace-settle", profile])
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("Console settle pipe missing")?;
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    drop(stdin);
+    // Stopping a console, waiting for it and starting it again is bounded.
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        child.wait_with_output(),
+    )
+    .await
+    .context("Console workspace settle timed out; rerun it with the same ID")??;
+    anyhow::ensure!(
+        output.status.success(),
+        "The console worker refused the workspace settle"
+    );
+    let console: Value = serde_json::from_slice(&output.stdout)?;
+    if console["settled"] == true && console["transcriptInWorkspace"] != false {
+        store.record_workspace_settle(&id, key, human, session, Some(&console))?;
+    }
+    let (_, mut value) = store
+        .workspace_migration(&id, key, human)?
+        .context("Migration record unavailable")?;
+    value["console"] = console;
+    Ok(value)
 }

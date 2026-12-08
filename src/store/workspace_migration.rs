@@ -142,6 +142,23 @@ fn idle_on(conn: &Connection, key: SessionKey, session: i64) -> Result<bool> {
     Ok(!busy && !stopping::fenced_on(conn, key)? && !maintenance_writer_held_on(conn, key)?)
 }
 
+fn settled_key(id: &str) -> String {
+    format!("topic_workspace_settled:{id}")
+}
+
+/// The console side (profile, transcript, resident console) has started to
+/// follow the committed directory (Some(false)) or follows it (Some(true)).
+fn settled_on(conn: &Connection, id: &str) -> Result<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM bot_state WHERE key=?1",
+            [settled_key(id)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|value| value != "settling"))
+}
+
 fn readback(conn: &Connection, row: &Row) -> Result<Value> {
     let (migration, state, marker) = row;
     let current: Option<(String, i64)> = conn
@@ -167,6 +184,11 @@ fn readback(conn: &Connection, row: &Row) -> Result<Value> {
         "repository":migration.repository,
         "working_directory":current.as_ref().map(|(cwd, _)| cwd),
         "native_resume_pending":pending,
+        "console_settle":match settled_on(conn, &migration.id)? {
+            None => "none",
+            Some(false) => "settling",
+            Some(true) => "settled",
+        },
     }))
 }
 
@@ -444,6 +466,12 @@ impl Store {
                     !admitted && idle_on(&tx, key, session)?,
                     "The new directory already received input; recover forward"
                 );
+                // The transcript and console profile already name the new
+                // directory; restoring the previous one would strand them.
+                anyhow::ensure!(
+                    settled_on(&tx, id)?.is_none(),
+                    "The console settle already began in the new directory; recover forward"
+                );
                 let changed = tx.execute(
                     "UPDATE sessions SET cwd=?2,updated_at=?4 WHERE id=?1 AND cwd=?3 AND busy=0",
                     params![
@@ -470,6 +498,148 @@ impl Store {
         let value = readback(&tx, &row)?;
         tx.commit()?;
         Ok(value)
+    }
+
+    /// Record a committed Claude migration for a topic whose directory
+    /// already names its own folder while its native transcript and console
+    /// still use the previous directory (a topic that never had a migration
+    /// record). The usual relocation, resume readback and settle then apply.
+    pub(crate) fn record_workspace_repair(&self, requested: &WorkspaceMigration) -> Result<Value> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(row) = migration_on(&tx, &requested.id)? {
+            let existing = &row.0;
+            anyhow::ensure!(
+                row.1 == "committed"
+                    && existing.key == requested.key
+                    && existing.human == requested.human
+                    && existing.session_id == requested.session_id
+                    && existing.harness == requested.harness
+                    && existing.native_session == requested.native_session
+                    && existing.previous_cwd == requested.previous_cwd
+                    && existing.target_cwd == requested.target_cwd,
+                "Migration ID was recorded for a different selection"
+            );
+            return readback(&tx, &row);
+        }
+        let key = requested.key;
+        let session = requested.session_id;
+        anyhow::ensure!(
+            requested.harness == "claude",
+            "Only a Claude topic is repaired"
+        );
+        validate_workspace_adoption_on(&tx, key, requested.human, session)?;
+        anyhow::ensure!(idle_on(&tx, key, session)?, "Topic is active or held");
+        let cwd: String = tx.query_row(
+            "SELECT cwd FROM sessions WHERE id=?1 AND chat_id=?2 AND thread_id=?3",
+            params![session, key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            requested.target_cwd == std::path::Path::new(&cwd),
+            "Topic directory changed"
+        );
+        anyhow::ensure!(
+            requested.previous_cwd != requested.target_cwd,
+            "Topic already uses the selected directory"
+        );
+        anyhow::ensure!(
+            requested.native_session.is_some()
+                && topic_native_session_on(&tx, session, "claude")? == requested.native_session,
+            "Topic native session changed"
+        );
+        let mut open = tx.prepare(&format!(
+            "SELECT {COLUMNS} FROM topic_workspace_migrations WHERE chat_id=?1 AND thread_id=?2
+               AND state IN ('prepared','committed')"
+        ))?;
+        let others = open
+            .query_map(params![key.chat_id, key.thread_id], read_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(open);
+        for ((migration, state, marker), _) in others {
+            anyhow::ensure!(
+                state == "committed"
+                    && !relocation_pending_on(&tx, &migration, marker.unwrap_or_default())?,
+                "Another migration of this topic is unfinished"
+            );
+        }
+        let path = |value: &PathBuf| -> Result<String> {
+            Ok(value
+                .to_str()
+                .context("Migration path is not UTF-8")?
+                .to_owned())
+        };
+        let now = now_string();
+        tx.execute(
+            "INSERT INTO topic_workspace_migrations(id,chat_id,thread_id,human,session_id,harness,native_session,
+                previous_cwd,target_cwd,folder,repository,state,committed_after_turn,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,NULL,'committed',
+                (SELECT coalesce(max(id),0) FROM turns WHERE session_id=?5),?11,?11)",
+            params![
+                requested.id,
+                key.chat_id,
+                key.thread_id,
+                requested.human,
+                session,
+                requested.harness,
+                requested.native_session,
+                path(&requested.previous_cwd)?,
+                path(&requested.target_cwd)?,
+                path(&requested.folder)?,
+                now,
+            ],
+        )?;
+        let row = migration_on(&tx, &requested.id)?.context("Migration record unavailable")?;
+        let value = readback(&tx, &row)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Record the console worker's settle readback for a committed migration
+    /// whose directory is still the selected one.
+    pub(crate) fn record_workspace_settle(
+        &self,
+        id: &str,
+        key: SessionKey,
+        human: i64,
+        session: i64,
+        console: Option<&Value>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = migration_on(&tx, id)?.context("Unknown migration")?;
+        anyhow::ensure!(
+            row.0.key == key && row.0.human == human && row.0.session_id == session,
+            "Migration belongs to another topic or session"
+        );
+        anyhow::ensure!(row.1 == "committed", "Migration is not committed");
+        let cwd: String = tx.query_row("SELECT cwd FROM sessions WHERE id=?1", [session], |r| {
+            r.get(0)
+        })?;
+        anyhow::ensure!(
+            row.0.target_cwd == std::path::Path::new(&cwd),
+            "Topic directory changed after the migration"
+        );
+        match console {
+            // Fence abort before any console effect; a settle in progress or a
+            // failed one is finished by rerunning it with the same ID.
+            None => {
+                anyhow::ensure!(idle_on(&tx, key, session)?, "Topic is active or held");
+                tx.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,'settling') ON CONFLICT(key) DO NOTHING",
+                    [settled_key(id)],
+                )?;
+            }
+            Some(console) => {
+                tx.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![settled_key(id), console.to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The exact relocation a Claude worker must perform before resuming this
@@ -547,6 +717,94 @@ mod tests {
             folder: PathBuf::from(to),
             repository: None,
         }
+    }
+
+    #[test]
+    fn repair_records_a_committed_claude_move_and_settle_fences_abort() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store
+            .ensure_session(key, 100, &super::super::tests::defaults())
+            .unwrap()
+            .id;
+        // Gateway already names the own folder; the transcript is still under /old.
+        store
+            .set_session_cwd(key, std::path::Path::new("/new"))
+            .unwrap();
+        let native = "0b6b3f5e-9a31-4c47-8d2f-2b1a7f0c1e11";
+        turn(&store, session, "failed", Some(native));
+        let id = "018f0c7e-0000-7000-8000-0000000000c1";
+        let repair = migration(id, key, session, native, "/old", "/new");
+
+        // Another native session, another directory or a busy topic is refused.
+        let mut other = repair.clone();
+        other.native_session = Some("1b6b3f5e-9a31-4c47-8d2f-2b1a7f0c1e11".into());
+        assert!(store.record_workspace_repair(&other).is_err());
+        let mut elsewhere = repair.clone();
+        elsewhere.target_cwd = PathBuf::from("/elsewhere");
+        assert!(store.record_workspace_repair(&elsewhere).is_err());
+        store.set_session_busy(key, true).unwrap();
+        assert!(store.record_workspace_repair(&repair).is_err());
+        store.set_session_busy(key, false).unwrap();
+
+        let recorded = store.record_workspace_repair(&repair).unwrap();
+        assert_eq!(recorded["state"], "committed");
+        assert_eq!(recorded["working_directory"], "/new");
+        assert_eq!(recorded["native_resume_pending"], true);
+        assert_eq!(recorded["console_settle"], "none");
+        // A retry reads it back; a changed selection under the same ID is refused.
+        assert_eq!(store.record_workspace_repair(&repair).unwrap(), recorded);
+        let mut changed = repair.clone();
+        changed.previous_cwd = PathBuf::from("/older");
+        assert!(store.record_workspace_repair(&changed).is_err());
+        // The next Claude turn in /new carries the relocation from /old.
+        let relocation = store
+            .claude_workspace_relocation(key, session, std::path::Path::new("/new"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(relocation.session_id, native);
+        assert_eq!(relocation.from, PathBuf::from("/old"));
+
+        // Once a settle began, abort cannot strand the moved transcript.
+        let console = serde_json::json!({"settled": true});
+        assert!(
+            store
+                .record_workspace_settle(id, key, 101, session, None)
+                .is_err()
+        );
+        store
+            .record_workspace_settle(id, key, 100, session, None)
+            .unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "settling");
+        assert!(
+            store
+                .abort_workspace_migration(id, key, 100, session)
+                .is_err()
+        );
+        store
+            .record_workspace_settle(id, key, 100, session, Some(&console))
+            .unwrap();
+        let (_, value) = store.workspace_migration(id, key, 100).unwrap().unwrap();
+        assert_eq!(value["console_settle"], "settled");
+        assert!(
+            store
+                .abort_workspace_migration(id, key, 100, session)
+                .is_err()
+        );
+        assert_eq!(
+            store.get_session(key).unwrap().unwrap().cwd,
+            PathBuf::from("/new")
+        );
+        // A completed turn of the same native session ends the relocation.
+        turn(&store, session, "completed", Some(native));
+        assert!(
+            store
+                .claude_workspace_relocation(key, session, std::path::Path::new("/new"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -991,10 +991,11 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         .context("Interaction is unavailable")?;
     anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
     // Migration commands take an ID; set-cwd and plan keep a trailing path intact.
-    let limit = if matches!(args.split(' ').next(), Some("prepare" | "commit" | "abort")) {
-        5
-    } else {
-        4
+    let limit = match args.split(' ').next() {
+        Some("prepare" | "commit" | "abort") => 5,
+        // The previous directory is last and may contain spaces.
+        Some("repair") => 6,
+        _ => 4,
     };
     let parts: Vec<_> = args.splitn(limit, ' ').collect();
     let topic = parts
@@ -1023,8 +1024,11 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         ["abort", _, session, id] => {
             super::workspace_migration::abort(app, key, human, session.parse()?, id)
         }
+        ["repair", _, session, id, native, from] => {
+            super::workspace_migration::repair(app, key, human, session.parse()?, id, native, from)
+        }
         _ => bail!(
-            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID or abort TOPIC SESSION_ID MIGRATION_ID"
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID, abort TOPIC SESSION_ID MIGRATION_ID, settle TOPIC SESSION_ID MIGRATION_ID or repair TOPIC SESSION_ID MIGRATION_ID NATIVE_SESSION PREVIOUS_DIRECTORY"
         ),
     }
 }
