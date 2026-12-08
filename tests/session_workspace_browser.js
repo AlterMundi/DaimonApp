@@ -49,6 +49,11 @@ sources[29]={...sources[29],kind:'worker_result',label:'Materials',target:{chat_
 if(hudCase){sources.splice(0,29);sources[0]={...sources[0],kind:'integrator_answer',preview:'Let us explore this idea together.\n\nWe can open the result and keep creating.',text_characters:85};}
 if(imageCase)sources[0].artifacts=[imageArtifact];
 const base=()=>({binding,csrf:'fixture-csrf',items:[],cursor:0,newest:0,more:false});
+// The side-rail layout docks the topic list beside the conversation at least
+// 700px wide (open on load, folded by its toggle) and opens it as a drawer on
+// narrower screens.
+const docked=page=>page.locator('.session-workspace').evaluate(node=>node.dataset.railDocked==='true');
+async function showSessions(page){if(!await page.locator('.session-rail').isVisible())await page.locator('button[aria-controls="session-rail"]').click();}
 const server=http.createServer(async(req,res)=>{
  const url=new URL(req.url,'http://fixture.invalid');
  const json=(v,status=200)=>{res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(v));};
@@ -272,7 +277,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
    for(let i=0;i<40;i++){await page.evaluate(rms=>workspaceFixture.outputActivity.onActivity(rms),[.03,.07,.04,.09,.05,.035,.06,.04][i%8]);await page.waitForTimeout(105);}
    assert.equal(await svg.getAttribute('data-active'),'true');assert((await svg.locator('[data-signal="output"]').getAttribute('d')).includes('C'));
    const colors=await svg.evaluate(node=>[...node.querySelectorAll('path')].map(path=>getComputedStyle(path).stroke));assert.notEqual(colors[0],colors[1],'Input and output use distinct appearance colors');
-   const app=page.locator('header .apps-return'),button=await app.boundingBox();assert(await page.evaluate(({x,y})=>!!document.elementFromPoint(x,y)?.closest('.apps-return'),{x:button.x+button.width/2,y:button.y+button.height/2}),'Feedback never blocks header controls');
+   const app=page.locator('header .heartbeat-heart'),button=await app.boundingBox();assert(await page.evaluate(({x,y})=>!!document.elementFromPoint(x,y)?.closest('.heartbeat-heart'),{x:button.x+button.width/2,y:button.y+button.height/2}),'Feedback never blocks header controls');
    await header.screenshot({path:path.join(output,`header-output-${width}.png`)});
    await page.evaluate(()=>workspaceFixture.outputActivity.onActivity(0));assert.equal(await svg.getAttribute('data-active'),'false');
    report.viewports.push({width,height,colors,header:box});
@@ -288,7 +293,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  }
  if(selectedInputCase){
   await page.locator('#conversation-message').waitFor();
-  await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+  await showSessions(page);
   await page.getByRole('button',{name:sessions[0].title,exact:true}).click();
   await page.getByText('Selected session fixture ready.',{exact:true}).waitFor();
   await page.locator('#conversation-message').fill('Show this selected input before the native turn finishes.');
@@ -508,7 +513,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
    const context=await focus.boundingBox(),input=await draft.boundingBox(),send=await page.locator('#conversation-send').boundingBox();
    assert(context.height<=48,'Reply context keeps a single touch-sized row above the writing field');
    assert(context.y+context.height<=input.y+1,'Reply context must end above the writing field');
-   assert(input.y+input.height<=send.y+1,'Writing field must end above composer actions: '+JSON.stringify({context,input,send}));
+   assert(send.x>=input.x+input.width-1&&Math.abs((input.y+input.height)-(send.y+send.height))<=8,'Send sits at the end of the writing line: '+JSON.stringify({context,input,send}));
    assert(input.x>=0&&input.x+input.width<=width&&send.y+send.height<=height,'Composer stays inside the keyboard-sized viewport: '+JSON.stringify({width,height,input,send}));
    assert.equal(await draft.inputValue(),'Preserve this draft while replying.');
    assert.deepEqual(await page.evaluate(()=>workspaceFixture.microphone.getReply()),reference);
@@ -551,13 +556,12 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
    assert(await page.locator('#conversation-attachment-sheet').isVisible(),'Attachments stay available');
    await page.locator('#conversation-visual>summary').click();
    const inputBefore=await page.locator('#conversation-message').boundingBox(),composeBefore=await page.locator('#conversation-compose').boundingBox();
-   assert(inputBefore.width>=composeBefore.width-32,'The writing line spans the composer instead of sitting between attachment and microphone');
+   assert(inputBefore.width>=composeBefore.width-200,'The writing line takes the composer width beside its controls');
    const attachment=await page.locator('#conversation-visual>summary').boundingBox();
-   assert(attachment.y>=inputBefore.y+inputBefore.height-1,'Attachment controls sit below the writing line');
-   const toolbar=await page.locator('#conversation-compose-bar>.session-workspace-toolbar').boundingBox();
-   const notice=await page.locator('#conversation-compose-bar>#conversation-compose-notices').boundingBox();
-   assert(toolbar&&notice&&Math.abs((toolbar.y+toolbar.height/2)-(notice.y+notice.height/2))<2,'Sessions, destination and notices share one row');
-   assert(toolbar.y+toolbar.height<=composeBefore.y,'The destination row sits above the input');
+   assert(attachment.x>=inputBefore.x+inputBefore.width-1&&attachment.y<inputBefore.y+inputBefore.height,'Attach, voice and Send sit on the writing line, to its right');
+   const destination=await page.locator('.conversation-whisper-topic').boundingBox();
+   assert(destination&&destination.y+destination.height<=composeBefore.y,'The destination sits in the top bar, above the history');
+   assert.equal(await page.locator('#conversation-compose-bar>.session-workspace-toolbar').isVisible(),false,'No destination band between the history and the input');
    const menu=page.getByRole('button',{name:'Show sessions',exact:true});
    await menu.click();assert(await page.getByRole('complementary',{name:'Your sessions'}).isVisible());
    await page.getByRole('button',{name:'Hide sessions',exact:true}).click();
@@ -648,10 +652,12 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
   report.state='qualified-shared-session-recovery';report.accessReads=accessReads;return;
  }
 
- await page.locator('.session-workspace-toolbar').waitFor({state:'visible',timeout:12000});
+ await page.locator('button[aria-controls="session-rail"]').waitFor({state:'visible',timeout:12000});
  assert.equal(await page.locator('#conversation-compose #conversation-voice-engine').count(),0,'Voice engine is not an ordinary composer control');
  assert.equal(await page.locator('#conversation-settings #conversation-voice-engine').count(),1,'Voice selection lives in Conversation settings');
  async function selectEngine(value){
+  // Narrow screens fold the settings into the rail's More tools.
+  if(!await page.getByRole('button',{name:'Conversation settings',exact:true}).isVisible())await page.locator('.command-rail-more').click();
   await page.getByRole('button',{name:'Conversation settings',exact:true}).click();
   await page.locator('#conversation-voice-engine').selectOption(value);
   await page.locator('#conversation-settings').getByRole('button',{name:'Close',exact:true}).click();
@@ -727,7 +733,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
   const locked=await page.evaluate(async()=>{const row=(await VoiceInput.recoveryStore('codex_voice').list())[0];return navigator.locks.request('daimon-native-voice:'+row.codex_visit,{ifAvailable:true},lock=>lock===null);});
   assert(locked,'The real browser lock remains held while microphone capture owns its fragments');
   assert.equal(voiceUploads.length,0,'Only local fragments persist before normal original sealing');
-  await page.reload({waitUntil:'load'});await page.locator('.session-workspace-toolbar').waitFor({state:'visible'});
+  await page.reload({waitUntil:'load'});await page.locator('button[aria-controls="session-rail"]').waitFor({state:'visible'});
   await page.locator('#conversation-compose-notices>summary').click();const panel=page.locator('#conversation-codex-recovery');await panel.waitFor({state:'visible'});await panel.locator('summary').click();
   await page.getByText(/Recovered audio prefix/).waitFor({state:'visible'});
   assert.equal(await page.evaluate(()=>codexFixture.opens),0,'Reload does not reopen the microphone');
@@ -826,14 +832,14 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  }else{
  assert.equal(await page.getByRole('button',{name:'Show routing map',exact:true}).count(),0,'Messages have no routing-map shortcut');
  assert.equal(await page.locator('#routing-graph-viewport').count(),0,'Conversation does not ship the retired routing graph');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  async function bottomMenu(){
+  await showSessions(page);await page.waitForTimeout(250);
   const rect=async selector=>page.locator(selector).evaluate(node=>{const r=node.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right};});
-  const bar=await rect('.session-workspace-toolbar'),body=await rect('.session-workspace-body'),menu=await rect('.session-rail'),input=await rect('#conversation-compose');
-  assert(body.bottom<=bar.top+1,'Destination toolbar follows the reading area');
-  assert(bar.bottom<=input.top+1,'Destination toolbar sits above the input');
-  assert(menu.bottom<=bar.top+1&&menu.top>=body.top-1,'Sessions expand upward inside the reading area');
-  assert(menu.left>=0&&menu.right<=await page.evaluate(()=>innerWidth),'Session menu stays inside viewport');
+  const content=await rect('.session-workspace-content'),menu=await rect('.session-rail'),input=await rect('#conversation-compose'),width=await page.evaluate(()=>innerWidth);
+  if(await docked(page))assert(menu.right<=content.left+1&&menu.right<=input.left+1,'The docked topic rail sits beside the reading area and the input');
+  else assert(menu.left<=1&&menu.top>=40,'The topic drawer slides in from the left edge, below the top bar and its toggle: '+JSON.stringify(menu));
+  assert(menu.left>=0&&menu.right<=width,'Session menu stays inside viewport');
  }
  await bottomMenu();
  async function compactControls(){
@@ -845,7 +851,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
    assert.equal(buttons.length,4,'Every row retains reply, pin, mute and solo');
    for(const control of buttons){
     assert.equal(control.top,buttons[0].top,'All four controls share one compact line');
-    assert(authoredCase ? control.width>=44&&control.width<=48&&control.height>=44&&control.height<=48 : control.width>=24&&control.width<=32&&control.height>=24&&control.height<=32,'Controls retain the selected authored touch targets or compact inherited targets');
+    assert(control.width>=24&&control.width<=48&&control.height>=24&&control.height<=48,'Controls keep compact touch targets that fit the topic rail');
     if(control.icon)assert(control.icon<=18,'Icons match the small audio-control scale');
     assert(control.label,'Compact icon actions retain accessible names');
    }
@@ -879,16 +885,16 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  await titlePin.click();assert.equal(await titlePin.getAttribute('aria-pressed'),'true');
  assert.equal(await page.evaluate(()=>workspaceFixture.microphone.getReply().reference.source),'session:7');
  assert.equal(await page.getByRole('button',{name:'Send to the conversation',exact:true}).getAttribute('aria-pressed'),'true');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  assert.equal(await menuMaterial.getByRole('button',{name:'Pin as the input destination',exact:true}).getAttribute('aria-pressed'),'true','Title pin updates the menu');
  await menuMaterial.getByRole('button',{name:'Pin as the input destination',exact:true}).click();
  assert.equal(await titlePin.getAttribute('aria-pressed'),'false','Menu unpin updates the title');
- await titleMute.click();await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await titleMute.click();await showSessions(page);
  assert.equal(await menuMaterial.getByRole('button',{name:`Unmute ${sessions[0].title}`,exact:true}).getAttribute('aria-pressed'),'true','Title Mute updates the menu');
  await menuMaterial.getByRole('button',{name:`Unmute ${sessions[0].title}`,exact:true}).click();
  assert.equal(await titleMute.getAttribute('aria-pressed'),'false','Menu Mute updates the title');
  await page.getByRole('button',{name:'Hide sessions',exact:true}).click();await titleSolo.click();
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  assert.equal(await menuMaterial.getByRole('button',{name:`Remove solo from ${sessions[0].title}`,exact:true}).getAttribute('aria-pressed'),'true','Title Solo updates the menu');
  await menuMaterial.getByRole('button',{name:`Remove solo from ${sessions[0].title}`,exact:true}).click();
  assert.equal(await titleSolo.getAttribute('aria-pressed'),'false','Menu Solo updates the title');
@@ -901,16 +907,18 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  await page.setViewportSize({width:390,height:844});await workerCard.scrollIntoViewIfNeeded();
  await page.screenshot({path:path.join(output,'mobile-title-controls.png')});
  await page.setViewportSize({width:1280,height:800});
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  assert.equal(await page.getByRole('button',{name:'Old inactive session',exact:true}).count(),0);
  assert.equal(await page.locator('#conversation-target').count(),0);
  assert.equal(await page.locator('#conversation-runtime').textContent(),'Codex · gpt-fixture · high · 63% 2d3h');
  assert.deepEqual(await page.locator('.session-name').allTextContents(),['Daimon',sessions[1].title,sessions[0].title]);
  await page.locator('.session-row').filter({has:page.getByRole('button',{name:sessions[0].title,exact:true})}).getByRole('button',{name:'Pin as the input destination',exact:true}).click();
  assert.equal(await page.locator('#conversation-runtime').textContent(),'Claude Code · Opus 5.5 · medium · 51% 6d23h');
- assert.equal(await page.locator('.session-rail').isVisible(),false,'Pin collapses the menu');
- assert(await page.getByRole('button',{name:'Show sessions',exact:true}).evaluate(button=>button===document.activeElement),'Pin returns focus to the toggle');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ if(!await docked(page)){
+  assert.equal(await page.locator('.session-rail').isVisible(),false,'Pin collapses the menu');
+  assert(await page.getByRole('button',{name:'Show sessions',exact:true}).evaluate(button=>button===document.activeElement),'Pin returns focus to the toggle');
+ }else assert(await page.locator('.session-rail').isVisible(),'Pin keeps the docked topic rail open');
+ await showSessions(page);
  await page.locator('#conversation-message').fill('Keep this draft while I look around.');
  assert.equal(await page.evaluate(()=>workspaceFixture.microphone.getReply().reference.source),'session:7');
  await page.locator('#conversation-timeline').evaluate(node=>{node.scrollTop=400;});await page.waitForTimeout(150);const readingBefore=await page.locator('#conversation-timeline').evaluate(node=>node.scrollTop);assert(readingBefore>100);
@@ -940,13 +948,13 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  await page.getByRole('button',{name:'Send to the conversation',exact:true}).click();
  assert.equal(await page.locator('#conversation-timeline .routing-trace').count(),0,'Conversation messages have no routing-path disclosure');
  assert.equal(await page.locator('#conversation-diagnostics').count(),0,'Conversation no longer ships the technical inspector');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  await page.locator('.session-row').filter({has:page.getByRole('button',{name:sessions[0].title,exact:true})}).getByRole('button',{name:'Reply to the latest message',exact:true}).click();
- assert.equal(await page.locator('.session-rail').isVisible(),false,'Reply collapses the menu');
+ assert.equal(await page.locator('.session-rail').isVisible(),await docked(page),'Reply collapses the menu unless it is docked');
  assert(await page.locator('#conversation-message').evaluate(input=>input===document.activeElement),'Reply focuses the composer');
  await page.locator('#conversation-message').fill('About that exact result.');await page.locator('#conversation-send').click();
  await page.waitForFunction(()=>document.querySelector('#conversation-message').value==='');assert.equal(posts.at(-1).reply.source,'session:7/42');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  await page.getByRole('button',{name:`Mute ${sessions[0].title}`,exact:true}).click();
  assert(await page.locator('.session-rail').isVisible(),'Mute keeps the menu open');
  assert.equal(await page.getByRole('button',{name:`Unmute ${sessions[0].title}`,exact:true}).getAttribute('aria-pressed'),'true');
@@ -965,6 +973,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  assert(await page.locator('.session-rail').isVisible(),'Reset keeps the menu open');
  await page.screenshot({path:path.join(output,'desktop-sessions.png')});
  await page.setViewportSize({width:390,height:844});
+ await showSessions(page);
  await page.locator('#conversation-message').fill('My draft stays here.');await page.screenshot({path:path.join(output,'mobile-sessions.png')});
  await bottomMenu();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'No horizontal page overflow');
@@ -982,15 +991,15 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  await page.locator('.session-row').filter({has:page.getByRole('button',{name:sessions[0].title,exact:true})}).getByRole('button',{name:'Reply to the latest message',exact:true}).click();
  assert.equal(await page.locator('.session-rail').isVisible(),false,'Mobile reply collapses the menu');
  assert(await page.locator('#conversation-message').evaluate(input=>input===document.activeElement),'Mobile reply focuses the composer');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  await page.locator('.session-row').filter({has:page.getByRole('button',{name:sessions[1].title,exact:true})}).getByRole('button',{name:'Pin as the input destination',exact:true}).click();
  assert.equal(await page.locator('.session-rail').isVisible(),false,'Mobile pin collapses the menu');
  assert(await page.getByRole('button',{name:'Show sessions',exact:true}).evaluate(button=>button===document.activeElement),'Mobile pin focuses the toggle');
  assert.equal(await page.evaluate(()=>workspaceFixture.microphone.getReply().reference.source),'session:8');
  assert.equal(await page.locator('#conversation-message').inputValue(),'My draft stays here.','Mobile pin/reply preserve draft');
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
  await page.locator('.session-row').filter({has:page.getByRole('button',{name:sessions[0].title,exact:true})}).getByRole('button',{name:'Pin as the input destination',exact:true}).click();
- await page.getByRole('button',{name:'Show sessions',exact:true}).click();
+ await showSessions(page);
 
  await page.setViewportSize({width:320,height:740});await bottomMenu();await compactControls();
  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'No horizontal overflow at 320px');
@@ -1007,7 +1016,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
   const draft=await page.locator('#conversation-message').inputValue(),target=await page.evaluate(()=>workspaceFixture.microphone.getReply());
   await page.locator('#conversation-timeline').evaluate(node=>{node.scrollTop=400;});await page.waitForTimeout(150);
   const before=await page.locator('#conversation-timeline').evaluate(node=>node.scrollTop);assert(before>100);
-  await page.getByRole('button',{name:'Show sessions',exact:true}).click();await page.getByRole('button',{name:sessions[1].title,exact:true}).click();await page.locator('.session-message').first().waitFor();
+  await showSessions(page);await page.getByRole('button',{name:sessions[1].title,exact:true}).click();await page.locator('.session-message').first().waitFor();
   assert(await page.locator('#conversation-message').evaluate(input=>input===document.activeElement),'Mobile selection focuses the composer');
   const selectedMessages=page.locator('.session-messages[data-raw="false"]');
   assert(await selectedMessages.locator('.human-message').isVisible());
@@ -1043,7 +1052,7 @@ server.on('connection',socket=>{sockets.add(socket);socket.on('close',()=>socket
  // Workspace status lives inside its closed panel; check the retained result
  // without requiring the panel to cover the restored conversation.
  await page.waitForFunction(()=>document.querySelector('.session-workspace-status')?.textContent==='Session workspace access is unavailable. Return the input to the conversation, or restore access.');
- assert(await page.locator('#conversation-timeline').isVisible());assert(await titlePin.isDisabled(),'Grant loss disables update-title pin');assert(await page.locator('#conversation-account').isVisible(),'Workspace denial is not a global sign-out');
+ assert(await page.locator('#conversation-timeline').isVisible());assert(await titlePin.isDisabled(),'Grant loss disables update-title pin');assert(await page.locator('#conversation-account').evaluate(node=>!node.hidden&&node.textContent.trim().length>0),'Workspace denial is not a global sign-out');
  assert.equal(await page.locator('#conversation-message').inputValue(),'My draft stays here.');
  await page.getByRole('button',{name:'Send to the conversation',exact:true}).click();assert.equal(errors.length,0,errors.join('\n'));
  report.state='qualified-synthetic-browser';report.posts=posts.map(v=>({text:v.text,reply:v.reply}));report.viewports=['1280x800','390x844','320x740'];report.errors=errors;

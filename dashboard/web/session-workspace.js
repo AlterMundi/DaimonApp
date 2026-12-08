@@ -21,7 +21,7 @@
     // Where the screen has room for it, the session list stays docked beside
     // the conversation; selecting a session keeps it open, and the toggle
     // folds it away. Narrower screens keep it as a sheet over the messages.
-    const dockQuery=window.matchMedia?.('(min-width: 800px)');
+    const dockQuery=window.matchMedia?.('(min-width: 700px)');
     let docked=dockQuery?.matches===true,railFolded=false;
     function setRail(open){rail.hidden=!open;toggle.setAttribute('aria-expanded',String(open));toggle.title=open?'Hide sessions':'Show sessions';toggle.setAttribute('aria-label',toggle.title);}
     function showRail(open,user=false){

@@ -1121,6 +1121,9 @@ window.Conversation = (() => {
         start:source=>{syncWorkspaceAudio();return listenSource({...source,audio_scope:workspaceAudioScope??null});}}
     }):undefined;
     syncWorkspaceListen=()=>workspace?.syncListen?.();
+    // Side-rail layout for the standalone conversation; hosted surfaces and the
+    // legacy avatar keep their own frames.
+    if(workspace&&!hostSurface&&!legacyAvatar)window.ConversationLayout?.mount();
     function inputReference(){
       if(replyFocus)return replyFocus.reference;
       const selection=workspace?.capture();

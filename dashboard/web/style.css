@@ -1016,7 +1016,7 @@ body.conversation-mode #operations[data-conversation-overlay="true"] #incidents 
 .session-rail { position:absolute;z-index:4;bottom:0;left:0;width:min(100%,360px);max-height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;padding:8px 12px;border:1px solid var(--line);border-radius:var(--radius,12px) var(--radius,12px) 0 0;background:var(--bg);box-shadow:0 -8px 24px color-mix(in srgb,var(--bg) 80%,transparent); }
 .session-rail-scroll { min-height:0;overflow:auto;overscroll-behavior:contain; }
 /* Docked beside the conversation where the screen has room for both. */
-@media(min-width:800px){
+@media(min-width:700px){
  .session-workspace[data-rail-docked="true"] .session-rail { position:relative;z-index:auto;bottom:auto;flex:0 0 clamp(260px,26vw,380px);width:auto;max-height:none;align-self:stretch;border-width:0 1px 0 0;border-radius:0;box-shadow:none; }
 }
 .session-rail-header { display:grid;grid-template-columns:minmax(0,1fr) 118px;align-items:center;gap:6px;min-height:28px;margin-bottom:2px; }
@@ -1513,3 +1513,147 @@ html body.conversation-surface[data-holodeck-composer] #conversation-compose-not
 }
 html body.conversation-surface #conversation-voice .conversation-tools {flex-wrap:wrap;}
 html body.conversation-surface #conversation-voice .conversation-tools button {min-height:44px;}
+
+/* Side-rail layout (layout study alternative 3, "Riel lateral"): a 48px
+   command rail, one whisper bar and a one-row composer give the history most
+   of the height. >=700px: the topic list is a persistent collapsible rail;
+   narrower: the rail tools fold into the top bar and topics open as a drawer. */
+html:root body.side-rail-layout.standalone-conversation main {display:grid;grid-template-columns:48px minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);gap:4px 0;max-width:2240px;height:calc(var(--tg-viewport-stable-height,100dvh) - 12px);margin:6px auto;padding:8px 12px 8px 6px;box-sizing:border-box;}
+html:root body.side-rail-layout.standalone-conversation main > * {grid-column:2;min-width:0;}
+html:root body.side-rail-layout.standalone-conversation main > .conversation-command-rail {grid-column:1;grid-row:1 / -1;}
+html:root body.side-rail-layout.standalone-conversation main > header:not(.voice-studio-intro) {grid-row:1;}
+html:root body.side-rail-layout.standalone-conversation main > #feedback {grid-row:2;}
+html:root body.side-rail-layout.standalone-conversation main > #conversation {grid-row:3;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail {display:flex;flex-direction:column;align-items:center;gap:6px;min-height:0;margin-right:8px;padding:2px 0 4px;border-right:1px solid var(--hud-copper-soft,var(--line));}
+html:root body.side-rail-layout.standalone-conversation :is(.command-rail-primary,.command-rail-group) {display:flex;flex-direction:column;align-items:center;gap:4px;}
+html:root body.side-rail-layout.standalone-conversation .command-rail-tools {display:flex;flex-direction:column;align-items:center;gap:6px;flex:1;min-height:0;}
+html:root body.side-rail-layout.standalone-conversation .command-rail-audio {margin-top:auto;padding-top:8px;border-top:1px solid var(--line);}
+html:root body.side-rail-layout.standalone-conversation .command-rail-audio:not(:has(#conversation-player:not([hidden]))) {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail button.command-rail-more {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,.apps-return) {display:grid;place-items:center;box-sizing:border-box;width:40px;min-width:40px;height:40px;min-height:40px;margin:0;padding:8px;border:0;border-radius:10px;background:transparent;color:var(--ink);font-size:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,.apps-return):hover {background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,a):focus-visible {outline:2px solid var(--accent);outline-offset:2px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail button[aria-expanded="true"] {color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent);}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail svg {width:20px;height:20px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail .apps-launcher {position:relative;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail .apps-alerts {top:-2px;right:-2px;width:20px;height:20px;min-width:20px;min-height:20px;padding:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail .for-you-navigation button {gap:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail .pending-count {position:absolute;right:0;bottom:0;font-size:12px;line-height:14px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail .pending-count:empty {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-audio-tools {display:block;width:40px;height:auto;overflow:visible;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-audio-tools #conversation-player:not([hidden]) {position:static;display:flex;flex-direction:column;align-items:center;gap:4px;width:40px;padding:0;transform:none;border:0;background:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-player > .conversation-tools {display:contents;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-player :is(#conversation-voice-replies,#conversation-play,#conversation-audio-state) {width:36px;min-width:36px;height:36px;min-height:36px;padding:0;font-size:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-follow-control:not([hidden]) {display:grid;min-height:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-audio {display:none;}
+
+/* One whisper bar: identity, selected topic, Raw and the model label. */
+html:root body.side-rail-layout.standalone-conversation main > header:not(.voice-studio-intro) {display:flex;align-items:center;gap:8px;height:36px;min-height:36px;margin:0;padding:0 6px 0 8px;overflow:visible;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro)::before {height:100%;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) .identity {display:flex;align-items:center;gap:6px;flex:none;min-width:0;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) .identity > .resonance {display:none;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) .identity-title {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-companion {position:static;display:flex;flex-flow:row nowrap;align-items:center;gap:6px;width:auto;min-width:0;padding:0;border:0;background:none;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-companion > div {display:flex;flex-flow:row nowrap;align-items:center;gap:6px;min-width:0;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-companion pre.companion-portrait {width:28px;height:28px;flex:none;margin:0;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) .companion-name {position:static;transform:none;display:inline-flex;align-items:center;gap:2px;height:auto;max-width:none;white-space:nowrap;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-daimon {font:600 18px/24px ui-serif,Georgia,serif;color:var(--ink);}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #client-build {position:static;order:2;max-width:none;margin:0;transform:none;font-size:9px;line-height:11px;}
+html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) .heartbeat-heart {min-width:28px;min-height:28px;font-size:15px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic {display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic > button {display:grid;place-items:center;flex:none;width:32px;min-width:32px;height:32px;min-height:32px;margin:0;padding:5px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--ink);}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic > button[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic > button[aria-pressed="true"] {color:var(--bg);background:var(--accent);border-color:var(--accent);}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic svg {width:18px;height:18px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-input-target {flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;color:var(--muted);}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-input-target[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-input-target::before,html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar h3::before {content:"· ";color:var(--muted);font-weight:400;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar {display:flex;align-items:center;gap:8px;flex:0 1 auto;min-width:0;padding:0;border:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar h3 {flex:0 1 auto;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;font-weight:600;color:var(--ink);}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar button {flex:none;width:auto;min-width:0;height:28px;min-height:28px;margin:0;padding:0 10px;border:1px solid var(--line);border-radius:999px;background:transparent;color:var(--ink);font-size:14px;line-height:1;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar button[aria-pressed="true"] {color:var(--bg);background:var(--accent);border-color:var(--accent);}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end {display:flex;align-items:center;gap:8px;flex:0 1 auto;min-width:0;margin-left:auto;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime {display:block;min-width:0;max-width:min(36vw,440px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:0;padding:2px 10px;border:1px solid var(--line);border-radius:999px;color:var(--accent);font-size:14px;line-height:20px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-account {position:static;max-width:18ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px;line-height:20px;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-account[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-account > span:first-child {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end .header-tools {position:static;display:flex;align-items:center;gap:4px;width:auto;max-width:none;padding:0;}
+html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end .header-tools:not(:has(> :not([hidden]):not(#provider))) {display:none;}
+
+/* The topic list beside the conversation, the reading column and composer
+   centred at a comfortable width. */
+html:root body.side-rail-layout.standalone-conversation main > #conversation {display:grid;grid-template-columns:auto minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr) auto;gap:4px 0;overflow:hidden;}
+html:root body.side-rail-layout.standalone-conversation #conversation > * {grid-column:2;min-width:0;}
+html:root body.side-rail-layout.standalone-conversation #conversation > #conversation-observation {grid-row:1;}
+html:root body.side-rail-layout.standalone-conversation #conversation > #conversation-attention {grid-row:2;}
+html:root body.side-rail-layout.standalone-conversation #conversation > .session-workspace,html:root body.side-rail-layout.standalone-conversation .session-workspace-body {display:contents;}
+html:root body.side-rail-layout.standalone-conversation .session-workspace-content {grid-column:2;grid-row:3;justify-items:center;min-height:0;}
+html:root body.side-rail-layout.standalone-conversation .session-workspace-content > * {width:100%;max-width:1120px;}
+html:root body.side-rail-layout.standalone-conversation #conversation > #conversation-dock {grid-column:2;grid-row:4;justify-self:center;width:100%;max-width:1120px;}
+html:root body.side-rail-layout.standalone-conversation .session-workspace[data-rail-docked="true"] .session-rail,html:root body.side-rail-layout.standalone-conversation .session-rail {position:relative;inset:auto;z-index:auto;grid-column:1;grid-row:1 / -1;align-self:stretch;width:clamp(220px,20vw,300px);max-height:none;min-height:0;margin:0 10px 0 0;padding:6px 10px 6px 4px;border:0;border-right:1px solid var(--line);border-radius:0;box-shadow:none;background:transparent;}
+html:root body.side-rail-layout.standalone-conversation .session-rail[hidden] {display:none;}
+html:root body.side-rail-layout.standalone-conversation .session-rail::before,html:root body.side-rail-layout.standalone-conversation .session-rail::after {content:none;}
+html:root body.side-rail-layout.standalone-conversation .session-rail {--session-actions-width:128px;}
+html:root body.side-rail-layout.standalone-conversation .session-rail .session-rail-header {grid-template-columns:minmax(0,1fr) var(--session-actions-width);}
+html:root body.side-rail-layout.standalone-conversation .session-rail .session-row-actions {gap:0;}
+html:root body.side-rail-layout.standalone-conversation .session-workspace .session-rail .session-row-actions button {width:32px;min-width:32px;height:32px;min-height:32px;padding:6px;border:0;border-radius:8px;background:transparent;}
+html:root body.side-rail-layout.standalone-conversation .session-workspace .session-rail .session-row-actions button[aria-pressed="true"] {color:var(--bg);background:var(--accent);}
+html:root body.side-rail-layout.standalone-conversation :is(#conversation-timeline,.session-messages[data-raw="false"]) {margin-top:0;}
+
+/* One-row composer: the field grows with its text; attach, voice and Send sit
+   together on its right. */
+html:root body.side-rail-layout.standalone-conversation #conversation-dock {display:grid;grid-template-columns:minmax(0,1fr);gap:0;}
+html:root body.side-rail-layout.standalone-conversation #conversation-dock #conversation-compose {grid-row:2;grid-column:1;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose-bar {grid-row:1;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose-bar .session-workspace-toolbar {display:none;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose {display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;align-items:end;gap:4px;padding:4px 6px 4px 4px;border-radius:16px;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose > :not(#conversation-message,.composer-actions) {grid-column:1 / -1;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose > #conversation-focus {grid-row:2;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose > #conversation-commands {grid-row:3;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose > .composer-draft-notice {grid-row:4;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose > .composer-actions {display:contents;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose #conversation-message {grid-column:1!important;grid-row:5!important;align-self:stretch;height:auto;min-height:44px;max-height:min(34dvh,220px);margin:0;padding:10px;border:0;border-radius:12px;background:transparent;font-size:16px;line-height:22px;resize:none;overflow-y:auto;field-sizing:content;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose #conversation-visual {grid-column:2!important;grid-row:5!important;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose #conversation-voice {grid-column:3!important;grid-row:5!important;margin:0;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose #conversation-send {grid-column:4!important;grid-row:5!important;}
+html:root body.side-rail-layout.standalone-conversation #conversation-compose:has(> #conversation-focus:not([hidden])) :is(#conversation-message,#conversation-visual,#conversation-voice,#conversation-send) {grid-row:5!important;}
+
+/* Narrow screens (phones in portrait): the rail tools fold into the top bar
+   and the topic list slides in from the left. */
+@media (max-width:699.98px) {
+ html:root body.side-rail-layout.standalone-conversation main {grid-template-columns:auto minmax(0,1fr);margin:4px;height:calc(var(--tg-viewport-stable-height,100dvh) - 8px);padding:6px 8px;}
+ html:root body.side-rail-layout.standalone-conversation main > * {grid-column:1 / -1;}
+ html:root body.side-rail-layout.standalone-conversation main > .conversation-command-rail {grid-column:1;grid-row:1;position:relative;flex-direction:row;align-self:center;gap:2px;margin:0;padding:0;border:0;}
+ html:root body.side-rail-layout.standalone-conversation main > header:not(.voice-studio-intro) {grid-column:2;height:44px;min-height:44px;gap:6px;padding:0 4px;}
+ html:root body.side-rail-layout.standalone-conversation .command-rail-primary {flex-direction:row;gap:2px;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail button.command-rail-more {display:grid;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,.apps-return) {width:40px;min-width:40px;height:44px;min-height:44px;}
+ html:root body.side-rail-layout.standalone-conversation .command-rail-tools {display:none;position:absolute;top:calc(100% + 6px);left:0;z-index:25;flex:none;flex-direction:row;align-items:center;gap:6px;padding:6px;border:1px solid var(--line);border-radius:14px;background:var(--panel);box-shadow:0 10px 30px #0008;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail[data-tools-open="true"] .command-rail-tools {display:flex;}
+ html:root body.side-rail-layout.standalone-conversation .command-rail-group {flex-direction:row;}
+ html:root body.side-rail-layout.standalone-conversation .command-rail-audio {margin:0;padding:0 0 0 6px;border-top:0;border-left:1px solid var(--line);}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-audio-tools {width:auto;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail #conversation-audio-tools #conversation-player:not([hidden]) {flex-direction:row;width:auto;}
+ html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-companion pre.companion-portrait,
+ html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #client-build,
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-account {display:none;}
+ html:root body.side-rail-layout.standalone-conversation[data-topic-open="true"] header:not(.voice-studio-intro) #conversation-daimon {display:none;}
+ html:root body.side-rail-layout.standalone-conversation header:not(.voice-studio-intro) #conversation-daimon {font-size:16px;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end {flex:0 1 auto;min-width:0;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime {flex:0 1 auto;min-width:48px;max-width:40vw;padding:2px 8px;font-size:0;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime {display:flex;align-items:center;height:24px;box-sizing:border-box;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime::after {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic {flex:1 1 0;}
+ html:root body.side-rail-layout.standalone-conversation main > header:not(.voice-studio-intro),html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic,html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end {gap:4px;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-end #conversation-runtime::after {content:attr(data-short);font-size:13px;line-height:20px;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-whisper-topic .session-view-toolbar button {padding:0 8px;}
+ html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,.apps-return) {width:36px;min-width:36px;}
+ html:root body.side-rail-layout.standalone-conversation main > #conversation {grid-template-columns:minmax(0,1fr);}
+ html:root body.side-rail-layout.standalone-conversation #conversation > *,html:root body.side-rail-layout.standalone-conversation .session-workspace-content,html:root body.side-rail-layout.standalone-conversation #conversation > #conversation-dock {grid-column:1;}
+ html:root body.side-rail-layout.standalone-conversation .session-workspace[data-rail-docked] .session-rail,html:root body.side-rail-layout.standalone-conversation .session-rail {position:fixed;inset:56px auto 0 0;z-index:30;grid-column:auto;grid-row:auto;width:min(86vw,340px);height:auto;max-height:none;margin:0;padding:12px 12px max(12px,env(safe-area-inset-bottom));border:0;border-right:1px solid var(--hud-copper-soft,var(--line));border-radius:0 16px 16px 0;background:var(--bg);box-shadow:12px 0 40px #000a;animation:side-rail-drawer .18s ease-out;}
+}
+@keyframes side-rail-drawer {from {transform:translateX(-100%);}}
+@media (prefers-reduced-motion:reduce) {html:root body.side-rail-layout.standalone-conversation .session-rail {animation:none;}}
+@media (pointer:coarse) and (min-width:700px) {html:root body.side-rail-layout.standalone-conversation .conversation-command-rail :is(button,.apps-return) {width:44px;min-width:44px;height:44px;min-height:44px;}html:root body.side-rail-layout.standalone-conversation main {grid-template-columns:52px minmax(0,1fr);}}

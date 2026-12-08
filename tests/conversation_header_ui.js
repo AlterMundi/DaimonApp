@@ -42,3 +42,24 @@ wheel(background,{deltaMode:1,deltaY:2});assert.equal(page.timeline.scrollTop,52
 wheel(background,{deltaMode:2,deltaY:1});assert.equal(page.timeline.scrollTop,252);
 page.control.destroy();assert.equal(Object.keys(page.document.handlers).length,0,'Teardown removes the page relay');
 console.log('Outer page wheel ownership, zoom, editor and modal cases passed');
+
+// Side-rail layout helpers (the layout itself is qualified in Chromium by
+// tests/side_rail_layout_browser.js).
+{
+  const window={navigator:{language:'en-US'}};vm.runInNewContext(source,{window,document:{},WeakMap,Math});
+  const layout=window.ConversationLayout;
+  assert.equal(layout.labels('es-AR').replyIn('Harmonic Flow'),'Responder en Harmonic Flow…');
+  assert.equal(layout.labels('en-US').replyIn('Harmonic Flow'),'Reply in Harmonic Flow…');
+  assert.equal(layout.labels('es').rail,'Herramientas de la conversación');
+  assert.equal(layout.labels('eu').rail,'Conversation tools','Only Spanish switches the labels');
+  assert.equal(layout.fieldHeight(20,800),44,'The field keeps one comfortable line');
+  assert.equal(layout.fieldHeight(150,800),150);
+  assert.equal(layout.fieldHeight(900,800),220,'The field stops growing near a third of the screen');
+  assert.equal(layout.fieldHeight(900,300),120);
+  assert.equal(layout.shortRuntime('Claude Code · Opus 5.5 · medium · 98% 5d22h'),'Opus 5.5 · 98%');
+  assert.equal(layout.shortRuntime('Codex · gpt-6.2-sol · high · 63% 1d23h · 5h limit until 10:00'),'gpt-6.2-sol · 63% · 5h limit until 10:00');
+  assert.equal(layout.shortRuntime(''),'');
+  const body={classList:{contains:()=>false}};
+  assert.equal(layout.mount({doc:{body,querySelector:()=>null},win:{}}),undefined,'Without the session workspace the layout stays as it is');
+  console.log('Side-rail layout labels, field growth and short model label passed');
+}

@@ -165,6 +165,23 @@ audience in either mode.
   `QUALIFICATION_OUTPUT` to a new absolute directory. Its one server/browser
   close at completion; screenshots/report are limited to 4 MiB. No providers,
   private production transcripts, actual microphone or physical hearing claim.
+- `tests/side_rail_layout_browser.js`: the standalone conversation's side-rail
+  layout (layout study alternative 3, "Riel lateral") in Chromium with the
+  shipped assets and synthetic fixtures at 390x844, 1366x736, 2560x1440 and
+  3840x2160 (`QUALIFICATION_SIZES`), general and topic views: history share of
+  the height, docked topic rail and its fold at 700 CSS px or wider, slide-in
+  drawer and folded rail tools on narrower screens. `DASHBOARD_WEB` selects the
+  assets so two checkouts can be compared; `QUALIFICATION_LANG` sets the locale.
+
+Side-rail layout: a 48px command rail (sessions, Apps, For you, settings and the
+reply-audio controls), one top bar with the identity, the selected topic, Raw
+and the model label, and a one-row composer whose field grows with its text.
+From 700 CSS px wide the topic list stays docked beside the conversation and
+its toggle folds it; narrower screens fold the rail tools behind *More tools*
+and open the topics as a drawer below the top bar. The destination is named in
+the top bar and the field's placeholder (`Reply in <topic>…`, Spanish when the
+browser language is Spanish). Hosted surfaces and the legacy avatar keep their
+previous frames.
 
 Source qualification is separate from receiving adoption. The receiving native
 composition must preserve its current heartbeat/continuity features, and the
