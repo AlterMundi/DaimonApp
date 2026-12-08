@@ -23,9 +23,9 @@ Do not cut over without CompAII. Nothing below has been executed.
 2. **Qualification.**
    - `python3 -B scripts/integrator_claude_qualification.py --rust` reports every
      implemented duty `ok`.
-   - Remaining gaps (steer, voice/files, Telegram `/goal`) are accepted
-     explicitly by Nicolás for the first period. Until then, voice and files go
-     through the app's text route or IntegradoraCodex.
+   - Remaining gaps (steer, Telegram `/goal`) are accepted explicitly by
+     Nicolás for the first period. Voice and files take the general's Claude
+     route (see general-conversation-harness.md).
 3. **IntegradoraCodex is quiescent.**
    - `topic_harness_migration.py entry-readiness` on session 28 shows no
      active Codex goal and no running turn.
@@ -126,7 +126,6 @@ that were uncertain on Integradora stay uncertain and are never replayed.
   child's fresh session.
 - Close the remaining gaps:
   - steer of a running Claude turn;
-  - voice and files to the general;
   - Telegram `/goal` forwarded to Claude `/goal`;
   - heartbeat- and mailbox-specific fixtures.
 - Proposed guide and skill additions, from the lessons learned:
