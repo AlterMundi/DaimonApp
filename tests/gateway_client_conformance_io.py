@@ -279,7 +279,8 @@ def qualify(binary, checkout):
         # Wrong binding and revoked clients are refused and write nothing.
         stale = {'binding': 'f' * 64, 'id': str(uuid.uuid4()), 'text': 'Wrong binding'}
         refused = web('submit', body=stale)
-        assert refused['status'] == 503, refused
+        # A Gateway refusal that left no journal row is "not sent" (409).
+        assert refused['status'] == 409 and refused['body']['code'] == 'not_submitted', refused
         assert web('receipt', id=stale['id'])['status'] == 503
         try:
             bridge.dispatch({**submit, 'frozen': {**frozen, 'binding': 'f' * 64},
