@@ -261,6 +261,17 @@ def proactive_threshold(db, email, now, agents=0):
     return min(PROACTIVE_CEILING, max(PROACTIVE_FLOOR, projected))
 
 
+def others(db, email, native, now):
+    """Sessions other than this one active on the slot in the last five hours."""
+    return db.execute("SELECT COUNT(*) FROM activity WHERE email=? AND last>? AND native!=?",
+                      (email, now - ACTIVE_SECONDS, native)).fetchone()[0]
+
+
+def recently_moved(db, native, now, reason):
+    return db.execute("SELECT 1 FROM transitions WHERE native=? AND reason=? AND at>?",
+                      (native, reason, now - PROACTIVE_INTERVAL_SECONDS)).fetchone() is not None
+
+
 def recently_moved_early(db, native, now):
     return db.execute("SELECT 1 FROM transitions WHERE native=? AND reason='headroom' AND at>?",
                       (native, now - PROACTIVE_INTERVAL_SECONDS)).fetchone() is not None
@@ -574,7 +585,15 @@ def transfer_history(pool, native=None, limit=20):
 
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
-                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0):
+                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0,
+                   separate=False):
+    """Select or keep the session's slot.
+
+    `separate` (arbiter sessions): never share a slot with another session active
+    in the last five hours when a free slot exists. A fresh session takes the
+    least used free slot; a resumed SDK session whose slot gained another active
+    session is offered a move (`separate`), which needs no console restart.
+    """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -635,6 +654,15 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                             return {"reason": "claude_pool_headroom_handoff", "handoff": {
                                 "from": current, "to": account_result(target, pool["binary"]),
                                 "reason": "headroom"}}
+                if (separate and sdk and pool.get("failover") and allowHandoff and resumed
+                        and others(db, email, native, now)
+                        and not recently_moved(db, native, now, "separate")):
+                    for target in ranked(db, pool, now, exclude={email})[0]:
+                        if not others(db, target["email"], native, now) and authenticate(
+                                pool["binary"], target, home, workspace):
+                            return {"reason": "claude_pool_separate_handoff", "handoff": {
+                                "from": current, "to": account_result(target, pool["binary"]),
+                                "reason": "separate"}}
                 touch(db, native, email, now)
                 return current
             result = {"reason": "claude_pinned_subscription_unavailable"}
@@ -664,6 +692,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             return result
 
         candidates, resets = ranked(db, pool, now)
+        if separate:
+            # Free slots first, then the least used; ranking order breaks ties.
+            candidates = sorted(candidates, key=lambda a: others(db, a["email"], native, now))
         for account in candidates:
             if not authenticate(pool["binary"], account, home, workspace):
                 continue
@@ -836,7 +867,7 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
-                                 reason if reason in {"quota", "expired", "auth", "headroom"} else "quota", now)).lastrowid
+                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate"} else "quota", now)).lastrowid
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes
             db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",

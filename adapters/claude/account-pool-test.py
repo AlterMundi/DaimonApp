@@ -172,6 +172,25 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(commit(2), {"reason": "claude_pool_headroom_changed"})
             self.assertTrue(commit(0)["handedOff"])
 
+    def test_arbiter_sessions_keep_off_slots_other_sessions_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            caller = slots.select(str(uuid4()))
+            arbiter = str(uuid4())
+            fresh = slots.select(arbiter, separate=True)
+            self.assertNotEqual(fresh["slot"], caller["slot"])
+            private_write(slots.transcript([a["slot"] for a in slots.pool["accounts"]].index(fresh["slot"]),
+                                           arbiter)[1], b'{"turn":1}\n')
+            # A caller later lands on the arbiter's slot: the resumed SDK arbiter is offered a free one.
+            intruder = str(uuid4())
+            with pooler.Transaction(slots.pool) as db:
+                pooler.touch(db, intruder, fresh["email"], int(time.time()))
+            offered = slots.select(arbiter, resumed=True, scope="a" * 64, separate=True, sdk=True)
+            self.assertEqual(offered["reason"], "claude_pool_separate_handoff")
+            self.assertNotIn(offered["handoff"]["to"]["slot"], {caller["slot"], fresh["slot"]})
+            # Without the arbiter flag nothing moves.
+            self.assertNotIn("handoff", slots.select(arbiter, resumed=True, scope="a" * 64, sdk=True))
+
     def test_limit_hits_and_waste_are_counted_from_records_only(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)

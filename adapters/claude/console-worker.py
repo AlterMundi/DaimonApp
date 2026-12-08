@@ -132,7 +132,8 @@ def load_profile(path):
         {"seatProxy", "configurationDirectory"} if proxied else {"subscriptionEmail"})
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
-                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers"}
+                "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers",
+                "separateSeat"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     if proxied:
@@ -1994,6 +1995,8 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         original={"email": profile["subscriptionEmail"],
                   "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
         allowHandoff=allow_handoff, activeAgents=agents,
+        # An arbiter console starts on a slot no other session is using (no move on resume: it would restart).
+        separate=profile.get("separateSeat") is True,
     )
     if "reason" in member and "handoff" in member and prior and allow_handoff:
         origin, target = member["handoff"]["from"], member["handoff"]["to"]

@@ -46,6 +46,15 @@ for example `ai003`.
   two consecutive observations, times 20 minutes). A session does not move
   early again within 15 minutes. An older release refuses a pool file with
   `proactiveMoves`: remove the key before selecting one.
+- **Arbiter seats.** A topic whose `topicModels` entry (owner profile) or
+  console profile sets `"separateSeat": true` never shares a slot with
+  another session active in the last five hours, when a free slot exists:
+  - a fresh session takes the least used free slot;
+  - a resumed SDK session whose slot gained another active session is offered a
+    `separate` move (no console to restart, at most every 15 minutes).
+
+  This spreads the 5-hour use of an arbiter and its caller over different
+  seats.
 - **Limit costs.** `account-pool.py limit-waste POOL [--day YYYY-MM-DD]
   [--threshold 0.05]` counts, from records only and with no model call:
   - limit hits per slot and window;

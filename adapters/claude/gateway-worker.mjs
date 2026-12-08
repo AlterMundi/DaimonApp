@@ -142,7 +142,9 @@ async function ownerProfile(path) {
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
   const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
   const validTopicModel = item => closed(item, ['topicId', 'model', 'effort',
-    ...(Object.hasOwn(item ?? {}, 'subagentModel') ? ['subagentModel'] : [])])
+    ...(Object.hasOwn(item ?? {}, 'subagentModel') ? ['subagentModel'] : []),
+    ...(Object.hasOwn(item ?? {}, 'separateSeat') ? ['separateSeat'] : [])])
+    && (!Object.hasOwn(item, 'separateSeat') || item.separateSeat === true)
     && typeof item.topicId === 'string' && /^[1-9][0-9]{0,18}$/.test(item.topicId)
     && typeof item.model === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(item.model)
     && validEffort(item.effort)
@@ -521,6 +523,7 @@ function topicProfile(profile, topicId) {
   return selection ? {
     ...profile, model: selection.model, effort: selection.effort,
     ...(selection.subagentModel ? { subagentModel: selection.subagentModel } : {}),
+    ...(selection.separateSeat === true ? { separateSeat: true } : {}),
   } : profile;
 }
 
@@ -1220,6 +1223,8 @@ async function main() {
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
         sdk: true,
+        // An arbiter topic keeps off the slots other sessions are using.
+        ...(profile.separateSeat === true ? { separate: true } : {}),
         // An early (headroom) move that cannot commit continues on the usable origin.
         allowProactive: true,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
@@ -1369,8 +1374,8 @@ async function main() {
         account = { ...account, previousScope: prior.scope };
         handedOff = { sessionId: prior.sessionId,
           scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
-      } else if (handoff.reason === 'headroom') {
-        // An early move offered before any refusal did not commit. The pinned
+      } else if (handoff.reason === 'headroom' || handoff.reason === 'separate') {
+        // An early or separating move offered before any refusal did not commit. The pinned
         // origin is still usable: run this turn there, as if none was offered.
         account = handoff.from;
         profile = withSubscription(profile, account);
