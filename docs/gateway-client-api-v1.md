@@ -246,8 +246,12 @@ readers are not switched yet.
 - **Sources.** Originals: `interaction_sources` (every channel),
   `conversation_inputs`, `general_deliveries`. Replies: native final items,
   `interaction_results` (finals and live corrections), a completed turn's text
-  when no native item carries it, and topic publications (console replies,
-  notices, handoff results, artifacts). Statuses: instructions, turns,
+  when no native item carries it, topic publications (console replies,
+  notices, handoff results, artifacts) and, for an original without a
+  Telegram message to answer (web, Holodeck, voice), the notice about that
+  original (its `canonical_routing_notice` audit row marked `visible`,
+  recorded in the conversation it came from; other operational audit rows stay
+  out, and earlier notices are not backfilled). Statuses: instructions, turns,
   Conversation input phases (a voice transcript arrives with its phase),
   Telegram voice inputs, session requests, deliveries, goal controls, Gateway
   goals and rounds, goal retries, native questions, Matrix requests and

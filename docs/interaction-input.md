@@ -295,6 +295,9 @@ Telegram returns keep their original message ID. Canonical returns have no
 Telegram message or update ID and do not start a Telegram delivery. Results remain
 in the existing canonical presentation store. Operational notices are attributed
 `canonical_routing_notice` audit events, not human speech or delivery receipts.
+A notice about one of the human's originals (held, retried, steered, or not
+yet confirmed) is marked `visible` and reaches the integrator stream, so a
+web, Holodeck or voice original gets the same status a Telegram reply gives.
 The source-table migration preserves existing sources, request dependencies and
 foreign keys while allowing a null Telegram return message. Historical creation
 storage retains its `input_update` name; SQLite stores real conversation UUIDs as
