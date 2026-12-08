@@ -360,6 +360,8 @@ const hung = (options) => new Promise((resolve, reject) => {
     assert.equal(shown.some((n) => n.className === "incident-history"),false);
     assert.equal(shown.some((n) => n.dataset?.processingState === "resolved"),false);
     assert.doesNotMatch(shown.map((n) => n.textContent || "").join(" "),/Resolved/);
+    // The empty notice counts open incidents, so a served resolved one cannot suppress it.
+    assert.equal(shown.some((n) => n.textContent === "No open incidents reported in this receiving scope."),true);
   }
   // Acknowledgment changes attention; it never moves an open failure into history.
   const acknowledgedOpen = {...incident,acknowledgments:[{request_id:"ack-confirmed"}]};

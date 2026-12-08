@@ -497,9 +497,13 @@ class Receiver:
             # Not in the open view (resolved or beyond a truncated view): confirm before deciding.
             current = self.incident_of(value)['projection']
             if current['processing_state'] == 'resolved':
-                # Already resolved before this receiver could tell it: nothing left to show.
-                return ('resolved_within_grace' if current['updated_at'] - delivery['created_at'] < self.grace
-                        else 'already_resolved')
+                if current['updated_at'] - delivery['created_at'] < self.grace:
+                    return 'resolved_within_grace'
+                if current['work_preserved']:
+                    # Already resolved before this receiver could tell it, with nothing lost.
+                    return 'already_resolved'
+                # Possible work loss is never hidden: the open notice is sent once and its
+                # wording carries the unconfirmed work.
         # The current severity decides, so a later escalation still reaches the human.
         waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < self.grace
         if waiting:
@@ -559,6 +563,18 @@ class Receiver:
         self.authorized()
         if self.closed.is_set():
             return
+        if not withhold and value['processing_state'] == 'open':
+            # The open view was read at tick start; an incident resolved since then,
+            # with nothing lost, is withheld instead of announced as a stale outage.
+            current = self.incident_of(value)['projection']
+            if current['processing_state'] == 'resolved' and current['work_preserved']:
+                withhold = 'already_resolved'
+                with self.database() as db:
+                    db.execute('INSERT OR REPLACE INTO withheld VALUES(?,?,?)',
+                               (delivery_id, withhold, int(time.time())))
+            elif current['processing_state'] == 'resolved':
+                # Resolved with work not confirmed safe: the open notice carries that loss.
+                value = {**value, 'work_preserved': False}
         # A withheld notice is never sent: v1 records it as a final non-delivery
         # (failed, no message reference); the journal keeps the actual reason.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None

@@ -67,8 +67,11 @@ the human.
 
 Incidents that resolve within `alerts.human_grace_seconds` (default 180, bounded
 0–3600) never reach the human. The current severity decides after the grace, so
-an escalation to critical still notifies; an incident already resolved when the
-receiver first sees it is not told (`already_resolved`). A resolution is never announced:
+an escalation to critical still notifies; an incident already resolved with its work
+preserved when the receiver first sees it, or that resolves between the receiver's view
+and its send, is not told (`already_resolved`). One resolved with `work_preserved` false
+is still told once through its open notice, whose wording carries the unconfirmed work,
+so possible work loss is never hidden. A resolution is never announced:
 the incident simply leaves the human's Telegram notices and the Sessions view, and its
 resolution reason stays in the service record and the daimon report. A notice not sent for these reasons is *withheld*:
 the receiver records the withholding intent before its claim, as for a send,

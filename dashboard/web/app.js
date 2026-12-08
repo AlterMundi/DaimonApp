@@ -400,9 +400,9 @@ function alerts(data) {
     return;
   }
   section.hidden = false;
-  const open = (data.incidents || []).filter((i) => i.projection.processing_state === "open").length;
-  const unacknowledged = (data.incidents || [])
-    .filter((i) => i.projection.processing_state === "open" && !i.acknowledgments.length).length;
+  const openIncidents = (data.incidents || []).filter((i) => i.projection.processing_state === "open");
+  const open = openIncidents.length;
+  const unacknowledged = openIncidents.filter((i) => !i.acknowledgments.length).length;
   section.dataset.attention = String(unacknowledged > 0);
   if (!conversationMode && !alertTrailOpened && unacknowledged > 0) { section.open = true; alertTrailOpened = true; }
   $("#operations-summary").textContent = `${data.attention?.symbol ? data.attention.symbol + " " : unacknowledged ? "⚠ " : ""}Operational alerts · ${open} open`
@@ -425,22 +425,21 @@ function alerts(data) {
   const target = $("#incidents"); target.replaceChildren();
   target.append(el("h3", `Open incidents · ${open}`, "incident-group-title"));
   // Resolved incidents leave the human's view entirely; their record stays in the service.
-  for (const incident of (data.incidents || []).filter((i) => i.projection.processing_state === "open")) {
+  for (const incident of openIncidents) {
     const p = incident.projection;
-    const resolved = p.processing_state === "resolved";
     const acknowledged = incident.acknowledgments.length > 0;
-    const item = el("article", undefined, `incident incident--${resolved ? "resolved" : "open"}`);
+    const item = el("article", undefined, "incident incident--open");
     item.dataset.processingState = p.processing_state;
     item.dataset.acknowledgment = acknowledged ? "acknowledged" : "unacknowledged";
     const badges = el("div", undefined, "incident-status");
-    badges.append(el("span", resolved ? "✓ Resolved" : "! Open", `incident-badge incident-badge--${resolved ? "resolved" : "open"}`),
+    badges.append(el("span", "! Open", "incident-badge incident-badge--open"),
       el("span", acknowledged ? "Acknowledged" : "Unacknowledged", "incident-badge"));
     // Legacy HMK producer IDs remain valid after the DMK project rename.
     const source = /^(hmk|dmk)-/.test(p.producer_id) ? "DMK (Memory)" : p.producer_id;
-    const trailSymbol = !resolved && !acknowledged ? ({critical:"🔴",error:"🔴",warning:"🟠",info:"🔵"}[p.severity] || "") : "";
+    const trailSymbol = !acknowledged ? ({critical:"🔴",error:"🔴",warning:"🟠",info:"🔵"}[p.severity] || "") : "";
     item.append(badges, el("h3", `${trailSymbol ? trailSymbol + " " : ""}${source} · ${p.phase}`),
       el("p", `Reported by: ${p.producer_id} · Resource: ${p.resource_ref || "Unspecified"}`, "note"),
-      el("p", p.summary), el("p", p.processing_state === "resolved" ? `Previous action: ${p.action}` : p.action));
+      el("p", p.summary), el("p", p.action));
     const dates = el("p", undefined, "note incident-dates");
     const appendDate = (label, seconds) => {
       const date = new Date(seconds * 1000);
@@ -485,7 +484,7 @@ function alerts(data) {
     }
     target.append(item);
   }
-  if (!data.incidents?.length && data.state === "available") target.append(el("p", "No open incidents reported in this receiving scope."));
+  if (!open && data.state === "available") target.append(el("p", "No open incidents reported in this receiving scope."));
   if (data.truncated) target.append(el("p", "Partial view: more incidents exist in this receiving scope.", "note"));
   const uncertain = (data.local_deliveries || []).filter((d) =>
     ["uncertain", "failed"].includes(d.outcome) || d.state === "claim_unconfirmed").length;

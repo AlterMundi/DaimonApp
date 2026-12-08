@@ -552,6 +552,43 @@ class Receiving(unittest.TestCase):
         local = {d['outcome'] for d in self.receiver.snapshot()['local_deliveries']
                  if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
         self.assertEqual(local, {'withheld'})
+        reasons = {d['withheld_reason'] for d in self.receiver.snapshot()['local_deliveries']
+                   if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
+        self.assertEqual(reasons, {'already_resolved', 'resolution_silent'})
+
+    def test_resolved_outage_with_unconfirmed_work_is_told_once(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-7'))
+        self.publish(self.attention_incident('attention-7', revision=2, processing_state='resolved',
+                                             work_preserved=False))
+        self.receiver.grace = -1  # Its duration exceeds the grace period.
+        self.receiver.tick()
+        sent = [p for p in self.sender.calls if p['incident_id'] == 'attention-7']
+        # Possible work loss is never hidden: the open notice goes out once, carrying the loss.
+        self.assertEqual([(p['processing_state'], p['work_preserved']) for p in sent], [('open', False)])
+        self.make_receiver().tick()
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-7']), 1)
+
+    def test_incident_resolved_after_triage_is_withheld_before_send(self):
+        self.publish(self.attention_incident('attention-8'))
+        original = self.receiver.dispatch
+        def resolved_meanwhile(delivery, withhold=None):
+            # The open view was read at tick start; the incident resolves before the send.
+            if delivery['incident_id'] == 'attention-8' and delivery['projection']['processing_state'] == 'open':
+                self.publish(self.attention_incident('attention-8', revision=2, processing_state='resolved'))
+            return original(delivery, withhold=withhold)
+        self.receiver.dispatch = resolved_meanwhile
+        self.receiver.tick()
+        self.receiver.dispatch = original
+        self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        [opened] = [d for d in self.deliveries_of('attention-8') if d['projection']['processing_state'] == 'open']
+        self.assertEqual(opened['state'], 'failed')
+        self.assertEqual(local[opened['delivery_id']]['withheld_reason'], 'already_resolved')
+        # A restart cannot turn the withheld notice into a late send.
+        self.make_receiver().tick()
+        self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
 
     def test_interrupted_withhold_never_releases_a_resolution_note(self):
         self.config['alerts']['human_grace_seconds'] = 180
