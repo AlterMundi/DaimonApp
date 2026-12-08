@@ -405,7 +405,8 @@ async fn close_draft_span(
         return;
     }
     let thread = Some(key.thread_id).filter(|thread| *thread != 0);
-    let body = format!("⏳ {}", html_escape::encode_safe(shown));
+    // A partial excerpt, not a state: it stays true after the turn ends.
+    let body = format!("… {}", html_escape::encode_safe(shown));
     let message = crate::telegram::SendMessage {
         disable_notification: true,
         ..crate::telegram::SendMessage::html(key.chat_id, thread, body)
@@ -526,7 +527,9 @@ impl WorkerProgress {
                     }
                     pending = false;
                     let text = draft_visible(&updates.borrow_and_update()).to_owned();
-                    if text.trim().is_empty() {
+                    // The placeholder is never a draft: nothing would clear it,
+                    // and it would block the composer until it expires.
+                    if text.trim().is_empty() || text == DRAFT_PLACEHOLDER {
                         continue;
                     }
                     spans.begin(now);
@@ -596,6 +599,13 @@ impl WorkerProgress {
             ended: tokio_util::sync::CancellationToken::new(),
             finish: None,
         }
+    }
+
+    /// End drafting and wait, briefly, for a send already in flight.
+    async fn settle(mut self) {
+        self.ended.cancel();
+        let task = std::mem::replace(&mut self._task, tokio::spawn(async {}));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
     }
 
     /// A goal continuation began: no further drafts in this turn.
@@ -1897,6 +1907,10 @@ pub(in crate::app) async fn execute_worker(
             frame = Value::Null;
         }
         let outcome = frame["outcome"].take();
+        // No draft or progress message may land after the final reply.
+        if let Some(progress) = progress.take() {
+            progress.settle().await;
+        }
         anyhow::ensure!(
             frame["type"] == "outcome"
                 && (outcome["phase"] == "not_submitted"

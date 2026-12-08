@@ -2229,6 +2229,18 @@ mod rate_limit_tests {
     }
 
     #[test]
+    fn send_message_is_silent_only_when_asked() {
+        let loud = serde_json::to_value(SendMessage::html(42, None, "x".into())).unwrap();
+        assert!(loud.get("disable_notification").is_none());
+        let quiet = serde_json::to_value(SendMessage {
+            disable_notification: true,
+            ..SendMessage::html(42, None, "x".into())
+        })
+        .unwrap();
+        assert_eq!(quiet["disable_notification"], true);
+    }
+
+    #[test]
     fn stopped_message_generation_update_is_parsed_and_journaled() {
         let update = Update::from_poll(serde_json::json!({
             "update_id": 7,
