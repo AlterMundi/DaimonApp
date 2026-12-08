@@ -968,7 +968,11 @@ worker writes `default-<session ID>.json` beside `topics.json` (private, from
 the template, with the turn's workspace and session ID, `codeMode` and
 `workspaceLease` true unless the template sets them) and adds its key, so every
 later turn resumes the same native session in the same console. The template
-has every console profile field except `topicId` and usually `workspace`.
+has every console profile field except `topicId`; a template `workspace` is
+ignored. The console's workspace is always the one Gateway sent for the topic:
+a turn without a `workspace` (for example a restricted turn) selects nothing
+and stays on the SDK worker, so a new topic's console never falls back to the
+template's or the owner profile's shared directory.
 Its `forward` entry, if any, gets the topic's chat and thread from the Gateway
 topic folder name (`<title>--<chat>-<thread>`); a workspace outside a topic
 folder has no forwarder until the owner adds one.

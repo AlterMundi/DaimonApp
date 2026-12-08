@@ -612,6 +612,9 @@ resume_key = 'resumeNativeSessionId' if harness == 'antigravity' else 'resume'
 resume = first.get(resume_key)
 session = resume or first['sessionId']
 if harness == 'claude':
+    # Every Claude start names the directory the worker runs in.
+    with (MARK / 'claude-start-workspaces.jsonl').open('a') as starts:
+        starts.write(json.dumps(first.get('workspace')) + '\\n')
     owner_moved = first['text'] == 'Owner moved this topic to Claude.'
     # A topic created for Codex and moved by its owner runs the owner-configured worker.
     assert first.get('subscriptionRequired') is (None if owner_moved else True), first
@@ -1190,6 +1193,14 @@ timeout_seconds=5
                     (binding['conversation_id'],),
                 )[0][0] >= 5
                 print('PASS owner-configured Claude supersedes a Codex creation profile for direct human input')
+                # The created topic's worker ran every turn, including after its
+                # owner moved it to another harness profile, in its own folder.
+                starts = [json.loads(line) for line in
+                          (j.root / 'claude-start-workspaces.jsonl').read_text().splitlines()]
+                assert len(starts) >= 5 and set(starts) == {folder}, starts
+                assert pathlib.Path(folder).parent == j.root / 'conversation-folders'
+                assert j.row('SELECT cwd FROM sessions WHERE thread_id=77') == [(folder,)]
+                print('PASS every Claude start of the created topic ran in its own permanent folder')
                 return
             prompt = first_prompt + ' Hold the final for Telegram ingress projection.'
             if restart_resident:

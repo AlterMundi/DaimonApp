@@ -71,6 +71,28 @@ test('existing sessions, opted-out topics and owners without a template stay on 
   }
 });
 
+test('a turn without the topic workspace never writes a console profile in a shared folder', async () => {
+  // The owner profile's directory and a template workspace are shared
+  // folders. A new topic's console runs only in its own Gateway workspace.
+  const fx = await fixture({ ...template, workspace: '/srv/shared-checkout' });
+  try {
+    const { workspace: _, ...noWorkspace } = fx.start('99');
+    assert.equal(await defaultConsoleSelection(fx.owner, noWorkspace, fx.topics), undefined);
+    assert.equal(await defaultConsoleSelection(fx.owner, fx.start('99', { workspace: 'relative/dir' }), fx.topics),
+      undefined);
+    await assert.rejects(stat(fx.topics), { code: 'ENOENT' });
+    await assert.rejects(stat(join(fx.root, 'config', 'default-99.json')), { code: 'ENOENT' });
+    assert.throws(() => defaultConsoleProfile(template, { topicId: '99' }), /requires the topic workspace/);
+    // The next turn that names the workspace selects it, there and only there.
+    const path = await defaultConsoleSelection(fx.owner, fx.start('99'), fx.topics);
+    const profile = JSON.parse(await readFile(path, 'utf8'));
+    assert.equal(profile.workspace, fx.workspace);
+    assert.notEqual(profile.workspace, fx.owner.cwd);
+  } finally {
+    await rm(fx.root, { recursive: true, force: true });
+  }
+});
+
 test('a template can opt out of Code Mode or the lease, and concurrent topics keep both selections', async () => {
   const fx = await fixture({ ...template, codeMode: false, workspaceLease: false });
   try {

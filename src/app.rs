@@ -899,7 +899,15 @@ impl App {
         if let Some(created) = &message.forum_topic_created {
             let mut evidence = evidence;
             evidence["name_implicit"] = serde_json::json!(created.is_name_implicit == Some(true));
+            let fresh = self.shared.store.get_session(topic_key)?.is_none();
             self.ensure_session(topic_key, user.tg_user_id)?;
+            if fresh {
+                self.allocate_human_created_topic_workspace(
+                    topic_key,
+                    user.tg_user_id,
+                    &created.name,
+                );
+            }
             let named=self.shared.store.observe_topic(topic_key,Some(&created.name),Some(serde_json::json!({"color":created.icon_color,"custom_emoji_id":created.icon_custom_emoji_id})),Some("open"),evidence)?;
             if named && created.is_name_implicit != Some(true) {
                 self.shared
@@ -2781,6 +2789,37 @@ impl App {
             );
         }
         self.initialize_topic_session_with_folder(key, user_id, template, None, None)
+    }
+
+    /// A topic the paired human opened in the Telegram client gets its own
+    /// permanent folder under the managed root, like every Gateway creation
+    /// route, instead of the shared default directory.
+    fn allocate_human_created_topic_workspace(&self, key: SessionKey, human: i64, title: &str) {
+        let result = (|| -> Result<Option<PathBuf>> {
+            let managed = self
+                .shared
+                .config
+                .interaction
+                .as_ref()
+                .is_some_and(|profile| {
+                    profile.topic_workspace_root.is_some() && key.thread_id != profile.topic_id
+                });
+            if key.thread_id == 0 || !managed {
+                return Ok(None);
+            }
+            let Some(root) = self.managed_topic_workspace_root(key.chat_id, human)? else {
+                return Ok(None);
+            };
+            let folder = self.allocate_topic_workspace(&root, title, key, human)?;
+            self.shared
+                .store
+                .set_owned_session_cwd(key, human, &folder)?;
+            Ok(Some(folder))
+        })();
+        if let Err(error) = result {
+            tracing::warn!(chat = key.chat_id, topic = key.thread_id, %error,
+                "Human-created topic folder unavailable; topic keeps its default directory");
+        }
     }
 
     fn managed_topic_workspace_root(&self, chat: i64, human: i64) -> Result<Option<PathBuf>> {

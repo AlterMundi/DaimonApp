@@ -1901,7 +1901,11 @@ owned child from the confirmed title and stable chat and topic IDs. Its
 initial execution directory is inside that child. A fixed-directory portable
 worker cannot create an empty topic until it supports a directory selected
 per topic. A selected Claude console must match the topic directory supplied
-by Gateway before accepting input. The shared creation journal freezes the
+by Gateway before accepting input; a default console is selected only by a
+turn that carries that directory, never with a template or owner fallback.
+A topic the paired human opens in the Telegram client receives its own
+folder the same way when its creation event arrives. A provider fallback or
+an owner harness move keeps the topic's directory. The shared creation journal freezes the
 root before either external operation and reuses its confirmed topic ID on
 recovery. A direct Telegram command is retained by its original update ID. It
 binds the new topic without sending a model prompt. Use the owner creation

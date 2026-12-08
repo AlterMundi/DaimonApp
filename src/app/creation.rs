@@ -1229,8 +1229,20 @@ mod tests {
             managed_workspace_root(&cfg).unwrap(),
             root.path().canonicalize().unwrap()
         );
-        for harness in [Harness::Antigravity, Harness::Qwen, Harness::MiniMax] {
-            assert!(require_isolated_empty_profile(harness).is_err());
+        // Every fixed-directory worker is refused before any effect, so a new
+        // topic never runs in a worker profile's shared directory.
+        for harness in [
+            Harness::Antigravity,
+            Harness::Qwen,
+            Harness::MiniMax,
+            Harness::Goose,
+            Harness::Muse,
+        ] {
+            let error = require_isolated_empty_profile(harness).unwrap_err();
+            assert_eq!(
+                rejection(&error).unwrap()["code"],
+                "fixed_topic_workspace_unavailable"
+            );
         }
         for harness in [Harness::Claude, Harness::Codex] {
             assert!(require_isolated_empty_profile(harness).is_ok());
