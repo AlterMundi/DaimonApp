@@ -46,7 +46,7 @@ and MCP servers live there. Its transcripts stay in a private Claude
 configuration directory of the body. That directory holds no
 `.credentials.json` and is never shared with another being.
 
-### Seat proxy (design under qualification)
+### Seat proxy
 
 Seat credentials never leave the pool host. A seat proxy on the pool host
 serves each body over its own channel:
@@ -68,15 +68,23 @@ each request the proxy:
 Failover moves the pin at a turn boundary. The transcript is already local, so
 nothing is copied.
 
-Prove these on a disposable virtual machine before a living body depends on
-the proxy:
+The proxy, its isolation guarantees and the measured cache behaviour are in
+[claude-credential-pool.md](claude-credential-pool.md#seat-proxy-for-bodies-outside-the-pool-host).
+Seat assignment is sticky per native session: a new session or an exhausted
+seat is the only reason to change it, never a turn. Sharing seats never
+crosses sessions, conversations or memory between daimons. The isolation
+proof (two bodies on one seat) is repeated for every new proxy release.
+
+These were proven on disposable virtual machines before any living body
+depended on the proxy:
 
 - Claude Code accepts the proxy endpoint with a placeholder bearer and behaves
   as a subscriber (subscription type and rate-limit tier supplied by the lease);
 - rate-limit readings reach the proxy and the console's status line;
 - the prompt-cache cost of a custom endpoint is measured;
-- the Gateway worker and the console accept a proxied auth mode (today
-  `providerEnvironment` requires a `claude auth status` email);
+- the Gateway worker and the console accept the `seatProxy` profile
+  selection (fixture tests; a live Gateway turn in a guest is the remaining
+  proof);
 - one native session continues when the proxy switches seats.
 
 If the endpoint is refused, the fallback is a leased long-lived seat token.
@@ -204,6 +212,16 @@ Allowed owner-control verbs during the pass:
 
 Never send `stop` or a bare `all` (a global Stop), and never use
 `input submit` to manufacture a test.
+
+## Same behaviour as the reference body
+
+Every behaviour qualified on the reference body applies to every daimon by
+default. A per-daimon difference is an explicit option, named in the check
+with `--option KEY`. Save the reference body's report and run each body
+against it with `--reference`. The `reference_drift` check lists every
+comparable value that differs: release, worker flags, general harness,
+provider fallback, Observer model, language, identity selection, Claude Code
+version, model, effort and access mode.
 
 ## Verification
 

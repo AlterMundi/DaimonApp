@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 from pathlib import Path
 import sqlite3
 import sys
@@ -156,6 +157,48 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
         self.assertEqual(set(checks), {'teledaimon', 'console_profiles'})
         self.assertFalse(checks['teledaimon']['ok'])
         self.assertEqual(checks['console_profiles']['detail']['unreadable'], ['broken.json'])
+
+    def proxied(self):
+        body = self.root / 'body-claude'
+        body.mkdir(mode=0o700)
+        run = self.root / 'run'
+        run.mkdir(mode=0o700)
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(str(run / 'claude.sock'))
+        self.addCleanup(sock.close)
+        os.chmod(run / 'claude.sock', 0o600)
+        seat = {'socket': str(run / 'claude.sock'), 'subscriptionType': 'team'}
+        self.profile.write_text(json.dumps({'binary': str(self.claude), 'cliVersion': '2.1.325',
+                                            'seatProxy': seat, 'configurationDirectory': str(body)}))
+        (self.console / 'topic-1.json').write_text(json.dumps({'binary': '/c', 'seatProxy': seat,
+                                                               'configurationDirectory': str(body)}))
+        return body
+
+    def test_seat_proxied_body_is_isolated_and_names_no_account(self):
+        body = self.proxied()
+        code, checks = self.check()
+        self.assertEqual(code, 0, {k: v for k, v in checks.items() if not v['ok']})
+        self.assertTrue(checks['seat_isolation']['ok'])
+        self.assertNotIn('pool', checks)
+        (body / '.credentials.json').write_text('{}')
+        (self.console / 'other.json').write_text(json.dumps({'binary': '/c', 'accountPoolFile': str(self.pool)}))
+        code, checks = self.check()
+        self.assertTrue(checks['seat_isolation']['detail']['credential_in_directory'])
+        self.assertEqual(checks['console_profiles']['detail']['pinned_seat'], ['other.json'])
+
+    def test_reference_drift_lists_differences_except_explicit_options(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            f.main(['--config', str(self.config), '--console-dir', str(self.console), '--gateway-bin', str(self.binary),
+                    '--codex-home', str(self.root / 'none'), '--teledaimon-unit', 't'])
+        reference = json.loads(out.getvalue())
+        reference['fingerprint']['claude.model'] = 'sonnet'
+        reference['fingerprint']['telegram.human_request_language'] = 'en'
+        path = self.root / 'reference.json'
+        path.write_text(json.dumps(reference))
+        code, checks = self.check('--reference', str(path), '--option', 'telegram.human_request_language')
+        self.assertEqual(code, 1)
+        self.assertEqual(list(checks['reference_drift']['detail']['differs']), ['claude.model'])
 
     def test_wrong_release_or_claude_version_fail(self):
         self.binary.write_bytes(b'other')

@@ -27,6 +27,10 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
 - topics_on_claude      every topic resolves to Claude, except --keep topics
 - topic_folders         every topic has its own topic folder and workspace
 - linger                (with --service-user) systemd lingering, needed by resident consoles
+- seat_isolation        (seat-proxied body) own private Claude directory without credentials,
+                        private proxy socket, no account or pool named anywhere
+- reference_drift       (with --reference) every comparable value equals the reference body's
+                        report, except keys named with --option (explicit per-daimon options)
 - uncertain_inputs      info: uncertain inputs per topic; they are never replayed
 
 Exit 0 when no selected check failed, 1 otherwise, 2 on a usage error
@@ -78,6 +82,7 @@ def run(argv, timeout=20):
 class Report:
     def __init__(self):
         self.checks = []
+        self.fingerprint = {}
 
     def add(self, name, ok, detail=None, level='fail'):
         self.checks.append({'check': name, 'ok': bool(ok), 'level': 'info' if level == 'info' else 'fail',
@@ -105,6 +110,7 @@ def check_release(report, binary, expect_tag):
         return
     meta = json.loads(meta_path.read_text())
     ok = meta.get('sha256') == sha256(binary) and (expect_tag is None or meta.get('tag') == expect_tag)
+    report.fingerprint.update({'release.tag': meta.get('tag'), 'release.commit': meta.get('commit')})
     report.add('gateway_release', ok, {'tag': meta.get('tag'), 'commit': meta.get('commit'),
                                        'expected': expect_tag, 'sha256_matches': meta.get('sha256') == sha256(binary)})
 
@@ -142,6 +148,14 @@ def check_config(report, config, teledaimon_unit, system):
     flags = {flag: flag in command for flag in ('--topic-models-v1', '--session-selection-v1')}
     report.add('claude_worker', bool(command) and claude.get('interaction_direct') is True and all(flags.values()),
                {'configured': bool(command), 'interaction_direct': claude.get('interaction_direct') is True, **flags})
+    report.fingerprint.update({
+        'worker.flags': sorted(f for f in command if f.startswith('--') and f != '--profile'),
+        'interaction.general_harness': interaction.get('general_harness', 'codex'),
+        'interaction.provider_fallback': interaction.get('provider_fallback', {}).get('enabled', True),
+        'interaction.observer_model': interaction.get('observer_model'),
+        'telegram.human_request_language': telegram.get('human_request_language'),
+        'identity_prompt.claude_all_topics': config.get('identity_prompt', {}).get('claude_all_topics', False),
+    })
     fallback = interaction.get('provider_fallback', {})
     report.add('no_provider_fallback', fallback.get('enabled') is False,
                {'provider_fallback_enabled': fallback.get('enabled', True)})
@@ -160,6 +174,13 @@ def check_pool(report, profile_path, expect_claude, min_slots, verify_logins, ac
         report.add('owner_profile', False, 'Claude owner profile missing')
         return None
     profile = json.loads(Path(profile_path).read_text())
+    report.fingerprint.update({'claude.cliVersion': profile.get('cliVersion'), 'claude.model': profile.get('model'),
+                               'claude.effort': profile.get('effort'),
+                               'claude.access': 'seat_proxy' if profile.get('seatProxy') else
+                               'pool' if profile.get('accountPoolFile') else 'pinned'})
+    if profile.get('seatProxy'):
+        check_seat_isolation(report, profile, expect_claude)
+        return ('seat_proxy', profile)
     pool_path = profile.get('accountPoolFile')
     pool, pool_error = None, None
     if pool_path:
@@ -204,6 +225,36 @@ def check_pool(report, profile_path, expect_claude, min_slots, verify_logins, ac
     return pool_path
 
 
+def private_dir(path):
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return False
+    return Path(path).is_dir() and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def check_seat_isolation(report, profile, expect_claude):
+    """A seat-proxied body: its own private Claude directory, no credential, no account or pool."""
+    config = profile.get('configurationDirectory')
+    socket_path = (profile.get('seatProxy') or {}).get('socket')
+    try:
+        socket_ok = Path(socket_path).is_socket() and not Path(socket_path).stat().st_mode & 0o077
+    except (OSError, TypeError):
+        socket_ok = False
+    has_credential = bool(config) and (Path(config) / '.credentials.json').exists()
+    named = [k for k in ('subscriptionEmail', 'accountPoolFile', 'apiKeyFile') if k in profile]
+    code, out = run([profile['binary'], '--version']) if profile.get('binary') else (None, '')
+    version = out.split(' ')[0] if code == 0 and out else None
+    ok = (bool(config) and private_dir(config) and not has_credential and socket_ok and not named
+          and (expect_claude is None or (profile.get('cliVersion') == expect_claude and version == expect_claude)))
+    report.add('owner_profile', expect_claude is None or version == expect_claude,
+               {'access': 'seat_proxy', 'cliVersion': profile.get('cliVersion'), 'binary_version': version,
+                'expected': expect_claude})
+    report.add('seat_isolation', ok, {'private_directory': bool(config) and private_dir(config),
+                                      'credential_in_directory': has_credential, 'socket_private': socket_ok,
+                                      'names_account_or_pool': named})
+
+
 def check_consoles(report, console_dir, pool_path):
     pinned, other_pool, unreadable, total = [], [], [], 0
     for path in sorted(Path(console_dir).glob('*.json')) if Path(console_dir).is_dir() else []:
@@ -218,6 +269,13 @@ def check_consoles(report, console_dir, pool_path):
             unreadable.append(path.name)
             continue
         total += 1
+        if isinstance(pool_path, tuple):  # seat-proxied body: every console goes through the same proxy
+            owner = pool_path[1]
+            if (value.get('seatProxy') != owner.get('seatProxy') or 'subscriptionEmail' in value
+                    or 'accountPoolFile' in value
+                    or value.get('configurationDirectory') != owner.get('configurationDirectory')):
+                pinned.append(path.name)
+            continue
         if not value.get('accountPoolFile'):
             pinned.append(path.name)
         elif pool_path and str(Path(value['accountPoolFile']).resolve()) != pool_path:
@@ -267,6 +325,9 @@ def main(argv=None):
                         help='also run account-pool.py report --verify (reads login state only)')
     parser.add_argument('--service-user', help='check systemd lingering for this user')
     parser.add_argument('--only', help='comma-separated check names to keep in the result')
+    parser.add_argument('--reference', help="the reference body's saved report (its fingerprint is compared)")
+    parser.add_argument('--option', action='append', default=[],
+                        help='fingerprint key that is an explicit per-daimon option (repeatable)')
     args = parser.parse_args(argv)
     report = Report()
     try:
@@ -295,10 +356,19 @@ def main(argv=None):
     if args.service_user:
         code, out = run(['loginctl', 'show-user', args.service_user, '-p', 'Linger', '--value'])
         report.add('linger', code == 0 and out == 'yes', {'user': args.service_user, 'linger': out})
+    if args.reference:
+        def drift():
+            reference = json.loads(Path(args.reference).read_text()).get('fingerprint', {})
+            options = set(args.option)
+            differing = {key: {'reference': reference.get(key), 'body': report.fingerprint.get(key)}
+                         for key in sorted(set(reference) | set(report.fingerprint))
+                         if key not in options and reference.get(key) != report.fingerprint.get(key)}
+            report.add('reference_drift', not differing, {'differs': differing, 'options': sorted(options)})
+        guarded('reference_drift', drift)
     if args.only:
         wanted = {name.strip() for name in args.only.split(',') if name.strip()}
         report.checks = [c for c in report.checks if c['check'] in wanted]
-    result = {'schema': SCHEMA, 'ok': report.ok, 'checks': report.checks}
+    result = {'schema': SCHEMA, 'ok': report.ok, 'checks': report.checks, 'fingerprint': report.fingerprint}
     json.dump(result, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write('\n')
     return 0 if report.ok else 1
