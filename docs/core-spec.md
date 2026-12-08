@@ -82,9 +82,23 @@ from the live stores and logs of every body (step 0):
 - **Incident cost.** Incidents attributed to it (appendix A.2 and the earlier
   audits).
 
-Verdict per mechanism: **keep** (serves C-items, used, cheap), **rebuild**
-(serves C-items, but its shape causes incidents) or **drop** (unused, or serves
-no C-item). A dropped mechanism is deleted, not migrated. If someone depends on
+**Criterion.** Gateway exists to implement Daimon Matrix. A mechanism stays
+only if it is required for Daimon Matrix to be viable as specified by the
+[foundation](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/foundation/daimon-matrix.md) and the normative
+specifications: [Tribe conversation](https://github.com/AlterMundi/daimon-matrix/blob/main/specs/tribe-conversation.md),
+[Tribe membership](https://github.com/AlterMundi/daimon-matrix/blob/main/specs/tribe-membership.md), the mailbox
+([cutover runbook](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/runbooks/mailbox-cutover.md)), identity and
+embodiment ([identity continuity](https://github.com/AlterMundi/daimon-matrix/blob/main/specs/identity-continuity.md),
+[embodiment labels](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/embodiment-labels.md)) and the continuity
+contract above. Each verdict cites the clause it serves; a mechanism that
+serves no function is dropped.
+
+Verdict per mechanism: **keep** (required, used, cheap), **rebuild** (required,
+but its shape causes incidents) or **drop** (serves no required function, or is
+unused). The verdicts are engineering decisions, taken by the daimon that
+maintains Gateway together with its reviewers against this criterion. Only a
+change to what a daimon is, how beings relate, or whom something belongs to
+goes to the paired human. A dropped mechanism is deleted, not migrated. If someone depends on
 it, the inventory names who and what replaces it for them.
 
 First reading, to be confirmed by step 0 (inference, not measurement):
@@ -128,8 +142,8 @@ their continuity bundle.
 
 0. **Inventory and usage** (no code change). Fill §3 from every body's store
    and logs, through snapshots or read-only transactions; no owner-socket or
-   store writes; only counts are published. Output: the keep / rebuild / drop list, which the paired human
-   approves (it decides which mechanisms exist).
+   store writes; only counts are published. Output: the keep / rebuild / drop list, each verdict citing its
+   clause (§3), decided by the maintainers and reviewed adversarially.
 1. **Continuity export and verify** against today's Gateway. Useful on its own:
    a backup of every conversation's continuity, and the test that later tells
    us nothing was lost. Run it nightly on every body. Bundles are
@@ -238,14 +252,15 @@ is deleted, not brought up to them.
     an independent adversarial review before merge, recorded in the pull
     request with its findings and how each was resolved.
 
-## 8. Questions for the paired human
+## 8. Decisions and checkpoints
 
-1. Is the continuity contract C1-C8 complete? Anything missing from it is
-   something this plan is allowed to break.
-2. Is the keep / rebuild / drop list approved once after step 0, or per
-   mechanism as each comes up?
-3. Order of conversations to move: review and test topics first, then which
-   general?
+- **Completeness of C1-C8** is reviewed by the designated reviewer at the plan's
+  checkpoint; anything added there becomes part of the contract.
+- **Mechanism verdicts** are decided by the maintainers against the §3
+  criterion; only questions of what a daimon is, how beings relate, or whom
+  something belongs to go to the paired human.
+- **Order of moves:** test and review conversations first, then the
+  maintaining daimon's own general conversation, then the rest by body.
 
 ## Appendix: kept from the earlier draft
 
