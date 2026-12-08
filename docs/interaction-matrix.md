@@ -653,14 +653,32 @@ participant is enabled by default, and technical arrivals never admit inference.
 
 ## Retained conversation requests and returns
 
-Add `matrix_targets` under the existing `[interaction]` profile only for explicitly
-selected recipients. Each entry has a distinct `name` and a `destination` tagged
-`kind = "being"` with `being_ref`, or `kind = "body"` with both `being_ref` and
-`embodiment_id`. These are signed identity references, not labels resolved through
-an archived pair lane. An empty list preserves ordinary local-only operation.
+Matrix destinations are the being's live signed tribe membership, never a
+configured list. With `matrix_transport` configured, the Gateway runs the same
+owner host command with `--members`: `scripts/matrix_operator.py` reads, read-only,
+the steward-signed admissions and removals this host's mailbox has adopted
+(`specs/tribe-membership.md` in daimon-matrix) from the store of its current
+published v4 application, verifies every steward signature again and answers
+`daimon-gateway.matrix-members/v1`: each active member's `being_ref` and signed home
+mailbox address (`being@host`). The being itself is excluded. A member's label is
+the local part of that address, or the whole address when two members share it;
+no display name is configured or hard-coded. A send resolves the members again
+at send time, so a removed member is no longer selectable; capabilities and
+labels reuse a live answer for at most five seconds. When the source is
+unavailable, capabilities report `matrix_targets_unavailable` and
+`matrix_request` refuses: there is no stale or configured fallback. An answer
+above 256 members is refused rather than truncated. A host that has not been
+rebuilt to the v4 mailbox application has no live source and therefore no
+selectable Matrix destination.
+
+The retired `[interaction].matrix_targets` key is still accepted so existing
+configurations load, but it is ignored; the Gateway logs this once at startup.
+Remove it from deployed configurations.
 
 The integrator's `matrix_request` operation accepts one retained `input_ref`, a
-configured `selector`, and a `new`, `amends` or `context` relation. It cannot supply
+`selector` naming one current member by label, `being@host` address or
+`being_ref` (a bare label that also names a local topic must use the address),
+and a `new`, `amends` or `context` relation. It cannot supply
 replacement text. Selection atomically freezes the original, recipient, entry
 generation, admission epoch and up to four explicitly selected same-entry,
 same-recipient parent originals. Parent text and authorship remain separate from

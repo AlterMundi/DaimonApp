@@ -97,17 +97,24 @@ def qualify(binary, *, funded=False):
         j.prepare()
         j.stop()
         target = sdk.target
-        configured = (
-            'matrix_targets=[{name="SelectedPeer",destination={kind="body",being_ref='
-            + json.dumps(target["being_ref"])
-            + ",embodiment_id="
-            + json.dumps(target["embodiment_id"])
-            + "}}]"
-        )
+        # Destinations are the live adopted tribe membership the owner host
+        # reports with --members, never a configured list.
+        members = {
+            "schema": "daimon-gateway.matrix-members/v1",
+            "tribe_ref": "tribe:fixture",
+            "members": [
+                {"being_ref": source_author["being_ref"], "home": "source@host.example"},
+                {"being_ref": target["being_ref"], "home": "selectedpeer@peer.example"},
+            ],
+        }
+        configured = ""
         command = j.root / "configured-matrix-host.py"
         command.write_text(
             "import sys,urllib.request\n"
             + "raw=sys.stdin.buffer.read(65537)\n"
+            + "if sys.argv[-1]=='--members': print("
+            + repr(json.dumps(members))
+            + "); raise SystemExit(0)\n"
             + "request=urllib.request.Request("
             + repr("http://127.0.0.1:" + str(host.server_port))
             + ",data=raw,headers={'content-type':'application/json'})\n"
@@ -121,7 +128,7 @@ def qualify(binary, *, funded=False):
             + json.dumps(source_author["embodiment_id"])
             + "}"
         )
-        configured += '\nmatrix_inbox_channel="tribe"'
+        configured += 'matrix_inbox_channel="tribe"'
         configured += (
             "\nmatrix_transport={command="
             + argv
@@ -281,7 +288,7 @@ def qualify(binary, *, funded=False):
         assert j.row("SELECT count(*) FROM interaction_matrix_results") == [(1,)]
         page = b.get("/api/interaction?matrix=0")
         source = next(v for v in page["items"] if v["kind"] == "matrix_result")
-        assert source["label"] == "#SelectedPeer" and source["completed"] is None
+        assert source["label"] == "#selectedpeer" and source["completed"] is None
         part = b.get(
             "/api/interaction/part?source="
             + source["id"]

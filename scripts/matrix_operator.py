@@ -9,6 +9,7 @@ pipe session over the existing signed work/journal; it never starts a model or
 selects funding values. The controller owns execution and its resource contract.
 --we-origin submits one retained original to a configured same-being recipient.
 --we-read and --we-return address one selected original in a same-being thread.
+--members reads this host's adopted signed tribe membership; it never sends.
 """
 
 import argparse
@@ -40,6 +41,14 @@ MESSAGING_METHODS = frozenset(
 WE_SEND_METHODS = frozenset({"we.converse"})
 WE_OBSERVATION_METHODS = frozenset({"runtime.status", "we.conversation.page"})
 WE_RETURN_TTL_MS = 30_000
+MEMBERS_SCHEMA = "daimon-gateway.matrix-members/v1"
+MAX_MEMBERS = 256
+MAX_MEMBERSHIP_RECORDS = 4096
+POLICY_SCHEMA = "dm.tribe.admission-policy/v1"
+ADMISSION_SCHEMA = "dm.tribe.admission/v1"
+REMOVAL_SCHEMA = "dm.tribe.removal/v1"
+MEMBER_BEING = re.compile(r"dm:being:v1:[A-Za-z0-9_-]{43}")
+MEMBER_HOME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9.-]{0,252}")
 
 
 def host_timeout():
@@ -228,6 +237,132 @@ def body_status(value, client, *, timeout=10):
             "incarnation_id": origin["incarnation_id"],
         },
     }
+
+
+def verified_members(records, *, steward, tribe_ref):
+    """Active members of one tribe from adopted records (specs/tribe-membership.md).
+
+    `steward` is the pinned steward key (`kid`, `verify(schema, body, entry)`).
+    Every steward signature is verified again here; a co-signature was verified
+    by this host's mailbox when it adopted the record, as on its own restart.
+    A member is an admission without a removal; its signed home mailbox address
+    is the only label returned. Any invalid record refuses the whole answer.
+    """
+    if not isinstance(records, list) or len(records) > MAX_MEMBERSHIP_RECORDS:
+        raise MatrixExecutionError("Bounded adopted membership required")
+    policy = False
+    admissions = {}
+    removals = {}
+    for record in records:
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"record", "signatures"}
+            or not isinstance(record["signatures"], dict)
+            or not isinstance(record["record"], dict)
+        ):
+            raise MatrixExecutionError("Adopted membership record invalid")
+        body = record["record"]
+        if body.get("tribe_ref") != tribe_ref:
+            continue
+        schema = body.get("schema")
+        signature = record["signatures"].get("steward")
+        if (
+            schema not in (POLICY_SCHEMA, ADMISSION_SCHEMA, REMOVAL_SCHEMA)
+            or not isinstance(signature, dict)
+            or signature.get("kid") != steward.kid
+            or not steward.verify(schema, body, signature)
+        ):
+            raise MatrixExecutionError("Adopted membership record failed steward verification")
+        if schema == POLICY_SCHEMA:
+            if body.get("steward_kid") != steward.kid:
+                raise MatrixExecutionError("Adopted membership record failed steward verification")
+            policy = True
+            continue
+        being = body.get("being_ref")
+        admission = body.get("admission_id")
+        if not isinstance(being, str) or not MEMBER_BEING.fullmatch(being) or not isinstance(admission, str):
+            raise MatrixExecutionError("Adopted membership record invalid")
+        if schema == ADMISSION_SCHEMA:
+            home = body.get("home")
+            if not isinstance(home, str) or not MEMBER_HOME.fullmatch(home):
+                raise MatrixExecutionError("Adopted membership record invalid")
+            admissions[admission] = (being, home)
+        else:
+            removals[admission] = being
+    if not policy:
+        raise MatrixExecutionError("Adopted tribe admission policy unavailable")
+    active = {}
+    for admission, (being, home) in admissions.items():
+        if admission in removals:
+            if removals[admission] != being:
+                raise MatrixExecutionError("Adopted membership record invalid")
+            continue
+        if being in active:
+            raise MatrixExecutionError("Duplicate active admission")
+        active[being] = home
+    if any(admission not in admissions for admission in removals):
+        raise MatrixExecutionError("Adopted removal without its admission")
+    if len(active) > MAX_MEMBERS:
+        raise MatrixExecutionError("Adopted membership exceeds bound")
+    return {
+        "schema": MEMBERS_SCHEMA,
+        "tribe_ref": tribe_ref,
+        "members": [{"being_ref": being, "home": home} for being, home in sorted(active.items())],
+    }
+
+
+def adopted_members(value, binding_path):
+    """This host's adopted tribe membership, read-only, from its current application.
+
+    The owner binding names the receiving application root. Its signed
+    publication selects the current application, which pins the tribe and the
+    steward key; the mailbox's membership store holds the adopted records.
+    Nothing is written, sent or cached.
+    """
+    import sqlite3
+    from contextlib import closing
+    from urllib.parse import quote
+
+    from daimon_matrix.messaging_config import config_digest, protected_read, read_document
+    from daimon_matrix.tribe_membership import steward_key
+
+    source = closed(value["source"], ("being_ref", "embodiment_id"))
+    binding = strict_json(protected_read(binding_path))
+    messaging = binding.get("messaging") if isinstance(binding, dict) else None
+    if not isinstance(messaging, dict) or binding.get("source") != source:
+        raise MatrixExecutionError("Owner binding differs from selected source")
+    client_config = messaging.get("client_config")
+    if not isinstance(client_config, str) or not Path(client_config).is_absolute():
+        raise MatrixExecutionError("Owner-local absolute SDK reference required")
+    root = Path(client_config).parent
+    publication = read_document(root / "publication.json")
+    body = publication.get("body") if isinstance(publication, dict) else None
+    generation = body.get("generation") if isinstance(body, dict) else None
+    if not isinstance(generation, str) or not (
+        generation == "." or re.fullmatch(r"generation-[0-9a-f]{32}", generation)
+    ):
+        raise MatrixExecutionError("Adopted tribe membership unavailable on this host")
+    application = read_document((root if generation == "." else root / generation) / "application.json")
+    store = application.get("membership", {}).get("store") if isinstance(application, dict) else None
+    if (
+        config_digest(application) != body.get("application_sha256")
+        or application.get("schema") != "dm.messaging.application/v4"
+        or not isinstance(store, str)
+        or Path(store).name != store
+        or store.startswith(".")
+    ):
+        raise MatrixExecutionError("Adopted tribe membership unavailable on this host")
+    uri = "file:" + quote(str(root / store)) + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+        rows = connection.execute(
+            "SELECT raw FROM membership_record ORDER BY seq LIMIT ?",
+            (MAX_MEMBERSHIP_RECORDS + 1,),
+        ).fetchall()
+    return verified_members(
+        [json.loads(raw) for (raw,) in rows],
+        steward=steward_key(application["membership"]["steward"]),
+        tribe_ref=application["tribe"]["tribe_ref"],
+    )
 
 
 def we_original(original, local_body, client):
@@ -912,6 +1047,7 @@ def receiving_command(
     we_baseline_only=False,
     we_origin_recipient=None,
     funding_binding=None,
+    members_only=False,
 ):
     """Bootstrap this host module in the existing receiving owner's SDK context.
 
@@ -921,7 +1057,7 @@ def receiving_command(
     """
     modes = (receive_only, inbox_only, respond_only, response_status_only,
              native_owner_only, body_status_only, we_read_only, we_return_only, we_baseline_only,
-             we_origin_recipient is not None)
+             we_origin_recipient is not None, members_only)
     if sum(modes) > 1:
         raise MatrixExecutionError("Select one host mode")
     with connection.open("rb") as stream:
@@ -990,7 +1126,7 @@ def receiving_command(
         next((flag for active, flag in zip(
             modes, ("--receive", "--inbox", "--respond", "--response-status",
                     "--native-owner", "--body-status", "--we-read", "--we-return",
-                    "--we-baseline", ""),
+                    "--we-baseline", "", "--members"),
         ) if active), ""),
     ] + (["--funding-binding", str(funding_binding)] if native_owner_only else []) + (
         ["--we-origin", we_origin_recipient] if we_origin_recipient is not None else []
@@ -1047,6 +1183,8 @@ def main(*, clock=time.time, monotonic=time.monotonic):
                        help="Submit one retained original to the configured recipient")
     modes.add_argument("--we-baseline", action="store_true",
                        help="Pin the current observation frontier without reading past messages")
+    modes.add_argument("--members", action="store_true",
+                       help="Read this host's adopted signed tribe membership; never send")
     args = parser.parse_args()
     if args.native_connection is not None:
         command = receiving_command(
@@ -1061,6 +1199,7 @@ def main(*, clock=time.time, monotonic=time.monotonic):
             we_baseline_only=args.we_baseline,
             we_origin_recipient=args.we_origin,
             funding_binding=args.funding_binding,
+            members_only=args.members,
         )
         os.execv(command[0], command)
     if args.native_owner:
@@ -1073,6 +1212,12 @@ def main(*, clock=time.time, monotonic=time.monotonic):
     raw = sys.stdin.buffer.read(65537)
     if len(raw) > 65536:
         raise MatrixExecutionError("Bounded controller status required")
+    if args.members:
+        value = closed(strict_json(raw), ("source",))
+        # The selected owner binding is checked as for every other mode.
+        configured_client(args.binding, value["source"], required_methods=())
+        write_host_outcome(adopted_members(value, args.binding))
+        return
     if args.we_baseline:
         value = closed(strict_json(raw), ("source", "thread_id"))
         client = configured_client(args.binding, value["source"], same_being=True)

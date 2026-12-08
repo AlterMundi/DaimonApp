@@ -6,6 +6,7 @@ Only synthetic keys, loopback transport and synthetic approval are used.
 
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -2593,6 +2594,157 @@ class TaskRelationTests(unittest.TestCase):
             {"schema", "question", "input_ref", "scope", "destination", "parent"},
         )
         self.assertEqual(task, canonical(value))
+
+
+class FakeSteward:
+    """Signature checks without the SDK: a signature is valid when it names its body."""
+
+    kid = "steward:fixture"
+
+    def verify(self, schema, body, entry):
+        return entry.get("signature") == schema + ":" + body.get("tribe_ref", "")
+
+
+class AdoptedMembersTests(unittest.TestCase):
+    """The --members answer is the live adopted membership, never a configured list."""
+
+    tribe = "tribe:fixture"
+
+    def being(self, c):
+        return "dm:being:v1:" + c * 43
+
+    def signed(self, body, signature=None):
+        schema = body["schema"]
+        return {
+            "record": {"tribe_ref": self.tribe, **body},
+            "signatures": {"steward": {
+                "kid": FakeSteward.kid,
+                "signature": signature or schema + ":" + self.tribe,
+            }},
+        }
+
+    def policy(self):
+        return self.signed({"schema": "dm.tribe.admission-policy/v1", "steward_kid": FakeSteward.kid})
+
+    def admission(self, admission_id, being, home):
+        return self.signed({"schema": "dm.tribe.admission/v1", "admission_id": admission_id,
+                            "being_ref": being, "home": home})
+
+    def removal(self, admission_id, being):
+        return self.signed({"schema": "dm.tribe.removal/v1", "admission_id": admission_id,
+                            "being_ref": being})
+
+    def members(self, records):
+        from matrix_operator import verified_members
+
+        return verified_members(records, steward=FakeSteward(), tribe_ref=self.tribe)
+
+    def test_active_admissions_are_listed_and_removed_members_are_not(self):
+        records = [
+            self.policy(),
+            self.admission("a-1", self.being("B"), "peer@host-b.example"),
+            self.admission("a-2", self.being("C"), "leaving@host-c.example"),
+            self.removal("a-2", self.being("C")),
+            # Another tribe's records are not this tribe's members.
+            {**self.admission("a-3", self.being("D"), "other@host-d.example"),
+             "record": {**self.admission("a-3", self.being("D"), "other@host-d.example")["record"],
+                        "tribe_ref": "tribe:other"}},
+        ]
+        self.assertEqual(self.members(records), {
+            "schema": "daimon-gateway.matrix-members/v1",
+            "tribe_ref": self.tribe,
+            "members": [{"being_ref": self.being("B"), "home": "peer@host-b.example"}],
+        })
+
+    def test_invalid_or_incomplete_membership_refuses_the_whole_answer(self):
+        admitted = self.admission("a-1", self.being("B"), "peer@host-b.example")
+        forged = self.signed(admitted["record"], signature="forged")
+        for case in (
+            [admitted],  # no adopted policy
+            [self.policy(), forged],
+            [self.policy(), admitted, self.removal("a-9", self.being("B"))],
+            [self.policy(), admitted, self.removal("a-1", self.being("C"))],
+            [self.policy(), self.admission("a-1", self.being("B"), "Not An Address")],
+            [self.policy(), admitted, self.admission("a-2", self.being("B"), "peer@host-b.example")],
+            "not a list",
+        ):
+            with self.assertRaises(MatrixExecutionError):
+                self.members(case)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("daimon_matrix.tribe_membership") is not None,
+        "the selected SDK predates tribe membership v2",
+    )
+    def test_reads_the_adopted_store_of_the_current_application_read_only(self):
+        import sqlite3
+        import tempfile
+
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from daimon_core.canonical import b64url, canonical_bytes
+        from daimon_matrix import tribe_membership as tm
+        from daimon_matrix.messaging_config import config_digest
+        from matrix_operator import adopted_members
+
+        key = Ed25519PrivateKey.generate()
+        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        source = {"being_ref": self.being("A"), "embodiment_id": "embodiment:source"}
+        policy = tm.sign_policy(tribe_ref=self.tribe, steward=key.sign, steward_public=public,
+                                issued_at_ms=1)
+        stay = tm.sign_admission(tribe_ref=self.tribe, being_ref=self.being("B"),
+                                 authority_manifest_hash="a" * 64, home="peer@host-b.example",
+                                 endpoint=None, steward=key.sign, steward_public=public, issued_at_ms=2)
+        leave = tm.sign_admission(tribe_ref=self.tribe, being_ref=self.being("C"),
+                                  authority_manifest_hash="b" * 64, home="gone@host-c.example",
+                                  endpoint=None, steward=key.sign, steward_public=public, issued_at_ms=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "application"
+            generation = "generation-" + "1" * 32
+            root.mkdir(mode=0o700)
+            (root / generation).mkdir(mode=0o700)
+
+            def protected(path, value):
+                path.write_bytes(canonical_bytes(value))
+                path.chmod(0o600)
+
+            application = {
+                "schema": "dm.messaging.application/v4",
+                "tribe": {"channel_id": "tribe", "tribe_ref": self.tribe},
+                "membership": {"steward": str(b64url(public)), "store": "membership.sqlite",
+                               "policies": [policy], "records": []},
+            }
+            protected(root / generation / "application.json", application)
+            protected(root / "publication.json", {"binding": {}, "body": {
+                "schema": "dm.messaging.publication/v1", "generation": generation,
+                "application_sha256": config_digest(application), "predecessor_sha256": None}})
+            binding = Path(tmp) / "binding.json"
+            protected(binding, {"schema": "telecodex.matrix-host-binding/v1", "source": source,
+                                "messaging": {"client_config": str(root / "client.json")},
+                                "observation": {}})
+            registry = tm.MembershipRegistry(root / "membership.sqlite", steward=public, pinned=[policy])
+            self.assertEqual(registry.adopt_all([stay, leave])[1], [])
+            selected = {"source": source}
+            self.assertEqual(
+                [row["home"] for row in adopted_members(selected, binding)["members"]],
+                ["peer@host-b.example", "gone@host-c.example"],
+            )
+            # A removal adopted by the mailbox is visible on the next read.
+            registry.adopt(tm.sign_removal(tribe_ref=self.tribe, admission_id=leave["record"]["admission_id"],
+                                           being_ref=self.being("C"), signer=key.sign,
+                                           signer_public=public, issued_at_ms=4))
+            registry.close()
+            before = (root / "membership.sqlite").read_bytes()
+            self.assertEqual(
+                [row["home"] for row in adopted_members(selected, binding)["members"]],
+                ["peer@host-b.example"],
+            )
+            self.assertEqual((root / "membership.sqlite").read_bytes(), before)
+            with self.assertRaises(MatrixExecutionError):
+                adopted_members({"source": {**source, "embodiment_id": "embodiment:other"}}, binding)
+            # A host without a current rebuilt application has no live source.
+            (root / "publication.json").unlink()
+            with self.assertRaises(Exception):
+                adopted_members(selected, binding)
 
 
 if __name__ == "__main__":
