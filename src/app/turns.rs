@@ -1919,8 +1919,17 @@ pub(super) fn finish_turn_cleanup<T>(
     result
 }
 
-/// The visible line of a turn that did not finish: a known cause in plain
-/// words, never the raw error chain (which stays in the log).
+fn bounded(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    match text.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// The visible line of a turn that did not finish: a known cause (usage
+/// limit, timeout) in plain words instead of the provider's raw error; any
+/// other error keeps its bounded text, which may be the explanation itself.
 pub(super) fn public_turn_failure(status: &str, error: &anyhow::Error, spanish: bool) -> String {
     let raw = format!("{error:#}").to_lowercase();
     let limit = ["usage limit", "rate limit", "quota", "credits"]
@@ -1934,10 +1943,12 @@ pub(super) fn public_turn_failure(status: &str, error: &anyhow::Error, spanish: 
             "No pude terminar este turno: se agotó el límite de uso de la cuenta.".into()
         }
         (_, true) if timeout => "No pude terminar este turno: tardó demasiado.".into(),
-        (_, true) => "No pude terminar este turno por un error interno.".into(),
+        // An unrecognized error may be the actionable explanation itself
+        // (an unsupported native question, say): keep it, bounded.
+        (_, true) => format!("No pude terminar este turno: {}", bounded(error)),
         (_, false) if limit => format!("Turn {status}: the account's usage limit was reached."),
         (_, false) if timeout => format!("Turn {status}: it took too long."),
-        (_, false) => format!("Turn {status}: internal error."),
+        (_, false) => format!("Turn {status}: {}", bounded(error)),
     }
 }
 
