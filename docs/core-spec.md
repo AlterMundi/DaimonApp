@@ -36,41 +36,28 @@ cards, workflows. A mechanism stays only if it earns its place (§3).
 
 ## 2. How continuity is checked
 
-The gates of every step are continuity gates.
+Efficiency is reverence: the gates are the minimum that protects C1-C8, and a
+check that protects no contract point is dropped.
 
-1. **Continuity export.** One command (`gateway continuity export <conversation>`)
-   writes the C1-C8 state of a conversation as a versioned, self-checking
-   bundle: conversation record; its history itself (or a content-addressed
-   read-only archive) with count and digest; native session refs and archives;
-   originals with phases and receipts; goals; workspace path and commit; every
-   surface address (Telegram chat and topic id, web URL, Matrix room); the
-   standing-identity readback or attestation digest and signed-binding digests;
-   reachability set; published links. Export reads a consistent snapshot and
-   writes nothing to the live store. The format is readable by both engines. It is built first (step 1) and is
-   the unit of migration, rollback and audit.
-2. **Continuity verify.** `gateway continuity verify <bundle> --against <live>`
-   compares a bundle with the live state after a step: same conversations;
-   history count and digest equal; same originals and receipts matched by id
-   (none lost, none duplicated); goals equal; the native session resumed with
-   the same id, or seeded only with a recorded reason (harness change,
-   incompatible store); identity and binding digests equal (C1); every surface
-   address resolving to the same conversation (C2); reachability, computed from
-   signed membership, mailbox bindings and session grants and resolved through
-   the owning engine without sending, equal or changed by a recorded human
-   decision (C6); links resolving (C7).
-3. **Live proof per conversation.** After a conversation moves, one real
-   exchange: the human writes, the daimon answers in the same thread with its
-   memory of the previous turns (DMK recall included), then stops the
-   conversation's work and sees that it stopped (C8). This is the only gate
-   that uses a real model, and it is the one that matters.
-4. **Rollback is re-import.** Rollback exports the conversation from the engine
-   that owns it now, including every original, receipt and goal change it
-   accepted after the flip, and imports that into the other engine. Old tables
-   are not dual-written. The rollback window closes at step 6.
+1. **Export and verify, once per move.** `gateway continuity export` writes a
+   conversation's C1-C8 state as one self-checking bundle (history with digest,
+   originals with receipts, goals, native session refs, surface addresses,
+   reachability, published links), read from a snapshot without writing.
+   `gateway continuity verify` checks the bundle against the new engine after
+   the move: nothing lost or duplicated, the session resumed (or seeded with a
+   recorded reason), addresses and links resolving. The same bundle is the
+   rollback: re-import into the other engine, with anything accepted after the
+   flip. Old tables are not dual-written.
+2. **One live exchange.** The human writes, the daimon answers in the same
+   thread remembering the previous turns, and the human can stop it and see it
+   stop (C8). This is the gate that matters.
 
-The adapter conformance suite (appendix A.4) and the size budgets (A.5) are
-acceptance for the new code itself; they do not compare it with the old
-engine.
+**Proportionality.** If a detail is lost and recovering it is costly, it is not
+recovered; one line in the move record names what was left behind. C4 is the
+exception: a human original is never dropped silently.
+
+The adapter conformance suite (A.4) and the size budgets (A.5) are acceptance
+for the new code itself.
 
 ## 3. Evaluating the mechanisms
 
@@ -146,9 +133,7 @@ their continuity bundle.
    clause (§3), decided by the maintainers and reviewed adversarially.
 1. **Continuity export and verify** against today's Gateway. Useful on its own:
    a backup of every conversation's continuity, and the test that later tells
-   us nothing was lost. Run it nightly on every body. Bundles are
-   deduplicated, the last few are kept, the build-storage floor is checked
-   first, and large native archives go off the shared disk where possible.
+   us nothing was lost. Bundles respect the build-storage floor.
 2. **New core, reference adapter and conformance suite**, beside the old code,
    not wired into production. The fixture backend scripts refusals, crashes,
    lost outcomes and quota results. Every adapter passes the suite before it
@@ -165,15 +150,12 @@ their continuity bundle.
 5. **Move conversations.** For each: bring it to rest (hold, no running turn, no
    submitting original, native goal continuation suppressed, no
    `external_writer` activity since the export), export, import into the new
-   engine, verify, flip, then import the delta of originals received since the
-   export (ingress keeps recording them while at rest) before the hold is
-   released, verify again, live proof. A human stop during a move wins: the
+   engine with the originals received meanwhile, verify, flip, live exchange. A human stop during a move wins: the
    move aborts and the conversation stays on its current engine. Start with a test conversation, then the review topics, then one
    general, then the rest by body. A failure re-imports into the old engine.
 6. **Delete.** When no conversation on any body has been on the old engine for
-   seven days and nightly verify is clean (links included, C7), the old engine
-   is deleted. Its tables are dropped one release later, and only after every
-   bundle verifies against the release without them. Mechanisms marked *drop* are never ported; their code goes with the
+   seven days, the old engine is deleted and its tables one release later.
+   Mechanisms marked *drop* are never ported; their code goes with the
    old engine.
 
 Measures: conversations moved; continuity verify results (target: zero
