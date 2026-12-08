@@ -181,6 +181,14 @@ admission can still be settling) is retried with a fresh binding every two
 seconds until `timeout_seconds`. The receipt keeps `submit_refusals` and the
 Gateway's own refusal text (`last_refusal`, the JSON error the control command
 prints on stdout).
+While Claude serves the general conversation, or stands in for an exhausted
+Codex, the Gateway sends every original to the general's Claude route, which
+only the paired human reaches. The canary's original (client surface
+`deploy-canary` with an explicit `#<target>` selector) keeps the ordinary
+selector route instead. Before that, on 2026-12-08, every canary was refused
+with "Claude requires the paired Interaction actor" while Codex was exhausted,
+including against the serving release. A release from before this change still
+refuses the canary in that state.
 
 A route that costs no quota: give one Interaction target its own harness slot
 that the host does not use for real work and point that slot at the release's

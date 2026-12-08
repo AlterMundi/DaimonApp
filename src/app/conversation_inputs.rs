@@ -2021,19 +2021,29 @@ mod tests {
 
     #[test]
     fn the_deploy_canary_probe_keeps_the_selector_route_in_a_claude_general() {
-        let canary: ClientSurface = serde_json::from_str(r#"{"surface":"deploy-canary"}"#).unwrap();
-        let web: ClientSurface = serde_json::from_str(r#"{"surface":"daimonapp-web"}"#).unwrap();
-        // The canary's explicit #target probe is not the human: ordinary route.
-        assert!(!takes_general_claude_route(false, true, "#Canary canary-1", Some(canary)));
-        assert!(!takes_general_claude_route(false, true, "/self#Canary canary-1", Some(canary)));
-        // Everything else still goes to Claude in a Claude-served general.
-        assert!(takes_general_claude_route(false, true, "canary-1", Some(canary)));
-        assert!(takes_general_claude_route(false, true, "#Canary canary-1", Some(web)));
-        assert!(takes_general_claude_route(false, true, "#Canary canary-1", None));
-        assert!(takes_general_claude_route(true, false, "#Canary canary-1", Some(canary)));
-        // A Codex-served general is unchanged.
-        assert!(!takes_general_claude_route(false, false, "#Canary canary-1", Some(canary)));
-        assert!(!takes_general_claude_route(false, false, "hello", None));
+        let canary = serde_json::from_str::<ClientSurface>(r#"{"surface":"deploy-canary"}"#).ok();
+        let web = serde_json::from_str::<ClientSurface>(r#"{"surface":"daimonapp-web"}"#).ok();
+        // (explicit Claude target, Claude-served general, text, client, Claude route)
+        let cases = [
+            // The canary's explicit #target probe is not the human: ordinary route.
+            (false, true, "#Canary canary-1", canary, false),
+            (false, true, "/self#Canary canary-1", canary, false),
+            // Everything else still goes to Claude in a Claude-served general.
+            (false, true, "canary-1", canary, true),
+            (false, true, "#Canary canary-1", web, true),
+            (false, true, "#Canary canary-1", None, true),
+            (true, false, "#Canary canary-1", canary, true),
+            // A Codex-served general is unchanged.
+            (false, false, "#Canary canary-1", canary, false),
+            (false, false, "hello", None, false),
+        ];
+        for (target, general, text, client, claude) in cases {
+            assert_eq!(
+                takes_general_claude_route(target, general, text, client),
+                claude,
+                "{target} {general} {text} {client:?}"
+            );
+        }
     }
 
     #[test]
