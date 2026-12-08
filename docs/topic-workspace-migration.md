@@ -213,7 +213,13 @@ unchanged, a conflicting earlier slot copy kept, restart on the pinned slot
 with `--resume` and the carried identity, a crash between move and profile
 rewrite finished by a retry, and the fixture CLI resuming the same native
 session from the moved transcript after a settle and after an unsettled
-relocation turn. Store tests cover repair and the abort fence after settle. A real Claude CLI resume from a moved
+relocation turn. Store tests cover repair and the abort fence after settle.
+`tests/workspace_settle_io.py` runs an isolated Gateway (synthetic Telegram,
+Codex app server and Claude worker with a fake transcript keyed by cwd):
+a Claude turn in the shared directory, `plan`, `prepare`, `commit`,
+`settle` (one exact worker request, abort then refused), and a routed turn
+that carries the relocation and resumes the same native session from the moved
+transcript in the topic folder. A real Claude CLI resume from a moved
 transcript and the project checkpoint writer for the new checkout have not been
 qualified. No live topic has been migrated.
 
