@@ -639,6 +639,52 @@ class Receiving(unittest.TestCase):
         self.client.call = original
         self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-12']), 1)
 
+    def test_failed_claim_stops_the_tick_and_strands_no_later_delivery(self):
+        self.publish(self.attention_incident('attention-13'))
+        self.publish(self.attention_incident('attention-14'))
+        original, claims = self.client.call, []
+        def down(method, path, shape, value=None):
+            if method == 'POST' and path.endswith('/claim'):
+                claims.append(path)
+                raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = down
+        self.receiver.tick()
+        self.client.call = original
+        # The first claim failed after its local intent; no later delivery was claimed locally.
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(self.sender.calls, [])
+        snapshot = self.receiver.snapshot()
+        self.assertEqual((snapshot['state'], snapshot['error']), ('unavailable', 'service_unavailable'))
+        local = {d['delivery_id'] for d in snapshot['local_deliveries']}
+        self.assertEqual(len(local), 1)
+        others = [d for i in ('credit-1', 'attention-13', 'attention-14') for d in self.deliveries_of(i)
+                  if d['delivery_id'] not in local]
+        self.assertEqual(len(others), 2)
+        self.assertEqual({d['state'] for d in others}, {'pending'})
+        # They are still delivered once the service is back.
+        self.receiver.tick()
+        self.assertEqual(len(self.sender.calls), 2)
+
+    def test_failing_rereads_take_no_slot_from_other_deliveries(self):
+        failing = [f'attention-gone-{n}' for n in range(10)]
+        for incident in failing:
+            self.publish(self.attention_incident(incident))
+        self.publish(self.attention_incident('attention-15'))
+        original = self.client.call
+        def gone(method, path, shape, value=None):
+            if method == 'GET' and path.rsplit('/', 1)[-1] in failing:
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = gone
+        self.receiver.tick()
+        self.client.call = original
+        sent = [p['incident_id'] for p in self.sender.calls]
+        self.assertIn('attention-15', sent)
+        self.assertFalse(set(failing) & set(sent))
+        for incident in failing:
+            self.assertEqual({d['state'] for d in self.deliveries_of(incident)}, {'pending'})
+
     def test_resolved_within_grace_with_unconfirmed_work_is_still_told(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()

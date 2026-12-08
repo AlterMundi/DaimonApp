@@ -30,6 +30,10 @@ class AlertsUnavailable(Exception):
     """Safe codes only; never propagate credential-bearing network exceptions."""
 
 
+class DeliveryDeferred(AlertsUnavailable):
+    """A pre-claim incident re-read for one delivery failed; nothing local or remote was claimed."""
+
+
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
         raise AlertsUnavailable('invalid_identifier')
@@ -431,17 +435,19 @@ class Receiver:
                     if self.closed.is_set() or handled >= 10:
                         break
                     if delivery['receiving_scope'] == self.scope and delivery['adapter_id'] == self.adapter:
-                        decision = self.triage(delivery, now, open_keys)
-                        if decision == 'wait':
+                        try:
+                            decision = self.triage(delivery, now, open_keys)
+                            if decision == 'wait':
+                                continue
+                            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+                        except DeliveryDeferred as error:
+                            # Only a failed re-read before any claim is isolated: the delivery
+                            # stays pending, retries next tick and takes no slot from the others.
+                            # Anything at or after the local claim, or any transport failure,
+                            # stops the tick so no later delivery is claimed into a dead service.
+                            failed = failed or error
                             continue
                         handled += 1
-                        try:
-                            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
-                        except (AlertsUnavailable, OSError, ValueError, KeyError) as error:
-                            # One delivery's failure never blocks the others; it retries next tick.
-                            if str(error) in ('receiving_grant_unavailable', 'local_capacity_exceeded'):
-                                raise
-                            failed = failed or error
                 if failed is not None:
                     raise failed
         except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError, sqlite3.Error) as error:
@@ -475,6 +481,15 @@ class Receiver:
             self.authorized()
             self.receipt(row['delivery_id'], json.loads(row['receipt']))
 
+    def reread(self, value):
+        """Pre-claim re-read; an incident gone or rebound defers only this delivery."""
+        try:
+            return self.incident_of(value)
+        except AlertsUnavailable as error:
+            if str(error) in ('not_found', 'incident_binding_mismatch'):
+                raise DeliveryDeferred(str(error)) from None
+            raise
+
     def incident_of(self, value):
         route = f"/v1/incidents/{identifier(value['producer_id'])}/{identifier(value['incident_id'])}"
         current = self.client.call('GET', route, 'Incident')
@@ -503,7 +518,7 @@ class Receiver:
         current = open_keys.get(key)
         if current is None:
             # Not in the open view (resolved or beyond a truncated view): confirm before deciding.
-            current = self.incident_of(value)['projection']
+            current = self.reread(value)['projection']
             if current['processing_state'] == 'resolved':
                 if current['work_preserved']:
                     # Already resolved before this receiver could tell it, with nothing lost.
@@ -557,7 +572,7 @@ class Receiver:
             # with nothing lost, is withheld instead of announced as a stale outage.
             # Re-read before any local or service claim, so a failure here only
             # retries on the next tick and never strands an unsent notice.
-            current = self.incident_of(value)['projection']
+            current = self.reread(value)['projection']
             if current['processing_state'] == 'resolved' and current['work_preserved']:
                 withhold = 'already_resolved'
             elif current['processing_state'] == 'resolved':
