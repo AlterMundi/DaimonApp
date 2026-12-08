@@ -343,6 +343,25 @@ class SummaryCallTest(unittest.TestCase):
             with self.assertRaises(caller.Rejected):
                 caller.validate(value)
 
+    def test_predicates_never_wait_behind_a_summary_and_exhausted_caps_refuse_before_waiting(self):
+        allowance = caller.Allowance(self.root / "state")
+        lock, summary_lock = threading.Lock(), threading.Lock()
+        pool_path = self.root / "pool.json"
+        pool_path.write_text(json.dumps(self.pool))
+        os.chmod(pool_path, 0o600)
+        with summary_lock:  # a summary in flight
+            served = caller.handle(json.dumps(request("memory_0")).encode(), "dmk", 5, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, summary_lock=summary_lock)
+            self.assertEqual(served["state"], "complete")
+            self.assertTrue(allowance.admit("gw", 1))
+            started = time.monotonic()
+            capped = caller.handle(json.dumps(summary_request()).encode(), "gw", 1, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, summary_lock=summary_lock,
+                                   schemas=(caller.SUMMARY_SCHEMA,))
+            self.assertEqual(capped, {"state": "rejected", "code": "daily_cap"})
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(caller.Allowance(self.root / "state").exhausted("dmk", 5))
+
     def test_caller_schema_lists_are_validated(self):
         base = {"pool": "/p", "state": "/s"}
         def config(extra):

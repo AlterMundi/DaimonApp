@@ -1962,9 +1962,10 @@ The service picks a pool slot by headroom (no pinned seat) and never another
 provider. With `observer = true`, `observer_model` and
 `observer_reasoning_effort` must be absent: they select the native summarizer,
 and configuration validation refuses both together. There is no fallback to the
-native summarizer. A rejection where nothing reached the provider (`busy`,
-`daily_cap`, `rate_limited`, `pool_unavailable`, an unreachable socket or an
-oversized request) records the attempt as `rejected`; the next explicit refresh
+native summarizer. A rejection before provider work (`busy`, `daily_cap`,
+`rate_limited` (the provider refused the slot before any work),
+`pool_unavailable`, an unreachable socket or an oversized request) records the
+attempt as `rejected`; an unknown rejection code stays `uncertain`; the next explicit refresh
 prepares a new attempt without `--retry`, and nothing retries automatically. A
 timeout, provider failure or malformed answer stays `uncertain`, as before.
 
@@ -1974,6 +1975,14 @@ and makes at most two 150 s attempts (the second only after a definite refusal
 before work), so one refresh can take up to about 345 s, longer than the native
 path's 180 s. A timed-out attempt may still complete in the service; its
 result is discarded.
+
+Rollback: a release without this section refuses a configuration that contains
+`[interaction.summarizer]` (unknown fields are denied), and treats a stored
+`rejected` attempt as retained for good, so that source revision would never
+be summarized again. Before selecting such a release, remove the section and
+run `UPDATE interaction_observer_attempts SET phase='uncertain' WHERE
+phase='rejected'` on the Gateway database (while the Gateway is stopped); those
+attempts then need an explicit `--retry`, as any uncertain attempt.
 
 The observer still reads its source through the native (Codex) history of the
 session's bound thread. For a topic now served by another harness, that history

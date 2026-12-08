@@ -306,6 +306,13 @@ class Allowance:
             db.commit()
         os.chmod(self.path, 0o600)
 
+    def exhausted(self, caller, cap, at=None):
+        """Read-only: true when today's count already reached the cap (nothing is counted)."""
+        day = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).strftime("%Y-%m-%d")
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute("SELECT count FROM calls WHERE caller=? AND day=?", (caller, day)).fetchone()
+        return bool(row and row[0] >= cap)
+
     def admit(self, caller, cap, at=None):
         day = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).strftime("%Y-%m-%d")
         with closing(sqlite3.connect(self.path, timeout=10, isolation_level=None)) as db:
@@ -367,7 +374,8 @@ class VsockServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
 
 
-def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subprocess.run, schemas=(SCHEMA,)):
+def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subprocess.run, schemas=(SCHEMA,),
+           summary_lock=None):
     try:
         if len(line) > MAX_LINE:
             raise Rejected("invalid_request")
@@ -384,15 +392,20 @@ def handle(line, caller, cap, *, pool_path, allowance, work, lock, run=subproces
                 raise Rejected("daily_cap")
             with lock:
                 return call(pooler.load_pool(pool_path), request, work=work, run=run)
-        # A summary caller waits a bounded time for the call lock and is counted only once admitted to it.
-        if not lock.acquire(timeout=SUMMARY_LOCK_WAIT):
+        # Summaries have their own lock, so predicate callers never queue behind a long summary.
+        # A summary waits a bounded time for it and is counted only once it holds it; an exhausted
+        # cap is refused before waiting.
+        summaries = lock if summary_lock is None else summary_lock
+        if allowance.exhausted(caller, cap):
+            raise Rejected("daily_cap")
+        if not summaries.acquire(timeout=SUMMARY_LOCK_WAIT):
             raise Rejected("busy")
         try:
             if not allowance.admit(caller, cap):
                 raise Rejected("daily_cap")
             return call(pooler.load_pool(pool_path), request, work=work, run=run)
         finally:
-            lock.release()
+            summaries.release()
     except Rejected as rejection:
         response = {"state": "rejected", "code": rejection.code}
         if rejection.resets:
@@ -406,6 +419,7 @@ def serve(config_path, *, run=subprocess.run, ready=None):
     work = private_state(state / "work")
     allowance = Allowance(state)
     lock = threading.Lock()
+    summary_lock = threading.Lock()
     servers = []
     for name, caller in config["callers"].items():
         class Handler(socketserver.StreamRequestHandler):
@@ -415,7 +429,8 @@ def serve(config_path, *, run=subprocess.run, ready=None):
             def handle(self):
                 line = self.rfile.readline(MAX_LINE + 2)
                 response = handle(line, self.caller_name, self.caller_cap, pool_path=config["pool"],
-                                  allowance=allowance, work=work, lock=lock, run=run, schemas=self.caller_schemas)
+                                  allowance=allowance, work=work, lock=lock, run=run, schemas=self.caller_schemas,
+                                  summary_lock=summary_lock)
                 self.wfile.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
 
         if "vsock" in caller:

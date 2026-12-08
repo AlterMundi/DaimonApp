@@ -26,7 +26,7 @@ pub const TIMED_OUT: &str = "pool summary timed out; outcome uncertain";
 pub const FAILED: &str = "pool summary failed; outcome uncertain";
 pub const MALFORMED: &str = "pool summary response malformed; outcome uncertain";
 
-/// Nothing reached the provider: the attempt may be released without `--retry`.
+/// Refused before provider work: the attempt may be released without `--retry`.
 #[derive(Debug)]
 pub struct Rejected {
     pub code: &'static str,
@@ -116,7 +116,8 @@ fn parse(text: &str, count: usize) -> Result<(String, Vec<usize>)> {
                 Some("rate_limited") => "rate_limited",
                 Some("busy") => "busy",
                 Some("invalid_request") => "invalid_request",
-                _ => "other",
+                // An unknown code does not prove that no work started.
+                _ => bail!(FAILED),
             };
             return Err(Rejected { code }.into());
         }
@@ -217,6 +218,17 @@ mod tests {
             "{\"state\":\"failed\",\"code\":\"timeout\",\"remote_completion\":\"unknown\"}\n",
         )
         .await;
+        let error = summarize(&path, "claude-sonnet-5-5", "p", "t", &entries(2))
+            .await
+            .unwrap_err();
+        assert!(rejected(&error).is_none());
+        assert_eq!(error.to_string(), FAILED);
+    }
+
+    #[tokio::test]
+    async fn unknown_rejection_codes_stay_uncertain() {
+        let (_dir, path, _task) =
+            serve_once("{\"state\":\"rejected\",\"code\":\"future\"}\n").await;
         let error = summarize(&path, "claude-sonnet-5-5", "p", "t", &entries(2))
             .await
             .unwrap_err();

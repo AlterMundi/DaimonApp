@@ -623,12 +623,18 @@ A second request shape, `daimon.pool-call.summary/v1`
 (`docs/interaction.md`, "Pool summarizer"). A caller may send only the shapes
 its configuration lists in `"schemas"` (predicates only when absent), for
 example `{"socket": "<runtime dir>/pool-call/<being>-gateway.sock", "dailyCap":
-200, "schemas": ["daimon.pool-call.summary/v1"]}`. Entries are passed as one
+60, "schemas": ["daimon.pool-call.summary/v1"]}`. The cap counts requests, not
+tokens: one full summary request (240 entries, 512 KiB) can be over 100k input
+tokens on Sonnet, drawn from the same seats as the foreground sessions, so keep
+summary caps low. Entries are passed as one
 JSON array marked as untrusted data; the caller's policy text follows a fixed
-preamble in the system prompt. A summary request waits at most 30 s for the
-service's single call lock and then gets `{"state": "rejected", "code":
-"busy"}`; it counts against the daily cap only once it holds the lock.
-Predicate requests keep waiting for the lock as before. A configuration with
+preamble in the system prompt. Summary requests have their own call lock, so at
+most one predicate call and one summary call run at a time and predicate
+callers never wait behind a summary. A summary request whose caller already
+reached its cap is refused before waiting; otherwise it waits at most 30 s for
+its lock and then gets `{"state": "rejected", "code": "busy"}`, and it counts
+against the daily cap only once it holds the lock. Predicate requests keep their
+behaviour. A configuration with
 `"schemas"` needs this release: older services refuse the key, so roll back
 the service code and its configuration together.
 

@@ -208,7 +208,7 @@ pub(super) fn handle(app: &App, human: i64, origin: ReturnRoute, args: &[&str]) 
             Ok(Refresh::Unchanged(card)) => format!("Source unchanged; no synthesis call.\n\n{}",render_checked(&shared,key,human,&name,&card)),
             Ok(Refresh::Updated(card)) => render_checked(&shared,key,human,&name,&card),
             Ok(Refresh::Retained(phase)) => format!("Observer attempt is {phase}; no model call was repeated. Inspect the retained /interaction summary #{name}. An uncertain attempt requires /interaction observe #{name} --retry."),
-            Err(error) if crate::pool_call::rejected(&error).is_some() => format!("Observer synthesis for #{name} was rejected before reaching the provider ({}). Nothing is retried automatically; /interaction observe #{name} prepares a new attempt without --retry.", crate::pool_call::rejected(&error).map_or("pool_rejected", |r| r.label())),
+            Err(error) if crate::pool_call::rejected(&error).is_some() => format!("Observer synthesis for #{name} was rejected before provider work ({}). Nothing is retried automatically; /interaction observe #{name} prepares a new attempt without --retry.", crate::pool_call::rejected(&error).map_or("pool_rejected", |r| r.label())),
             Err(_) => "Observer refresh could not be confirmed. Retained cards/originals remain available; no worker was resumed and no synthesis is retried automatically.".into(),
         });
     });
