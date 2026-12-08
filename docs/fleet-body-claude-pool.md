@@ -182,9 +182,10 @@ the old one, so confirm how to revoke a token before minting any.
      [general-conversation-cutover.md](general-conversation-cutover.md):
      `integrator_claude_qualification.py`, an `entry-readiness` showing a
      quiescent general, the boot packet and a disposable rehearsal.
-   - Choose the variant with the paired human and record it. In place keeps
-     the retained Codex thread as the binding anchor. A fresh topic follows the
-     cutover document.
+   - Move it **in place**, preserving its history: the same topic and session,
+     with the retained Codex thread as the binding anchor and its history
+     carried as the continuity seed. The fleet does not use the fresh-topic
+     variant of the cutover document.
    - Settle uncertain deliveries by evidence only.
 
 Allowed owner-control verbs during the pass:
