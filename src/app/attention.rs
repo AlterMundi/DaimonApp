@@ -133,6 +133,13 @@ impl WorkerBudget {
             _permit: permit,
         })
     }
+    /// Whether this topic has a waiting, active or attached native worker.
+    pub(super) fn holds(&self, key: SessionKey) -> bool {
+        let state = self.state.lock().expect("budget mutex poisoned");
+        state.active.contains_key(&key)
+            || state.waiting.contains_key(&key)
+            || state.attached.contains(&key)
+    }
     pub(super) fn snapshot(&self) -> Value {
         let state = self.state.lock().expect("budget mutex poisoned");
         json!({"scope":"Enrolled top-level native turn reservations in this listener instance; not provider-wide model calls, child agents or task completion","limit":self.limit,"active":state.active.len(),"waiting":state.waiting.len(),"started":state.started,"attached_collectors":state.attached.len(),"peak":state.peak,"total_wait_ms":state.wait_ms,"max_wait_ms":state.max_wait_ms,"waiting_topics":state.waiting.keys().map(|k|k.thread_id).collect::<Vec<_>>(),"active_topics":state.active.keys().map(|k|k.thread_id).collect::<Vec<_>>(),"oldest_wait_ms":state.waiting.values().map(|t|t.elapsed().as_millis()).max().unwrap_or(0),"currency_cost":"unknown"})

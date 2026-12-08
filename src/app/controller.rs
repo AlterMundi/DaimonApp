@@ -20,6 +20,16 @@ pub(super) struct Guard {
     closed: CancellationToken,
 }
 
+/// Whether an open controller lease is attached to this topic.
+pub(super) fn attached(shared: &AppShared, key: SessionKey) -> bool {
+    shared
+        .controller_leases
+        .lock()
+        .expect("controller leases poisoned")
+        .values()
+        .any(|lease| lease.key == key && !lease.closed.is_cancelled())
+}
+
 /// Observe the physical writer already owned by this enrolled collector. This
 /// grants no lease, starts no input and exposes no controller access material.
 pub(super) fn collecting_native_turn(

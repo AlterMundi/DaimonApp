@@ -307,13 +307,19 @@ pub struct Store {
     db_path: std::path::PathBuf,
 }
 
+/// The durable record of an archived topic. It also fences the native writer,
+/// independently of any `native_writer_hold` another owner may release.
+pub(crate) fn topic_archive_key(key: SessionKey) -> String {
+    format!("topic_archived:{}:{}", key.chat_id, key.thread_id)
+}
+
 fn maintenance_writer_held_on(conn: &Connection, key: SessionKey) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
-        [format!(
-            "native_writer_hold:{}:{}",
-            key.chat_id, key.thread_id
-        )],
+        "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key IN (?1,?2))",
+        [
+            format!("native_writer_hold:{}:{}", key.chat_id, key.thread_id),
+            topic_archive_key(key),
+        ],
         |r| r.get(0),
     )?)
 }

@@ -823,6 +823,27 @@ pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'stat
     Some(if spanish { es } else { en })
 }
 
+/// The notice for input reaching an archived topic: nothing was sent, and
+/// how the owner releases the archive.
+pub(super) fn archived_topic_notice(
+    shared: &AppShared,
+    topic: i64,
+    session: &serde_json::Value,
+) -> String {
+    if matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    ) {
+        format!(
+            "Este tema está archivado; no se envió nada. Para volver a usarlo, el dueño ejecuta \"topics archive release {topic} {session}\" en el control local de Gateway."
+        )
+    } else {
+        format!(
+            "This topic is archived; nothing was sent. To use it again, the owner runs \"topics archive release {topic} {session}\" through the local Gateway control."
+        )
+    }
+}
+
 /// Tell the human once per held original why it waits. Retries of the same
 /// original stay silent; a failed notice never affects the input.
 pub(super) fn notice_held_original(shared: Arc<AppShared>, input: &Instruction, reason: &str) {
@@ -2177,6 +2198,18 @@ pub(super) fn dispatch_admission_allowed(
         finished(shared, i.target, &i.id, i.human_id);
         if shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result" {
             tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+            return Ok(false);
+        }
+        if let Some(record) = shared.store.topic_archive_record(i.target)? {
+            notice(
+                shared.clone(),
+                i.origin.clone(),
+                format!(
+                    "#{}: {}",
+                    label(shared, i.target),
+                    archived_topic_notice(shared, i.target.thread_id, &record["session_id"])
+                ),
+            );
             return Ok(false);
         }
         notice(

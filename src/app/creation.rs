@@ -1129,9 +1129,241 @@ pub(super) fn workspace_migration_plan(
         "last_retained_native_item":observation.native_item,
         "active":current.busy || observation.local_turn.as_ref().is_some_and(|(_, phase, _)| phase == "running"),
         "writer_held":store.native_writer_held(key)?,
+        "archived":store.bot_state_value(&topic_archive_key(key))?.is_some(),
         "native_relocation":"requires_exact_resume_proof",
         "changes_applied":false,
     }))
+}
+
+fn topic_archive_key(key: SessionKey) -> String {
+    crate::store::topic_archive_key(key)
+}
+
+fn topic_archive_readback(topic: i64, record: &Value) -> Value {
+    json!({
+        "schema":"daimon.topic-archive/v1",
+        "topic":topic,
+        "session_id":record["session_id"],
+        "hold":record["hold"],
+        "telegram":record["telegram"],
+        "archived_at":record["archived_at"],
+    })
+}
+
+/// Running, attached or retained work that keeps this topic from being
+/// archived. Native reads fail closed: an unreadable native thread refuses.
+async fn topic_archive_blocker(
+    app: &App,
+    cfg: &crate::interaction::InteractionConfig,
+    key: SessionKey,
+    human: i64,
+    session: i64,
+) -> Result<Option<&'static str>> {
+    let store = &app.shared.store;
+    if let Some(reason) = store.topic_archive_blocker(key, session)? {
+        return Ok(Some(reason));
+    }
+    if store
+        .interaction_observation(key, human)?
+        .is_some_and(|value| {
+            value
+                .local_turn
+                .as_ref()
+                .is_some_and(|(_, phase, _)| phase == "running")
+        })
+    {
+        return Ok(Some("running_turn"));
+    }
+    let worker = app.workers.lock().await.get(&key).is_some_and(|worker| {
+        worker
+            .cancel
+            .lock()
+            .expect("cancel mutex poisoned")
+            .is_some()
+            || worker.steer.lock().expect("steer mutex poisoned").is_some()
+    });
+    let routing = app
+        .shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .contains_key(&key);
+    if worker
+        || routing
+        || app.shared.worker_budget.holds(key)
+        || super::controller::attached(&app.shared, key)
+    {
+        return Ok(Some("attached_controller"));
+    }
+    let native = store.get_session(key)?.and_then(|row| row.codex_thread_id);
+    if cfg.portable_route(key).is_none()
+        && let Some(native) = native
+    {
+        let codex = &app.shared.codex;
+        let unreadable = "Topic native activity could not be read; archive refused";
+        if codex.native_activity(&native).await.context(unreadable)? == "active" {
+            return Ok(Some("native_turn"));
+        }
+        if codex
+            .get_goal(&native)
+            .await
+            .context(unreadable)?
+            .is_some_and(|goal| goal.status == "active")
+        {
+            return Ok(Some("native_goal"));
+        }
+        for child in codex
+            .native_descendants(&native)
+            .await
+            .context(unreadable)?
+        {
+            if codex.native_activity(&child).await.context(unreadable)? == "active"
+                || codex
+                    .get_goal(&child)
+                    .await
+                    .context(unreadable)?
+                    .is_some_and(|goal| goal.status == "active")
+            {
+                return Ok(Some("subagent"));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn topic_archive_refusal(reason: &str) -> anyhow::Error {
+    anyhow::anyhow!("Topic is active ({reason}); archive it when idle")
+}
+
+/// Archive an owned topic that is no longer used: keep its history, hold its
+/// native writer and close (never delete) the Telegram forum topic.
+/// `release TOPIC SESSION_ID` undoes it.
+pub(super) async fn archive_owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
+    const USAGE: &str = "Expected topics archive [release] TOPIC SESSION_ID";
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(cfg.human_id == human, "Topic archive owner mismatch");
+    let (release, args) = match args.trim_start().strip_prefix("release ") {
+        Some(rest) => (true, rest),
+        None => (false, args),
+    };
+    let [topic, session] = args.split_whitespace().collect::<Vec<_>>()[..] else {
+        bail!(USAGE);
+    };
+    let topic = topic.parse::<i64>().context(USAGE)?;
+    let session = session.parse::<i64>().context(USAGE)?;
+    anyhow::ensure!(topic > 0, "A specific topic is required");
+    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    anyhow::ensure!(
+        key != cfg.entry(),
+        "The general conversation cannot be archived"
+    );
+    let store = &app.shared.store;
+    if release {
+        let hold = store
+            .release_topic_archive(key, session)?
+            .context("Topic is not archived")?;
+        return Ok(json!({
+            "schema":"daimon.topic-archive-release/v1",
+            "topic":topic,
+            "session_id":session,
+            "hold":if hold {"released"} else {"not_owned"},
+            "archived":false,
+        }));
+    }
+    let archive_key = topic_archive_key(key);
+    if let Some(raw) = store.bot_state_value(&archive_key)? {
+        let record: Value = serde_json::from_str(&raw)?;
+        anyhow::ensure!(
+            record["session_id"] == session,
+            "Topic was archived with another session"
+        );
+        return Ok(topic_archive_readback(topic, &record));
+    }
+    store
+        .get_session(key)?
+        .filter(|row| row.id == session)
+        .context("Topic session changed")?;
+    if let Some(reason) = topic_archive_blocker(app, cfg, key, human, session).await? {
+        return Err(topic_archive_refusal(reason));
+    }
+    let hold_key = format!("native_writer_hold:{}:{}", key.chat_id, key.thread_id);
+    let hold_value = format!("archived-topic:{session}");
+    // A hold created by an interrupted archive of this session is ours, not pre-existing.
+    let hold = if store.claim_bot_state(&hold_key, &hold_value)?
+        || store.bot_state_value(&hold_key)?.as_deref() == Some(hold_value.as_str())
+    {
+        "created"
+    } else {
+        "existing"
+    };
+    let release_own = || -> Result<()> {
+        if hold == "created" {
+            store.release_topic_archive_hold(key, session)?;
+        }
+        Ok(())
+    };
+    // Re-check under the hold: work admitted meanwhile, or a changed session.
+    let blocker = match topic_archive_blocker(app, cfg, key, human, session).await {
+        Ok(blocker) => blocker,
+        Err(error) => {
+            release_own()?;
+            return Err(error);
+        }
+    };
+    let changed = store.get_session(key)?.is_none_or(|row| row.id != session);
+    if blocker.is_some() || changed {
+        release_own()?;
+        if changed {
+            bail!("Topic session changed");
+        }
+        return Err(topic_archive_refusal(blocker.unwrap_or("busy")));
+    }
+    let telegram = match app
+        .catalogued_topic_lifecycle(key.chat_id, topic, false)
+        .await
+    {
+        Ok(_) => "closed",
+        Err(error) if super::support::is_forum_topic_not_modified(&error) => {
+            if store
+                .observe_topic(
+                    key,
+                    None,
+                    None,
+                    Some("closed"),
+                    json!({"kind":"lifecycle_receipt","operation":"close","not_modified":true}),
+                )
+                .is_err()
+            {
+                tracing::warn!("Already closed topic could not be retained in catalog");
+            }
+            "already_closed"
+        }
+        // Telegram definitely refused: nothing was archived, so undo our hold.
+        // An unanswered request keeps it; a rerun or release settles it.
+        Err(error) if super::support::is_telegram_refusal(&error) => {
+            release_own()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let record = json!({
+        "session_id":session,
+        "archived_at":chrono::Utc::now().to_rfc3339(),
+        "hold":hold,
+        "telegram":telegram,
+    });
+    if !store.claim_bot_state(&archive_key, &record.to_string())? {
+        let raw = store
+            .bot_state_value(&archive_key)?
+            .context("Topic archive record missing")?;
+        return Ok(topic_archive_readback(topic, &serde_json::from_str(&raw)?));
+    }
+    Ok(topic_archive_readback(topic, &record))
 }
 
 pub(super) fn set_topic_cwd(

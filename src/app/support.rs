@@ -320,6 +320,11 @@ pub(super) fn is_invalid_forum_topic_error(error: &anyhow::Error) -> bool {
         .unwrap_or(false)
 }
 
+/// Telegram answered and refused the request; a transport failure is not a refusal.
+pub(super) fn is_telegram_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<TelegramError>().is_some()
+}
+
 pub(super) fn is_forum_topic_not_modified(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<TelegramError>()

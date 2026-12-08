@@ -132,6 +132,131 @@ impl Store {
     }
 }
 
+/// What keeps a topic from being archived now, as a stable reason.
+const ARCHIVE_BLOCKERS: [&str; 8] = [
+    "busy",
+    "turn",
+    "conversation_input",
+    "gateway_input",
+    "incoming_update",
+    "gateway_goal",
+    "native_output",
+    "session_changed",
+];
+
+impl Store {
+    /// The archive record of a topic, if it is archived.
+    pub fn topic_archive_record(&self, key: SessionKey) -> Result<Option<Value>> {
+        self.bot_state_value(&super::topic_archive_key(key))?
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    /// The first retained or running work that keeps this topic's session from
+    /// being archived: a busy flag, a queued or running turn, a queued or
+    /// retained conversation or Gateway input, a queued or retained Telegram
+    /// update, an active Gateway goal, or native output not yet collected.
+    pub fn topic_archive_blocker(
+        &self,
+        key: SessionKey,
+        session: i64,
+    ) -> Result<Option<&'static str>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: [bool; 8] = conn.query_row(
+            "SELECT
+               COALESCE((SELECT busy FROM sessions WHERE id=?1),0),
+               EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status IN ('queued','running')),
+               EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND retired=0
+                 AND phase IN ('queued','sending','steering','retained','retained_unsent')),
+               EXISTS(SELECT 1 FROM interaction_instructions WHERE session_id=?1
+                 AND phase IN ('queued','submitting','steering','retained_unsent','uncertain')),
+               EXISTS(SELECT 1 FROM incoming_updates WHERE status IN
+                 ('received','processing','queued','started','steering','answering','rollout_held','stop_held','retained_creation')
+                 AND COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=?2
+                 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?3),
+               EXISTS(SELECT 1 FROM gateway_goals WHERE chat_id=?2 AND thread_id=?3
+                 AND (status='active' OR pending_dispatch!=0)),
+               EXISTS(SELECT 1 FROM native_collections n JOIN turns t ON t.id=n.local_turn
+                 WHERE t.session_id=?1 AND n.phase='open'
+                   AND (t.status NOT IN ('completed','failed','cancelled','interrupted') OR n.anchor!='' OR n.client_id IS NOT NULL)),
+               NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND chat_id=?2 AND thread_id=?3)",
+            params![session, key.chat_id, key.thread_id],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ])
+            },
+        )?;
+        Ok(ARCHIVE_BLOCKERS
+            .iter()
+            .zip(found)
+            .find_map(|(reason, hit)| hit.then_some(*reason)))
+    }
+
+    /// Remove the writer hold an archive of this session created, and nothing
+    /// else: a hold with another value belongs to another owner.
+    pub fn release_topic_archive_hold(&self, key: SessionKey, session: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM bot_state WHERE key=?1 AND value=?2",
+            params![
+                format!("native_writer_hold:{}:{}", key.chat_id, key.thread_id),
+                format!("archived-topic:{session}")
+            ],
+        )? == 1)
+    }
+
+    /// Undo an archive of this session: remove its record and the hold it
+    /// created, atomically. History, session and topic catalog are kept.
+    /// Returns whether the archive's own hold was removed; `None` when
+    /// neither an archive record nor its hold exists.
+    pub fn release_topic_archive(&self, key: SessionKey, session: i64) -> Result<Option<bool>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let archive = super::topic_archive_key(key);
+        let record: Option<String> = tx
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [&archive],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = &record {
+            let record: Value = serde_json::from_str(raw)?;
+            anyhow::ensure!(
+                record["session_id"] == session,
+                "Topic was archived with another session"
+            );
+            tx.execute("DELETE FROM bot_state WHERE key=?1", [&archive])?;
+        }
+        let hold = tx.execute(
+            "DELETE FROM bot_state WHERE key=?1 AND value=?2",
+            params![
+                format!("native_writer_hold:{}:{}", key.chat_id, key.thread_id),
+                format!("archived-topic:{session}")
+            ],
+        )? == 1;
+        tx.commit()?;
+        Ok((record.is_some() || hold).then_some(hold))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_for_test(&self, sql: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("store mutex poisoned")
+            .execute_batch(sql)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

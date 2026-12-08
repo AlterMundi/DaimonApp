@@ -208,13 +208,7 @@ impl Store {
             anyhow::bail!("Resume input already transmitted or unconfirmed");
         }
         self.stop_binding(human, target)?;
-        if self
-            .bot_state_value(&format!(
-                "native_writer_hold:{}:{}",
-                key.chat_id, key.thread_id
-            ))?
-            .is_some()
-        {
+        if self.maintenance_writer_held(key)? {
             anyhow::bail!("Independent maintenance hold remains");
         }
         Ok(())

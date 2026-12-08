@@ -810,6 +810,20 @@ impl App {
         ) {
             return Ok(false);
         }
+        if let Some(record) = self.shared.store.topic_archive_record(key)? {
+            return self
+                .send_plain_status(
+                    key.chat_id,
+                    Some(key.thread_id),
+                    &routing::archived_topic_notice(
+                        &self.shared,
+                        key.thread_id,
+                        &record["session_id"],
+                    ),
+                )
+                .await
+                .map(|_| true);
+        }
         if self.shared.store.stop_fenced(key)? {
             if let Ok(id) = HUMAN_UPDATE_ID.try_with(|id| *id) {
                 self.shared.store.stop_retain_input(id)?;
