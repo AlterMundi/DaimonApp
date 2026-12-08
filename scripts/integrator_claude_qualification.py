@@ -107,10 +107,30 @@ GATEWAY_DUTIES = {
         'tests': [],
         'paths': ['src/app/goals.rs command / portable_goal_unavailable']},
     'steer_interrupt': {
-        'status': 'gap',
-        'detail': 'run_portable_turn passes steering: None; follow-ups queue as next turns.',
-        'tests': [],
-        'paths': ['src/app/foreground.rs run_portable_turn', 'src/app/conversation_inputs.rs submit (steer)']},
+        'status': 'implemented',
+        'detail': 'When the worker negotiates steering, a paired human plain-text original (app or Telegram) and '
+                  'attributed non-heartbeat returns enter the running general turn through the steer admission '
+                  'and receipt journal (human priority kept); otherwise they queue as next turns. Heartbeat '
+                  'waits for idle. Proven-unsent steers requeue; uncertain ones are never resent. A typed '
+                  '/interrupt or stop order stops the running turn natively and is confirmed only from the '
+                  'native receipt. Human originals record the native input receipt (a Telegram original gets the '
+                  'accepted reaction, as in routed Claude topics) and stream live progress to the projected '
+                  'Telegram general.',
+        'tests': ['claude_general_takes_a_human_message_into_its_running_turn',
+                  'claude_general_takes_an_attributed_return_into_its_running_turn',
+                  'claude_general_queues_follow_ups_when_the_worker_offers_no_steering',
+                  'codex_general_keeps_its_own_steer_path_when_claude_is_configured',
+                  'claude_general_never_replays_an_unconfirmed_steer',
+                  'claude_general_stop_order_interrupts_its_steering_turn_natively',
+                  'claude_general_stop_phrase_without_a_running_turn_is_an_ordinary_message',
+                  'claude_general_records_native_acceptance_of_a_human_original',
+                  'claude_general_telegram_original_records_the_accepted_reaction',
+                  'general_progress_follows_the_routed_gate_and_the_telegram_projection'],
+        'paths': ['src/app/foreground.rs WorkerSteering::general / run_portable_turn / general_live_progress',
+                  'src/app/foreground/general_delivery.rs run_general_delivery',
+                  'src/app/conversation_inputs.rs steer_general / stop_general', 'src/app/general.rs steer_delivery',
+                  'src/store/general_deliveries.rs settle_general_steers_on',
+                  'src/store/conversation_inputs/portable.rs record_portable_input_acceptance']},
     'voice_and_files': {
         'status': 'implemented',
         'detail': 'Telegram voice transcripts, app voice originals (after transcription), app files/images and '
@@ -374,12 +394,18 @@ def qualify(root, rust_results=None):
             'ready': not failures and all(r['status'] in ('ok', 'not_required') for r in results)}
 
 
+# Steering, progress and acceptance fixtures of the general live in their own module.
+STEER_FIXTURES = frozenset(GATEWAY_DUTIES['steer_interrupt']['tests'])
+
+
 def full_name(name):
     """Exact libtest path of a fixture."""
     if name in GATEWAY_DUTIES['voice_and_files']['tests']:
         return 'app::general_media_tests::' + name
     if name.startswith(('one_attributed', 'a_restart')):
         return 'store::general_deliveries::tests::' + name
+    if name in STEER_FIXTURES:
+        return 'app::general_steer_tests::' + name
     if name.startswith(('claude_general_', 'switching_the_general_', 'owner_settles_', 'codex_general_')):
         return 'app::general_fixtures_tests::' + name
     return 'app::tests::' + name

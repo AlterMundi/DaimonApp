@@ -23,7 +23,7 @@ Do not cut over without CompAII. Nothing below has been executed.
 2. **Qualification.**
    - `python3 -B scripts/integrator_claude_qualification.py --rust` reports every
      implemented duty `ok`.
-   - Remaining gaps (steer, Telegram `/goal`) are accepted explicitly by
+   - Remaining gaps (Telegram `/goal`) are accepted explicitly by
      Nicolás for the first period. Voice and files take the general's Claude
      route (see general-conversation-harness.md).
 3. **IntegradoraCodex is quiescent.**
@@ -104,10 +104,11 @@ rewritten from that config at startup, and the Claude route follows
    - its latency from capture to the start of its turn;
    - that no queued request was lost or replayed.
 
-   Record the three timestamps per item and the outcome. Until Claude steer
-   lands (a known gap), the expected result is that the human message runs
-   next after the current turn, ahead of the queued deliveries that have not
-   started yet. Any other order is recorded as a finding, not hidden.
+   Record the three timestamps per item and the outcome. When the worker
+   negotiated steering, the expected result is that the human message enters
+   the running turn (a steer with its receipt); otherwise it runs next after
+   the current turn, ahead of the queued deliveries that have not started yet.
+   Any other order is recorded as a finding, not hidden.
 
 ## Rollback (rebind)
 
@@ -125,7 +126,7 @@ that were uncertain on Integradora stay uncertain and are never replayed.
 - Children's daimons: run the same boot checklist (role `daimon`) against each
   child's fresh session.
 - Close the remaining gaps:
-  - steer of a running Claude turn;
+  - live observation of a steer into a running Claude turn;
   - Telegram `/goal` forwarded to Claude `/goal`;
   - heartbeat- and mailbox-specific fixtures.
 - Proposed guide and skill additions, from the lessons learned:

@@ -1266,14 +1266,17 @@ impl Store {
     }
 
     /// Whether the harness confirmed a native interruption of a local turn:
-    /// a cancelled turn, or a routed instruction whose native interrupt was
-    /// confirmed. Ending only Gateway's collector is not a native stop.
+    /// a cancelled turn, or a routed instruction or Claude-served general
+    /// original whose native interrupt was confirmed. Ending only Gateway's
+    /// collector is not a native stop.
     pub fn stop_order_native_confirmed(&self, turn: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='cancelled')
                  OR EXISTS(SELECT 1 FROM interaction_instructions
                      WHERE json_extract(doc,'$.local_turn')=?1
+                       AND json_extract(doc,'$.native_interrupt_confirmed')=1)
+                 OR EXISTS(SELECT 1 FROM conversation_inputs WHERE local_turn=?1
                        AND json_extract(doc,'$.native_interrupt_confirmed')=1)",
             [turn],
             |row| row.get(0),

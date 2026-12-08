@@ -74,7 +74,7 @@ fn foreground_interrupt_requested(text: &str) -> bool {
 fn outcome(input: &ConversationInput, fresh: bool) -> Value {
     let mut value = json!({"schema":"telecodex.conversation-input/v1","id":input.id,"phase":input.phase,"local_turn":input.local_turn,
         "new_input":fresh,"retired":input.retired,"subscription_limit":input.subscription_limit,"text":input.text,"files":input.files,"visual":input.visual,"voice":input.voice,"routing":input.routing,"playback":input.playback,"capture_questions":input.capture_questions,
-        "entry_binding":[input.human,input.entry,input.session,input.native],"native_acceptance":if input.foreground_dialogue.is_some() && input.foreground_delegation.is_none() {"not_requested"}else if input.phase=="accepted" {"observed"}else{"unconfirmed"},
+        "entry_binding":[input.human,input.entry,input.session,input.native],"native_acceptance":if input.foreground_dialogue.is_some() && input.foreground_delegation.is_none() {"not_requested"}else if input.phase=="accepted" || input.native_input_accepted {"observed"}else{"unconfirmed"},
         "incorporation":"Not established by input retention or native acceptance"});
     if let Some(dialogue) = &input.foreground_dialogue {
         value["foreground_dialogue"] = json!(dialogue);
@@ -1085,7 +1085,9 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             )?;
             if fresh {
                 store.conversation_input_record_client(&mut input, request.client)?;
-                admit_portable(app, &input).await?;
+                if !stop_general(app, &input).await? && !steer_general(app, &input)? {
+                    admit_portable(app, &input).await?;
+                }
             }
             return response(
                 app,
@@ -1202,6 +1204,108 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
     )
 }
 
+/// A paired human's plain-text original of a Claude-served general: the kind
+/// that may steer its running turn or stop it.
+fn general_plain_text(app: &App, input: &ConversationInput) -> bool {
+    super::general::claude(&app.shared, input.entry).is_some()
+        && input.paired_actor
+        && input.files.is_empty()
+        && input.visual.is_none()
+        && input.voice.is_none()
+}
+
+/// A typed stop order or `/interrupt` in a Claude-served general while one of
+/// its turns runs is the same scoped interruption as in Telegram: the worker's
+/// native interrupt when it negotiated one, confirmed only when the harness
+/// confirmed it. It is consumed as a control, never a prompt or a steer.
+/// False keeps it an ordinary original (no running turn).
+async fn stop_general(app: &App, input: &ConversationInput) -> Result<bool> {
+    let body = input.text.trim();
+    if !general_plain_text(app, input)
+        || !(body == "/interrupt" || crate::stop_phrase::is_stop_order(body))
+        || !app.stop_order_interrupt(input.entry, None).await
+    {
+        return Ok(false);
+    }
+    app.shared.store.portable_input_interruption(input)?;
+    Ok(true)
+}
+
+/// Offer a fresh portable original of a Claude-served general to its running
+/// turn, as Codex steers its general. False keeps the queued behavior: no
+/// running turn offered steering, or an earlier original still waits. A
+/// steer the worker proves unsent returns to the queue; one that may have
+/// reached the native session stays unconfirmed and is never resent.
+fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
+    // A command keeps its own turn.
+    if !general_plain_text(app, input) || input.text.trim_start().starts_with('/') {
+        return Ok(false);
+    }
+    let Some(active) = app
+        .shared
+        .general_steer
+        .lock()
+        .expect("general steer mutex poisoned")
+        .clone()
+    else {
+        return Ok(false);
+    };
+    let local = active.turn_id;
+    if !app.shared.store.portable_steer_begin(input, local)? {
+        return Ok(false);
+    }
+    let (send, receive) = oneshot::channel();
+    let shared = app.shared.clone();
+    let (id, human) = (input.id.clone(), input.human);
+    let packet = CodexSteerRequest {
+        tool_output: None,
+        observation: None,
+        images: vec![],
+        admission_check: Some(crate::codex::SteerInputAdmission::Sync(Arc::new(
+            move || shared.store.portable_steer_validate(human, &id, local),
+        ))),
+        client_message_id: Some(format!(
+            "{}{}",
+            super::foreground::GENERAL_HUMAN_STEER,
+            input.id
+        )),
+        text: input.text.clone(),
+        goal: None,
+        response: send,
+    };
+    if active.sender.send(packet).is_err() {
+        // The turn ended before the request reached it.
+        return Ok(!app.shared.store.portable_steer_known_unsent(input, local)?);
+    }
+    let (app, input) = (app.clone(), input.clone());
+    tokio::spawn(async move {
+        // The native receipt is recorded by the turn itself; a correction may
+        // wait for a tool boundary, so there is no local deadline.
+        let result: Result<()> = async {
+            match receive.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(CodexSteerError::Rejected(_) | CodexSteerError::FreshExecutionRequired)) => {
+                    let _ingress = app.shared.conversation_ingress.lock().await;
+                    if app
+                        .shared
+                        .store
+                        .portable_steer_known_unsent(&input, local)?
+                    {
+                        admit_portable(&app, &input).await?;
+                    }
+                    Ok(())
+                }
+                _ => app.shared.store.portable_steer_unconfirmed(&input, local),
+            }
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "General steer outcome retained without automatic replay");
+        }
+    });
+    Ok(true)
+}
+
 /// Owner-local authenticated Tribu admission shares the existing original,
 /// controller, native writer and return surface. It is not a browser endpoint.
 /// A Telegram text original in a Claude-served general takes the same Claude
@@ -1214,6 +1318,7 @@ pub(super) async fn submit_general_telegram(
     text: &str,
 ) -> Result<Value> {
     let (_, binding, id) = general_telegram_original(app, human, update)?;
+    app.shared.store.general_telegram_origin(&id, update)?;
     command(
         app,
         human,
@@ -1281,6 +1386,7 @@ pub(super) async fn submit_general_telegram_original(
     voice: Option<crate::store::ConversationVoice>,
 ) -> Result<Value> {
     let (cfg, binding, id) = general_telegram_original(app, human, update)?;
+    app.shared.store.general_telegram_origin(&id, update)?;
     let receiver = cfg
         .general_claude(cfg.entry())
         .context("The general conversation is not served by Claude")?;
