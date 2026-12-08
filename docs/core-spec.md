@@ -1,6 +1,19 @@
 # DaimonGateway core: a plan built on continuity
 
-Status: proposal (step 1 of the core refactor). Documentation only.
+Status: **plan, not started.** Documentation only. Work begins only when the
+start condition (§0) holds; until then every milestone is "not started, gated
+on the start condition".
+
+## 0. Start condition
+
+The rewrite is a plan ready to start, not work in progress. It starts when all
+of these hold, checked and recorded by the maintainers:
+
+- [ ] Every item of the 2026-12-08 agreements ledger is done and verified live.
+- [ ] Every daimon runs on the shared Claude pool and answers normally.
+- [ ] The alert-attention habit is live: incidents are picked up and resolved
+      or repaired, and resolved alerts leave the human's view.
+- [ ] No open P0 incident.
 
 The criterion for every step is one thing:
 
@@ -11,7 +24,7 @@ The criterion for every step is one thing:
 The plan was rebuilt on this criterion by the designated reviewer and adopted
 here. Facts about today's code are measured at DaimonApp `origin/master`
 `cbf58164` (2026-12-08) and summarized in the appendix. Everything about
-*usage* is measured in step 0; until then it is inference and is marked so.
+*usage* is measured in M0; until then it is inference and is marked so.
 
 ## 1. The continuity contract
 
@@ -29,7 +42,16 @@ item is not merged; a step that keeps all of them may delete anything else.
 | C7 | **What was published stays reachable** | Home artifacts, publications and their links keep resolving |
 | C8 | **The human keeps the brake** | At every moment the paired human can stop a conversation's work and see that it stopped |
 
-Everything not in this table is a mechanism: owner-socket commands, client API
+**Decisions already taken that must keep working now and survive the rewrite:**
+
+| # | What survives | Source |
+|---|---|---|
+| C9 | **Homes and Holodeck**: a daimon publishes through Gateway and the same A2UI surface appears in its web home and its Holodeck house, with one permission check (two projections of one thing) | Refactor roadmap of 2026-11-29, "Done when" 1 and 5 (private operations record); [project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md) |
+| C10 | **The stack**: Rust core; every action a CLI command and an MCP tool with typed results; A2A between beings and topics; A2UI as the only interface output | Default app stack, 2026-11-29; architecture review of 2026-12-06 (private operations record) |
+| C11 | **Project order**: work that continues lives in Git, with its issues and state in the project's own distributed record beside it, and the topic linked to project, repository and commit | [Project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md); [work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 2-4 |
+| C12 | **Workspace separation**: one permanent workspace per topic, its own checkout, never shared, kept across a harness change | [Work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 1-2 |
+
+Everything not in these tables is a mechanism: owner-socket commands, client API
 shapes, projected text formats, Telegram command names, heartbeat batching,
 provider fallback, global Stop, static lists, per-harness entry paths, observer
 cards, workflows. A mechanism stays only if it earns its place (§3).
@@ -62,7 +84,7 @@ for the new code itself.
 ## 3. Evaluating the mechanisms
 
 Before anything is moved, each mechanism gets one row in an inventory, measured
-from the live stores and logs of every body (step 0):
+from the live stores and logs of every body (M0):
 
 - **Used?** Calls, rows or events in the last 30 days, per body.
 - **Which continuity item does it serve?** C1-C8, or none.
@@ -88,7 +110,7 @@ change to what a daimon is, how beings relate, or whom something belongs to
 goes to the paired human. A dropped mechanism is deleted, not migrated. If someone depends on
 it, the inventory names who and what replaces it for them.
 
-First reading, to be confirmed by step 0 (inference, not measurement):
+First reading, to be confirmed by M0 (inference, not measurement):
 
 | Mechanism | Likely verdict | Why |
 |---|---|---|
@@ -122,44 +144,43 @@ Small enough to read in a day (budgets in A.5).
   events, propose, hold and registered controls; never core tables.
 - **Transports** (Telegram, web, Matrix) as ingress plus projections.
 
-## 5. Migration: move conversations, not features
+## 5. Milestones
 
 Conversations move one at a time from the old engine to the new one, carrying
-their continuity bundle.
+their continuity bundle. Every milestone is **not started, gated on the start
+condition (§0)**; its work items live in the maintainers' work record.
 
-0. **Inventory and usage** (no code change). Fill §3 from every body's store
-   and logs, through snapshots or read-only transactions; no owner-socket or
-   store writes; only counts are published. Output: the keep / rebuild / drop list, each verdict citing its
-   clause (§3), decided by the maintainers and reviewed adversarially.
-1. **Continuity export and verify** against today's Gateway. Useful on its own:
-   a backup of every conversation's continuity, and the test that later tells
-   us nothing was lost. Bundles respect the build-storage floor.
-2. **New core, reference adapter and conformance suite**, beside the old code,
-   not wired into production. The fixture backend scripts refusals, crashes,
-   lost outcomes and quota results. Every adapter passes the suite before it
-   serves a conversation.
-3. **Adapters for the harnesses actually in use** (the inventory says which):
-   Claude as one adapter with modes, Codex behind the same contract, the ACP
-   family. Harnesses nobody uses are not ported.
-4. **Engine choice at every entry point.** Every entry point (Telegram, web,
-   Matrix and mailbox inbound, A2A, session requests, controller calls,
-   heartbeat and alert producers, owner socket) resolves the owning engine
-   from one per-conversation flag. Only one engine owns a conversation at a
-   time. The new engine has per-conversation stop before the first flip. The
-   two-engine period ends at step 6.
-5. **Move conversations.** For each: bring it to rest (hold, no running turn, no
-   submitting original, native goal continuation suppressed, no
-   `external_writer` activity since the export), export, import into the new
-   engine with the originals received meanwhile, verify, flip, live exchange. A human stop during a move wins: the
-   move aborts and the conversation stays on its current engine. Start with a test conversation, then the review topics, then one
-   general, then the rest by body. A failure re-imports into the old engine.
-6. **Delete.** When no conversation on any body has been on the old engine for
-   seven days, the old engine is deleted and its tables one release later.
-   Mechanisms marked *drop* are never ported; their code goes with the
-   old engine.
+| Milestone | Work | Exit criterion |
+|---|---|---|
+| **M0 Inventory** | Fill §3 from every body's store and logs through snapshots or read-only transactions (no owner-socket or store writes; counts only) | Keep / rebuild / drop list with a spec clause per verdict, reviewed adversarially |
+| **M1 Continuity export and verify** | `gateway continuity export` / `verify` against today's Gateway (§2); bundles within the build-storage floor | Export and verify clean for every conversation of one body; runbook R1 written |
+| **M2 Core, reference adapter, conformance suite** | Core (A.3) beside the old code, not wired into production; fixture backend; suite (A.4); engineering standard (§7) in CI | Reference passes the suite; budgets (A.5) met; runbook R4 written |
+| **M3 Adapters in use** | Claude (one adapter with modes), Codex behind the contract, the ACP family the inventory names | Each passes the suite and holds its budget |
+| **M4 Engine flag** | Every entry point (Telegram, web, Matrix and mailbox, A2A, session requests, controller, heartbeat and alert producers, owner socket) resolves the owning engine from one per-conversation flag; per-conversation stop in the new engine | A test conversation flips both ways with export/verify clean; runbooks R2, R3 written |
+| **M5 Move conversations** | Order: test, then review topics, then the maintaining daimon's own general, then the rest by body | Every conversation on the new engine, each with a clean verify and a live exchange; C9-C12 checked live |
+| **M6 Delete** | Old engine deleted after seven days with no conversation on it; its tables one release later; *drop* mechanisms never ported | Code within budgets (A.5); no `Harness::` branch outside adapters |
 
-Measures: conversations moved; continuity verify results (target: zero
-discrepancies); lines remaining (A.5); incidents per class.
+Measures: conversations moved; verify discrepancies (target zero); lines
+remaining (A.5); incidents per class.
+
+### 5.1 Procedures (runbooks)
+
+Each is written as `docs/runbooks/core-*.md` in its milestone and is the only
+supported way to do the step.
+
+- **R1 Export and verify** (M1). Snapshot read, export, verify against the
+  owning engine, record the result and any proportional loss (§2) in one line.
+- **R2 Move a conversation** (M4). Place a hold; wait for rest (no running turn,
+  no submitting original, native goal continuation suppressed, no
+  `external_writer` activity); export; import with the originals received
+  meanwhile; verify; flip the flag; release the hold; live exchange. A human
+  stop at any point aborts and leaves the conversation where it was.
+- **R3 Roll back a conversation** (M4). Hold; export from the engine that owns it
+  now, including what it accepted after the flip; import into the other engine;
+  verify; flip back; release; live exchange.
+- **R4 Adapter conformance** (M2). Build the adapter, declare its capability
+  profile and contract version, run the suite for that profile, record the
+  result; an adapter serves no conversation before it passes.
 
 ## 6. Risks to continuity this plan must handle
 
@@ -171,7 +192,7 @@ discrepancies); lines remaining (A.5); incidents per class.
    reports it as an attributed original (capability `external_writer`).
 3. **Native sessions the new adapter cannot resume:** seed plus archive; the
    live proof checks that the daimon still knows what it was doing.
-4. **Multi-human conversations:** if step 0 finds any, the conversation record
+4. **Multi-human conversations:** if M0 finds any, the conversation record
    carries participants, not one human.
 5. **Memory** lives in DMK outside Gateway; the plan never touches it, and the
    live proof checks that recall still works from the moved conversation.
@@ -184,7 +205,7 @@ discrepancies); lines remaining (A.5); incidents per class.
 
 The new core, its adapters and its modules are written to be maintained for
 years and to be merged with other projects. Every rule below is checkable, and
-most are enforced in CI from step 2 on. They apply to new code; old-engine code
+most are enforced in CI from M2 on. They apply to new code; old-engine code
 is deleted, not brought up to them.
 
 1. **Boundaries.** The core is its own crate (`daimon-core`) with a documented
@@ -211,7 +232,7 @@ is deleted, not brought up to them.
    in code; the adapter conformance suite (A.4) for every adapter; property
    tests (`proptest` or equivalent) for the queue, original and turn state
    machines, covering arbitrary interleavings of submit, steer, interrupt,
-   crash, restart and lost outcome. From step 2, every incident fix adds a
+   crash, restart and lost outcome. From M2, every incident fix adds a
    regression test for its class.
 6. **Decisions are recorded.** Each architectural decision is an ADR in
    `docs/adr/` (context, decision, consequences, status), including the ones
@@ -404,7 +425,7 @@ What we take from it is the contract's minimality, not necessarily the program:
 ### A.5 Size budgets (acceptance)
 
 Counted as non-blank, non-comment lines of non-test code; tests are reported,
-not budgeted. `scripts/size_budget.py` (part of step 2) reports them on every
+not budgeted. `scripts/size_budget.py` (part of M2) reports them on every
 pull request and in every release record.
 
 | Part | Budget | Today (approximate) |
@@ -415,6 +436,6 @@ pull request and in every release record.
 | All modules together | ≤ ~30,000 | ~150,000 |
 
 A part over its budget is not accepted until it is cut, or its pull request
-argues why the budget is wrong. Steps 1 and 2 add code beside the old engine
-within their budgets, and steps 3-4 add adapters and the entry flag within
-theirs; steps 5-6 are net negative in total lines.
+argues why the budget is wrong. M1 and M2 add code beside the old engine
+within their budgets, and M3-M4 add adapters and the entry flag within
+theirs; M5-M6 are net negative in total lines.
