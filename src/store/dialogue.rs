@@ -248,6 +248,25 @@ impl Store {
         original_on(&conn, key, human, native, reference, channel, false)
     }
 
+    /// The original continued by this Claude quota-continuation turn of the
+    /// general, if it is one.
+    pub(crate) fn general_quota_continuation_original(
+        &self,
+        key: SessionKey,
+        human: i64,
+        local: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(super::general_quota::quota_continuation_input_on(
+            &conn,
+            local,
+            key,
+            human,
+            &self.instance_id,
+        )?
+        .map(|input| input.id))
+    }
+
     pub(crate) fn interaction_portable_entry_source(
         &self,
         key: SessionKey,
@@ -255,6 +274,25 @@ impl Store {
         local: i64,
     ) -> Result<SourceInput> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        if let Some(input) = super::general_quota::quota_continuation_input_on(
+            &conn,
+            local,
+            key,
+            human,
+            &self.instance_id,
+        )? {
+            let reference = InputReference::Conversation(input.id.clone());
+            return Ok(original_on(
+                &conn,
+                key,
+                human,
+                &input.native,
+                &reference,
+                "conversation",
+                false,
+            )?
+            .0);
+        }
         let input = super::conversation_inputs::portable_controller_input_on(
             &conn,
             local,
@@ -439,16 +477,43 @@ impl Store {
                 None,
             ),
             EntryExecution::Portable(local) => {
-                let input = super::conversation_inputs::portable_controller_input_on(
+                // A Claude quota continuation of the general admits the refused
+                // Codex original as that Codex entry would have.
+                match super::general_quota::quota_continuation_input_on(
                     &tx,
                     local,
                     key,
                     human,
                     &self.instance_id,
-                )?;
-                let original = conversation_source(&input);
-                require_portable_reference(&original, &reference)?;
-                (original, Some(input))
+                )? {
+                    Some(input) => {
+                        let reference = InputReference::Conversation(input.id.clone());
+                        let original = original_on(
+                            &tx,
+                            key,
+                            human,
+                            &input.native,
+                            &reference,
+                            "conversation",
+                            false,
+                        )?
+                        .0;
+                        require_portable_reference(source, &reference)?;
+                        (original, None)
+                    }
+                    None => {
+                        let input = super::conversation_inputs::portable_controller_input_on(
+                            &tx,
+                            local,
+                            key,
+                            human,
+                            &self.instance_id,
+                        )?;
+                        let original = conversation_source(&input);
+                        require_portable_reference(&original, &reference)?;
+                        (original, Some(input))
+                    }
+                }
             }
         };
         original.target_sessions = source.target_sessions.clone();

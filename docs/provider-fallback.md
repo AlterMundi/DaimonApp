@@ -94,7 +94,15 @@ provider quota. When Codex serves it (`general_harness` omitted or
      turn.
    A refusal after observed work, uncertain effects, a Stop fence, a
    maintenance hold or an open turn-failure circuit is never continued.
-3. **Return.** At the reset the entry returns to its Codex thread like a
+   From that Claude continuation turn the integrator's controller reads and
+   dispatches the refused web original (the still-accepted conversation input
+   of the refused Codex turn) exactly as the Codex entry would have; session
+   requests from that turn name the original to dispatch instead.
+3. **Codex-bound inputs wait.** While Claude stands in, a routed input that
+   targets the general on its Codex execution (for example a session result)
+   stays queued instead of reaching the exhausted Codex; the ordinary queue
+   recovery delivers it once Codex serves the general again.
+4. **Return.** At the reset the entry returns to its Codex thread like a
    topic (no running turn, queued Claude delivery or portable original), and
    the next Codex turn carries the seed of what Claude did meanwhile.
 

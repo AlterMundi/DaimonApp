@@ -1962,6 +1962,18 @@ pub(super) fn dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Resu
     dispatch_admission_allowed(shared, i, false)
 }
 
+/// While Claude stands in for an exhausted Codex on the general, an input
+/// bound to the general's Codex execution must wait instead of reaching Codex.
+fn general_codex_held(
+    cfg: &crate::interaction::InteractionConfig,
+    target: SessionKey,
+    harness: Option<crate::execution::Harness>,
+) -> bool {
+    cfg.general_harness() == crate::execution::Harness::Codex
+        && cfg.general_claude(target).is_some()
+        && harness.is_none_or(|harness| harness == crate::execution::Harness::Codex)
+}
+
 pub(super) fn dispatch_admission_allowed(
     shared: &Arc<AppShared>,
     i: &Instruction,
@@ -1969,6 +1981,16 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
+    if general_codex_held(
+        &cfg,
+        i.target,
+        i.target_execution.as_ref().map(|b| b.harness),
+    ) {
+        // Kept queued, never sent to the exhausted Codex: the ordinary queue
+        // recovery dispatches it once Codex serves the general again.
+        tracing::info!(instruction = %i.id, "Codex input of the general waits while Claude stands in");
+        return Ok(false);
+    }
     let configured = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));
@@ -3563,6 +3585,37 @@ mod heartbeat_routing_tests {
         assert!(runs[&target].active.is_none());
         assert!(runs[&target].native_turn.is_none());
         assert!(runs[&target].pending.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod general_codex_hold_tests {
+    use super::*;
+    use crate::execution::Harness;
+
+    /// A routed input bound to the general's Codex execution is not sent to
+    /// Codex while Claude stands in for it; it waits for the return.
+    #[test]
+    fn a_codex_input_of_the_general_waits_while_claude_stands_in() {
+        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(serde_json::json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                        "embodiment_id":"embodiment:fixture"}}}
+        }))
+        .unwrap();
+        let entry = cfg.entry();
+        let topic = SessionKey::new(100, Some(7));
+        assert!(!general_codex_held(&cfg, entry, Some(Harness::Codex)));
+        cfg.fallback_routes.replace([(1, Harness::Claude)]);
+        assert!(general_codex_held(&cfg, entry, Some(Harness::Codex)));
+        assert!(general_codex_held(&cfg, entry, None));
+        assert!(!general_codex_held(&cfg, entry, Some(Harness::Claude)));
+        assert!(!general_codex_held(&cfg, topic, Some(Harness::Codex)));
+        cfg.fallback_routes.replace([]);
+        assert!(!general_codex_held(&cfg, entry, Some(Harness::Codex)));
     }
 }
 
