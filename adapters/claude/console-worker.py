@@ -1532,6 +1532,26 @@ def release_quota_retry(console, native):
     return False
 
 
+def steer_reply_instructions(sid, goal):
+    """Ask for an answer now to a human message that arrived during the work."""
+    work = "goal work" if goal else "work"
+    resume = "let the native goal continue" if goal else "continue the current work"
+    return (
+        "\n\n[Gateway delivery instructions]\n"
+        "The paired human wrote this message while you were working. Before doing more "
+        f"{work}, answer it now in assistant text, in the human's language, in one or two "
+        "sentences: reply to what they asked, say briefly what you are doing, and ask whether "
+        "to continue, unless the human requests silence or deferred reporting. Start the reply "
+        "with this exact line, then put the answer below it:\n"
+        f"[Gateway reply {sid}]\n"
+        "After the answer, place this exact line before any progress or coverage report:\n"
+        f"[Gateway end reply {sid}]\n"
+        "Use these markers only for the answer to this message. A check-in needs "
+        "an answer in assistant text rather than in a tool call or private reasoning. "
+        f"After the reply, {resume} unless the human asked you to stop or change it."
+    )
+
+
 def goal_reply_body(text, correction):
     marker = f"[Gateway reply {correction}]"
     if not text.startswith(marker + "\n"):
@@ -2303,7 +2323,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
              **({"progressStream": True} if progress_offered and full_access else {}),
              **({"workspace": start["workspace"]} if "workspace" in start else {}),
              **({"steering": True} if steering_offered else {}),
-             **({"liveCorrectionReplies": True} if goal_condition and steering_offered else {}),
+             **({"liveCorrectionReplies": True} if steering_offered else {}),
              **({"liveGoalClear": True} if goal_condition and steering_offered else {}),
              **({"targetedInterrupt": True} if full_access else {}))
     decision = cmw.frame(12)
@@ -2326,7 +2346,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             waits({"event": "lease_wait_end", "inputId": start.get("inputId"), "noticed": noticed,
                    "waitedSeconds": round(time.monotonic() - began + LEASE_NOTICE_SECONDS, 1)})
     steering = steering_offered and decision.get("steering") is True
-    live_replies = bool(goal_condition and steering and decision.get("liveCorrectionReplies") is True)
+    # A human message steered into any running turn (an encargo, a return, a
+    # goal round, the human's own work) is answered in the turn, as native
+    # Claude Code answers what a person types while it works.
+    live_replies = bool(steering and decision.get("liveCorrectionReplies") is True)
     live_goal_clear = bool(goal_condition and steering and decision.get("liveGoalClear") is True)
     interruptible = decision.get("targetedInterrupt") is True
     progress = progress_offered and decision.get("progressStream") is True
@@ -2448,18 +2471,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             continue
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
                         if live_replies:
-                            steer_packet += (
-                                "\n\n[Gateway delivery instructions]\n"
-                                "Before doing more goal work, address this human message in assistant text "
-                                "unless the human requests silence or deferred reporting. Start the reply "
-                                "with this exact line, then put the answer below it:\n"
-                                f"[Gateway reply {sid}]\n"
-                                "After the answer, place this exact line before any progress or coverage report:\n"
-                                f"[Gateway end reply {sid}]\n"
-                                "Use these markers only for the answer to this message. A check-in needs "
-                                "an answer in assistant text rather than in a tool call or private reasoning. "
-                                "After the reply, let the native goal continue."
-                            )
+                            steer_packet += steer_reply_instructions(sid, goal_condition is not None)
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
@@ -2522,7 +2534,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     stop_seen_at = None
                     final_answer_id = final_goal_status_id = final_prompt_snapshot_id = None
                     final_summary_id = transcript_finished_at = None
-                if live_replies and goal_verified:
+                if live_replies and (goal_verified or not goal_condition):
                     response = correction_reply.observe(row, native, goal_condition, pending_steers)
                     if response:
                         sid, reply, text = response

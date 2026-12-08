@@ -686,6 +686,52 @@ pub(super) fn notice_original(shared: Arc<AppShared>, origin: ReturnRoute, text:
     notice_with(shared, origin, text, None, true);
 }
 
+/// A visible status in a topic itself, not in reply to any message: its web
+/// view reads it from the integrator stream and its Telegram topic receives
+/// it as a message. Used when the original was written elsewhere (the general
+/// conversation routed it here) and the topic must show what happened to it.
+pub(super) fn notice_topic(shared: Arc<AppShared>, key: SessionKey, text: String) {
+    let origin = ReturnRoute {
+        chat_id: key.chat_id,
+        thread_id: key.thread_id,
+        message_id: None,
+    };
+    notice_with(shared.clone(), origin, text.clone(), None, true);
+    tokio::spawn(async move {
+        for part in split_text(&text, 3000) {
+            let msg = SendMessage::html(
+                key.chat_id,
+                Some(key.thread_id).filter(|id| *id != 0),
+                render_markdown_to_html(&part),
+            );
+            match shared
+                .telegram
+                .send_message_checked(key.chat_id, || {
+                    let Some(cfg) = shared.config.interaction.as_ref() else {
+                        return Ok(None);
+                    };
+                    if !shared
+                        .store
+                        .get_user(cfg.human_id)?
+                        .is_some_and(|u| u.allowed)
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some((msg, ())))
+                })
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::warn!("Topic notice could not be confirmed");
+                    break;
+                }
+            }
+        }
+    });
+}
+
 enum NoticeFailure {
     Context(i64),
     NativeSession(i64),

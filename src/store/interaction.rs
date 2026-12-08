@@ -1141,6 +1141,17 @@ impl Store {
                   AND json_extract(author.doc,'$.authorized_human')=?4
                   AND json_extract(author.doc,'$.pinned_native_session')=t.native_thread_id
                   AND json_extract(prior.doc,'$.quota_recovery.claim')=i.id
+             ) OR EXISTS (
+                -- Any other root of this human's own topic (a goal round, a
+                -- return, a late packet, an encargo): the paired human's
+                -- original enters it at the next native boundary.
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                LEFT JOIN interaction_session_authors author ON author.input_id=src.id
+                WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.human_id=?4
+                  AND (author.input_id IS NULL
+                    OR json_extract(author.doc,'$.authorized_human')=?4)
              ))",
             params![local, key.chat_id, key.thread_id, human],
         )?;

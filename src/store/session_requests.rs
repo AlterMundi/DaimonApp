@@ -4572,6 +4572,100 @@ mod tests {
     }
 
     #[test]
+    fn a_human_original_enters_a_running_turn_whatever_started_it() {
+        // Reproduction: an encargo from another topic is running in this
+        // topic and the paired human writes to it. The original must enter
+        // the running turn, also when a goal round or a return started it.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, _, parent, profile) = paired_codex_handoff_fixture(&store);
+        let target = SessionKey::new(100, Some(10));
+        store
+            .ensure_session(target, 100, &super::super::tests::defaults())
+            .unwrap();
+        let (_, root, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                caller.codex_thread_id.as_deref().unwrap(),
+                "parent-turn",
+                &parent.id,
+                "encargo",
+                target,
+                "Slice the siren",
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(true),
+                None,
+                false,
+            )
+            .unwrap();
+        let (local, _) = store
+            .begin_routed_portable(
+                &root,
+                &TurnRequest {
+                    session_key: target,
+                    from_user_id: 100,
+                    prompt: root.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(store.expose_routed_portable(
+            &root, local,
+            &json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"}),
+            &json!({"native_session_id":Uuid::now_v7(),"native_session_scope":"a".repeat(64)}),
+            true, Default::default(),
+        ).unwrap());
+        let started = std::time::Instant::now();
+        assert!(store.human_steer_allowed(local, target, 100, true).unwrap());
+        for kind in [
+            "goal_continuation",
+            "session_result",
+            "rollout_continuation",
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_authors SET doc=json_set(doc,'$.kind',?2)
+                     WHERE input_id=?1",
+                    params![root.input_id, kind],
+                )
+                .unwrap();
+            assert!(
+                store.human_steer_allowed(local, target, 100, true).unwrap(),
+                "{kind}"
+            );
+            assert!(
+                store
+                    .human_steer_allowed(local, target, 100, false)
+                    .unwrap(),
+                "{kind}"
+            );
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Work authorized for another human is never steered by this one.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_session_authors SET doc=json_set(doc,'$.authorized_human',7)
+                 WHERE input_id=?1",
+                params![root.input_id],
+            )
+            .unwrap();
+        assert!(!store.human_steer_allowed(local, target, 100, true).unwrap());
+    }
+
+    #[test]
     fn claude_live_reply_returns_only_its_accepted_handoff() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
