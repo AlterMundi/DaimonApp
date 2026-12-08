@@ -13,7 +13,8 @@ for example `ai003`.
   Credentials never leave that directory. Do not copy them to another host,
   directory or artifact. A body on another host does not use these slots.
   Serving it would need remote execution on ITACA, which this pool does not
-  provide.
+  provide. Such a body runs its own pool with fresh logins of the same seats:
+  see [fleet-body-claude-pool.md](fleet-body-claude-pool.md).
 - **Broker.** `adapters/claude/account-pool.py` with the private pool file
   and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
   host calls it and serializes on one immediate SQLite transaction.

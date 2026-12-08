@@ -1,0 +1,144 @@
+"""Synthetic body for scripts/fleet_body_check.py; no service, provider or network."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import fleet_body_check as f
+
+CHAT, ENTRY = 100, 900
+
+
+class Cases(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = self.root = Path(temp.name)
+        self.release = root / 'release'
+        self.release.mkdir()
+        self.binary = self.release / 'daimon-gateway'
+        self.binary.write_bytes(b'gateway')
+        (self.release / 'release.json').write_text(json.dumps(
+            {'tag': 'gateway-2026.12.08.9', 'commit': 'c', 'sha256': hashlib.sha256(b'gateway').hexdigest()}))
+        self.claude = root / 'claude'
+        self.claude.write_text('#!/bin/sh\necho "2.1.325 (Claude Code)"\n')
+        self.claude.chmod(0o755)
+        self.pool = root / 'pool.json'
+        self.write_pool([{'slot': 'ai003', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
+                         {'slot': 'ai004', 'email': 'b@example.test', 'configurationDirectory': '/p/b'}])
+        self.profile = root / 'owner.json'
+        self.profile.write_text(json.dumps({'binary': str(self.claude), 'cliVersion': '2.1.325',
+                                            'accountPoolFile': str(self.pool)}))
+        self.console = root / 'console'
+        self.console.mkdir()
+        (self.console / 'topics.json').write_text('{}')
+        (self.console / 'topic-1.json').write_text(json.dumps({'binary': '/c', 'accountPoolFile': str(self.pool)}))
+        self.db = root / 'gateway.sqlite3'
+        c = sqlite3.connect(self.db)
+        c.executescript('''
+        CREATE TABLE sessions(id INTEGER PRIMARY KEY,chat_id INTEGER,thread_id INTEGER,session_title TEXT,codex_thread_id TEXT,
+          force_fresh_thread INTEGER DEFAULT 0,cwd TEXT,model TEXT,reasoning_effort TEXT,topic_folder TEXT,busy INTEGER DEFAULT 0,
+          creator_user_id INTEGER,updated_at TEXT);
+        CREATE TABLE turns(id INTEGER PRIMARY KEY,session_id INTEGER,prompt TEXT,assistant_text TEXT,status TEXT,started_at TEXT,
+          execution_harness TEXT DEFAULT 'codex',native_thread_id TEXT);
+        CREATE TABLE conversation_inputs(id TEXT PRIMARY KEY,session_id INTEGER,phase TEXT,retired INTEGER DEFAULT 0,created_at TEXT);
+        ''')
+        for sid, topic, folder, cwd in [(1, 7, 'A--100-7', '/t/a'), (2, 8, 'B--100-8', '/t/b'), (3, ENTRY, 'G--100-900', '/t/g')]:
+            c.execute('INSERT INTO sessions VALUES(?,?,?,?,NULL,0,?,"opus","medium",?,0,1,"r")',
+                      (sid, CHAT, topic, 'T', cwd, folder))
+        c.execute('INSERT INTO conversation_inputs VALUES("u1",2,"uncertain",0,"t")')
+        c.commit(); c.close()
+        self.config = root / 'gateway.toml'
+        self.write_config()
+
+    def write_pool(self, accounts, failover=True):
+        self.pool.write_text(json.dumps({'binary': '/c', 'stateDirectory': '/s', 'failover': failover, 'accounts': accounts}))
+        os.chmod(self.pool, 0o600)
+
+    def write_config(self, fallback='enabled = false', general='general_harness = "claude"', extra=''):
+        self.config.write_text(f'''db_path = {json.dumps(str(self.db))}
+[telegram]
+external_polling = true
+[interaction]
+human_id = 1
+chat_id = {CHAT}
+topic_id = {ENTRY}
+{general}
+[[interaction.targets]]
+name = "A"
+topic_id = 7
+harness = "claude"
+[[interaction.targets]]
+name = "B"
+topic_id = 8
+harness = "claude"
+{extra}
+[interaction.provider_fallback]
+{fallback}
+[interaction.claude_foreground]
+interaction_direct = true
+worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.profile))}, "--topic-models-v1", "--session-selection-v1"]
+''')
+
+    def check(self, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = f.main(['--config', str(self.config), '--gateway-bin', str(self.binary),
+                           '--expect-tag', 'gateway-2026.12.08.9', '--expect-claude', '2.1.325',
+                           '--console-dir', str(self.console), '--codex-home', str(self.root / 'none'), *extra])
+        result = json.loads(out.getvalue())
+        return code, {c['check']: c for c in result['checks']}
+
+    def test_conforming_body_passes_and_reports_uncertain_inputs_only_as_info(self):
+        code, checks = self.check()
+        self.assertEqual(code, 0, {k: v for k, v in checks.items() if not v['ok']})
+        self.assertEqual(checks['uncertain_inputs']['level'], 'info')
+        self.assertEqual(checks['uncertain_inputs']['detail']['per_session'], {'2': 1})
+        self.assertNotIn('example.test', json.dumps(checks))
+
+    def test_cross_provider_fallback_and_codex_general_fail(self):
+        self.write_config(fallback='enabled = true', general='')
+        code, checks = self.check()
+        self.assertEqual(code, 1)
+        self.assertFalse(checks['no_provider_fallback']['ok'])
+        self.assertFalse(checks['general_harness']['ok'])
+
+    def test_pinned_seat_profile_and_thin_pool_fail(self):
+        (self.console / 'pinned.json').write_text(json.dumps({'binary': '/c', 'configurationDirectory': '/p/a'}))
+        self.write_pool([{'slot': 'hb01', 'email': 'a@example.test', 'configurationDirectory': '/p/a'},
+                         {'slot': 'ai004', 'email': 'b@example.test', 'configurationDirectory': '/p/b', 'drainingAt': 1}])
+        code, checks = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(checks['console_profiles']['detail']['pinned_seat'], ['pinned.json'])
+        self.assertEqual(checks['pool']['detail']['usable'], ['hb01'])
+        self.assertFalse(checks['pool']['ok'])
+
+    def test_codex_topic_and_shared_workspace_fail_unless_kept(self):
+        self.write_config(extra='')
+        with contextlib.closing(sqlite3.connect(self.db)) as c:
+            c.execute('INSERT INTO sessions VALUES(4,100,9,"T",NULL,0,"/t/a","x","m",NULL,0,1,"r")')
+            c.commit()
+        code, checks = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual([t['topic'] for t in checks['topics_on_claude']['detail']['not_claude']], [9])
+        self.assertEqual(checks['topic_folders']['detail']['without_folder'], [4])
+        code, checks = self.check('--keep', '9')
+        self.assertTrue(checks['topics_on_claude']['ok'])
+
+    def test_wrong_release_or_claude_version_fail(self):
+        self.binary.write_bytes(b'other')
+        self.claude.write_text('#!/bin/sh\necho "2.1.332 (Claude Code)"\n')
+        code, checks = self.check()
+        self.assertFalse(checks['gateway_release']['ok'])
+        self.assertFalse(checks['owner_profile']['ok'])
+
+
+if __name__ == '__main__':
+    unittest.main()
