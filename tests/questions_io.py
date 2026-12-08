@@ -28,6 +28,16 @@ import traceback
 WAIT_SCALE = max(1.0, float(os.environ.get('TELECODEX_TEST_WAIT_SCALE') or 1))
 
 
+def client_gone(connection):
+    """True when the HTTP client already closed its end (its process exited)."""
+    try:
+        return connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b''
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
+
+
 class Journey:
     def __init__(self, binary, mode, *, state=None, resume=False):
         self.binary, self.mode = binary, mode
@@ -111,7 +121,13 @@ class Journey:
                     with owner.lock:
                         if hasattr(owner, 'poll_offsets'):
                             owner.poll_offsets.append(payload.get('offset') or 0)
-                        if getattr(owner, 'acknowledged_updates', False):
+                        if client_gone(self.connection):
+                            # A poll the stopped Gateway sent before it exited can
+                            # reach this handler only after a restart's new update
+                            # was queued (a loaded runner delays the handler thread).
+                            # Its client is gone: never hand it an update to lose.
+                            result = []
+                        elif getattr(owner, 'acknowledged_updates', False):
                             # A response can be lost during listener replacement.
                             # Telegram confirms updates only through the next offset.
                             while owner.updates and owner.updates[0]['update_id'] < (payload.get('offset') or 0):
