@@ -893,7 +893,19 @@ pub(super) fn source_on(
     entry: SessionKey,
     id: &str,
 ) -> Result<Option<Value>> {
-    source_with_project_lineage(conn, human, entry, id, None)
+    source_with_project_lineage(conn, human, entry, id, None, None)
+}
+
+/// The source an input quotes, read for that input: its own amendment of the
+/// quoted request does not make the quoted text a pending correction.
+pub(super) fn quoted_source_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    id: &str,
+    quoting: &str,
+) -> Result<Option<Value>> {
+    source_with_project_lineage(conn, human, entry, id, None, Some(quoting))
 }
 
 pub(super) fn project_source_on(
@@ -903,7 +915,7 @@ pub(super) fn project_source_on(
     id: &str,
     project: SessionKey,
 ) -> Result<Option<Value>> {
-    source_with_project_lineage(conn, human, entry, id, Some(project))
+    source_with_project_lineage(conn, human, entry, id, Some(project), None)
 }
 
 fn source_with_project_lineage(
@@ -912,6 +924,7 @@ fn source_with_project_lineage(
     entry: SessionKey,
     id: &str,
     project: Option<SessionKey>,
+    quoting: Option<&str>,
 ) -> Result<Option<Value>> {
     let (entry_session, mut entry_native) = entry_on(conn, human, entry)?;
     let mut source = if let Some(publication) = id
@@ -982,7 +995,10 @@ fn source_with_project_lineage(
             return Ok(None);
         };
         let delivery: crate::interaction::Delivery = serde_json::from_str(&doc)?;
-        let (current, pending) = super::routing::delivery_freshness(conn, &delivery)?;
+        let (current, pending) = match quoting {
+            Some(quoting) => super::routing::delivery_freshness_quoted(conn, &delivery, quoting)?,
+            None => super::routing::delivery_freshness(conn, &delivery)?,
+        };
         if (delivery.origin.chat_id != entry.chat_id
             || delivery.origin.thread_id != entry.thread_id)
             && pending
@@ -2081,6 +2097,126 @@ mod tests {
         ).unwrap();
         assert!(
             claude_quoted_seed_on(&conn, &original, &reply, instruction.target)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_reply_that_amends_the_quoted_request_keeps_its_own_quote() {
+        use crate::store::conversation_routing::ConversationReply;
+        use crate::store::routed_portable::{claude_quoted_seed_for, claude_quoted_seed_on};
+
+        let (_file, store, entry, _, instruction, body) = setup();
+        let observed = store
+            .interaction_presentation_list(100, entry, 0, 0)
+            .unwrap();
+        let result = &observed["items"][0];
+        let reply = ConversationReply {
+            source: result["id"].as_str().unwrap().into(),
+            revision: result["revision"].as_str().unwrap().into(),
+            context_only: false,
+        };
+        let binding = {
+            let conn = store.conn.lock().unwrap();
+            entry_binding(&conn, 100, entry, entry_on(&conn, 100, entry).unwrap().0).unwrap()
+        };
+        let (original, _) = store
+            .conversation_input_capture_files(
+                100,
+                entry,
+                &binding,
+                &Uuid::now_v7().to_string(),
+                "The code expired, again please.",
+                Some(reply.clone()),
+                None,
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        let original = store
+            .conversation_input_read(100, entry, &original.id)
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let expected =
+            json!({"source":reply.source,"revision":reply.revision,"assistant":body.trim_end()});
+        assert_eq!(
+            claude_quoted_seed_on(&conn, &original, &reply, instruction.target).unwrap(),
+            Some(expected.clone())
+        );
+        // The reply itself becomes a queued instruction amending the quoted
+        // request. Reported case: its own amendment made the quote a pending
+        // correction, the input was held with "context unavailable".
+        let delivery = reply.source.strip_prefix("delivery:").unwrap();
+        let request: String = conn
+            .query_row(
+                "SELECT request_id FROM interaction_deliveries WHERE id=?1",
+                [delivery],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // The quoted result is shown outside its own topic, where a pending
+        // correction hides it from other readers.
+        conn.execute(
+            "UPDATE interaction_deliveries SET doc=json_set(doc,'$.origin.thread_id',99) WHERE id=?1",
+            [delivery],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO topic_publications(local_turn,session_id,human_id,kind,source,body,phase,instance_id,created_at)
+             SELECT o.local_turn,e.id,100,'portable_entry_exchange',d.result_id,'x','sent','test','2026-01-01T00:00:00Z'
+             FROM interaction_deliveries d JOIN interaction_results o ON o.id=d.result_id
+             JOIN sessions e ON e.chat_id=?2 AND e.thread_id=?3 WHERE d.id=?1",
+            params![delivery, entry.chat_id, entry.thread_id],
+        )
+        .unwrap();
+        let amending = Uuid::now_v7().to_string();
+        let input = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
+             SELECT ?1,human_id,NULL,channel,?1,origin_chat,origin_thread,origin_message,doc,created_at
+             FROM interaction_sources WHERE id=(SELECT input_id FROM interaction_instructions WHERE id=?2)",
+            params![input, instruction.id],
+        )
+        .unwrap();
+        let mut doc = serde_json::to_value(&instruction).unwrap();
+        doc["input_id"] = json!(input);
+        doc["id"] = json!(amending);
+        doc["relation"] = json!({"kind":"amends","requests":[request]});
+        doc["requests"] = json!([request]);
+        doc["phase"] = json!("queued");
+        conn.execute(
+            "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+             SELECT ?1,?4,session_id,(SELECT max(sequence)+1 FROM interaction_instructions),'queued',?2,instance_id
+             FROM interaction_instructions WHERE id=?3",
+            params![amending, doc.to_string(), instruction.id, input],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO interaction_request_links(instruction_id,request_id) VALUES(?1,?2)",
+            params![amending, request],
+        )
+        .unwrap();
+        assert_eq!(
+            claude_quoted_seed_for(
+                &conn,
+                &original,
+                &reply,
+                instruction.target,
+                Some(&amending)
+            )
+            .unwrap(),
+            Some(expected)
+        );
+        // Any other reader still sees the correction pending.
+        assert!(
+            claude_quoted_seed_on(&conn, &original, &reply, instruction.target)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            claude_quoted_seed_for(&conn, &original, &reply, instruction.target, Some("other"))
                 .unwrap()
                 .is_none()
         );

@@ -1414,18 +1414,41 @@ pub(super) fn recover_on(conn: &Connection, writer: &str, recover_resident: bool
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn claude_quoted_seed_on(
     conn: &Connection,
     original: &super::ConversationInput,
     reference: &super::conversation_routing::ConversationReply,
     target: SessionKey,
 ) -> Result<Option<Value>> {
+    claude_quoted_seed_for(conn, original, reference, target, None)
+}
+
+/// The quoted seed as the quoting instruction sees it. A reply that amends the
+/// request whose result it quotes must not invalidate its own quote.
+pub(super) fn claude_quoted_seed_for(
+    conn: &Connection,
+    original: &super::ConversationInput,
+    reference: &super::conversation_routing::ConversationReply,
+    target: SessionKey,
+    quoting: Option<&str>,
+) -> Result<Option<Value>> {
     if !reference.portable_quote_candidate() {
         return Ok(None);
     }
-    let Some(source) =
-        super::presentation::source_on(conn, original.human, original.entry, &reference.source)?
-    else {
+    let source = match quoting {
+        Some(quoting) => super::presentation::quoted_source_on(
+            conn,
+            original.human,
+            original.entry,
+            &reference.source,
+            quoting,
+        )?,
+        None => {
+            super::presentation::source_on(conn, original.human, original.entry, &reference.source)?
+        }
+    };
+    let Some(source) = source else {
         return Ok(None);
     };
     let Some(assistant) = source["text"]
@@ -3059,7 +3082,13 @@ impl Store {
                 .as_ref()
                 .filter(|reference| !reference.source.starts_with("session:"))
             {
-                let quote = claude_quoted_seed_on(&conn, &original, reference, input.target)?;
+                let quote = claude_quoted_seed_for(
+                    &conn,
+                    &original,
+                    reference,
+                    input.target,
+                    Some(&input.id),
+                )?;
                 let exact_quote_selected = reference.source.starts_with("delivery:")
                     || (reference.source.starts_with("native:")
                         && original.reply_text_sha256.is_some());
@@ -3248,7 +3277,13 @@ impl Store {
                 let Some(reference) = original.reply.as_ref() else {
                     return Ok(false);
                 };
-                claude_quoted_seed_on(&tx, &original, reference, current.target)?
+                claude_quoted_seed_for(
+                    &tx,
+                    &original,
+                    reference,
+                    current.target,
+                    Some(&current.id),
+                )?
             } else if let Some(reply) = telegram_reply_on(&tx, &source)? {
                 match claude_telegram_quote_on(&tx, &source, current.target, reply.message_id)? {
                     TelegramQuote::Selected(seed) => Some(seed),
