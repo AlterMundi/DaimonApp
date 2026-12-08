@@ -232,7 +232,8 @@ fn steer_tool_decisions_are_bounded_diagnostic_labels() {
 
 pub(super) struct WorkerProgress {
     drafts: tokio::sync::watch::Sender<String>,
-    task: tokio::task::JoinHandle<()>,
+    /// Detached: it ends through `ended`, never by abort.
+    _task: tokio::task::JoinHandle<()>,
     text: String,
     /// Durable messages for completed iterations of a native goal.
     checkpoints: Option<tokio::sync::mpsc::UnboundedSender<(u64, String)>>,
@@ -243,16 +244,17 @@ pub(super) struct WorkerProgress {
     drafting: bool,
     /// A step boundary (tool or subagent) may close a long-enough draft span.
     boundaries: Arc<tokio::sync::Notify>,
+    /// Ends drafting without aborting a send in flight, so a progress
+    /// message Telegram accepted is always recorded.
+    ended: tokio_util::sync::CancellationToken,
     finish: Option<DraftFinish>,
 }
 
 /// What a Telegram-backed progress releases when its turn ends.
 struct DraftFinish {
     shared: Arc<AppShared>,
-    telegram: crate::telegram::TelegramClient,
     key: crate::models::SessionKey,
     local_turn: i64,
-    progress_message: Arc<std::sync::Mutex<Option<i64>>>,
 }
 
 const MAX_DRAFT_CHARS: usize = 640;
@@ -264,9 +266,12 @@ const MAX_GOAL_CHECKPOINT_CHARS: usize = 3000;
 /// therefore ends after a bounded time (or at a step boundary once it has
 /// shown for a while): its latest text becomes a normal progress message,
 /// which clears the draft and frees the composer, and drafting pauses briefly.
-const DRAFT_SPAN: std::time::Duration = std::time::Duration::from_secs(22);
-const DRAFT_BOUNDARY_SPAN: std::time::Duration = std::time::Duration::from_secs(8);
-const DRAFT_PAUSE: std::time::Duration = std::time::Duration::from_secs(6);
+/// A span shows at most a third of a long turn: the composer stays usable
+/// for at least two thirds of it even when the stop button is not used.
+const DRAFT_SPAN: std::time::Duration = std::time::Duration::from_secs(10);
+const DRAFT_BOUNDARY_SPAN: std::time::Duration = std::time::Duration::from_secs(5);
+const DRAFT_PAUSE: std::time::Duration = std::time::Duration::from_secs(20);
+const DRAFT_PLACEHOLDER: &str = "Working…";
 const MAX_DRAFT_SPANS: i64 = 63;
 
 /// One active draft per private chat thread, stoppable by its human.
@@ -304,13 +309,23 @@ impl DraftStops {
 
     /// The human pressed the draft's stop button. Only the live preview ends;
     /// the native turn continues and its final reply is delivered as usual.
-    pub(super) fn stop(&self, chat: i64, thread: i64) -> bool {
+    pub(super) fn stop(&self, chat: i64, thread: i64, draft_id: i64) -> bool {
         let stops = self.0.lock().expect("draft stops poisoned");
-        stops.get(&(chat, thread)).is_some_and(|(_, token)| {
-            token.cancel();
-            true
-        })
+        // A late stop for an earlier turn's draft never ends the current one.
+        stops
+            .get(&(chat, thread))
+            .filter(|(local, _)| draft_turn(draft_id) == Some(*local))
+            .is_some_and(|(_, token)| {
+                token.cancel();
+                true
+            })
     }
+}
+
+/// The local turn a span's draft id belongs to (see `DraftSpans::draft_id`).
+fn draft_turn(draft_id: i64) -> Option<i64> {
+    (draft_id > 0 && draft_id % (MAX_DRAFT_SPANS + 1) != 0)
+        .then(|| draft_id / (MAX_DRAFT_SPANS + 1))
 }
 
 #[derive(Default)]
@@ -385,19 +400,17 @@ async fn close_draft_span(
     shown: &str,
     progress_message: &std::sync::Mutex<Option<i64>>,
 ) {
-    if shown.trim().is_empty() {
+    // A placeholder-only span says nothing; its draft simply expires.
+    if shown.trim().is_empty() || shown == DRAFT_PLACEHOLDER {
         return;
     }
     let thread = Some(key.thread_id).filter(|thread| *thread != 0);
     let body = format!("⏳ {}", html_escape::encode_safe(shown));
-    match telegram
-        .send_message(crate::telegram::SendMessage::html(
-            key.chat_id,
-            thread,
-            body,
-        ))
-        .await
-    {
+    let message = crate::telegram::SendMessage {
+        disable_notification: true,
+        ..crate::telegram::SendMessage::html(key.chat_id, thread, body)
+    };
+    match telegram.send_message(message).await {
         Ok(message) => {
             let previous = progress_message
                 .lock()
@@ -456,7 +469,9 @@ impl WorkerProgress {
         });
         let boundaries = Arc::new(tokio::sync::Notify::new());
         let progress_message = Arc::new(std::sync::Mutex::new(None));
+        let ended = tokio_util::sync::CancellationToken::new();
         let task = if drafting {
+            let ended = ended.clone();
             let stop = shared
                 .draft_stops
                 .register(key.chat_id, key.thread_id, local_turn);
@@ -473,6 +488,10 @@ impl WorkerProgress {
                     let resume = spans.paused_until.filter(|_| pending);
                     tokio::select! {
                         biased;
+                        // The turn ended or continues automatically: its final
+                        // reply or checkpoint is a normal message that clears
+                        // any shown draft.
+                        _ = ended.cancelled() => break,
                         _ = stop.cancelled() => {
                             if spans.started.is_some() {
                                 close_draft_span(&telegram, key, local_turn, &shown, &progress_message).await;
@@ -534,6 +553,7 @@ impl WorkerProgress {
                         delivered = true;
                     }
                     tokio::select! {
+                        _ = ended.cancelled() => {}
                         _ = stop.cancelled() => {}
                         _ = tokio::time::sleep(debounce) => {}
                     }
@@ -544,18 +564,17 @@ impl WorkerProgress {
         };
         Self {
             drafts,
-            task,
+            _task: task,
             text: String::new(),
             checkpoints: Some(checkpoints),
             checkpoint_task: Some(checkpoint_task),
             drafting,
             boundaries,
+            ended,
             finish: Some(DraftFinish {
                 shared: shared.clone(),
-                telegram,
                 key,
                 local_turn,
-                progress_message,
             }),
         }
     }
@@ -568,12 +587,13 @@ impl WorkerProgress {
     ) -> Self {
         Self {
             drafts,
-            task: tokio::spawn(std::future::pending()),
+            _task: tokio::spawn(std::future::pending()),
             text,
             checkpoints,
             checkpoint_task: None,
             drafting: true,
             boundaries: Arc::new(tokio::sync::Notify::new()),
+            ended: tokio_util::sync::CancellationToken::new(),
             finish: None,
         }
     }
@@ -582,13 +602,13 @@ impl WorkerProgress {
     fn end_drafts(&mut self) {
         if self.drafting {
             self.drafting = false;
-            self.task.abort();
+            self.ended.cancel();
         }
     }
 
     fn working(&self) {
         if self.drafting && self.text.is_empty() && self.drafts.borrow().is_empty() {
-            self.drafts.send_replace("Working…".to_owned());
+            self.drafts.send_replace(DRAFT_PLACEHOLDER.to_owned());
         }
     }
 
@@ -656,35 +676,19 @@ impl WorkerProgress {
 
 impl Drop for WorkerProgress {
     fn drop(&mut self) {
-        self.task.abort();
+        // Drafting ends; a send already in flight completes and is recorded.
+        self.ended.cancel();
         // Let queued checkpoints finish; closing the channel ends the task.
         self.checkpoints.take();
         self.checkpoint_task.take();
+        // The last progress message stays: the final reply is not confirmed
+        // here, and on a failed turn it is the only visible partial output.
         if let Some(finish) = self.finish.take() {
             finish.shared.draft_stops.release(
                 finish.key.chat_id,
                 finish.key.thread_id,
                 finish.local_turn,
             );
-            // The final reply carries the whole answer; the last interim
-            // progress message is removed once the turn ends.
-            let last = finish
-                .progress_message
-                .lock()
-                .expect("progress message poisoned")
-                .take();
-            if let Some(message) = last {
-                tokio::spawn(async move {
-                    if let Err(error) = finish
-                        .telegram
-                        .delete_message(finish.key.chat_id, message)
-                        .await
-                    {
-                        tracing::debug!(local_turn = finish.local_turn, %error,
-                            "Telegram did not remove the last progress message");
-                    }
-                });
-            }
         }
     }
 }
@@ -722,13 +726,21 @@ fn a_draft_stop_reaches_only_the_current_turn_in_its_thread() {
     let stops = DraftStops::default();
     let earlier = stops.register(42, 7, 1);
     let current = stops.register(42, 7, 2);
-    assert!(!stops.stop(42, 8));
+    let draft = |local: i64| DraftSpans::default().draft_id(local);
+    assert!(!stops.stop(42, 8, draft(2)));
+    // A late stop for the earlier turn's draft leaves the current one.
+    assert!(!stops.stop(42, 7, draft(1)));
+    assert!(!current.is_cancelled());
     // A finished earlier turn does not release its successor's registration.
     stops.release(42, 7, 1);
-    assert!(stops.stop(42, 7));
+    assert!(stops.stop(42, 7, draft(2)));
     assert!(current.is_cancelled() && !earlier.is_cancelled());
     stops.release(42, 7, 2);
-    assert!(!stops.stop(42, 7));
+    assert!(!stops.stop(42, 7, draft(2)));
+    let mut later = DraftSpans::default();
+    later.span = MAX_DRAFT_SPANS - 1;
+    assert_eq!(draft_turn(later.draft_id(9)), Some(9));
+    assert_eq!(draft_turn(0), None);
 }
 
 #[cfg(test)]
@@ -3442,7 +3454,9 @@ pub(super) async fn recover_resident_turn(
                 &app.shared,
                 input.target,
                 local,
-                !crate::interaction::native_claude_goal(&input.text),
+                // A recovered turn may be a session-authored goal; its original
+                // drafting decision is not retained, so it never drafts.
+                false,
             )
         });
     let muse_command = input.native_muse_command_id.map(|id| id.to_string());

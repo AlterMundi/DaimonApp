@@ -853,7 +853,11 @@ impl App {
             // that live preview; the native turn and its reply continue.
             if stop.chat.id > 0 && stop.chat.kind == "private" {
                 let thread = stop.message_thread_id.unwrap_or(0);
-                if !self.shared.draft_stops.stop(stop.chat.id, thread) {
+                if !self
+                    .shared
+                    .draft_stops
+                    .stop(stop.chat.id, thread, stop.draft_id)
+                {
                     tracing::debug!("A draft stop arrived for no active draft");
                 }
             }
@@ -1615,7 +1619,7 @@ impl App {
                         self.shared.telegram.send_message(crate::telegram::SendMessage {
                             chat_id: message.chat.id, message_thread_id: message.message_thread_id,
                             text: "Fork did not finish. Some creation steps may already have succeeded; inspect the private fork audit before retrying. Existing conversations were preserved.".to_string(),
-                            parse_mode: "HTML".to_string(), link_preview_options: None, reply_markup: None, reply_parameters: None,
+                            parse_mode: "HTML".to_string(), link_preview_options: None, reply_markup: None, reply_parameters: None, disable_notification: false,
                         }).await?;
                     }
                 }
@@ -3000,6 +3004,7 @@ impl App {
                     link_preview_options: None,
                     reply_markup: None,
                     reply_parameters: None,
+                    disable_notification: false,
                 })
                 .await?;
         }

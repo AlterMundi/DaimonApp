@@ -1883,6 +1883,9 @@ pub struct SendMessage {
     pub reply_markup: Option<InlineKeyboardMarkup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_parameters: Option<ReplyParameters>,
+    /// Deliver silently: interim progress must not buzz the human's phone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_notification: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1963,6 +1966,7 @@ impl SendMessage {
             link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: None,
             reply_parameters: None,
+            disable_notification: false,
         }
     }
 }
