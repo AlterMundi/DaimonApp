@@ -617,6 +617,21 @@ call's usage windows for that slot, and moves to a second slot only when the
 first was refused before any work (quota) or is logged out. `pool-call.py call
 <socket> < request.json` sends one request by hand.
 
+A second request shape, `daimon.pool-call.summary/v1`
+(`{schema, model, instructions, title, entries}`, model `claude-sonnet-5-5` or
+`claude-haiku-5-5`), returns `{summary, recent_indices}` for Gateway's observer
+(`docs/interaction.md`, "Pool summarizer"). A caller may send only the shapes
+its configuration lists in `"schemas"` (predicates only when absent), for
+example `{"socket": "<runtime dir>/pool-call/<being>-gateway.sock", "dailyCap":
+200, "schemas": ["daimon.pool-call.summary/v1"]}`. Entries are passed as one
+JSON array marked as untrusted data; the caller's policy text follows a fixed
+preamble in the system prompt. A summary request waits at most 30 s for the
+service's single call lock and then gets `{"state": "rejected", "code":
+"busy"}`; it counts against the daily cap only once it holds the lock.
+Predicate requests keep waiting for the lock as before. A configuration with
+`"schemas"` needs this release: older services refuse the key, so roll back
+the service code and its configuration together.
+
 ## Inventory (ITACA, 2026-12-05)
 
 Checked with `claude auth status` per directory. Only the login state and

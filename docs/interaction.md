@@ -1945,6 +1945,43 @@ Shutdown releases waiters into retained uncertainty, without retrying model work
 Foreground dialogue and worker capacity remain independent. This is an observer
 capacity bound, not a provider-wide token, spend or inference limit.
 
+### Pool summarizer
+
+`[interaction.summarizer]` moves observer synthesis to Claude through the host's
+pool-call service (`docs/claude-credential-pool.md`, "Session-free calls"):
+
+```toml
+[interaction.summarizer]
+provider = "claude-pool"           # the only provider
+socket = "<this caller's pool-call socket>"
+model = "claude-sonnet-5-5"        # or claude-haiku-5-5
+observer = true
+```
+
+The service picks a pool slot by headroom (no pinned seat) and never another
+provider. With `observer = true`, `observer_model` and
+`observer_reasoning_effort` must be absent: they select the native summarizer,
+and configuration validation refuses both together. There is no fallback to the
+native summarizer. A rejection where nothing reached the provider (`busy`,
+`daily_cap`, `rate_limited`, `pool_unavailable`, an unreachable socket or an
+oversized request) records the attempt as `rejected`; the next explicit refresh
+prepares a new attempt without `--retry`, and nothing retries automatically. A
+timeout, provider failure or malformed answer stays `uncertain`, as before.
+
+Bounds: at most 240 entries and 512 KiB per request; the summary is at most 16 000
+UTF-8 bytes and six supports. The service waits at most 30 s for its call lock
+and makes at most two 150 s attempts (the second only after a definite refusal
+before work), so one refresh can take up to about 345 s, longer than the native
+path's 180 s. A timed-out attempt may still complete in the service; its
+result is discarded.
+
+The observer still reads its source through the native (Codex) history of the
+session's bound thread. For a topic now served by another harness, that history
+is the parked native thread, so the card describes that thread, not the current
+harness's work; the summarizer setting does not change the source. Existing
+cards are reused while their source revision is unchanged, so a changed
+summarizer shows on the next card whose source changed.
+
 ## Discovering existing owned conversations
 
 Set `interaction.discover_owned_sessions = true` to include existing, currently

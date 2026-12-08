@@ -235,6 +235,38 @@ impl Default for OriginalDeliveryConfig {
     }
 }
 
+/// Derived summaries through the host's Claude pool-call service. The service
+/// selects a pool slot (no pinned seat) and never another provider; a failure is
+/// recorded, never answered by the native Codex summarizer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummarizerConfig {
+    /// Only "claude-pool".
+    pub provider: String,
+    /// The caller's own pool-call socket.
+    pub socket: std::path::PathBuf,
+    pub model: String,
+    /// Observer cards use this summarizer.
+    #[serde(default)]
+    pub observer: bool,
+}
+
+impl SummarizerConfig {
+    fn validate(&self, observer_model: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.provider == "claude-pool"
+                && self.socket.is_absolute()
+                && crate::pool_call::MODELS.contains(&self.model.as_str()),
+            "Summarizer must be claude-pool with an absolute socket and a supported model"
+        );
+        anyhow::ensure!(
+            !(self.observer && observer_model),
+            "observer_model and observer_reasoning_effort select the native summarizer; remove them when the observer uses the pool summarizer"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InteractionConfig {
@@ -275,6 +307,8 @@ pub struct InteractionConfig {
     /// Explicit inert per-being vocabulary; omitted keeps the legacy portrait.
     pub expression_pack: Option<crate::ascii::ExpressionPack>,
     pub observer_reasoning_effort: Option<String>,
+    /// Owner-selected Claude pool summarizer; absent keeps the native Codex summarizer.
+    pub summarizer: Option<SummarizerConfig>,
     /// Retired static Matrix destination list. Still accepted so existing
     /// configurations load, but ignored: destinations are the being's live
     /// signed tribe membership, read from `matrix_transport` at send time.
@@ -937,6 +971,11 @@ impl InteractionConfig {
             )
         }) {
             bail!("Invalid explicit observer model or reasoning effort");
+        }
+        if let Some(summarizer) = &self.summarizer {
+            summarizer.validate(
+                self.observer_model.is_some() || self.observer_reasoning_effort.is_some(),
+            )?;
         }
         let mut ids = std::collections::HashSet::new();
         for target in &self.targets {
@@ -2011,6 +2050,33 @@ mod tests {
     }
 
     #[test]
+    fn pool_summarizer_validates_and_excludes_native_observer_selection() {
+        let ok: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+        )
+        .unwrap();
+        ok.validate(false).unwrap();
+        assert!(ok.validate(true).is_err());
+        let mut off = ok.clone();
+        off.observer = false;
+        off.validate(true).unwrap();
+        for raw in [
+            "provider=\"openai\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"",
+            "provider=\"claude-pool\"\nsocket=\"relative.sock\"\nmodel=\"claude-sonnet-5-5\"",
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"gpt-6.2-sol\"",
+        ] {
+            let cfg: SummarizerConfig = toml::from_str(raw).unwrap();
+            assert!(cfg.validate(false).is_err());
+        }
+        assert!(
+            toml::from_str::<SummarizerConfig>(
+                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\"\nfallback=\"codex\""
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn duplicate_names_require_stable_selection() {
         let mut cfg = InteractionConfig {
             human_id: 100,
@@ -2036,6 +2102,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
+            summarizer: None,
             matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,

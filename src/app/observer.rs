@@ -223,6 +223,9 @@ enum Refresh {
 // Only emit fixed diagnostic labels. Native errors may contain private source
 // text or provider details, so never interpolate their display chain into logs.
 fn failure_code(error: &anyhow::Error) -> &'static str {
+    if let Some(rejection) = crate::pool_call::rejected(error) {
+        return rejection.label();
+    }
     for cause in error.chain() {
         match cause.to_string().as_str() {
             "handoff selection outside source" => return "support_outside_source",
@@ -240,6 +243,9 @@ fn failure_code(error: &anyhow::Error) -> &'static str {
                 return "card_revision_changed";
             }
             "handoff summarizer attempted non-summary activity" => return "non_summary_activity",
+            crate::pool_call::TIMED_OUT => return "pool_timeout",
+            crate::pool_call::FAILED => return "pool_failed",
+            crate::pool_call::MALFORMED => return "pool_malformed",
             "handoff summary did not complete" => return "native_turn_incomplete",
             "handoff summarizer requested interaction; no topic created" => {
                 return "interaction_requested";
@@ -333,27 +339,46 @@ async fn refresh(
                     permit = shared.observer_preparations.acquire() => permit?,
                 };
                 shared.store.validate_owned_binding(key, human, native)?;
-                let mut synthesis = session.clone();
-                if let Some(model) = &cfg.observer_model {
-                    synthesis.model = Some(model.clone());
-                }
-                let (summary, supports) = shared
-                    .codex
-                    .summarize_context_with_effort(
-                        &synthesis,
-                        &format!("Observer #{name}"),
-                        &context,
-                        POLICY,
-                        cfg.observer_reasoning_effort.as_deref(),
-                    )
-                    .await?;
+                // The owner-selected pool summarizer has no native fallback.
+                let (summary, supports) = match cfg.summarizer.as_ref().filter(|s| s.observer) {
+                    Some(pool) => {
+                        crate::pool_call::summarize(
+                            &pool.socket,
+                            &pool.model,
+                            POLICY,
+                            &format!("Observer #{name}"),
+                            &context,
+                        )
+                        .await?
+                    }
+                    None => {
+                        let mut synthesis = session.clone();
+                        if let Some(model) = &cfg.observer_model {
+                            synthesis.model = Some(model.clone());
+                        }
+                        shared
+                            .codex
+                            .summarize_context_with_effort(
+                                &synthesis,
+                                &format!("Observer #{name}"),
+                                &context,
+                                POLICY,
+                                cfg.observer_reasoning_effort.as_deref(),
+                            )
+                            .await?
+                    }
+                };
                 shared
                     .store
                     .observer_commit(key, human, &attempt, &summary, &supports)
             }
             .await;
             if let Err(error) = &result {
-                shared.store.observer_uncertain(&attempt.id)?;
+                if crate::pool_call::rejected(error).is_some() {
+                    shared.store.observer_rejected(&attempt.id)?;
+                } else {
+                    shared.store.observer_uncertain(&attempt.id)?;
+                }
                 tracing::warn!(attempt = %attempt.id, failure_code = failure_code(error), "Observer synthesis unconfirmed; retained without automatic retry");
             }
             result.map(Refresh::Updated)
