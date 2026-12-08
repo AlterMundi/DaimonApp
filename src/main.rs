@@ -135,6 +135,9 @@ async fn main() -> Result<()> {
         } else {
             println!("Gateway profile is readable. No selected Reports record exists.");
         }
+        if let Some(hint) = store::Store::preflight_heartbeat_carry(&config)? {
+            println!("{hint}.");
+        }
         return Ok(());
     }
     if first == Some("--controller") {
@@ -149,7 +152,7 @@ async fn main() -> Result<()> {
     if first == Some("--control") {
         if owner_control_command(&args).is_none() {
             anyhow::bail!(
-                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
+                "Usage: {} --control CONFIG stop all|status ID|resume ID; attach-active CHAT TOPIC NATIVE_THREAD NATIVE_TURN; coordination graph [JSON]; presentation list|before DELIVERY_CURSOR NATIVE_CURSOR [MATRIX_CURSOR]|part SOURCE REVISION OFFSET; creation empty JSON|status-original UPDATE|status ID|reconcile ID EVENT_UPDATE|resume ID; workflow status ID|result ID STEP REVISION OFFSET|recover ID REVISION; input submit|retry JSON|recover-retained-telegram INSTRUCTION|status UUID|list CURSOR; requests list CURSOR|detail ID OFFSET [REVISION]|decide JSON; matrix status UUID|return JSON; topics list DAYS|notices NATIVE_THREAD [AFTER]; heartbeat status|pause|resume GENERATION|carry-entry FROM_SESSION GENERATION|select-review GENERATION CONTRACT_JSON|configure-resources GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]; observer observe #Topic [--retry]|summary #Topic|sources #Topic; quota arm INSTRUCTION AUTHORIZATION_UPDATE COMPLETED_LOCAL_TURN RETURN_IDS",
                 executable.unwrap_or("daimon-gateway")
             );
         }

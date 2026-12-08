@@ -68,12 +68,20 @@ GATEWAY_DUTIES = {
         'status': 'implemented',
         'detail': 'The heartbeat waits while the Claude general is busy, then claims its execution and delivers '
                   'one attributed batch once, echoed once; a switch back to Codex (config + restart) keeps the '
-                  'retained binding and dispatches through the Codex sink again.',
+                  'retained binding and dispatches through the Codex sink again. After a topic_id cut-over the '
+                  'owner carries the producer, resources, review and lanes to the new entry (heartbeat carry-entry) '
+                  'without resetting counters or replaying reserved returns; carry back restores the previous entry.',
         'tests': ['claude_general_heartbeat_takes_mailbox_offers_once_on_a_fresh_anchor',
                   'claude_general_heartbeat_takes_mailbox_offers_once_on_a_retained_codex_thread',
-                  'switching_the_general_back_to_codex_keeps_heartbeat_on_codex'],
-        'paths': ['src/app/general.rs idle_readiness / deliver_claude', 'src/app/heartbeat.rs tick / recover_unsent',
-                  'src/store/heartbeat/executions.rs claim_on']},
+                  'switching_the_general_back_to_codex_keeps_heartbeat_on_codex',
+                  'carried_heartbeat_reaches_the_claude_general_after_a_topic_cut_over',
+                  'carry_keeps_counters_resources_review_and_the_new_codex_entry_delivers',
+                  'carry_refuses_a_pending_return_and_leaves_it_on_the_previous_session',
+                  'repeated_carry_reports_already_carried_and_stale_generation_is_refused',
+                  'carry_back_restores_the_previous_entry_with_its_history'],
+        'paths': ['src/app/general.rs idle_readiness / deliver_claude',
+                  'src/app/heartbeat.rs tick / recover_unsent / owner carry-entry',
+                  'src/store/heartbeat/carry.rs carry_on', 'src/store/heartbeat/executions.rs claim_on']},
     'mailbox_intake': {
         'status': 'implemented',
         'detail': 'Mail is read and admitted model-free, keyed by the binding identity (fresh anchor or retained '
@@ -371,6 +379,8 @@ def full_name(name):
         return 'store::general_deliveries::tests::' + name
     if name.startswith(('claude_general_', 'switching_the_general_', 'owner_settles_', 'codex_general_')):
         return 'app::general_fixtures_tests::' + name
+    if name.startswith(('carry_', 'repeated_carry_')):
+        return 'store::heartbeat::carry::tests::' + name
     return 'app::tests::' + name
 
 

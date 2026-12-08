@@ -125,6 +125,26 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
         )?;
         return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
     }
+    if let Some(rest) = args.strip_prefix("carry-entry ") {
+        let fields: Vec<_> = rest.split_whitespace().collect();
+        let [from, generation] = fields.as_slice() else {
+            bail!("Expected heartbeat carry-entry FROM_SESSION GENERATION");
+        };
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Heartbeat belongs to the configured paired human"
+        );
+        let carry = app.shared.store.heartbeat_carry_entry(
+            human,
+            cfg.entry(),
+            from.parse()?,
+            generation.parse()?,
+        )?;
+        let mut value = execute(app, human, cfg.entry(), HeartbeatCommand::Status).await?;
+        value["carry"] = carry;
+        return Ok(value);
+    }
     if let Some(rest) = args.strip_prefix("replace-review-task ") {
         let (generation, rest) = rest
             .split_once(' ')
@@ -300,7 +320,7 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
             generation: generation.parse()?,
         },
         _ => bail!(
-            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
+            "Expected heartbeat status|pause [GENERATION]|resume GENERATION|carry-entry FROM_SESSION GENERATION|select-review GENERATION CONTRACT_JSON|renew-window GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS|renew-observation GENERATION PREVIOUS_EXPIRY_MS NEW_EXPIRY_MS [MAX_CHECKS]|pause-lane LANE [GLOBAL_GENERATION LANE_GENERATION]|resume-lane LANE [GLOBAL_GENERATION] LANE_GENERATION|configure-resources GENERATION CONTRACT_JSON|configure-producer GENERATION CONTRACT_JSON"
         ),
     };
     execute(
