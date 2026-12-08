@@ -1,6 +1,8 @@
 # DaimonGateway core specification
 
-Status: proposal, step 1 of the core refactor. No code changes with this
+Status: proposal, step 1 of the core refactor; direction approved by the
+designated reviewer with conditions, which are folded in (§3, §4, §5, §6, §7.2,
+§8). No code changes with this
 document. It defines the small, harness-agnostic core that Gateway should
 converge on, the interfaces that every other feature uses on top of it, and
 the strangler migration that gets there without changing external behaviour.
@@ -95,11 +97,14 @@ a branch; none removed a class.
 
 ## 3. The core model
 
-The core owns exactly seven objects and their invariants. Everything else is a
+The core owns ten things and their invariants: seven objects (conversation,
+session, original, queue, turn, result, goal) and three mechanisms that every
+module depends on (hold, controller, event stream with its outbox). Everything else is a
 module (§5). Names are the existing ones where they already exist.
 
 **Conversation** (today: topic). A durable place with one owner (the being on
-this host), one paired human, one workspace path and one *selected harness*.
+this host), its paired human (whether a conversation may have several human
+participants is to be verified against today's code before step 3; §7.2), one workspace path and one *selected harness*.
 Identity: a Gateway-allocated conversation id. It never contains a provider
 thread id. The selected harness changes only by an explicit, attributed
 `select_harness` command (human or owner), never by a module as a side effect.
@@ -123,7 +128,8 @@ admission path.
 ahead of module originals. Each item is in one phase:
 `queued → submitting → accepted → answered`, or `retained_unsent` (known not
 sent, retried by the delivery loop), or `uncertain` (exposure recorded, outcome
-unknown; fences the session, never replayed). These are today's phases.
+unknown; fences the session, never replayed, shown to the human with a
+resolve action). These are today's phases.
 
 **Turn**. One adapter execution that consumes one or more originals from the
 queue. A running turn can take a later original by *steer* when the adapter
@@ -154,7 +160,10 @@ continuation is introduced.
 
 **Core invariants** (each is a test in the parity suite):
 
-- I1. A human original, once received, is never lost and never answered twice.
+- I1. A human original, once received, is never lost silently and never
+  answered twice. An original whose outcome is `uncertain` reaches the paired
+  human with its receipt and a resolve action (retry as new, mark answered,
+  retire); it is never replayed automatically.
 - I2. One writer per native session; an uncertain exposure fences only that
   session.
 - I3. The harness never appears in an address, a routing key or a module
@@ -185,7 +194,11 @@ workers); the contract generalizes it and makes Codex one
 more adapter instead of an in-process special case.
 
 **Descriptor** (returned at adapter start, versioned): harness name and
-version; capabilities: `resume`, `steer`, `interrupt`,
+version; capabilities: `resume`, `steer`, `interrupt`, `external_writer`
+(another writer can type into the native session, as a human in the Claude
+console's terminal; the adapter reports such input as an attributed original
+after the fact, and the core treats the session as possibly written between
+turns),
 `native_goal: {set, clear, pause?}`,
 `attachments` (kinds), `acceptance_receipt`, `work_receipt`,
 `identity_readback`, `quota_probe`, `controller_tools`. Gateway routes on capabilities,
@@ -262,7 +275,8 @@ continuation, controller calls outside a turn,
    stale-capability refusal after `select_harness`, restart recovery and
    `retained_unsent` retry. Each test runs under the capability profiles
    that declare what it needs; the fixture backend runs under several
-   (minimal; plus a `steer` that declines; plus `controller_tools`). **Every adapter must pass it** before it serves a
+   (minimal; plus a `steer` that declines; plus `controller_tools`; plus
+   `external_writer`). **Every adapter must pass it** before it serves a
    conversation through the core: reference first, then Claude (each mode),
    Codex, Antigravity, Muse, Goose/Qwen/MiniMax and any new harness.
 
@@ -274,23 +288,30 @@ capability issued at `open`, valid for the life of the session, not of a turn.
 Its authority is the session identity and revision: after `select_harness`
 or an archive, the old capability is refused. Operations: `goal_*`, `targets`,
 `session_request`, `inputs`, plus whatever modules register (§5). A call
-outside a turn is serialized with the session's one writer (I2), attributed to
-the session and visible in the conversation; module-registered operations get
-the same rule. This removes the `NO_TURN` refusal class while keeping
+outside a turn writes core state (goal record, requests, receipts) directly,
+without taking the session's writer lock; only `goal_sync` into the native
+session waits for the writer (I2). Every call is attributed to the session
+and visible in the conversation; module-registered operations get the same
+rule. This removes the `NO_TURN` refusal class while keeping
 attribution exact.
 
 ## 5. Modules on top of the core
 
 A module is code that uses only these interfaces:
 
-1. **Events** (read): an append-only core event stream: original received /
+1. **Events** (read): an append-only core event stream, written through a
+   transactional outbox in the same SQLite transaction as the state change it
+   reports (so no event is lost or invented on crash), and delivered at least
+   once to each consumer by cursor: original received /
    phase changed, turn started / outcome, session opened / archived, goal
    changed, harness selected. Modules keep their own tables keyed by
    conversation and session ids.
 2. **Propose** (write): `propose_original(conversation, author, payload)` into the
    ordinary queue. The only way a module causes model work.
-3. **Hold** (write): `hold(scope, owner, reason, expires_at)` /
-   `release(hold)`, built on the existing `interaction::session_hold`. Scope is
+3. **Hold** (write): `hold(scope, owner, reason, lease)` / `renew` /
+   `release(hold)`. A hold is a renewable lease: its owner renews it; a hold
+   whose owner is gone or whose lease lapses is recovered as an orphan by the
+   core and released with a receipt. Built on the existing `interaction::session_hold`. Scope is
    one session or one conversation. Admission skips held scopes; an expired
    hold is released by the core. Holds never retire standing records: module
    producers stay live under a hold and only their admission is skipped.
@@ -303,9 +324,9 @@ A module is code that uses only these interfaces:
 | Module | Uses | Notes |
 |---|---|---|
 | Heartbeat / alerts attention | events, propose, controls | Its producer is keyed by conversation; it never reads `turns` or `sessions` tables; no epoch (F1, F2) |
-| Stop / interrupt / maintenance | hold, adapter `interrupt` | Per-topic stop = interrupt + hold on one session. A multi-conversation stop, if kept, is a human-only route with a cooldown that places expiring holds; it still pauses many conversations, so the core bounds it but does not make it harmless (F4) |
+| Stop / interrupt / maintenance | hold, adapter `interrupt` | Per-topic stop = interrupt + hold on one session. Target for the bounded multi-conversation Stop (pending the paired human's yes): human-only with typed confirmation; per conversation an interrupt plus an expiring hold, each with a receipt; released in a single step; no admission epoch; never accepted from the automated owner socket (F4) |
 | Quota and Claude pool | events (outcomes), probe, hold | Pool rotation of accounts *within* a provider stays; switching provider is never automatic (F3) |
-| Routing and targets | events, controls | Targets resolved at call time from owned conversations and signed bindings, not from config lists (F7) |
+| Routing and targets | events, controls | Destinations derive at call time from owned conversations, signed Tribe membership and mailbox bindings; signed membership is itself the consent. No static list; an owner deny override may exist only as a pointer to a signed policy record, never a copied list (F7) |
 | Migration and workspaces | core `select_harness`, adapter `relocate` | Harness move = new session + continuity seed in the same conversation; workspace move settled by the adapter (F8) |
 | Publications (Telegram, web, Home) | projections | TeleDaimon and the web are projections; no admission code (F5) |
 | Matrix / Tribe / mailbox | propose, projections, controls | Incoming Matrix messages are originals with a Matrix author; outgoing replies are a projection |
@@ -317,6 +338,15 @@ active holds.
 
 ## 6. How the core removes each failure class
 
+**Refactor versus policy.** The refactor changes structure, not behaviour. Three
+of the classes also needed a policy decision, and the paired human already made
+each one on 2026-12-08: no automatic cross-provider fallback (original
+558be2d6), global Stop disabled until it is bounded (3acd59b6), static lists
+replaced by live pointers (6b021631). Those policies are delivered by their own
+pull requests (#1440, #1454, and the Matrix live-query change), not by the
+refactor. Each refactor step preserves the behaviour current when it starts;
+the table shows why the core makes the decided policy cheap to keep.
+
 | Class | Mechanism in the core | Old code that can be deleted when moved |
 |---|---|---|
 | F1 Captured epoch | I4: holds are explicit objects; producers key on conversation id | `admission_epoch_on` reads (42 calls, 21 files); `rearm_after_stop` (#1450) |
@@ -325,7 +355,7 @@ active holds.
 | F4 Global Stop | No global admission state; stop = per-scope holds with expiry that retire nothing; a human-only, bounded multi-conversation route at most | Global Stop transaction paths in `stopping.rs` |
 | F5 Per-harness entry | One admission for every surface and author; adapter capabilities | `takes_general_claude_route` and per-surface × harness refusals |
 | F6 Controller only in turns | Controller is per session, not per turn | Turn-correlation guards for goal/session_request |
-| F7 Static lists | Targets resolved at call time; policy per conversation | `matrix_targets`, `*_quota_resume_topics` lists (kept as overrides during migration) |
+| F7 Static lists | Targets resolved at call time; policy per conversation | `matrix_targets`, `*_quota_resume_topics` lists (no static override remains) |
 | F8 Side state | `relocate` and quota `probe` are adapter duties | Console-specific settle paths in Gateway |
 
 ## 7. Migration strategy (strangler)
@@ -376,9 +406,12 @@ step's pull request and checked live after the canary.
    entry modes as one adapter with modes), Codex (wrapped in process behind the
    same trait), Antigravity, Muse and the ACP harnesses each pass the
    conformance suite before serving any conversation through the core.
-4. **Shadow read model.** The core's event stream is written beside the
-   existing store by a separate, best-effort writer that can never fail or
-   abort a live transaction (own tables; a checker compares, nothing reads).
+4. **Event outbox.** First as a shadow: a checker compares the core read model
+   with the live store, nothing consumes it. Before the first consumer, at the
+   latest with step 5.1, the event stream becomes a transactional outbox:
+   written in the same SQLite transaction as the state change, small and
+   covered by its own tests, so a consumer never sees a lost or invented
+   event.
 5. **Feature moves**, one pull request each. First, delete the
    Codex-versus-portable duplicate paths (§7.1); then, ordered by incident cost
    and independence:
@@ -391,8 +424,15 @@ step's pull request and checked live after the canary.
    7. migration/workspaces via `select_harness` + `relocate` (F8);
    8. publications, observer, workflows, voice.
 
+   Before 5.1 the conformance suite includes a Claude goal-pause parity test
+   (pause and resume behave the same on Claude as on the reference).
+
    Each move: the new path behind a per-conversation switch (exclusive: one
-   path writes for a conversation at any time), gates green, canary on one
+   path writes for a conversation at any time). The switch flips only when the
+   conversation is at rest (no running turn, no submitting or uncertain
+   original); the conversation's state is carried to the new path, and the
+   feature dual-writes the old tables until step 6 so the old path and a
+   rollback can still read them. Gates green, canary on one
    conversation, then all. The old path and the switch are deleted by a
    follow-up pull request, after the switch has been fully on for one release and
    seven days without a regression in that class.
@@ -436,6 +476,25 @@ is deleted before any other feature move starts.
 adapters (target: zero); `admission_epoch_on` calls (target: zero); incidents per
 class.
 
+### 7.2 Risks named by the review
+
+1. **Cross-body takeover** (another body of the same being taking over a
+   conversation or session) is core, not a module: it has its own conformance
+   tests (exact handover, no second writer, no lost original).
+2. **Multi-human conversations.** Whether any conversation has more than the
+   paired human as an author is to be verified in code and data before step 3;
+   the core model changes if it does.
+3. **Holds** are renewable leases with orphan recovery (§5), so a crashed
+   holder can never leave a conversation stopped.
+4. **Regression per class.** From step 2, every F-class fix adds an invariant
+   test to the suite, so a class once removed cannot come back unseen.
+5. **Claude goal pause** has no native operation; the parity test before 5.1
+   decides whether adapter suppression is enough.
+6. **Archived sessions on shared disks.** Archived sessions are kept read-only,
+   never deleted, under a retention and compaction policy (compressed
+   transcripts, size reported by `size_budget.py`'s storage line) so they do
+   not fill disks shared by every body on a host.
+
 **Rollback:** each step is a deploy with the previous release kept; until the
 old path is deleted, the per-conversation switch returns one conversation to
 it without a deploy.
@@ -447,16 +506,22 @@ original delivery receipts, Telegram/web appearance, or the worker processes'
 security checks. No new background attention, timer or autonomous reply; the
 heartbeat module keeps its present authority.
 
-Open questions for approval:
+Decisions after review (the designated reviewer approved the direction with
+conditions; items marked "pending" still need the paired human):
 
-1. Is a multi-conversation stop kept at all (as expiring holds), or only per
-   conversation stop/interrupt?
-2. Codex adapter: stay in process behind the trait, or move to a worker process
-   like the others? (Proposal: in process first, process later.)
-3. The reference adapter's real backend: Freehand over ACP in a contained
-   body (it has no sandbox), using one provider account with no fallback (F3),
-   or the fixture backend only?
-4. Should static target lists remain as owner overrides after step 5.6, or be
-   removed?
-5. Are the size budgets (§7.1) right, and may steps 1-2 add lines before
-   every later step must reduce them?
+1. **Multi-conversation Stop:** target is the bounded human-only Stop in §5
+   (typed confirmation, interrupt and expiring hold per conversation,
+   receipts, single-step release, no epoch, never from the automated owner
+   socket). Pending the paired human's yes; until then global Stop stays
+   disabled (#1454).
+2. **Codex adapter** stays in process behind the adapter trait. The conformance
+   suite adds a restart test with a live Codex app-server. It moves out to a
+   worker process when the in-process wrapper exceeds its adapter budget, or
+   when a Gateway restart cannot keep the live Codex turn's outcome.
+3. **Reference backend:** fixture only in step 1; Freehand is optional later,
+   in a contained body, on one provider account with no fallback.
+4. **Destinations:** no static list. Destinations derive from signed Tribe
+   membership and mailbox bindings; the signed membership is the consent. An
+   owner deny override may exist only as a pointer to a signed policy record.
+5. **Size budgets** (§7.1) are kept; steps 1-2 may add lines within their
+   budgets, every later step reduces the total.
