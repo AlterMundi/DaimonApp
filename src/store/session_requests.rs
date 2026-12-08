@@ -50,7 +50,7 @@ pub struct SessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) continuation: Option<String>,
     /// Gateway's own result after the target turn failed at its provider's
-    /// quota: nothing was answered and the arbiter quota is not charged.
+    /// quota without a final answer; the arbiter quota is not charged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) quota_return: Option<QuotaReturn>,
     pub phase: String,
@@ -60,6 +60,10 @@ pub struct SessionRequest {
 pub(crate) struct QuotaReturn {
     pub result_id: Uuid,
     pub settled_at: chrono::DateTime<Utc>,
+    /// The target turn was refused before any native work. Otherwise any
+    /// work it did is unconfirmed and it has no final result.
+    #[serde(default)]
+    pub before_work: bool,
 }
 
 /// Bytes of one saved continuation.
@@ -75,6 +79,7 @@ impl SessionRequest {
                 "request_id":self.id,
                 "result_id":quota.result_id,
                 "settled_at":quota.settled_at,
+                "before_work":quota.before_work,
                 "return_instruction":self.return_instruction,
             }));
         }
@@ -2633,6 +2638,11 @@ mod tests {
 
     #[test]
     fn claude_quota_failure_without_a_quota_hold_returns_a_gateway_result() {
+        check_claude_quota_return(false);
+        check_claude_quota_return(true);
+    }
+
+    fn check_claude_quota_return(work_observed: bool) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let defaults = super::super::tests::defaults();
         let store = Store::open(file.path(), &[100], &defaults).unwrap();
@@ -2698,10 +2708,11 @@ mod tests {
                 )
                 .unwrap()
         );
-        // Work was observed, so no quota hold retains a new attempt.
+        // No quota hold retains a new attempt: work was observed, or the
+        // refusal is not bound to a quota resume.
         let limited = json!({
             "phase":"subscription_limited", "sessionId":native, "terminalObserved":true,
-            "workObserved":true, "quotaResumeBound":false, "steerSubmitted":[],
+            "workObserved":work_observed, "quotaResumeBound":false, "steerSubmitted":[],
             "limit":{"window":"five_hour","resets_at":Utc::now().timestamp() + 600},
         });
         store
@@ -2711,16 +2722,23 @@ mod tests {
             .interaction_session_selected(caller.key, 100, "native-7", &call.id)
             .unwrap();
         assert_eq!(selected.target_instruction, original.id);
-        assert!(selected.quota_return.is_some());
+        assert_eq!(
+            selected
+                .quota_return
+                .as_ref()
+                .map(|quota| quota.before_work),
+            Some(!work_observed)
+        );
         let returned = store
             .return_settled_session_hold(100, &call.id, &config)
             .unwrap()
             .expect("the caller receives Gateway's result");
-        assert!(
-            returned
-                .text
-                .contains("Provider quota reached in the target topic")
-        );
+        let expected = if work_observed {
+            "The target topic stopped at its provider quota. Any work it did is unconfirmed and there is no final result; check before asking again."
+        } else {
+            "Provider quota reached in the target topic: nothing was answered. Ask again later."
+        };
+        assert!(returned.text.contains(expected), "{}", returned.text);
         let author = store
             .interaction_author(&returned.id, 100)
             .unwrap()
@@ -4748,10 +4766,14 @@ mod tests {
         assert_eq!(used(&store), 1);
         let local = accept(&store, &target, &child, "helper-turn");
         // Another turn's failure selects nothing.
-        assert!(!store.session_request_quota_failed(local + 1000).unwrap());
-        assert!(store.session_request_quota_failed(local).unwrap());
+        assert!(
+            !store
+                .session_request_quota_failed(local + 1000, true)
+                .unwrap()
+        );
+        assert!(store.session_request_quota_failed(local, true).unwrap());
         // Marking is idempotent and the slot is no longer charged.
-        assert!(!store.session_request_quota_failed(local).unwrap());
+        assert!(!store.session_request_quota_failed(local, true).unwrap());
         assert_eq!(used(&store), 0);
         let settled = store
             .interaction_session_selected(caller.key, 100, "native-7", &call.id)
@@ -4760,6 +4782,7 @@ mod tests {
         let terminal = settled.held_terminal_result().unwrap();
         assert_eq!(terminal["origin"], "gateway_quota");
         assert_eq!(terminal["status"], "provider_quota");
+        assert_eq!(terminal["before_work"], true);
 
         assert_eq!(
             store.settled_session_holds_to_return(100, 8).unwrap(),
@@ -4800,6 +4823,12 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(used(&store), 0);
+        // A consultation with a recorded arbiter answer stays charged.
+        {
+            let conn = store.conn.lock().unwrap();
+            super::arbiter::record_answer_on(&conn, &call.id, 10, false, Utc::now()).unwrap();
+        }
+        assert_eq!(used(&store), 1);
     }
 
     fn handoff_kinds(store: &Store, session: i64) -> Vec<String> {

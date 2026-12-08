@@ -4898,8 +4898,13 @@ impl Store {
                         }
                     }
                 }
-                // A request not retained by the quota hold returns now.
-                super::session_requests::holds::mark_quota_return_on(&tx, &current.id)?;
+                // A request not retained by the quota hold returns now. Only a
+                // rejected turn is known to have been refused before any work.
+                super::session_requests::holds::mark_quota_return_on(
+                    &tx,
+                    &current.id,
+                    phase == Phase::Rejected,
+                )?;
 
                 let before_work = matches!(phase, Phase::Rejected | Phase::Uncertain)
                     && outcome["quotaResumeBound"] == true

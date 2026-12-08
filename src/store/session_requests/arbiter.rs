@@ -68,7 +68,7 @@ fn timestamp(value: i64) -> Option<DateTime<Utc>> {
 
 /// Charged consultations in [from, until). A held consultation that was
 /// canceled or expired before it ran, or whose turn failed at the provider's
-/// quota without an answer, releases its reserved slot.
+/// quota with no arbiter answer recorded, releases its reserved slot.
 fn charged_on(
     conn: &Connection,
     human: i64,
@@ -84,7 +84,8 @@ fn charged_on(
            AND a.caller_chat=?4 AND a.caller_topic=?5
            AND a.charged_at>=?6 AND a.charged_at<?7
            AND coalesce(json_extract(r.doc,'$.hold.phase'),'') NOT IN ('canceled','expired')
-           AND json_type(r.doc,'$.quota_return') IS NOT 'object'",
+           AND (json_type(r.doc,'$.quota_return') IS NOT 'object'
+             OR a.answered_at IS NOT NULL)",
         params![
             human,
             arbiter.chat_id,

@@ -1454,7 +1454,8 @@ pub(super) async fn process_turn(
                                     super::provider_quota::codex_usage_limited(&shared,&error).await;
                                     // A local session request this turn was answering returns
                                     // Gateway's own result; the hold pass below admits it.
-                                    if shared.store.session_request_quota_failed(turn_id).is_err() {
+                                    let before_work=!native_work.load(std::sync::atomic::Ordering::Acquire);
+                                    if shared.store.session_request_quota_failed(turn_id,before_work).is_err() {
                                         tracing::warn!("Quota-failed session request remains pending");
                                     }
                                     if human_turn && !native_work.load(std::sync::atomic::Ordering::Acquire) {

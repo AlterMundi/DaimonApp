@@ -416,8 +416,6 @@ fn target_turn_running_on(conn: &Connection, target: SessionKey) -> Result<bool>
     )?)
 }
 
-/// An operator decision is structured Gateway evidence. It does not impersonate
-/// an adapter or invent a native turn/result.
 /// Gateway's own result for a request that ended without a helper answer:
 /// origin, status, detail and canonical result id.
 fn gateway_result(
@@ -427,7 +425,11 @@ fn gateway_result(
         return Some((
             "gateway_quota",
             "provider_quota",
-            "Provider quota reached in the target topic: nothing was answered. Ask again later.",
+            if quota.before_work {
+                "Provider quota reached in the target topic: nothing was answered. Ask again later."
+            } else {
+                "The target topic stopped at its provider quota. Any work it did is unconfirmed and there is no final result; check before asking again."
+            },
             Some(quota.result_id),
         ));
     }
@@ -454,7 +456,12 @@ fn gateway_result(
 /// the arbiter quota is released; the ordinary settled-return pass admits the
 /// result for the caller. A request the quota hold already retained keeps
 /// waiting for its reset instead, because its target moved to the new attempt.
-pub(in crate::store) fn mark_quota_return_on(tx: &Connection, target: &str) -> Result<bool> {
+/// `before_work` states that the target turn was refused before any work.
+pub(in crate::store) fn mark_quota_return_on(
+    tx: &Connection,
+    target: &str,
+    before_work: bool,
+) -> Result<bool> {
     let raw: Option<String> = tx
         .query_row(
             "SELECT doc FROM interaction_session_requests
@@ -473,6 +480,7 @@ pub(in crate::store) fn mark_quota_return_on(tx: &Connection, target: &str) -> R
             format!("gateway-quota:{}:{target}", request.id).as_bytes(),
         ),
         settled_at: Utc::now(),
+        before_work,
     });
     let changed = tx.execute(
         "UPDATE interaction_session_requests SET doc=?2 WHERE id=?1 AND phase='requested'",
@@ -481,6 +489,8 @@ pub(in crate::store) fn mark_quota_return_on(tx: &Connection, target: &str) -> R
     Ok(changed == 1)
 }
 
+/// An operator decision is structured Gateway evidence. It does not impersonate
+/// an adapter or invent a native turn/result.
 pub(super) fn return_allowed_on(
     conn: &Connection,
     request: &SessionRequest,
@@ -632,7 +642,12 @@ impl Store {
 
     /// A Codex turn failed at the provider's usage limit: settle every
     /// requested local session it was answering with Gateway's own result.
-    pub(crate) fn session_request_quota_failed(&self, local_turn: i64) -> Result<bool> {
+    /// `before_work` states that no native work of the turn was observed.
+    pub(crate) fn session_request_quota_failed(
+        &self,
+        local_turn: i64,
+        before_work: bool,
+    ) -> Result<bool> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let targets: Vec<String> = {
@@ -647,7 +662,7 @@ impl Store {
         };
         let mut marked = false;
         for target in targets {
-            marked |= mark_quota_return_on(&tx, &target)?;
+            marked |= mark_quota_return_on(&tx, &target, before_work)?;
         }
         tx.commit()?;
         Ok(marked)
