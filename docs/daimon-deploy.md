@@ -214,7 +214,15 @@ interaction_direct = true
 ```
 
 `canary_worker.py` answers each original with its nonce; it reads nothing else
-and opens no connection. Where no free slot exists, the cheapest existing route
+and opens no connection. On a MiniMax or Qwen slot it continues the session
+the Gateway offers; on a Goose slot without `goose_topic_store_id` (the
+configuration the parity soak checks) nothing is offered and every canary opens
+a fresh native session. The Gateway does not fence such a non-resuming worker on
+the topic's earlier session, so every canary on that topic is taken, not only
+the first. Releases before this change refused the second and every later canary
+on a storeless Goose slot at exposure: the instruction stayed `retained_unsent`
+with `adapter_preparation_failed` and the log showed "Unconfirmed native worker
+frame". Where no free slot exists, the cheapest existing route
 can be named instead (it then costs that route's quota per canary).
 
 Without `[gateway.canary]` every receipt says `not_configured`. That is never

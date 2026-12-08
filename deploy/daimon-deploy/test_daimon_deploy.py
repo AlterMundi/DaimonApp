@@ -584,6 +584,26 @@ class Canary(unittest.TestCase):
         process.stdin.close()
         process.stdout.close()
 
+    def test_the_canary_worker_closes_a_declined_submission_with_an_outcome(self):
+        import subprocess
+        worker = dd.HERE / "canary_worker.py"
+        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "#Canary canary-" + "a" * 32}
+        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
+        process.stdin.write(json.dumps(packet) + "\n")
+        process.stdin.flush()
+        self.assertEqual(json.loads(process.stdout.readline())["type"], "prepare_submission")
+        process.stdin.write(json.dumps({"committed": False}) + "\n")
+        process.stdin.flush()
+        frame = json.loads(process.stdout.readline())
+        self.assertEqual((frame["schema"], frame["inputId"], frame["sessionId"], frame["type"]),
+                         ("s", "i", "n", "outcome"))
+        self.assertEqual(frame["outcome"]["phase"], "not_submitted")
+        self.assertEqual(process.stdout.read(), "")
+        self.assertEqual(process.wait(timeout=10), 0)
+        process.stdin.close()
+        process.stdout.close()
+
 
 if __name__ == "__main__":
     unittest.main()

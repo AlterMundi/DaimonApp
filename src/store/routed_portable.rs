@@ -3186,7 +3186,14 @@ impl Store {
         let lean = prepared["lean_resume"]
             .as_object()
             .filter(|_| harness == Harness::Muse);
-        if let Some(previous) = crate::store::topic_native_predecessor_on(&tx, local)?
+        // Only a resumable worker continues a topic's native session, and
+        // exactly those record a native scope (Claude, an ACP topic adapter,
+        // Qwen and MiniMax). A worker that never resumes, such as the deploy
+        // canary on a storeless Goose slot, starts a fresh session every turn
+        // by design, so its earlier session is not continuity this turn could
+        // lose; the Gateway's own prepare-time fence makes the same exception.
+        if scope.is_some()
+            && let Some(previous) = crate::store::topic_native_predecessor_on(&tx, local)?
             && previous != native
             && lean.and_then(|lean| lean["previous_native_session"].as_str())
                 != Some(previous.as_str())
@@ -7350,6 +7357,135 @@ mod tests {
             false,
             Default::default(),
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn storeless_goose_worker_takes_every_turn_with_a_fresh_native_session() -> Result<()> {
+        // The deploy canary on a storeless Goose slot starts a fresh native
+        // session every turn. Its earlier session must not fence the next turn
+        // at exposure, while a resumable (ACP topic store) worker still is.
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Canary","harness":"goose"}],
+            "goose_foreground":{"interaction_direct":true,"worker_command":["/fixture/canary"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let owner =
+            json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+            [json!({"id":123}).to_string()],
+        )?;
+        let admit = |update: i64| -> Result<Instruction> {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update),
+                },
+                text: format!("Canary {update}"),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )?;
+            drop(conn);
+            Ok(store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Goose, &worker.transport.source, false),
+                    None,
+                )?
+                .0)
+        };
+        let request = |input: &Instruction| TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: input.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        for (update, native) in [(41, "canary-first"), (42, "canary-second")] {
+            let input = admit(update)?;
+            let (local, _) = store
+                .begin_routed_portable(&input, &request(&input))?
+                .unwrap();
+            assert!(
+                store.expose_routed_portable(
+                    &input,
+                    local,
+                    &owner,
+                    &json!({"native_session_id":native}),
+                    false,
+                    Default::default(),
+                )?,
+                "a fresh session on turn {update} was fenced"
+            );
+            store.finish_routed_portable(
+                &input,
+                local,
+                &json!({"phase":"completed","sessionId":native,"text":"Canary reply"}),
+                None,
+                None,
+            )?;
+        }
+        // A resumable Goose topic adapter that changes the topic's session is
+        // still refused before anything reaches it.
+        let resumable = admit(43)?;
+        let (local, _) = store
+            .begin_routed_portable(&resumable, &request(&resumable))?
+            .unwrap();
+        assert_eq!(
+            store.topic_native_predecessor(local)?.as_deref(),
+            Some("canary-second")
+        );
+        assert!(!store.expose_routed_portable(
+            &resumable,
+            local,
+            &owner,
+            &json!({"native_session_id":"another-session","adapter":"goose",
+                "workspace":session.cwd.to_str().unwrap(),"store_id":Uuid::new_v4()}),
+            false,
+            Default::default(),
+        )?);
+        assert_eq!(
+            store
+                .interaction_instruction(&resumable.id, 100)?
+                .unwrap()
+                .phase,
+            Phase::Queued
+        );
         Ok(())
     }
 
