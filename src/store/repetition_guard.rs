@@ -603,7 +603,6 @@ mod tests {
         let key = SessionKey::new(100, Some(7));
         let policy = Policy {
             consecutive: 0,
-            consecutive_with_human: 0,
             rate_replies: 0,
             velocity_continuations: 0,
             ..Policy::default()
