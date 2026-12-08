@@ -905,6 +905,32 @@ window.Conversation = (() => {
     const draftStatus=node('div',undefined,'conversation-tools composer-draft-notice'),draftNote=node('span'),draftPrimary=node('button'),draftOther=node('button','Use other draft');
     draftStatus.hidden=true;draftNote.setAttribute('role','status');draftPrimary.type=draftOther.type='button';
     draftStatus.append(draftNote,draftPrimary,draftOther);
+    const pendingNotices=new Map();
+    function pendingNotice(id){
+      let item=pendingNotices.get(id);
+      if(item)return item;
+      const box=node('div',undefined,'reply-pending-notice'),note=node('p'),time=node('time',undefined,'message-time'),dismiss=node('button','Dismiss');
+      note.setAttribute('role','status');dismiss.type='button';box.dataset.inputId=id;
+      dismiss.title='Stop waiting for this attempt. Anything already received stays saved; nothing is resent.';
+      box.append(note,time,dismiss);item={box,note,time,dismiss};pendingNotices.set(id,item);return item;
+    }
+    function showPending(list){
+      const ids=new Set(list.map(p=>p.id));
+      for(const [id,item] of pendingNotices)if(!ids.has(id)){item.box.remove();pendingNotices.delete(id);}
+      for(const pending of list){
+        const id=pending.id;
+        let card=inputs.get(id);
+        if(!card&&(pending.original?.binding??inputBinding))card=inputCard({...(pending.original||{}),id,text:pending.text,binding:pending.original?.binding??inputBinding});
+        const item=pendingNotice(id);
+        if(!card){item.box.remove();continue;}
+        const excerpt=pending.text.length>60?pending.text.slice(0,60).trimEnd()+'…':pending.text;
+        item.note.textContent=`“${excerpt}” may already have been sent. `+(pending.checks?'Not confirmed yet; checking again automatically.':'Checking automatically.');
+        messageTime(item.time,pending.at);
+        if(!item.time.hidden)item.time.textContent='Attempted '+item.time.textContent;
+        item.dismiss.onclick=()=>{pending.discard();if(latestComposerId===id)composerNotice('',false);};
+        if(item.box.parentNode!==card.box||item.box.nextSibling!==card.actions)card.box.insertBefore(item.box,card.actions);
+      }
+    }
     const draftState=readOnly?undefined:window.ConversationSurface?.mountDraft?.({field:draft,api,
       busy:()=>posting||captureBusy||!!transcriptPreview,
       async check(id,text){
@@ -931,20 +957,21 @@ window.Conversation = (() => {
         inputCard({...receipt,text:original.text},++inputObservation,original.binding);
         return receipt;
       },
-      show(state,primary,other){
-        draftStatus.hidden=!state;
-        if(!state)return;
-        const conflict=state==='conflict';
-        draftNote.textContent=conflict?'Another device changed this draft.':'This message may already have been sent.';
-        draftPrimary.textContent=conflict?'Keep this draft':'Check message status';draftPrimary.onclick=primary;
-        draftOther.textContent=conflict?'Use other draft':'Retry this same message';
+      show(state,primary,other,pendings){
+        showPending(pendings||[]);
+        draftStatus.hidden=state!=='conflict';
+        if(state!=='conflict')return;
+        draftNote.textContent='Another device changed this draft.';
+        draftPrimary.textContent='Keep this draft';draftPrimary.onclick=primary;
+        draftOther.textContent='Use other draft';
         draftOther.hidden=!other;draftOther.onclick=other;
       }});
     if(draftState)draft.after(draftStatus);
     let submittedText;
-    // Keep a submitted draft intact until its original has an exact receipt.
+    // Hold the draft only while its own submission is in flight (bounded by
+    // the request timeout). An uncertain outcome never locks the composer.
     // A live transcript has its own editing lifecycle.
-    const lockedDraft=()=>transcriptPreview?undefined:(submittedText??draftState?.lockedText());
+    const lockedDraft=()=>transcriptPreview?undefined:submittedText;
     const pauseDraft=()=>{if(transcriptPreview&&microphone?.pauseEditing?.()){
       if(transcriptPreview.draft){draft.value=transcriptPreview.draft+'\n'+draft.value;transcriptPreview.draft='';transcriptPreview.text=draft.value;microphone.editDraft(draft.value);}
     }};
@@ -981,6 +1008,8 @@ window.Conversation = (() => {
     const nativeToolDeclinedText="A tool request was declined and the session ended without a reply. Your message is saved.";
     function inputNotice(value){
       if(savedWaiting(value))return composerNotice('',false);
+      // An unconfirmed original is shown on its own message card.
+      if(draftState&&!value.phase&&!value.routing)return composerNotice('',false);
       composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
@@ -1154,7 +1183,7 @@ window.Conversation = (() => {
     function syncComposerRecovery(){
       if(!composerCheck)return;
       const card=inputs.get(latestComposerId),value=card?.value;
-      const checkable=value&&!savedWaiting(value)&&(!value.phase||['uncertain','claude_unconfirmed','preparation_unconfirmed','retained_unsent'].includes(value.phase)||value.routing?.phase==='uncertain');
+      const checkable=value&&!savedWaiting(value)&&(!value.phase&&!draftState||['uncertain','claude_unconfirmed','preparation_unconfirmed','retained_unsent'].includes(value.phase)||value.routing?.phase==='uncertain');
       composerCheck.hidden=readOnly||posting||!checkable||value.binding!==binding;
       composerCheck.disabled=!!card?.checking;
       composerDismiss.hidden=readOnly||(!noticeAttention&&composerCheck.hidden);
@@ -1537,7 +1566,7 @@ window.Conversation = (() => {
         }
         return;
       }
-      if(draftState?.hasUnconfirmed(text)){composerNotice('Check message status before sending another message.');return;}
+      if(draftState?.hasUnconfirmed(text)){composerNotice('This exact message may already have been sent. Retry this same message, or discard the attempt to send it as new.');return;}
       if (!text.trim() && !attachedFiles?.hasFiles() || text.includes("\0") || new TextEncoder().encode(text).length > 32768) {
         composerNotice("Write a message of at most 32 KiB."); return;
       }
@@ -1593,6 +1622,12 @@ window.Conversation = (() => {
         workspace?.settlePreview?.(id,retained?.phase?phaseText(retained):"Submission unconfirmed.");
         if (id === latestComposerId) {
           if(retained?.phase)inputNotice(retained);
+          else if(draftState){
+            // The original now lives on its card in the thread with its status,
+            // Retry and Dismiss; the composer is free for a new message.
+            composerNotice('',false);
+            if(draft.value===text){submittedText=undefined;draft.value='';draftState.change('');}
+          }
           else composerNotice("Submission unconfirmed. Check this message status; it will not be resent automatically.");
         }
         if (e.status === 401 || e.status === 403) failed(e);
