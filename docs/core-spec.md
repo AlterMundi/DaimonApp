@@ -184,7 +184,61 @@ discrepancies); lines remaining (A.5); incidents per class.
 7. **Shared disks:** archives are compressed; the old engine's outputs are
    deleted after each body's move.
 
-## 7. Questions for the paired human
+## 7. Engineering standard
+
+The new core, its adapters and its modules are written to be maintained for
+years and to be merged with other projects. Every rule below is checkable, and
+most are enforced in CI from step 2 on. They apply to new code; old-engine code
+is deleted, not brought up to them.
+
+1. **Boundaries.** The core is its own crate (`daimon-core`) with a documented
+   public API (`#![deny(missing_docs)]`); adapters and modules are separate
+   crates or packages that depend only on that API and the adapter contract.
+   CI checks the dependency graph: no module imports another module's internals
+   or reads core tables; no adapter is reached except through the contract.
+2. **No duplicated logic.** A duplication check (for example `jscpd` or an
+   equivalent token-based tool) runs on every pull request over core, adapters
+   and modules; duplicated blocks of 50 tokens or more fail the build unless
+   listed with a reason. No harness name appears outside its adapter (checked
+   by grep in CI).
+3. **Typed protocols and errors.** Every message of the adapter contract and
+   every core API call is a versioned, typed schema (Rust types, with JSON
+   Schema generated for non-Rust adapters); no stringly-typed commands or
+   free-text matching of reasons. Errors are typed enums with their cause chain
+   kept (`thiserror`-style); `unwrap`/`expect` only in tests.
+4. **Lints and formatting.** `cargo fmt --check`; `cargo clippy -- -D warnings`
+   (already in CI today) plus `clippy::pedantic` for the core and adapter
+   crates, with any allowed lint listed in one place with a reason;
+   `#![forbid(unsafe_code)]` in the core, adapters and modules. Python and
+   JavaScript adapters use their formatter and linter with warnings as errors.
+5. **Tests.** One test per core invariant and per continuity item it can check
+   in code; the adapter conformance suite (A.4) for every adapter; property
+   tests (`proptest` or equivalent) for the queue, original and turn state
+   machines, covering arbitrary interleavings of submit, steer, interrupt,
+   crash, restart and lost outcome. From step 2, every incident fix adds a
+   regression test for its class.
+6. **Decisions are recorded.** Each architectural decision is an ADR in
+   `docs/adr/` (context, decision, consequences, status), including the ones
+   this document already makes; superseded ADRs stay, marked superseded.
+7. **Versioning.** The adapter contract and the core API follow semantic
+   versioning; an adapter declares the contract version it implements and the
+   core refuses an incompatible major. Breaking changes need an ADR and a
+   migration note.
+8. **Licensing and dependencies.** The repository stays MIT. New dependencies
+   must have a permissive licence compatible with MIT and Apache-2.0
+   (no copyleft in the core); `cargo deny` (licences, advisories, duplicate
+   versions, sources) and the equivalent for npm/pip run in CI. Each new
+   dependency is justified in its pull request.
+9. **No host specifics in code.** No host names, user paths, account names,
+   tokens or secrets in code, tests or fixtures; everything host-specific comes
+   from configuration or the receiving body's bindings. CI scans for secrets
+   and absolute home paths.
+10. **Size budgets** (A.5) are acceptance, reported on every pull request.
+11. **Review.** Every pull request to the core, the contract or an adapter gets
+    an independent adversarial review before merge, recorded in the pull
+    request with its findings and how each was resolved.
+
+## 8. Questions for the paired human
 
 1. Is the continuity contract C1-C8 complete? Anything missing from it is
    something this plan is allowed to break.
