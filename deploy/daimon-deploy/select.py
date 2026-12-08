@@ -461,6 +461,33 @@ def observer(binary):
     return Observer(binary)
 
 
+# Thread states that cannot hold a running turn. An 'active' or unreported state is read.
+SETTLED_THREAD_STATES = ('idle', 'notLoaded', 'systemError')
+
+
+def live_turns(reader, thread):
+    """The in-progress turns of one thread, read newest first.
+
+    A thread runs one turn at a time, so a live turn is the newest one: once a
+    page reaches a finished turn, older pages cannot hold a live one. Before
+    2026-12-08 a non-idle thread whose newest 100 turns were all finished
+    (for example a thread left in an error state) was reported as an
+    incomplete observation and refused every selection, including the
+    automatic rollback."""
+    cursor, live = None, []
+    for _ in range(5):
+        page = reader.rpc('thread/turns/list', dict(threadId=thread, cursor=cursor, limit=20,
+                                                    sortDirection='desc', itemsView='notLoaded'))
+        for row in page['data']:
+            if row['status'] != 'inProgress':
+                return live
+            live.append(row['id'])
+        cursor = page.get('nextCursor')
+        if cursor is None:
+            return live
+    raise RuntimeError('Native turn observation incomplete')
+
+
 def observe(app, owned):
     """Live native Codex turns of the owner's sessions (read-only)."""
     reader = observer(app)
@@ -471,21 +498,10 @@ def observe(app, owned):
             raise RuntimeError('Incomplete loaded thread observation')
         current = set(loaded['data'])
         for chat, topic, thread in owned:
-            if thread not in current or reader.status(thread)['type'] == 'idle':
+            if thread not in current or reader.status(thread)['type'] in SETTLED_THREAD_STATES:
                 continue
-            cursor = None
-            for _ in range(5):
-                page = reader.rpc('thread/turns/list', dict(threadId=thread, cursor=cursor, limit=20,
-                                                            sortDirection='desc', itemsView='notLoaded'))
-                live = [row['id'] for row in page['data'] if row['status'] == 'inProgress']
-                if live:
-                    turns.extend(dict(chat=chat, topic=topic, thread=thread, turn=turn) for turn in live)
-                    break
-                cursor = page.get('nextCursor')
-                if cursor is None:
-                    break
-            else:
-                raise RuntimeError('Native turn observation incomplete')
+            turns.extend(dict(chat=chat, topic=topic, thread=thread, turn=turn)
+                         for turn in live_turns(reader, thread))
     finally:
         reader.close()
     if len({(row['thread'], row['turn']) for row in turns}) != len(turns):

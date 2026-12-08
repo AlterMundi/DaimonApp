@@ -51,6 +51,9 @@ EXIT_ROLLED_BACK = 71           # a probe failed after selection; previous is se
 EXIT_ROLLBACK_FAILED = 72       # rollback selection failed: inspect
 EXIT_LOCKED = 73                # another deploy holds the component lock
 EXIT_LIVE_CHANGED = 74          # serving binary changed while draining
+# A rollback selection is retried: the selector restores its predecessor on failure.
+ROLLBACK_SELECT_ATTEMPTS = 3
+ROLLBACK_RETRY_SECONDS = 20.0
 
 
 class Refused(Exception):
@@ -435,12 +438,28 @@ FAILURE_LINES = ("Resident worker exited without a native outcome", "console_sta
                  "console_unit_start_failed", "panicked")
 
 
-def owner_control_ok(binary, profile):
-    reply = run([binary, "--control", profile, "coordination", "graph", '{"limit":1}'], timeout=15, check=False)
-    try:
-        return json.loads(reply.stdout).get("ok") is True
-    except ValueError:
-        return False
+OWNER_CONTROL_ATTEMPTS = 3
+OWNER_CONTROL_PAUSE = 2.0
+
+
+def owner_control_ok(binary, profile, attempts=OWNER_CONTROL_ATTEMPTS, pause=OWNER_CONTROL_PAUSE, sleep=time.sleep):
+    """One read-only owner-control reply, retried a few times.
+
+    The owner socket serves four connections at a time and drops an extra one;
+    a busy moment is not an unhealthy Gateway. On 2026-12-08 a single refused
+    probe at minute 8 of the watch rolled back a healthy release."""
+    for attempt in range(attempts):
+        if attempt:
+            sleep(pause)
+        try:
+            reply = run([binary, "--control", profile, "coordination", "graph", '{"limit":1}'], timeout=15,
+                        check=False)
+            if json.loads(reply.stdout).get("ok") is True:
+                return True
+        except (ValueError, AttributeError, OSError, subprocess.SubprocessError):
+            pass
+        log(f"owner control did not answer (attempt {attempt + 1} of {attempts})")
+    return False
 
 
 def journal_failures(unit, since):
@@ -797,6 +816,37 @@ class Gateway:
             "admission pause already ended (restart or expiry); the Gateway admits deferred work itself")
 
     # -- select through the supported selector
+    def select_rollback(self, release, sha, attempts=ROLLBACK_SELECT_ATTEMPTS, pause=ROLLBACK_RETRY_SECONDS,
+                        sleep=time.sleep):
+        """Select a rollback target, retrying a refused selection.
+
+        The selector restores the exact predecessor itself when an attempt
+        fails, so another attempt starts from the same state. Returns the
+        attempt that succeeded, or None."""
+        for attempt in range(1, attempts + 1):
+            if self.select(release, sha):
+                return attempt
+            if attempt < attempts:
+                log(f"rollback selection attempt {attempt} of {attempts} failed; retrying in {int(pause)}s")
+                sleep(pause)
+        return None
+
+    def rollback_failed(self, release, rollback):
+        """Keep current/previous true when the rollback selection failed.
+
+        If the candidate still serves, current names it and previous names the
+        rollback target, so `daimon-deploy gateway rollback` can retry at once
+        instead of refusing a blind rollback (on 2026-12-08 the links were fixed
+        by hand). Returns the serving executable."""
+        try:
+            serving = proc_exe(main_pid(self.unit))
+        except (OSError, Refused, subprocess.SubprocessError):
+            return None
+        if serving == os.path.realpath(Path(release) / "daimon-gateway"):
+            set_link(self.releases, "previous", rollback)
+            set_link(self.releases, "current", release)
+        return serving
+
     def select(self, release, sha, fence=None):
         receipt = Path(release) / "rolling-selection-receipt.json"
         if receipt.exists():  # the selector refuses a dir that already has a receipt
@@ -894,15 +944,21 @@ class Gateway:
             entry["canary"] = canary_state
             if reason:
                 log("probe failed:", reason, "; rolling back to", rollback)
-                if self.select(rollback, rb_sha):
+                attempt = self.select_rollback(rollback, rb_sha)
+                if attempt:
+                    entry["rollback_attempts"] = attempt
                     run([*cut, "recover", receipts / "cut-snapshot.json", rb_bin, rb_prof,
                          receipts / "cut-recovery-after-rollback.json"], env=cut_env, timeout=600, check=False)
                     # Recorded for the operator; the rollback itself is already decided.
                     canary_probe(rb_bin, rb_prof, self.cfg.get("canary"), receipts, "after_rollback")
                     history(self.releases, {**entry, "outcome": "rolled_back", "reason": reason})
                     raise Refused(f"rolled back: {reason}", EXIT_ROLLED_BACK)
-                history(self.releases, {**entry, "outcome": "rollback_failed", "reason": reason})
-                raise Refused("ROLLBACK SELECTION FAILED; inspect the selector receipt", EXIT_ROLLBACK_FAILED)
+                serving = self.rollback_failed(release, rollback)
+                history(self.releases, {**entry, "outcome": "rollback_failed", "reason": reason,
+                                        "rollback_attempts": ROLLBACK_SELECT_ATTEMPTS, "serving": serving})
+                raise Refused(f"ROLLBACK SELECTION FAILED after {ROLLBACK_SELECT_ATTEMPTS} attempts; {serving} serves "
+                              "and current/previous name it; retry with 'daimon-deploy gateway rollback --launch' "
+                              "and inspect the selector receipt", EXIT_ROLLBACK_FAILED)
             set_link(self.releases, "previous", rollback)
             set_link(self.releases, "current", release)
             rehearsal = account_switch_rehearsal(release)
@@ -943,7 +999,7 @@ class Gateway:
             raise Refused(f"serving {live['exe']} is not current ({current}); refusing a blind rollback")
         with component_lock(self.releases, self.name, "rollback", self.cfg.get("legacy_locks", [])):
             sha = sha256(previous / "daimon-gateway")
-            if not self.select(previous, sha):
+            if not self.select_rollback(previous, sha):
                 raise Refused("rollback selection failed; predecessor retained", EXIT_SELECTION_FAILED)
             others = {u: main_pid(u) for u in self.cfg.get("protected_units", [])}
             reason, canary_state = self.verify_serving(previous, previous / "receipts", others, watch_minutes)

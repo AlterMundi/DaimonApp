@@ -587,3 +587,91 @@ class Canary(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WatchAndRollback(unittest.TestCase):
+    """A busy owner socket is retried; a failed rollback selection is retried and leaves true links."""
+
+    def fake_control(self, tmp, failures):
+        count = Path(tmp) / "count"
+        count.write_text("0")
+        binary = Path(tmp) / "daimon-gateway"
+        binary.write_text("#!/bin/sh\n"
+                          f"n=$(cat {count}); n=$((n+1)); echo $n > {count}\n"
+                          f'if [ "$n" -le {failures} ]; then echo "Error: Broken pipe (os error 32)" >&2; exit 1; fi\n'
+                          "echo '{\"ok\":true,\"result\":{}}'\n")
+        binary.chmod(0o700)
+        return binary, count
+
+    def test_a_busy_owner_socket_is_retried_before_the_watch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, count = self.fake_control(tmp, 2)
+            self.assertTrue(dd.owner_control_ok(binary, Path(tmp) / "g.toml", sleep=lambda _s: None))
+            self.assertEqual(count.read_text().strip(), "3")
+
+    def test_owner_control_that_never_answers_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, count = self.fake_control(tmp, 99)
+            self.assertFalse(dd.owner_control_ok(binary, Path(tmp) / "g.toml", sleep=lambda _s: None))
+            self.assertEqual(count.read_text().strip(), str(dd.OWNER_CONTROL_ATTEMPTS))
+
+    def test_a_refused_rollback_selection_is_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = dd.Gateway({"releases": tmp, "repo": tmp})
+            answers, slept = [False, True], []
+            gateway.select = lambda release, sha, fence=None: answers.pop(0)
+            self.assertEqual(gateway.select_rollback(Path(tmp), "f" * 64, sleep=slept.append), 2)
+            self.assertEqual(len(slept), 1)
+            gateway.select = lambda release, sha, fence=None: False
+            self.assertIsNone(gateway.select_rollback(Path(tmp), "f" * 64, sleep=lambda _s: None))
+
+    def test_a_failed_rollback_leaves_links_naming_what_serves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = Path(tmp)
+            candidate, rollback = releases / "gateway-2", releases / "gateway-1"
+            for release in (candidate, rollback):
+                release.mkdir()
+                (release / "daimon-gateway").write_text("")
+            dd.set_link(releases, "current", rollback)
+            gateway = dd.Gateway({"releases": tmp, "repo": tmp, "unit": "gateway.service"})
+            saved = dd.main_pid, dd.proc_exe
+            dd.main_pid = lambda unit: 42
+            dd.proc_exe = lambda pid: os.path.realpath(candidate / "daimon-gateway")
+            try:
+                serving = gateway.rollback_failed(candidate, rollback)
+            finally:
+                dd.main_pid, dd.proc_exe = saved
+            self.assertEqual(serving, os.path.realpath(candidate / "daimon-gateway"))
+            self.assertEqual(dd.link_target(releases, "current"), candidate)
+            self.assertEqual(dd.link_target(releases, "previous"), rollback)
+
+
+class NativeObservation(unittest.TestCase):
+    """The selector's read of live native Codex turns."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sel = _load_selector()
+
+    class Reader:
+        def __init__(self, pages):
+            self.pages, self.calls = pages, 0
+
+        def rpc(self, method, params):
+            self.calls += 1
+            return self.pages[self.calls - 1]
+
+    def test_the_newest_running_turn_is_found(self):
+        reader = self.Reader([{"data": [{"id": "t9", "status": "inProgress"}, {"id": "t8", "status": "completed"}],
+                               "nextCursor": "c"}])
+        self.assertEqual(self.sel.live_turns(reader, "thread"), ["t9"])
+        self.assertEqual(reader.calls, 1)
+
+    def test_a_thread_whose_newest_turn_finished_has_no_live_turn(self):
+        finished = {"data": [{"id": f"t{n}", "status": "completed"} for n in range(20)], "nextCursor": "c"}
+        reader = self.Reader([finished] * 6)
+        self.assertEqual(self.sel.live_turns(reader, "thread"), [])
+        self.assertEqual(reader.calls, 1, "older pages cannot hold a live turn")
+
+    def test_settled_thread_states_are_not_read(self):
+        self.assertEqual(set(self.sel.SETTLED_THREAD_STATES), {"idle", "notLoaded", "systemError"})
