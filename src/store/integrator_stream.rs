@@ -148,6 +148,10 @@ pub(crate) const STREAM_SOURCES: &[StreamSource] = &[
             "integrator_stream_interaction_clarifications_update",
         ],
     },
+    StreamSource {
+        table: "audit_log",
+        triggers: &["integrator_stream_original_notices_insert"],
+    },
 ];
 
 /// Tables with a human and a text or status column that are deliberately not
@@ -776,6 +780,29 @@ const EVENTS: &[Event] = &[
             "UPDATE OF phase",
         )
     },
+    // A status notice about a human original that has no Telegram message to
+    // answer (DaimonApp web, Holodeck, voice). Telegram shows it as a reply;
+    // these surfaces read it here, in the conversation where the human wrote.
+    // Other operational audit rows stay out of the stream, and notices from
+    // before this event are not backfilled.
+    Event {
+        when: "NEW.action='canonical_routing_notice' AND json_extract({doc},'$.visible')=1",
+        doc_col: "details_json",
+        human: "(SELECT creator_user_id FROM sessions WHERE chat_id=json_extract({doc},'$.origin.chat_id') \
+                AND thread_id=json_extract({doc},'$.origin.thread_id') ORDER BY id LIMIT 1)",
+        session: "(SELECT id FROM sessions WHERE chat_id=json_extract({doc},'$.origin.chat_id') \
+                  AND thread_id=json_extract({doc},'$.origin.thread_id') ORDER BY id LIMIT 1)",
+        kind: "'reply'",
+        key: "CAST(NEW.id AS TEXT)",
+        text: "json_extract({doc},'$.text')",
+        doc: "json_object('kind','original_notice','notice',json('true'),\
+              'origin',json(json_extract({doc},'$.origin')))",
+        ..event(
+            "integrator_stream_original_notices_insert",
+            "audit_log",
+            "INSERT",
+        )
+    },
 ];
 
 const GUARD: &str = "e.human_id IS NOT NULL AND e.source_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM integrator_stream x \
@@ -1135,6 +1162,49 @@ mod tests {
     /// A table that can hold a human's original, reply or status must be a
     /// stream source or a justified exclusion. A new per-topic store that
     /// bypasses the integrating stream fails here.
+    #[test]
+    fn original_notices_without_a_telegram_message_enter_the_stream() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = open(file.path());
+        let entry = topic(&store, 7, "native-entry");
+        let origin = json!({"chat_id":100,"thread_id":7,"message_id":null});
+        store
+            .audit(None, "canonical_routing_notice",
+                json!({"origin":origin,"native":"native-entry","text":"#Game: saved and retried.","visible":true}))
+            .unwrap();
+        store
+            .audit(None, "canonical_routing_notice",
+                json!({"origin":origin,"native":"native-entry","text":"Observer card","visible":false}))
+            .unwrap();
+        store
+            .audit(
+                None,
+                "canonical_routing_notice",
+                json!({"origin":origin,"native":"native-entry","text":"Older notice"}),
+            )
+            .unwrap();
+        store
+            .audit(
+                None,
+                "other_action",
+                json!({"origin":origin,"text":"x","visible":true}),
+            )
+            .unwrap();
+        let rows = rows(&store);
+        let notices: Vec<_> = rows
+            .iter()
+            .filter(|row| row.source == "audit_log")
+            .collect();
+        assert_eq!(notices.len(), 1, "{rows:#?}");
+        let notice = notices[0];
+        assert_eq!(notice.kind, "reply");
+        assert_eq!(notice.human, 100);
+        assert_eq!(notice.session, Some(entry.id));
+        assert_eq!(notice.text.as_deref(), Some("#Game: saved and retried."));
+        assert_eq!(notice.doc["kind"], "original_notice");
+        assert_eq!(notice.doc["notice"], true);
+    }
+
     #[test]
     fn full_backfill_query_prepares_on_a_fresh_store() {
         let file = tempfile::NamedTempFile::new().unwrap();

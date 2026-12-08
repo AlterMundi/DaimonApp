@@ -676,7 +676,14 @@ pub(super) fn label(shared: &AppShared, key: SessionKey) -> String {
 }
 
 pub(super) fn notice(shared: Arc<AppShared>, origin: ReturnRoute, text: String) {
-    notice_when(shared, origin, text, None);
+    notice_with(shared, origin, text, None, false);
+}
+
+/// A status about one of the human's originals. An original without a
+/// Telegram message to answer (DaimonApp web, Holodeck, voice) still shows it:
+/// the notice enters the integrator stream of the conversation it came from.
+pub(super) fn notice_original(shared: Arc<AppShared>, origin: ReturnRoute, text: String) {
+    notice_with(shared, origin, text, None, true);
 }
 
 enum NoticeFailure {
@@ -760,7 +767,7 @@ pub(super) fn notice_held_original(shared: Arc<AppShared>, input: &Instruction, 
     if !claim_held_original_notice(&shared.store, &input.id) {
         return;
     }
-    notice(shared, input.origin.clone(), text.into());
+    notice_original(shared, input.origin.clone(), text.into());
 }
 
 /// Tell the human once per topic and quota window that the topic's own
@@ -890,13 +897,64 @@ pub(super) fn notice_native_tool_declined(
     );
 }
 
+/// Whether an expected notice still describes its original when it is shown.
+fn notice_still_expected(shared: &AppShared, expected: &ExpectedNotice) -> Result<bool> {
+    if matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
+        && !shared
+            .store
+            .retained_portable_preparation_failure(&expected.instruction, expected.human)?
+            .as_deref()
+            .is_some_and(is_native_session_unavailable)
+    {
+        return Ok(false);
+    }
+    Ok(shared
+        .store
+        .interaction_instruction(&expected.instruction, expected.human)?
+        .is_some_and(|i| {
+            i.phase == expected.phase
+                && match expected.failure {
+                    Some(NoticeFailure::NativeSession(turn)) => i.local_turn == Some(turn),
+                    Some(NoticeFailure::Context(turn)) => {
+                        i.context_unavailable && i.local_turn == Some(turn)
+                    }
+                    Some(NoticeFailure::GoalControl(turn)) => {
+                        i.goal_control_unavailable && i.local_turn == Some(turn)
+                    }
+                    Some(NoticeFailure::NativeTool(turn)) => {
+                        i.native_tool_declined && i.local_turn == Some(turn)
+                    }
+                    None => true,
+                }
+        }))
+}
+
+/// A notice about a specific original is a status of that original.
 fn notice_when(
     shared: Arc<AppShared>,
     origin: ReturnRoute,
     text: String,
     expected: Option<ExpectedNotice>,
 ) {
+    let original = expected.is_some();
+    notice_with(shared, origin, text, expected, original);
+}
+
+fn notice_with(
+    shared: Arc<AppShared>,
+    origin: ReturnRoute,
+    text: String,
+    expected: Option<ExpectedNotice>,
+    original: bool,
+) {
     if origin.message_id.is_none() {
+        // A status of a human original is shown through the integrator
+        // stream; any other notice stays an operational audit record. Never
+        // fabricated human speech or Telegram delivery.
+        let visible = original
+            && expected
+                .as_ref()
+                .is_none_or(|expected| notice_still_expected(&shared, expected).unwrap_or(false));
         // Operational notice, never fabricated human speech or Telegram delivery.
         let native = shared
             .store
@@ -907,7 +965,7 @@ fn notice_when(
         let _ = shared.store.audit(
             None,
             "canonical_routing_notice",
-            serde_json::json!({"origin":origin,"native":native,"text":text}),
+            serde_json::json!({"origin":origin,"native":native,"text":text,"visible":visible}),
         );
         return;
     }
@@ -932,40 +990,7 @@ fn notice_when(
                         return Ok(None);
                     };
                     if let Some(expected) = &expected
-                        && matches!(expected.failure, Some(NoticeFailure::NativeSession(_)))
-                        && !shared
-                            .store
-                            .retained_portable_preparation_failure(
-                                &expected.instruction,
-                                expected.human,
-                            )?
-                            .as_deref()
-                            .is_some_and(is_native_session_unavailable)
-                    {
-                        return Ok(None);
-                    }
-                    if let Some(expected) = &expected
-                        && !shared
-                            .store
-                            .interaction_instruction(&expected.instruction, expected.human)?
-                            .is_some_and(|i| {
-                                i.phase == expected.phase
-                                    && match expected.failure {
-                                        Some(NoticeFailure::NativeSession(turn)) => {
-                                            i.local_turn == Some(turn)
-                                        }
-                                        Some(NoticeFailure::Context(turn)) => {
-                                            i.context_unavailable && i.local_turn == Some(turn)
-                                        }
-                                        Some(NoticeFailure::GoalControl(turn)) => {
-                                            i.goal_control_unavailable && i.local_turn == Some(turn)
-                                        }
-                                        Some(NoticeFailure::NativeTool(turn)) => {
-                                            i.native_tool_declined && i.local_turn == Some(turn)
-                                        }
-                                        None => true,
-                                    }
-                            })
+                        && !notice_still_expected(&shared, expected)?
                     {
                         return Ok(None);
                     }
