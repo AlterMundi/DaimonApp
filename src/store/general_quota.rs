@@ -187,29 +187,6 @@ impl Store {
             .optional()?)
     }
 
-    /// A refusal already continued on Claude, for a known-unsent requeue.
-    pub(crate) fn general_quota_refusal_on_claude(
-        &self,
-        entry: SessionKey,
-        human: i64,
-    ) -> Result<Vec<GeneralQuotaRefusal>> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut rows = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM general_quota_refusals r JOIN sessions s ON s.id=r.session_id
-              JOIN general_deliveries d ON d.kind=?4 AND d.source=CAST(r.local_turn AS TEXT)
-              WHERE s.chat_id=?1 AND s.thread_id=?2 AND r.human=?3 AND r.state='continued'
-                AND r.continued_via='claude' AND d.phase='retained_unsent' AND d.requeues<3
-              ORDER BY r.local_turn"
-        ))?;
-        let rows = rows
-            .query_map(
-                params![entry.chat_id, entry.thread_id, human, QUOTA_KIND],
-                read_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
     /// Claim the one continuation of a retained refusal on `via` (codex or
     /// claude). Older retained refusals of the same session are superseded.
     pub(crate) fn general_quota_refusal_claim(&self, local: i64, via: &str) -> Result<bool> {
@@ -274,23 +251,6 @@ impl Store {
                 read_row,
             )
             .optional()?)
-    }
-
-    /// A general delivery that is known unsent may be queued again (at most
-    /// three automatic requeues).
-    pub(crate) fn general_delivery_requeue_allowed(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .lock()
-            .expect("store mutex poisoned")
-            .query_row(
-                "SELECT phase IN ('retained','retained_unsent') AND requeues<3
-                   FROM general_deliveries WHERE id=?1",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
     }
 
     /// Record that a general Claude turn carries the still-pending

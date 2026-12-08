@@ -269,7 +269,7 @@ mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
-pub(crate) mod provider_fallback;
+pub(crate) mod provider_quota;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};

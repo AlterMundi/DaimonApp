@@ -106,21 +106,8 @@
       "card_pointer_other": "Le dejé una tarjeta en su Questbook a la persona responsable; no hace falta que hagas nada."
     }
   },
-  "provider_fallback": {
-    "_comment": "Plain notice sent once when a topic answers through another harness because its provider is exhausted. Read by src/app/provider_fallback.rs; {provider} is the exhausted harness, {fallback} the one answering now, {time} and {date} the provider's reset in the host's local time.",
-    "en": {
-      "until": "{provider} accounts are out of quota until {time}; I'm continuing in {fallback}.",
-      "until_day": "{provider} accounts are out of quota until {date} at {time}; I'm continuing in {fallback}.",
-      "unknown": "{provider} is out of quota for now; I'm continuing in {fallback}."
-    },
-    "es": {
-      "until": "Las cuentas de {provider} están agotadas hasta las {time}; sigo en {fallback}.",
-      "until_day": "Las cuentas de {provider} están agotadas hasta el {date} a las {time}; sigo en {fallback}.",
-      "unknown": "Las cuentas de {provider} están agotadas por ahora; sigo en {fallback}."
-    }
-  },
   "provider_quota_wait": {
-    "_comment": "Plain notice sent once per topic and quota window when a topic's own provider refuses for its subscription quota and the topic waits for that provider instead of falling back. Read by src/app/provider_fallback.rs; {provider} is the harness, {time} and {date} its reset in UTC. resume follows when Gateway will continue the saved message by itself after the reset; saved otherwise. Add a language with the same keys.",
+    "_comment": "Plain notice sent once per topic and quota window when a topic's own provider refuses for its subscription quota and the topic waits for that provider; it is never answered through another provider. Read by src/app/provider_quota.rs; {provider} is the harness, {time} and {date} its reset in UTC. resume follows when Gateway will continue the saved message by itself after the reset; saved otherwise. Add a language with the same keys.",
     "en": {
       "until": "{provider} has used up its subscription quota. It is available again at {time} UTC.",
       "until_day": "{provider} has used up its subscription quota. It is available again on {date} at {time} UTC.",

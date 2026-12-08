@@ -3,8 +3,7 @@ mod general_delivery;
 #[cfg(target_os = "linux")]
 mod resident;
 pub(in crate::app) use general_delivery::{
-    GeneralSource, attributed_packet, general_topic, quota_packet, run_general_delivery,
-    tribu_packet,
+    GeneralSource, attributed_packet, general_topic, run_general_delivery, tribu_packet,
 };
 
 use super::AppShared;
@@ -4387,18 +4386,6 @@ pub(super) async fn run_routed_portable(
         }
     }
     notice_routed_outcome(app, input, local, human_authored, direct_original)?;
-    // A provider that refused because it is exhausted: the topic answers
-    // through its fallback without waiting for the next delivery pass.
-    if human_authored
-        && direct_original
-        && app
-            .shared
-            .store
-            .provider_fallback_candidate(&input.id, input.human_id)?
-            .is_some_and(|candidate| candidate.exhausted.is_some())
-    {
-        super::provider_fallback::nudge(app, input.human_id, input.id.clone(), input.target);
-    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);
@@ -4537,6 +4524,20 @@ fn notice_routed_outcome(
                     );
                 }
             }
+        } else if human_authored
+            && direct_original
+            && let Some((harness, resets)) =
+                store.provider_exhaustion_of(&input.id, input.human_id)?
+        {
+            // The topic's own provider has no room: say so once with the
+            // reset. The original stays with this provider; it is never
+            // answered through another one.
+            super::routing::notice_provider_exhausted(
+                app.shared.clone(),
+                &instruction,
+                harness,
+                resets,
+            );
         } else if human_authored
             && instruction.local_turn == Some(local)
             && let Some(record) = store.original_delivery_failure(&input.id, input.human_id)?

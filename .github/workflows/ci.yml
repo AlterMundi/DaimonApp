@@ -400,7 +400,7 @@ jobs:
       - name: Run the deploy canary twice through a storeless Goose slot (isolated, fixtures only)
         run: timeout 300s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --faults= --canary-slot goose --report parity-soak-goose-canary.json
       - run: python3 -B tests/late_originals_io.py target/release/telecodex
-      - run: python3 -B tests/provider_fallback_io.py target/release/telecodex
+      - run: python3 -B tests/provider_quota_io.py target/release/telecodex
       - run: python3 -B tests/workspace_settle_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external

@@ -660,8 +660,7 @@ pub(super) fn tool_call(
                         // A Codex arbiter while Codex is exhausted cannot answer:
                         // report it to the caller now instead of a failed turn.
                         if cfg.native_harness(targets[0])==Some(crate::execution::Harness::Codex)
-                            && app.shared.store.provider_fallback_active(targets[0])?.is_none()
-                            && let Some(until)=super::provider_fallback::codex_exhausted_until(&app.shared).await {
+                            && let Some(until)=super::provider_quota::codex_exhausted_until(&app.shared).await {
                             return Ok(json!({"kind":"arbiter_unavailable","admitted":false,
                                 "reason":"This arbiter runs on Codex, whose usage limit is exhausted. Nothing was sent. Consult another arbiter or ask again after the reset.",
                                 "provider":"codex","resets_at":chrono::DateTime::from_timestamp(until,0)}));

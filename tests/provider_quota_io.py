@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""An exhausted provider never makes the paired human wait.
+"""An exhausted provider never hands a topic to another provider.
 
-Claude with every pool slot limited answers through Codex; Codex at its usage
-limit answers through Claude; a Muse topic answers through whichever of
-Claude or Codex has capacity. The original reaches the fallback exactly once,
-the human hears once in plain language, and the topic returns to its native
-session at the reset with a seed of what happened meanwhile. Telegram, the
-Codex app server and the Claude/Muse workers are synthetic; zero model calls.
+Claude with every pool slot limited, Codex at its usage limit and a Muse
+topic at its provider quota each keep their own provider: the human hears
+once, in plain language, that the provider is out of quota and when it
+resets, and the saved original is delivered to that same provider once it
+has room. No other provider is called and no provider fallback is recorded
+(docs/provider-quota.md). Telegram, the Codex app server and the
+Claude/Muse workers are synthetic; zero model calls.
 """
 import json
 from pathlib import Path
@@ -76,7 +77,7 @@ print(json.dumps(dict(ids, type="outcome", outcome={
 '''
 
 
-class Fallback(CanonicalRouting):
+class Quota(CanonicalRouting):
     """Codex answers every turn that carries one of the journey's messages."""
 
     def __init__(self, binary):
@@ -145,7 +146,7 @@ class Fallback(CanonicalRouting):
 
 
 def run(binary):
-    journey = Fallback(binary)
+    journey = Quota(binary)
     try:
         journey.start()
         for topic in (1, 7, 8, 9):
@@ -183,7 +184,6 @@ timeout_seconds=5
         config += journey.target_config.replace('name="Alpha"', 'name="Alpha"\nharness="claude"')
         config += '[[interaction.targets]]\nname="Gamma"\ntopic_id=9\nharness="muse"\n'
         config += "[interaction.original_delivery]\ninterval_seconds=5\n"
-        config += "[interaction.provider_fallback]\nmin_wait_seconds=5\n"
         config += foreground("claude_foreground", claude_log, claude_plan)
         config += foreground("muse_foreground", muse_log, muse_plan)
         journey.config.write_text(config)
@@ -198,15 +198,6 @@ timeout_seconds=5
 
         def topic_texts(topic):
             return [m.get("text", "") for m, _ in journey.messages if m.get("message_thread_id") == topic]
-
-        def notices(topic, provider):
-            return [t for t in topic_texts(topic) if t.startswith(f"Las cuentas de {provider} están agotadas")]
-
-        def fallback(topic):
-            rows = journey.row("SELECT f.state,f.native,f.fallback FROM provider_fallbacks f "
-                               "JOIN sessions s ON s.id=f.session_id WHERE s.thread_id=? "
-                               "ORDER BY f.started_at DESC LIMIT 1", (topic,))
-            return rows[0] if rows else None
 
         def codex(key):
             return [t for t in journey.codex_turns if t["key"] == key]
@@ -241,43 +232,28 @@ timeout_seconds=5
                 diagnose()
                 raise
 
-        # Claude -> Codex: every pool slot is limited.
-        first, during, after = ("Claude exhausted: first question.", "Claude exhausted: follow-up.",
-                                "Claude back: next question.")
-        journey.keys += [first, during, after]
-        claude_plan.write_text(json.dumps({first: [f"claude_account_limited:{RESET}"]}))
+        def fallbacks():
+            return journey.row("SELECT count(*) FROM provider_fallbacks")[0][0]
+
+        def waiting(topic, provider):
+            return [t for t in topic_texts(topic) if t.startswith(f"{provider} agotó su cuota")]
+
+        # Claude: every pool slot is limited. It stays on Claude.
+        first = "Claude exhausted: first question."
+        journey.keys.append(first)
+        claude_plan.write_text(json.dumps({first: [f"claude_account_limited:{RESET}", "ok"]}))
         journey.admit(first, topic=7)
-        wait(lambda: journey.has("Codex reply to: " + first, 7))
-        assert [e["step"] for e in entries(claude_log, first)] == [f"claude_account_limited:{RESET}"], \
-            "the refused original never reached Claude and is not retried there"
-        assert len(codex(first)) == 1 and codex(first)[0]["method"] == "turn/start", "delivered once to Codex"
-        seed = journey.history(codex(first)[0])
-        assert "Provider fallback. Claude is exhausted" in seed, seed[:400]
-        assert fallback(7) == ("active", "claude", "codex")
-        wait(lambda: notices(7, "Claude"))
-        print("PASS Claude->Codex: the original was delivered once to Codex with a continuity seed")
+        wait(lambda: waiting(7, "Claude"))
+        assert "lo retomo automáticamente" in waiting(7, "Claude")[0], waiting(7, "Claude")
+        assert not codex(first), "Codex never receives a Claude topic's original"
+        wait(lambda: journey.has("Reply to: " + first, 7), seconds=RESET + 60)
+        assert not codex(first) and len(waiting(7, "Claude")) == 1, "the human hears once"
+        assert fallbacks() == 0, "no provider fallback is recorded"
+        print("PASS Claude limited: the original waited for Claude and was answered there")
 
-        journey.admit(during, topic=7)
-        wait(lambda: journey.has("Codex reply to: " + during, 7))
-        assert not entries(claude_log, during), "Claude is not called while it is exhausted"
-        assert codex(during)[0]["params"].get("clientUserMessageId", "").startswith("telegram:")
-        assert codex(during)[0]["params"]["threadId"] == codex(first)[0]["params"]["threadId"], \
-            "the fallback keeps one Codex session"
-        assert len(notices(7, "Claude")) == 1, "the human hears once"
-        print("PASS Claude->Codex: later originals stay on the same fallback session")
-
-        wait(lambda: fallback(7)[0] == "returned", seconds=RESET + 40)
-        journey.admit(after, topic=7)
-        wait(lambda: journey.has("Reply to: " + after, 7))
-        back = [e for e in entries(claude_log, after) if e["step"] == "ok"]
-        assert len(back) == 1 and back[0]["seed"], back
-        assert "Provider fallback ended" in back[0]["seed"] and during in back[0]["seed"], back[0]["seed"]
-        assert not codex(after)
-        print("PASS Claude->Codex return: the native Claude session received the fallback seed")
-
-        # Codex -> Claude: the current Codex window is at its limit.
-        limited, recovered = "Codex exhausted: question.", "Codex back: question."
-        journey.keys += [limited, recovered]
+        # Codex topic with its current window at 100%: it stays on Codex.
+        limited = "Codex window full: question."
+        journey.keys.append(limited)
         sessions = root / "codex-home" / "sessions"
         sessions.mkdir(parents=True, exist_ok=True)
         reset = int(time.time()) + RESET
@@ -287,95 +263,43 @@ timeout_seconds=5
                 "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": reset},
                 "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": reset + 86400}}}}) + "\n")
         journey.admit(limited, topic=8)
-        wait(lambda: journey.has("Reply to: " + limited, 8))
-        assert not codex(limited), "Codex never received the original"
-        sent = [e for e in entries(claude_log, limited) if e["step"] == "ok"]
-        assert len(sent) == 1 and not sent[0]["resumed"], sent
-        assert sent[0]["seed"] and "Provider fallback. Codex is exhausted" in sent[0]["seed"], sent
-        assert fallback(8) == ("active", "codex", "claude")
-        wait(lambda: len(notices(8, "Codex")) == 1)
-        print("PASS Codex->Claude: the original went to Claude once, before Codex saw it")
+        wait(lambda: journey.has("Codex reply to: " + limited, 8))
+        assert not entries(claude_log, limited), "Claude never receives a Codex topic's original"
+        assert fallbacks() == 0
+        print("PASS Codex window full: the original stayed on Codex")
 
-        wait(lambda: fallback(8)[0] == "returned", seconds=RESET + 40)
-        journey.admit(recovered, topic=8)
-        wait(lambda: journey.has("Codex reply to: " + recovered, 8))
-        assert not entries(claude_log, recovered)
-        history = journey.history(codex(recovered)[0])
-        assert "Provider fallback ended" in history and limited in history, history[:600]
-        print("PASS Codex->Claude return: the native Codex session received the fallback seed")
-
-        # Muse -> the harness with capacity (Claude).
+        # Muse at its provider quota: it stays on Muse. Without a selected Muse
+        # quota continuation the original stays saved for the human.
         muse = "Muse exhausted: question."
         journey.keys.append(muse)
-        muse_plan.write_text(json.dumps({muse: [f"provider_quota_exhausted:{RESET}"]}))
+        muse_plan.write_text(json.dumps({muse: [f"provider_quota_exhausted:{RESET}", "ok"]}))
         journey.admit(muse, topic=9)
-        wait(lambda: journey.has("Reply to: " + muse, 9))
-        assert [e["step"] for e in entries(muse_log, muse)] == [f"provider_quota_exhausted:{RESET}"]
-        assert [e["step"] for e in entries(claude_log, muse)] == ["ok", "committed"]
-        assert not codex(muse)
-        assert fallback(9) == ("active", "muse", "claude")
-        wait(lambda: len(notices(9, "Muse")) == 1)
-        print("PASS Muse->Claude: the original reached the available harness once")
+        wait(lambda: waiting(9, "Muse"))
+        assert "escribime de nuevo" in waiting(9, "Muse")[0], waiting(9, "Muse")
+        time.sleep(12)
+        assert not entries(claude_log, muse) and not codex(muse), "no other provider is called"
+        assert len(waiting(9, "Muse")) == 1 and fallbacks() == 0
+        print("PASS Muse limited: no other provider answered; the human heard once")
 
-        # The general conversation (Codex-served) at the OpenAI usage limit.
-        refused, follow, back = ("General: Codex limit question.", "General: follow-up while Codex is out.",
-                                 "General: Codex back question.")
-        journey.keys += [refused, follow, back]
-        claude_plan.write_text(json.dumps({refused: ["ok"], follow: ["ok"]}))
-        journey.usage_limited[refused] = (sessions / "rollout-limits.jsonl", int(time.time()) + RESET)
-        journey.admit(refused, topic=1)
-        wait(lambda: [e for e in entries(claude_log, refused) if e["step"] == "committed"])
-        assert len(codex(refused)) == 1, "Codex refused it once and is not asked again while exhausted"
-        sent = [e for e in entries(claude_log, refused) if e["step"] == "ok"]
-        assert len(sent) == 1, sent
-        assert sent[0]["human"] is False and sent[0]["routed"] and sent[0]["access"], sent[0]
-        assert "[Gateway quota continuation" in sent[0]["text"] and refused in sent[0]["text"], sent[0]["text"]
-        assert sent[0]["seed"] and "Provider fallback. Codex is exhausted" in sent[0]["seed"], sent[0]
-        assert fallback(1) == ("active", "codex", "claude")
-        wait(lambda: journey.has("Reply to: " + refused, 1))
-        assert journey.has("You · continued after the Codex usage limit", 1)
-        wait(lambda: len(notices(1, "Codex")) == 1)
-        assert journey.row("SELECT state,continued_via FROM general_quota_refusals") == [("continued", "claude")]
-        print("PASS general Codex limit: the refused original continued once on Claude, with its seed")
-
-        journey.admit(follow, topic=1)
-        wait(lambda: journey.has("Reply to: " + follow, 1))
-        assert not codex(follow), "Codex is not called while it is exhausted"
-        later = [e for e in entries(claude_log, follow) if e["step"] == "ok"]
-        assert len(later) == 1 and later[0]["human"] is True, later
-        assert len(notices(1, "Codex")) == 1, "the human hears once"
-        assert len([e for e in entries(claude_log, refused) if e["step"] == "ok"]) == 1, "continued once"
-        print("PASS general Codex limit: later originals are answered by Claude, not held")
-
-        wait(lambda: fallback(1)[0] == "returned", seconds=RESET + 40)
-        journey.admit(back, topic=1)
-        wait(lambda: journey.has("Codex reply to: " + back, 1))
-        assert not entries(claude_log, back)
-        history = journey.history(codex(back)[0])
-        assert "Provider fallback ended" in history and follow in history, history[:600]
-        print("PASS general Codex limit: the general returned to its Codex thread with the fallback seed")
-
-        # No other provider has room: the refused original waits, the human
-        # hears once that it resumes by itself, and it continues on Codex
-        # after the reset, on the same Codex thread.
-        alone = "General: Codex limit while Claude is out."
+        # The Codex-served general at the OpenAI usage limit: the refused
+        # original waits, the human hears once that it resumes by itself, and
+        # it continues on the same Codex thread after the reset. Claude is
+        # never called, although a Claude worker is configured and has room.
+        alone = "General: Codex limit question."
         journey.keys.append(alone)
-        journey.row("INSERT INTO provider_exhaustion(harness,until,reason,observed_at) VALUES('claude',?,"
-                    "'claude_account_limited',?) ON CONFLICT(harness) DO UPDATE SET until=excluded.until",
-                    (int(time.time()) + 3600, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         journey.usage_limited[alone] = (sessions / "rollout-limits.jsonl", int(time.time()) + 8)
         journey.admit(alone, topic=1)
-        waiting = lambda: [t for t in topic_texts(1) if t.startswith("Codex agotó su cuota")]
-        wait(lambda: len(waiting()) == 1)
-        assert "lo retomo automáticamente" in waiting()[0], waiting()
+        wait(lambda: len(waiting(1, "Codex")) == 1)
+        assert "lo retomo automáticamente" in waiting(1, "Codex")[0], waiting(1, "Codex")
         assert len(codex(alone)) == 1 and not entries(claude_log, alone)
         wait(lambda: journey.has("Codex reply to: " + alone, 1), seconds=RESET + 60)
         resumed = codex(alone)
         assert len(resumed) == 2 and "[Gateway quota continuation" in resumed[1]["text"], resumed
         assert resumed[1]["params"]["threadId"] == resumed[0]["params"]["threadId"], "same Codex thread"
-        assert not entries(claude_log, alone) and len(waiting()) == 1
+        assert not entries(claude_log, alone) and len(waiting(1, "Codex")) == 1
         assert ("continued", "codex") in journey.row("SELECT state,continued_via FROM general_quota_refusals")
-        print("PASS general Codex limit with no fallback: continued once on Codex after the reset")
+        assert fallbacks() == 0
+        print("PASS general Codex limit: continued once on Codex after the reset, never on Claude")
     finally:
         journey.close()
 

@@ -84,8 +84,6 @@ and name the general's topic and workspace as above.
   - app `files` and a `visual` selection, and direct Telegram documents and
     photos (caption as text), reach the worker as attachments. A repeated
     Telegram update is recognized before its media is downloaded again.
-    This holds equally while a Codex general is served by its Claude
-    provider fallback.
   - Reply and playback metadata are refused on the Claude route. Avatar
     interruption and foreground voice captures keep their existing paths.
     Telegram album members are separate originals.
@@ -93,9 +91,8 @@ and name the general's topic and workspace as above.
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
 - Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
-  the controller's `goal` operation. While Claude only stands in for an
-  exhausted Codex general (`general_harness` Codex), goal controls keep
-  reaching the Codex thread's goal ([provider-fallback.md](provider-fallback.md)).
+  the controller's `goal` operation. A Codex general is never served by
+  Claude because Codex is out of quota ([provider-quota.md](provider-quota.md)).
 - Controller calls from the general's own Claude turns (human originals,
   deliveries, quota continuations) coordinate as the Codex general does:
   `coordination_inputs` lists the instructions accepted in that turn,

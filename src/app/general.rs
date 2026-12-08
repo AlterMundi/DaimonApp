@@ -222,44 +222,6 @@ pub(super) async fn recover_tribu(app: &App) -> Result<()> {
     Ok(())
 }
 
-/// A Codex usage-limit refusal of the general, continued once on Claude
-/// while Claude serves the general: one attributed delivery of the retained
-/// original (never a human original), keyed by the refused local turn. A
-/// known-unsent delivery is queued again (at most three times); one that may
-/// have reached the native session is never resent.
-pub(super) async fn deliver_quota(
-    app: &App,
-    refusal: &crate::store::GeneralQuotaRefusal,
-    entry: SessionKey,
-) -> Result<()> {
-    let store = &app.shared.store;
-    let body = super::foreground::quota_packet(refusal);
-    let (record, _) = store.general_delivery_capture(
-        refusal.human,
-        entry,
-        crate::store::QUOTA_KIND,
-        &refusal.local_turn.to_string(),
-        1,
-        crate::execution::Harness::Claude,
-        &body,
-    )?;
-    if !store.general_delivery_requeue_allowed(&record.id)? {
-        return Ok(());
-    }
-    let epoch = store.stop_admission_epoch(entry)?;
-    enqueue(
-        app,
-        &record,
-        entry,
-        refusal.human,
-        None,
-        None,
-        Some(refusal.local_turn),
-        epoch,
-    )
-    .await
-}
-
 /// Owner control: settle an uncertain delivery with the evidence observed.
 /// `general settle-uncertain DELIVERY_ID EVIDENCE`. Nothing is resent.
 pub(super) fn settle(app: &App, human: i64, args: &str) -> Result<serde_json::Value> {
