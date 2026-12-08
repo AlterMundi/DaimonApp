@@ -2405,20 +2405,30 @@ pub(super) async fn run_portable_turn(
             (
                 snapshot,
                 !(input.paired_actor
+                    && input.voice.is_none()
+                    && request.attachments.is_empty()
                     && crate::interaction::native_claude_goal_control(&input.text)),
             )
         });
-        let native_goal_command =
-            input.paired_actor && crate::interaction::native_claude_goal(&input.text);
+        // A transcribed clip or an original with attachments is never a
+        // native goal command, as in routed Claude topics.
+        let native_goal_command = input.paired_actor
+            && input.voice.is_none()
+            && request.attachments.is_empty()
+            && crate::interaction::native_claude_goal(&input.text);
         let runtime_context = if input.paired_actor && !native_goal_command {
             super::session_requests::hold_runtime_context(store, input.human, request.session_key)?
         } else {
             None
         };
-        let prompt = runtime_context.and_then(|context| {
-            let body = format!("{context}\n\n[Current input]\n{}", input.text);
-            (body.len() <= 16 * 1024).then_some(body)
-        });
+        let transcribed = portable_transcription_prompt(input);
+        let current = transcribed.as_deref().unwrap_or(&input.text);
+        let prompt = runtime_context
+            .and_then(|context| {
+                let body = format!("{context}\n\n[Current input]\n{current}");
+                (body.len() <= 16 * 1024).then_some(body)
+            })
+            .or(transcribed.clone());
         // A Claude-served general names its topic and workspace, so a console
         // keeps one native session for it, shared with its deliveries.
         let general = match cfg.general_claude(request.session_key) {
@@ -2468,7 +2478,7 @@ pub(super) async fn run_portable_turn(
                 project_checkpoint_required: false,
                 relocation: None,
                 text: prompt.as_deref().unwrap_or(&input.text),
-                attachments: &[],
+                attachments: &request.attachments,
                 body: body.clone(),
                 cancel: &cancel,
                 shutdown: &app.shared.shutdown,
@@ -2507,6 +2517,21 @@ pub(super) async fn run_portable_turn(
     super::topic_publications::wake(app.shared.clone(), input.entry);
     super::routing::publish_results(app, input.human, deliveries);
     Ok(())
+}
+
+/// A committed voice transcript reaches Claude with the same machine
+/// transcription attribution as a routed Claude topic's clip.
+fn portable_transcription_prompt(input: &crate::store::ConversationInput) -> Option<String> {
+    let proof = input.voice.as_ref()?.transcription.as_ref()?;
+    let origin = if proof.telegram_file_id.is_some() {
+        "Telegram voice clip"
+    } else {
+        "Conversation voice capture"
+    };
+    Some(format!(
+        "[Machine transcription of the human's clip]\nSource: {origin}\nAudio SHA-256: {}\nUse capture order. Spoken slash commands are ordinary speech.\n\n{}",
+        proof.audio_sha256, input.text,
+    ))
 }
 
 fn missing_resume_scope(outcome: &Value) -> Option<&str> {
