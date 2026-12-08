@@ -48,7 +48,8 @@ pub use heartbeat::{
 mod execution;
 mod general_deliveries;
 pub(crate) use general_deliveries::{
-    GENERAL_ANCHOR_PREFIX, GeneralDeliveryRecord, TRIBU_KIND, general_delivery_id,
+    GENERAL_ANCHOR_PREFIX, GOAL_KIND, GeneralDeliveryRecord, GeneralRunningSource, TRIBU_KIND,
+    general_delivery_id,
 };
 
 tokio::task_local! {

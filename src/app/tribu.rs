@@ -650,6 +650,7 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
                 tribu_admission: Some(id.clone()),
                 general_tribu: None,
                 general_quota: None,
+                general_goal: None,
                 goal: None,
                 stop_resume: None,
                 interaction: None,

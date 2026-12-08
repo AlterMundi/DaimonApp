@@ -604,6 +604,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
                 tribu_admission: None,
                 general_tribu: None,
                 general_quota: None,
+                general_goal: None,
                 goal: None,
                 nexus: None,
                 merge: None,

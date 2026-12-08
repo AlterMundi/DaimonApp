@@ -303,6 +303,10 @@ struct QueuedTurn {
     /// A Codex usage-limit refusal of the general continued once on a
     /// Claude-served general (the refused local turn); see general_quota.
     general_quota: Option<i64>,
+    /// A native goal command of a Claude-served general from one of its own
+    /// sessions, carried by its delivery journal (the delivery id); see
+    /// general::deliver_goal.
+    general_goal: Option<String>,
     goal: Option<crate::codex::GoalActivation>,
     nexus: Option<String>,
     merge: Option<String>,
@@ -344,6 +348,22 @@ fn human_first<T>(
     match pending.iter().position(|turn| !internal(turn)) {
         Some(index) if index > 0 && human(&pending[index]) => pending.remove(index),
         _ => pending.pop_front(),
+    }
+}
+
+/// The first waiting duty when only goal rounds are ahead of it: a goal round
+/// of the Claude-served general lets heartbeat and returns go first, so they
+/// are served between goal rounds. Nothing is dropped or replayed.
+fn duty_before_goal_round<T>(
+    pending: &mut std::collections::VecDeque<T>,
+    duty: impl Fn(&T) -> bool,
+    goal_round: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let index = pending.iter().position(|turn| !goal_round(turn))?;
+    if index > 0 && duty(&pending[index]) {
+        pending.remove(index)
+    } else {
+        None
     }
 }
 
@@ -1160,12 +1180,12 @@ impl App {
             }
             return Ok(());
         }
-        // A Claude-served general takes Telegram text through its Claude route;
-        // commands keep their existing handlers.
+        // A Claude-served general takes Telegram text through its Claude route,
+        // and /goal as Claude's native goal command (as routed Claude topics
+        // do); other commands keep their existing handlers.
         if direct_human_text
             && !forwarded
             && !message.has_own_attachment()
-            && !text.trim_start().starts_with('/')
             && general::claude(&self.shared, topic_key).is_some()
             && self
                 .shared
@@ -1173,9 +1193,17 @@ impl App {
                 .interaction
                 .as_ref()
                 .is_some_and(|cfg| cfg.human_id == from.id)
+            // Boxed: keeps this large update future's own frame unchanged.
+            && Box::pin(general::take_telegram(
+                self,
+                &message,
+                from.id,
+                topic_key,
+                update.update_id,
+                text,
+            ))
+            .await?
         {
-            conversation_inputs::submit_general_telegram(self, from.id, update.update_id, text)
-                .await?;
             return Ok(());
         }
         if tribu::handle_topic_control(self, &message, from.id, text).await? {
@@ -3502,6 +3530,7 @@ impl App {
                 tribu_admission: admission.map(|a| a.id),
                 general_tribu: None,
                 general_quota: None,
+                general_goal: None,
                 goal,
                 nexus,
                 merge: None,
@@ -3750,9 +3779,16 @@ impl App {
                 while let Ok(next) = rx.try_recv() {
                     pending.push_back(next);
                 }
-                let turn = match human_first(&mut pending, internal_return, |turn| {
-                    human_original(&shared.store, turn)
-                }) {
+                // A goal round of a Claude-served general yields to the
+                // integrator duties waiting behind it and never jumps ahead
+                // of internal returns.
+                let goal_round = |turn: &QueuedTurn| general::goal_round(&shared, turn);
+                let turn = match duty_before_goal_round(&mut pending, general::duty, goal_round)
+                    .or_else(|| {
+                        human_first(&mut pending, internal_return, |turn| {
+                            human_original(&shared.store, turn) && !goal_round(turn)
+                        })
+                    }) {
                     Some(turn) => turn,
                     None => match rx.recv().await {
                         Some(turn) => turn,
