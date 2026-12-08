@@ -316,6 +316,36 @@ class SeatProxyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 console.load_profile(str(path))
 
+    def test_loopback_listener_serves_one_body_on_127_0_0_1_only(self):
+        config = json.loads(self.config.read_text())
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        config["bodies"] = {"remote-body": {"loopback": port, "dailyRequests": 5}}
+        path = self.root / "loopback.json"
+        path.write_text(json.dumps(config))
+        os.chmod(path, 0o600)
+        servers, ready = [], threading.Event()
+        threading.Thread(target=proxy.serve, args=(str(path),),
+                         kwargs={"ready": lambda s: (servers.extend(s), ready.set())}, daemon=True).start()
+        self.assertTrue(ready.wait(5))
+        try:
+            self.assertEqual(servers[0].server_address[0], "127.0.0.1")
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            connection.request("POST", "/v1/messages", body=b'{"model":"x"}',
+                               headers={"Authorization": "Bearer placeholder", "x-claude-code-session-id": "s"})
+            self.assertEqual(connection.getresponse().status, 200)
+            connection.close()
+            self.assertNotIn("placeholder", Provider.seen[-1]["auth"])
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+        bad = dict(config, bodies={"x": {"loopback": 80, "dailyRequests": 5}})
+        path.write_text(json.dumps(bad))
+        with self.assertRaises(ValueError):
+            proxy.load_config(str(path))
+
     def test_observations_parse_unified_headers(self):
         parsed = proxy.observations([("anthropic-ratelimit-unified-5h-status", "allowed"),
                                      ("anthropic-ratelimit-unified-5h-utilization", "0.5"),

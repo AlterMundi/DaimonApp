@@ -36,12 +36,17 @@ Anthropic API. The response streams back unchanged.
   seat-proxy.py serve CONFIG
   seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
 
+A body on another host uses a loopback listener reached through an SSH
+forward made with a key restricted to that one port:
+  restrict,port-forwarding,permitopen="127.0.0.1:P",command="/bin/false" ssh-ed25519 ...
+and on the body: ssh -N -L /run/seat-proxy/claude.sock:127.0.0.1:P <pool host>.
+
 `bridge` runs inside a VM guest: Claude Code there uses
 ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
 
 CONFIG (private, 0600):
   {"pool": "<pool file>", "state": "<private dir>",
-   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>",
+   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>" | "loopback": P,
                          "dailyRequests": N}},
    "perSlot": 4}
 """
@@ -112,12 +117,18 @@ def load_config(path):
     listeners = set()
     for name, body in bodies.items():
         if (not NAME.fullmatch(name) or not isinstance(body, dict)
-                or set(body) not in ({"socket", "dailyRequests"}, {"vsock", "dailyRequests"})
+                or set(body) not in ({"socket", "dailyRequests"}, {"vsock", "dailyRequests"},
+                                     {"loopback", "dailyRequests"})
                 or type(body["dailyRequests"]) is not int or not 1 <= body["dailyRequests"] <= 1_000_000):
             raise ValueError("invalid seat proxy body")
         if "socket" in body:
             listener = body["socket"]
             valid = isinstance(listener, str) and Path(listener).is_absolute()
+        elif "loopback" in body:
+            # A body on another host reaches this port only through its own
+            # restricted SSH key (permitopen to exactly this port); the key is its identity.
+            valid = type(body["loopback"]) is int and 1024 <= body["loopback"] < 65536
+            listener = ("loopback", body["loopback"]) if valid else None
         else:
             vsock = body["vsock"]
             valid = (isinstance(vsock, dict) and set(vsock) == {"cid", "port"}
@@ -381,6 +392,19 @@ class VsockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
 
 
+class LoopbackServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """127.0.0.1 only: reached through one body's restricted SSH forward."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+
+    def verify_request(self, request, client_address):
+        return client_address[0] == "127.0.0.1"
+
+
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -408,6 +432,9 @@ def serve(config_path, ready=None):
                                config.get("perSlot", 4), upstream, log, backoff)
         if "vsock" in body:
             servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
+            continue
+        if "loopback" in body:
+            servers.append(LoopbackServer(("127.0.0.1", body["loopback"]), handler))
             continue
         path = Path(body["socket"])
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
