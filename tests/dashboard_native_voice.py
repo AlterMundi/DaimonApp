@@ -1773,6 +1773,37 @@ print(json.dumps({'text':'Approximate recovered response.','final':True}))
             self.assertEqual(reads,[(0,0,'before')]);self.assertEqual(self.owner.delegations,[])
             ws.send_json({'type':'close'})
 
+    def test_mounted_voice_hears_a_completed_claude_general_answer(self):
+        calls=[];base=self.owner.presentation
+        def presentation(command):
+            value=base(command)
+            if command=='input voice capabilities':value['foreground_claude_answers']='v1'
+            return value
+        def listed(delivery,native,direction='after',**lane):
+            calls.append((delivery,native,direction,lane))
+            ready=self.owner.return_ready and lane.get('claude',0)<42
+            if ready:self.owner.return_seen.set()
+            cursor={'delivery':0,'native':0,'claude':42 if self.owner.return_ready else 0}
+            item={'id':'claude:42','revision':'b'*64,'kind':'integrator_answer','current':None,
+                  'native_binding_current':True,'label':'Integrator'}
+            return {'binding':self.owner.binding,'items':[item] if ready else [],'newest':cursor,'cursor':cursor,'more':False}
+        self.owner.presentation=presentation;self.owner.presentation_list=listed
+        self.owner.return_text='The Claude general answered.'
+        with self.open() as ws:
+            ws.send_json(self.meta());self.assertEqual(ws.receive_json()['type'],'ready')
+            stream=Stream.opened[0]
+            self.assertEqual(calls[0],(0,0,'before',{'claude':0}))
+            self.owner.return_ready=True
+            (self.root/'native.sqlite3').write_bytes(b'completed Claude general answer')
+            self.assertTrue(self.owner.return_seen.wait(2));self.assertTrue(stream.notice_seen.wait(2))
+            stream.queue.put([{'type':'integrator_watch','call_id':'watch'}])
+            call,result=stream.tool_results.get(timeout=2)
+            self.assertEqual((call,result['kind'],result['source']['id']),('watch','integrating_source','claude:42'))
+            self.assertEqual(result['text'],'The Claude general answered.')
+            self.assertTrue(all('claude' in lane for *_,lane in calls),calls)
+            self.assertEqual(self.owner.delegations,[]);self.assertEqual(self.owner.inputs,{})
+            ws.send_json({'type':'close'})
+
     def test_rejected_tool_keeps_mounted_voice_open_for_next_read(self):
         self.owner.sonic_activity=lambda:{'connected':True,'sources':[]}
         with self.open() as ws:

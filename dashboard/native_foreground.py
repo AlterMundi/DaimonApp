@@ -79,6 +79,8 @@ class ForegroundBridge:
         self._watch_task=None;self._watch_idle=False;self._watch_ident=None
         self.generation=dialogue
         self.idle_notify=None
+        # Set by the owner when the receiver reads completed Claude general answers.
+        self.claude_answers=False
 
     @staticmethod
     async def _run(limit, function, *args, **kwargs):
@@ -388,7 +390,10 @@ class ForegroundBridge:
 
     async def _recent_results(self,delivery,native):
         """One existing Conversation page, not direct worker/private history."""
-        page=await self._owner(self.provider.presentation_list,delivery,native,'before')
+        # A Claude-served general's answers have their own lane; its newest page
+        # joins the first Conversation page only.
+        lane={'claude':0} if self.claude_answers and delivery==0 and native==0 else {}
+        page=await self._owner(self.provider.presentation_list,delivery,native,'before',**lane)
         result={'kind':'recent_results','source_data':True,'read_only':True,'items':[],
             'scope':'existing_integrating_conversation_only','cursor':page.get('cursor'),
             'more':page.get('more') is True,'truncated':False,'omitted':0,
@@ -401,7 +406,7 @@ class ForegroundBridge:
                     or row.get('native_binding_current') is False):
                 result['omitted']+=1;continue
             ident,revision=row.get('id'),row.get('revision')
-            if (not isinstance(ident,str) or not re.fullmatch(r'(?:native:[1-9][0-9]{0,18}|delivery:[a-f0-9-]{36})',ident)
+            if (not isinstance(ident,str) or not re.fullmatch(r'(?:native:[1-9][0-9]{0,18}|claude:[1-9][0-9]{0,18}|delivery:[a-f0-9-]{36})',ident)
                     or not isinstance(revision,str) or not re.fullmatch('[a-f0-9]{64}',revision)):
                 result['omitted']+=1;continue
             key=(ident,revision)

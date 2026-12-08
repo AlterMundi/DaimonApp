@@ -92,6 +92,14 @@ and name the general's topic and workspace as above.
 - The mandatory echo of a completed Claude exchange is one pair: the
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
+- The Live voice hears the general's completed Claude answers, to originals
+  and to attributed deliveries: `presentation list|before DELIVERY NATIVE
+  claude CURSOR` adds an opt-in lane of `integrator_answer` sources
+  `claude:<local turn>` (the integrator's reply, never human speech), in
+  completion order, each with an exact revision and the bounded
+  `presentation part` reader. Voice opts in when `input voice capabilities`
+  reports `foreground_claude_answers`; the default page and the echo are
+  unchanged.
 - Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
   the controller's `goal` operation. While Claude only stands in for an
   exhausted Codex general (`general_harness` Codex), goal controls keep

@@ -313,7 +313,7 @@ class Provider:
                     if titles[(chat, tid)]: node['label'] = prefix+titles[(chat, tid)]
         return value
 
-    def presentation_list(self, delivery, native, direction='after', matrix=None, inbox=None, responses=None, publications=None):
+    def presentation_list(self, delivery, native, direction='after', matrix=None, inbox=None, responses=None, publications=None, claude=None):
         if type(delivery) is not int or type(native) is not int or min(delivery, native) < 0:
             raise ValueError('Invalid presentation cursor')
         if direction not in ('after', 'before'):
@@ -321,6 +321,11 @@ class Provider:
         operation = 'before' if direction == 'before' else 'list'
         if matrix is not None and (type(matrix) is not int or matrix < 0):
             raise ValueError('Invalid Matrix presentation cursor')
+        if claude is not None:
+            # Completed answers of a Claude-served general, a separate opt-in lane.
+            if type(claude) is not int or claude < 0 or matrix is not None:
+                raise ValueError('Invalid Claude answer cursor')
+            return self.presentation(f'presentation {operation} {delivery} {native} claude {claude}')
         suffix='' if matrix is None else f' {matrix}'
         if inbox is not None or responses is not None:
             if matrix is None or any(type(v) is not int or v<0 for v in (inbox,responses)):

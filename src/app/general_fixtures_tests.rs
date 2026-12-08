@@ -85,8 +85,9 @@ while os.path.exists(os.path.join(state, "hang")):
     time.sleep(0.05)
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
     time.sleep(0.05)
+text = " ".join(["A long spoken answer."] * 120) if "at length" in first["text"] else "Reviewed: " + first["text"][:60]
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
-                      text="Reviewed: " + first["text"][:60]))), flush=True)
+                      text=text))), flush=True)
 "#;
 
 struct Fixture {
@@ -780,6 +781,123 @@ async fn claude_general_takes_a_tribu_original_once_as_attributed_input() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(fixture.starts().len(), 1);
     assert_eq!(deliveries(&restarted, entry).len(), 1);
+}
+
+async fn presentation(app: &App, args: &str) -> Value {
+    stopping::command(app, HUMAN, &format!("presentation {args}"), None)
+        .await
+        .unwrap()
+}
+
+/// The Live voice hears the Claude-served general: its completed answers to
+/// an original and to an attributed delivery form one opt-in presentation
+/// lane in completion order, each with an exact revision and a bounded part
+/// reader. The default page and the echo publications are unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_answers_reach_the_live_voice_in_completion_order() {
+    let mut fixture = Fixture::new(false, false);
+    with_tribu(&mut fixture);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let empty = presentation(&app, "before 0 0 claude 0").await;
+    assert_eq!(empty["items"], json!([]));
+    assert_eq!(empty["newest"]["claude"], 0);
+
+    let id = human_original(&app, entry, "Tell me at length about the plan").await;
+    reply(&app, &id).await;
+    let full = ["A long spoken answer."; 120].join(" ");
+    let page = presentation(&app, "list 0 0 claude 0").await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{page:#}");
+    let answer = &items[0];
+    let source = answer["id"].as_str().unwrap().to_owned();
+    let local: i64 = source.strip_prefix("claude:").unwrap().parse().unwrap();
+    assert_eq!(answer["kind"], "integrator_answer");
+    assert_eq!(answer["label"], "Integrator");
+    assert_eq!(answer["harness"], "claude");
+    assert_eq!(answer["local_turn"], local);
+    assert_eq!(answer["native_binding_current"], true);
+    assert_eq!(answer["text_characters"], full.chars().count());
+    assert_eq!(
+        answer["preview"],
+        full.chars().take(240).collect::<String>()
+    );
+    assert_eq!(page["cursor"]["claude"], local);
+    let revision = answer["revision"].as_str().unwrap().to_owned();
+    assert_eq!(revision.len(), 64);
+
+    // The part reader returns the full text in bounded pages.
+    let first = presentation(&app, &format!("part {source} {revision} 0")).await;
+    assert_eq!(first["kind"], "integrator_answer");
+    assert_eq!(first["next_offset"], 1600);
+    let rest = presentation(&app, &format!("part {source} {revision} 1600")).await;
+    assert_eq!(rest["next_offset"], Value::Null);
+    assert_eq!(
+        format!(
+            "{}{}",
+            first["text"].as_str().unwrap(),
+            rest["text"].as_str().unwrap()
+        ),
+        full
+    );
+    assert!(
+        stopping::command(
+            &app,
+            HUMAN,
+            &format!("presentation part {source} {} 0", "0".repeat(64)),
+            None
+        )
+        .await
+        .is_err()
+    );
+
+    // Without the lane the page is the native/delivery page it always was.
+    let default = presentation(&app, "list 0 0").await;
+    assert!(
+        default["items"].as_array().unwrap().is_empty(),
+        "{default:#}"
+    );
+    assert!(default["cursor"].get("claude").is_none());
+
+    // An attributed delivery's answer follows, after the cursor, exactly once.
+    let record = tribu_record("@daimon please summarize the plan");
+    conversation_inputs::admit_tribu(&app, record)
+        .await
+        .unwrap();
+    wait_for("the Tribu delivery", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    let echoed = echoes(&app);
+    let later = presentation(&app, &format!("list 0 0 claude {local}")).await;
+    let items = later["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{later:#}");
+    let next = items[0]["id"].as_str().unwrap();
+    assert_ne!(next, source);
+    assert!(
+        items[0]["preview"]
+            .as_str()
+            .unwrap()
+            .starts_with("Reviewed: [Gateway Tribu original"),
+        "{later:#}"
+    );
+    let after = later["cursor"]["claude"].as_i64().unwrap();
+    assert!(after > local);
+    let none = presentation(&app, &format!("list 0 0 claude {after}")).await;
+    assert!(none["items"].as_array().unwrap().is_empty(), "{none:#}");
+    let history = presentation(&app, "before 0 0 claude 0").await;
+    let ids: Vec<_> = history["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, [next.to_owned(), source.clone()]);
+    // Reading never publishes another echo.
+    assert_eq!(echoes(&app), echoed);
 }
 
 /// A Codex general keeps its Tribu route: no general delivery, no Claude start.
