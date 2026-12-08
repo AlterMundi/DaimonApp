@@ -113,6 +113,12 @@ The ordinary view also omits the trailing Telecodex result declaration from
 assistant replies. Raw retains the original answer and declaration verbatim.
 Scrolling to the edges reads earlier or newer history without separate paging
 buttons. Keyboard, wheel and touch gestures also work on a short page.
+The selected topic's window moves only when the reader nears its edge. Messages
+added or removed above or below keep the message in view where it was, and the
+browser's scroll anchoring holds it while content above it changes size. New
+messages scroll the view only while the reader is at the latest one; a scroll
+up stops following until the reader returns to the end. A status line never
+appears above messages that are already shown.
 **Input** identifies the harness role.
 **Raw** toggles the retained technical view with harness envelopes, available
 tool calls and outputs, and exposed reasoning summaries. The toggle keeps the
