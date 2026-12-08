@@ -594,8 +594,20 @@ fn worker_schema(engine: ForegroundEngine, acp_topic: bool) -> &'static str {
     }
 }
 
+/// The worker loop's state machine is large; it lives on the heap so every
+/// caller's future (and the test threads' default stack) stays small.
 #[cfg(unix)]
 pub(in crate::app) async fn execute_worker(
+    command: &[String],
+    engine: ForegroundEngine,
+    turn: WorkerTurn<'_, '_>,
+    commit: impl FnOnce(Value) -> Result<bool>,
+) -> Result<Value> {
+    Box::pin(execute_worker_inner(command, engine, turn, commit)).await
+}
+
+#[cfg(unix)]
+async fn execute_worker_inner(
     command: &[String],
     engine: ForegroundEngine,
     turn: WorkerTurn<'_, '_>,
