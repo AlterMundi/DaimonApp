@@ -58,8 +58,6 @@ pub(crate) fn similarity(a: &str, b: &str) -> f64 {
 pub(crate) struct Policy {
     /// Near-identical replies in a row, with no human input between them.
     pub consecutive: usize,
-    /// Near-identical replies in a row even while the human keeps writing.
-    pub consecutive_with_human: usize,
     /// Similarity at or above which two replies are the same reply.
     pub threshold: f64,
     /// More than this many replies within `rate_window_seconds` ...
@@ -80,7 +78,6 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             consecutive: 3,
-            consecutive_with_human: 5,
             threshold: 0.85,
             rate_replies: 6,
             rate_window_seconds: 600,
@@ -104,7 +101,6 @@ pub(crate) struct Reply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rule {
     Consecutive,
-    ConsecutiveWithHuman,
     Rate,
     Velocity,
 }
@@ -113,7 +109,6 @@ impl Rule {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Rule::Consecutive => "consecutive",
-            Rule::ConsecutiveWithHuman => "consecutive_with_human",
             Rule::Rate => "rate",
             Rule::Velocity => "velocity",
         }
@@ -172,36 +167,26 @@ pub(crate) fn evaluate(replies: &[Reply], policy: &Policy) -> Option<Verdict> {
     };
     // Run of trailing replies that each repeat an earlier one. A run of n
     // repeats spans n + 1 replies (the first one repeated).
+    // Only automatic replies count: a human message between two replies
+    // ends the run, so answers to the human are never a loop.
     let mut run_quiet = 1usize;
-    let mut run_any = 1usize;
     let mut low_quiet: f64 = 1.0;
-    let mut low_any: f64 = 1.0;
-    let mut quiet = true;
     for index in (1..replies.len()).rev() {
         let score = repeat(index);
-        if score < policy.threshold || replies[index].normalized.chars().count() < MIN_CHARS {
+        if score < policy.threshold
+            || replies[index].normalized.chars().count() < MIN_CHARS
+            || replies[index].human_mark != replies[index - 1].human_mark
+        {
             break;
         }
-        run_any += 1;
-        low_any = low_any.min(score);
-        quiet = quiet && replies[index].human_mark == replies[index - 1].human_mark;
-        if quiet {
-            run_quiet += 1;
-            low_quiet = low_quiet.min(score);
-        }
+        run_quiet += 1;
+        low_quiet = low_quiet.min(score);
     }
     if policy.consecutive > 1 && run_quiet >= policy.consecutive {
         return Some(Verdict {
             rule: Rule::Consecutive,
             replies: run_quiet,
             similarity: low_quiet,
-        });
-    }
-    if policy.consecutive_with_human > 1 && run_any >= policy.consecutive_with_human {
-        return Some(Verdict {
-            rule: Rule::ConsecutiveWithHuman,
-            replies: run_any,
-            similarity: low_any,
         });
     }
     // Rate: many replies in a short window with no human input, all alike.
@@ -329,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn human_input_between_replies_needs_a_longer_run() {
+    fn answers_to_the_human_never_trip() {
         let p = Policy::default();
         let mut replies = quiet(&[
             "Listo, quedó guardado el cambio.",
@@ -341,16 +326,16 @@ mod tests {
         }
         assert!(
             evaluate(&replies, &p).is_none(),
-            "Three answers to three messages are not a loop yet"
+            "Answers to three messages are not a loop"
         );
-        for i in 3..5 {
+        for i in 3..12 {
             let mut r = replies[0].clone();
             r.human_mark = i;
             replies.push(r);
         }
-        assert_eq!(
-            evaluate(&replies, &p).unwrap().rule,
-            Rule::ConsecutiveWithHuman
+        assert!(
+            evaluate(&replies, &p).is_none(),
+            "Answers to the human are never a loop, however alike"
         );
     }
 
@@ -359,7 +344,6 @@ mod tests {
         // Topic 76, 2026-12-08 06:32: varied wording, a few seconds apart.
         let p = Policy {
             consecutive: 0,
-            consecutive_with_human: 0,
             rate_replies: 0,
             ..Policy::default()
         };
@@ -417,7 +401,6 @@ mod tests {
     fn rate_rule_catches_many_similar_replies_below_the_consecutive_threshold() {
         let p = Policy {
             consecutive: 0,
-            consecutive_with_human: 0,
             velocity_continuations: 0,
             ..Policy::default()
         };

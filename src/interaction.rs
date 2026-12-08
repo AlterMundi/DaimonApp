@@ -150,9 +150,6 @@ pub struct RepetitionGuardConfig {
     /// K: near-identical replies in a row (no human message between them).
     #[serde(default = "repetition_consecutive")]
     pub consecutive: usize,
-    /// Near-identical replies in a row while the human keeps writing.
-    #[serde(default = "repetition_consecutive_with_human")]
-    pub consecutive_with_human: usize,
     /// Similarity (5-gram Jaccard) at which two replies are the same reply.
     #[serde(default = "repetition_threshold")]
     pub threshold: f64,
@@ -183,9 +180,6 @@ fn repetition_velocity_seconds() -> i64 {
 fn repetition_consecutive() -> usize {
     3
 }
-fn repetition_consecutive_with_human() -> usize {
-    5
-}
 fn repetition_threshold() -> f64 {
     0.85
 }
@@ -204,7 +198,6 @@ impl Default for RepetitionGuardConfig {
         Self {
             enabled: original_delivery_enabled(),
             consecutive: repetition_consecutive(),
-            consecutive_with_human: repetition_consecutive_with_human(),
             threshold: repetition_threshold(),
             rate_replies: repetition_rate_replies(),
             rate_window_minutes: repetition_rate_minutes(),
@@ -219,7 +212,6 @@ impl RepetitionGuardConfig {
     pub(crate) fn policy(&self) -> crate::repetition::Policy {
         crate::repetition::Policy {
             consecutive: self.consecutive,
-            consecutive_with_human: self.consecutive_with_human,
             threshold: self.threshold,
             rate_replies: self.rate_replies,
             rate_window_seconds: self.rate_window_minutes.saturating_mul(60),

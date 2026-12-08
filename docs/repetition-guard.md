@@ -28,12 +28,10 @@ A reply repeats when it is at least `threshold` similar to one of the eight
 replies before it, so alternating between two wordings is a loop too. Replies
 shorter than eight characters (acknowledgments) never trip.
 
-A topic is looping when:
+Only automatic replies count: a human message to the topic between two replies ends any run, so answers to the human never trip the guard. A topic is looping when:
 
 - `consecutive` (K, default 3) replies in a row repeat, with no human message
   to that topic between them;
-- `consecutive_with_human` (default 5) replies in a row repeat while the human
-  keeps writing (a session answering every message with the same line);
 - more than `rate_replies` (M, default 6) replies arrive within
   `rate_window_minutes` (W, default 10) with no human message, every pair at
   least `rate_threshold` (default 0.7) similar;
@@ -99,8 +97,9 @@ counts, stop receipt and native console stop.
 ## Configuration
 
 `[interaction.repetition_guard]`, all optional: `enabled` (true),
-`consecutive` (3), `consecutive_with_human` (5), `threshold` (0.85),
-`rate_replies` (6), `rate_window_minutes` (10), `rate_threshold` (0.7).
+`consecutive` (3), `threshold` (0.85),
+`rate_replies` (6), `rate_window_minutes` (10), `rate_threshold` (0.7),
+`velocity_continuations` (5), `velocity_seconds` (20).
 
 ## Deploy canary
 
