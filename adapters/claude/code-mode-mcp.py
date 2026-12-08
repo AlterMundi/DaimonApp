@@ -85,7 +85,8 @@ def call(path, params):
 def serve(path):
     tools = [{"name": "interaction_controller",
               "description": ("Call the current Gateway turn controller. Discover operations with "
-                              "capabilities. Available only while a Gateway turn that grants it is open."),
+                              "capabilities; operation targets lists every owned topic you can ask "
+                              "with session_request. Available only while a Gateway turn that grants it is open."),
               "inputSchema": {"type": "object", "required": ["operation"],
                               "properties": {"operation": {"type": "string"},
                                              "arguments": {"type": "object"}}}},

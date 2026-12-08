@@ -59,6 +59,8 @@ pub(super) fn wake(shared: Arc<AppShared>, key: SessionKey) {
     if !shared.config.telegram.enabled {
         return;
     }
+    // A native acceptance wakes this projection from every harness path.
+    super::acceptance_reactions::wake(&shared);
     let Ok(Some(human)) = shared.store.topic_publication_owner(key) else {
         return;
     };

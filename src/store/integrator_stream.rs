@@ -54,7 +54,12 @@ pub(crate) const STREAM_SOURCES: &[StreamSource] = &[
         triggers: &[
             "integrator_stream_interaction_instructions_insert",
             "integrator_stream_interaction_instructions_update",
+            "integrator_stream_interaction_instructions_native_accepted",
         ],
+    },
+    StreamSource {
+        table: "native_input_receipts",
+        triggers: &["integrator_stream_native_input_receipts_insert"],
     },
     StreamSource {
         table: "interaction_native_messages",
@@ -376,6 +381,34 @@ const EVENTS: &[Event] = &[
             "integrator_stream_interaction_instructions_update",
             "interaction_instructions",
             "UPDATE OF phase",
+        )
+    },
+    // The selected harness natively accepted a routed or direct original:
+    // the model has it and is preparing its reply (any harness).
+    Event {
+        when: "json_extract({doc},'$.native_input_accepted')=1 AND coalesce(json_extract({olddoc},'$.native_input_accepted'),0)=0",
+        human: "COALESCE(json_extract({doc},'$.human_id'),(SELECT creator_user_id FROM sessions WHERE id=NEW.session_id))",
+        session: "NEW.session_id",
+        key: "NEW.id||':native_accepted'",
+        doc: "json_object('input_id',NEW.input_id,'instruction',NEW.id,'phase',NEW.phase,'native_accepted',json('true'),\
+              'local_turn',json_extract({doc},'$.local_turn'))",
+        ..event(
+            "integrator_stream_interaction_instructions_native_accepted",
+            "interaction_instructions",
+            "UPDATE OF doc",
+        )
+    },
+    // Codex natively accepted a Telegram original (its native input receipt).
+    Event {
+        human: "(SELECT json_extract(i.payload_json,'$.message.from.id') FROM incoming_updates i WHERE i.update_id=NEW.update_id AND json_valid(i.payload_json))",
+        session: "(SELECT t.session_id FROM incoming_updates i JOIN turns t ON t.id=i.turn_id WHERE i.update_id=NEW.update_id)",
+        key: "NEW.update_id||':native_accepted'",
+        doc: "json_object('update_id',NEW.update_id,'native_accepted',json('true'),\
+              'local_turn',(SELECT turn_id FROM incoming_updates WHERE update_id=NEW.update_id))",
+        ..event(
+            "integrator_stream_native_input_receipts_insert",
+            "native_input_receipts",
+            "INSERT",
         )
     },
     // A native final answer, in every topic and in the integrating

@@ -427,6 +427,7 @@
       const status=found.children[2];
       if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
       if(item.stream){
+        if(item.receipt)found.dataset.receipt=item.receipt;else delete found.dataset.receipt;
         if(item.pending)found.dataset.pending="true";else delete found.dataset.pending;
         if(item.unconfirmed)found.dataset.unconfirmed="true";else delete found.dataset.unconfirmed;
         if(!delivery&&status?.className==='reply-status'&&!item.local)status.remove();
@@ -470,6 +471,7 @@
       if(item.role)box.dataset.role=item.role;
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
+      if(item.stream&&item.receipt)box.dataset.receipt=item.receipt;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
       const caption=el(ordinary?'h3':'h4',label);
       const text=el(item.kind==='message'?'div':'pre',item.text,ordinary?'reply-text':'session-message-text');

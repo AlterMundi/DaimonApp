@@ -9,6 +9,7 @@ use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
+mod acceptance_reactions;
 mod artifacts;
 pub(crate) use artifacts::ArtifactRecord;
 mod conversation_entry;
@@ -496,6 +497,8 @@ impl Store {
         store.init_general_quota()?;
         store.init_observer_freshness()?;
         store.init_report_request_view()?;
+        // After native_input_receipts and interaction_instructions exist.
+        store.init_acceptance_reactions()?;
         // Last: every source table exists before its stream triggers.
         store.init_integrator_stream()?;
         // A restarted process cannot continue a previous command's activity lease.
