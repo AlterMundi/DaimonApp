@@ -444,7 +444,8 @@ async fn arbiter_topics_refuse_goal_and_loop_control_on_every_gateway_path() {
             "human_id":100,"chat_id":100,"topic_id":1,
             "targets":[{"topic_id":7,"name":"Work"},{"topic_id":20,"name":"SabioGPT"}],
             "arbiter_topics":[{"topic_id":20,"daily_requests_per_caller":2,
-                "weekly_requests_per_caller":6,"max_request_tokens":1500,"max_answer_tokens":2500}]
+                "weekly_requests_per_caller":6,"max_request_tokens":1500,"max_answer_tokens":2500,
+                "max_turn_minutes":45}]
         }))
         .unwrap();
     interaction.validate().unwrap();
@@ -453,6 +454,17 @@ async fn arbiter_topics_refuse_goal_and_loop_control_on_every_gateway_path() {
     let work = SessionKey::new(100, Some(7));
     assert!(goals::arbiter_goal_refused(&app.shared, arbiter));
     assert!(!goals::arbiter_goal_refused(&app.shared, work));
+    // One bounded turn: the arbiter's turns carry the owner's time cap.
+    assert_eq!(
+        goals::arbiter_turn_cap(&app.shared, arbiter),
+        Some(std::time::Duration::from_secs(45 * 60))
+    );
+    assert_eq!(goals::arbiter_turn_cap(&app.shared, work), None);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(goals::arbiter_turn_deadline(&app.shared, work, &cancel).is_none());
+    let deadline = goals::arbiter_turn_deadline(&app.shared, arbiter, &cancel).unwrap();
+    deadline.abort();
+    assert!(!cancel.is_cancelled());
     for action in ["status", "set", "pause", "clear"] {
         let objective = (action == "set").then_some("keep going");
         let native = goals::session_control(&app, arbiter, 100, action, objective)

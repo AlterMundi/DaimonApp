@@ -2165,8 +2165,9 @@ Ambiguous submissions and interrupted or partially executed work require
 inspection. They are ineligible for automatic retry.
 
 Consult-only arbiter topics (for example SabioGPT and SabioClaude) add
-Gateway-enforced reason/evidence, quota, token, single-answer and visibility
-rules to this path; see [arbiter-topics.md](arbiter-topics.md).
+Gateway-enforced single-answer, visibility, no-goal/loop and turn time cap
+rules to this path, plus optional reason/evidence, quota and token limits; see
+[arbiter-topics.md](arbiter-topics.md).
 
 Use `session_holds` for active holds linked to the current topic and
 `session_requests` or `coordination_graph` for the retained outcome. An owner

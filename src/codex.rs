@@ -141,6 +141,29 @@ impl NativeModelProfile {
                 config.insert(key.into(), value);
             }
         }
+        // Subagent defaults travel with the scoped profile (for example a
+        // cheaper model for an expensive topic's spawned agents). Other
+        // [agents] settings stay with the Bridge.
+        if let Some(agents) = parsed.get("agents").and_then(toml::Value::as_table) {
+            let mut selected = serde_json::Map::new();
+            for key in [
+                "default_subagent_model",
+                "default_subagent_reasoning_effort",
+            ] {
+                if let Some(value) = agents.get(key) {
+                    let value = value
+                        .as_str()
+                        .filter(|value| !value.is_empty() && value.len() <= 160)
+                        .with_context(|| {
+                            format!("Native model profile agents.{key} must be a name")
+                        })?;
+                    selected.insert(key.into(), json!(value));
+                }
+            }
+            if !selected.is_empty() {
+                config.insert("agents".into(), Value::Object(selected));
+            }
+        }
         config.insert("model_provider".into(), json!(provider));
         config.insert("model".into(), json!(model));
         if let Some(effort) = &effort {
@@ -6885,6 +6908,9 @@ sandbox_mode = "danger-full-access"
 wire_api = "responses"
 [model_providers.fixture-provider.auth]
 file = "retained-key-reference"
+[agents]
+default_subagent_model = "fixture-small"
+max_threads = 64
 [tui]
 model = "ignored-tui-field"
 "#,
@@ -6918,6 +6944,10 @@ model = "ignored-tui-field"
                     json!(root.path().join("catalog.json"))
                 );
                 assert!(params["config"].get("tui").is_none());
+                assert_eq!(
+                    params["config"]["agents"],
+                    json!({"default_subagent_model":"fixture-small"})
+                );
                 assert!(params["config"].get("approval_policy").is_none());
                 assert!(params["config"].get("sandbox_mode").is_none());
             } else {
