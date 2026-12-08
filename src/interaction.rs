@@ -1724,6 +1724,9 @@ pub struct Instruction {
     pub(crate) codex_recovery_refusal: Option<CodexRecoveryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codex_successor_reservation: Option<CodexSuccessorReservation>,
+    /// The owner retired this never-exposed original (`input retire-unsent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) owner_retirement: Option<serde_json::Value>,
 }
 
 impl Instruction {
@@ -1902,13 +1905,13 @@ mod tests {
         assert_eq!(
             selected
                 .arbiter(SessionKey::new(-5, Some(20)))
-                .map(|a| a.daily_requests_per_caller),
+                .and_then(|a| a.daily_requests_per_caller),
             Some(2)
         );
         assert_eq!(
             selected
                 .arbiter(SessionKey::new(-5, Some(21)))
-                .map(|a| a.daily_requests_per_caller),
+                .and_then(|a| a.daily_requests_per_caller),
             Some(3)
         );
         assert!(selected.arbiter(SessionKey::new(-5, Some(7))).is_none());

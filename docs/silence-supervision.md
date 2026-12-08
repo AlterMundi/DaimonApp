@@ -46,21 +46,38 @@ While a circuit is open:
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
 
-## Messages during a running native goal
+## Messages during a running turn
 
-A Claude turn can run for hours while a native `/goal` keeps continuing in the
-console. A human original must not wait behind it. Gateway therefore negotiates
-steering for every Claude turn rooted in the paired human's own work: a direct
-original, a late-originals packet, or a goal or rollout continuation authorized
-for that human. A later original from the same human enters that turn as a
-steer. The console pastes it while the native turn runs, and Claude Code takes
+A turn can run for hours: an encargo another topic sent, a return, a goal
+round, or a native `/goal` that keeps continuing in the console. A human
+original must not wait behind it, whoever started the turn. Gateway therefore
+negotiates steering for every turn of a harness with a safe native injection
+point (Claude console and SDK, Muse, Qwen and MiniMax; Codex through
+`turn/steer`), and admits the paired human's original into any running turn
+of their own topic whose work is authorized for that human. A later original
+from the same human enters that turn as a steer. Antigravity has no safe
+injection point: its originals stay queued with the busy status above.
+
+The Claude console asks for an answer at once: the steered text carries a
+short delivery instruction to answer the human in their language, in one or two
+sentences, say what it is doing and ask whether to continue, then go on unless
+the human asked otherwise. That first answer is published as a real reply as
+soon as the next tool result arrives (or with the final answer), not held as a
+draft until the turn ends. The console pastes it while the native turn runs, and Claude Code takes
 it at the next tool boundary. A late-originals packet of the same human joins
 the same way instead of starting its own turn.
 
 When the native receipt arrives (`steer_accepted`) and the turn was executing
 other work (a goal round, a late packet, a delegation), the human sees one
-receipt in the topic: "tu mensaje ya entró en el turno en curso… sin esperar a
-que termine". A receipt replayed after a Gateway restart shows nothing twice.
+receipt: "tu mensaje ya entró en el turno en curso… sin esperar a que
+termine". It is shown where the human wrote and, when that was elsewhere (the
+general conversation routed the original here), in the topic itself too, in its
+Telegram topic and web view. A receipt replayed after a Gateway restart shows
+nothing twice.
+
+An encargo a topic receives is a visible item of that topic's conversation
+("Encargo de #Caller: …" in Telegram and in the web topic view), and the
+requesting topic shows the request it sent.
 A console turn that did not negotiate steering when it started cannot take a
 steer: its new originals stay queued with the busy status above, and nothing is
 pasted outside the turn protocol.

@@ -480,6 +480,7 @@ fn admit_selected_with_origin_on(
         recovered_claude_session: None,
         codex_recovery_refusal: None,
         codex_successor_reservation: None,
+        owner_retirement: None,
     };
     tx.execute("INSERT OR IGNORE INTO interaction_sources(id,human_id,update_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,source.human_id,source.update_id,source.channel,source.event_id,source.origin.chat_id,source.origin.thread_id,source.origin.message_id,raw_source,now_string()])?;
     tx.execute("INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'queued',?5,?6)",params![instruction.id,instruction.input_id,session,sequence,serde_json::to_string(&instruction)?,instance])?;
@@ -1141,6 +1142,17 @@ impl Store {
                   AND json_extract(author.doc,'$.authorized_human')=?4
                   AND json_extract(author.doc,'$.pinned_native_session')=t.native_thread_id
                   AND json_extract(prior.doc,'$.quota_recovery.claim')=i.id
+             ) OR EXISTS (
+                -- Any other root of this human's own topic (a goal round, a
+                -- return, a late packet, an encargo): the paired human's
+                -- original enters it at the next native boundary.
+                SELECT 1 FROM interaction_instructions i
+                JOIN interaction_sources src ON src.id=i.input_id
+                LEFT JOIN interaction_session_authors author ON author.input_id=src.id
+                WHERE i.session_id=t.session_id AND json_extract(i.doc,'$.local_turn')=t.id
+                  AND src.human_id=?4
+                  AND (author.input_id IS NULL
+                    OR json_extract(author.doc,'$.authorized_human')=?4)
              ))",
             params![local, key.chat_id, key.thread_id, human],
         )?;

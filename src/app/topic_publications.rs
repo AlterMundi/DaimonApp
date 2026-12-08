@@ -80,6 +80,44 @@ pub(super) fn wake(shared: Arc<AppShared>, key: SessionKey) {
     }
 }
 
+/// A request another topic sent here reads as "Encargo de #Caller: …" in the
+/// receiving topic (and its completed request/report pair), in the human's
+/// language. Other publications keep their retained body.
+fn encargo_text<'a>(kind: &str, body: &'a str, es: bool) -> std::borrow::Cow<'a, str> {
+    const RETAINED: &str = "Handoff from #";
+    if !matches!(kind, "portable_handoff_input" | "portable_report_request") {
+        return body.into();
+    }
+    let Some((caller, text)) = body
+        .strip_prefix(RETAINED)
+        .and_then(|rest| rest.split_once("\n\n"))
+    else {
+        return body.into();
+    };
+    let label = if es { "Encargo de" } else { "Request from" };
+    format!("{label} #{caller}: {text}").into()
+}
+
+#[cfg(test)]
+#[test]
+fn a_received_request_reads_as_an_encargo_in_the_topic() {
+    let body = "Handoff from #Harmonic Flow\n\nSlice the v4 siren.";
+    assert_eq!(
+        encargo_text("portable_handoff_input", body, true),
+        "Encargo de #Harmonic Flow: Slice the v4 siren."
+    );
+    assert_eq!(
+        encargo_text("portable_report_request", body, false),
+        "Request from #Harmonic Flow: Slice the v4 siren."
+    );
+    // Other publications and unexpected bodies stay as retained.
+    assert_eq!(encargo_text("portable_report", body, true), body);
+    assert_eq!(
+        encargo_text("portable_handoff_input", "Other", true),
+        "Other"
+    );
+}
+
 async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool) -> Result<()> {
     'queue: while let Some(publication) = if files {
         shared.store.topic_publication_claim_files(key, human)?
@@ -102,7 +140,14 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
         let chunks = if publication.kind == "artifact" {
             vec![publication.body.clone()]
         } else {
-            projection_parts(&publication.body, shared.config.max_text_chunk)
+            let es = matches!(
+                shared.config.telegram.human_request_language,
+                crate::config::HumanRequestLanguage::Es
+            );
+            projection_parts(
+                &encargo_text(&publication.kind, &publication.body, es),
+                shared.config.max_text_chunk,
+            )
         };
         let parts = shared
             .store

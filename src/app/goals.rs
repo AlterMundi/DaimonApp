@@ -187,6 +187,38 @@ pub(super) fn general_codex_goal(shared: &AppShared, key: SessionKey) -> bool {
     })
 }
 
+/// Owner-configured wall-clock cap of one arbiter turn, if any.
+pub(super) fn arbiter_turn_cap(shared: &AppShared, key: SessionKey) -> Option<std::time::Duration> {
+    shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|cfg| cfg.arbiter(key))
+        .and_then(|policy| policy.max_turn_minutes)
+        .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// Stop an arbiter turn at its cap through the same cancellation a paired
+/// stop order uses. The caller aborts the returned task when the turn ends.
+pub(super) fn arbiter_turn_deadline(
+    shared: &AppShared,
+    key: SessionKey,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let cap = arbiter_turn_cap(shared, key)?;
+    let cancel = cancel.clone();
+    Some(tokio::spawn(async move {
+        tokio::time::sleep(cap).await;
+        tracing::warn!(
+            chat = key.chat_id,
+            topic = key.thread_id,
+            minutes = cap.as_secs() / 60,
+            "Arbiter turn reached its time cap; stopping it"
+        );
+        cancel.cancel();
+    }))
+}
+
 pub(super) fn portable_goal_unavailable(
     shared: &AppShared,
     key: SessionKey,

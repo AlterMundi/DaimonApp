@@ -169,29 +169,20 @@ fn log_stop_order(reason: &str) {
 
 #[cfg(test)]
 #[test]
-fn a_native_goal_turn_of_the_humans_own_work_takes_their_later_originals() {
-    let human = 160;
-    let own = |kind: &str, authorized: i64| json!({"kind": kind, "authorized_human": authorized});
-    // A late packet, a goal or a rollout continuation of this human: steering.
-    for kind in [
-        crate::store::LATE_AUTHOR,
-        "goal_continuation",
-        "rollout_continuation",
+fn every_running_turn_of_a_steerable_harness_takes_the_humans_originals() {
+    // Whoever started the turn (an encargo, a return, a goal round), a
+    // harness with a safe native boundary negotiates steering for it.
+    for engine in [
+        ForegroundEngine::Claude,
+        ForegroundEngine::Muse,
+        ForegroundEngine::Qwen,
+        ForegroundEngine::MiniMax,
     ] {
-        assert!(paired_own_root(Some(&own(kind, human)), human), "{kind}");
-        // Another human's work never takes this human's originals.
-        assert!(!paired_own_root(Some(&own(kind, 7)), human), "{kind}");
+        assert!(human_steerable_engine(engine));
     }
-    // Session requests and results keep their own attributed-root rules.
-    assert!(!paired_own_root(
-        Some(&own("session_request", human)),
-        human
-    ));
-    assert!(!paired_own_root(
-        Some(&json!({"kind": crate::store::LATE_AUTHOR})),
-        human
-    ));
-    assert!(!paired_own_root(None, human));
+    // No safe injection point: the original queues with a visible status.
+    assert!(!human_steerable_engine(ForegroundEngine::Antigravity));
+    assert!(!human_steerable_engine(ForegroundEngine::Goose));
 }
 
 #[cfg(test)]
@@ -1627,18 +1618,18 @@ pub(in crate::app) async fn execute_worker(
     result
 }
 
-/// The paired human's own session-authored work: a late-originals packet, a
-/// Gateway goal continuation or a rollout continuation authorized for this
-/// human. A Claude turn rooted there (for example a native `/goal` that keeps
-/// running after a late packet) takes the same human's later originals at the
-/// next native boundary instead of keeping them queued behind the goal.
-pub(super) fn paired_own_root(author: Option<&Value>, human: i64) -> bool {
-    author.is_some_and(|value| {
-        matches!(
-            value["kind"].as_str(),
-            Some(crate::store::LATE_AUTHOR | "goal_continuation" | "rollout_continuation")
-        ) && value["authorized_human"].as_i64() == Some(human)
-    })
+/// Harnesses whose running native turn takes a human original at a safe
+/// boundary (Claude console/SDK, Muse, Qwen and MiniMax turn steering). Codex
+/// steers through its own turn/steer handle; Antigravity has no safe point and
+/// queues with a visible status.
+pub(super) fn human_steerable_engine(engine: ForegroundEngine) -> bool {
+    matches!(
+        engine,
+        ForegroundEngine::Claude
+            | ForegroundEngine::Qwen
+            | ForegroundEngine::MiniMax
+            | ForegroundEngine::Muse
+    )
 }
 
 fn supports_attributed_steering(engine: ForegroundEngine, author: Option<&Value>) -> bool {
@@ -3004,8 +2995,7 @@ pub(super) async fn recover_resident_turn(
                 && (human_authored
                     || attributed_root
                     || quota_resume
-                    || (engine == ForegroundEngine::Claude
-                        && paired_own_root(author.as_ref(), input.human_id)))
+                    || human_steerable_engine(engine))
         })
         .map(|workspace| {
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -3702,44 +3692,39 @@ pub(super) async fn run_routed_portable(
             },
         );
     let attributed_steer_root = supports_attributed_steering(engine, author.as_ref());
-    let own_root =
-        engine == ForegroundEngine::Claude && paired_own_root(author.as_ref(), input.human_id);
-    let mut steering = (routed_host_access
-        && (attributed_steer_root
-            || (engine == ForegroundEngine::Claude
-                && (human_authored || quota_context.is_some() || own_root))
-            || (matches!(
-                engine,
-                ForegroundEngine::Qwen | ForegroundEngine::MiniMax | ForegroundEngine::Muse
-            ) && human_authored)))
-        .then(|| {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-            WorkerSteering {
-                app,
-                root: input,
-                workspace: session.cwd.as_path(),
-                active: super::ActiveTurnSteerHandle {
-                    harness: engine.harness(),
-                    turn_id: local,
-                    attributed_root: attributed_steer_root,
-                    claude_goal_clear: Default::default(),
-                    physical_turn: Default::default(),
-                    sender,
-                    attachments: Default::default(),
-                    controller_hint: None,
-                    steer_gate: Default::default(),
-                    steer_modes: Default::default(),
-                },
-                receiver,
-                sent: Vec::new(),
-            }
-        });
+    // Every turn of a harness with a safe native injection point negotiates
+    // steering, whoever started it (a human original, a session request or
+    // return, a goal round, a late packet): the paired human's later original
+    // enters it at the next tool boundary instead of waiting behind it.
+    let mut steering = (routed_host_access && human_steerable_engine(engine)).then(|| {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        WorkerSteering {
+            app,
+            root: input,
+            workspace: session.cwd.as_path(),
+            active: super::ActiveTurnSteerHandle {
+                harness: engine.harness(),
+                turn_id: local,
+                attributed_root: attributed_steer_root,
+                claude_goal_clear: Default::default(),
+                physical_turn: Default::default(),
+                sender,
+                attachments: Default::default(),
+                controller_hint: None,
+                steer_gate: Default::default(),
+                steer_modes: Default::default(),
+            },
+            receiver,
+            sent: Vec::new(),
+        }
+    });
 
     #[cfg(target_os = "linux")]
     let mut resident_retirements = Vec::new();
     // A pipe worker that failed after its native exposure: execute_worker
     // killed and reaped its whole process group before returning.
     let mut reaped_exposed_writer = false;
+    let arbiter_deadline = super::goals::arbiter_turn_deadline(&app.shared, input.target, &cancel);
     let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
@@ -3912,7 +3897,14 @@ pub(super) async fn run_routed_portable(
         {
             return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
         }
+        // A worker that never resumes (no ACP topic store and not a bounded ACP
+        // harness, for example the release's stateless deploy canary worker on
+        // a storeless Goose slot) starts every turn fresh by design: its
+        // earlier native session is not continuity this turn could lose.
+        // Fencing it left the canary topic unavailable after its first turn.
+        let resumable = acp_workspace.is_some() || bounded_acp;
         if engine != ForegroundEngine::Claude
+            && resumable
             && let Some(previous) = predecessor.as_deref()
             && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)
         {
@@ -4221,6 +4213,9 @@ pub(super) async fn run_routed_portable(
         tracing::warn!(local_turn=local, harness=engine.harness().name(), cause=%error, "Routed portable turn failed inside Gateway");
         crate::interaction::delivery_failure::outcome("routed_turn", &error)
     });
+    if let Some(task) = arbiter_deadline {
+        task.abort();
+    }
     if !crate::interaction::delivery_failure::failed(&outcome)
         && let Some(obj) = outcome.as_object_mut()
     {
