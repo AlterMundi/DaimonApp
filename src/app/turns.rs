@@ -1350,7 +1350,7 @@ pub(super) async fn process_turn(
                                     shared.store.heartbeat_claim_workflow_delegate(turn_id,requester_user_id,session_key,id)?;
                                 }
                                 if shared.store.stop_admission_epoch(session_key)? != admission_epoch {anyhow::bail!("Input admission was retired by coordinated Stop; never replay automatically");}
-                                if let Some(id)=stop_resume.as_deref(){shared.store.stop_validate_resume(id,session_key,requester_user_id)?;}else if shared.store.stop_fenced(session_key)? {anyhow::bail!("Coordinated Stop prevents native submission; input retained");}
+                                if let Some(id)=stop_resume.as_deref(){shared.store.stop_validate_resume(id,session_key,requester_user_id)?;}else if shared.store.stop_fenced(session_key)? {anyhow::bail!("{}",super::stopping::held_notice(shared.store.stop_holding(session_key)?.as_deref()));}
 
                                 shared.store.merge_submitting(turn_id)?;
                                 super::nexus::submitting(&shared,turn_id).await?;
