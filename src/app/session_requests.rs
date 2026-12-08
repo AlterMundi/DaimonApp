@@ -190,6 +190,12 @@ pub(super) fn tool_call(
             let portable_list = |local, request_id: Option<&str>| app.shared.store.routed_portable_session_requests(
                 key,human,&request.native_session,&request.native_turn,local,request_id);
             if let Some(local) = portable_local {
+                // A quota continuation carries a Codex original that has no
+                // attributed instruction of this turn; it is routed by dispatch.
+                if let Some(original)=app.shared.store.general_quota_continuation_original(key,human,local)? {
+                    return Ok(json!({"kind":"session_request_unavailable","input_ref":original,
+                        "reason":"This turn continues a Codex original refused at its usage limit. Route that original with dispatch (input_ref above); session requests are not available from this turn."}));
+                }
                 let original = app.shared.store.interaction_source(&request.native_turn,human)?;
                 // Keep the selected SDK catalog in the native session's scope.
                 // This source cannot authorize any operation in that catalog.
