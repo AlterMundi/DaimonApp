@@ -1392,6 +1392,23 @@ impl Store {
         )
     }
 
+    /// Whether `path` is, or lies under, a folder reserved by any conversation.
+    pub(crate) fn inside_claimed_topic_folder(&self, path: &Path) -> Result<bool> {
+        let canonical = path.canonicalize().ok();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut statement =
+            conn.prepare("SELECT topic_folder FROM sessions WHERE topic_folder IS NOT NULL")?;
+        let folders = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(folders.iter().map(Path::new).any(|folder| {
+            path.starts_with(folder)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(folder))
+        }))
+    }
+
     pub(crate) fn topic_folder(&self, key: SessionKey, human: i64) -> Result<Option<PathBuf>> {
         Ok(self.topic_folder_claim(key, human)?.map(|(path, _)| path))
     }

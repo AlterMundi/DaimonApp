@@ -136,6 +136,29 @@ relocation whose `from` equals the profile workspace or whose `workspace`
 differs from it is refused. For Codex, the committed directory is the cwd of
 the next turn on the same thread.
 
+## The paired chat's root conversation
+
+The paired chat's root conversation is thread 0. It is not the general
+conversation: the validated interaction profile requires its `topic_id`, and
+so `entry()`, to be a topic above 0, and every routed target is a topic above
+0. Thread 0 therefore has no portable route and is served by Codex. This
+migration does not change that routing.
+
+`topics workspace status|plan|prepare|commit|abort 0 SESSION_ID ...` accept
+thread 0 only for the paired chat, without a repository, while the plan
+reports Codex, no fixed worker or empty-topic profile applies and the session
+retains no Claude transcript. Any other selection is refused. `adopt` and
+`set-cwd` keep requiring a topic above 0.
+
+The folder is `Root chat--<chat>-root` under `topic_workspace_root`. The
+`-root` suffix is not a number, so neither the topic folder pattern
+`--<chat>-<thread>` used by the Claude console worker nor a topic allocation
+can produce or parse it. `CONTINUITY.md` names the root chat as its source.
+The commit switches the session's directory and keeps the same Codex thread;
+the next turn resumes that thread with the new cwd, and the readback reports
+`native_resume_pending` until it completes. Abort before input restores the
+previous directory and keeps the folder.
+
 ## Operation contract
 
 1. Resolve the immutable logical topic and signed owner, current harness,

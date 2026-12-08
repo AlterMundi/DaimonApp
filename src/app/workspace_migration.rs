@@ -7,7 +7,7 @@
 //! console to the committed directory, only while the topic is idle.
 
 use super::creation::{
-    topic_workspace_fixed_worker, topic_workspace_pinned, workspace_for_topic,
+    topic_workspace_fixed_worker, topic_workspace_pinned, workspace_for_migration,
     workspace_migration_plan,
 };
 use super::*;
@@ -164,9 +164,14 @@ fn ensure_continuity(folder: &Path, title: &str, migration: &WorkspaceMigration)
         || "No native session yet.".to_owned(),
         |id| format!("Native session {id} continues unchanged."),
     );
+    // The root chat is a conversation, not a forum topic.
+    let (source, noun) = if migration.key.thread_id == 0 {
+        ("the root chat".to_owned(), "conversation")
+    } else {
+        (format!("topic {}", migration.key.thread_id), "topic")
+    };
     let body = format!(
-        "# {title}\n\n## Purpose\nRecord the purpose of this topic here.\n\n## Original request\nSource: topic {topic}, Gateway session {session}. The retained conversation history holds the original request.\n\n## Current state\n- Workspace prepared by migration {id} on {date}.\n{repository}\n- {native}\n\n## Decisions\n- {date}: this topic moved into its own workspace (source: owner migration {id}).\n\n## Next steps\n- Review this file and record the current state and next steps.\n",
-        topic = migration.key.thread_id,
+        "# {title}\n\n## Purpose\nRecord the purpose of this {noun} here.\n\n## Original request\nSource: {source}, Gateway session {session}. The retained conversation history holds the original request.\n\n## Current state\n- Workspace prepared by migration {id} on {date}.\n{repository}\n- {native}\n\n## Decisions\n- {date}: this {noun} moved into its own workspace (source: owner migration {id}).\n\n## Next steps\n- Review this file and record the current state and next steps.\n",
         session = migration.session_id,
         id = migration.id,
     );
@@ -199,6 +204,26 @@ fn relocatable_harness(
     let harness = plan["harness"]
         .as_str()
         .context("Topic harness is unknown")?;
+    if key.thread_id == 0 {
+        // The paired chat's root conversation has no forum topic and no
+        // portable route. Only its Codex thread moves, projectless, into its
+        // own folder; a Claude transcript or profile there stays refused.
+        let session = plan["workspace"]["session_id"]
+            .as_i64()
+            .context("Root chat session is unknown")?;
+        let store = &app.shared.store;
+        // Fails closed if a future route ever reaches thread 0.
+        anyhow::ensure!(
+            projectless
+                && harness == "codex"
+                && cfg.portable_route(key).is_none()
+                && !topic_workspace_fixed_worker(&cfg, key)
+                && store.empty_topic_profile(key, human)?.is_none()
+                && store.topic_native_session(session, "claude")?.is_none(),
+            "The root chat moves only as a projectless Codex conversation"
+        );
+        return Ok(harness.to_owned());
+    }
     // A Claude topic created empty is pinned to its worker's configured
     // directory, and the Claude route already accepts exactly its permanent
     // folder instead. A projectless migration targets that folder, so it is
@@ -292,7 +317,7 @@ pub(super) fn prepare(
         !store.workspace_migration_unfinished(key, &id)?,
         "Another migration of this topic is unfinished"
     );
-    let adopted = workspace_for_topic(app, key, human, Some(session))?;
+    let adopted = workspace_for_migration(app, key, human, Some(session))?;
     anyhow::ensure!(adopted["folder_ready"] == true, "Topic folder is not ready");
     let folder = PathBuf::from(
         adopted["conversation_folder"]
@@ -320,7 +345,11 @@ pub(super) fn prepare(
         folder: folder.clone(),
         repository,
     };
-    let title = current.session_title.as_deref().unwrap_or("Topic");
+    let title = if key.thread_id == 0 {
+        super::ROOT_CHAT_TITLE
+    } else {
+        current.session_title.as_deref().unwrap_or("Topic")
+    };
     let continuity_created = ensure_continuity(&folder, title, &migration)?;
     let mut value = store.prepare_workspace_migration(&migration)?;
     value["continuity_created"] = json!(continuity_created);
@@ -351,7 +380,7 @@ pub(super) fn commit(
                 == migration.harness,
             "Topic harness changed after preparation"
         );
-        let adopted = workspace_for_topic(app, key, human, None)?;
+        let adopted = workspace_for_migration(app, key, human, None)?;
         anyhow::ensure!(
             adopted["folder_ready"] == true
                 && adopted["conversation_folder"] == json!(migration.folder),
