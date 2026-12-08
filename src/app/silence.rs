@@ -205,6 +205,20 @@ fn steered_text(label: &str, work: routing::RunningWork, es: bool) -> String {
     }
 }
 
+/// The topic that took a steer, when the human wrote somewhere else.
+fn topic_route(
+    key: SessionKey,
+    origin: &crate::interaction::ReturnRoute,
+) -> Option<crate::interaction::ReturnRoute> {
+    (origin.chat_id != key.chat_id || origin.thread_id != key.thread_id).then_some(
+        crate::interaction::ReturnRoute {
+            chat_id: key.chat_id,
+            thread_id: key.thread_id,
+            message_id: None,
+        },
+    )
+}
+
 /// The steers among `ids` still waiting for their native receipt. Taken
 /// before a receipt is applied, so a replayed receipt shows nothing twice.
 pub(super) fn steers_awaiting_receipt(shared: &AppShared, human: i64, ids: &[&str]) -> Vec<String> {
@@ -250,6 +264,12 @@ pub(super) fn steer_receipts(
             continue;
         };
         let text = steered_text(&routing::label(shared, key), work, es);
+        // The receipt shows in the topic itself (Telegram topic and its web
+        // view) as well as where the human wrote, when that was elsewhere
+        // (the general conversation that routed the original here).
+        if topic_route(key, &instruction.origin).is_some() {
+            routing::notice_topic(shared.clone(), key, text.clone());
+        }
         routing::notice_original(shared.clone(), instruction.origin, text);
     }
 }
@@ -427,6 +447,31 @@ pub(super) fn command(app: &App, args: &str) -> Result<Value> {
 mod tests {
     use super::*;
     use routing::RunningWork as W;
+
+    #[test]
+    fn a_steer_receipt_also_shows_in_the_topic_that_took_it() {
+        let topic = SessionKey {
+            chat_id: 5,
+            thread_id: 46,
+        };
+        let general = crate::interaction::ReturnRoute {
+            chat_id: 5,
+            thread_id: 1,
+            message_id: None,
+        };
+        let shown = topic_route(topic, &general).expect("topic receipt");
+        assert_eq!(
+            (shown.chat_id, shown.thread_id, shown.message_id),
+            (5, 46, None)
+        );
+        // Written in the topic itself: one receipt there, not two.
+        let own = crate::interaction::ReturnRoute {
+            chat_id: 5,
+            thread_id: 46,
+            message_id: Some(9),
+        };
+        assert!(topic_route(topic, &own).is_none());
+    }
 
     #[test]
     fn a_message_taken_into_a_running_native_goal_gets_a_visible_receipt() {

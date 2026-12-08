@@ -220,5 +220,23 @@ if(require.main===module)(async()=>{
   console.log(JSON.stringify({events:total,selected_topic_events:inTopic,switch_ms:switches.map(ms=>+ms.toFixed(2)),
     uncached_filter_ms:filter.map(ms=>+ms.toFixed(2))}));
   assert(Math.max(...switches)<100,`Topic switch rendered in ${Math.max(...switches)} ms`);
+  // A topic shows the request another topic sent it (an encargo), once, and
+  // the requesting topic shows the request it sent.
+  {
+    const j=journal();
+    const text='Handoff from #Harmonic Flow\n\nSlice the v4 siren.';
+    j.add('b','status','topic_publications','901',text,{publication:901,kind:'portable_handoff_input',source:'req',local_turn:77,console:false});
+    j.add('b','status','topic_publications','902',text,{publication:902,kind:'portable_report_request',source:'res',local_turn:77,console:false});
+    j.add('a','status','topic_publications','903','→ Request to #Impresión 3D · queued\n\nSlice the v4 siren.',{publication:903,kind:'handoff_request',source:'req',local_turn:76,console:false});
+    const received=IntegratorStream.thread(j.events.filter(event=>event.topic==='b'));
+    assert.deepEqual(received.map(item=>[item.role,item.handoff,item.text]),
+      [['assistant',true,'Request from #Harmonic Flow: Slice the v4 siren.']]);
+    const sent=IntegratorStream.thread(j.events.filter(event=>event.topic==='a'));
+    assert.deepEqual(sent.map(item=>item.text),['→ Request to #Impresión 3D · queued\n\nSlice the v4 siren.']);
+    const previous=Object.getOwnPropertyDescriptor(globalThis,'navigator');
+    Object.defineProperty(globalThis,'navigator',{value:{language:'es-AR'},configurable:true});
+    try{assert.equal(IntegratorStream.encargo('portable_handoff_input',text),'Encargo de #Harmonic Flow: Slice the v4 siren.');}
+    finally{if(previous)Object.defineProperty(globalThis,'navigator',previous);else delete globalThis.navigator;}
+  }
   console.log('Session workspace stream: topic view is an in-memory filter over stream.events in capture order; selection reads nothing; follow, preview settlement, Listen/Continue resolution, history fallback and switch latency passed.');
 })().catch(error=>{console.error(error);process.exit(1);});
