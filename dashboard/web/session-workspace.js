@@ -16,9 +16,26 @@
     shell.hidden=false;toolbar.hidden=true;shell.setAttribute('aria-label','Session workspace');
     const rail=el('aside',undefined,'session-rail');rail.id='session-rail';rail.hidden=true;rail.setAttribute('aria-label','Your sessions');
     const list=el('div',undefined,'session-list'),target=el('span','Conversation','session-input-target');
-    const toggle=button('','Show sessions',()=>showRail(rail.hidden));
+    const toggle=button('','Show sessions',()=>showRail(rail.hidden,true));
     toggle.innerHTML='<svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h12M4 18h16"/></svg>';
-    function showRail(open){if(open)void refresh(binding);rail.hidden=!open;toggle.setAttribute('aria-expanded',String(open));toggle.title=open?'Hide sessions':'Show sessions';toggle.setAttribute('aria-label',toggle.title);}
+    // Where the screen has room for it, the session list stays docked beside
+    // the conversation; selecting a session keeps it open, and the toggle
+    // folds it away. Narrower screens keep it as a sheet over the messages.
+    const dockQuery=window.matchMedia?.('(min-width: 700px)');
+    let docked=dockQuery?.matches===true,railFolded=false;
+    function setRail(open){rail.hidden=!open;toggle.setAttribute('aria-expanded',String(open));toggle.title=open?'Hide sessions':'Show sessions';toggle.setAttribute('aria-label',toggle.title);}
+    function showRail(open,user=false){
+      if(docked&&!open&&!user)return;
+      if(docked&&user)railFolded=!open;
+      if(open)void refresh(binding);
+      setRail(open);
+    }
+    function syncDock(){
+      docked=dockQuery?.matches===true;shell.dataset.railDocked=String(docked);
+      if(docked&&allowed&&!railFolded)setRail(true);
+      else if(!docked&&!rail.hidden)setRail(false);
+    }
+    dockQuery?.addEventListener?.('change',syncDock);
     toggle.setAttribute('aria-controls',rail.id);toggle.setAttribute('aria-expanded','false');
     const reset=button('↺ Reset','Hear all sessions: clear mute and solo',()=>{onAudio('reset');toggle.focus?.();});
     reset.className='session-workspace-reset';
@@ -75,7 +92,7 @@
       if(['PageDown','End','ArrowDown'].includes(event.key))pageAtEdge('after');
     });
     window.ConversationHeader?.mount({timeline:entries});
-    shell.addEventListener('keydown',event=>{if(event.key==='Escape'&&!rail.hidden){showRail(false);toggle.focus?.();event.stopPropagation();}});
+    shell.addEventListener('keydown',event=>{if(event.key==='Escape'&&!rail.hidden&&!docked){showRail(false);toggle.focus?.();event.stopPropagation();}});
     let showAll=false;
     const railHeading=el('h3','Sessions · 24h');
     function syncScope(){const label=showAll?'Show recent sessions':'Show all sessions';scopeToggle.textContent=label;scopeToggle.setAttribute('aria-label',label);scopeToggle.setAttribute('aria-pressed',String(showAll));railHeading.textContent=showAll?'Sessions · All':'Sessions · 24h';}
@@ -83,6 +100,7 @@
     const railHeader=el('div',undefined,'session-rail-header');railHeader.append(railHeading,reset);
     const railScroll=el('div',undefined,'session-rail-scroll');railScroll.append(railHeader,scopeToggle,list);rail.append(railScroll);toolbar.append(toggle,back,target,unpin);body.append(rail,content);shell.append(body,toolbar);(noticeHost||shell).append(status,retryStatus);
     if(toolbarHost)toolbarHost.insertBefore(toolbar,toolbarHost.firstChild);
+    shell.dataset.railDocked=String(docked);
     timeline.before(shell);content.append(timeline,view);
     let binding,epoch=0,inventory=new Map(),rows=new Map(),pin,expanded,technical=false,allowed=false,loading=false,complete=false,restoreChecked=false;
     let statusFailureAt, statusFailureTimer;
@@ -271,7 +289,7 @@
         const value=await api('interaction/sessions');if(owned!==epoch)return;
         if(value.schema!=='daimon.session-workspace/v1'||!Array.isArray(value.sessions)||value.sessions.length>128)throw Error('Session workspace unavailable');
         clearStatusFailure();observedAt=Number.isFinite(value.observed_at)&&value.observed_at>0?value.observed_at:Date.now()/1000;
-        inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=hosted;status.textContent='';retryStatus.hidden=true;
+        inventory=new Map(value.sessions.map(row=>[row.id,row.is_entry?{...row,title:typeof daimonName==='string'&&daimonName.trim()?daimonName.trim():'Daimon'}:row]));complete=value.truncated!==true;allowed=true;shell.hidden=false;toolbar.hidden=hosted;status.textContent='';retryStatus.hidden=true;if(docked&&!railFolded&&rail.hidden)setRail(true);
         // Never silently redirect a selected target after grant/binding loss.
         for(const selection of [pin,expanded].filter(value=>value&&!value.is_entry)){
           const row=inventory.get(selection.id);
