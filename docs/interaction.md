@@ -1344,6 +1344,26 @@ and may still need to reach a native tool boundary before accepting a steer.
 Inside the running turn, an attributed steer also waits for earlier steers
 of that turn, as described under session requests.
 
+A typed stop order from the paired human interrupts only the running turn of
+the topic it was written in, for every harness and independently of the
+aggressive steering modes below. Gateway recognizes it at ingress, before
+admission, with the same data lexicon (`adapters/claude/steer_lexicon.json`,
+`stop` phrases only; `src/stop_phrase.rs`): one stop phrase after fillers and a
+separated vocative ("pará", "Oliva, frená!"), only stop phrases each in its own
+clause ("para. pará ! PARÁ !"), or a closing clause that is exactly one stop
+phrase, shouted or exclaimed ("probemos si anda: PARA!!!"). Questions,
+negations and prepositional uses stay ordinary messages. In a topic with a
+running turn the order is the same scoped interruption as `/interrupt` there:
+the Claude console sends its native interrupt key, Codex `turn/interrupt`, ACP
+harnesses their cancel, and a worker without a negotiated interrupt is aborted.
+The order is consumed as a control and never replayed as a prompt. Once the turn
+released its writer, Gateway confirms in that topic ("Paré el turno de #X
+(0.8 s).", or a plain notice if it has not ended within ten seconds) and keeps
+a `stop_order_interrupt` audit receipt with the elapsed time. A topic without a
+running turn receives the text as an ordinary message. In Conversation,
+`#Topic pará` is that topic's scoped `/interrupt`. A stop order never reaches
+another topic and never starts a global Stop.
+
 Aggressive steering lets such a paired original reach the running turn sooner
 in the resident Claude console. The owner console profile selects a mode per
 input kind: `"aggressiveSteer"` for typed text (`"off" | "auto" | "on"`;

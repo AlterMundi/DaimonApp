@@ -513,6 +513,18 @@ def scenario(binary, mode):
             assert j.row('SELECT collaboration_mode FROM sessions') == [('plan',)]
             assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(original,))==[('undetermined',)]
             print(json.dumps({'scenario':mode,'stale_replies_not_replayed':True}),flush=True); return
+        if mode == 'stop_phrase':
+            # A typed stop order in the topic interrupts its running turn as a
+            # scoped control: confirmed visibly, never submitted as a prompt.
+            j.admit('pará')
+            j.wait(lambda: j.finished.is_set())
+            j.wait(lambda: any(html.unescape(m[1]['text']).startswith('Stopped the turn in #') for m in j.messages))
+            assert any(m.get('method') == 'turn/interrupt' for m in j.rpc)
+            assert not any(m.get('method') in ('turn/start', 'turn/steer') and 'pará' in json.dumps(m, ensure_ascii=False) for m in j.rpc)
+            assert sum(m.get('method') == 'turn/start' for m in j.rpc) == 1
+            assert not j.answers
+            assert j.row("SELECT COUNT(*) FROM audit_log WHERE action='stop_order_interrupt'") == [(1,)]
+            print(json.dumps({'scenario':mode,'native_turn_interrupted':True,'stop_order_consumed':True}),flush=True); return
         if mode in ('cancel','stop'):
             if mode == 'stop':
                 j.admit(callback=j.button(first, ':text'))
@@ -696,5 +708,5 @@ def scenario(binary, mode):
 
 if __name__ == '__main__':
     binary = str(pathlib.Path(sys.argv[1]).resolve())
-    for mode in sys.argv[2:] or ['implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','multi','durable','durable_implicit','durable_noquote','durable_restart_capture','durable_stop_capture','invalid_tasks','symlink_tasks']:
+    for mode in sys.argv[2:] or ['implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','stop_phrase','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','multi','durable','durable_implicit','durable_noquote','durable_restart_capture','durable_stop_capture','invalid_tasks','symlink_tasks']:
         scenario(binary, mode)
