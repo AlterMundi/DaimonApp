@@ -545,6 +545,12 @@ main > #conversation { overflow: auto; overscroll-behavior: contain; }
 #conversation-timeline { flex: 1 0 min(58dvh, 32rem); min-height: 180px; max-height: 58dvh; overflow-y: auto; overscroll-behavior: contain; padding: .5rem; }
 :is(#conversation-timeline,.session-messages[data-raw="false"]) .reply { margin-block: .75rem; }
 :is(#conversation-timeline,.session-messages[data-raw="false"]) .human-message { margin-inline-start: min(10%, 3rem); }
+/* Receipt of a human original still unanswered: the Gateway received it, then
+   the harness natively accepted it and the model is preparing its reply. */
+.session-messages .human-message[data-receipt] > h3::after { content: "✓" / "Received"; margin-inline-start: .5em; font-weight: 400; opacity: .55; }
+.session-messages .human-message[data-receipt="working"] > h3::after { content: "✍" / "Model working"; opacity: .85; animation: receipt-working 1.6s ease-in-out infinite; }
+@keyframes receipt-working { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .session-messages .human-message[data-receipt="working"] > h3::after { animation: none; } }
 
 #conversation-timeline:empty { display: none; }
 

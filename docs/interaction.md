@@ -2073,7 +2073,12 @@ that actual native execution. `session_request` selects an original human parent
 a stable caller request ID, one existing unambiguous topic and at most 16,000
 bytes of session-authored text. It does not copy a transcript or create a topic.
 Worker `capabilities` pairs each target's display title with its stable
-selector. Use the selector in the tool call, including for titles with spaces.
+selector, and lists them compactly first as `destinations`. The read-only
+`targets` operation returns every owned topic any topic session can address
+(Codex, Claude SDK or console, Antigravity, Muse and other portable workers),
+marks the caller with `self` and names `general`. Any owned topic can ask
+another directly; it does not need the integrating conversation to relay.
+Use the selector in the tool call, including for titles with spaces.
 For ordinary coordination, including sending an existing report to another
 topic for its work, omit `report_to_topic`. This works across harnesses.
 A request is visible by default when it comes from a paired human original,
@@ -3384,11 +3389,19 @@ the target's ownership and currently selected local body and returns up to
 three attributed completed exchanges from its current conversation generation.
 The read never dispatches work or changes the selected conversation.
 
-Every allowed human message in a Telegram topic gets an immediate 👀 reaction
-when Gateway receives it (`telegram.acknowledge_human_messages`, default true),
-before routing, so a long, quota-blocked or queued turn never leaves the human
-without a visible receipt. The reaction acknowledges receipt only; it is not a
-reply and not proof the native session read the message. A turn accepts up to
+Every allowed human message in a Telegram topic gets a two-stage visible
+receipt (`telegram.acknowledge_human_messages`, default true). Stage one, an
+immediate 👀 reaction, means Gateway received it, before routing, so a long,
+quota-blocked or queued turn never leaves the human without a receipt. Stage
+two replaces it with ✍ when the selected harness natively accepted the message:
+the model has it and is preparing the reply. Every harness records that
+acceptance through its existing receipt (Codex native input receipts; the
+native acceptance of a direct original for Claude SDK and console, Antigravity,
+Muse and other portable workers), and SQLite triggers on those receipts are
+the single writer of the stage, sent once per message within ten minutes.
+Neither reaction is a reply. The web session view shows the same two stages on
+an unanswered human bubble (✓ received, ✍ model working) from the integrator
+stream's native acceptance statuses. A turn accepts up to
 32 live corrections. A typed correction whose closing clause is exactly one stop
 phrase, exclaimed or in capitals ("probemos si anda: PARA!!!"), is a stop order.
 A committed human original that waits more than ten seconds for another

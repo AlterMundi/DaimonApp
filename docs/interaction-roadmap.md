@@ -1417,3 +1417,15 @@ The plan is in [general-conversation-cutover.md](general-conversation-cutover.md
 | Mail opened by the wrong session, handed to the right one (no loss, both can read it) | pending: live attributed test after cut-over |
 | Human-message priority: 3 queued requests + 1 human message, one measured run | pending: live measured run after cut-over |
 | Boot checklist B1–B12 against the fresh Integradora | pending |
+
+## Topic-to-topic requests and two-stage receipts (2026-12-08)
+
+Paired human request, 2026-12-08: any owned topic can write to any other owned
+topic, and the receipt shows when the model actually has the message.
+
+| Item | Source | Receiving |
+|---|---|---|
+| `targets` operation and compact `destinations` in every topic session's controller capabilities (visible handoff unchanged) | done, `session_requests_io.py` | pending: live topic → topic and back |
+| Telegram stage one 👀 (Gateway received), stage two ✍ (native acceptance, every harness) | done, store trigger tests | pending: observed in a Codex, Claude console and portable topic |
+| Web bubble receipt (✓ received, ✍ model working) from integrator stream native acceptance | done, `session_workspace_stream_ui.js` | pending: dashboard deploy |
+
