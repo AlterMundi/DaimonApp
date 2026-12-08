@@ -346,13 +346,24 @@ args = sys.argv[3:]
 result = None
 if args[:2] in (["presentation", "list"], ["presentation", "before"]):
     items = []
-    if data.get("nonce") and mode in ("visible", "published", "slow") and args[1] == "before":
+    if data.get("nonce") and mode in ("visible", "published", "slow", "old", "busy") and args[1] == "before":
         data["polls"] = data.get("polls", 0) + 1
         if mode != "slow" or data["polls"] > 3:
             items.append({"kind": "worker_result", "preview": "Canary reply " + data["nonce"]})
     result = {"binding": "b" * 64, "items": items}
 elif args[:2] == ["input", "submit"]:
     body = json.loads(args[2])
+    if mode == "busy" and data.get("refused", 0) < 2:
+        # The owner socket dropped this connection unread (capacity).
+        data["refused"] = data.get("refused", 0) + 1
+        state.write_text(json.dumps(data))
+        print("Error: Broken pipe (os error 32)", file=sys.stderr)
+        sys.exit(1)
+    if mode == "old" and "client" in body:
+        # A release without the deploy-canary surface refuses the field before capture.
+        print("Error: unknown variant `deploy-canary`, expected one of `telegram`", file=sys.stderr)
+        sys.exit(1)
+    data["client"] = body.get("client")
     data["nonce"] = body["text"].split()[1]
     assert body["text"].startswith("#Canary ")
     routing = None if mode == "unrouted" else {"instruction": "i-1", "label": "Canary", "phase": "queued"}
@@ -395,6 +406,40 @@ class Canary(unittest.TestCase):
             self.assertTrue(result["reply_visible"])
             self.assertEqual((result["incorporation"], result["instruction"]), ("verified", "i-1"))
             self.assertTrue(result["nonce"].startswith("canary-"))
+
+    def test_the_original_is_marked_as_the_deploy_canary_and_an_older_release_still_verifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "visible")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+            state = json.loads((Path(tmp) / "state.json").read_text())
+            self.assertEqual(state["client"], {"surface": "deploy-canary"})
+            self.assertNotIn("client_surface", result)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "old")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+            self.assertEqual(result["client_surface"], "unsupported")
+            self.assertIsNone(json.loads((Path(tmp) / "state.json").read_text())["client"])
+
+    def test_a_dropped_owner_connection_is_retried_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary, profile = self.fake(tmp, "busy")
+            clock, sleep = self.clock()
+            result = dd.canary(binary, profile, {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "verified", result)
+            self.assertEqual(result["control_retries"], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "daimon-gateway"
+            binary.write_text("#!/bin/sh\necho 'Error: Broken pipe (os error 32)' >&2\nexit 1\n")
+            binary.chmod(0o700)
+            clock, sleep = self.clock()
+            result = dd.canary(binary, Path(tmp) / "g.toml", {"target": "Canary"}, clock=clock, sleep=sleep)
+            self.assertEqual(result["state"], "failed")
+            self.assertIn("Broken pipe", result["reason"])
+            self.assertEqual(result["control_retries"], dd.CANARY_CONTROL_ATTEMPTS - 1)
 
     def test_a_late_reply_is_waited_for_within_the_bound(self):
         with tempfile.TemporaryDirectory() as tmp:

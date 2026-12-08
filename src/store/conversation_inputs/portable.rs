@@ -692,7 +692,9 @@ impl Store {
                 params![input.id, record.to_string()],
             )?;
         }
-        if phase == "claude_replied" {
+        if phase == "claude_replied"
+            && !crate::client_surface::ClientSurface::is_deploy_canary(current.client)
+        {
             let author = if current.voice.is_some() {
                 "Your voice transcript"
             } else {

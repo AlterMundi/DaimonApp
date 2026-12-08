@@ -4695,6 +4695,48 @@ mod tests {
     }
 
     #[test]
+    fn deploy_canary_original_is_recorded_but_never_echoed_to_telegram() {
+        use ConversationInputEvent as E;
+        let (_file, store, key, binding) = setup();
+        store
+            .save_bot_state(
+                "telegram_entry_projection",
+                &serde_json::json!([100, key.chat_id, key.thread_id]).to_string(),
+            )
+            .unwrap();
+        let id = Uuid::now_v7().to_string();
+        let (mut input, _) = store
+            .conversation_input_capture(100, key, &binding, &id, "#Canary canary-0123")
+            .unwrap();
+        let canary: crate::client_surface::ClientSurface =
+            serde_json::from_str(r#"{"surface":"deploy-canary"}"#).unwrap();
+        store
+            .conversation_input_record_client(&mut input, Some(canary))
+            .unwrap();
+        store.conversation_input_event(100, &id, E::Queue).unwrap();
+        let local = turn(&store, key);
+        store.topic_projection_register(local, 100, key).unwrap();
+        store
+            .conversation_input_event(
+                100,
+                &id,
+                E::Begin {
+                    local_turn: local,
+                    steer: false,
+                },
+            )
+            .unwrap();
+        store
+            .conversation_input_event(100, &id, E::Accepted { local_turn: local })
+            .unwrap();
+        assert!(store.topic_publication_claim(key, 100).unwrap().is_none());
+        assert_eq!(
+            store.conversation_input_read(100, key, &id).unwrap().client,
+            Some(canary)
+        );
+    }
+
+    #[test]
     fn exact_original_survives_reconnect_without_a_telegram_update_or_second_submission() {
         let (_file, store, key, binding) = setup();
         let id = Uuid::now_v7().to_string();
