@@ -48,6 +48,54 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GeneralQuotaRefusal> {
     })
 }
 
+/// The human original that a Claude quota continuation of the general
+/// carries: the conversation input of the refused Codex turn. It holds only
+/// while this exact continuation delivery is being sent by this writer, the
+/// refusal was continued on Claude, and the original is still the accepted,
+/// unretired input of that refused turn on the same Codex thread. Its entry
+/// binding is the Codex thread, where the original was captured.
+pub(in crate::store) fn quota_continuation_input_on(
+    conn: &Connection,
+    local: i64,
+    key: SessionKey,
+    human: i64,
+    writer: &str,
+) -> Result<Option<super::ConversationInput>> {
+    if super::general_deliveries::general_delivery_controller_on(conn, local, key, human, writer)?
+        != Some(crate::execution::Harness::Claude)
+    {
+        return Ok(None);
+    }
+    let selected: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT c.id,r.local_turn,r.native_thread FROM general_deliveries d
+             JOIN general_quota_refusals r ON CAST(r.local_turn AS TEXT)=d.source
+               AND r.session_id=d.session_id AND r.human=d.human_id
+             JOIN conversation_inputs c ON c.local_turn=r.local_turn AND c.session_id=r.session_id
+               AND c.human_id=r.human AND c.native_thread=r.native_thread
+             WHERE d.local_turn=?1 AND d.kind=?2 AND d.harness='claude' AND d.phase='sending'
+               AND d.human_id=?3 AND d.instance_id=?4
+               AND r.state='continued' AND r.continued_via='claude'
+               AND c.retired=0 AND c.phase='accepted'",
+            params![local, QUOTA_KIND, human, writer],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, refused, native)) = selected else {
+        return Ok(None);
+    };
+    let input = super::conversation_inputs::read_on(conn, &id, human)?;
+    anyhow::ensure!(
+        input.entry == key
+            && input.portable.is_none()
+            && input.private_matrix.is_none()
+            && input.local_turn == Some(refused)
+            && input.native == native,
+        "Quota continuation original changed"
+    );
+    Ok(Some(input))
+}
+
 impl Store {
     pub(super) fn init_general_quota(&self) -> Result<()> {
         self.conn

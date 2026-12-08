@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[cfg(unix)]
+mod acceptance_reactions;
 mod activity_telegram;
 mod artifact_outputs;
 mod attention;
@@ -813,8 +814,9 @@ impl App {
         Ok(true)
     }
 
-    /// An immediate visible receipt for a human message, before any routing:
-    /// a running or blocked turn must never leave the human without one.
+    /// Stage one of the visible receipt for a human message, before any
+    /// routing: the Gateway received it. Stage two replaces it when the
+    /// harness natively accepts the message (see acceptance_reactions).
     /// Best effort and detached; a failed reaction never affects the input.
     fn acknowledge_human_message(&self, message: &crate::telegram::Message) {
         if !self.shared.config.telegram.enabled
@@ -825,7 +827,10 @@ impl App {
         let telegram = self.shared.telegram.clone();
         let (chat, id) = (message.chat.id, message.message_id);
         tokio::spawn(async move {
-            if let Err(error) = telegram.set_message_reaction(chat, id, "👀").await {
+            if let Err(error) = telegram
+                .set_message_reaction(chat, id, acceptance_reactions::RECEIVED)
+                .await
+            {
                 tracing::debug!(%error, "Telegram did not accept the receipt reaction");
             }
         });

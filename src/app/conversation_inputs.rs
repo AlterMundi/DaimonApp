@@ -31,6 +31,28 @@ enum InputTarget {
     Claude,
 }
 
+/// Whether an original goes through the Claude route of the general.
+///
+/// A Claude-served general (the selected harness, or Claude standing in for an
+/// exhausted Codex) takes every original, and only the paired human's
+/// `submit-human` reaches it. The deploy canary is the operator's probe, not
+/// the human: it addresses its own zero-quota Interaction target with an
+/// explicit `#target` selector, which the ordinary selector route delivers
+/// without any integrating model turn. Sending it to Claude refused it
+/// ("Claude requires the paired Interaction actor") and rolled healthy
+/// releases back while Codex was exhausted. An explicit Claude target still
+/// takes the Claude route.
+fn takes_general_claude_route(
+    claude_target: bool,
+    general_claude: bool,
+    text: &str,
+    client: Option<crate::client_surface::ClientSurface>,
+) -> bool {
+    let canary_probe = crate::client_surface::ClientSurface::is_deploy_canary(client)
+        && crate::interaction::explicit_selector(text).is_some();
+    claude_target || (general_claude && !canary_probe)
+}
+
 /// Only a leading explicit command with a request can interrupt for Avatar.
 fn foreground_interrupt_requested(text: &str) -> bool {
     let mut words = text.split_whitespace();
@@ -1010,10 +1032,15 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
         )
     };
     let request: Submit = serde_json::from_str(raw)?;
-    // A Claude-served general takes every original through its Claude route.
-    if matches!(request.target, Some(InputTarget::Claude))
-        || cfg.general_claude(cfg.entry()).is_some()
-    {
+    // A Claude-served general takes every original through its Claude route,
+    // except the deploy canary's explicit #target probe (see
+    // takes_general_claude_route).
+    if takes_general_claude_route(
+        matches!(request.target, Some(InputTarget::Claude)),
+        cfg.general_claude(cfg.entry()).is_some(),
+        &request.text,
+        request.client,
+    ) {
         anyhow::ensure!(
             request.visual.is_none()
                 && request.files.is_empty()
@@ -1989,7 +2016,35 @@ async fn voice_submit(
 
 #[cfg(test)]
 mod tests {
-    use super::foreground_interrupt_requested;
+    use super::{foreground_interrupt_requested, takes_general_claude_route};
+    use crate::client_surface::ClientSurface;
+
+    #[test]
+    fn the_deploy_canary_probe_keeps_the_selector_route_in_a_claude_general() {
+        let canary = serde_json::from_str::<ClientSurface>(r#"{"surface":"deploy-canary"}"#).ok();
+        let web = serde_json::from_str::<ClientSurface>(r#"{"surface":"daimonapp-web"}"#).ok();
+        // (explicit Claude target, Claude-served general, text, client, Claude route)
+        let cases = [
+            // The canary's explicit #target probe is not the human: ordinary route.
+            (false, true, "#Canary canary-1", canary, false),
+            (false, true, "/self#Canary canary-1", canary, false),
+            // Everything else still goes to Claude in a Claude-served general.
+            (false, true, "canary-1", canary, true),
+            (false, true, "#Canary canary-1", web, true),
+            (false, true, "#Canary canary-1", None, true),
+            (true, false, "#Canary canary-1", canary, true),
+            // A Codex-served general is unchanged.
+            (false, false, "#Canary canary-1", canary, false),
+            (false, false, "hello", None, false),
+        ];
+        for (target, general, text, client, claude) in cases {
+            assert_eq!(
+                takes_general_claude_route(target, general, text, client),
+                claude,
+                "{target} {general} {text} {client:?}"
+            );
+        }
+    }
 
     #[test]
     fn avatar_priority_requires_explicit_leading_command_and_request() {

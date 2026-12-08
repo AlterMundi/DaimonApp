@@ -56,6 +56,47 @@ struct GoalArgs {
     report_to_topic: bool,
 }
 
+/// Every owned topic a session may address with session_request, as a
+/// read-only answer. Labels are presentation; selectors are stable tIDs.
+pub(super) fn targets_reply(labels: Vec<Value>, caller: SessionKey) -> Value {
+    let own = format!("t{}", caller.thread_id);
+    let targets: Vec<Value> = labels
+        .into_iter()
+        .map(|mut target| {
+            if target["stable_selector"] == own.as_str() {
+                target["self"] = json!(true);
+            }
+            target
+        })
+        .collect();
+    json!({
+        "schema": "telecodex.local-session-targets/v1",
+        "caller": own,
+        "targets": targets,
+        "general": "Our general conversation on this Gateway; select it with selector general.",
+        "use": "session_request with parent_instruction from coordination_inputs, a stable request_id, selector set to a stable_selector above (or general) and bounded session-authored text. A target with visible_handoff shows the request, its state and its result in both topics; its result returns here as attributed context."
+    })
+}
+
+/// A compact list of the same targets for the top of a capabilities reply,
+/// so a truncated reader still sees which topics it can address.
+pub(super) fn destinations(labels: &[Value]) -> Value {
+    json!(
+        labels
+            .iter()
+            .map(|target| format!(
+                "{} ({})",
+                target["display_name"].as_str().unwrap_or_default(),
+                target["stable_selector"].as_str().unwrap_or_default()
+            ))
+            .collect::<Vec<_>>()
+    )
+}
+
+fn targets_capability() -> Value {
+    json!({"arguments":{},"description":"List every owned topic this session can address with session_request (stable_selector, display_name, visible_handoff), plus general. Read-only."})
+}
+
 fn goal_capability() -> Value {
     json!({"description":"Set, inspect, pause, resume or clear the native goal of this topic or any owned Claude or Codex topic, also from a result turn. A goal keeps the target working until its condition holds. An active Claude console can receive pause or clear immediately when it supports live control. Codex targets use their native thread goal.",
         "arguments":{"action":"set | status | pause | resume | clear | complete (complete: Gateway-run goals, from the working topic)","parent_instruction":"an input of this turn (a result turn may use its own)",
@@ -190,6 +231,12 @@ pub(super) fn tool_call(
             let portable_list = |local, request_id: Option<&str>| app.shared.store.routed_portable_session_requests(
                 key,human,&request.native_session,&request.native_turn,local,request_id);
             if let Some(local) = portable_local {
+                // A quota continuation carries a Codex original that has no
+                // attributed instruction of this turn; it is routed by dispatch.
+                if let Some(original)=app.shared.store.general_quota_continuation_original(key,human,local)? {
+                    return Ok(json!({"kind":"session_request_unavailable","input_ref":original,
+                        "reason":"This turn continues a Codex original refused at its usage limit. Route that original with dispatch (input_ref above); session requests are not available from this turn."}));
+                }
                 let original = app.shared.store.interaction_source(&request.native_turn,human)?;
                 // Keep the selected SDK catalog in the native session's scope.
                 // This source cannot authorize any operation in that catalog.
@@ -240,6 +287,9 @@ pub(super) fn tool_call(
                     }).collect())
             };
             let mut args:Envelope=serde_json::from_value(request.arguments.clone())?;
+            if args.operation=="targets" {
+                return Ok(targets_reply(app.shared.store.interaction_target_labels(&cfg)?, key));
+            }
             // A session renames its own (or another owned) topic under the
             // current human instruction, like the human /rename command.
             if args.operation=="rename" {
@@ -337,12 +387,12 @@ pub(super) fn tool_call(
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "rename" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | "topic_workspace" | "arbiter_usage" | crate::store::COORDINATION_GRAPH) && !super::team_board::is_operation(&args.operation) {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "targets" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "rename" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | "topic_workspace" | "arbiter_usage" | crate::store::COORDINATION_GRAPH) && !super::team_board::is_operation(&args.operation) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
                 if attributed_return {
-                    let mut operations=json!({"capabilities":{}, "inputs":{}, "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
+                    let mut operations=json!({"capabilities":{}, "inputs":{}, "targets":targets_capability(), "session_requests":request_read_capability(), crate::store::COORDINATION_GRAPH:coordination_graph_capability()});
                     operations["goal"]=goal_capability();
                     operations[super::session_goal::OPERATION]=super::session_goal::capability();
                     if request.harness==crate::execution::Harness::Claude {
@@ -381,6 +431,8 @@ pub(super) fn tool_call(
                     "select an existing directory for subsequent turns"
                 });
                 catalog["operations"]["goal"]=goal_capability();
+                catalog["operations"]["targets"]=targets_capability();
+                catalog["destinations"]=destinations(catalog["targets"].as_array().map(Vec::as_slice).unwrap_or_default());
                 super::team_board::capabilities(&mut catalog, cfg.entry()==key);
                 catalog["operations"][super::session_goal::OPERATION]=super::session_goal::capability();
                 if !cfg.arbiter_topics.is_empty() {
@@ -397,7 +449,7 @@ pub(super) fn tool_call(
                     Ok(serde_json::to_value(graph)?)
                 }
 
-                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{idle:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for the default: a destination owned by the paired human that supports visible handoffs (targets visible_handoff) shows the request, its state and its result or terminal state in both topics; otherwise private. false keeps this request private"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"][super::session_goal::OPERATION]=super::session_goal::capability();capabilities["operations"]["rename"]=json!({"arguments":{"title":"new name, 1-128 chars","parent_instruction":"a direct human input of this turn","selector":"optional stable tID; default this topic"},"description":"Rename the Telegram topic and its sessions, as the human /rename does. No model turn."});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"]["topic_workspace"]=topic_workspace_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);super::team_board::capabilities(&mut capabilities,cfg.entry()==key);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}
+                "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{idle:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for the default: a destination owned by the paired human that supports visible handoffs (targets visible_handoff) shows the request, its state and its result or terminal state in both topics; otherwise private. false keeps this request private"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"]["targets"]=targets_capability();capabilities["destinations"]=destinations(capabilities["targets"].as_array().map(Vec::as_slice).unwrap_or_default());capabilities["operations"][super::session_goal::OPERATION]=super::session_goal::capability();capabilities["operations"]["rename"]=json!({"arguments":{"title":"new name, 1-128 chars","parent_instruction":"a direct human input of this turn","selector":"optional stable tID; default this topic"},"description":"Rename the Telegram topic and its sessions, as the human /rename does. No model turn."});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"]["topic_workspace"]=topic_workspace_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);super::team_board::capabilities(&mut capabilities,cfg.entry()==key);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}
                     if !cfg.arbiter_topics.is_empty() {capabilities["operations"]["arbiter_usage"]=json!({});capabilities["arbiters"]=arbiter_capability();}Ok(capabilities)},
                 "arbiter_usage" if args.arguments==json!({}) =>{
                     Ok(json!({"arbiters":app.shared.store.arbiter_usage(human,key,&cfg)?}))
