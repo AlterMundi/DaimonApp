@@ -124,10 +124,12 @@ async function ownerProfile(path) {
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
   const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
-  const validTopicModel = item => closed(item, ['topicId', 'model', 'effort'])
+  const validTopicModel = item => closed(item, ['topicId', 'model', 'effort',
+    ...(Object.hasOwn(item ?? {}, 'subagentModel') ? ['subagentModel'] : [])])
     && typeof item.topicId === 'string' && /^[1-9][0-9]{0,18}$/.test(item.topicId)
     && typeof item.model === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(item.model)
-    && validEffort(item.effort);
+    && validEffort(item.effort)
+    && (!Object.hasOwn(item, 'subagentModel') || validSubagentModel(item.subagentModel));
   const displayName = Object.hasOwn(value ?? {}, 'displayName') ? ['displayName'] : [];
   const guidance = Object.hasOwn(value ?? {}, 'bodyGuidanceFile') ? ['bodyGuidanceFile'] : [];
   const memory = Object.hasOwn(value ?? {}, 'sharedDmk') ? ['sharedDmk'] : [];
@@ -481,9 +483,25 @@ async function providerEnvironment(profile, signal) {
   return env;
 }
 
+// A topic's subagent model: a cheaper model its native subagents must use.
+// Fable is refused here, so an expensive topic can never fan out to Fable.
+function validSubagentModel(model) {
+  return typeof model === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(model) && !/fable/i.test(model);
+}
+
 function topicProfile(profile, topicId) {
   const selection = profile.topicModels?.find(item => item.topicId === topicId);
-  return selection ? { ...profile, model: selection.model, effort: selection.effort } : profile;
+  return selection ? {
+    ...profile, model: selection.model, effort: selection.effort,
+    ...(selection.subagentModel ? { subagentModel: selection.subagentModel } : {}),
+  } : profile;
+}
+
+// Claude Code resolves every subagent model (Agent tool argument, agent
+// definition or inherited) through CLAUDE_CODE_SUBAGENT_MODEL first.
+function applySubagentModel(env, profile) {
+  if (profile.subagentModel) env.CLAUDE_CODE_SUBAGENT_MODEL = profile.subagentModel;
+  return env;
 }
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -1224,6 +1242,7 @@ async function main() {
       if (profile.hostToolDirectory) env.PATH += `:${profile.hostToolDirectory}`;
     };
     hostEnvironment();
+    applySubagentModel(env, profile);
     let sharedDmkWriter;
     if (sharedDmk && hostTools.includes('Bash') && profile.hostToolDirectory) {
       const command = join(profile.hostToolDirectory, 'dmk');

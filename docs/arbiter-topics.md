@@ -1,13 +1,20 @@
 # Consult-only arbiter topics
 
 An arbiter topic is an owned work topic that other topics of the same paired
-human consult for one bounded second opinion. The intended pair is:
+human consult for a second opinion. The intended pair is:
 
 - **SabioGPT**: a Codex topic pinned to the "Astra" GPT-6.2 profile with
   reasoning effort `high`.
 - **SabioClaude**: a Claude topic using Claude Fable 5.2 with effort `medium`.
 
-The Gateway enforces the consultation rules at durable admission in
+An arbiter can do everything an ordinary topic can within one turn: its full
+native tools (read code, repositories, logs and databases, shell, web) and
+native subagents. What it cannot do is keep running: no goals, no `/loop`, no
+onward requests and no autonomous continuation. Every consultation is one
+bounded turn whose single answer returns to the requester and is visible in
+both topics.
+
+The Gateway enforces these rules at durable admission in
 `interaction_session_requests`, in the same SQLite transaction as the
 handoff. None of them depend on the arbiter's or caller's prompt.
 
@@ -15,13 +22,21 @@ handoff. None of them depend on the arbiter's or caller's prompt.
 
 | Rule | Enforcement |
 | --- | --- |
-| Reason and evidence | `session_request` to an arbiter must carry `reason` (at most 2000 bytes) and 1–16 `evidence` strings (each at most 2000 bytes). Otherwise it is rejected with `arbiter_request_rejected`. The plain path without them is refused too. |
-| Per-caller quotas | Each caller topic has a daily (UTC day) and weekly (ISO week, Monday 00:00 UTC) quota per arbiter. A request over quota is admitted as a Gateway-created hold (`automatic: true`, `not_before` = first day start with room in both windows). The existing hold driver releases it then. It is not dropped. A canceled or expired held consultation releases its slot. Only when no window opens within the seven-day hold limit is the request refused, with nothing retained. |
-| Token cap | The composed request (reason, evidence and question) must fit `max_request_tokens`. The single answer returned into the caller's context is cut at `max_answer_tokens` with an explicit truncation marker. Tokens are estimated at one per four characters. The arbiter's native generation is not interrupted, and the visible result notice keeps the canonical answer. |
-| Exactly one answer | The first result of the arbiter closes the request (`returned`), whatever completion the worker declared. Later results never return. One original instruction can consult each arbiter once; a follow-up needs a new human original. An arbiter topic cannot itself start `session_request`, `goal` or onward handoffs. Attributed results already cannot start new requests. |
+| One bounded turn, one answer | The first result of the arbiter closes the request (`returned`), whatever completion the worker declared. Later results never return. A follow-up is a new `session_request` (also from the same original); each is its own consultation. |
+| Turn time cap | With `max_turn_minutes`, the Gateway stops any turn of the arbiter topic (consultation or human message, Codex or portable Claude) at the cap through the same cancellation a paired stop order uses. |
 | No goal or loop | `goal` (local operation), `goal_prepare` (integrator controls), the Gateway goal loop and native Codex goal control are refused for an arbiter topic. A human `/goal` or `/loop` sent through Telegram into the arbiter topic (Codex or portable Claude ingress) is refused with a notice. Consultation text starting with `/goal` or `/loop` is refused. |
-| Forced visible handoff | `report_to_topic` defaults to `true` and `false` is refused. The destination must support visible handoffs and the parent must be a paired original of the caller topic. The request (with reason and evidence) and its result are published as handoff notices, using the existing visible-handoff path. |
+| No onward requests | An arbiter topic cannot itself start `session_request`, `goal` or onward handoffs, so a returned result can never start another arbiter turn. Attributed results already cannot start new requests. |
+| Forced visible handoff | `report_to_topic` defaults to `true` and `false` is refused. The destination must support visible handoffs and the parent must be a paired original of the caller topic. The request and its result are published as handoff notices, using the existing visible-handoff path. |
 | Usage log | `arbiter_consultations` retains request ID, caller, arbiter, parent, reason, evidence, request tokens, request and charge times, and the answer time, tokens and truncation. |
+
+Optional owner limits apply only when configured:
+
+| Limit | Enforcement |
+| --- | --- |
+| `require_reason_and_evidence = true` | The request must carry `reason` (at most 2000 bytes) and 1–16 `evidence` strings (each at most 2000 bytes), otherwise it is rejected with `arbiter_request_rejected`. Without it both are optional and, when given, keep the same bounds. |
+| `daily_requests_per_caller` and `weekly_requests_per_caller` (both or neither) | Each caller topic has a daily (UTC day) and weekly (ISO week, Monday 00:00 UTC) quota per arbiter. A request over quota is admitted as a Gateway-created hold (`automatic: true`, `not_before` = first day start with room in both windows), released by the existing hold driver. Only when no window opens within the seven-day hold limit is the request refused. |
+| `max_request_tokens` | The composed request must fit the cap. Tokens are estimated at one per four characters. |
+| `max_answer_tokens` | The answer returned into the caller's context is cut at the cap with an explicit truncation marker. The visible result notice keeps the canonical answer. Without it the whole answer returns (within the ordinary 16000-character handoff bound). |
 
 Callers read their current use with the local operation `arbiter_usage`
 (listed in `capabilities` when arbiters are configured). The owner reads the
@@ -32,6 +47,22 @@ daimon-gateway --control CONFIG arbiter usage 50
 ```
 
 The argument bounds the rows (1–200, newest first).
+
+## Subagents on a cheaper model
+
+An arbiter may use native subagents, on a cheaper model than its own:
+
+- **Claude**: the topic's `topicModels` entry in the Claude owner profile takes
+  `subagentModel` (for example `"sonnet"` or `"haiku"`). The worker sets
+  `CLAUDE_CODE_SUBAGENT_MODEL`, which Claude Code applies to every subagent
+  before the Agent tool's own `model` argument or an agent definition. A
+  `subagentModel` naming Fable is refused at profile validation, so a Fable
+  topic never fans out to Fable.
+- **Codex**: the topic's `codex.session_profiles` profile file may carry
+  `[agents] default_subagent_model` (and
+  `default_subagent_reasoning_effort`); the Gateway passes only these two
+  `[agents]` keys to the topic's native thread. Codex treats them as the
+  default when a spawn call names no model.
 
 ## Configuration
 
@@ -46,8 +77,8 @@ database.
    - SabioClaude: an empty topic with `empty_profile: {"harness": "claude"}`.
 2. Pin the models:
    - SabioGPT: add a `codex.session_profiles` entry for its topic. The profile's
-     `<profile>.config.toml` in the native home selects the Astra model, and
-     `reasoning_effort = "high"` selects the effort:
+     `<profile>.config.toml` in the native home selects the Astra model and the
+     subagent default, and `reasoning_effort = "high"` selects the effort:
 
      ```toml
      [[codex.session_profiles]]
@@ -57,48 +88,49 @@ database.
      reasoning_effort = "high"
      ```
 
-   - SabioClaude: with a Claude worker that declares `--session-selection-v1`,
-     send `/model fable` (resolves `claude-fable-5-2`) and `/effort medium` in
-     the topic (see [native-settings.md](native-settings.md)).
+     ```toml
+     # <codex home>/sabio-astra.config.toml
+     model = "gpt-6.2-astra"
+     model_provider = "openai"
+     [agents]
+     default_subagent_model = "gpt-6.1-terra"
+     ```
+
+   - SabioClaude: in the Claude owner profile,
+     `{"topicId": "<session id>", "model": "claude-fable-5-2", "effort": "medium", "subagentModel": "sonnet"}`.
 3. Enroll the topics (they already are when created through the creation
-   journal) and add their limits to the same `[interaction]` profile:
+   journal) and mark them as arbiters in the same `[interaction]` profile:
 
    ```toml
-   [[interaction.targets]]
-   name = "SabioGPT"
-   topic_id = 4101
-
-   [[interaction.targets]]
-   name = "SabioClaude"
-   topic_id = 4102
-   harness = "claude"
-
    [[interaction.arbiter_topics]]
    topic_id = 4101
-   daily_requests_per_caller = 3
-   weekly_requests_per_caller = 10
-   max_request_tokens = 1500
-   max_answer_tokens = 2500
+   max_turn_minutes = 45
 
    [[interaction.arbiter_topics]]
    topic_id = 4102
-   daily_requests_per_caller = 3
-   weekly_requests_per_caller = 10
-   max_request_tokens = 1500
-   max_answer_tokens = 2500
+   max_turn_minutes = 45
    ```
 
-   Limits are validated at startup: daily 1–1000, weekly between daily and
-   7000, token caps 1–4000, distinct topics and never the integrating entry.
-   Unknown fields are refused.
+   Limits are validated at startup: `max_turn_minutes` 1–240, daily 1–1000,
+   weekly between daily and 7000, token caps 1–4000, distinct topics and never
+   the integrating entry. Unknown fields are refused.
 4. Restart the listener at a compatible maintenance window. The settings are
    read at startup.
 
-The numbers above are examples. Choose the actual quotas with the owner.
+## Provider exhaustion
+
+A consultation of a Codex arbiter while Codex is known exhausted (a recorded
+usage limit or a current window at 100%) is not admitted: the caller receives
+`arbiter_unavailable` with `resets_at`, and nothing is sent. The caller can
+consult another arbiter or ask again after the reset. A human message typed in
+the arbiter topic itself follows the ordinary
+[provider fallback](provider-fallback.md): it answers through Claude, and the
+human hears the switch once.
 
 ## Qualification boundary
 
 Store and app fixtures cover each rule with SQLite transactions and synthetic
-results (zero inference). They do not establish live Telegram delivery, the
-portable Claude adapter's visible report or the model selection of a deployed
-topic. Verify those through the receiving Gateway after deployment.
+results (zero inference); the Claude worker fixture covers the subagent model.
+They do not establish live Telegram delivery, the portable Claude adapter's
+visible report or the model selection of a deployed topic. Verify those
+through the receiving Gateway after deployment.
