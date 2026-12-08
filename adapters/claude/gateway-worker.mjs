@@ -63,6 +63,18 @@ function validSkillContinuity(value) {
       && typeof hash === 'string' && SCOPE_HASH.test(hash));
 }
 
+// Earlier DMK server commands (for example the previous runtime release path).
+// Sessions recorded under one of them resume; the current command serves them.
+function validDmkResumeCommands(value) {
+  const commands = value.dmkResumeCommands;
+  const current = JSON.stringify(value.sharedDmk?.command);
+  return Array.isArray(commands) && commands.length >= 1 && commands.length <= 4
+    && new Set(commands.map(command => JSON.stringify(command))).size === commands.length
+    && commands.every(command => Array.isArray(command) && command.length >= 2 && command.length <= 8
+      && command.every(arg => typeof arg === 'string' && arg.length > 0 && arg.length <= 4096)
+      && isAbsolute(command[0]) && JSON.stringify(command) !== current);
+}
+
 function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, controller, sessionInstructions, messaging) {
   const selector = profile.sharedDmk;
   return createHash('sha256')
@@ -133,6 +145,7 @@ async function ownerProfile(path) {
   const displayName = Object.hasOwn(value ?? {}, 'displayName') ? ['displayName'] : [];
   const guidance = Object.hasOwn(value ?? {}, 'bodyGuidanceFile') ? ['bodyGuidanceFile'] : [];
   const memory = Object.hasOwn(value ?? {}, 'sharedDmk') ? ['sharedDmk'] : [];
+  const memoryAnchor = Object.hasOwn(value ?? {}, 'dmkResumeCommands') ? ['dmkResumeCommands'] : [];
   const skills = Object.hasOwn(value ?? {}, 'sharedSkillsDirectory') ? ['sharedSkillsDirectory'] : [];
   const skillAnchor = Object.hasOwn(value ?? {}, 'skillResumeAnchor') ? ['skillResumeAnchor'] : [];
   const skillContinuity = Object.hasOwn(value ?? {}, 'skillContinuity') ? ['skillContinuity'] : [];
@@ -144,7 +157,7 @@ async function ownerProfile(path) {
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
   const consoleDefault = Object.hasOwn(value ?? {}, 'consoleDefault') ? ['consoleDefault'] : [];
   if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool, ...consoleDefault,
-      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
+      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...memoryAnchor, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
       || (pool.length && (!subscription || typeof value.accountPoolFile !== 'string'
@@ -159,6 +172,7 @@ async function ownerProfile(path) {
         || new Set(value.skillResumeAnchor).size !== value.skillResumeAnchor.length
         || !value.skillResumeAnchor.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
       || (skillContinuity.length > 0 && (!skills.length || !validSkillContinuity(value.skillContinuity)))
+      || (memoryAnchor.length > 0 && (!memory.length || !validDmkResumeCommands(value)))
       || (messaging.length > 0 && !(typeof value.matrixMessaging === 'string'
         ? isAbsolute(value.matrixMessaging)
         : closed(value.matrixMessaging, ['connection', 'objectToolSchemas'])
@@ -1255,7 +1269,7 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
+    const forSkills = (revision, chat, selected = profile) => turnScope(selected, binding ?? '', revision,
       foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
     let selectedSkillRevision, continuityScope, activeScope, resumeScopes;
     const selectScopes = () => {
@@ -1266,11 +1280,22 @@ async function main() {
       // Topics started before an owner selected the compatible layout may be
       // indexed by its exact inventory digest. Keep the original scope for
       // those sessions. All other scope coordinates are still recomputed.
+      const revisions = new Set([selectedSkillRevision]);
       if (compatibleSkillLayout(profile.skillContinuity, skills)) {
         for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
           if (!revision) continue;
+          revisions.add(revision);
           resumeScopes.add(forSkills(revision));
           if (messaging) resumeScopes.add(forSkills(revision, messaging));
+        }
+      }
+      // A DMK runtime upgrade changes only its server command; the owner lists
+      // the earlier commands so the sessions recorded under them keep history.
+      for (const command of profile.sharedDmk ? profile.dmkResumeCommands ?? [] : []) {
+        const earlier = { ...profile, sharedDmk: { ...profile.sharedDmk, command } };
+        for (const revision of revisions) {
+          resumeScopes.add(forSkills(revision, undefined, earlier));
+          if (messaging) resumeScopes.add(forSkills(revision, messaging, earlier));
         }
       }
     };
@@ -1397,8 +1422,13 @@ async function main() {
     const continuedAccount = account?.previousScope === first.resume?.scope && account?.previousScope !== undefined;
     const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
     if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
+      // The slot is usable but the retained scope matches none this profile
+      // can resume (for example an owner changed a scope input). Waiting for
+      // capacity would never help: report the session itself as unavailable,
+      // so Gateway shows that honestly instead of holding the input forever.
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
-        outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
+        outcome: { phase: 'not_submitted', reason: handoff ? 'claude_pinned_subscription_scope_unavailable'
+          : 'claude_resume_session_missing', ...(handoff ? {} : { resumeUnavailable: first.resume }) },
       }, stop.signal);
       return;
     }
