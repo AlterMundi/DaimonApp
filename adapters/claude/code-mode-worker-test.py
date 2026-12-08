@@ -1894,7 +1894,9 @@ class ConsoleStandingIdentityReadback(unittest.TestCase):
         self.assertFalse(console.standing_identity_stale(None, first, binary))
         self.assertFalse(console.standing_identity_stale(old_first, {}, binary))
 
-    def run_resident(self, launched_identity, working=False):
+    IDLE = "────────────────\n❯ \n────────────────\n  ? for shortcuts\n"
+
+    def run_resident(self, launched_identity, working=False, **fixture):
         harness = r"""import importlib.util, json, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1904,8 +1906,11 @@ spec = importlib.util.spec_from_file_location("console", sys.argv[1])
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 state, config, workspace = map(Path, sys.argv[2:5])
-native, launched_identity, working = sys.argv[5], sys.argv[6], sys.argv[7] == "1"
+native, launched_identity = sys.argv[5], sys.argv[6]
+fixture = json.loads(sys.argv[7])
+working = fixture.get("working", False)
 binary = "/nonexistent/claude"
+worker.active_subagents = lambda *_: fixture.get("subagents", 0)
 worker.cmw.account_verified = lambda *_: True
 worker.trust_workspace = lambda *_: None
 events = []
@@ -1931,8 +1936,9 @@ def readback():
     return worker.system_options_in(worker.system_prompt_options(
         dict(standingIdentity=launched_identity, standingIdentityFirst=True), binary))
 console = SimpleNamespace(state=state, owned_server=lambda: True,
-                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          running_session=lambda: native, screen=lambda: fixture["screen"], paste=paste,
                           server_alive=lambda: True, working=lambda: working,
+                          attached_clients=lambda: fixture.get("clients", 0),
                           stop=lambda: events.append(["stop"]),
                           start=lambda command, workspace, env: events.append(["start", workspace]),
                           ready=lambda **_: True, launched_system_options=readback,
@@ -1957,7 +1963,8 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
             coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
             child = subprocess.Popen(
                 ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(workspace),
-                 native, launched_identity, "1" if working else "0"],
+                 native, launched_identity,
+                 json.dumps(dict({"screen": self.IDLE, "working": working}, **fixture))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             with child:
@@ -1975,6 +1982,7 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
                 finally:
                     if child.poll() is None:
                         child.kill()
+            self.due_marker = (state / "identity-restart-due").exists()
             return native, str(workspace), json.loads((state / "events.json").read_text())
 
     def test_idle_console_with_a_previous_identity_restarts_on_the_same_transcript(self):
@@ -1986,8 +1994,41 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
         self.assertEqual(events, [["readback"]])
 
     def test_busy_console_is_not_restarted_for_its_identity(self):
-        _, _, events = self.run_resident("Previous identity.\n", working=True)
-        self.assertEqual(events, [])
+        _, _, events = self.run_resident(
+            "Previous identity.\n", working=True,
+            screen="────────────────\n❯ \n────────────────\n  esc to interrupt\n")
+        self.assertEqual(events, [["readback"]])
+
+    def assert_restart_stays_due(self, **fixture):
+        _, _, events = self.run_resident("Previous identity.\n", **fixture)
+        # Read back, found busy, not stopped: the next idle turn restarts it.
+        self.assertEqual(events, [["readback"]])
+        self.assertTrue(self.due_marker)
+
+    def test_console_with_background_subagents_is_not_restarted(self):
+        self.assert_restart_stays_due(subagents=1)
+
+    def test_console_with_background_shell_in_footer_is_not_restarted(self):
+        self.assert_restart_stays_due(screen="────────────────\n❯ \n────────────────\n  1 shell · ↓ to view\n")
+
+    def test_unreadable_screen_counts_as_busy(self):
+        self.assert_restart_stays_due(screen="")
+
+    def test_console_with_a_human_draft_is_not_restarted(self):
+        self.assert_restart_stays_due(screen="────────────────\n❯ half-typed thought\n────────────────\n  ? for shortcuts\n")
+
+    def test_console_with_an_attached_tmux_client_is_not_restarted(self):
+        self.assert_restart_stays_due(clients=1)
+        self.assert_restart_stays_due(clients=None)
+
+    def test_restart_idle_requires_every_quiet_signal(self):
+        worker = load_console()
+        worker.active_subagents = lambda *_: 0
+        idle = SimpleNamespace(screen=lambda: self.IDLE, attached_clients=lambda: 0)
+        self.assertTrue(worker.restart_idle(idle, {}, "n"))
+        self.assertFalse(worker.restart_idle(SimpleNamespace(screen=lambda: self.IDLE), {}, "n"))
+        worker.active_subagents = lambda *_: 2
+        self.assertFalse(worker.restart_idle(idle, {}, "n"))
 
 
 class ConsoleQuota(unittest.TestCase):

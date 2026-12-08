@@ -107,8 +107,11 @@ def verify(binary):
         select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]",
                f'conversation_style_file="{own}"')
         report = run()
-        assert report["equal"] and all(row["conversation_style"] == "override"
-                                       for row in report["served"].values()), report
+        assert report["equal"] is True and all(row["conversation_style"] == "override"
+                                               for row in report["served"].values()), report
+        assert run(style_override="Own style.\n")["equal"] is True
+        report = run(style_override="Another style.\n")
+        assert report["equal"] is False and not any(row["equal"] for row in report["served"].values()), report
         select("claude_topics=[7]", "antigravity_topics=[7]", "muse_all_topics=true", "codex_topics=[7]")
 
         cli = subprocess.run([sys.executable, "-B", str(Path(parity.__file__)), "--gateway", str(gateway),
@@ -149,9 +152,50 @@ def verify(binary):
         assert cli.returncode == 1, cli.stdout + cli.stderr
 
 
+def verify_reported_digests():
+    """Without a built binary: a reply with a style digest that does not match
+    the served bytes fails, and a binary that does not report the identity
+    digest is "unknown", not equal."""
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        repo = root / "identity"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.email", "fixture@example.invalid")
+        git(repo, "config", "user.name", "Fixture")
+        (repo / "identity").mkdir()
+        (repo / "identity" / "standing-identity.md").write_text(TEXT, encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "Standing identity")
+        own = "Own style.\n"
+        text = parity.compose(TEXT, own)
+        reply = root / "reply.json"
+        gateway = root / "gateway"
+        gateway.write_text(f"#!/bin/sh\nexec cat {reply}\n")
+        gateway.chmod(0o700)
+
+        def run(**preview):
+            body = dict(text=text, position="fixture", revision_sha256=parity.sha256(text),
+                        identity_sha256=parity.sha256(TEXT),
+                        conversation_style={"source": "override", "sha256": parity.sha256(own)})
+            body.update(preview)
+            reply.write_text(json.dumps({k: v for k, v in body.items() if v is not None}))
+            return parity.check(str(gateway), "unused", "7", ("claude",), str(repo), "main",
+                                "identity/standing-identity.md")
+
+        assert run()["equal"] is True
+        report = run(conversation_style={"source": "override", "sha256": parity.sha256("Other.\n")})
+        assert report["equal"] is False, report
+        report = run(identity_sha256=None)
+        assert report["equal"] == "unknown" and report["served"]["claude"]["equal"] == "unknown", report
+        report = run(identity_sha256=parity.sha256("Other.\n"))
+        assert report["equal"] is False, report
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("Usage: standing_identity_parity_io.py BUILT_TELECODEX")
     os.umask(0o022)
+    verify_reported_digests()
     verify(sys.argv[1])
     print("standing identity parity: ok")
