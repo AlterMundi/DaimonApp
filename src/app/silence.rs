@@ -250,7 +250,7 @@ pub(super) fn steer_receipts(
             continue;
         };
         let text = steered_text(&routing::label(shared, key), work, es);
-        routing::notice(shared.clone(), instruction.origin, text);
+        routing::notice_original(shared.clone(), instruction.origin, text);
     }
 }
 
@@ -348,7 +348,7 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         let Some(instruction) = store.interaction_instruction(&original.id, human)? else {
             continue;
         };
-        routing::notice(app.shared.clone(), instruction.origin, text);
+        routing::notice_original(app.shared.clone(), instruction.origin, text);
         shown += 1;
     }
     if let Some(path) = settings.projection.as_deref() {
