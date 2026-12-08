@@ -10,14 +10,17 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub const SUMMARY_SCHEMA: &str = "daimon.pool-call.summary/v1";
 pub const MODELS: [&str; 2] = ["claude-sonnet-5-5", "claude-haiku-5-5"];
 const MAX_ENTRIES: usize = 240;
+/// The service's line limit, newline included.
 const MAX_REQUEST: usize = 512 * 1024;
+/// The service's title bound, in characters.
+const MAX_TITLE_CHARS: usize = 400;
 const MAX_RESPONSE: u64 = 256 * 1024;
 /// Same byte bound as the observer card commit.
 const MAX_SUMMARY_BYTES: usize = 16_000;
 const MAX_SUPPORTS: usize = 6;
 /// The service waits at most 30 s for its call lock, then at most two 150 s
 /// attempts (the second only after a definite refusal before any work).
-pub const TIMEOUT: Duration = Duration::from_secs(345);
+pub const TIMEOUT: Duration = Duration::from_secs(360);
 
 pub const TIMED_OUT: &str = "pool summary timed out; outcome uncertain";
 pub const FAILED: &str = "pool summary failed; outcome uncertain";
@@ -72,10 +75,11 @@ pub async fn summarize(
     context: &[String],
 ) -> Result<(String, Vec<usize>)> {
     context.len().checked_sub(1).context("empty source")?;
+    let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
     let request = json!({"schema": SUMMARY_SCHEMA, "model": model, "instructions": instructions,
         "title": title, "entries": context});
     let mut line = serde_json::to_vec(&request)?;
-    if context.len() > MAX_ENTRIES || line.len() > MAX_REQUEST {
+    if context.len() > MAX_ENTRIES || line.len() + 1 > MAX_REQUEST {
         return Err(Rejected { code: "oversize" }.into());
     }
     line.push(b'\n');
@@ -242,6 +246,24 @@ mod tests {
         let long = "ñ".repeat(9_000); // 9 000 chars, 18 000 bytes
         let reply = json!({"state": "complete", "summary": long, "recent_indices": []}).to_string();
         assert_eq!(parse(&reply, 2).unwrap_err().to_string(), MALFORMED);
+    }
+
+    #[tokio::test]
+    async fn long_titles_are_truncated_to_the_service_bound() {
+        let (_dir, path, task) =
+            serve_once("{\"state\":\"complete\",\"summary\":\"x\",\"recent_indices\":[]}\n").await;
+        let title = "ñ".repeat(500);
+        summarize(&path, "claude-sonnet-5-5", "p", &title, &entries(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            task.await.unwrap()["title"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
     }
 
     #[tokio::test]

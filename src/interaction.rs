@@ -246,8 +246,7 @@ pub struct SummarizerConfig {
     /// The caller's own pool-call socket.
     pub socket: std::path::PathBuf,
     pub model: String,
-    /// Observer cards use this summarizer.
-    #[serde(default)]
+    /// Observer cards use this summarizer; required so the choice is explicit.
     pub observer: bool,
 }
 
@@ -2061,18 +2060,25 @@ mod tests {
         off.observer = false;
         off.validate(true).unwrap();
         for raw in [
-            "provider=\"openai\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"",
-            "provider=\"claude-pool\"\nsocket=\"relative.sock\"\nmodel=\"claude-sonnet-5-5\"",
-            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"gpt-6.2-sol\"",
+            "provider=\"openai\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+            "provider=\"claude-pool\"\nsocket=\"relative.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"gpt-6.2-sol\"\nobserver=true",
         ] {
             let cfg: SummarizerConfig = toml::from_str(raw).unwrap();
             assert!(cfg.validate(false).is_err());
         }
         assert!(
             toml::from_str::<SummarizerConfig>(
-                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\"\nfallback=\"codex\""
+                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true\nfallback=\"codex\""
             )
             .is_err()
+        );
+        assert!(
+            toml::from_str::<SummarizerConfig>(
+                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\""
+            )
+            .is_err(),
+            "observer must be stated explicitly"
         );
     }
 

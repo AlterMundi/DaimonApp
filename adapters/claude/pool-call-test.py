@@ -256,7 +256,10 @@ class PoolCallTest(unittest.TestCase):
 
 
 
-class SummaryCallTest(PoolCallTest):
+class SummaryCallTest(unittest.TestCase):
+    setUp = PoolCallTest.setUp
+    tearDown = PoolCallTest.tearDown
+
     def test_summary_call_returns_bounded_supports_on_the_requested_model(self):
         result = caller.call(self.pool, summary_request(), work=self.work)
         self.assertEqual(result["state"], "complete")
@@ -333,6 +336,12 @@ class SummaryCallTest(PoolCallTest):
             self.assertEqual(served["state"], "complete")
         finally:
             caller.SUMMARY_LOCK_WAIT = original
+
+    def test_duplicate_supports_are_deduplicated_and_non_string_models_rejected(self):
+        self.assertEqual(caller.summary(3, {"summary": "x", "recent_indices": [2, 0, 2]})[1], [0, 2])
+        for value in (dict(summary_request(), model=["claude-sonnet-5-5"]), dict(request("memory_0"), model=["x"])):
+            with self.assertRaises(caller.Rejected):
+                caller.validate(value)
 
     def test_caller_schema_lists_are_validated(self):
         base = {"pool": "/p", "state": "/s"}

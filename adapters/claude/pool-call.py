@@ -96,7 +96,7 @@ def validate(request):
 def validate_summary(request):
     entries = request.get("entries")
     if (set(request) != {"schema", "model", "instructions", "title", "entries"}
-            or request["model"] not in SUMMARY_MODELS
+            or not isinstance(request["model"], str) or request["model"] not in SUMMARY_MODELS
             or not isinstance(request["instructions"], str)
             or not 1 <= len(request["instructions"]) <= MAX_SUMMARY_INSTRUCTIONS
             or not isinstance(request["title"], str) or len(request["title"]) > MAX_TITLE
@@ -108,7 +108,7 @@ def validate_summary(request):
 
 def validate_predicates(request):
     if (not isinstance(request, dict) or set(request) != {"schema", "model", "data", "questions"}
-            or request["schema"] != SCHEMA or request["model"] not in MODELS
+            or request["schema"] != SCHEMA or not isinstance(request["model"], str) or request["model"] not in MODELS
             or not isinstance(request["data"], dict) or not isinstance(request["questions"], list)
             or not 1 <= len(request["questions"]) <= MAX_QUESTIONS):
         raise Rejected("invalid_request")
@@ -147,9 +147,9 @@ def summary(count, structured):
     if not isinstance(text, str) or not text.strip() or len(text.encode()) > MAX_SUMMARY_BYTES:
         raise ValueError("summary empty or over bound")
     if (not isinstance(indices, list) or len(indices) > MAX_SUPPORTS
-            or any(type(i) is not int or not 0 <= i < count for i in indices) or len(set(indices)) != len(indices)):
+            or any(type(i) is not int or not 0 <= i < count for i in indices)):
         raise ValueError("support positions outside source")
-    return text, indices
+    return text, sorted(set(indices))
 
 
 def output_schema(names):
