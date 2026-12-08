@@ -115,11 +115,28 @@ async function runConsole(profilePath, first, input) {
   process.exitCode = code ?? 1;
 }
 
+// A seat-proxied body holds no seat credential: its Claude Code reaches the
+// shared pool's seat proxy through a private socket with a placeholder bearer,
+// and keeps its transcripts in its own configuration directory.
+const SEAT_PROXY_PLACEHOLDER = 'seat-proxy-placeholder-not-a-credential';
+const SUBSCRIPTION_TYPES = ['pro', 'max', 'team', 'enterprise'];
+
+function validSeatProxy(value) {
+  return closed(value, ['socket', 'subscriptionType']) && typeof value.socket === 'string'
+    && isAbsolute(value.socket) && !value.socket.includes('\0') && SUBSCRIPTION_TYPES.includes(value.subscriptionType);
+}
+
+function subscribed(profile) {
+  return !!(profile?.subscriptionEmail || profile?.seatProxy);
+}
+
 async function ownerProfile(path) {
   const value = JSON.parse(await privateBytes(path, 16 * 1024));
+  const proxied = Object.hasOwn(value ?? {}, 'seatProxy');
   const subscription = Object.hasOwn(value ?? {}, 'subscriptionEmail');
-  const authFields = subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
-  const paths = subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
+  const authFields = proxied ? ['seatProxy', 'configurationDirectory']
+    : subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
+  const paths = proxied ? [value?.configurationDirectory] : subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
   const pool = Object.hasOwn(value ?? {}, 'accountPoolFile') ? ['accountPoolFile'] : [];
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
@@ -147,6 +164,7 @@ async function ownerProfile(path) {
       'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
+      || (proxied && (subscription || pool.length || !validSeatProxy(value.seatProxy)))
       || (pool.length && (!subscription || typeof value.accountPoolFile !== 'string'
         || !isAbsolute(value.accountPoolFile)))
       || ![value.sdk, value.binary, value.cwd, value.home, ...paths]
@@ -462,7 +480,14 @@ async function providerEnvironment(profile, signal) {
   const env = {
     PATH: '/usr/bin:/bin', HOME: profile.home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
-  if (profile.apiKeyFile) {
+  if (profile.seatProxy) {
+    Object.assign(env, {
+      CLAUDE_CONFIG_DIR: profile.configurationDirectory,
+      ANTHROPIC_UNIX_SOCKET: profile.seatProxy.socket, ANTHROPIC_BASE_URL: 'http://localhost',
+      CLAUDE_CODE_OAUTH_TOKEN: SEAT_PROXY_PLACEHOLDER,
+      CLAUDE_CODE_SUBSCRIPTION_TYPE: profile.seatProxy.subscriptionType,
+    });
+  } else if (profile.apiKeyFile) {
     const key = (await privateBytes(profile.apiKeyFile, 4096)).toString('utf8').trim();
     if (!/^[!-~]+$/.test(key)) throw new Error('Invalid provider credential');
     env.ANTHROPIC_API_KEY = key;
@@ -474,7 +499,9 @@ async function providerEnvironment(profile, signal) {
     cwd: profile.cwd, env, signal, timeout: 5000, maxBuffer: 8192,
   });
   const auth = JSON.parse(stdout);
-  const selected = profile.subscriptionEmail
+  const selected = profile.seatProxy
+    ? auth.authMethod === 'oauth_token' && auth.apiKeySource == null
+    : profile.subscriptionEmail
     ? auth.authMethod === 'claude.ai' && auth.email === profile.subscriptionEmail && auth.apiKeySource == null
     : auth.authMethod === 'api_key' && auth.apiKeySource === 'ANTHROPIC_API_KEY';
   if (auth.loggedIn !== true || auth.apiProvider !== 'firstParty' || !selected) {
@@ -606,6 +633,8 @@ async function observeFailover(owner, native) {
 }
 
 async function observeUsage(profile) {
+  // A proxied body's usage is recorded centrally by the seat proxy.
+  if (profile.seatProxy) return {};
   const deadline = AbortSignal.timeout(10000);
   const env = await providerEnvironment(profile, deadline);
   // The SDK suppresses account-limit retrieval under this option. The
@@ -1099,7 +1128,7 @@ async function main() {
       || (handoffAcknowledgement && (!routedHostAccess
         || nativeGoalCommand || progressOffered || attachments !== undefined
         || outputDirectory !== undefined))
-      || (subscriptionRequired && !profile.subscriptionEmail)
+      || (subscriptionRequired && !subscribed(profile))
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
@@ -1219,7 +1248,7 @@ async function main() {
       env = await providerEnvironment(profile, stop.signal);
     } catch {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
-        outcome: { phase: 'not_submitted', reason: profile.subscriptionEmail
+        outcome: { phase: 'not_submitted', reason: subscribed(profile)
           ? 'claude_subscription_auth_unverified' : 'claude_api_auth_unverified' },
       }, stop.signal);
       return;
@@ -1241,7 +1270,7 @@ async function main() {
       // The API-key path needs subprocess credential isolation. The paired
       // subscription environment contains no provider credential variables.
       // On Linux the scrub option also confines Bash in a user namespace.
-      if (!profile.subscriptionEmail) env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+      if (!subscribed(profile)) env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
       if (profile.hostToolDirectory) env.PATH += `:${profile.hostToolDirectory}`;
     };
     hostEnvironment();
@@ -1407,7 +1436,7 @@ async function main() {
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
-      if (subscriptionRequired && !current.subscriptionEmail) return false;
+      if (subscriptionRequired && !subscribed(current)) return false;
       if (current.accountPoolFile !== profile.accountPoolFile) return false;
       if (account) {
         const latest = await subscriptionPool(current, 'select', { ...poolSelection, allowHandoff: false }, stop.signal);
@@ -1571,7 +1600,7 @@ async function main() {
         recoveredHistory = historySeed;
       }
     }
-    const nativeCatalog = fullAccess && !!profile.subscriptionEmail && profile.hostTools === undefined;
+    const nativeCatalog = fullAccess && subscribed(profile) && profile.hostTools === undefined;
     const turnCwd = legacy ? profileCwd : profile.cwd;
     // Background agents exist only with the native tool catalog, whose
     // claude_code preset also provides SendMessage to resume them by ID.

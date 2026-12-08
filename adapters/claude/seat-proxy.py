@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Seat proxy: one Claude account pool for bodies outside the pool host.
+
+A daimon body runs Claude Code in its own machine (workspace, tools, MCP
+servers and transcripts stay there) but holds no seat credential. Its Claude
+Code sends API requests to this proxy with a placeholder bearer. For each
+request the proxy asks the broker (account-pool.py `lease`) for the slot
+serving that body's native session, reads that slot's current access token in
+place on the pool host, replaces the bearer and forwards the request to the
+Anthropic API. The response streams back unchanged.
+
+- Identity: each configured body has its own listener, which is its identity:
+  a unix socket, or a vsock port whose peer context ID must be the body's VM.
+- Round robin and failover come from the broker: a session stays on its slot
+  while it is usable; a 429 or 401 from the provider (the request was refused
+  before any work) records the refusal for the slot and the same request is
+  sent once more on the next slot. A session moves only between requests.
+- Usage: the provider's unified rate-limit headers are recorded for the slot in
+  the broker's usage table, so every body's use counts in one ranking.
+- A slot whose token expires within ten minutes is skipped for new requests;
+  its own Claude Code refreshes it. The proxy never refreshes a token itself,
+  so it never races a slot's own refresh.
+- Inference only: POST /v1/messages and /v1/messages/count_tokens. Every
+  other endpoint is refused, so no body can reach account state (files,
+  remote sessions, connectors) that other bodies on the same seat created.
+- Never logged: credentials, request or response bodies. Logged: body, slot,
+  method, path, status and whether the request was retried.
+
+  seat-proxy.py serve CONFIG
+  seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
+
+`bridge` runs inside a VM guest: Claude Code there uses
+ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
+
+CONFIG (private, 0600):
+  {"pool": "<pool file>", "state": "<private dir>",
+   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>",
+                         "dailyRequests": N}},
+   "perSlot": 4}
+"""
+from contextlib import closing
+from datetime import datetime, timezone
+import argparse
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import socketserver
+import sqlite3
+import ssl
+import sys
+import threading
+import time
+
+pooler_spec = importlib.util.spec_from_file_location("account_pool", Path(__file__).with_name("account-pool.py"))
+pooler = importlib.util.module_from_spec(pooler_spec)
+pooler_spec.loader.exec_module(pooler)
+
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}")
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+       "transfer-encoding", "upgrade", "host", "authorization", "x-api-key", "content-length",
+       "accept-encoding"}
+WINDOW_PREFIX = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
+EXPIRY_MARGIN = 600
+# Only model inference crosses the proxy. A seat's credential has account
+# scopes too (files, remote sessions, connectors); those endpoints would mix
+# the data of every body sharing the seat, so they are refused here.
+ALLOWED = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
+MAX_BODY = 64 * 1024 * 1024
+UPSTREAM = {"host": "api.anthropic.com", "port": 443, "tls": True}
+
+
+def private_state(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("seat proxy state must be private")
+    return path
+
+
+def load_config(path):
+    config = json.loads(pooler.private_file(path, limit=65536))
+    bodies = config.get("bodies") if isinstance(config, dict) else None
+    if (not isinstance(config, dict) or not {"pool", "state", "bodies"} <= set(config)
+            or not set(config) <= {"pool", "state", "bodies", "perSlot", "upstream"}
+            or not isinstance(bodies, dict) or not 1 <= len(bodies) <= 32):
+        raise ValueError("invalid seat proxy configuration")
+    per_slot = config.get("perSlot", 4)
+    if type(per_slot) is not int or not 1 <= per_slot <= 32:
+        raise ValueError("invalid seat proxy configuration")
+    listeners = set()
+    for name, body in bodies.items():
+        if (not NAME.fullmatch(name) or not isinstance(body, dict)
+                or set(body) not in ({"socket", "dailyRequests"}, {"vsock", "dailyRequests"})
+                or type(body["dailyRequests"]) is not int or not 1 <= body["dailyRequests"] <= 1_000_000):
+            raise ValueError("invalid seat proxy body")
+        if "socket" in body:
+            listener = body["socket"]
+            valid = isinstance(listener, str) and Path(listener).is_absolute()
+        else:
+            vsock = body["vsock"]
+            valid = (isinstance(vsock, dict) and set(vsock) == {"cid", "port"}
+                     and type(vsock["cid"]) is int and 3 <= vsock["cid"] < 2 ** 32 - 1
+                     and type(vsock["port"]) is int and 1024 <= vsock["port"] < 2 ** 32 - 1)
+            listener = ("vsock", vsock.get("port")) if valid else None
+        if not valid or listener in listeners:
+            raise ValueError("invalid seat proxy body")
+        listeners.add(listener)
+    return config
+
+
+class Allowance:
+    """Requests per body and UTC day."""
+
+    def __init__(self, state):
+        self.path = Path(state) / "seat-proxy.sqlite3"
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS requests(body TEXT, day TEXT, count INTEGER,"
+                       " PRIMARY KEY(body, day))")
+            db.commit()
+        os.chmod(self.path, 0o600)
+
+    def admit(self, body, cap, at=None):
+        day = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc).strftime("%Y-%m-%d")
+        with closing(sqlite3.connect(self.path, timeout=10, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT count FROM requests WHERE body=? AND day=?", (body, day)).fetchone()
+            if row and row[0] >= cap:
+                db.execute("ROLLBACK")
+                return False
+            db.execute("INSERT INTO requests VALUES(?,?,1) ON CONFLICT(body, day) DO UPDATE SET count=count+1",
+                       (body, day))
+            db.execute("COMMIT")
+            return True
+
+
+def slot_token(directory, now=None):
+    """The slot's current access token, or None when it expires within the margin. Never logged."""
+    now = time.time() if now is None else now
+    data = json.loads(pooler.private_file(Path(directory) / ".credentials.json", limit=65536))
+    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
+    if not isinstance(oauth, dict) or not isinstance(oauth.get("accessToken"), str):
+        return None
+    expires = oauth.get("expiresAt")
+    if type(expires) is int and expires / 1000 - now < EXPIRY_MARGIN:
+        return None
+    return oauth["accessToken"]
+
+
+def observations(headers):
+    """Unified rate-limit headers as broker observations (window, status, utilization, resetsAt)."""
+    found = {}
+    for key, value in headers:
+        match = re.fullmatch(r"anthropic-ratelimit-unified-([a-z0-9_]+)-(status|utilization|reset)", key.lower())
+        if not match or match.group(1) not in WINDOW_PREFIX:
+            continue
+        entry = found.setdefault(WINDOW_PREFIX[match.group(1)], {"window": WINDOW_PREFIX[match.group(1)]})
+        if match.group(2) == "status":
+            entry["status"] = value
+        elif match.group(2) == "utilization":
+            try:
+                entry["utilization"] = float(value)
+            except ValueError:
+                pass
+        else:
+            try:
+                entry["resetsAt"] = int(value)
+            except ValueError:
+                pass
+    return [entry for entry in found.values() if "status" in entry]
+
+
+def refusal_reset(headers):
+    for key, value in headers:
+        if key.lower() in ("anthropic-ratelimit-unified-reset", "retry-after"):
+            try:
+                number = int(value)
+            except ValueError:
+                continue
+            return number if number > 10 ** 9 else int(time.time()) + number
+    return None
+
+
+def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def refuse(self, status, code, resets=None):
+            kind = "rate_limit_error" if status == 429 else "seat_proxy"
+            payload = json.dumps({"type": "error", "error": {"type": kind, "message": code}}).encode()
+            self.send_response(status)
+            if status == 429:
+                self.send_header("anthropic-ratelimit-unified-status", "rejected")
+                if resets:
+                    self.send_header("anthropic-ratelimit-unified-reset", str(resets))
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def forward(self):
+            if (self.command, self.path.split("?")[0]) not in ALLOWED:
+                log({"body": body_name, "method": self.command, "path": "refused", "status": 403})
+                return self.refuse(403, "seat_proxy_inference_only")
+            length = int(self.headers.get("content-length") or 0)
+            if length > MAX_BODY:
+                return self.refuse(413, "request_too_large")
+            payload = self.rfile.read(length) if length else None
+            if not allowance.admit(body_name, cap):
+                return self.refuse(429, "daily_request_cap")
+            session = self.headers.get("x-claude-code-session-id") or "none"
+            if not SESSION.fullmatch(session):
+                session = "none"
+            key = body_name + ":" + session
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            headers["Accept-Encoding"] = "identity"
+            tried = []
+            pool = pooler.load_pool(pool_path)
+            while True:
+                lease = pooler.lease(pool, key=key, exclude=tried, per_slot=per_slot)
+                if "slot" not in lease:
+                    return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
+                token = slot_token(lease["configurationDirectory"])
+                if token is None:
+                    tried.append(lease["slot"])
+                    continue
+                headers["Authorization"] = "Bearer " + token
+                connection = (http.client.HTTPSConnection(upstream["host"], upstream["port"], timeout=900,
+                                                          context=ssl.create_default_context())
+                              if upstream["tls"] else
+                              http.client.HTTPConnection(upstream["host"], upstream["port"], timeout=900))
+                try:
+                    connection.request(self.command, self.path, body=payload, headers=headers)
+                    response = connection.getresponse()
+                    received = response.getheaders()
+                    observed = observations(received)
+                    if observed:
+                        pooler.record_usage(pool, None, observed, directory=lease["configurationDirectory"])
+                    refused = response.status in (401, 429)
+                    log({"body": body_name, "slot": lease["slot"], "method": self.command,
+                         "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
+                         "moved": lease.get("moved", False)})
+                    if refused and len(tried) + 1 < len(pool["accounts"]):
+                        response.read()
+                        if response.status == 429:
+                            reset = refusal_reset(received)
+                            if reset:
+                                pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
+                                                                  "resetsAt": reset}],
+                                                    directory=lease["configurationDirectory"])
+                        tried.append(lease["slot"])
+                        continue
+                    self.send_response(response.status)
+                    for name, value in received:
+                        if name.lower() not in HOP:
+                            self.send_header(name, value)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    while True:
+                        chunk = response.read1(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                finally:
+                    connection.close()
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+    return Handler
+
+
+class VsockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """One vsock port for one VM body; any other context ID is refused before reading."""
+
+    address_family = getattr(socket, "AF_VSOCK", None)
+    daemon_threads = True
+
+    def __init__(self, port, cid, handler):
+        self.expected_cid = cid
+        socketserver.TCPServer.__init__(self, (socket.VMADDR_CID_ANY, port), handler)
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+
+    def verify_request(self, request, client_address):
+        return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
+
+
+class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def get_request(self):
+        request, _ = super().get_request()
+        return request, ("unix", 0)
+
+
+def serve(config_path, ready=None):
+    config = load_config(config_path)
+    state = private_state(config["state"])
+    allowance = Allowance(state)
+    upstream = config.get("upstream", UPSTREAM)
+    lock = threading.Lock()
+
+    def log(entry):
+        line = json.dumps({"at": int(time.time()), **entry}, separators=(",", ":"))
+        with lock:
+            print(line, flush=True)
+
+    servers = []
+    for name, body in config["bodies"].items():
+        handler = make_handler(name, body["dailyRequests"], config["pool"], allowance,
+                               config.get("perSlot", 4), upstream, log)
+        if "vsock" in body:
+            servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
+            continue
+        path = Path(body["socket"])
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.is_socket():
+            path.unlink()
+        server = UnixServer(str(path), handler)
+        os.chmod(path, 0o600)
+        servers.append(server)
+    threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
+    for thread in threads:
+        thread.start()
+    if ready is not None:
+        ready(servers)
+    for thread in threads:
+        thread.join()
+
+
+def bridge(listen, port, cid=2):
+    """Guest side: relay each unix connection to the host's vsock port."""
+    path = Path(listen)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_socket():
+        path.unlink()
+
+    def pump(source, target):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                target.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for item in (source, target):
+                try:
+                    item.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    class Relay(socketserver.BaseRequestHandler):
+        def handle(self):
+            upstream = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            upstream.connect((cid, port))
+            other = threading.Thread(target=pump, args=(upstream, self.request), daemon=True)
+            other.start()
+            pump(self.request, upstream)
+            other.join()
+            upstream.close()
+
+    server = socketserver.ThreadingUnixStreamServer(str(path), Relay)
+    server.daemon_threads = True
+    os.chmod(path, 0o600)
+    server.serve_forever()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    serve_parser = sub.add_parser("serve")
+    serve_parser.add_argument("config")
+    bridge_parser = sub.add_parser("bridge")
+    bridge_parser.add_argument("--listen", required=True)
+    bridge_parser.add_argument("--vsock-port", type=int, required=True)
+    bridge_parser.add_argument("--cid", type=int, default=2)
+    args = parser.parse_args(argv)
+    if args.command == "serve":
+        serve(args.config)
+    else:
+        bridge(args.listen, args.vsock_port, args.cid)
+
+
+if __name__ == "__main__":
+    main()

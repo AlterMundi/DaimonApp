@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Seat proxy against a fake provider: no network, no real credential."""
+import http.client
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+console_spec = importlib.util.spec_from_file_location("console_worker", Path(__file__).with_name("console-worker.py"))
+console = importlib.util.module_from_spec(console_spec)
+console_spec.loader.exec_module(console)
+spec = importlib.util.spec_from_file_location("seat_proxy", Path(__file__).with_name("seat-proxy.py"))
+proxy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proxy)
+pooler = proxy.pooler
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    """Refuses token-a with 429 once per request while 'limited'; answers token-b with usage headers."""
+    protocol_version = "HTTP/1.1"
+    seen = []
+    limited = set()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length") or 0))
+        token = self.headers.get("authorization", "")
+        Provider.seen.append({"auth": token, "session": self.headers.get("x-claude-code-session-id"),
+                              "body": body, "path": self.path})
+        if token in Provider.limited:
+            payload = b'{"type":"error","error":{"type":"rate_limit_error"}}'
+            self.send_response(429)
+            self.send_header("anthropic-ratelimit-unified-reset", str(int(time.time()) + 3600))
+            self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
+            self.send_header("anthropic-ratelimit-unified-5h-reset", str(int(time.time()) + 3600))
+        else:
+            payload = b'{"type":"message","content":[{"type":"text","text":"ok"}]}'
+            self.send_response(200)
+            self.send_header("anthropic-ratelimit-unified-7d-status", "allowed")
+            self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.25")
+            self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 86400))
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=10)
+        self.unix_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_path)
+
+
+class SeatProxyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = self.root = Path(self.temp.name)
+        os.chmod(root, 0o700)
+        Provider.seen.clear()
+        Provider.limited.clear()
+        self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+        accounts = []
+        for slot in ("slot-a", "slot-b"):
+            config = root / slot / "config"
+            config.mkdir(parents=True, mode=0o700)
+            os.chmod(root / slot, 0o700)
+            self.credential(config, "Bearer-unused", 3600)
+            accounts.append({"slot": slot, "email": f"{slot}@example.test", "configurationDirectory": str(config)})
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        self.pool = root / "pool.json"
+        self.pool.write_text(json.dumps({"binary": "/bin/false", "stateDirectory": str(state),
+                                         "failover": True, "accounts": accounts}))
+        os.chmod(self.pool, 0o600)
+        for slot, token in (("slot-a", "token-a"), ("slot-b", "token-b")):
+            self.credential(root / slot / "config", token, 3600)
+        self.socket = root / "bodies" / "oliva.sock"
+        self.config = root / "proxy.json"
+        self.other = root / "bodies" / "eko.sock"
+        self.config.write_text(json.dumps({
+            "pool": str(self.pool), "state": str(root / "proxy-state"), "perSlot": 4,
+            "upstream": {"host": "127.0.0.1", "port": self.provider.server_address[1], "tls": False},
+            "bodies": {"oliva": {"socket": str(self.socket), "dailyRequests": 5},
+                       "eko": {"socket": str(self.other), "dailyRequests": 5}}}))
+        os.chmod(self.config, 0o600)
+        self.servers = []
+        ready = threading.Event()
+        threading.Thread(target=proxy.serve, args=(str(self.config),),
+                         kwargs={"ready": lambda s: (self.servers.extend(s), ready.set())}, daemon=True).start()
+        self.assertTrue(ready.wait(5))
+
+    def tearDown(self):
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+        self.provider.shutdown()
+        self.provider.server_close()
+        self.temp.cleanup()
+
+    def credential(self, config, token, seconds):
+        path = config / ".credentials.json"
+        path.write_text(json.dumps({"claudeAiOauth": {"accessToken": token,
+                                                       "expiresAt": int((time.time() + seconds) * 1000)}}))
+        os.chmod(path, 0o600)
+
+    def send(self, session="11111111-2222-3333-4444-555555555555", socket_path=None, body=b'{"model":"x"}'):
+        connection = UnixHTTPConnection(str(socket_path or self.socket))
+        connection.request("POST", "/v1/messages?beta=true", body=body,
+                           headers={"Authorization": "Bearer placeholder-not-a-secret",
+                                    "x-claude-code-session-id": session, "Content-Type": "application/json"})
+        response = connection.getresponse()
+        result = response.status, response.read()
+        connection.close()
+        return result
+
+    def usage(self, slot):
+        pool = pooler.load_pool(str(self.pool))
+        with pooler.Transaction(pool) as db:
+            email = f"{slot}@example.test"
+            return db.execute("SELECT window, utilization, status FROM usage WHERE email=?", (email,)).fetchall()
+
+    def test_bearer_is_swapped_and_session_stays_on_its_slot(self):
+        first = self.send()
+        second = self.send()
+        self.assertEqual(first[0], 200)
+        self.assertEqual(second[1], first[1])
+        auths = [s["auth"] for s in Provider.seen]
+        self.assertEqual(len(set(auths)), 1)
+        self.assertNotIn("placeholder", auths[0])
+        self.assertEqual(Provider.seen[0]["path"], "/v1/messages?beta=true")
+        self.assertEqual(Provider.seen[0]["body"], b'{"model":"x"}')
+
+    def test_refused_slot_fails_over_and_usage_is_recorded_centrally(self):
+        status, _ = self.send()
+        pinned = Provider.seen[-1]["auth"]
+        Provider.limited.add(pinned)
+        status, _ = self.send()
+        self.assertEqual(status, 200)
+        self.assertEqual(Provider.seen[-2]["auth"], pinned)
+        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+        limited_slot = "slot-a" if pinned == "Bearer token-a" else "slot-b"
+        other = "slot-b" if limited_slot == "slot-a" else "slot-a"
+        self.assertIn(("five_hour", None, "rejected"), self.usage(limited_slot))
+        self.assertIn(("seven_day", 0.25, "allowed"), self.usage(other))
+        self.send()
+        self.assertEqual(Provider.seen[-1]["auth"], Provider.seen[-2]["auth"])
+
+    def test_expiring_slot_token_is_skipped(self):
+        self.credential(self.root / "slot-a" / "config", "token-a", 60)
+        for index in range(3):
+            self.send(session=f"session-{index}")
+        self.assertEqual({s["auth"] for s in Provider.seen}, {"Bearer token-b"})
+
+    def test_only_inference_endpoints_cross_the_proxy(self):
+        for method, path in (("GET", "/v1/files"), ("GET", "/v1/sessions"), ("POST", "/v1/files"),
+                             ("GET", "/api/oauth/profile"), ("GET", "/v1/messages")):
+            connection = UnixHTTPConnection(str(self.socket))
+            connection.request(method, path, headers={"Authorization": "Bearer placeholder"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 403, path)
+            response.read()
+            connection.close()
+        self.assertEqual(Provider.seen, [])
+
+    def test_daily_cap_refuses_before_the_provider(self):
+        for _ in range(5):
+            self.assertEqual(self.send()[0], 200)
+        status, body = self.send()
+        self.assertEqual(status, 429)
+        self.assertIn(b"daily_request_cap", body)
+        self.assertEqual(len(Provider.seen), 5)
+
+    def test_all_slots_refused_returns_pool_unavailable(self):
+        Provider.limited.update({"Bearer token-a", "Bearer token-b"})
+        status, _ = self.send()
+        self.assertEqual(status, 429)
+        status, body = self.send()
+        self.assertEqual(status, 429)
+        self.assertIn(b"claude_subscription_pool_unavailable", body)
+        self.assertEqual(len(Provider.seen), 2)
+
+    def test_configuration_is_closed(self):
+        bad = json.loads(self.config.read_text())
+        bad["bodies"]["x"] = {"vsock": {"cid": 1, "port": 5000}, "dailyRequests": 1}
+        path = self.root / "bad.json"
+        path.write_text(json.dumps(bad))
+        os.chmod(path, 0o600)
+        with self.assertRaises(ValueError):
+            proxy.load_config(str(path))
+
+    def test_bodies_sharing_a_seat_never_share_state(self):
+        """Nicolás 39efa0a3: sharing the pool never crosses sessions between daimons."""
+        secret = b'{"messages":[{"content":"OLIVA-PRIVATE-MARKER"}]}'
+        session = "11111111-2222-3333-4444-555555555555"
+        self.send(session=session, body=secret)
+        self.send(session=session, socket_path=self.other, body=b'{"messages":[{"content":"EKO"}]}')
+        # (2) stateless: nothing the proxy or the broker stores holds request or response content.
+        stored = b""
+        for path in self.root.rglob("*"):
+            if path.is_file() and "config" not in path.parts:
+                stored += path.read_bytes()
+        self.assertNotIn(b"OLIVA-PRIVATE-MARKER", stored)
+        self.assertNotIn(b"EKO", stored.replace(b"eko", b""))
+        # (3) the same native session ID from two bodies is two leases, never one.
+        pool = pooler.load_pool(str(self.pool))
+        with pooler.Transaction(pool) as db:
+            keys = sorted(row[0] for row in db.execute("SELECT key FROM leases"))
+            # (5) usage rows carry slot, window and numbers only.
+            columns = [row[1] for row in db.execute("PRAGMA table_info(usage)")]
+        self.assertEqual(keys, ["eko:" + session, "oliva:" + session])
+        self.assertEqual(columns, ["email", "window", "utilization", "resets", "status", "observed"])
+        # (1) a body's request reaches the provider only as itself: no other body's content rides along.
+        self.assertEqual(Provider.seen[0]["body"], secret)
+        self.assertNotIn(b"OLIVA", Provider.seen[1]["body"])
+        # (4) the proxy has no session storage to move: the only thing that changes on failover is the lease.
+        self.assertFalse(any("projects" in p.parts for p in (self.root / "proxy-state").rglob("*")))
+
+    def test_console_profile_keeps_sessions_in_the_body_and_names_no_account(self):
+        path = self.root / "console.json"
+        profile = {"binary": "/bin/claude", "home": str(self.root), "workspace": str(self.root), "topicId": "7",
+                   "model": "opus", "body": {"beingRef": "b"}, "configurationDirectory": str(self.root / "body"),
+                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
+        path.write_text(json.dumps(profile))
+        os.chmod(path, 0o600)
+        loaded, _ = console.load_profile(str(path))
+        environment = console.seat_proxy_environment(loaded)
+        self.assertEqual(environment["ANTHROPIC_UNIX_SOCKET"], str(self.socket))
+        self.assertEqual(environment["CLAUDE_CODE_OAUTH_TOKEN"], console.SEAT_PROXY_PLACEHOLDER)
+        for extra in ({"subscriptionEmail": "seat@example.test"}, {"accountPoolFile": str(self.pool)},
+                      {"seatProxy": {"socket": "relative", "subscriptionType": "team"}}):
+            path.write_text(json.dumps({**profile, **extra}))
+            with self.assertRaises(ValueError):
+                console.load_profile(str(path))
+
+    def test_observations_parse_unified_headers(self):
+        parsed = proxy.observations([("anthropic-ratelimit-unified-5h-status", "allowed"),
+                                     ("anthropic-ratelimit-unified-5h-utilization", "0.5"),
+                                     ("anthropic-ratelimit-unified-5h-reset", "1800000000"),
+                                     ("anthropic-ratelimit-unified-overage-status", "rejected")])
+        self.assertEqual(parsed, [{"window": "five_hour", "status": "allowed", "utilization": 0.5,
+                                   "resetsAt": 1800000000}])
+
+
+if __name__ == "__main__":
+    unittest.main()

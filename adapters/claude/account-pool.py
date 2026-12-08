@@ -186,6 +186,7 @@ def database(pool):
                 previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS decisions(native TEXT NOT NULL, revision INTEGER NOT NULL,
                 doc TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(native, revision));
+            CREATE TABLE IF NOT EXISTS leases(key TEXT PRIMARY KEY, email TEXT NOT NULL, last INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY, native TEXT NOT NULL,
                 decision INTEGER, origin TEXT NOT NULL, target TEXT NOT NULL, step TEXT NOT NULL,
                 detail TEXT, transition INTEGER, started INTEGER NOT NULL, updated INTEGER NOT NULL);
@@ -692,6 +693,52 @@ def select_call(pool, *, now=None, exclude=()):
     if resets:
         result["resetsAt"] = min(resets)
     return result
+
+
+LEASE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9_-]{1,64}")
+
+
+def lease(pool, *, key, now=None, exclude=(), per_slot=4):
+    """The slot that serves one proxied session (seat proxy), pinned while usable.
+
+    `key` is `<body>:<native session>`. A pinned slot keeps the session while it
+    is eligible, not limited and has headroom; otherwise the best ranked slot
+    takes it, preferring slots with fewer than `per_slot` sessions active in
+    the last five hours. Slots in `exclude` (by slot name) were just refused for
+    this request. The result names the slot and its configuration directory;
+    the proxy reads that slot's credential in place and never returns it.
+    """
+    if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
+        raise ValueError("Invalid lease key")
+    now = int(time.time()) if now is None else now
+    named(pool)
+    skip = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
+    with Transaction(pool) as db:
+        candidates, resets = ranked(db, pool, now, exclude=skip)
+        candidates = [a for a in candidates if a["configurationDirectory"] is not None]
+        pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
+        account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
+        moved = pinned is not None and account is None
+        if account is None:
+            light = [a for a in candidates if load(db, a["email"], now) < per_slot]
+            account = (light or candidates or [None])[0]
+        if account is None:
+            result = {"reason": "claude_subscription_pool_unavailable"}
+            if resets:
+                result["resetsAt"] = min(resets)
+            return result
+        db.execute("""INSERT INTO leases VALUES(?,?,?) ON CONFLICT(key)
+                      DO UPDATE SET email=excluded.email, last=excluded.last""", (key, account["email"], now))
+        touch(db, "lease:" + key, account["email"], now)
+        if pinned is None:
+            db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
+                       (account["email"],))
+        if moved:
+            origin = next((a["slot"] for a in pool["accounts"] if a["email"] == pinned[0]), "unknown")
+            db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
+                       ("lease:" + key, origin, account["slot"], "lease", now))
+        return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
+                "moved": moved}
 
 
 def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
@@ -1348,6 +1395,8 @@ def main(argv):
     elif operation == "select-call":
         selected = select_call(pool, exclude=request.get("exclude", ()))
         print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
+    elif operation == "lease":
+        print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()))))
     elif operation == "capacity":
         print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":

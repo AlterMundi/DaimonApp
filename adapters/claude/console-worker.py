@@ -108,15 +108,41 @@ PASTE_DRAFT_TIMEOUT = 5
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
 
+SUBSCRIPTION_TYPES = ("pro", "max", "team", "enterprise")
+SEAT_PROXY_PLACEHOLDER = "seat-proxy-placeholder-not-a-credential"
+
+
+def seat_proxy_environment(profile):
+    """Variables that send a seat-proxied console's API requests to the shared pool's proxy."""
+    seat = profile.get("seatProxy")
+    if not seat:
+        return {}
+    return {"ANTHROPIC_UNIX_SOCKET": seat["socket"], "ANTHROPIC_BASE_URL": "http://localhost",
+            "CLAUDE_CODE_OAUTH_TOKEN": SEAT_PROXY_PLACEHOLDER,
+            "CLAUDE_CODE_SUBSCRIPTION_TYPE": seat["subscriptionType"]}
+
+
 def load_profile(path):
     raw = cmw.private_bytes(path)
     profile = json.loads(raw)
-    required = {"binary", "home", "workspace", "topicId", "model", "subscriptionEmail", "body"}
+    # A seat-proxied body names no account: the shared pool's seat proxy chooses
+    # the seat, and the body's own configuration directory keeps its sessions.
+    proxied = isinstance(profile, dict) and "seatProxy" in profile
+    required = {"binary", "home", "workspace", "topicId", "model", "body"} | (
+        {"seatProxy", "configurationDirectory"} if proxied else {"subscriptionEmail"})
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
                 "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
+    if proxied:
+        seat = profile["seatProxy"]
+        if (not isinstance(seat, dict) or set(seat) != {"socket", "subscriptionType"}
+                or not isinstance(seat["socket"], str) or not os.path.isabs(seat["socket"])
+                or seat["subscriptionType"] not in SUBSCRIPTION_TYPES
+                or "subscriptionEmail" in profile or "accountPoolFile" in profile
+                or not os.path.isabs(profile["configurationDirectory"])):
+            raise ValueError("Invalid seat proxy selection")
     if "strictMcpConfig" in profile and not isinstance(profile["strictMcpConfig"], bool):
         raise ValueError("Console strict MCP selection must be true or false")
     if "mcpServers" in profile:
@@ -2108,7 +2134,8 @@ def main(path):
                 start["accountRestart"] = not same_account
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(code_mode_requested(profile),
-                                            profile.get("configurationDirectory")), HOME=profile["home"])
+                                            profile.get("configurationDirectory")), HOME=profile["home"],
+                   **seat_proxy_environment(profile))
         # The owner's tools are available as in an interactive login.
         env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
 

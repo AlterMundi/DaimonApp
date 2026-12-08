@@ -289,6 +289,109 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
 
+## Seat proxy for bodies outside the pool host
+
+`adapters/claude/seat-proxy.py` lets a daimon body in another machine use this
+one pool without holding a seat credential. The body runs Claude Code in its
+own machine. Its workspace, tools, MCP servers, transcripts and memory stay
+there. Claude Code sends its model requests to the proxy with a placeholder
+bearer:
+
+```sh
+ANTHROPIC_UNIX_SOCKET=/run/seat-proxy/claude.sock ANTHROPIC_BASE_URL=http://localhost \
+CLAUDE_CODE_OAUTH_TOKEN=seat-proxy-placeholder-not-a-credential CLAUDE_CODE_SUBSCRIPTION_TYPE=team claude ...
+```
+
+`ANTHROPIC_BASE_URL=http://localhost` is required with the socket. Without
+it, Claude Code 2.1.325 refuses every request as a connection error.
+
+For each request, the proxy:
+
+1. asks the broker for a lease (`account-pool.py lease`, key
+   `<body>:<native session>`);
+2. reads the leased slot's current access token in place on the pool host;
+3. replaces the bearer and forwards the request;
+4. records the unified rate-limit headers for the slot in `rotation.sqlite3`.
+
+On the body side, the owner profile and the console profile carry
+`seatProxy: {socket, subscriptionType}` and the body's own
+`configurationDirectory`. They have no `subscriptionEmail` and no
+`accountPoolFile`.
+
+### Stickiness and prompt cache
+
+A session keeps its slot while that slot is eligible, unlimited and has
+headroom. The proxy never rotates per request or per turn. A new session
+takes the best ranked slot, preferring slots with fewer than `perSlot`
+active sessions. A refusal before work (429 or 401) moves the session for
+that request: the request is sent again on the next slot.
+
+The prompt cache is scoped to the provider organization. Measured on a
+disposable VM (one native session, Sonnet):
+
+| Turn | Seat | Cache read | Cache written |
+| --- | --- | ---: | ---: |
+| 1 (new session) | team seat A | 12,572 | 3,681 |
+| 2 | team seat A | 12,881 | 3,389 |
+| 3 | team seat A | 16,270 | 16 |
+| 4 (forced switch) | team seat B | 16,286 | 16 |
+| 5 | team seat B | 16,302 | 21 |
+| 7 (forced switch) | seat in another organization | 12,572 | 3,790 |
+| 8 | same | 16,362 | 16 |
+
+Moving between seats of the same team organization lost no cache. Moving to
+a seat of another organization rewrote the conversation suffix once, then
+reads resumed.
+
+### Isolation between bodies
+
+Sharing seats never crosses sessions, conversations or memory between
+daimons:
+
+1. **Each body's data stays on its own disk.** Transcripts, sessions and
+   memory live only in the body's own configuration directory and disk. That
+   directory has no credential and is never shared.
+2. **The proxy is stateless per request.** It stores no transcript and logs no
+   content: only body, slot, method, path, status and retry flags.
+3. **Leases are per body.** The lease key includes the body, so the same
+   native session ID from two bodies gives two leases. The proxy forwards only
+   `POST /v1/messages` and `/v1/messages/count_tokens`. Account endpoints
+   are refused, so a body cannot reach another body's account state through a
+   shared seat: files, remote sessions, connectors and profile.
+4. **A seat switch moves nothing.** It changes only the lease row. Nothing is
+   copied between storages.
+5. **Usage rows hold no content.** They carry slot, window, utilization,
+   reset, status and time, and lease rows carry body, session ID, slot and
+   time.
+
+Proved on two disposable VMs with no network, on the same seat:
+
+- the second body's `--resume` of the first body's session ID answered "No
+  conversation found";
+- the second body, asked, knew no code word from the first body;
+- `GET /v1/sessions`, `/v1/files`, `/v1/code/sessions` and
+  `/api/oauth/profile` through its socket gave 403;
+- the first body's code word was found only on its own disk, and in no proxy
+  log or state, broker database or other body;
+- after a forced seat switch, the first body still recalled its code word.
+
+### Channels
+
+- **A virtual machine on the pool host** uses a vsock port. The proxy refuses
+  any other context ID before reading. In the guest,
+  `seat-proxy.py bridge --listen <socket> --vsock-port <port>` relays a
+  private unix socket to that port.
+- **A body on another host** (design, not built) uses mutual TLS over the
+  private VPN:
+  - each body has its own key pair, and its certificate is issued by a private
+    CA held on the pool host;
+  - the proxy pins each body's certificate fingerprint in its configuration,
+    so removing the entry cuts the body off;
+  - the body-side bridge relays its private unix socket to that TLS endpoint;
+  - the daily request cap and the lease key apply as for a local body;
+  - no seat credential and no transcript crosses the VPN, only model requests
+    and responses.
+
 ## Session-free calls (pool-call)
 
 `adapters/claude/pool-call.py` lets owner components that are not
