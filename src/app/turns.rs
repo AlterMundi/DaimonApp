@@ -1734,6 +1734,10 @@ pub(super) async fn process_turn(
                 let sink_for_failure = sink.clone();
                 let result = finalize_foreground_turn(
                     ForegroundTurnSuccess {
+                        spanish: matches!(
+                            shared.config.telegram.human_request_language,
+                            crate::config::HumanRequestLanguage::Es
+                        ),
                         store: &shared.store,
                         session: &session,
                         turn_id,
@@ -1769,7 +1773,7 @@ pub(super) async fn process_turn(
                 }
                 let recovery_note = error.is::<crate::codex::MissingNativeRollout>().then(||
                     "The saved native thread is unavailable. Its binding and your input are preserved. Recover the native context or explicitly clear this topic to start a new context.".to_string());
-                finish_failed_turn(&shared.store, turn_id, &sink, status, &error, recovery_note, capacity_failure.load(std::sync::atomic::Ordering::Acquire))
+                finish_failed_turn(&shared, turn_id, &sink, status, &error, recovery_note, capacity_failure.load(std::sync::atomic::Ordering::Acquire))
                     .await?;
                 Err(error)
             }
@@ -1915,7 +1919,41 @@ pub(super) fn finish_turn_cleanup<T>(
     result
 }
 
+fn bounded(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    match text.char_indices().nth(400) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+/// The visible line of a turn that did not finish: a known cause (usage
+/// limit, timeout) in plain words instead of the provider's raw error; any
+/// other error keeps its bounded text, which may be the explanation itself.
+pub(super) fn public_turn_failure(status: &str, error: &anyhow::Error, spanish: bool) -> String {
+    let raw = format!("{error:#}").to_lowercase();
+    let limit = ["usage limit", "rate limit", "quota", "credits"]
+        .iter()
+        .any(|w| raw.contains(w));
+    let timeout = raw.contains("timed out") || raw.contains("timeout");
+    match (status, spanish) {
+        ("cancelled", true) => "Turno cancelado.".into(),
+        ("superseded", true) => "Turno reemplazado por uno más nuevo.".into(),
+        (_, true) if limit => {
+            "No pude terminar este turno: se agotó el límite de uso de la cuenta.".into()
+        }
+        (_, true) if timeout => "No pude terminar este turno: tardó demasiado.".into(),
+        // An unrecognized error may be the actionable explanation itself
+        // (an unsupported native question, say): keep it, bounded.
+        (_, true) => format!("No pude terminar este turno: {}", bounded(error)),
+        (_, false) if limit => format!("Turn {status}: the account's usage limit was reached."),
+        (_, false) if timeout => format!("Turn {status}: it took too long."),
+        (_, false) => format!("Turn {status}: {}", bounded(error)),
+    }
+}
+
 pub(super) struct ForegroundTurnSuccess<'a> {
+    pub(super) spanish: bool,
     pub(super) store: &'a Store,
     pub(super) session: &'a crate::models::SessionRecord,
     pub(super) turn_id: i64,
@@ -1982,7 +2020,10 @@ where
         context
             .store
             .record_turn_finished(context.turn_id, "failed", None)?;
-        if let Err(finish_error) = finish_failure(format!("Turn failed: {error:#}")).await {
+        tracing::warn!("Foreground turn failed: {error:#}");
+        if let Err(finish_error) =
+            finish_failure(public_turn_failure("failed", &error, context.spanish)).await
+        {
             tracing::warn!("failed to report foreground turn failure: {finish_error:#}");
         }
         return Err(error);
@@ -2005,7 +2046,7 @@ fn unsuccessful_turn_status(error: &anyhow::Error) -> &'static str {
 }
 
 async fn finish_failed_turn(
-    store: &Store,
+    shared: &AppShared,
     turn_id: i64,
     sink: &Arc<Mutex<LiveTurnSink>>,
     status: &str,
@@ -2013,6 +2054,11 @@ async fn finish_failed_turn(
     recovery_note: Option<String>,
     quiet_capacity_retry: bool,
 ) -> Result<()> {
+    let store = &shared.store;
+    let spanish = matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    );
     store.record_turn_finished(turn_id, status, None)?;
     if quiet_capacity_retry {
         // Structured native failure and scheduler state remain retained. A
@@ -2020,7 +2066,8 @@ async fn finish_failed_turn(
         sink.lock().await.finish(None).await?;
         return Ok(());
     }
-    let mut message = format!("Turn {status}: {error:#}");
+    tracing::warn!(turn = turn_id, "Turn {status}: {error:#}");
+    let mut message = public_turn_failure(status, error, spanish);
     if let Some(note) = recovery_note {
         message.push_str("\n\n");
         message.push_str(&note);

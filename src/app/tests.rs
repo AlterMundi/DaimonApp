@@ -3199,6 +3199,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
 
     let result = finalize_foreground_turn(
         ForegroundTurnSuccess {
+            spanish: false,
             store: &store,
             session: &session,
             turn_id,
@@ -3229,11 +3230,33 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         "recover this output"
     );
     assert!(
-        failure_messages
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|message| message.contains("upload failed"))
+        failure_messages.lock().unwrap().iter().any(
+            |message| message.starts_with("Turn failed:") && message.contains("upload failed")
+        )
+    );
+}
+
+#[test]
+fn a_failed_turn_shows_a_plain_cause_never_the_raw_error() {
+    let quota = anyhow!(
+        "Error running remote compact task: You've hit your usage limit. Visit https://example.invalid to purchase more credits"
+    );
+    assert_eq!(
+        super::turns::public_turn_failure("failed", &quota, true),
+        "No pude terminar este turno: se agotó el límite de uso de la cuenta."
+    );
+    // Any other error keeps its own (bounded) explanation.
+    let other = anyhow!("unsupported native question: empty/duplicate ID or secret input");
+    assert_eq!(
+        super::turns::public_turn_failure("failed", &other, false),
+        "Turn failed: unsupported native question: empty/duplicate ID or secret input"
+    );
+    let long = anyhow!("x".repeat(1000));
+    assert!(
+        super::turns::public_turn_failure("failed", &long, true)
+            .chars()
+            .count()
+            < 450
     );
 }
 

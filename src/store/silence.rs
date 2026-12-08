@@ -59,6 +59,66 @@ pub(crate) fn normalize_cause(raw: &str) -> String {
     }
 }
 
+/// A failure cause in plain words for the human, or None when the cause is
+/// not known well enough to name. Internal codes are never shown.
+pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
+    let cause = cause.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| cause.contains(w));
+    let (es, en) = if has(&["permission_waiting", "dialog_waiting", "quota_menu"]) {
+        (
+            "la consola de Claude quedó esperando una confirmación",
+            "the Claude console was waiting for a confirmation",
+        )
+    } else if has(&[
+        "quota",
+        "usage limit",
+        "usage_limit",
+        "rate_limit",
+        "rate limit",
+        "exhaust",
+    ]) {
+        (
+            "se agotó el límite de uso de la cuenta",
+            "the account's usage limit was reached",
+        )
+    } else if has(&["writer_busy", "workspace_busy"]) {
+        (
+            "la consola estaba ocupada con otro trabajo",
+            "the console was busy with other work",
+        )
+    } else if has(&[
+        "session_unavailable",
+        "resume_session_missing",
+        "session_missing",
+    ]) {
+        (
+            "la sesión no estaba disponible",
+            "the session was unavailable",
+        )
+    } else if has(&[
+        "unauthorized",
+        "credential",
+        "login",
+        "auth_",
+        "authentication",
+        "token_expired",
+    ]) {
+        (
+            "falló el acceso a la cuenta",
+            "the account could not sign in",
+        )
+    } else {
+        return None;
+    };
+    Some(if spanish { es } else { en })
+}
+
+/// An open circuit is half open once this long has passed since its last
+/// failure: automatic rounds may probe it again, so retained work resumes by
+/// itself when the cause clears instead of waiting for the next human
+/// message. A failed probe counts on the same incident and restarts the wait.
+pub(crate) const CIRCUIT_PROBE_AFTER_SECONDS: i64 = 120;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CircuitIncident {
     pub id: String,
@@ -151,7 +211,11 @@ impl Store {
                     ON turn_circuit_incidents(chat_id,thread_id) WHERE resolved_at IS NULL;
                  CREATE TABLE IF NOT EXISTS original_supervision_status(
                     instruction TEXT PRIMARY KEY,human_id INTEGER NOT NULL,kind TEXT NOT NULL,
-                    at INTEGER NOT NULL);",
+                    at INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS original_status_lines(
+                    chat_id INTEGER NOT NULL,origin_message INTEGER NOT NULL,
+                    status_message INTEGER NOT NULL,at INTEGER NOT NULL,
+                    PRIMARY KEY(chat_id,origin_message));",
             )?;
         Ok(())
     }
@@ -413,6 +477,39 @@ impl Store {
         )?)
     }
 
+    /// The one status line shown as a reply to a human message, if any.
+    /// Later statuses for that message edit this line instead of adding one.
+    pub(crate) fn status_line(&self, chat: i64, origin_message: i64) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT status_message FROM original_status_lines WHERE chat_id=?1 AND origin_message=?2",
+                params![chat, origin_message],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_status_line(
+        &self,
+        chat: i64,
+        origin_message: i64,
+        status_message: i64,
+        now: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO original_status_lines(chat_id,origin_message,status_message,at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(chat_id,origin_message) DO UPDATE SET status_message=excluded.status_message,at=excluded.at",
+            params![chat, origin_message, status_message, now],
+        )?;
+        conn.execute(
+            "DELETE FROM original_status_lines WHERE at<?1",
+            [now - 30 * 86400],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn original_status(&self, instruction: &str) -> Result<Option<(String, i64)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn
@@ -460,6 +557,38 @@ mod tests {
         threshold: 3,
         window_seconds: 60,
     };
+
+    #[test]
+    fn causes_are_named_only_when_known_and_never_as_codes() {
+        // A console waiting on a dialog is not an access problem (#Refactor, 2026-12-08).
+        assert_eq!(
+            cause_words("not_submitted console_permission_waiting", true),
+            Some("la consola de Claude quedó esperando una confirmación")
+        );
+        assert_eq!(
+            cause_words("failed You've hit your usage limit", true),
+            Some("se agotó el límite de uso de la cuenta")
+        );
+        assert_eq!(
+            cause_words("topic_native_session_unavailable", true),
+            Some("la sesión no estaba disponible")
+        );
+        assert_eq!(cause_words("unclassified", true), None);
+        assert_eq!(cause_words("routed worker outcome unavailable", true), None);
+        assert_eq!(cause_words("permission denied", true), None);
+    }
+
+    #[test]
+    fn one_status_line_per_human_message() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        assert_eq!(store.status_line(100, 5).unwrap(), None);
+        store.set_status_line(100, 5, 900, 1_000).unwrap();
+        assert_eq!(store.status_line(100, 5).unwrap(), Some(900));
+        store.set_status_line(100, 5, 901, 1_001).unwrap();
+        assert_eq!(store.status_line(100, 5).unwrap(), Some(901));
+        assert_eq!(store.status_line(100, 6).unwrap(), None);
+    }
 
     #[test]
     fn causes_ignore_identifiers_and_numbers() {
@@ -731,20 +860,13 @@ mod tests {
                 other => panic!("unexpected outcome {other:?} at failure {n}"),
             }
             if n == 4 {
-                // Within seconds both originals become visible with a status.
+                // The topic's one failure-episode notice is the status of both
+                // originals: neither gets a second line of its own.
                 let silent =
                     s.silent_originals(100, &supervision_cutoff, &Utc::now().to_rfc3339(), 16)?;
-                assert_eq!(
-                    silent.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-                    [first.id.as_str(), second.id.as_str()]
-                );
-                assert!(
-                    silent
-                        .iter()
-                        .all(|o| o.target == key && o.phase == "retained_unsent")
-                );
-                for original in &silent {
-                    assert!(s.original_status_claim(&original.id, 100, "circuit_open", at)?);
+                assert!(silent.is_empty(), "{silent:?}");
+                for original in [&first, &second] {
+                    assert!(!s.original_status_claim(&original.id, 100, "circuit_open", at)?);
                 }
             }
         }
@@ -766,11 +888,11 @@ mod tests {
         for original in [&first, &second] {
             assert_eq!(
                 store.original_status(&original.id)?.unwrap().0,
-                "circuit_open"
+                "turn_failure_notice"
             );
             assert_eq!(
                 store.original_delivery_status(&original.id, 100)?["supervision"]["status"],
-                "circuit_open"
+                "turn_failure_notice"
             );
         }
         // Automatic redelivery is withheld while open; the originals stay retained.
@@ -788,6 +910,19 @@ mod tests {
         assert_eq!(projection["open_circuits"].as_array().unwrap().len(), 1);
         assert_eq!(projection["open_circuits"][0]["failures"], 176);
         assert_eq!(projection["silent_originals"], 0);
+        // Half open: once no failure is recent, the retained originals probe
+        // the circuit by themselves instead of waiting for a human message
+        // (#Refactor, 2026-12-08: two originals waited 87 minutes).
+        store.conn.lock().unwrap().execute(
+            "UPDATE turn_circuit_incidents SET last_failure_at=?1 WHERE resolved_at IS NULL",
+            [Utc::now().timestamp() - CIRCUIT_PROBE_AFTER_SECONDS - 5],
+        )?;
+        assert_eq!(
+            store
+                .original_delivery_candidates(100, &delivery_cutoff, None, 16)?
+                .len(),
+            2
+        );
         // One completed turn (the human's safe probe) closes it and redelivery resumes.
         settle(&store, "completed", base + 420)?;
         assert_eq!(
