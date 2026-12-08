@@ -1676,42 +1676,23 @@ async fn root_chat_codex_session_moves_into_its_own_folder_and_keeps_its_thread(
 async fn root_chat_served_by_claude_keeps_its_directory() {
     let (mut app, db) = sample_app();
     let root = tempfile::tempdir().unwrap();
-    let mut interaction: crate::interaction::InteractionConfig =
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
         serde_json::from_value(serde_json::json!({
             "human_id": 100, "chat_id": 100, "topic_id": 12,
             "topic_workspace_root": root.path()
         }))
-        .unwrap();
-    interaction.claude_foreground = Some(
-        serde_json::from_value(serde_json::json!({
-            "transport":{"command":["/bin/false"],
-                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
-                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
-            "worker_command":["/bin/false"],
-            "interaction_direct": true
-        }))
         .unwrap(),
     );
-    let routes = interaction.fallback_routes.clone();
-    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(interaction);
     let key = SessionKey::new(100, None);
     let stored = app.ensure_session(key, 100).unwrap();
     let store = &app.shared.store;
     let previous = store.get_session(key).unwrap().unwrap().cwd;
     let run = |args: String| creation::workspace_owner_command(&app, 100, &args);
     let id = "018f0c7e-0000-7000-8000-0000000000dd";
-    let prepare = format!("prepare 0 {} {id}", stored.id);
 
-    // A root chat answered by Claude (here through a provider fallback).
-    routes.replace([(0, crate::execution::Harness::Claude)]);
-    assert_eq!(
-        run(format!("plan 0 {}", stored.id)).unwrap()["harness"],
-        "claude"
-    );
-    assert!(run(prepare.clone()).is_err());
-
-    // A Codex-routed root chat that already holds a Claude transcript.
-    routes.replace([]);
+    // Routing gives the root chat no portable route (targets are topics > 0),
+    // so it is planned as Codex; a Claude transcript retained there still
+    // keeps it out of the migration.
     rusqlite::Connection::open(db.path())
         .unwrap()
         .execute(
@@ -1724,7 +1705,7 @@ async fn root_chat_served_by_claude_keeps_its_directory() {
         run(format!("plan 0 {}", stored.id)).unwrap()["harness"],
         "codex"
     );
-    assert!(run(prepare).is_err());
+    assert!(run(format!("prepare 0 {} {id}", stored.id)).is_err());
     assert!(store.topic_folder(key, 100).unwrap().is_none());
     assert_eq!(store.get_session(key).unwrap().unwrap().cwd, previous);
 }
