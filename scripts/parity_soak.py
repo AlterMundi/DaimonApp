@@ -1220,6 +1220,9 @@ class Soak:
     def check_canary(self):
         """The zero-quota canary route verifies; a route whose reply never carries the nonce fails."""
         return {'configured': self.run_canary(),
+                # The canary topic must stay usable after its first turn (a
+                # storeless slot starts a fresh native session every turn).
+                'configured_again': self.run_canary(),
                 'fixture_route_without_echo': self.run_canary(ROUTES['acp-qwen']['name'], timeout=8.0),
                 'not_configured': self.deploy_tool().canary(self.journey.binary, str(self.journey.config), {})['state']}
 
@@ -1348,6 +1351,7 @@ def main(argv=None):
         if args.canary:
             report['canary'] = soak.canary_result
             report['ok'] = report['ok'] and soak.canary_result['configured']['state'] == 'verified' \
+                and soak.canary_result['configured_again']['state'] == 'verified' \
                 and soak.canary_result['fixture_route_without_echo']['state'] == 'failed' \
                 and soak.canary_result['not_configured'] == 'not_configured'
     finally:

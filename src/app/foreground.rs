@@ -4149,7 +4149,12 @@ pub(super) async fn run_routed_portable(
                         .as_str()
                         .filter(|_| engine == ForegroundEngine::Muse)
                         .or(prepared["native_session_id"].as_str());
-                    if predecessor.as_deref().is_some_and(|native| continued != Some(native)) {
+                    // Same rule as the predecessor fence before preparation: a
+                    // worker that never resumes starts a fresh native session
+                    // every turn, so a new session id there is not a change.
+                    if (engine == ForegroundEngine::Claude || resumable)
+                        && predecessor.as_deref().is_some_and(|native| continued != Some(native))
+                    {
                         session_changed = true;
                         return Ok(false);
                     }
