@@ -2402,6 +2402,110 @@ mod tests {
         );
     }
 
+    /// Completes one worker turn written by the human in that worker's
+    /// Telegram topic and projects its exchange toward the entry topic.
+    fn projected_telegram_exchange() -> Vec<(i64, String, String)> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let entry = SessionKey::new(100, Some(1));
+        let worker = SessionKey::new(100, Some(7));
+        for (key, native) in [(entry, "entry-native"), (worker, "worker-native")] {
+            store.ensure_session(key, 100, &defaults).unwrap();
+            store.set_session_codex_thread(key, native).unwrap();
+        }
+        let target = store.get_session(worker).unwrap().unwrap();
+        let (instruction, _) = store
+            .interaction_admit(
+                &SourceInput {
+                    telegram_files: vec![],
+                    telegram_album_members: Vec::new(),
+                    tribu_source: None,
+                    transcription: None,
+                    channel: "telegram:fixture".into(),
+                    event_id: "41".into(),
+                    update_id: Some(41),
+                    human_id: 100,
+                    target_sessions: vec![target.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: worker.thread_id,
+                        message_id: Some(41),
+                    },
+                    text: "Human words written once".into(),
+                },
+                worker,
+                RequestRelation::New,
+            )
+            .unwrap();
+        let local = store
+            .record_turn_started(
+                target.id,
+                &TurnRequest {
+                    session_key: worker,
+                    from_user_id: 100,
+                    prompt: instruction.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, "worker-native")
+            .unwrap();
+        for phase in [TransportPhase::Submitting, TransportPhase::Accepted] {
+            let turn = (phase == TransportPhase::Accepted).then_some("physical");
+            store
+                .interaction_transport(&instruction.id, 100, local, phase, turn)
+                .unwrap();
+        }
+        let text = format!(
+            "The reply\n<daimon-result>{}</daimon-result>",
+            json!({"requests":instruction.requests,"covered":[instruction.id],"completed":instruction.requests})
+        );
+        store
+            .interaction_record_result(
+                &instruction.id,
+                100,
+                local,
+                "worker-native",
+                "physical",
+                "final",
+                &text,
+                false,
+            )
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE turns SET status='completed' WHERE session_id=?1",
+            [target.id],
+        )
+        .unwrap();
+        super::super::topic_publications::portable_exchange_on(&conn, &instruction, local, entry)
+            .unwrap();
+        let mut rows = conn
+            .prepare("SELECT session_id,kind,body FROM topic_publications ORDER BY id")
+            .unwrap();
+        rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_telegram_original_is_never_echoed_back_into_telegram() {
+        // The human's words already sit in the worker topic of the same chat;
+        // the entry topic receives only the attributed reply.
+        let rows = projected_telegram_exchange();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let (_, kind, body) = &rows[0];
+        assert_eq!(kind, "portable_entry_exchange");
+        assert_eq!(body, "#t7 · update\n\nThe reply");
+        assert!(!body.contains("Human words written once"), "{body}");
+    }
+
     #[test]
     fn claude_telegram_quote_uses_the_receipt_and_canonical_body() {
         use crate::store::routed_portable::{
