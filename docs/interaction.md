@@ -1356,10 +1356,15 @@ negations and prepositional uses stay ordinary messages. In a topic with a
 running turn the order is the same scoped interruption as `/interrupt` there:
 the Claude console sends its native interrupt key, Codex `turn/interrupt`, ACP
 harnesses their cancel, and a worker without a negotiated interrupt is aborted.
-The order is consumed as a control and never replayed as a prompt. Once the turn
-released its writer, Gateway confirms in that topic ("Paré el turno de #X
-(0.8 s).", or a plain notice if it has not ended within ten seconds) and keeps
-a `stop_order_interrupt` audit receipt with the elapsed time. A topic without a
+The order is consumed as a control and never replayed as a prompt. The Claude
+console offers its interrupt key for every committed turn. Once the turn
+released its writer, Gateway confirms in that topic only what it observed:
+"Paré el turno de #X (0.8 s)." when the harness confirmed the native
+interruption (a cancelled turn or a confirmed routed interrupt), otherwise that
+only Gateway's collector ended and the harness may still be working, or a plain
+notice if the turn has not ended within ten seconds. A `stop_order_interrupt`
+audit receipt keeps the turn, the writer release, the native confirmation and
+the elapsed time. A topic without a
 running turn receives the text as an ordinary message. In Conversation,
 `#Topic pará` is that topic's scoped `/interrupt`. A stop order never reaches
 another topic and never starts a global Stop.

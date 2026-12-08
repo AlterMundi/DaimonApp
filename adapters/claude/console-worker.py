@@ -2339,7 +2339,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
              **({"steering": True} if steering_offered else {}),
              **({"liveCorrectionReplies": True} if steering_offered else {}),
              **({"liveGoalClear": True} if goal_condition and steering_offered else {}),
-             **({"targetedInterrupt": True} if full_access else {}))
+             # The native interrupt key only stops this console's own turn, so
+             # every committed turn offers it, whatever its access: otherwise an
+             # interruption could only end the collector while the turn runs on.
+             targetedInterrupt=True)
     decision = cmw.frame(12)
     if not (all(decision.get(k) == v for k, v in coordinates.items())
             and decision.get("type") == "submission_decision" and decision.get("committed") is True):

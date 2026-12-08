@@ -1249,6 +1249,36 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// The running local turn of a topic, read before a typed stop order.
+    pub fn stop_order_running_turn(&self, key: SessionKey) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session_id
+             WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running'
+             ORDER BY t.id DESC LIMIT 1",
+            params![key.chat_id, key.thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Whether the harness confirmed a native interruption of a local turn:
+    /// a cancelled turn, or a routed instruction whose native interrupt was
+    /// confirmed. Ending only Gateway's collector is not a native stop.
+    pub fn stop_order_native_confirmed(&self, turn: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='cancelled')
+                 OR EXISTS(SELECT 1 FROM interaction_instructions
+                     WHERE json_extract(doc,'$.local_turn')=?1
+                       AND json_extract(doc,'$.native_interrupt_confirmed')=1)",
+            [turn],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     pub fn delete_session(&self, key: SessionKey) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;

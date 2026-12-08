@@ -1443,6 +1443,12 @@ async fn apply_route(
         }
         Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
             let started = std::time::Instant::now();
+            let turn = app
+                .shared
+                .store
+                .stop_order_running_turn(expected)
+                .ok()
+                .flatten();
             let requested = app.shared.store.conversation_interruption_apply(
                 input.human,
                 &input.id,
@@ -1457,7 +1463,7 @@ async fn apply_route(
             let body = crate::interaction::explicit_selector(&input.text)
                 .map_or(input.text.as_str(), |(_, body)| body);
             if requested == Some(true) && crate::stop_phrase::is_stop_order(body) {
-                app.confirm_stop_order(expected, started, None);
+                app.confirm_stop_order(expected, turn, started, None);
             }
             return Ok(());
         }
