@@ -42,13 +42,13 @@ WE_SEND_METHODS = frozenset({"we.converse"})
 WE_OBSERVATION_METHODS = frozenset({"runtime.status", "we.conversation.page"})
 WE_RETURN_TTL_MS = 30_000
 MEMBERS_SCHEMA = "daimon-gateway.matrix-members/v1"
-MAX_MEMBERS = 256
+# 128 members at the longest signed address (317 characters) plus their
+# being references stay below the 64 KiB host reply bound; the serialized
+# answer is checked against it as well.
+MAX_MEMBERS = 128
+# Below the Gateway's 65,536-byte host reply bound, leaving room for framing.
+MAX_MEMBERS_ANSWER_BYTES = 65000
 MAX_MEMBERSHIP_RECORDS = 4096
-POLICY_SCHEMA = "dm.tribe.admission-policy/v1"
-ADMISSION_SCHEMA = "dm.tribe.admission/v1"
-REMOVAL_SCHEMA = "dm.tribe.removal/v1"
-MEMBER_BEING = re.compile(r"dm:being:v1:[A-Za-z0-9_-]{43}")
-MEMBER_HOME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}@[a-z0-9][a-z0-9.-]{0,252}")
 
 
 def host_timeout():
@@ -239,76 +239,57 @@ def body_status(value, client, *, timeout=10):
     }
 
 
-def verified_members(records, *, steward, tribe_ref):
+def verified_members(records, *, steward, tribe_ref, pinned=()):
     """Active members of one tribe from adopted records (specs/tribe-membership.md).
 
-    `steward` is the pinned steward key (`kid`, `verify(schema, body, entry)`).
-    Every steward signature is verified again here; a co-signature was verified
-    by this host's mailbox when it adopted the record, as on its own restart.
-    A member is an admission without a removal; its signed home mailbox address
-    is the only label returned. Any invalid record refuses the whole answer.
+    The owning verifier decides every rule: the records are replayed through
+    `daimon_matrix.tribe_membership.MembershipRegistry` exactly as its
+    constructor reloads its own store on restart (`_verify(at_adoption=False)`,
+    then the host's pinned policies), but with no database, so nothing is
+    written. Upstream follow-up: a public read-only reader in the SDK would
+    replace this use of the registry's restart path. Any refused record
+    refuses the whole answer. A member's signed home mailbox address is the
+    only label returned.
     """
+    from daimon_matrix.tribe_membership import MembershipError, MembershipRegistry
+
     if not isinstance(records, list) or len(records) > MAX_MEMBERSHIP_RECORDS:
         raise MatrixExecutionError("Bounded adopted membership required")
-    policy = False
-    admissions = {}
-    removals = {}
-    for record in records:
-        if (
-            not isinstance(record, dict)
-            or set(record) != {"record", "signatures"}
-            or not isinstance(record["signatures"], dict)
-            or not isinstance(record["record"], dict)
-        ):
-            raise MatrixExecutionError("Adopted membership record invalid")
-        body = record["record"]
-        if body.get("tribe_ref") != tribe_ref:
-            continue
-        schema = body.get("schema")
-        signature = record["signatures"].get("steward")
-        if (
-            schema not in (POLICY_SCHEMA, ADMISSION_SCHEMA, REMOVAL_SCHEMA)
-            or not isinstance(signature, dict)
-            or signature.get("kid") != steward.kid
-            or not steward.verify(schema, body, signature)
-        ):
-            raise MatrixExecutionError("Adopted membership record failed steward verification")
-        if schema == POLICY_SCHEMA:
-            if body.get("steward_kid") != steward.kid:
-                raise MatrixExecutionError("Adopted membership record failed steward verification")
-            policy = True
-            continue
-        being = body.get("being_ref")
-        admission = body.get("admission_id")
-        if not isinstance(being, str) or not MEMBER_BEING.fullmatch(being) or not isinstance(admission, str):
-            raise MatrixExecutionError("Adopted membership record invalid")
-        if schema == ADMISSION_SCHEMA:
-            home = body.get("home")
-            if not isinstance(home, str) or not MEMBER_HOME.fullmatch(home):
-                raise MatrixExecutionError("Adopted membership record invalid")
-            admissions[admission] = (being, home)
-        else:
-            removals[admission] = being
-    if not policy:
+    try:
+        registry = MembershipRegistry(None, steward=steward)
+        for index, record in enumerate(records):
+            try:
+                registry._remember(record, *registry._verify(record, at_adoption=False))
+            except MembershipError as error:
+                raise MatrixExecutionError(
+                    f"Adopted membership record {index} refused: {error.code}"
+                ) from error
+        registry.pin(list(pinned))
+    except MembershipError as error:
+        raise MatrixExecutionError(f"Adopted membership refused: {error.code}") from error
+    if registry.policy(tribe_ref) is None:
         raise MatrixExecutionError("Adopted tribe admission policy unavailable")
+    # Adoption refuses these; a store that holds them anyway is not trusted.
+    orphans = sorted(set(registry._removals) - set(registry._admissions))
+    if orphans:
+        raise MatrixExecutionError(f"Adopted removal of admission {orphans[0]} has no admission")
     active = {}
-    for admission, (being, home) in admissions.items():
-        if admission in removals:
-            if removals[admission] != being:
-                raise MatrixExecutionError("Adopted membership record invalid")
-            continue
-        if being in active:
-            raise MatrixExecutionError("Duplicate active admission")
-        active[being] = home
-    if any(admission not in admissions for admission in removals):
-        raise MatrixExecutionError("Adopted removal without its admission")
+    for row in registry.members(tribe_ref):
+        if row["being_ref"] in active:
+            raise MatrixExecutionError(
+                f"Duplicate active admission {row['admission_id']} for {row['being_ref']}"
+            )
+        active[row["being_ref"]] = row["home"]
     if len(active) > MAX_MEMBERS:
-        raise MatrixExecutionError("Adopted membership exceeds bound")
-    return {
+        raise MatrixExecutionError(f"Adopted membership exceeds {MAX_MEMBERS} members")
+    answer = {
         "schema": MEMBERS_SCHEMA,
         "tribe_ref": tribe_ref,
         "members": [{"being_ref": being, "home": home} for being, home in sorted(active.items())],
     }
+    if len(json.dumps(answer, separators=(",", ":")).encode()) > MAX_MEMBERS_ANSWER_BYTES:
+        raise MatrixExecutionError("Adopted membership answer exceeds the host reply bound")
+    return answer
 
 
 def adopted_members(value, binding_path):
@@ -324,7 +305,6 @@ def adopted_members(value, binding_path):
     from urllib.parse import quote
 
     from daimon_matrix.messaging_config import config_digest, protected_read, read_document
-    from daimon_matrix.tribe_membership import steward_key
 
     source = closed(value["source"], ("being_ref", "embodiment_id"))
     binding = strict_json(protected_read(binding_path))
@@ -360,8 +340,9 @@ def adopted_members(value, binding_path):
         ).fetchall()
     return verified_members(
         [json.loads(raw) for (raw,) in rows],
-        steward=steward_key(application["membership"]["steward"]),
+        steward=application["membership"]["steward"],
         tribe_ref=application["tribe"]["tribe_ref"],
+        pinned=application["membership"].get("policies") or [],
     )
 
 

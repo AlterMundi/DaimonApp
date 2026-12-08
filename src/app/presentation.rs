@@ -281,14 +281,15 @@ fn source_label(shared: &AppShared, source: &mut serde_json::Value) -> Result<()
             });
         let own = own || source["kind"] == "matrix_response";
         source["direction"] = json!(if own { "outgoing" } else { "incoming" });
-        // Labels come from a recent live membership answer; otherwise the
-        // signed being reference itself, never a configured name.
+        // Labels come from a verified membership answer, possibly from before
+        // a later removal (presentation only); otherwise the signed being
+        // reference itself, never a configured name.
         let being = author["being_ref"].as_str();
         let name = cfg
             .matrix_transport
             .as_ref()
             .zip(being)
-            .and_then(|(transport, being)| super::matrix::recent_name(transport, being))
+            .and_then(|(transport, being)| super::matrix::historical_name(transport, being))
             .unwrap_or_else(|| being.unwrap_or("Unknown sender").to_owned());
         source["label"] = json!(format!(
             "Matrix · {} · {name}",

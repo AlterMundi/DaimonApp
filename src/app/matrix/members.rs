@@ -3,12 +3,21 @@
 //! The configured owner host reads the adopted steward-signed admissions and
 //! removals of this host's tribe (`--members`) at send time. Each member's
 //! steward-signed home mailbox address (`being@host`) is its selectable label.
-//! Nothing here keeps a configured or stale copy: a send always resolves live,
-//! and capabilities use at most a few seconds of the last live answer.
+//! Nothing here keeps a configured or stale copy for selection: a send always
+//! resolves live, and capabilities use at most a few seconds of the last live
+//! answer. Labels of already-retained messages may use the last verified
+//! answer, marked historical; they never select a destination.
 use super::*;
 
 /// Upper bound on one live membership answer; larger answers are refused.
-pub(super) const MAX_MEMBERS: usize = 256;
+/// 128 members at the longest signed address stay below the 64 KiB host
+/// reply bound, which the owner host also checks on the serialized answer.
+pub(super) const MAX_MEMBERS: usize = 128;
+/// A cold capabilities read gives up after this long; a send uses the
+/// transport's own deadline.
+const CAPABILITIES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bound on retained historical labels per transport.
+const MAX_HISTORICAL_LABELS: usize = 4096;
 /// Bounded reuse of a live answer for capabilities and labels, never for sends.
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const SCHEMA: &str = "daimon-gateway.matrix-members/v1";
@@ -41,6 +50,13 @@ struct Member {
 
 type Cache = std::collections::BTreeMap<String, (std::time::Instant, Vec<LiveTarget>)>;
 static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Cache::new());
+/// Single flight for cold capabilities reads: concurrent callers wait for one
+/// host process and then reuse its answer.
+static FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+type Labels = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+/// being_ref -> label from verified answers, for presentation of retained
+/// messages only. Never consulted for selection.
+static HISTORICAL: std::sync::Mutex<Labels> = std::sync::Mutex::new(Labels::new());
 
 fn cache_key(transport: &MatrixTransportConfig) -> String {
     serde_json::to_string(&(&transport.command, &transport.source)).unwrap_or_default()
@@ -117,7 +133,15 @@ pub(super) async fn resolve(transport: &MatrixTransportConfig) -> Result<Vec<Liv
     cache.retain(|_, (at, _)| at.elapsed() <= CACHE_TTL);
     match &resolved {
         Ok(targets) => {
-            cache.insert(key, (std::time::Instant::now(), targets.clone()));
+            cache.insert(key.clone(), (std::time::Instant::now(), targets.clone()));
+            let mut historical = HISTORICAL.lock().expect("Matrix labels poisoned");
+            let labels = historical.entry(key).or_default();
+            if labels.len() + targets.len() > MAX_HISTORICAL_LABELS {
+                labels.clear();
+            }
+            for target in targets {
+                labels.insert(target.destination.being().to_owned(), target.name.clone());
+            }
         }
         // A failed read also retires the previous answer: nothing older is shown.
         Err(_) => {
@@ -137,21 +161,49 @@ fn fresh(transport: &MatrixTransportConfig) -> Option<Vec<LiveTarget>> {
         .map(|(_, targets)| targets.clone())
 }
 
-/// Capabilities listing: a live answer at most a few seconds old.
+/// Capabilities listing: a live answer at most a few seconds old. Concurrent
+/// cold callers share one host process.
 pub(super) async fn listed(transport: &MatrixTransportConfig) -> Result<Vec<LiveTarget>> {
+    if let Some(targets) = fresh(transport) {
+        return Ok(targets);
+    }
+    let _flight = FLIGHT.lock().await;
     match fresh(transport) {
         Some(targets) => Ok(targets),
         None => resolve(transport).await,
     }
 }
 
-/// Presentation only: the label of a being in a live answer at most a few
-/// seconds old. Absent, the caller shows the signed being reference.
-pub(crate) fn recent_name(transport: &MatrixTransportConfig, being_ref: &str) -> Option<String> {
-    fresh(transport)?
-        .into_iter()
-        .find(|target| target.destination.being() == being_ref)
-        .map(|target| target.name)
+/// `listed`, abandoned (and its host process stopped) when the request
+/// closes, the Gateway shuts down or a short deadline passes.
+pub(super) async fn listed_until(
+    transport: &MatrixTransportConfig,
+    closed: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Vec<LiveTarget>> {
+    tokio::select! {
+        biased;
+        _ = closed.cancelled() => bail!("{UNAVAILABLE}: membership read closed"),
+        _ = shutdown.cancelled() => bail!("{UNAVAILABLE}: membership read shutdown"),
+        result = tokio::time::timeout(CAPABILITIES_DEADLINE, listed(transport)) => {
+            result.map_err(|_| anyhow!("{UNAVAILABLE}: membership read deadline"))?
+        }
+    }
+}
+
+/// Presentation only: the label a verified answer gave this being, possibly
+/// from before a later removal. Absent, the caller shows the signed being
+/// reference. Never used to select a destination.
+pub(crate) fn historical_name(
+    transport: &MatrixTransportConfig,
+    being_ref: &str,
+) -> Option<String> {
+    HISTORICAL
+        .lock()
+        .expect("Matrix labels poisoned")
+        .get(&cache_key(transport))?
+        .get(being_ref)
+        .cloned()
 }
 
 /// One live member by its label, its signed home address or its being
@@ -263,7 +315,10 @@ print(json.dumps(dict(schema="daimon-gateway.matrix-members/v1", tribe_ref="trib
             "A bare label shared with a local topic needs the address"
         );
         assert_eq!(listed(&config).await.unwrap(), targets);
-        assert_eq!(recent_name(&config, &being('B')).as_deref(), Some("peer"));
+        assert_eq!(
+            historical_name(&config, &being('B')).as_deref(),
+            Some("peer")
+        );
     }
 
     #[tokio::test]
@@ -305,7 +360,11 @@ print(json.dumps(dict(schema="daimon-gateway.matrix-members/v1", tribe_ref="trib
             listed(&config).await.is_err(),
             "No earlier answer is reused"
         );
-        assert_eq!(recent_name(&config, &being('G')), None);
+        // A retained message keeps its historical label; nothing is selectable.
+        assert_eq!(
+            historical_name(&config, &being('G')).as_deref(),
+            Some("known")
+        );
         // An oversized or malformed answer is refused, not truncated.
         let many = (0..=MAX_MEMBERS)
             .map(|n| json!({"being_ref":format!("dm:being:v1:{n:0>43}"),"home":format!("m{n}@host.example")}))
@@ -317,5 +376,91 @@ print(json.dumps(dict(schema="daimon-gateway.matrix-members/v1", tribe_ref="trib
             json!([{"being_ref":being('H'),"home":"Not An Address"}]),
         );
         assert!(resolve(&config).await.is_err());
+    }
+
+    /// A host that records each start and answers after `delay` seconds.
+    fn counting(
+        state: &std::path::Path,
+        count: &std::path::Path,
+        delay: f64,
+    ) -> MatrixTransportConfig {
+        let script = r#"
+import json, sys, time
+assert sys.argv[-1] == "--members", sys.argv
+with open(sys.argv[2], "a") as f:
+    f.write("x")
+time.sleep(float(sys.argv[3]))
+with open(sys.argv[1]) as f:
+    members = json.load(f)
+print(json.dumps(dict(schema="daimon-gateway.matrix-members/v1", tribe_ref="tribe:fixture", members=members)))
+"#;
+        let mut config = transport(state);
+        config.command = vec![
+            "python3".into(),
+            "-c".into(),
+            script.into(),
+            state.to_string_lossy().into_owned(),
+            count.to_string_lossy().into_owned(),
+            delay.to_string(),
+        ];
+        config
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_capabilities_share_one_host_process() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("members.json");
+        let count = directory.path().join("count");
+        write(
+            &state,
+            json!([{"being_ref":being('J'),"home":"once@host-j.example"}]),
+        );
+        let config = counting(&state, &count, 0.3);
+        let (a, b, c, d) = tokio::join!(
+            listed(&config),
+            listed(&config),
+            listed(&config),
+            listed(&config)
+        );
+        for result in [a, b, c, d] {
+            assert_eq!(result.unwrap()[0].name, "once");
+        }
+        assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    }
+
+    #[tokio::test]
+    async fn a_cold_capabilities_read_stops_when_its_request_closes() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("members.json");
+        let count = directory.path().join("count");
+        write(
+            &state,
+            json!([{"being_ref":being('K'),"home":"slow@host-k.example"}]),
+        );
+        let mut config = counting(&state, &count, 30.0);
+        config.timeout_seconds = 60;
+        let closed = CancellationToken::new();
+        let shutdown = CancellationToken::new();
+        let started = std::time::Instant::now();
+        let close = closed.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            close.cancel();
+        });
+        let error = listed_until(&config, &closed, &shutdown)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("closed"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let shutdown_first = CancellationToken::new();
+        shutdown_first.cancel();
+        assert!(
+            listed_until(&config, &CancellationToken::new(), &shutdown_first)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("shutdown")
+        );
     }
 }

@@ -662,12 +662,19 @@ published v4 application, verifies every steward signature again and answers
 `daimon-gateway.matrix-members/v1`: each active member's `being_ref` and signed home
 mailbox address (`being@host`). The being itself is excluded. A member's label is
 the local part of that address, or the whole address when two members share it;
-no display name is configured or hard-coded. A send resolves the members again
-at send time, so a removed member is no longer selectable; capabilities and
-labels reuse a live answer for at most five seconds. When the source is
+no display name is configured or hard-coded. The owner host replays the adopted
+records through the SDK's own membership registry (its restart path, with no
+database), so a record the registry would refuse refuses the whole answer. A
+send resolves the members again at send time, so a removed member is no longer
+selectable; capabilities reuse a live answer for at most five seconds, and
+concurrent cold reads share one host process that stops when the request
+closes, the Gateway shuts down or ten seconds pass. When the source is
 unavailable, capabilities report `matrix_targets_unavailable` and
-`matrix_request` refuses: there is no stale or configured fallback. An answer
-above 256 members is refused rather than truncated. A host that has not been
+`matrix_request` refuses: there is no stale or configured fallback. Labels of
+already-retained Matrix messages may use the last verified answer, including a
+since-removed member's label; that label never selects a destination. An answer
+above 128 members, or above the host reply bound, is refused rather than
+truncated. A host that has not been
 rebuilt to the v4 mailbox application has no live source and therefore no
 selectable Matrix destination.
 

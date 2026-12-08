@@ -2596,107 +2596,137 @@ class TaskRelationTests(unittest.TestCase):
         self.assertEqual(task, canonical(value))
 
 
-class FakeSteward:
-    """Signature checks without the SDK: a signature is valid when it names its body."""
-
-    kid = "steward:fixture"
-
-    def verify(self, schema, body, entry):
-        return entry.get("signature") == schema + ":" + body.get("tribe_ref", "")
-
-
+@unittest.skipUnless(
+    importlib.util.find_spec("daimon_matrix.tribe_membership") is not None,
+    "the selected SDK predates tribe membership v2",
+)
 class AdoptedMembersTests(unittest.TestCase):
-    """The --members answer is the live adopted membership, never a configured list."""
+    """The --members answer is the live adopted membership, verified by the SDK registry."""
 
     tribe = "tribe:fixture"
+
+    def setUp(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from daimon_matrix import tribe_membership as tm
+
+        self.tm = tm
+        self.key = Ed25519PrivateKey.generate()
+        self.public = self.key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        self.co_key = Ed25519PrivateKey.generate()
+        self.clock = iter(range(1, 1000))
 
     def being(self, c):
         return "dm:being:v1:" + c * 43
 
-    def signed(self, body, signature=None):
-        schema = body["schema"]
-        return {
-            "record": {"tribe_ref": self.tribe, **body},
-            "signatures": {"steward": {
-                "kid": FakeSteward.kid,
-                "signature": signature or schema + ":" + self.tribe,
-            }},
-        }
+    def policy(self, co_signer=False, tribe=None):
+        return self.tm.sign_policy(
+            tribe_ref=tribe or self.tribe, steward=self.key.sign, steward_public=self.public,
+            co_signer_being_ref=self.being("Z") if co_signer else None,
+            co_signer=("embodiment:co", self.co_key.sign) if co_signer else None,
+            issued_at_ms=next(self.clock))
 
-    def policy(self):
-        return self.signed({"schema": "dm.tribe.admission-policy/v1", "steward_kid": FakeSteward.kid})
+    def admission(self, being, home, *, co_signer=False, tribe=None, admission_id=None):
+        return self.tm.sign_admission(
+            tribe_ref=tribe or self.tribe, being_ref=being, authority_manifest_hash="a" * 64,
+            home=home, endpoint=None, steward=self.key.sign, steward_public=self.public,
+            co_signer=("embodiment:co", self.co_key.sign) if co_signer else None,
+            issued_at_ms=next(self.clock), admission_id=admission_id)
 
-    def admission(self, admission_id, being, home):
-        return self.signed({"schema": "dm.tribe.admission/v1", "admission_id": admission_id,
-                            "being_ref": being, "home": home})
+    def removal(self, admitted, *, co_signer=False, admission_id=None):
+        return self.tm.sign_removal(
+            tribe_ref=admitted["record"]["tribe_ref"],
+            admission_id=admission_id or admitted["record"]["admission_id"],
+            being_ref=admitted["record"]["being_ref"], signer=self.key.sign,
+            signer_public=self.public, issued_at_ms=next(self.clock),
+            co_signer=("embodiment:co", self.co_key.sign) if co_signer else None)
 
-    def removal(self, admission_id, being):
-        return self.signed({"schema": "dm.tribe.removal/v1", "admission_id": admission_id,
-                            "being_ref": being})
-
-    def members(self, records):
+    def members(self, records, pinned=()):
         from matrix_operator import verified_members
 
-        return verified_members(records, steward=FakeSteward(), tribe_ref=self.tribe)
+        return verified_members(records, steward=self.public, tribe_ref=self.tribe, pinned=list(pinned))
 
     def test_active_admissions_are_listed_and_removed_members_are_not(self):
+        leaving = self.admission(self.being("C"), "leaving@host-c.example")
         records = [
             self.policy(),
-            self.admission("a-1", self.being("B"), "peer@host-b.example"),
-            self.admission("a-2", self.being("C"), "leaving@host-c.example"),
-            self.removal("a-2", self.being("C")),
-            # Another tribe's records are not this tribe's members.
-            {**self.admission("a-3", self.being("D"), "other@host-d.example"),
-             "record": {**self.admission("a-3", self.being("D"), "other@host-d.example")["record"],
-                        "tribe_ref": "tribe:other"}},
+            self.policy(tribe="tribe:other"),
+            self.admission(self.being("B"), "peer@host-b.example"),
+            leaving,
+            self.removal(leaving),
+            # Another tribe's members are not this tribe's members.
+            self.admission(self.being("D"), "other@host-d.example", tribe="tribe:other"),
         ]
         self.assertEqual(self.members(records), {
             "schema": "daimon-gateway.matrix-members/v1",
             "tribe_ref": self.tribe,
             "members": [{"being_ref": self.being("B"), "home": "peer@host-b.example"}],
         })
+        # The host's pinned policy is enough when the store has none yet.
+        policy = self.policy()
+        self.assertEqual(
+            len(self.members([policy, self.admission(self.being("B"), "peer@host-b.example")],
+                             pinned=[policy])["members"]), 1)
 
-    def test_invalid_or_incomplete_membership_refuses_the_whole_answer(self):
-        admitted = self.admission("a-1", self.being("B"), "peer@host-b.example")
-        forged = self.signed(admitted["record"], signature="forged")
-        for case in (
-            [admitted],  # no adopted policy
-            [self.policy(), forged],
-            [self.policy(), admitted, self.removal("a-9", self.being("B"))],
-            [self.policy(), admitted, self.removal("a-1", self.being("C"))],
-            [self.policy(), self.admission("a-1", self.being("B"), "Not An Address")],
-            [self.policy(), admitted, self.admission("a-2", self.being("B"), "peer@host-b.example")],
-            "not a list",
-        ):
-            with self.assertRaises(MatrixExecutionError):
-                self.members(case)
+    def test_records_the_registry_refuses_refuse_the_whole_answer(self):
+        admitted = self.admission(self.being("B"), "peer@host-b.example")
+        forged = copy.deepcopy(admitted)
+        forged["record"]["home"] = "forged@host-x.example"
+        extra = copy.deepcopy(admitted)
+        extra["record"]["label"] = "unsigned"
+        not_uuid = copy.deepcopy(admitted)
+        not_uuid["record"]["admission_id"] = "a-1"
+        cases = {
+            "no adopted policy": [admitted],
+            "forged signature": [self.policy(), forged],
+            "unexpected field": [self.policy(), extra],
+            "admission id is not a UUID": [self.policy(), not_uuid],
+            "co-signed removal": [self.policy(), admitted, self.removal(admitted, co_signer=True)],
+            "missing policy co-signature": [self.policy(co_signer=True), admitted],
+            "removal without its admission": [
+                self.policy(), admitted, self.removal(admitted, admission_id=str(uuid.uuid4()))],
+            "not a list": "not a list",
+        }
+        for name, records in cases.items():
+            with self.subTest(name), self.assertRaises(MatrixExecutionError):
+                self.members(records)
+        # A co-signed admission under a co-signing policy is accepted on reload.
+        co_signed = self.admission(self.being("B"), "peer@host-b.example", co_signer=True)
+        self.assertEqual(len(self.members([self.policy(co_signer=True), co_signed])["members"]), 1)
 
-    @unittest.skipUnless(
-        importlib.util.find_spec("daimon_matrix.tribe_membership") is not None,
-        "the selected SDK predates tribe membership v2",
-    )
+    def test_duplicate_active_admission_names_the_record(self):
+        first = self.admission(self.being("B"), "peer@host-b.example")
+        second = self.admission(self.being("B"), "peer@host-b.example")
+        with self.assertRaises(MatrixExecutionError) as raised:
+            self.members([self.policy(), first, second])
+        self.assertTrue(any(record["record"]["admission_id"] in str(raised.exception)
+                            for record in (first, second)))
+
+    def test_an_answer_above_the_member_bound_is_refused(self):
+        from matrix_operator import MAX_MEMBERS
+
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        records = [self.policy()] + [
+            self.admission("dm:being:v1:" + alphabet[n // 64] + alphabet[n % 64] + "A" * 41,
+                           f"m{n}@host.example")
+            for n in range(MAX_MEMBERS + 1)
+        ]
+        with self.assertRaises(MatrixExecutionError):
+            self.members(records)
+        self.assertEqual(len(self.members(records[:-1])["members"]), MAX_MEMBERS)
+
     def test_reads_the_adopted_store_of_the_current_application_read_only(self):
-        import sqlite3
         import tempfile
 
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
         from daimon_core.canonical import b64url, canonical_bytes
-        from daimon_matrix import tribe_membership as tm
         from daimon_matrix.messaging_config import config_digest
         from matrix_operator import adopted_members
 
-        key = Ed25519PrivateKey.generate()
-        public = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        tm = self.tm
         source = {"being_ref": self.being("A"), "embodiment_id": "embodiment:source"}
-        policy = tm.sign_policy(tribe_ref=self.tribe, steward=key.sign, steward_public=public,
-                                issued_at_ms=1)
-        stay = tm.sign_admission(tribe_ref=self.tribe, being_ref=self.being("B"),
-                                 authority_manifest_hash="a" * 64, home="peer@host-b.example",
-                                 endpoint=None, steward=key.sign, steward_public=public, issued_at_ms=2)
-        leave = tm.sign_admission(tribe_ref=self.tribe, being_ref=self.being("C"),
-                                  authority_manifest_hash="b" * 64, home="gone@host-c.example",
-                                  endpoint=None, steward=key.sign, steward_public=public, issued_at_ms=3)
+        policy = self.policy()
+        stay = self.admission(self.being("B"), "peer@host-b.example")
+        leave = self.admission(self.being("C"), "gone@host-c.example")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "application"
             generation = "generation-" + "1" * 32
@@ -2710,7 +2740,7 @@ class AdoptedMembersTests(unittest.TestCase):
             application = {
                 "schema": "dm.messaging.application/v4",
                 "tribe": {"channel_id": "tribe", "tribe_ref": self.tribe},
-                "membership": {"steward": str(b64url(public)), "store": "membership.sqlite",
+                "membership": {"steward": str(b64url(self.public)), "store": "membership.sqlite",
                                "policies": [policy], "records": []},
             }
             protected(root / generation / "application.json", application)
@@ -2721,7 +2751,8 @@ class AdoptedMembersTests(unittest.TestCase):
             protected(binding, {"schema": "telecodex.matrix-host-binding/v1", "source": source,
                                 "messaging": {"client_config": str(root / "client.json")},
                                 "observation": {}})
-            registry = tm.MembershipRegistry(root / "membership.sqlite", steward=public, pinned=[policy])
+            registry = tm.MembershipRegistry(root / "membership.sqlite", steward=self.public,
+                                             pinned=[policy])
             self.assertEqual(registry.adopt_all([stay, leave])[1], [])
             selected = {"source": source}
             self.assertEqual(
@@ -2729,9 +2760,7 @@ class AdoptedMembersTests(unittest.TestCase):
                 ["peer@host-b.example", "gone@host-c.example"],
             )
             # A removal adopted by the mailbox is visible on the next read.
-            registry.adopt(tm.sign_removal(tribe_ref=self.tribe, admission_id=leave["record"]["admission_id"],
-                                           being_ref=self.being("C"), signer=key.sign,
-                                           signer_public=public, issued_at_ms=4))
+            registry.adopt(self.removal(leave))
             registry.close()
             before = (root / "membership.sqlite").read_bytes()
             self.assertEqual(
@@ -2739,12 +2768,22 @@ class AdoptedMembersTests(unittest.TestCase):
                 ["peer@host-b.example"],
             )
             self.assertEqual((root / "membership.sqlite").read_bytes(), before)
+            with closing_connection(root / "membership.sqlite") as connection:
+                self.assertEqual(connection.execute(
+                    "SELECT count(*) FROM membership_record").fetchone(), (4,))
             with self.assertRaises(MatrixExecutionError):
                 adopted_members({"source": {**source, "embodiment_id": "embodiment:other"}}, binding)
             # A host without a current rebuilt application has no live source.
             (root / "publication.json").unlink()
             with self.assertRaises(Exception):
                 adopted_members(selected, binding)
+
+
+def closing_connection(path):
+    import sqlite3
+    from contextlib import closing
+
+    return closing(sqlite3.connect(path))
 
 
 if __name__ == "__main__":

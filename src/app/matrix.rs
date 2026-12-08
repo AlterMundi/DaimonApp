@@ -10,9 +10,13 @@ use serde_json::{Value, json};
 mod foreground;
 mod members;
 pub(super) use foreground::authenticate_foreground_body;
-pub(super) use members::recent_name;
+pub(super) use members::historical_name;
 
-pub(super) async fn capabilities(shared: &AppShared, value: &mut Value) -> Result<()> {
+pub(super) async fn capabilities(
+    shared: &AppShared,
+    value: &mut Value,
+    closed: &CancellationToken,
+) -> Result<()> {
     let profile = super::routing::profile(shared)?;
     let Some(transport) = &profile.matrix_transport else {
         return Ok(());
@@ -22,7 +26,7 @@ pub(super) async fn capabilities(shared: &AppShared, value: &mut Value) -> Resul
     value["operations"]["matrix_response"] = json!({"arguments":{"action":"pending, status, defer, no_reply, reply or inspect","message_id":"Exact retained native original UUID; omitted for pending","after":"pending only: optional returned row cursor","revision":"defer/no_reply/reply: exact conversation source revision","reason":"defer/no_reply: bounded reason","condition":"defer only: explicit next condition, not a timer or new authority","text":"reply only: bounded own speech, never rewritten human speech"},"description":"Track native original handling in this same integrator. pending/status are read-only; defer retains an unresolved reason/condition. no_reply explicitly records that this original needs neither a reply nor further work; it sends nothing and does not complete a task. Do not use it to dismiss unfinished work. reply freezes one intent before calling the existing signed Matrix reply with its native parent/group-or-direct audience. Repeated identical reply only inspects retained state; changed text refuses. Missing ACK stays uncertain; inspect uses delivery only and never replays. Does not grant peer model execution or mark a task completed. Heartbeat-owned mutation requires its live exact physical owner/generation; pause fences future mutation. Report meaningful actions and uncertain outcomes in this Conversation."});
     value["matrix_transport"] = json!({"configured":profile.matrix_transport.is_some(),"receiving_execution":"Independent admission required; technical send never activates a model","uncertain":"Inspect retained native send; do not repeat or select an alternate destination"});
     // The being's live signed tribe membership, never a configured list.
-    match members::listed(transport).await {
+    match members::listed_until(transport, closed, &shared.shutdown).await {
         Ok(targets) => {
             value["matrix_targets"] = json!(
                 targets
