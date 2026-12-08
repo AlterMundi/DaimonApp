@@ -172,7 +172,7 @@ timeout_seconds=5
         assert request[1]["argv"] == ["--console-workspace-settle", str(profile)], request
         assert settled["console_settle"] == "settled" and settled["console"]["settled"] is True, settled
         refused = journey.read("topics", "workspace", "abort", "7", str(session), MIGRATION, ok=False)
-        assert refused is not None
+        assert "recover forward" in json.dumps(refused), refused
         assert journey.row("SELECT cwd FROM sessions WHERE id=?", (session,)) == [(target,)]
         print("PASS settle ran the selected Claude worker once and fenced abort")
 
