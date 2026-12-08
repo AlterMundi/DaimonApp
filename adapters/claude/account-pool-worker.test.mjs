@@ -399,6 +399,15 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
       assert.deepEqual((await exposures()).at(-1), { config: slots[0], resume: native });
       assert.deepEqual((await pool(root, 'report')).recentTransitions, []);
 
+      // An early offer for a retained scope this profile cannot prove (for
+      // example after a scope input changed) continues on the usable origin's
+      // rules: the input is held for the owner, never as a capacity wait.
+      await nearlyFull();
+      const drifted = await turn({ freshNativeSessionId: other, resume: { sessionId: native, scope: 'e'.repeat(64) } });
+      assert.deepEqual(drifted.first, { ...correlation, type: 'outcome', outcome: {
+        phase: 'not_submitted', reason: 'claude_resume_scope_unproved' } });
+      assert.deepEqual((await pool(root, 'report')).recentTransitions, []);
+
       // Without the conflict the same early offer commits before any refusal.
       await rm(join(conflict, native + '.jsonl'));
       await nearlyFull();
@@ -409,6 +418,156 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
       assert.deepEqual((await exposures()).at(-1), { config: slots[1], resume: native });
       assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target, reason }) =>
         [origin, target, reason]), [['ai001', 'ai002', 'headroom']]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+test('a usable slot with an unknown retained scope holds for the owner; listed earlier DMK commands resume and move',
+  { timeout: 60_000 }, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'claude-pool-dmk-'));
+    try {
+      const [slot, spare] = ['ai001', 'ai002'].map(name => join(root, name, 'config'));
+      for (const directory of [slot, spare]) {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await chmod(join(directory, '..'), 0o700);
+        await chmod(directory, 0o700);
+      }
+      await mkdir(join(root, 'state'), { mode: 0o700 });
+      await chmod(join(root, 'state'), 0o700);
+      const cli = join(root, 'claude-fixture');
+      const sdk = join(root, 'fixture.mjs');
+      const exposure = join(root, 'exposure.jsonl');
+      const emailOf = 'const emailOf = dir => dir?.includes("/ai002/") ? "b@example.test" : "a@example.test";';
+      await writeFile(cli, '#!' + process.execPath + '\n' + emailOf + '\n'
+        + 'if (process.argv.slice(2).join(" ") !== "auth status") process.exit(2);\n'
+        + 'console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty",'
+        + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
+      await writeFile(sdk, emailOf + '\n' + [
+        "import { appendFile } from 'node:fs/promises';",
+        'export const tool = (name) => ({ name });',
+        'export const createSdkMcpServer = (description) => description;',
+        'export function query({ prompt, options }) {',
+        '  return {',
+        '    async initializationResult() {',
+        "      return { claude_code_version: 'fixture-version', account: {",
+        "        email: emailOf(options.env.CLAUDE_CONFIG_DIR), apiProvider: 'firstParty', subscriptionType: 'max' } };",
+        '    },',
+        '    async supportedCommands() { return []; },',
+        "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools },",
+        "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: [{ name: 'dmk_recall' }, { name: 'hmk_recall' }] }]; },",
+        '    async *[Symbol.asyncIterator]() {',
+        '      for await (const request of prompt) {',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
+        "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
+        "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Fixture reply.' };",
+        '      }',
+        '    },',
+        '    close() {},',
+        '  };',
+        '}',
+      ].join('\n'));
+      await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
+        accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot }], failover: true }),
+      { mode: 0o600 });
+      await chmod(join(root, 'pool.json'), 0o600);
+      const body = { beingRef: 'being-test', embodimentId: 'body-test',
+        incarnationId: 'incarnation-test', manifestHash: 'manifest-test' };
+      const status = { schema: 'dm.runtime.status/v1', integrity: 'ok', manifest_hash: body.manifestHash,
+        being_ref: body.beingRef, local_origin: { embodiment_id: body.embodimentId, incarnation_id: body.incarnationId } };
+      const bindingFile = join(root, 'dmk-binding.json');
+      await writeFile(bindingFile, JSON.stringify({ schema: 'hmk.deep-recall.binding/v1',
+        being_ref: body.beingRef, body_ref: 'body-dmk' }), { mode: 0o600 });
+      const before = ['/usr/bin/python3', '/runtime/previous/dmk_mcp.py'];
+      const current = ['/usr/bin/python3', '/runtime/current/dmk_mcp.py'];
+      const selection = join(root, 'profile.json');
+      const profile = async extra => {
+        await rm(selection, { force: true });
+        await writeFile(selection, JSON.stringify({
+          sdk, cwd: root, home: root, binary: cli, subscriptionEmail: 'a@example.test',
+          accountPoolFile: join(root, 'pool.json'), cliVersion: 'fixture-version', model: 'fixture-model',
+          matrixStatusCommand: [process.execPath, '-e', 'console.log(process.argv[1])', JSON.stringify(status), '--'],
+          body, ...extra,
+        }), { mode: 0o600 });
+      };
+      async function turn(start) {
+        const worker = spawn(process.execPath, [executable, '--profile', selection],
+          { env: { HOME: root }, stdio: ['pipe', 'pipe', 'ignore'] });
+        const exited = once(worker, 'close');
+        const lines = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
+        try {
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'start', humanOriginal: false,
+            text: 'Synthetic pooled original.', body, ...start }) + '\n');
+          const first = JSON.parse((await lines.next()).value);
+          if (first.type !== 'prepare_submission') {
+            worker.stdin.end();
+            return { first };
+          }
+          worker.stdin.write(JSON.stringify({ ...correlation, type: 'submission_decision',
+            sessionId: correlation.sessionId, committed: true }) + '\n');
+          const last = JSON.parse((await lines.next()).value);
+          assert.equal((await exited)[0], 0);
+          return { first, last };
+        } finally {
+          worker.kill();
+          await exited;
+        }
+      }
+      const exposures = async () => (await readFile(exposure, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+
+      await profile({ sharedDmk: { command: before, bindingFile, bodyRef: 'body-dmk' } });
+      const opened = await turn({ freshNativeSessionId: native, resume: null });
+      assert.equal(opened.first.type, 'prepare_submission', JSON.stringify(opened.first));
+      assert.equal(opened.last.outcome.phase, 'completed');
+      const recorded = { sessionId: native, scope: opened.first.sessionScope };
+
+      // An upgraded DMK runtime changes the scope. The usable slot does not
+      // pretend to wait for capacity, and the session is not declared gone:
+      // the input is held for an owner configuration fix.
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' } });
+      const refused = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.deepEqual(refused.first, { ...correlation, type: 'outcome', outcome: {
+        phase: 'not_submitted', reason: 'claude_resume_scope_unproved' } });
+
+      // A listed earlier command resumes the same native session on the new runtime.
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before] });
+      const resumed = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(resumed.first.type, 'prepare_submission', JSON.stringify(resumed.first));
+      assert.equal(resumed.first.nativeSessionId, native);
+      assert.equal(resumed.first.sessionScope, recorded.scope);
+      assert.equal(resumed.last.outcome.phase, 'completed');
+      assert.equal((await exposures()).at(-1).resume, native);
+
+      // A quota move of that session proves the same earlier-command scope.
+      await rm(join(root, 'pool.json'));
+      await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
+        accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot },
+          { slot: 'ai002', email: 'b@example.test', configurationDirectory: spare }], failover: true }),
+      { mode: 0o600 });
+      const history = join(slot, 'projects', root.replace(/[^A-Za-z0-9-]/g, '-'));
+      await mkdir(history, { recursive: true, mode: 0o700 });
+      await writeFile(join(history, native + '.jsonl'), '{"type":"user"}\n', { mode: 0o600 });
+      await chmod(join(history, native + '.jsonl'), 0o600);
+      await pool(root, 'limit', { native, resetsAt: Math.floor(Date.now() / 1000) + 3600 });
+      const moved = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(moved.first.type, 'prepare_submission', JSON.stringify(moved.first));
+      assert.equal(moved.first.nativeSessionId, native);
+      assert.equal(moved.last.outcome.phase, 'completed');
+      assert.deepEqual((await exposures()).at(-1).config, spare);
+      assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target }) => [origin, target]),
+        [['ai001', 'ai002']]);
+
+      // The current command is not an earlier one, and earlier commands need a DMK selection.
+      const checked = async () => {
+        const check = spawn(process.execPath, [executable, '--check-profile', selection], { stdio: 'ignore' });
+        return (await once(check, 'close'))[0];
+      };
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before] });
+      assert.equal(await checked(), 0);
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [current] });
+      assert.notEqual(await checked(), 0);
+      await profile({ dmkResumeCommands: [before] });
+      assert.notEqual(await checked(), 0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

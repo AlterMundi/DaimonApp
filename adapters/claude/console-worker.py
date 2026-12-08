@@ -1974,6 +1974,10 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         # A pre-pool session kept the profile scope; a pooled one is bound to its slot.
         if (prior.get("scope") not in (scope, account_scope(scope, origin))
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
+            if member["handoff"].get("reason") == "headroom":
+                # An early move is optional and its origin is usable: run the
+                # turn there, as when the move cannot commit for other reasons.
+                return origin, scope, False
             return {"reason": "claude_pinned_subscription_scope_unavailable"}, scope, False
         if console.running_session() not in (None, native):
             return {"reason": "console_writer_busy"}, scope, False

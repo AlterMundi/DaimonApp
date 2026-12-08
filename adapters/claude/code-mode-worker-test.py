@@ -2461,6 +2461,16 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertEqual(member["reason"], "claude_pinned_subscription_scope_unavailable")
         self.assertEqual(self.events, [])
 
+    def test_unproved_scope_keeps_an_early_move_on_its_usable_origin(self):
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.target)}
+        early = {"reason": "claude_pool_headroom_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "headroom"}}
+        member, scope, moved = self.select(prior, select=lambda *_, **__: early)
+        self.assertFalse(moved)
+        self.assertEqual(member, self.origin)
+        self.assertEqual(scope, "base-scope")
+        self.assertEqual(self.events, [])
+
     def test_retained_scope_from_proved_handoff_can_move_again(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}
         _, scope, moved = self.select(prior, proved_handoff=True)
