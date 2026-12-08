@@ -753,10 +753,11 @@ pub(super) fn notice_context_unavailable(
     human: i64,
     local_turn: i64,
 ) {
+    let text = context_unavailable_notice(human_spanish(&shared));
     notice_when(
         shared,
         origin,
-        "Your message is saved. Claude Code could not recover the earlier context it needs.".into(),
+        text.into(),
         Some(ExpectedNotice {
             instruction: id,
             human,
@@ -764,6 +765,24 @@ pub(super) fn notice_context_unavailable(
             failure: Some(NoticeFailure::Context(local_turn)),
         }),
     );
+}
+
+fn human_spanish(shared: &AppShared) -> bool {
+    matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    )
+}
+
+/// One line for an original held because the exact message it quoted could
+/// not be attached (the only cause Gateway reports as context unavailable).
+/// It promises no automatic delivery: the same quote would be refused again.
+pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
+    if spanish {
+        "Tu mensaje quedó guardado, pero no llegó a la sesión: no pude adjuntarle el mensaje que citaste. Mandalo de nuevo sin citarlo."
+    } else {
+        "Your message is saved but did not reach the session: the message you quoted could not be attached. Send it again without the quote."
+    }
 }
 
 pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
@@ -906,15 +925,25 @@ pub(super) fn notice_goal_control_unavailable(
     input: &Instruction,
     local_turn: i64,
 ) {
+    let spanish = human_spanish(&shared);
+    let text = match (crate::interaction::claude_goal_resume(&input.text), spanish) {
+        (true, true) => {
+            "No encontré un objetivo en pausa para retomar en esta sesión de Claude. Usá /goal para ver su estado."
+        }
+        (true, false) => {
+            "Gateway could not verify a paused goal to resume in this Claude session. Use /goal to check its status."
+        }
+        (false, true) => {
+            "Esta sesión de Claude no pudo aplicar el control del objetivo. Usá /goal para ver su estado."
+        }
+        (false, false) => {
+            "This Claude session could not apply the goal control. Use /goal to check its status."
+        }
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        if crate::interaction::claude_goal_resume(&input.text) {
-            "Gateway could not verify a paused goal to resume in this Claude session. Use /goal to check its status.".into()
-        } else {
-            "This Claude session could not apply the goal control. Use /goal to check its status."
-                .into()
-        },
+        text.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
@@ -929,11 +958,15 @@ pub(super) fn notice_native_tool_declined(
     input: &Instruction,
     local_turn: i64,
 ) {
+    let text = if human_spanish(&shared) {
+        "Tu mensaje quedó guardado. Se rechazó un pedido de herramienta y la sesión terminó sin responder."
+    } else {
+        "A tool request was declined and the session ended without a reply. Your message is saved."
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        "A tool request was declined and the session ended without a reply. Your message is saved."
-            .into(),
+        text.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
@@ -1016,49 +1049,82 @@ fn notice_with(
         return;
     }
     tokio::spawn(async move {
-        for part in split_text(&text, 3000) {
+        let Some(origin_message) = origin.message_id else {
+            return;
+        };
+        let parts = split_text(&text, 3000);
+        // One status line per human message: a later status for the same
+        // message edits that line in place instead of adding another one.
+        if parts.len() == 1
+            && let Ok(Some(line)) = shared.store.status_line(origin.chat_id, origin_message)
+        {
+            match notice_due(&shared, expected.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => {
+                    tracing::warn!("Interaction notice could not be confirmed");
+                    return;
+                }
+            }
+            let request = crate::telegram::EditMessageText::html(
+                origin.chat_id,
+                line,
+                render_markdown_to_html(&parts[0]),
+            );
+            match shared.telegram.edit_message_text(request).await {
+                Ok(_) => {
+                    let now = Utc::now().timestamp();
+                    let _ = shared.store.original_status_by_origin(
+                        origin.chat_id,
+                        origin_message,
+                        "notice",
+                        now,
+                    );
+                    let _ = shared
+                        .store
+                        .set_status_line(origin.chat_id, origin_message, line, now);
+                    return;
+                }
+                Err(error) if format!("{error:#}").contains("message is not modified") => return,
+                // The line is gone or too old to edit: show a new one.
+                Err(error) => tracing::debug!(%error, "Status line could not be edited"),
+            }
+        }
+        for (index, part) in parts.into_iter().enumerate() {
             let mut msg = SendMessage::html(
                 origin.chat_id,
                 Some(origin.thread_id).filter(|id| *id != 0),
                 render_markdown_to_html(&part),
             );
-            msg.reply_parameters =
-                origin
-                    .message_id
-                    .map(|message_id| crate::telegram::ReplyParameters {
-                        message_id,
-                        allow_sending_without_reply: false,
-                    });
+            msg.reply_parameters = Some(crate::telegram::ReplyParameters {
+                message_id: origin_message,
+                allow_sending_without_reply: false,
+            });
             match shared
                 .telegram
                 .send_message_checked(origin.chat_id, || {
-                    let Some(cfg) = shared.config.interaction.as_ref() else {
-                        return Ok(None);
-                    };
-                    if let Some(expected) = &expected
-                        && !notice_still_expected(&shared, expected)?
-                    {
-                        return Ok(None);
-                    }
-                    if !shared
-                        .store
-                        .get_user(cfg.human_id)?
-                        .is_some_and(|u| u.allowed)
-                    {
+                    if !notice_due(&shared, expected.as_ref())? {
                         return Ok(None);
                     }
                     Ok(Some((msg, ())))
                 })
                 .await
             {
-                Ok(Some(_)) => {
+                Ok(Some((sent, ()))) => {
                     // A reply to the human's own message is visible status.
-                    if let Some(message) = origin.message_id {
-                        let _ = shared.store.original_status_by_origin(
+                    let now = Utc::now().timestamp();
+                    let _ = shared.store.original_status_by_origin(
+                        origin.chat_id,
+                        origin_message,
+                        "notice",
+                        now,
+                    );
+                    if index == 0 {
+                        let _ = shared.store.set_status_line(
                             origin.chat_id,
-                            message,
-                            "notice",
-                            Utc::now().timestamp(),
+                            origin_message,
+                            sent.message_id,
+                            now,
                         );
                     }
                 }
@@ -1070,6 +1136,23 @@ fn notice_with(
             }
         }
     });
+}
+
+/// Whether a notice still describes the input's current state and the paired
+/// human may receive it. Checked right before each send or edit.
+fn notice_due(shared: &AppShared, expected: Option<&ExpectedNotice>) -> Result<bool> {
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected
+        && !notice_still_expected(shared, expected)?
+    {
+        return Ok(false);
+    }
+    Ok(shared
+        .store
+        .get_user(cfg.human_id)?
+        .is_some_and(|u| u.allowed))
 }
 
 async fn session_card(
@@ -3616,6 +3699,21 @@ mod held_original_notice_tests {
             "a retry stays silent"
         );
         assert!(claim_held_original_notice(&store, "another"));
+    }
+
+    #[test]
+    fn a_held_quote_is_one_plain_line_in_the_human_language() {
+        let es = context_unavailable_notice(true);
+        let en = context_unavailable_notice(false);
+        assert!(es.starts_with("Tu mensaje quedó guardado") && es.contains("citaste"));
+        assert!(en.starts_with("Your message is saved") && en.contains("quoted"));
+        for text in [es, en] {
+            assert!(!text.contains('\n'), "one line: {text}");
+            assert!(
+                !text.contains("Claude Code") && !text.contains("context"),
+                "{text}"
+            );
+        }
     }
 }
 

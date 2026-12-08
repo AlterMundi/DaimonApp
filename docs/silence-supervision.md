@@ -10,11 +10,26 @@ The supervisor lives in `src/app/silence.rs` and its durable records in
 
 A supervision pass runs every two seconds, independently of models, quota and
 topic writers. A human original (Telegram or web) that is not yet incorporated
-by its native session after `status_after_seconds` (default 5) gets one
-specific status as a reply to the message: waiting behind other work, being
-delivered, retained for an automatic retry, uncertain, or not accepted. A reply
-notice that another path already sent to the same message counts as its
-status, so the human never gets two. Originals captured before the supervisor
+by its native session after `status_after_seconds` (default 10) gets one
+short status as a reply to the message: waiting behind other work, being
+delivered, retained for an automatic retry, uncertain, or not accepted. When
+the session takes the message within that time, nothing is shown, also while
+the topic's circuit is open. A reply notice that another path already sent to
+the same message counts as its status, so the human never gets two.
+
+Each human message has at most one status line. The first notice for a
+message is a reply to it and its Telegram message is retained
+(`original_status_lines`); every later notice for the same message (a held
+reason, the steer receipt "tu mensaje ya entró en el turno en curso", a
+native-session notice) edits that line in place instead of adding a message.
+Only when the line can no longer be edited is a new one sent.
+
+The wording is short and plain Spanish (or English for an English profile).
+A cause is named only when it is known (`cause_words`: a console waiting on
+a confirmation dialog, the account's usage limit, a busy console, an
+unavailable session, a failed sign-in); an unknown cause is not guessed and an
+internal code is never shown. A turn that fails shows "No pude terminar este
+turno…" with such a cause, never the raw error chain, which stays in the log. Originals captured before the supervisor
 first started are history and get no late status. The per-route ten-second
 waiting notice is replaced while supervision is enabled. The status is also
 part of `input delivery ID` (`supervision`).
@@ -25,11 +40,15 @@ Each finished routed attempt is recorded once per topic, keyed by its native
 turn: a completed turn resets the streak; a failure adds to it with a
 normalized cause (identifiers and numbers removed). Three consecutive
 same-cause failures within 60 seconds open the topic's circuit and persist it.
-Later failures count on the same circuit; a restart keeps it open. Every
-pending original in that topic gets a status immediately. The topic notice and
-the one Alerts incident of the storm come from the topic turn-failure guard
+Later failures count on the same circuit; a restart keeps it open. The topic
+notice ("Esta sesión falló varias veces seguidas…") and the one Alerts
+incident of the storm come from the topic turn-failure guard
 (`src/store/turn_failure_guard.rs`), which reads the same settled turns, so a
-storm is never reported twice.
+storm is never reported twice. That notice is the status of the originals
+whose turns failed in the episode; they get no second line. A later original
+says "los últimos intentos en esta sesión fallaron" only while the circuit's
+last failure is under ten minutes old; an isolated or older failure is never
+announced as a run of failures.
 
 While a circuit is open:
 
@@ -42,6 +61,11 @@ While a circuit is open:
 - human ingress and status stay available. A new human message is dispatched
   as the one safe probe; when a turn in that topic completes, the circuit
   closes and the retained work resumes through the ordinary recovery paths.
+- after two minutes without a new failure (`CIRCUIT_PROBE_AFTER_SECONDS`) the
+  circuit is half open: automatic rounds, including the redelivery of retained
+  originals, may probe it again. A failed probe counts on the same incident and
+  restarts the wait; a completed one closes the circuit. Retained originals no
+  longer wait for the next human message once the cause has cleared.
 
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
@@ -90,7 +114,7 @@ incidents; `input circuit close TOPIC` closes one after its cause is fixed.
 ## Configuration
 
 `[interaction.supervision]`, all optional: `enabled` (true),
-`interval_seconds` (2), `status_after_seconds` (5), `failure_threshold` (3),
+`interval_seconds` (2), `status_after_seconds` (10), `failure_threshold` (3),
 `failure_window_seconds` (60) and `projection`, an owner-only path where each
 pass writes a text-free `telecodex.gateway-supervision/v1` projection (open
 circuits with counts, number of originals still silent).

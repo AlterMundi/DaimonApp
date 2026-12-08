@@ -2370,7 +2370,7 @@ the same original; it is the caller's own note, never a human instruction. At
 every writer boundary a direct human original that waits only behind internal
 returns is served first, keeping the order among human originals and among
 returns. While the writer stays busy, the silence supervisor names what it is
-running: "Guardé tu mensaje. La sesión sigue ejecutando X", with a steer
+running: "recibido; la sesión está con X y después sigue con el tuyo", with a steer
 waiting for its native receipt where the harness accepts one. The
 helper's current canonical report can reserve an attributed context input to
 the original logical caller. A report that explicitly covers and defers the

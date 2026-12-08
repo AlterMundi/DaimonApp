@@ -1428,6 +1428,19 @@ def quota_menu(screen):
     return any(label.startswith(known) for label in labels for known in QUOTA_MENU_LABELS)
 
 
+def record_blocking_dialog(console, screen):
+    """Keep the owner-only screen of the last dialog that refused a turn, so its
+    source can be named afterwards (#Refactor, 2026-12-08: five refusals with
+    nothing that showed which dialog it was)."""
+    try:
+        path = console.state / "blocked-dialog.txt"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n" + screen)
+    except OSError:
+        pass
+
+
 def blocking_dialog(screen):
     """Any numbered selection dialog that holds the composer (permission, quota, trust, ...)."""
     if permission_modal(screen) or quota_menu(screen):
@@ -2303,6 +2316,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         return
     screen = console.screen()
     if blocking_dialog(screen):
+        record_blocking_dialog(console, screen)
         # Nothing was written: a dialog owns the composer. Never uncertain.
         outcome({"phase": "not_submitted",
                  "reason": "console_quota_menu" if quota_menu(screen)
