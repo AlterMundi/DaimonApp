@@ -257,7 +257,41 @@ impl Store {
         files: Vec<crate::files::FileReference>,
         voice: Option<ConversationVoice>,
     ) -> Result<(ConversationInput, bool)> {
+        self.capture_portable_turn_with_context(
+            human, entry, binding, id, text, body, visual, files, voice, None, None,
+        )
+    }
+
+    /// A portable original with the device-reported context (a context-only
+    /// reply reference or playback progress) the app captured with it. The
+    /// context is retained on the original and rendered for the worker at
+    /// turn start; it never selects a destination by itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_portable_turn_with_context(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        text: &str,
+        body: &MatrixDestination,
+        visual: Option<crate::visual::VisualSelection>,
+        files: Vec<crate::files::FileReference>,
+        voice: Option<ConversationVoice>,
+        reply: Option<super::ConversationReply>,
+        playback: Option<ConversationPlayback>,
+    ) -> Result<(ConversationInput, bool)> {
         body.validate()?;
+        if let Some(reply) = &reply {
+            anyhow::ensure!(
+                !reply.routes_by_gateway(),
+                "A routing selection is not context of a portable original"
+            );
+            reply.validate_context()?;
+        }
+        if let Some(playback) = &playback {
+            playback.validate()?;
+        }
         anyhow::ensure!(
             matches!(body, MatrixDestination::Body { .. }) && text.len() <= 16384,
             "Invalid selected portable destination"
@@ -280,9 +314,9 @@ impl Store {
             text,
             voice,
             true,
-            None,
+            reply,
             visual,
-            None,
+            playback,
             None,
             files,
             None,

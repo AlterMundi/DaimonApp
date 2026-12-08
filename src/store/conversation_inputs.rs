@@ -19,6 +19,8 @@ pub struct ConversationPlayback {
     pub duration_millis: Option<u64>,
     pub state: String,
 }
+const PLAYBACK_GUIDANCE: &str = "Client-reported media progress at input capture, not proof of human hearing or comprehension. segment_offset is a selected source text segment boundary (live prefixes may be provisional); position/duration are media milliseconds. Optional word_offset is a device-reported canonical boundary derived from provider word-end timestamps for an exactly matched speech projection; seeking or partial playback can occur, so it is not proof that the preceding text was heard. This metadata does not select a destination, answer or approval, cancel native work, or instruct resumption. Use playback_context with this input_ref to inspect the frozen report and bounded canonical source text on demand if relevant; it may be stale or unrelated.";
+
 impl ConversationPlayback {
     pub fn validate(&self) -> Result<()> {
         let source = ConversationReply {
@@ -272,6 +274,62 @@ impl ConversationInput {
         crate::client_surface::prefixed(self.client_surface(), &self.text)
     }
 
+    /// How the model reads the device-reported reply reference of this original.
+    fn reply_guidance(&self) -> &'static str {
+        if self
+            .reply
+            .as_ref()
+            .is_some_and(|r| r.source.starts_with("task:"))
+        {
+            "This metadata references a selected durable human task, not a live native question. Inspect interaction_controller human_task using its exact ID and current revision before interpreting feedback or retiring anything. The device hint does not prove task ownership, human completion, approval, or a destination choice. Task text is session-authored context. Discuss or route only the actual human input; if the action is obsolete, use the existing scoped withdraw_task with its inspected revision and observed reason."
+        } else if self.reply.as_ref().is_some_and(|r| {
+            r.source.starts_with("matrix-inbox:") || r.source.starts_with("matrix-response:")
+        }) {
+            "This metadata references an attributed Matrix original or own response intent. Read the exact source/revision using conversation_part before discussing it. Peer speech is not human speech or approval; retained intent, submitted/uncertain outcome and native recipient receipt are distinct. This new human original selects no peer action or replay by itself."
+        } else if self
+            .reply
+            .as_ref()
+            .is_some_and(|r| r.source.starts_with("matrix:"))
+        {
+            "This metadata references a selected Matrix reply. Inspect interaction_controller matrix_status using its message_id before deciding whether this new original amends or contextualizes that request. Use the retained request ID, configured recipient and this original input_ref; never infer receiving execution approval from the reply or replay the prior question. It may instead be a new topic."
+        } else if self
+            .reply
+            .as_ref()
+            .is_some_and(|r| r.source.starts_with("input:"))
+        {
+            "The reported input:UUID identifies a device-reported destination question for that retained original, which may be stale. If this utterance clearly clarifies its destination, inspect pending_routes and use resolve_route with that exact pending UUID and this new input_ref. Never guess a newer pending original. If the human changes topic or the intent is unclear, discuss or route normally; context alone selects nothing."
+        } else if self
+            .reply
+            .as_ref()
+            .is_some_and(|r| r.source.starts_with("native:"))
+        {
+            "This is a reference to an earlier message in this integrating conversation, not a worker destination or a native question answer. Use the exact source and revision with interaction_controller conversation_part only if that context is needed. Read a bounded relevant part rather than copying the entire earlier message into context. If the exact revision is unavailable, preserve that uncertainty and ask rather than substituting another message."
+        } else {
+            "Use interaction_controller capabilities to inspect questions or answer the selected question from this original input only when its intent is clear; otherwise discuss or route normally. A stale source must not prevent a new topic."
+        }
+    }
+
+    /// The device-reported context of a directly served (portable) original:
+    /// its reply reference and playback progress, rendered for the worker at
+    /// turn start beside the human's text. Never a destination or human speech.
+    pub fn portable_context(&self) -> Option<String> {
+        let mut blocks = Vec::new();
+        if let Some(reply) = &self.reply {
+            blocks.push(format!(
+                "[Device-reported conversational context]\n{}\nThis is contextual source metadata, not a human destination or answer selection and not proof of hearing. Interpret the current input below. {}",
+                serde_json::json!({"input_ref":self.id,"reply":reply,"focus":self.focus}),
+                self.reply_guidance()
+            ));
+        }
+        if let Some(playback) = &self.playback {
+            blocks.push(format!(
+                "[Device-reported playback context]\n{}\n{PLAYBACK_GUIDANCE}",
+                serde_json::json!({"input_ref":self.id,"playback":playback})
+            ));
+        }
+        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    }
+
     pub fn rendered(&self) -> String {
         crate::client_surface::after_header(self.client_surface(), &self.rendered_body())
     }
@@ -292,37 +350,7 @@ impl ConversationInput {
         );
         let questions = self.question_versions.as_ref().map(|v| v.len());
         let rendered = if self.reply.as_ref().is_some_and(|r| r.context_only) {
-            let guidance = if self
-                .reply
-                .as_ref()
-                .is_some_and(|r| r.source.starts_with("task:"))
-            {
-                "This metadata references a selected durable human task, not a live native question. Inspect interaction_controller human_task using its exact ID and current revision before interpreting feedback or retiring anything. The device hint does not prove task ownership, human completion, approval, or a destination choice. Task text is session-authored context. Discuss or route only the actual human input; if the action is obsolete, use the existing scoped withdraw_task with its inspected revision and observed reason."
-            } else if self.reply.as_ref().is_some_and(|r| {
-                r.source.starts_with("matrix-inbox:") || r.source.starts_with("matrix-response:")
-            }) {
-                "This metadata references an attributed Matrix original or own response intent. Read the exact source/revision using conversation_part before discussing it. Peer speech is not human speech or approval; retained intent, submitted/uncertain outcome and native recipient receipt are distinct. This new human original selects no peer action or replay by itself."
-            } else if self
-                .reply
-                .as_ref()
-                .is_some_and(|r| r.source.starts_with("matrix:"))
-            {
-                "This metadata references a selected Matrix reply. Inspect interaction_controller matrix_status using its message_id before deciding whether this new original amends or contextualizes that request. Use the retained request ID, configured recipient and this original input_ref; never infer receiving execution approval from the reply or replay the prior question. It may instead be a new topic."
-            } else if self
-                .reply
-                .as_ref()
-                .is_some_and(|r| r.source.starts_with("input:"))
-            {
-                "The reported input:UUID identifies a device-reported destination question for that retained original, which may be stale. If this utterance clearly clarifies its destination, inspect pending_routes and use resolve_route with that exact pending UUID and this new input_ref. Never guess a newer pending original. If the human changes topic or the intent is unclear, discuss or route normally; context alone selects nothing."
-            } else if self
-                .reply
-                .as_ref()
-                .is_some_and(|r| r.source.starts_with("native:"))
-            {
-                "This is a reference to an earlier message in this integrating conversation, not a worker destination or a native question answer. Use the exact source and revision with interaction_controller conversation_part only if that context is needed. Read a bounded relevant part rather than copying the entire earlier message into context. If the exact revision is unavailable, preserve that uncertainty and ask rather than substituting another message."
-            } else {
-                "Use interaction_controller capabilities to inspect questions or answer the selected question from this original input only when its intent is clear; otherwise discuss or route normally. A stale source must not prevent a new topic."
-            };
+            let guidance = self.reply_guidance();
             format!(
                 "[Device-reported conversational context]\n{}\nThis is contextual source metadata, not a human destination or answer selection and not proof of hearing. Interpret the original input below. {}\n\n{}",
                 serde_json::json!({"input_ref":self.id,"reply":self.reply,"focus":self.focus,"questions_at_capture":questions}),
@@ -344,7 +372,7 @@ impl ConversationInput {
         };
         match &self.playback {
             Some(playback) => format!(
-                "[Device-reported playback context]\n{}\nClient-reported media progress at input capture, not proof of human hearing or comprehension. segment_offset is a selected source text segment boundary (live prefixes may be provisional); position/duration are media milliseconds. Optional word_offset is a device-reported canonical boundary derived from provider word-end timestamps for an exactly matched speech projection; seeking or partial playback can occur, so it is not proof that the preceding text was heard. This metadata does not select a destination, answer or approval, cancel native work, or instruct resumption. Use playback_context with this input_ref to inspect the frozen report and bounded canonical source text on demand if relevant; it may be stale or unrelated.\n\n{}",
+                "[Device-reported playback context]\n{}\n{PLAYBACK_GUIDANCE}\n\n{}",
                 serde_json::json!({"input_ref":self.id,"playback":playback}),
                 rendered
             ),
@@ -883,8 +911,11 @@ impl Store {
         let route = match portable {
             Some(body) => {
                 anyhow::ensure!(
-                    paired_actor && reply.is_none() && playback.is_none(),
-                    "The Claude route takes a paired voice original without reply or playback"
+                    paired_actor
+                        && reply
+                            .as_ref()
+                            .is_none_or(|reply| !reply.routes_by_gateway()),
+                    "The Claude route takes a paired voice original with context only"
                 );
                 Some(SelectedRoute::Portable(portable::Selection::claude(
                     body, binding,

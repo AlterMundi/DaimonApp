@@ -1048,18 +1048,24 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
     // contract), except the deploy canary's explicit #target probe (see
     // takes_general_claude_route). An explicit Claude target of a Codex
     // general stays text.
-    if takes_general_claude_route(
-        matches!(request.target, Some(InputTarget::Claude)),
-        cfg.general_claude(cfg.entry()).is_some(),
-        &request.text,
-        request.client,
-    ) {
+    // A topic view's session destination, a live question's answer and a
+    // handoff acknowledgement are routed by Gateway itself, as before the
+    // general was served by Claude; they are not addressed to its model.
+    if !request
+        .reply
+        .as_ref()
+        .is_some_and(crate::store::ConversationReply::routes_by_gateway)
+        && takes_general_claude_route(
+            matches!(request.target, Some(InputTarget::Claude)),
+            cfg.general_claude(cfg.entry()).is_some(),
+            &request.text,
+            request.client,
+        )
+    {
         let attachments = cfg.general_claude(cfg.entry()).is_some();
         anyhow::ensure!(
-            (attachments || (request.visual.is_none() && request.files.is_empty()))
-                && request.reply.is_none()
-                && request.playback.is_none(),
-            "The private Claude route currently accepts plain text"
+            attachments || (request.visual.is_none() && request.files.is_empty()),
+            "The private Claude route currently accepts text without files"
         );
         let receiver = cfg
             .claude_foreground
@@ -1072,7 +1078,9 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
             );
             let _ingress = app.shared.conversation_ingress.lock().await;
             let store = &app.shared.store;
-            let (mut input, fresh) = store.capture_portable_turn(
+            // Device-reported context (a reply reference, playback progress)
+            // is retained and reaches Claude beside the text.
+            let (mut input, fresh) = store.capture_portable_turn_with_context(
                 human,
                 cfg.entry(),
                 &request.binding,
@@ -1082,6 +1090,8 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 request.visual,
                 request.files,
                 None,
+                request.reply,
+                request.playback,
             )?;
             if fresh {
                 store.conversation_input_record_client(&mut input, request.client)?;
@@ -1091,6 +1101,16 @@ async fn command_input(app: &App, human: i64, args: &str) -> Result<Value> {
                 app,
                 &store.conversation_input_read(human, cfg.entry(), &input.id)?,
                 fresh,
+            );
+        }
+        // The signed private route carries text only: a human message is never
+        // refused for its device-reported context, which is left out here.
+        if request.reply.is_some() || request.playback.is_some() {
+            tracing::info!(
+                input_id = %request.id,
+                reply = request.reply.is_some(),
+                playback = request.playback.is_some(),
+                "Private Claude route leaves device-reported context out of the original"
             );
         }
         let origin = receiver
@@ -1976,6 +1996,12 @@ async fn voice_submit(
                 .as_ref()
                 .and_then(|cfg| cfg.general_claude(entry))
                 .filter(|_| request.foreground_dialogue.is_none() && !request.avatar_interrupt)
+                .filter(|_| {
+                    !request
+                        .reply
+                        .as_ref()
+                        .is_some_and(crate::store::ConversationReply::routes_by_gateway)
+                })
                 .map(|worker| worker.transport.source.clone());
             anyhow::ensure!(
                 portable.is_none() || paired_actor,

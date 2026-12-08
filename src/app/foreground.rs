@@ -2417,11 +2417,26 @@ pub(super) async fn run_portable_turn(
         };
         let transcribed = portable_transcription_prompt(input);
         let current = transcribed.as_deref().unwrap_or(&input.text);
+        // Device-reported context (reply reference, playback) the human's
+        // client captured with this original, beside the text.
+        let device = (!native_goal_command)
+            .then(|| input.portable_context())
+            .flatten()
+            .and_then(|context| {
+                let body = format!("{context}\n\n[Current input]\n{current}");
+                let fits = body.len() <= 16 * 1024;
+                if !fits {
+                    tracing::warn!(input_id = %input.id, "Device-reported context left out of an oversized portable turn");
+                }
+                fits.then_some(body)
+            });
+        let current = device.as_deref().unwrap_or(current);
         let prompt = runtime_context
             .and_then(|context| {
                 let body = format!("{context}\n\n[Current input]\n{current}");
                 (body.len() <= 16 * 1024).then_some(body)
             })
+            .or(device.clone())
             .or(transcribed.clone());
         // A Claude-served general names its topic and workspace, so a console
         // keeps one native session for it, shared with its deliveries.

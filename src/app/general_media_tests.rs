@@ -328,7 +328,7 @@ async fn app_file_submit_to_claude_general_reaches_the_worker_with_the_attachmen
             .unwrap()
             .ends_with(&file.sha256)
     );
-    // Reply and playback metadata stay outside the Claude route.
+    // Malformed device-reported context is still refused.
     let refused = stopping::command(
         &f.app,
         100,
@@ -438,6 +438,133 @@ async fn codex_general_keeps_voice_and_files_on_codex() {
     );
     assert!(conversation_inputs::general_telegram_original_retained(&f.app, 100, 6303).is_err());
     assert!(general::claude(&f.app.shared, f.entry).is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(f.starts().is_empty());
+}
+
+/// An app original carrying device-reported context (a reply reference and
+/// playback progress) is accepted on the Claude-served general route and the
+/// context reaches the worker beside the human's text, never in its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn app_original_with_reply_and_playback_reaches_the_claude_general_with_its_context() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let id = uuid::Uuid::now_v7().to_string();
+    let submitted = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":id,"text":"Seguí con eso",
+                "reply":{"source":"native:5","revision":"a".repeat(64),"context_only":true},
+                "playback":{"source":"native:77","revision":"b".repeat(64),"segment_offset":240,
+                    "position_millis":3700,"duration_millis":12000,"state":"interrupted"}})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["target"], "claude");
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[Device-reported conversational context]"),
+        "{text}"
+    );
+    assert!(text.contains("native:5"), "{text}");
+    assert!(
+        text.contains("[Device-reported playback context]"),
+        "{text}"
+    );
+    assert!(text.ends_with("[Current input]\nSeguí con eso"), "{text}");
+    let input = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &id)
+        .unwrap();
+    assert!(input.reply.as_ref().is_some_and(|r| r.context_only));
+    assert!(input.playback.is_some());
+    // The same submit again is the same original, never a second turn.
+    let again = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":id,"text":"Seguí con eso",
+                "reply":{"source":"native:5","revision":"a".repeat(64),"context_only":true},
+                "playback":{"source":"native:77","revision":"b".repeat(64),"segment_offset":240,
+                    "position_millis":3700,"duration_millis":12000,"state":"interrupted"}})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["target"], "claude");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(f.starts().len(), 1);
+}
+
+/// A message written in a topic view of the app carries that topic's session
+/// destination. Gateway routes it to the topic itself, as it did before the
+/// general was served by Claude: it is neither refused nor answered by the
+/// general's Claude model.
+#[cfg(unix)]
+#[tokio::test]
+async fn topic_view_original_routes_to_its_session_while_the_general_is_claude() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let topic = SessionKey::new(f.entry.chat_id, Some(7));
+    f.app.ensure_session(topic, 100).unwrap();
+    f.app
+        .shared
+        .store
+        .set_session_codex_thread(topic, "native-topic")
+        .unwrap();
+    let destinations = f
+        .app
+        .shared
+        .store
+        .conversation_workspace_destinations(100, f.entry)
+        .unwrap();
+    let destination = destinations["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["destination"]["source"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("session:"))
+        })
+        .unwrap_or_else(|| panic!("topic destination: {destinations}"))["destination"]
+        .clone();
+    let id = uuid::Uuid::now_v7().to_string();
+    let submitted = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":id,"text":"Revisá el último cambio","reply":destination})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(submitted.get("target").is_none(), "{submitted}");
+    let input = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &id)
+        .unwrap();
+    assert!(input.portable.is_none() && !input.targets_claude());
+    assert_eq!(
+        input.routing.as_ref().map(|routing| routing.target),
+        Some(topic),
+        "{:?}",
+        input.phase
+    );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(f.starts().is_empty());
 }
