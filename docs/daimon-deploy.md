@@ -111,13 +111,19 @@ A Gateway deploy runs these steps in order:
 8. **Canary and watch.** Right after selection the canary sends ONE synthetic
    original and waits for its visible reply (see [Canary](#canary)). Then the
    watch runs for `watch_minutes` (default 10): every 30 s, same MainPID on the
-   release binary, an owner-control reply, unchanged protected PIDs and no
-   repeated worker or console start failures in the journal. At the end of the
+   release binary, an owner-control reply (tried up to three times, two seconds
+   apart, because the owner socket drops a fifth concurrent connection),
+   unchanged protected PIDs and no repeated worker or console start failures in
+   the journal. At the end of the
    watch the canary runs once more. PID, socket, owner control and login stay
    diagnostics; the canary is the end-to-end proof. If the canary or any probe
    fails, the previous release is selected the same way, recovery runs again and
-   the canary is recorded on the rollback too (exit 71). If that rollback
-   selection fails, the exit is 72; inspect it by hand.
+   the canary is recorded on the rollback too (exit 71). A refused rollback
+   selection is tried again up to three times, 20 s apart (the selector restores
+   its predecessor after each failed attempt). If every attempt fails, the exit
+   is 72: `current` and `previous` are set to name the release that still
+   serves and the rollback target, so `daimon-deploy gateway rollback --launch`
+   can retry at once; inspect the selector receipt.
 9. **Switch links.** `previous` becomes the release that was serving and `current`
    becomes the new one.
 10. **Account-switch rehearsal** (read-only). The release's own
@@ -242,7 +248,7 @@ restored. No service restarts.
 
 0 success; 2 precondition refused; 64 inside the Gateway cgroup; 70 selection
 failed and the predecessor was retained; 71 rolled back after a failed probe; 72
-rollback selection failed; 73 locked by another operator; 74 the serving binary
+every rollback selection attempt failed (links name what serves); 73 locked by another operator; 74 the serving binary
 changed while draining.
 
 ## Retired
