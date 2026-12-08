@@ -590,6 +590,39 @@ class Receiving(unittest.TestCase):
         self.make_receiver().tick()
         self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
 
+    def test_failed_reread_before_send_retries_and_still_delivers(self):
+        self.publish(self.attention_incident('attention-9'))
+        original, failures = self.client.call, []
+        def transient(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-9') and not failures:
+                failures.append(path)
+                raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = transient
+        self.receiver.tick()
+        self.client.call = original
+        self.assertEqual(len(failures), 1)
+        self.assertNotIn('attention-9', [p['incident_id'] for p in self.sender.calls])
+        # Nothing was claimed: the notice stays pending and is not stranded locally.
+        self.assertEqual({d['state'] for d in self.deliveries_of('attention-9')}, {'pending'})
+        local = {d['delivery_id'] for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertFalse(local & {d['delivery_id'] for d in self.deliveries_of('attention-9')})
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-9'],
+                         ['attention-9'])
+
+    def test_resolved_within_grace_with_unconfirmed_work_is_still_told(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-10'))
+        self.publish(self.attention_incident('attention-10', revision=2, processing_state='resolved',
+                                             work_preserved=False))
+        self.receiver.tick()
+        sent = [p for p in self.sender.calls if p['incident_id'] == 'attention-10']
+        self.assertEqual([(p['processing_state'], p['work_preserved']) for p in sent], [('open', False)])
+        self.make_receiver().tick()
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-10']), 1)
+
     def test_interrupted_withhold_never_releases_a_resolution_note(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
