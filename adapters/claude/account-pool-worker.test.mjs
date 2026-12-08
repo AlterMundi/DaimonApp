@@ -338,7 +338,7 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
         { slot: 'ai002', email: 'b@example.test', configurationDirectory: slots[1] },
       ];
       await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
-        accounts, failover: true }), { mode: 0o600 });
+        accounts, failover: true, proactiveMoves: true }), { mode: 0o600 });
       await chmod(join(root, 'pool.json'), 0o600);
       const body = { beingRef: 'being-test', embodimentId: 'body-test',
         incarnationId: 'incarnation-test', manifestHash: 'manifest-test' };

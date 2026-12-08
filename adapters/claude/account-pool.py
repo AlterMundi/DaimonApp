@@ -8,6 +8,7 @@ directories on the same host so the same native session resumes elsewhere.
 
 Reports name slots, never accounts or credential material.
 """
+import calendar
 from contextlib import closing
 import hashlib
 import json
@@ -93,7 +94,8 @@ def load_pool(path):
     pool = json.loads(private_file(path))
     required = {"binary", "stateDirectory", "accounts"}
     if (not isinstance(pool, dict) or not required <= pool.keys()
-            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory"}
+            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory", "proactiveMoves"}
+            or pool.get("proactiveMoves", False) not in (True, False)
             or not Path(pool["binary"]).is_absolute()
             or not Path(pool.get("profileDirectory", "/")).is_absolute()
             or not 1 <= len(pool["accounts"]) <= 32
@@ -186,6 +188,8 @@ def database(pool):
                 previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS decisions(native TEXT NOT NULL, revision INTEGER NOT NULL,
                 doc TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(native, revision));
+            CREATE TABLE IF NOT EXISTS limit_hits(email TEXT NOT NULL, resets INTEGER NOT NULL, window TEXT,
+                at INTEGER NOT NULL, PRIMARY KEY(email, resets));
             CREATE TABLE IF NOT EXISTS leases(key TEXT PRIMARY KEY, email TEXT NOT NULL, last INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY, native TEXT NOT NULL,
                 decision INTEGER, origin TEXT NOT NULL, target TEXT NOT NULL, step TEXT NOT NULL,
@@ -619,7 +623,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                               AND target=?""", (now, native, account["slot"]))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
                 room = round(100 * headroom(db, email, now))
-                if (pool.get("failover") and allowHandoff and allowProactive and resumed
+                # An early (headroom) move restarts the console, so it is off unless the
+                # owner enables it, and never happens while subagents of the session work.
+                if (pool.get("failover") and pool.get("proactiveMoves", False) and allowHandoff
+                        and allowProactive and resumed and not activeAgents
                         and room <= proactive_threshold(db, email, now, activeAgents)
                         and not recently_moved_early(db, native, now)):
                     for target in ranked(db, pool, now, exclude={email})[0]:
@@ -895,7 +902,90 @@ def record_usage(pool, native, observations, now=None, directory=None):
             if status == "rejected" and resets is not None and resets > now:
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
+                note_hit(db, pin[0], window, resets, now)
     return True
+
+
+def note_hit(db, email, window, resets, now):
+    """Count one limit hit per slot and reset, however many sources report it. No content."""
+    db.execute("INSERT OR IGNORE INTO limit_hits VALUES(?,?,?,?)", (email, resets, window, now))
+
+
+def usage_tokens(usage):
+    if not isinstance(usage, dict):
+        return 0
+    return sum(usage.get(key) or 0 for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                                               "cache_read_input_tokens") if type(usage.get(key) or 0) is int)
+
+
+def limit_waste(pool, day=None, *, roots=(), threshold=0.05):
+    """Counters for one UTC day, from records only (no model call, no content read out).
+
+    hits: limit refusals per slot and window. wastedTokens: for each refusal in a
+    transcript, what the next answered request of that conversation had to
+    send again or rebuild (input plus cache writes). totalTokens: every answered
+    request that day. headroomMoves: early moves recorded by the broker.
+    """
+    day = day or time.strftime("%Y-%m-%d", time.gmtime())
+    start = calendar.timegm(time.strptime(day, "%Y-%m-%d"))
+    end = start + 86400
+    named(pool)
+    slot_of = {a["email"]: a["slot"] for a in pool["accounts"]}
+    with closing(database(pool)) as db:
+        hits = [{"slot": slot_of.get(email, "retired"), "window": window}
+                for email, window in db.execute("SELECT email, window FROM limit_hits WHERE at>=? AND at<?",
+                                                (start, end))]
+        moves = dict(db.execute("SELECT reason, COUNT(*) FROM transitions WHERE at>=? AND at<? GROUP BY reason",
+                                (start, end)))
+    folders = [Path(a["configurationDirectory"]) / "projects" for a in pool["accounts"]
+               if a.get("configurationDirectory")] + [Path(root) for root in roots]
+    seen, total, wasted, refusals = set(), 0, 0, 0
+    for folder in folders:
+        for path in folder.rglob("*.jsonl") if folder.is_dir() else []:
+            try:
+                if path.is_symlink() or path.stat().st_mtime < start:
+                    continue
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            pending = False
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "assistant":
+                    continue
+                stamp = row.get("timestamp")
+                try:
+                    at = calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+                except (TypeError, ValueError):
+                    continue
+                if not start <= at < end:
+                    continue
+                if row.get("error") == "rate_limit":
+                    refusal = (row.get("uuid"), "refusal")
+                    if refusal not in seen:
+                        seen.add(refusal)
+                        refusals += 1
+                    pending = True
+                    continue
+                usage = (row.get("message") or {}).get("usage") if isinstance(row.get("message"), dict) else None
+                key = (row.get("uuid") or row.get("requestId"), "answer")
+                if usage is None or key in seen:
+                    continue
+                seen.add(key)
+                total += usage_tokens(usage)
+                if pending:
+                    wasted += (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+                    pending = False
+    share = wasted / total if total else 0.0
+    by_slot = {}
+    for hit in hits:
+        by_slot[hit["slot"]] = by_slot.get(hit["slot"], 0) + 1
+    return {"day": day, "hits": len(hits), "hitsBySlot": by_slot, "transcriptRefusals": refusals,
+            "wastedTokens": wasted, "totalTokens": total, "share": round(share, 4),
+            "overThreshold": share > threshold, "threshold": threshold, "moves": moves}
 
 
 def transcript_limit(row):
@@ -941,6 +1031,7 @@ def record_transcript_limit(pool, row, *, directory=None, now=None):
             email = pin[0]
         db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                       DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, resets))
+        note_hit(db, email, window, resets, now)
         if window is not None:
             db.execute("""INSERT INTO usage VALUES(?,?,1.0,?,'rejected',?) ON CONFLICT(email, window) DO UPDATE SET
                           utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
@@ -1363,8 +1454,15 @@ def session_plugins(pool_path, directory):
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile"}:
+    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste"}:
         operation, path = argv[1], argv[2]
+        if operation == "limit-waste":
+            options = argv[3:]
+            day = options[options.index("--day") + 1] if "--day" in options else None
+            threshold = float(options[options.index("--threshold") + 1]) if "--threshold" in options else 0.05
+            roots = [options[i + 1] for i, item in enumerate(options) if item == "--root"]
+            print(json.dumps(limit_waste(load_pool(path), day, roots=roots, threshold=threshold), indent=1))
+            return
         if operation == "report":
             pool = load_pool(path)
             print(json.dumps(report(pool, verify="--verify" in argv[3:],
