@@ -25,19 +25,43 @@ pub(super) fn delivery_freshness(conn: &Connection, delivery: &Delivery) -> Resu
         [&delivery.id],
         |row| row.get(0),
     ).optional()?;
-    delivery_freshness_at(conn, delivery, local)
+    delivery_freshness_at(conn, delivery, local, None)
+}
+
+/// Freshness of a delivery as seen by the input that quotes it. That input's
+/// own amendment of the delivered request is the reply being prepared, not a
+/// pending correction that makes the quoted text stale.
+pub(super) fn delivery_freshness_quoted(
+    conn: &Connection,
+    delivery: &Delivery,
+    quoting: &str,
+) -> Result<(bool, bool)> {
+    let local = conn.query_row(
+        "SELECT r.local_turn FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
+         WHERE d.id=?1",
+        [&delivery.id],
+        |row| row.get(0),
+    ).optional()?;
+    delivery_freshness_at(conn, delivery, local, Some(quoting))
 }
 
 fn delivery_freshness_at(
     conn: &Connection,
     delivery: &Delivery,
     local: Option<i64>,
+    quoting: Option<&str>,
 ) -> Result<(bool, bool)> {
     let mut current = delivery.declared;
     let mut correction = false;
     for request in delivery.requests() {
-        let (fresh, pending) =
-            freshness_at(conn, request, &delivery.covered, delivery.declared, local)?;
+        let (fresh, pending) = freshness_at(
+            conn,
+            request,
+            &delivery.covered,
+            delivery.declared,
+            local,
+            quoting,
+        )?;
         current &= fresh;
         correction |= pending;
     }
@@ -50,7 +74,7 @@ pub(super) fn freshness(
     covered: &[String],
     declared: bool,
 ) -> Result<(bool, bool)> {
-    freshness_at(conn, request, covered, declared, None)
+    freshness_at(conn, request, covered, declared, None, None)
 }
 
 fn freshness_at(
@@ -59,6 +83,7 @@ fn freshness_at(
     covered: &[String],
     declared: bool,
     local: Option<i64>,
+    quoting: Option<&str>,
 ) -> Result<(bool, bool)> {
     let mut stmt=conn.prepare("SELECT i.id,i.phase,i.doc FROM interaction_request_links l JOIN interaction_instructions i ON i.id=l.instruction_id WHERE l.request_id=? AND i.phase NOT IN ('rejected','cancelled') ORDER BY i.sequence")?;
     let rows = stmt
@@ -76,6 +101,9 @@ fn freshness_at(
         let i: Instruction = serde_json::from_str(&doc)?;
         let included = phase == "accepted" && covered.contains(&id);
         current &= included;
+        if quoting == Some(id.as_str()) {
+            continue;
+        }
         if matches!(i.relation, crate::interaction::RequestRelation::Amends(_)) && !included {
             // Prior publication can settle this correction for the same request
             // without changing what the current result actually declared.
@@ -519,7 +547,7 @@ pub(super) fn result_on(
                 .all(|request| c.completed.contains(request))
         });
         (delivery.current, delivery.correction_pending) =
-            delivery_freshness_at(tx, &delivery, Some(local_turn))?;
+            delivery_freshness_at(tx, &delivery, Some(local_turn), None)?;
         tx.execute("INSERT INTO interaction_deliveries(id,result_id,request_id,human_id,phase,doc,instance_id) VALUES(?1,?2,?3,?4,'reserved',?5,?6)",params![id,result_id,delivery.request_id,human,serde_json::to_string(&delivery)?,instance])?;
         for request in delivery.requests() {
             tx.execute(
