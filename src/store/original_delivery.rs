@@ -89,6 +89,44 @@ const ANSWER_KINDS: &[&str] = &[
     "portable_report",
 ];
 
+/// Reason recorded on an original the owner retired before any native exposure.
+pub(crate) const OWNER_RETIRED_UNSENT: &str = "owner_retired_unsent";
+
+/// Instruction fields that are bindings or Gateway bookkeeping, never
+/// evidence that the native session saw the original.
+const RETIRE_NEUTRAL_FIELDS: &[&str] = &["native_thread"];
+
+/// Any native or console receipt on the original blocks retirement.
+fn exposure_evidence(instruction: &Value) -> Option<String> {
+    let doc = instruction.as_object()?;
+    let present = |value: &Value| !(value.is_null() || *value == Value::Bool(false));
+    for (key, value) in doc {
+        if (key.starts_with("native_") || key.starts_with("console_"))
+            && !RETIRE_NEUTRAL_FIELDS.contains(&key.as_str())
+            && present(value)
+        {
+            return Some(key.clone());
+        }
+    }
+    if present(&instruction["late_context"]) {
+        return Some("late_context".into());
+    }
+    match instruction["gateway_failure"]["certainty"].as_str() {
+        None | Some("not_submitted") => None,
+        Some(other) => Some(format!("gateway_failure.certainty={other}")),
+    }
+}
+
+fn retirement_result(id: &str, receipt: &Value) -> Value {
+    json!({
+        "instruction": id,
+        "previous_phase": receipt["previous_phase"],
+        "phase": "cancelled",
+        "reason": receipt["reason"],
+        "retired_at": receipt["retired_at"],
+    })
+}
+
 fn self_late_marker(instruction: &Value) -> bool {
     instruction
         .get("late_context")
@@ -324,6 +362,109 @@ impl Store {
         Ok(changed)
     }
 
+    /// Owner control: retire one paired-human original that never reached its
+    /// native session, so no delivery path (live loop, owner recovery, late
+    /// packet) selects it again. The original, its source and the conversation
+    /// input stay retained; only the instruction becomes terminal
+    /// (`cancelled`) with an `owner_retirement` receipt. Anything with native
+    /// exposure evidence, an uncertain or in-flight phase, another human's
+    /// original or an unknown id is refused without change. Repeating the
+    /// control returns the same receipt.
+    pub(crate) fn original_owner_retire_unsent(&self, id: &str, human: i64) -> Result<Value> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, bool, Option<i64>)> = tx
+            .query_row(
+                "SELECT i.phase,i.doc,
+                   a.input_id IS NULL AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+                   AND ((s.channel='conversation' AND json_extract(web.doc,'$.paired_actor')=1)
+                     OR (s.channel LIKE 'telegram:%'
+                         AND json_extract(tg.payload_json,'$.message.from.id')=s.human_id
+                         AND coalesce(json_extract(tg.payload_json,'$.message.from.is_bot'),0)=0)),
+                   s.update_id
+                 FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id AND s.human_id=?2
+                 JOIN sessions t ON t.id=i.session_id AND t.creator_user_id=?2
+                 LEFT JOIN interaction_session_authors a ON a.input_id=s.id
+                 LEFT JOIN incoming_updates tg ON tg.update_id=s.update_id AND s.channel LIKE 'telegram:%'
+                 LEFT JOIN conversation_inputs web ON web.id=s.event_id AND s.channel='conversation'
+                    AND web.human_id=s.human_id
+                 WHERE i.id=?1",
+                params![id, human],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let (phase, doc, paired, update) =
+            row.context("No original with this id is retained for the paired human")?;
+        let mut instruction: Value = serde_json::from_str(&doc)?;
+        if let Some(receipt) = instruction
+            .get("owner_retirement")
+            .filter(|r| r.is_object())
+        {
+            anyhow::ensure!(
+                phase == "cancelled" && receipt["reason"] == OWNER_RETIRED_UNSENT,
+                "Original carries an inconsistent owner retirement receipt"
+            );
+            return Ok(retirement_result(id, receipt));
+        }
+        anyhow::ensure!(
+            paired,
+            "Only a direct paired-human original can be retired by the owner"
+        );
+        let local = instruction["local_turn"].as_i64();
+        let unsent = match phase.as_str() {
+            "retained_unsent" => true,
+            // A queued original that no execution ever claimed.
+            "queued" => local.is_none(),
+            _ => false,
+        };
+        anyhow::ensure!(
+            unsent,
+            "Original is {phase}; only a known-unsent original can be retired"
+        );
+        anyhow::ensure!(
+            instruction["native_turn"].is_null(),
+            "Original has a native turn; it was exposed and cannot be retired"
+        );
+        if let Some(evidence) = exposure_evidence(&instruction) {
+            anyhow::bail!("Original carries exposure evidence ({evidence}); it cannot be retired");
+        }
+        let receipt: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_input_receipts WHERE update_id=?1)",
+            [update],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !receipt,
+            "Original has a native input receipt; it cannot be retired"
+        );
+        let running: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='running')",
+            [local],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !running,
+            "Original's execution is still running; it cannot be retired"
+        );
+        let record = json!({
+            "reason": OWNER_RETIRED_UNSENT,
+            "previous_phase": phase,
+            "retired_at": now_string(),
+        });
+        instruction["phase"] = json!("cancelled");
+        instruction["owner_retirement"] = record.clone();
+        // Re-check the phase in the write: a concurrent claim leaves no change.
+        let changed = tx.execute(
+            "UPDATE interaction_instructions SET phase='cancelled',doc=?3
+             WHERE id=?1 AND phase=?2",
+            params![id, phase, instruction.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "Original changed while it was being retired");
+        tx.commit()?;
+        Ok(retirement_result(id, &record))
+    }
+
     /// Record one Gateway recovery attempt and schedule the next one. The
     /// receipt is advisory: the instruction phase remains authoritative.
     pub(crate) fn original_delivery_attempt(&self, id: &str, outcome: &str) -> Result<Value> {
@@ -482,6 +623,7 @@ impl Store {
             "failure": instruction.get("gateway_failure").cloned().unwrap_or(Value::Null),
             "next_action": next,
             "gateway_recovery": attempt_on(&conn, id)?,
+            "owner_retirement": instruction.get("owner_retirement").cloned().unwrap_or(Value::Null),
             "collector_recovery": reattach_on(&conn, id)?,
         });
         drop(conn);
@@ -1021,6 +1163,150 @@ mod tests {
             store.original_delivery_status(&other.id, 100)?["publication"]["state"],
             "published"
         );
+        Ok(())
+    }
+
+    /// The owner retires a held, never-exposed original: it leaves every
+    /// delivery path, keeps its source and history, and a repeat returns the
+    /// same receipt. Exposed, uncertain, foreign or unknown originals are
+    /// refused without change.
+    #[test]
+    fn owner_retires_only_a_never_exposed_original_and_no_path_delivers_it() -> Result<()> {
+        use super::super::late_originals::LateWindow;
+        use crate::interaction::delivery_failure;
+        let (_file, store, key, session) = fixture_store()?;
+        let cutoff = store.original_delivery_cutoff(None)?;
+        let later = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        let late = LateWindow {
+            since: None,
+            before: &later,
+        };
+        let phase = |id: &str| -> Result<String> {
+            Ok(store.conn.lock().unwrap().query_row(
+                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        };
+
+        // A routed original the worker reported unsent with its context unavailable.
+        let (held, local) = routed_original(&store, key, session, 71)?;
+        store.finish_routed_portable(
+            &held,
+            local,
+            &json!({"phase":"not_submitted","contextUnavailable":true}),
+            None,
+            None,
+        )?;
+        let current = store.interaction_instruction(&held.id, 100)?.unwrap();
+        assert_eq!(current.phase, TransportPhase::RetainedUnsent);
+        assert!(current.context_unavailable);
+        assert!(
+            store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .any(|c| c.id == held.id)
+        );
+        assert!(
+            store
+                .late_originals(100, session, late)?
+                .iter()
+                .any(|o| o.id == held.id)
+        );
+
+        // Another human and an unknown id are refused without change.
+        assert!(store.original_owner_retire_unsent(&held.id, 101).is_err());
+        let unknown = uuid::Uuid::now_v7().to_string();
+        assert!(store.original_owner_retire_unsent(&unknown, 100).is_err());
+        assert_eq!(phase(&held.id)?, "retained_unsent");
+
+        let retired = store.original_owner_retire_unsent(&held.id, 100)?;
+        assert_eq!(retired["instruction"], held.id);
+        assert_eq!(retired["previous_phase"], "retained_unsent");
+        assert_eq!(retired["phase"], "cancelled");
+        assert_eq!(retired["reason"], OWNER_RETIRED_UNSENT);
+        assert_eq!(phase(&held.id)?, "cancelled");
+        // Idempotent: the same receipt, no further change.
+        assert_eq!(store.original_owner_retire_unsent(&held.id, 100)?, retired);
+
+        // No delivery path selects it afterwards.
+        assert!(
+            store
+                .original_delivery_candidates(100, &cutoff, None, 16)?
+                .iter()
+                .all(|c| c.id != held.id)
+        );
+        assert!(store.late_original_sessions(100, late)?.is_empty());
+        assert!(store.late_originals(100, session, late)?.is_empty());
+        assert!(!store.original_delivery_requeue_conversation(&held.id, 100)?);
+        assert!(!store.interaction_recover(&held.id, 100, None)?);
+        // Its retained text, source and receipt stay readable.
+        let kept = store.interaction_instruction(&held.id, 100)?.unwrap();
+        assert_eq!(kept.text, held.text);
+        assert_eq!(
+            kept.owner_retirement.as_ref().unwrap()["reason"],
+            OWNER_RETIRED_UNSENT
+        );
+        let status = store.original_delivery_status(&held.id, 100)?;
+        assert_eq!(status["reception"]["retained"], true);
+        assert_eq!(status["incorporation"]["state"], "cancelled");
+        assert_eq!(status["next_action"], "none");
+        assert_eq!(
+            status["owner_retirement"]["previous_phase"],
+            "retained_unsent"
+        );
+
+        // Accepted: refused.
+        let (accepted, _) = routed_original(&store, key, session, 72)?;
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='accepted',
+               doc=json_set(doc,'$.native_input_accepted',json('true'),'$.native_thread','native-1','$.native_turn','turn-1')
+             WHERE id=?1",
+            [&accepted.id],
+        )?;
+        assert!(
+            store
+                .original_owner_retire_unsent(&accepted.id, 100)
+                .is_err()
+        );
+        assert_eq!(phase(&accepted.id)?, "accepted");
+
+        // Possibly submitted (uncertain after a lost acknowledgement): refused.
+        let (lost, local) = routed_original(&store, key, session, 73)?;
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='submitting',
+               doc=json_set(doc,'$.native_thread','native-1') WHERE id=?1",
+            [&lost.id],
+        )?;
+        let lost = store.interaction_instruction(&lost.id, 100)?.unwrap();
+        store.finish_routed_portable(
+            &lost,
+            local,
+            &delivery_failure::outcome("routed_turn", &anyhow!("worker exited")),
+            None,
+            None,
+        )?;
+        assert_eq!(phase(&lost.id)?, "uncertain");
+        assert!(store.original_owner_retire_unsent(&lost.id, 100).is_err());
+        assert_eq!(phase(&lost.id)?, "uncertain");
+
+        // Retained but carrying acceptance evidence: refused.
+        let (marked, local) = routed_original(&store, key, session, 74)?;
+        store.finish_routed_portable(
+            &marked,
+            local,
+            &json!({"phase":"not_submitted","reason":"console_unit_start_failed"}),
+            None,
+            None,
+        )?;
+        assert_eq!(phase(&marked.id)?, "retained_unsent");
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+             WHERE id=?1",
+            [&marked.id],
+        )?;
+        assert!(store.original_owner_retire_unsent(&marked.id, 100).is_err());
+        assert_eq!(phase(&marked.id)?, "retained_unsent");
         Ok(())
     }
 
