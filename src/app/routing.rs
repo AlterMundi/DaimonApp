@@ -1971,7 +1971,7 @@ fn general_codex_held(
 ) -> bool {
     cfg.general_harness() == crate::execution::Harness::Codex
         && cfg.general_claude(target).is_some()
-        && harness.is_none_or(|harness| harness == crate::execution::Harness::Codex)
+        && harness == Some(crate::execution::Harness::Codex)
 }
 
 pub(super) fn dispatch_admission_allowed(
@@ -3611,7 +3611,8 @@ mod general_codex_hold_tests {
         assert!(!general_codex_held(&cfg, entry, Some(Harness::Codex)));
         cfg.fallback_routes.replace([(1, Harness::Claude)]);
         assert!(general_codex_held(&cfg, entry, Some(Harness::Codex)));
-        assert!(general_codex_held(&cfg, entry, None));
+        // Without a bound execution the general's own Claude delivery decides.
+        assert!(!general_codex_held(&cfg, entry, None));
         assert!(!general_codex_held(&cfg, entry, Some(Harness::Claude)));
         assert!(!general_codex_held(&cfg, topic, Some(Harness::Codex)));
         cfg.fallback_routes.replace([]);
