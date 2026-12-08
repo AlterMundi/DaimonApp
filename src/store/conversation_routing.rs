@@ -888,7 +888,8 @@ impl Store {
             }
         }
         let inherited = selected_focus.filter(|f| !f.requests.is_empty());
-        if body == "/interrupt" {
+        // A typed stop order for the selected topic is its scoped /interrupt.
+        if body == "/interrupt" || crate::stop_phrase::is_stop_order(body) {
             input.phase = "interruption".into();
             input.routing = Some(ConversationRouting {
                 subscription_limit: None,
@@ -1890,6 +1891,39 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn typed_stop_order_for_a_selected_topic_is_its_scoped_interruption_never_a_prompt() {
+        let (_file, store, p, binding) = setup();
+        for text in ["#Alpha pará", "#Alpha para. pará ! PARÁ !", "#Alpha stop"] {
+            let id = capture(&store, &p, &binding, text, None);
+            assert!(
+                matches!(
+                    store.conversation_route(100, &id, &p, None).unwrap(),
+                    Some(ConversationRouteAction::Interrupt(key)) if key.thread_id == 7
+                ),
+                "{text}"
+            );
+            assert_eq!(
+                store
+                    .conversation_interruption_apply(100, &id, |_| Some(true))
+                    .unwrap(),
+                Some(true)
+            );
+            // Settled as a control: routing it again neither interrupts nor submits.
+            assert!(
+                store
+                    .conversation_route(100, &id, &p, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let ordinary = capture(&store, &p, &binding, "#Alpha para mañana", None);
+        assert!(!matches!(
+            store.conversation_route(100, &ordinary, &p, None).unwrap(),
+            Some(ConversationRouteAction::Interrupt(_))
+        ));
+    }
+
     #[test]
     fn scoped_interruption_applies_once_under_current_authority_and_never_rearms() {
         let (_file, store, p, binding) = setup();

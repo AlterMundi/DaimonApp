@@ -1611,7 +1611,7 @@ pub(super) async fn handle(app: &App, message: &Message, human: i64, text: &str)
         );
         return Ok(true);
     }
-    if body == "/interrupt" {
+    if body == "/interrupt" || crate::stop_phrase::is_stop_order(body) {
         app.shared
             .store
             .voice_validate(Some(update), cfg.entry(), human)?;

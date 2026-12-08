@@ -16,6 +16,7 @@ mod limits;
 mod models;
 mod nexus;
 mod render;
+mod stop_phrase;
 mod store;
 mod tele_daimon;
 mod telegram;

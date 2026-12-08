@@ -1442,15 +1442,23 @@ async fn apply_route(
             return Ok(());
         }
         Some(crate::store::ConversationRouteAction::Interrupt(expected)) => {
-            app.shared
-                .store
-                .conversation_interruption_apply(input.human, &input.id, |target| {
+            let started = std::time::Instant::now();
+            let requested = app.shared.store.conversation_interruption_apply(
+                input.human,
+                &input.id,
+                |target| {
                     if target == expected {
                         super::voice::interrupt_snapshot(target)
                     } else {
                         None
                     }
-                })?;
+                },
+            )?;
+            let body = crate::interaction::explicit_selector(&input.text)
+                .map_or(input.text.as_str(), |(_, body)| body);
+            if requested == Some(true) && crate::stop_phrase::is_stop_order(body) {
+                app.confirm_stop_order(expected, started, None);
+            }
             return Ok(());
         }
         None => {}

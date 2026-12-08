@@ -84,6 +84,7 @@ mod session_goal;
 mod session_requests;
 mod silence;
 mod steer_modes;
+mod stop_orders;
 mod stopping;
 mod support;
 mod team_board;
@@ -947,6 +948,19 @@ impl App {
             .or(message.caption.as_deref())
             .unwrap_or("")
             .trim();
+        // A typed stop order interrupts only this topic's running turn and is
+        // consumed as a control; without a running turn it stays a message.
+        if direct_human_text
+            && !forwarded
+            && !message.has_own_attachment()
+            && crate::stop_phrase::is_stop_order(text)
+            && self
+                .stop_order_interrupt(topic_key, Some(update.update_id))
+                .await
+        {
+            self.acknowledge_human_message(&message);
+            return Ok(());
+        }
         if self
             .maintenance_writer_held(&message, from.id, Some(text))
             .await?
