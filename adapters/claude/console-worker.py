@@ -2027,6 +2027,11 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, "console_writer_busy")
             return kept({"reason": "console_writer_busy"}, "console_writer_busy")
+        if member["handoff"].get("reason") == "headroom":
+            # Count again right before the writer stops: an early move never cuts a working subagent.
+            agents = active_subagents(profile, native)
+            if agents:
+                return kept(origin, "console_subagents_active")
         console.stop()
         if transfer is not None:
             account_pool.transfer_step(pool, transfer, "writer_retired")

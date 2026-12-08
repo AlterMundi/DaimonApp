@@ -204,7 +204,33 @@ def refusal_reset(headers):
     return None
 
 
-def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
+class LoginBackoff:
+    """Slots whose login the provider refused (401): skipped briefly, never recorded as a limit."""
+
+    def __init__(self):
+        self.until, self.lock = {}, threading.Lock()
+
+    def mark(self, slot, seconds=LOGIN_BACKOFF):
+        with self.lock:
+            self.until[slot] = time.time() + seconds
+
+    def active(self):
+        now = time.time()
+        with self.lock:
+            return [slot for slot, until in self.until.items() if until > now]
+
+
+def quota_refusal(headers):
+    """A 429 is a quota limit only when the provider says the unified limit was rejected."""
+    for key, value in headers:
+        name = key.lower()
+        if name.startswith("anthropic-ratelimit-unified") and name.endswith("status") and value == "rejected":
+            return True
+    return False
+
+
+def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None):
+    backoff = backoff or LoginBackoff()
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -244,12 +270,15 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
             if not allowance.admit(body_name, cap):
                 midnight = (int(time.time()) // 86400 + 1) * 86400
                 return self.refuse(429, "daily_request_cap", midnight)
+            self.headers_sent = False
             try:
                 return self.relay(payload)
             except Exception as error:  # broker or upstream failure: an answer Claude Code retries
                 log({"body": body_name, "method": self.command, "path": self.path.split("?")[0],
-                     "status": 529, "error": type(error).__name__})
-                if not self.wfile.closed:
+                     "status": 529, "error": type(error).__name__, "midstream": self.headers_sent})
+                if self.headers_sent:
+                    self.close_connection = True  # never write a second response into a started stream
+                elif not self.wfile.closed:
                     try:
                         self.refuse(529, "seat_proxy_upstream_unavailable", close=True)
                     except OSError:
@@ -262,17 +291,18 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
             key = body_name + ":" + session
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             headers["Accept-Encoding"] = "identity"
-            tried, limited = [], False
+            tried, skipped, limited = [], [], False
             pool = pooler.load_pool(pool_path)
             while True:
-                lease = pooler.lease(pool, key=key, exclude=tried, per_slot=per_slot)
+                lease = pooler.lease(pool, key=key, exclude=tried, skip=skipped + backoff.active(),
+                                     per_slot=per_slot)
                 if "slot" not in lease:
-                    if tried and not limited:
-                        return self.refuse(529, "claude_subscription_pool_unavailable")
-                    return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
+                    if limited or not (tried or skipped):
+                        return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
+                    return self.refuse(529, "claude_subscription_pool_unavailable")
                 token = slot_token(lease["configurationDirectory"])
                 if token is None:
-                    tried.append(lease["slot"])
+                    skipped.append(lease["slot"])  # being refreshed: this request only, the pin stays
                     continue
                 headers["Authorization"] = "Bearer " + token
                 connection = (http.client.HTTPSConnection(upstream["host"], upstream["port"], timeout=900,
@@ -293,11 +323,15 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
                     if refused:
                         response.read()
                         if response.status == 401:
-                            pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
-                                                              "resetsAt": int(time.time()) + LOGIN_BACKOFF}],
-                                                directory=lease["configurationDirectory"])
-                        if response.status == 429:
-                            limited = True
+                            backoff.mark(lease["slot"])
+                            skipped.append(lease["slot"])
+                            continue
+                        if not quota_refusal(received):
+                            # A transient 429 (overload, retry-after) is no limit: same slot, next time.
+                            skipped.append(lease["slot"])
+                            continue
+                        limited = True
+                        if not any(o["status"] == "rejected" for o in observed):
                             reset = refusal_reset(received)
                             if reset:
                                 pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
@@ -305,6 +339,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
                                                     directory=lease["configurationDirectory"])
                         tried.append(lease["slot"])
                         continue
+                    self.headers_sent = True
                     self.send_response(response.status)
                     for name, value in received:
                         if name.lower() not in HOP:
@@ -359,6 +394,7 @@ def serve(config_path, ready=None):
     allowance = Allowance(state)
     upstream = config.get("upstream", UPSTREAM)
     lock = threading.Lock()
+    backoff = LoginBackoff()
 
     def log(entry):
         line = json.dumps({"at": int(time.time()), **entry}, separators=(",", ":"))
@@ -368,7 +404,7 @@ def serve(config_path, ready=None):
     servers = []
     for name, body in config["bodies"].items():
         handler = make_handler(name, body["dailyRequests"], config["pool"], allowance,
-                               config.get("perSlot", 4), upstream, log)
+                               config.get("perSlot", 4), upstream, log, backoff)
         if "vsock" in body:
             servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
             continue

@@ -34,18 +34,28 @@ for example `ai003`.
   sessions and moves rank by headroom minus what the slot's observed burn
   would use before a turn boundary (20 minutes), so load spreads away from a
   slot that is being spent fast.
-- **Before the console limit.** At the next turn boundary, an active subscription
-  can move early if another verified slot has at least 15 percentage points
-  more headroom. Its threshold is the larger of 15% and the projected use
-  until the following boundary: the slot's burn per minute from two
-  consecutive observations at least a minute apart (within the last hour,
-  same reset), times 20 minutes, plus 10% per subagent of the session that
-  wrote in the last ten minutes (at most 90%). A session does not move early
-  again within 15 minutes of its last early move. A busy console keeps using its usable
-  slot. The pool reads provider observations and never estimates a reset from
-  silence or unused capacity. Both workers opt in. When an SDK turn's early
-  move cannot commit (the copy diverged, the offer changed), the turn runs on
-  its still usable origin instead of being refused.
+- **Moves happen at the limit.** A session moves when its slot is limited,
+  expired, logged out or draining. Early (headroom) moves restart the console
+  and stop its running subagents, so they are off unless the pool file sets
+  `"proactiveMoves": true`. Even then, a session never moves early while its
+  subagents work: the offer, the commit and the console's last check before
+  stopping all refuse it. With early moves on, at the next turn boundary an
+  active subscription can move if another verified slot has at least 15
+  percentage points more headroom. The threshold is the larger of 15% and the
+  slot's projected use until the following boundary (its burn per minute from
+  two consecutive observations, times 20 minutes). A session does not move
+  early again within 15 minutes. An older release refuses a pool file with
+  `proactiveMoves`: remove the key before selecting one.
+- **Limit costs.** `account-pool.py limit-waste POOL [--day YYYY-MM-DD]
+  [--threshold 0.05]` counts, from records only and with no model call:
+  - limit hits per slot and window;
+  - refusals found in transcripts;
+  - the tokens the next answered request had to send or cache again;
+  - the day's total and their share;
+  - moves by reason.
+- **Idle slots.** `account-pool.py refresh-idle POOL` runs one minimal
+  Claude Code request in each slot whose login expires within three hours.
+  Claude Code refreshes its own login. Only the expiry time is read.
 - **Usage observations.** The SDK worker forwards each provider
   `rate_limit_event`: window, status, utilization and reset. A resident
   console's status line reports the same windows on every refresh; with a

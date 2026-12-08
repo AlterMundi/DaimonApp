@@ -705,25 +705,36 @@ def select_call(pool, *, now=None, exclude=()):
 LEASE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9_-]{1,64}")
 
 
-def lease(pool, *, key, now=None, exclude=(), per_slot=4):
+def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4):
     """The slot that serves one proxied session (seat proxy), pinned while usable.
 
     `key` is `<body>:<native session>`. A pinned slot keeps the session while it
     is eligible, not limited and has headroom; otherwise the best ranked slot
     takes it, preferring slots with fewer than `per_slot` sessions active in
     the last five hours. Slots in `exclude` (by slot name) were just refused for
-    this request. The result names the slot and its configuration directory;
+    this request and move the session. Slots in `skip` are unusable for this
+    request only (a token about to be refreshed, a login backoff): the request
+    goes elsewhere and the session's pin stays. The result names the slot and its configuration directory;
     the proxy reads that slot's credential in place and never returns it.
     """
     if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
         raise ValueError("Invalid lease key")
     now = int(time.time()) if now is None else now
     named(pool)
-    skip = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
+    refused = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
+    passing = {a["email"] for a in pool["accounts"] if a["slot"] in set(skip)}
     with Transaction(pool) as db:
-        candidates, resets = ranked(db, pool, now, exclude=skip)
+        candidates, resets = ranked(db, pool, now, exclude=refused)
         candidates = [a for a in candidates if a["configurationDirectory"] is not None]
         pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
+        if pinned and pinned[0] in passing and any(a["email"] == pinned[0] for a in candidates):
+            # The pinned slot is still the session's slot; only this request goes elsewhere.
+            others = [a for a in candidates if a["email"] not in passing]
+            if not others:
+                return {"reason": "claude_subscription_pool_unavailable"}
+            return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
+                    "moved": False, "temporary": True}
+        candidates = [a for a in candidates if a["email"] not in passing]
         account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
         moved = pinned is not None and account is None
         if account is None:
@@ -785,6 +796,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
     account = accounts.get(target)
     if not pool.get("failover") or account is None or target == origin:
         return {"reason": "claude_pinned_subscription_unavailable"}
+    # The same rule as the offer, again at commit: an early move only when the
+    # owner enabled it and no subagent of the session works.
+    if reason == "headroom" and (not pool.get("proactiveMoves", False) or activeAgents):
+        return {"reason": "claude_pool_headroom_changed"}
     with Transaction(pool) as db:
         def refused(value):
             if transfer is not None:
@@ -1509,10 +1524,13 @@ def main(argv):
             print(json.dumps(result, indent=1))
             raise SystemExit(1 if any(s["action"] == "still_expiring" for s in result["slots"]) else 0)
         if operation == "limit-waste":
-            options = argv[3:]
-            day = options[options.index("--day") + 1] if "--day" in options else None
-            threshold = float(options[options.index("--threshold") + 1]) if "--threshold" in options else 0.05
-            roots = [options[i + 1] for i, item in enumerate(options) if item == "--root"]
+            import argparse
+            parser = argparse.ArgumentParser(prog="account-pool.py limit-waste POOL")
+            parser.add_argument("--day", type=lambda v: time.strftime("%Y-%m-%d", time.strptime(v, "%Y-%m-%d")))
+            parser.add_argument("--threshold", type=float, default=0.05)
+            parser.add_argument("--root", action="append", default=[])
+            parsed = parser.parse_args(argv[3:])
+            day, threshold, roots = parsed.day, parsed.threshold, parsed.root
             print(json.dumps(limit_waste(load_pool(path), day, roots=roots, threshold=threshold), indent=1))
             return
         if operation == "report":
@@ -1551,7 +1569,8 @@ def main(argv):
         selected = select_call(pool, exclude=request.get("exclude", ()))
         print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
     elif operation == "lease":
-        print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()))))
+        print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()),
+                               skip=request.get("skip", ()))))
     elif operation == "capacity":
         print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":

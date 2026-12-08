@@ -27,6 +27,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     seen = []
     limited = set()
     unauthorized = set()
+    transient = set()
 
     def log_message(self, *args):
         pass
@@ -36,7 +37,12 @@ class Provider(http.server.BaseHTTPRequestHandler):
         token = self.headers.get("authorization", "")
         Provider.seen.append({"auth": token, "session": self.headers.get("x-claude-code-session-id"),
                               "body": body, "path": self.path})
-        if token in Provider.unauthorized:
+        if token in Provider.transient:
+            Provider.transient.discard(token)
+            payload = b'{"type":"error","error":{"type":"overloaded_error"}}'
+            self.send_response(429)
+            self.send_header("retry-after", "2")
+        elif token in Provider.unauthorized:
             payload = b'{"type":"error","error":{"type":"authentication_error"}}'
             self.send_response(401)
         elif token in Provider.limited:
@@ -204,6 +210,29 @@ class SeatProxyTest(unittest.TestCase):
         self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
 
+    def test_a_token_being_refreshed_detours_one_request_and_keeps_the_pin(self):
+        self.send()
+        pinned = Provider.seen[-1]["auth"]
+        slot = "slot-a" if pinned == "Bearer token-a" else "slot-b"
+        token = pinned.split()[1]
+        self.credential(self.root / slot / "config", token, 60)
+        self.send()
+        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+        self.credential(self.root / slot / "config", token, 3600)
+        self.send()
+        self.assertEqual(Provider.seen[-1]["auth"], pinned)
+        self.assertEqual(self.usage(slot), [("seven_day", 0.25, "allowed")])
+
+    def test_a_transient_429_is_not_recorded_as_a_limit(self):
+        self.send()
+        pinned = Provider.seen[-1]["auth"]
+        slot = "slot-a" if pinned == "Bearer token-a" else "slot-b"
+        Provider.transient.add(pinned)
+        self.assertEqual(self.send()[0], 200)
+        self.assertNotIn("rejected", [row[2] for row in self.usage(slot)])
+        self.send()
+        self.assertEqual(Provider.seen[-1]["auth"], pinned)
+
     def test_provider_401_is_never_passed_through_and_marks_the_slot(self):
         Provider.limited.add("Bearer token-a")
         Provider.unauthorized = {"Bearer token-a"}
@@ -213,6 +242,7 @@ class SeatProxyTest(unittest.TestCase):
             Provider.seen.clear()
             self.send(session="second")
             self.assertEqual([s["auth"] for s in Provider.seen], ["Bearer token-b"])
+            self.assertNotIn("rejected", [row[2] for row in self.usage("slot-a")])
         finally:
             Provider.unauthorized = set()
 
