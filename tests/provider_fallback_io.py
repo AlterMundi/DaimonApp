@@ -52,7 +52,7 @@ seed = (packet.get("continuitySeed") or {}).get("text")
 entry = {"input": packet["inputId"], "key": key, "step": step, "native": native,
          "resumed": bool(resume), "seed": seed, "history": packet.get("historySeed") is not None,
          "human": packet.get("humanOriginal"), "routed": packet.get("routedHuman"),
-         "access": packet.get("routedHostAccess"), "text": text}
+         "access": packet.get("routedHostAccess"), "text": text, "workspace": packet.get("workspace")}
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
 if step != "ok":
@@ -241,6 +241,16 @@ timeout_seconds=5
                 diagnose()
                 raise
 
+        def cwd(topic):
+            return journey.row("SELECT cwd FROM sessions WHERE thread_id=?", (topic,))[0][0]
+
+        def same_dir(path, expected):
+            return path is not None and Path(path).resolve() == Path(expected).resolve()
+
+        # A provider switch keeps the topic's own workspace: the database
+        # directory, every worker start and every Codex turn use it.
+        workspaces = {topic: cwd(topic) for topic in (7, 8, 9)}
+
         # Claude -> Codex: every pool slot is limited.
         first, during, after = ("Claude exhausted: first question.", "Claude exhausted: follow-up.",
                                 "Claude back: next question.")
@@ -273,7 +283,13 @@ timeout_seconds=5
         assert len(back) == 1 and back[0]["seed"], back
         assert "Provider fallback ended" in back[0]["seed"] and during in back[0]["seed"], back[0]["seed"]
         assert not codex(after)
+        assert cwd(7) == workspaces[7]
+        assert all(same_dir(e["workspace"], workspaces[7]) for key in (first, after)
+                   for e in entries(claude_log, key)), (entries(claude_log, first), entries(claude_log, after))
+        assert all(same_dir(t["params"]["cwd"], workspaces[7]) for key in (first, during) for t in codex(key)
+                   if t["method"] == "turn/start"), [t["params"].get("cwd") for t in codex(first) + codex(during)]
         print("PASS Claude->Codex return: the native Claude session received the fallback seed")
+        print("PASS Claude->Codex->Claude kept the topic workspace for every worker and Codex turn")
 
         # Codex -> Claude: the current Codex window is at its limit.
         limited, recovered = "Codex exhausted: question.", "Codex back: question."
@@ -302,7 +318,13 @@ timeout_seconds=5
         assert not entries(claude_log, recovered)
         history = journey.history(codex(recovered)[0])
         assert "Provider fallback ended" in history and limited in history, history[:600]
+        assert cwd(8) == workspaces[8]
+        assert all(same_dir(e["workspace"], workspaces[8]) for e in entries(claude_log, limited)), \
+            entries(claude_log, limited)
+        assert all(same_dir(t["params"]["cwd"], workspaces[8]) for t in codex(recovered)
+                   if t["method"] == "turn/start"), [t["params"].get("cwd") for t in codex(recovered)]
         print("PASS Codex->Claude return: the native Codex session received the fallback seed")
+        print("PASS Codex->Claude->Codex kept the topic workspace for every worker and Codex turn")
 
         # Muse -> the harness with capacity (Claude).
         muse = "Muse exhausted: question."
@@ -316,6 +338,11 @@ timeout_seconds=5
         assert fallback(9) == ("active", "muse", "claude")
         wait(lambda: len(notices(9, "Muse")) == 1)
         print("PASS Muse->Claude: the original reached the available harness once")
+        assert cwd(9) == workspaces[9]
+        assert all(same_dir(e["workspace"], workspaces[9])
+                   for e in entries(muse_log, muse) + entries(claude_log, muse)), \
+            (entries(muse_log, muse), entries(claude_log, muse))
+        print("PASS Muse->Claude kept the topic workspace for both workers")
 
         # The general conversation (Codex-served) at the OpenAI usage limit.
         refused, follow, back = ("General: Codex limit question.", "General: follow-up while Codex is out.",

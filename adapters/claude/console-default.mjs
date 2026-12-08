@@ -19,6 +19,10 @@ const TOPIC_FOLDER = /--(-?[1-9][0-9]{0,18})-([1-9][0-9]{0,18})$/;
 const LOCK_WAIT_MS = 5000;
 const LOCK_STALE_MS = 30_000;
 
+function selectedWorkspace(start) {
+  return typeof start?.workspace === 'string' && isAbsolute(start.workspace);
+}
+
 export function validConsoleDefault(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).length === 1 && typeof value.template === 'string' && isAbsolute(value.template);
@@ -72,14 +76,17 @@ async function withLock(path, action) {
 }
 
 /** The console profile a new topic receives from the owner's template. */
-export function defaultConsoleProfile(template, start, fallbackWorkspace) {
+export function defaultConsoleProfile(template, start) {
   if (template === null || typeof template !== 'object' || Array.isArray(template)
       || Object.hasOwn(template, 'topicId')) {
     throw new Error('Invalid console template');
   }
-  const workspace = typeof start.workspace === 'string' && isAbsolute(start.workspace)
-    ? start.workspace : template.workspace ?? fallbackWorkspace;
-  const { forward, ...profile } = template;
+  // A console runs in the workspace Gateway selected for this topic, never in
+  // the template's or the owner profile's directory: a new topic's console must
+  // not land in a shared folder.
+  if (!selectedWorkspace(start)) throw new Error('Console default requires the topic workspace');
+  const workspace = start.workspace;
+  const { workspace: _templateWorkspace, forward, ...profile } = template;
   const selected = { ...profile, workspace, topicId: start.topicId };
   // Code Mode and the shared-workspace lease are the defaults; the template
   // may still opt out of either with an explicit false.
@@ -106,10 +113,15 @@ export async function defaultConsoleSelection(ownerProfile, start, topicsPath) {
       || start.relocation) {
     return undefined;
   }
+  // Only a turn that names the topic's own workspace selects its console. A
+  // turn without one (for example a restricted turn) stays on the SDK worker
+  // and selects nothing, so the permanent console profile is never written
+  // with a fallback directory.
+  if (!selectedWorkspace(start)) return undefined;
   const current = await readSelection(topicsPath);
   if (Object.hasOwn(current, start.topicId)) return undefined;
   const template = JSON.parse(await privateBytes(ownerProfile.consoleDefault.template, 16 * 1024));
-  const profile = defaultConsoleProfile(template, start, ownerProfile.cwd);
+  const profile = defaultConsoleProfile(template, start);
   if (typeof profile.workspace !== 'string' || !isAbsolute(profile.workspace)
       || !(await stat(profile.workspace)).isDirectory()) {
     throw new Error('Invalid default console workspace');

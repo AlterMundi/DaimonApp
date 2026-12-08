@@ -1213,6 +1213,111 @@ fn topic_workspace_allocation_is_idempotent_and_title_safe() {
     assert_eq!(app.shared.store.topic_folder(key, 100).unwrap(), Some(a));
 }
 
+#[test]
+fn managed_topic_initialization_never_inherits_a_shared_source_directory() {
+    // /fork, the legacy /topic and session merges create a topic from a source
+    // template through initialize_topic_session. With a managed root each new
+    // topic gets its own fresh folder, never the source topic's directory.
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let shared_repo = tempfile::tempdir().unwrap();
+    let shared_repo = shared_repo.path().canonicalize().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root
+        }))
+        .unwrap(),
+    );
+    let source = SessionKey::new(100, Some(12));
+    app.ensure_session(source, 100).unwrap();
+    app.shared
+        .store
+        .set_owned_session_cwd(source, 100, &shared_repo)
+        .unwrap();
+    let mut template = app.shared.store.get_session(source).unwrap().unwrap();
+    template.codex_thread_id = None;
+    template.force_fresh_thread = true;
+    template.session_title = Some("Same Title".into());
+    let mut folders = Vec::new();
+    for thread in [13, 14] {
+        let key = SessionKey::new(100, Some(thread));
+        app.initialize_topic_session(key, 100, &template).unwrap();
+        let session = app.shared.store.get_session(key).unwrap().unwrap();
+        let folder = app.shared.store.topic_folder(key, 100).unwrap().unwrap();
+        assert_eq!(session.cwd, folder);
+        assert_eq!(folder.parent(), Some(root.as_path()));
+        assert_ne!(session.cwd, shared_repo);
+        assert_ne!(session.cwd, app.shared.session_defaults.cwd);
+        assert!(folder.join(".daimon-topic").is_file());
+        folders.push(folder);
+    }
+    assert_ne!(
+        folders[0], folders[1],
+        "a reused title never reuses a folder"
+    );
+    assert!(!shared_repo.join(".daimon-topic").exists());
+}
+
+#[tokio::test]
+async fn human_created_telegram_topics_get_their_own_permanent_folders() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root
+        }))
+        .unwrap(),
+    );
+    let created = |update: i64, thread: i64, from: serde_json::Value| -> crate::telegram::Update {
+        serde_json::from_value(serde_json::json!({"update_id": update, "message": {
+            "message_id": update, "message_thread_id": thread,
+            "chat": {"id": 100, "type": "private"}, "from": from,
+            "forum_topic_created": {"name": "Design", "icon_color": 123}}}))
+        .unwrap()
+    };
+    let human = serde_json::json!({"id": 100, "is_bot": false, "first_name": "Human"});
+    let mut folders = Vec::new();
+    for (update, thread) in [(2000, 77), (2001, 78)] {
+        app.process_update(created(update, thread, human.clone()))
+            .await
+            .unwrap();
+        let key = SessionKey::new(100, Some(thread));
+        let session = app.shared.store.get_session(key).unwrap().unwrap();
+        let folder = app.shared.store.topic_folder(key, 100).unwrap().unwrap();
+        assert_eq!(session.cwd, folder);
+        assert_eq!(folder.parent(), Some(root.as_path()));
+        assert_ne!(session.cwd, app.shared.session_defaults.cwd);
+        assert!(session.codex_thread_id.is_none());
+        folders.push(folder);
+    }
+    assert_ne!(
+        folders[0], folders[1],
+        "the same title never shares a folder"
+    );
+    // A repeated service event keeps the topic's folder.
+    app.process_update(created(2002, 77, human)).await.unwrap();
+    let key = SessionKey::new(100, Some(77));
+    assert_eq!(
+        app.shared.store.get_session(key).unwrap().unwrap().cwd,
+        folders[0]
+    );
+    // The bot's own topics are created and bound by their creation route.
+    let bot = serde_json::json!({"id": 123, "is_bot": true, "first_name": "Bot"});
+    app.process_update(created(2003, 79, bot)).await.unwrap();
+    assert!(
+        app.shared
+            .store
+            .get_session(SessionKey::new(100, Some(79)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(app.workers.lock().await.is_empty());
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn topic_dispatch_releases_a_retained_original_once_in_the_committed_workspace() {

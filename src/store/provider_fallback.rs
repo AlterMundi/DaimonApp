@@ -1128,6 +1128,49 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_switch_and_its_return_keep_the_topic_workspace() -> Result<()> {
+        let f = fixture()?;
+        let folder = tempfile::tempdir()?;
+        f.store.set_owned_session_cwd(f.key, 100, folder.path())?;
+        let before = f.store.get_session(f.key)?.unwrap();
+        assert_eq!(before.cwd, folder.path());
+        let reset = Utc::now().timestamp() + 3600;
+        let input = refused(
+            &f,
+            51,
+            json!({"phase":"not_submitted","reason":"claude_account_limited","nextAccountReset":reset * 1000}),
+        )?;
+        let (fallback, _) = f.store.provider_fallback_activate(
+            f.key,
+            100,
+            Harness::Claude,
+            Harness::Codex,
+            "claude_account_limited",
+            reset,
+            true,
+        )?;
+        let during = f.store.get_session(f.key)?.unwrap();
+        assert_eq!((during.id, &during.cwd), (before.id, &before.cwd));
+        assert!(f.store.provider_fallback_requeue(
+            &input.id,
+            100,
+            Harness::Codex,
+            None,
+            Some(&fallback.id)
+        )?);
+        assert_eq!(f.store.get_session(f.key)?.unwrap().cwd, before.cwd);
+        f.store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+            [&input.id],
+        )?;
+        f.store.provider_fallback_extend(&fallback.id, 0, true)?;
+        assert!(f.store.provider_fallback_return(&fallback.id)?.is_some());
+        let after = f.store.get_session(f.key)?.unwrap();
+        assert_eq!((after.id, &after.cwd), (before.id, &before.cwd));
+        Ok(())
+    }
+
+    #[test]
     fn an_original_with_native_exposure_is_never_moved() -> Result<()> {
         let f = fixture()?;
         let input = refused(
