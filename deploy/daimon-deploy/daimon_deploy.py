@@ -478,6 +478,8 @@ def watch(unit, binary, profile, others, minutes, interval=30.0, extra=None):
 # ---------------------------------------------------------------- canary: one original and its visible reply
 
 CANARY_SCHEMA = "daimon-deploy.canary/v1"
+CANARY_CONTROL_ATTEMPTS = 5
+CANARY_CONTROL_BUSY = re.compile(r"Broken pipe|Connection reset|early eof|UnexpectedEof", re.IGNORECASE)
 CANARY_TARGET_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 NEWEST = str(2**63 - 1)
 
@@ -508,14 +510,24 @@ def canary(binary, profile, cfg, clock=time.monotonic, sleep=time.sleep):
     started = clock()
 
     def control(*args):
-        reply = run([binary, "--control", profile, *args], check=False, timeout=20)
-        try:
-            value = json.loads(reply.stdout)
-        except ValueError:
-            value = None
-        if reply.returncode or not isinstance(value, dict) or value.get("ok") is not True:
-            raise Refused(f"owner control {' '.join(args[:2])} refused: {(reply.stderr or reply.stdout)[-200:]}")
-        return value.get("result") or {}
+        # The owner socket serves four connections at a time and drops any extra
+        # one unread (the client sees a broken pipe or an early end). That is
+        # capacity, not a verdict: retry briefly. Every call here is a read or the
+        # submit of one fixed original ID, which the Gateway captures only once.
+        for attempt in range(CANARY_CONTROL_ATTEMPTS):
+            reply = run([binary, "--control", profile, *args], check=False, timeout=20)
+            try:
+                value = json.loads(reply.stdout)
+            except ValueError:
+                value = None
+            if not reply.returncode and isinstance(value, dict) and value.get("ok") is True:
+                return value.get("result") or {}
+            detail = (reply.stderr or reply.stdout)[-200:]
+            if attempt + 1 < CANARY_CONTROL_ATTEMPTS and CANARY_CONTROL_BUSY.search(detail):
+                receipt["control_retries"] = receipt.get("control_retries", 0) + 1
+                sleep(1.0)
+                continue
+            raise Refused(f"owner control {' '.join(args[:2])} refused: {detail}")
 
     last = {}
     try:
