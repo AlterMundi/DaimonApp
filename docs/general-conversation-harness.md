@@ -95,8 +95,8 @@ and name the general's topic and workspace as above.
   answer text (`[Live input transcript window]` or committed voice input)
   that the Codex integrator renders. Over the worker's 16 KiB text bound the
   root source text is carried once and referenced by its digest; still over
-  it, the original is refused before work (`claude_rejected`), retained and
-  never truncated. A retried delegation is the same original. An `/interrupt`
+  it, the delegation is refused at admission, before commit, so the client
+  keeps the exact original; nothing is truncated. A retried delegation is the same original. An `/interrupt`
   delegation is queued after a running Claude turn and cancels nothing. The
   echo reads `Your Live voice request`. A Codex general is unchanged.
 - An Avatar interruption recording targets the Codex integrator's active
