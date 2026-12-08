@@ -63,9 +63,21 @@
     const entries=el('div',undefined,'session-messages');entries.setAttribute('role','log');entries.setAttribute('aria-label','Selected session messages');entries.tabIndex=0;
     const historyStatus=el('p','','session-history-status');historyStatus.setAttribute('role','status');
     viewBar.append(heading,technicalButton);view.append(viewBar,historyStatus,retryHistory,entries);
-    let historyScrollTop=0,touchStart;
+    // The view follows new messages only while the reader is at the latest
+    // one; any scroll up (away from it) stops that until they return.
+    let historyScrollTop=0,touchStart,followLatest=true;
+    function atLatest(){
+      const streamed=streamTopic&&streamTopic===expanded?.id;
+      return entries.scrollHeight-entries.clientHeight-entries.scrollTop<80&&(streamed?streamTo===undefined:!activeHistory?.moreAfter);
+    }
     function pageAtEdge(direction){
-      if(!view.hidden&&streamTopic&&streamTopic===expanded?.id){streamPage(direction);return;}
+      // The topic view keeps a bounded window of its stream; move it only
+      // when the reader reaches that window's edge, never on every scroll.
+      if(!view.hidden&&streamTopic&&streamTopic===expanded?.id){
+        const margin=Math.max(24,entries.clientHeight/2);
+        if(direction==='before'?entries.scrollTop<=margin:entries.scrollHeight-entries.clientHeight-entries.scrollTop<=margin)streamPage(direction);
+        return;
+      }
       if(view.hidden||!retryHistory.hidden||!activeHistory)return;
       if(direction==='before'&&activeHistory.hasEarlier&&entries.scrollTop<=24)void history('before');
       if(direction==='after'&&activeHistory.moreAfter&&entries.scrollHeight-entries.clientHeight-entries.scrollTop<=24)void history('after');
@@ -73,7 +85,10 @@
     entries.addEventListener('scroll',()=>{
       const previous=historyScrollTop;
       historyScrollTop=entries.scrollTop;
-      if(historyScrollTop!==previous)pageAtEdge(historyScrollTop<previous?'before':'after');
+      if(historyScrollTop===previous)return;
+      if(historyScrollTop<previous)followLatest=false;
+      else if(atLatest())followLatest=true;
+      pageAtEdge(historyScrollTop<previous?'before':'after');
     },{passive:true});
     // At the edge a wheel or swipe may produce no scroll event (including a
     // short page). Use the gesture to keep the existing cursors reachable.
@@ -208,7 +223,7 @@
     }
     function pinSource(source){return setPin(sourceRow(source));}
     function leave(){historyEpoch++;historyBusy=false;view.hidden=true;timeline.hidden=false;clearHistory();renderSelection();}
-    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;historyStatus.textContent='';retryHistory.hidden=true;}
+    function clearHistory(){historyEpoch++;historyBusy=false;refreshAfterRead=false;activeHistory=undefined;streamTopic=streamFrom=streamTo=undefined;streamPaging=false;localSubmissions.clear();listenButtons.clear();resultObserver?.disconnect();visibleResults.clear();entries.replaceChildren();historyScrollTop=0;touchStart=undefined;followLatest=true;historyStatus.textContent='';retryHistory.hidden=true;}
     function open(row,{restore=false}={}){
       if(row.is_entry){expanded={id:row.id,title:row.title,is_entry:true};leave();showRail(false);changed();if(!restore)focusComposer();return;}
       if(!canOpen(row)){status.textContent='This session is unavailable for direct input. Its status remains visible.';return;}
@@ -389,7 +404,7 @@
       const item={id:'original:'+id,input_id:id,kind:'message',role:'user',text,pending:true,local:true};
       localSubmissions.set(id,item);
       if(streamed)renderStream();else appendItem(item);
-      entries.scrollTop=entries.scrollHeight;
+      followLatest=true;entries.scrollTop=entries.scrollHeight;
     }
     function settlePreview(id,state){
       const item=localSubmissions.get(id);
@@ -427,6 +442,7 @@
       const status=found.children[2];
       if(delivery&&status?.className==='reply-status'&&status.textContent!==delivery)status.textContent=delivery;
       if(item.stream){
+        if(item.receipt)found.dataset.receipt=item.receipt;else delete found.dataset.receipt;
         if(item.pending)found.dataset.pending="true";else delete found.dataset.pending;
         if(item.unconfirmed)found.dataset.unconfirmed="true";else delete found.dataset.unconfirmed;
         if(!delivery&&status?.className==='reply-status'&&!item.local)status.remove();
@@ -470,6 +486,7 @@
       if(item.role)box.dataset.role=item.role;
       if(item.timestamp)box.dataset.timestamp=item.timestamp;
       if(item.input_id)box.dataset.inputId=item.input_id;
+      if(item.stream&&item.receipt)box.dataset.receipt=item.receipt;
       const label=item.kind==='message'?(item.role==='user'?'Input':expanded?.title||'Daimon'):item.kind==='tool_call'?`>_ ${item.name||'Tool'}`:item.kind==='tool_output'?'Tool output':'Reasoning summary';
       const caption=el(ordinary?'h3':'h4',label);
       const text=el(item.kind==='message'?'div':'pre',item.text,ordinary?'reply-text':'session-message-text');
@@ -621,8 +638,11 @@
       if(start<0||end-start<STREAM_WINDOW)start=Math.max(0,end-STREAM_WINDOW);
       const shown=items.slice(start,end);
       streamFrom=shown[0]?.id;
-      const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop,first=entries.children[0];
-      const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
+      // Anchor on the first message in view, so adding or trimming messages
+      // above or below it leaves what the reader sees where it was.
+      const viewportTop=entries.getBoundingClientRect?.().top;
+      const anchor=viewportTop===undefined?undefined:[...entries.children].find(box=>box.getBoundingClientRect?.().bottom>viewportTop);
+      const anchorTop=anchor?.getBoundingClientRect().top;
       const keep=new Set();
       const present=new Map([...entries.children].map(box=>[box.dataset.event,box]));
       shown.forEach((item,at)=>{
@@ -639,8 +659,8 @@
       historyStatus.textContent=shown.length?'':stream.hasEarlier?'Reading earlier messages…':'No messages yet.';
       retryHistory.hidden=true;
       if(opening)openAtLatest();
-      else if(first&&first.parentNode===entries&&entries.children[0]!==first)entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
-      else if(nearEnd&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
+      else if(followLatest&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
+      else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
       onReady(true);
     }
@@ -666,7 +686,9 @@
       }
       if(!stream.hasEarlier)return;
       streamPaging=true;const owned=historyEpoch,topic=streamTopic,before=items.length;
-      historyStatus.textContent='Reading earlier messages…';
+      // A status line above the messages would move them while the reader
+      // scrolls; it is shown only while there is nothing to read yet.
+      if(!entries.children.length)historyStatus.textContent='Reading earlier messages…';
       try{
         for(let n=0;n<8&&stream.hasEarlier&&streamItems(topic).length===before;n++)await stream.more();
       }finally{if(owned===historyEpoch)streamPaging=false;}
@@ -676,7 +698,7 @@
       renderStream();
     }
     function openAtLatest(){
-      entries.scrollTop=entries.scrollHeight;
+      followLatest=true;entries.scrollTop=entries.scrollHeight;
       if(entries.lastElementChild?.dataset.pending){
         // Replies are in time order; a console reply without a known time
         // has no place in it, so prefer the latest reply that has one.
@@ -716,7 +738,6 @@
         if(!activeHistory){activeHistory={linksInputIds:result.links_input_ids===true,revision:result.revision,before:result.before,after:result.after,beforeScan:result.before_scan,afterScan:result.after_scan,hasEarlier:result.has_earlier,moreAfter:result.more};}
         else if(direction==='before'){activeHistory.before=result.before;activeHistory.beforeScan=result.before_scan;activeHistory.hasEarlier=result.has_earlier;}else {activeHistory.after=result.after;activeHistory.afterScan=result.after_scan;activeHistory.moreAfter=result.more;}
         const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop;
-        const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
         if(direction==='before')for(const item of [...result.items].reverse())appendItem(item,true);
         else for(const item of result.items)appendItem(item);
         // Keep only a bounded DOM window. Removed messages remain in native
@@ -755,7 +776,7 @@
         historyStatus.textContent=result.skipped_records?'Some content could not be previewed.':entries.children.length?'':'No messages yet.';
         if(direction==='before')entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
         else if(!direction)openAtLatest();
-        else if(direction==='after'&&nearEnd)entries.scrollTop=entries.scrollHeight;
+        else if(direction==='after'&&followLatest)entries.scrollTop=entries.scrollHeight;
         historyScrollTop=entries.scrollTop;
         onReady(true);
       }catch(error){

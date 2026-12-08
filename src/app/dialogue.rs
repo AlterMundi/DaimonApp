@@ -214,6 +214,7 @@ fn portable_operation(operation: &str) -> bool {
     matches!(
         operation,
         "capabilities"
+            | "targets"
             | "topic_workspace"
             | "candidates"
             | "target_inputs"
@@ -400,6 +401,7 @@ pub(super) fn tool_call(
             if (matches!(
                 args.operation.as_str(),
                 "coordination_inputs"
+                    | "targets"
                     | "session_requests"
                     | "session_request"
                     | "session_request_cancel"
