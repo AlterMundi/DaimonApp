@@ -13,6 +13,8 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
+    /// Omitted in a turn of the Claude-served general: its current original.
+    #[serde(default)]
     parent_instruction: String,
     request_id: String,
     selector: String,
@@ -47,6 +49,7 @@ fn arbiter_capability() -> Value {
 #[serde(deny_unknown_fields)]
 struct GoalArgs {
     action: String,
+    #[serde(default)]
     parent_instruction: String,
     request_id: String,
     selector: Option<String>,
@@ -275,6 +278,19 @@ pub(super) fn tool_call(
             if general_turn {
                 super::observer::tool_owner_for_turn(&app.shared, key, human, &request)?;
             }
+            // A human original of the general's own Claude turn is its accepted
+            // direct parent, as on Codex: coordination_inputs lists it and a
+            // session_request or goal without parent_instruction anchors on it.
+            let own_original = if general_turn {
+                app.shared.store.general_claude_direct_parent(key, human, request.local_turn, &request.native_turn)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(cause=%error, local_turn=request.local_turn, "General original is not a coordination parent");
+                        None
+                    })
+                    .map(|parent| parent.id)
+            } else {
+                None
+            };
             // The general's binding identity (fresh anchor or retained Codex
             // thread) owns its coordination receipts on either harness.
             let (portable_local, request) = if general_turn {
@@ -382,10 +398,13 @@ pub(super) fn tool_call(
             // native /goal command to the selected topic (own topic by default).
             let goal_call = (portable_local.is_some() || goal_note.is_some()) && args.operation=="goal";
             if goal_call {
-                let Ok(goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
+                let Ok(mut goal)=serde_json::from_value::<GoalArgs>(args.arguments.clone()) else {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"Supply action (set|status|pause|resume|clear), parent_instruction from inputs, a stable request_id, optional selector (default this topic) and condition for set."}));
                 };
+                if goal.parent_instruction.is_empty() && let Some(own)=&own_original {
+                    goal.parent_instruction.clone_from(own);
+                }
                 let selector=goal.selector.clone().unwrap_or_else(|| format!("t{}",key.thread_id));
                 let selected=selector.strip_prefix("/self#").or_else(||selector.strip_prefix('#')).unwrap_or(&selector);
                 let targets=if selected=="general" {vec![cfg.entry()]} else {cfg.resolve(selected)};
@@ -399,6 +418,13 @@ pub(super) fn tool_call(
                 if !active_inputs()?.iter().any(|i| i.id==goal.parent_instruction) {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"parent_instruction must be an input of this turn; read inputs."}));
+                }
+                // The Claude-served general is not a routed topic and receives no
+                // attributed instruction: refuse its own goal instead of driving
+                // the Codex goal control of a session Codex does not serve.
+                if super::general::claude(&app.shared,target).is_some() && !super::goals::general_codex_goal(&app.shared,target) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"The Claude-served general conversation has no Gateway-controlled native goal yet. Nothing was sent; goal_inspect reads its state."}));
                 }
                 match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
                     None => return super::goals::session_control(&app, target, human, &goal.action, condition).await,
@@ -618,10 +644,13 @@ pub(super) fn tool_call(
                     Ok(json!({"request":app.shared.store.session_hold(human,&args.request_id)?}))
                 }
                 "session_request"=>{
-                    let Ok(args) = serde_json::from_value::<SendArgs>(args.arguments) else {
+                    let Ok(mut args) = serde_json::from_value::<SendArgs>(args.arguments) else {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"Supply parent_instruction from coordination_inputs, a stable request_id, the destination and scoped text."}));
                     };
+                    if args.parent_instruction.is_empty() && let Some(own)=&own_original {
+                        args.parent_instruction.clone_from(own);
+                    }
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
@@ -644,7 +673,7 @@ pub(super) fn tool_call(
                         let mut rejected=json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"The selected original has no accepted receipt in this native turn. Read coordination_inputs and select the current original."});
                         if cfg.entry()==key {
-                            rejected["general"]=json!("The general conversation routes a direct human original with dispatch (input_ref from inputs); session_request continues an attributed handoff listed by coordination_inputs.");
+                            rejected["general"]=json!("In the general conversation, coordination_inputs lists the current human original of this turn and any attributed handoff; omit parent_instruction to use this turn's own original. dispatch routes an original itself (input_ref from inputs).");
                         }
                         return Ok(rejected);
                     }
@@ -732,7 +761,7 @@ pub(super) fn tool_call(
                 "kind":"session_dependency_limit","admitted":false,"limit":crate::store::MAX_LOCAL_SESSION_DEPENDENCIES,
                 "detail":"This original reached its local dependency limit. Retained results and exact existing requests remain readable."
             }).to_string()),
-            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":e.to_string(),"replayed":false}).to_string())
+            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":super::dialogue::controller_cause(&e),"replayed":false}).to_string())
         };
         let _ = send.send(value);
     });

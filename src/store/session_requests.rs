@@ -798,6 +798,51 @@ pub(super) fn controller_parent_eligible_on(
         && paired_request_parent_on(conn, parent)?)
 }
 
+/// The current human original of a Claude-served general's own turn, retained
+/// as that turn's accepted direct parent. Its receipts stay on the general's
+/// binding identity; only the exact running portable turn that committed this
+/// original to its native session owns it. A Codex turn never matches here.
+fn general_claude_parent_on(
+    conn: &Connection,
+    parent: &Instruction,
+    caller: SessionKey,
+    human: i64,
+    native: &str,
+    turn: &str,
+    instance: &str,
+) -> Result<bool> {
+    let Some(local) = parent.local_turn else {
+        return Ok(false);
+    };
+    let direct: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents d
+            JOIN sessions s ON s.id=?2 JOIN users u ON u.tg_user_id=s.creator_user_id
+            WHERE d.instruction=?1 AND s.chat_id=?3 AND s.thread_id=?4
+              AND s.creator_user_id=?5 AND u.allowed=1 AND s.codex_thread_id=?6)",
+        params![
+            parent.id,
+            parent.target_session,
+            caller.chat_id,
+            caller.thread_id,
+            human,
+            native
+        ],
+        |row| row.get(0),
+    )?;
+    if !direct
+        || super::general_deliveries::general_delivery_controller_on(
+            conn, local, caller, human, instance,
+        )?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(super::conversation_inputs::portable_controller_input_on(
+        conn, local, caller, human, instance,
+    )
+    .is_ok_and(|input| input.id == turn && input.session == parent.target_session))
+}
+
 // One local helper may coordinate onward under its original human instruction.
 fn coordination_root_on(
     conn: &Connection,
@@ -993,6 +1038,80 @@ impl Store {
         acknowledgements::recover_on(&tx, &self.instance_id)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// The current human original of a Claude-served general's own controller
+    /// turn, retained once as that turn's accepted direct parent, as a Codex
+    /// general retains it on native acceptance. Only the exact running portable
+    /// turn that committed this original selects it; a delivery turn, another
+    /// turn or an ineligible original selects nothing.
+    pub(crate) fn general_claude_direct_parent(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        local: i64,
+        original: &str,
+    ) -> Result<Option<Instruction>> {
+        use crate::interaction::TransportPhase;
+
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if super::general_deliveries::general_delivery_controller_on(
+            &tx,
+            local,
+            caller,
+            human,
+            &self.instance_id,
+        )?
+        .is_some()
+        {
+            return Ok(None);
+        }
+        let input = super::conversation_inputs::portable_controller_input_on(
+            &tx,
+            local,
+            caller,
+            human,
+            &self.instance_id,
+        )?;
+        if input.id != original
+            || !input.paired_actor
+            || input.tribu_source.is_some()
+            || input.routing.is_some()
+            || input.foreground_dialogue.is_some()
+            || input.private_matrix.is_some()
+            || input.text.trim().is_empty()
+            || super::stopping::fenced_on(&tx, caller)?
+            || super::maintenance_writer_held_on(&tx, caller)?
+        {
+            return Ok(None);
+        }
+        let source = super::dialogue::conversation_source(&input);
+        let (mut parent, fresh) = crate::store::PORTABLE_ORIGINAL_TURN
+            .sync_scope(Some(local), || {
+                super::interaction::retain_direct_parent_on(&tx, &source, caller, &self.instance_id)
+            })?;
+        if fresh {
+            let epoch = current_epoch(&tx, human)?;
+            parent.phase = TransportPhase::Accepted;
+            parent.local_turn = Some(local);
+            parent.native_turn = Some(original.into());
+            save_epoch(&tx, &mut parent, &epoch)?;
+            tx.execute(
+                "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+                [&parent.id],
+            )?;
+            tx.execute(
+                "INSERT INTO interaction_direct_parents VALUES(?1)",
+                [&parent.id],
+            )?;
+        } else if parent.local_turn != Some(local)
+            || parent.native_turn.as_deref() != Some(original)
+        {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some(parent))
     }
 
     /// Retain the accepted Telegram input and its eligible coordination parent
@@ -1400,7 +1519,8 @@ impl Store {
         } else {
             p.phase == crate::interaction::TransportPhase::Accepted
                 && p.native_turn.as_deref() == Some(turn)
-                && tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?
+                && (tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?
+                    || general_claude_parent_on(&tx, &p, caller, human, native, turn, &self.instance_id)?)
         };
         let withdrawn:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_session_withdrawals WHERE parent_instruction=?)",[parent],|r|r.get(0))?;
         if !caller_owned

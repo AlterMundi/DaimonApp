@@ -723,11 +723,43 @@ pub(super) fn tool_call(
             Ok(value)=>crate::execution::ToolReply::new(true,value.to_string()),
             Err(error) if error.to_string()==ORIGINAL_UNAVAILABLE =>
                 crate::execution::ToolReply::new(false,ORIGINAL_UNAVAILABLE.into()),
-            Err(error)=>crate::execution::ToolReply::new(false,super::creation::rejection(&error).or_else(||crate::store::workflow_rejection(&error)).or_else(||crate::store::live_context_rejection(&error)).map(|value|value.to_string()).unwrap_or_else(||"Routing unavailable for this original input, binding, generation or selection. No uncertain operation was retried. Inspect any retained per-target outcomes before recovery.".into()))
+            Err(error)=>crate::execution::ToolReply::new(false,super::creation::rejection(&error).or_else(||crate::store::workflow_rejection(&error)).or_else(||crate::store::live_context_rejection(&error)).map(|value|value.to_string()).unwrap_or_else(||format!("Routing unavailable for this original input, binding, generation or selection. No uncertain operation was retried. Inspect any retained per-target outcomes before recovery. Cause: {}",controller_cause(&error))))
         };
         let _ = send.send(result);
     });
     recv
+}
+
+/// The actual cause of a refused controller call, so the caller can correct
+/// its arguments: the error chain on one line, at most 400 characters, with
+/// absolute and home-relative filesystem paths replaced by `[path]`.
+pub(super) fn controller_cause(error: &anyhow::Error) -> String {
+    const LIMIT: usize = 400;
+    let text = format!("{error:#}");
+    let redacted = text
+        .split_whitespace()
+        .map(|word| {
+            let start = word.find(['/', '~']);
+            let path = start.filter(|i| {
+                let rest = &word[*i..];
+                let rest = rest.strip_prefix('~').unwrap_or(rest);
+                word[..*i].chars().all(|c| !c.is_alphanumeric())
+                    && rest.starts_with('/')
+                    && rest[1..].contains('/')
+            });
+            match path {
+                Some(i) => format!("{}[path]", &word[..i]),
+                None => word.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if redacted.chars().count() <= LIMIT {
+        return redacted;
+    }
+    let mut bounded: String = redacted.chars().take(LIMIT - 1).collect();
+    bounded.push('…');
+    bounded
 }
 
 /// Reuse Telegram task-local attribution only for an actual Telegram update.
@@ -750,6 +782,32 @@ pub(super) async fn dispatch_original(
 #[cfg(test)]
 mod foreground_tests {
     use super::*;
+
+    #[test]
+    fn controller_cause_is_one_bounded_line_without_paths() {
+        let error = anyhow::anyhow!("missing field `selector`")
+            .context("Invalid arguments\nfor target_inputs")
+            .context("Could not open /srv/private/store.sqlite or \"~/.config/x/y\" (/goal stays)");
+        let cause = super::controller_cause(&error);
+        assert!(!cause.contains('\n'), "{cause}");
+        assert!(cause.contains("missing field `selector`"), "{cause}");
+        assert!(
+            cause.contains("Invalid arguments for target_inputs"),
+            "{cause}"
+        );
+        assert!(
+            !cause.contains("/srv") && !cause.contains(".config"),
+            "{cause}"
+        );
+        assert!(
+            cause.contains("[path]") && cause.contains("(/goal"),
+            "{cause}"
+        );
+        let long = anyhow::anyhow!("x".repeat(2000));
+        let bounded = super::controller_cause(&long);
+        assert_eq!(bounded.chars().count(), 400);
+        assert!(bounded.ends_with('…'));
+    }
 
     #[test]
     fn team_board_operations_are_portable_for_claude_and_acp() {

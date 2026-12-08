@@ -171,7 +171,7 @@ pub(super) fn original_order_on(conn: &Connection, source: &SourceInput) -> Resu
         .optional()?)
 }
 
-fn conversation_source(input: &super::ConversationInput) -> SourceInput {
+pub(super) fn conversation_source(input: &super::ConversationInput) -> SourceInput {
     SourceInput {
         telegram_files: vec![],
         telegram_album_members: Vec::new(),
