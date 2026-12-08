@@ -1010,7 +1010,7 @@ window.Conversation = (() => {
       if(savedWaiting(value))return composerNotice('',false);
       // An unconfirmed original is shown on its own message card.
       if(draftState&&!value.phase&&!value.routing)return composerNotice('',false);
-      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection'].includes(value.phase) || (!value.phase && !value.routing));
+      composerNotice(phaseText(value),!!(value.subscription_limit || value.routing?.subscription_limit || contextUnavailable(value.routing) || goalControlUnavailable(value.routing) || value.routing?.native_tool_declined) || ['awaiting_target','preparation_unconfirmed','retained_unsent','uncertain','claude_unconfirmed','claude_rejected','reselection','not_submitted'].includes(value.phase) || (!value.phase && !value.routing));
     }
     let replyFocus, focusVersion = 0, routingChoices = [], presentationProfile;
     let posting = false, inputNewest = 0, inputBinding, inputEntryBinding, inputGeneration = 0, inputObservation = 0, latestComposerId;
@@ -1032,7 +1032,7 @@ window.Conversation = (() => {
       : value.routing ? routeText(value.routing) : ({foreground:"Saved in the voice conversation; no work requested automatically.",foreground_captured:"Voice original saved; waiting for its interpretation.",awaiting_target:"Choose the session for this saved message.",preparing:"Confirming transcript…", preparation_unconfirmed:"Recording saved; transcription unconfirmed. No work was submitted automatically.", retained:"Saved · in queue", queued:"Saved · in queue",
           sending:"Sending to your conversation…", steering:"Sending to your conversation…",
           accepted:"Sent to your conversation. Work may continue.", matrix_requested:"Saved for the selected daimon; awaiting its authorized execution and reply.",
-          reselection:"This attempt did not submit the message. Select the image again, then send.", answered:"Answer recorded for the selected question. Work may continue.",
+          reselection:"This attempt did not submit the message. Select the image again, then send.", not_submitted:`Not sent. ${value.refusal||"The Gateway refused this message."}`, answered:"Answer recorded for the selected question. Work may continue.",
           retained_unsent:"Saved; not sent.", uncertain:"Saved; delivery unconfirmed. Check status."})[value.phase]
         || "Submission unconfirmed. Check status before sending this message again.";
     function subscriptionLimitText(limit) {
@@ -1621,6 +1621,7 @@ window.Conversation = (() => {
       } catch (e) {
         if (owned !== inputGeneration) return;
         if(e.visualReselection){workspace?.settlePreview?.(id,"discarded");draftState?.unsent(id);inputCard({id,phase:"reselection"},observation);composerNotice("Select the image again, then send. This attempt did not submit the message.");return;}
+        if(e.notSubmitted!==undefined){workspace?.settlePreview?.(id,"discarded");draftState?.unsent(id);inputCard({id,phase:"not_submitted",refusal:e.notSubmitted},observation);composerNotice(`Not sent. ${e.notSubmitted||"The Gateway refused this message."} Your message is still in the composer.`);return;}
         const retained = inputs.get(id)?.value;
         workspace?.settlePreview?.(id,retained?.phase?phaseText(retained):"Submission unconfirmed.");
         if (id === latestComposerId) {
