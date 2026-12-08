@@ -1878,9 +1878,15 @@ class ConsoleStandingIdentityReadback(unittest.TestCase):
             ["claude", "--resume", "x", *console.system_prompt_options(dict(first, sessionInstructions="Topic."), binary),
              "--effort", "high"])
         self.assertEqual(set(launched), {"--system-prompt", "--append-system-prompt"})
-        self.assertFalse(console.standing_identity_stale(launched, first, binary))
-        # Session instructions may vary by turn kind; only the identity decides.
-        self.assertFalse(console.standing_identity_stale(launched, dict(first, sessionInstructions="Other."), binary))
+        self.assertTrue(console.standing_identity_stale(launched, first, binary))
+        self.assertFalse(console.standing_identity_stale(launched, dict(first, sessionInstructions="Topic."), binary))
+        # Changed or newly selected session instructions are compared whole.
+        self.assertTrue(console.standing_identity_stale(launched, dict(first, sessionInstructions="Other."), binary))
+        bare = console.system_options_in(console.system_prompt_options(appended, binary))
+        self.assertTrue(console.standing_identity_stale(bare, dict(appended, sessionInstructions="Rules."), binary))
+        self.assertFalse(console.standing_identity_stale(console.system_options_in(console.system_prompt_options(
+            dict(appended, sessionInstructions="Rules."), binary)), dict(appended, sessionInstructions="Rules."), binary))
+        self.assertTrue(console.standing_identity_stale({}, dict(sessionInstructions="Rules."), binary))
         old_first = console.system_options_in(console.system_prompt_options(
             dict(first, standingIdentity="Previous identity.\n"), binary))
         self.assertTrue(console.standing_identity_stale(old_first, first, binary))
@@ -1890,13 +1896,14 @@ class ConsoleStandingIdentityReadback(unittest.TestCase):
         self.assertFalse(console.standing_identity_stale(old_rank, appended, binary))
         self.assertTrue(console.standing_identity_stale(launched, appended, binary))
         self.assertTrue(console.standing_identity_stale({}, first, binary))
-        # Unreadable process or no identity selected: never restart for it.
+        # Unreadable process or nothing selected: never restart for it.
         self.assertFalse(console.standing_identity_stale(None, first, binary))
         self.assertFalse(console.standing_identity_stale(old_first, {}, binary))
 
     IDLE = "────────────────\n❯ \n────────────────\n  ? for shortcuts\n"
 
-    def run_resident(self, launched_identity, working=False, **fixture):
+    def run_resident(self, launched_identity, working=False, launched_instructions="", instructions=None,
+                     **fixture):
         harness = r"""import importlib.util, json, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1909,6 +1916,7 @@ state, config, workspace = map(Path, sys.argv[2:5])
 native, launched_identity = sys.argv[5], sys.argv[6]
 fixture = json.loads(sys.argv[7])
 working = fixture.get("working", False)
+launched_instructions = fixture.get("launched_instructions", "")
 binary = "/nonexistent/claude"
 worker.active_subagents = lambda *_: fixture.get("subagents", 0)
 worker.cmw.account_verified = lambda *_: True
@@ -1934,7 +1942,8 @@ def paste(packet):
 def readback():
     events.append(["readback"])
     return worker.system_options_in(worker.system_prompt_options(
-        dict(standingIdentity=launched_identity, standingIdentityFirst=True), binary))
+        dict(standingIdentity=launched_identity, standingIdentityFirst=True,
+             **({"sessionInstructions": launched_instructions} if launched_instructions else {})), binary))
 console = SimpleNamespace(state=state, owned_server=lambda: True,
                           running_session=lambda: native, screen=lambda: fixture["screen"], paste=paste,
                           server_alive=lambda: True, working=lambda: working,
@@ -1964,7 +1973,8 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
             child = subprocess.Popen(
                 ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(workspace),
                  native, launched_identity,
-                 json.dumps(dict({"screen": self.IDLE, "working": working}, **fixture))],
+                 json.dumps(dict({"screen": self.IDLE, "working": working,
+                                  "launched_instructions": launched_instructions}, **fixture))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             with child:
@@ -1972,6 +1982,7 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
                     send(child, dict(**coords, type="start", freshNativeSessionId=str(uuid4()),
                                      text="Fixture original", humanOriginal=True, workspace=str(workspace),
                                      standingIdentity="Current identity.\n", standingIdentityFirst=True,
+                                     **({} if instructions is None else {"sessionInstructions": instructions}),
                                      resume={"sessionId": native, "scope": "a" * 64}))
                     prepared = read(child)
                     self.assertEqual(prepared["nativeSessionId"], native)
@@ -2029,6 +2040,18 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
         self.assertFalse(worker.restart_idle(SimpleNamespace(screen=lambda: self.IDLE), {}, "n"))
         worker.active_subagents = lambda *_: 2
         self.assertFalse(worker.restart_idle(idle, {}, "n"))
+
+    def test_idle_console_with_other_session_instructions_restarts_on_the_same_transcript(self):
+        # A topic whose turns now carry its role rules (the general conversation),
+        # or whose rules changed, relaunches once and keeps its native session.
+        native, workspace, events = self.run_resident("Current identity.\n", instructions="Role rules v2.")
+        self.assertEqual(events, [["readback"], ["launch", native, True], ["start", workspace]])
+        native, workspace, events = self.run_resident(
+            "Current identity.\n", launched_instructions="Role rules v1.", instructions="Role rules v2.")
+        self.assertEqual(events, [["readback"], ["launch", native, True], ["start", workspace]])
+        _, _, events = self.run_resident(
+            "Current identity.\n", launched_instructions="Role rules v2.", instructions="Role rules v2.")
+        self.assertEqual(events, [["readback"]])
 
 
 class ConsoleQuota(unittest.TestCase):

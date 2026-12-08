@@ -52,6 +52,63 @@ message already covered it, say so briefly instead of repeating work.\n\nOrigina
     )
 }
 
+/// The parts of the Codex general's per-turn instructions that hold on its
+/// Claude route (conversation style and durable human actions through the
+/// controller task operations). This route has no turn output directory and
+/// reads no human-requests manifest, so those two parts are named as absent.
+const GENERAL_TURN_CONTRACT: &str = "[Gateway turn contract]\n\
+Keep the conversation natural and direct. Use ordinary chat for discussion, simple confirmations, \
+status questions and spontaneous feedback; ask briefly in chat when a consequential choice genuinely \
+needs the human. A concrete important human action that must stay discoverable after this turn (for \
+example a device test or a credential handoff) is a durable task: discover publish_tasks, human_tasks, \
+human_task and withdraw_task through interaction_controller capabilities and use them only when a call \
+is accepted, with the telecodex.human-requests/v1 schema. Inspect receipts before repeating; exact IDs \
+reuse the original task; retire an obsolete one with its exact inspected revision and observed reason. \
+Do not duplicate a pending task or turn ordinary questions into tasks. If no task operation accepts \
+this execution, say plainly in the reply what the human needs to do; ordinary prose creates no durable \
+request. This route has no per-turn output directory and reads no human-requests manifest file.";
+
+/// The Claude worker's bound on session instructions.
+const INSTRUCTIONS_BOUND: usize = 16 * 1024;
+
+/// The session instructions of every Claude turn of the general: its role
+/// rules (the session prompt the Codex general receives as developer
+/// instructions), then the turn contract. Both are stable, so one native
+/// session scope covers them. Over the worker's 16 KiB bound nothing is sent
+/// (the worker would refuse the turn) and the omission is logged.
+pub(in crate::app) fn general_instructions(
+    session: &crate::models::SessionRecord,
+) -> Option<String> {
+    let instructions = match session
+        .session_prompt
+        .as_deref()
+        .filter(|prompt| !prompt.trim().is_empty())
+    {
+        Some(prompt) => format!("{prompt}\n\n{GENERAL_TURN_CONTRACT}"),
+        None => GENERAL_TURN_CONTRACT.to_owned(),
+    };
+    if instructions.len() > INSTRUCTIONS_BOUND {
+        tracing::warn!(
+            session = session.id,
+            bytes = instructions.len(),
+            "General role instructions exceed the Claude worker bound; not sent"
+        );
+        return None;
+    }
+    Some(instructions)
+}
+
+/// Whether the general's role rules are still the ones this turn sent, as a
+/// routed Claude topic checks its session prompt before exposure.
+pub(in crate::app) fn general_instructions_current(
+    store: &crate::store::Store,
+    key: crate::models::SessionKey,
+    sent: Option<&str>,
+) -> Result<bool> {
+    let current = store.get_session(key)?;
+    Ok(current.as_ref().and_then(general_instructions).as_deref() == sent)
+}
+
 /// What one Claude delivery to the general carries.
 pub(in crate::app) enum GeneralSource<'a> {
     /// A reserved native return (heartbeat, workflow, routed, Live).
@@ -190,6 +247,7 @@ pub(in crate::app) async fn run_general_delivery(
             session.id,
         )?;
         let topic = general_topic(config, &session);
+        let instructions = general_instructions(&session);
         // While Claude stands in for an exhausted Codex, work turns carry the
         // fallback's continuity block until one that carried it completes.
         let continuity = if host_access {
@@ -215,7 +273,9 @@ pub(in crate::app) async fn run_general_delivery(
                 native_goal_command: false,
                 routed_human: true,
                 routed_host_access: host_access,
-                session_instructions: None,
+                // The general's role rules reach every turn of its native
+                // session, deliveries included.
+                session_instructions: instructions.as_deref(),
                 standing_identity: standing_identity.as_ref(),
                 workspace: topic.map(|_| session.cwd.as_path()),
                 topic_id: topic,
@@ -246,7 +306,13 @@ pub(in crate::app) async fn run_general_delivery(
                 }),
             },
             |prepared| {
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled()
+                    || !general_instructions_current(
+                        store,
+                        request.session_key,
+                        instructions.as_deref(),
+                    )?
+                {
                     return Ok(false);
                 }
                 if let Some(seed) = &continuity {

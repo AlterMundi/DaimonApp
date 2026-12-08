@@ -100,6 +100,19 @@ GATEWAY_DUTIES = {
         'detail': 'Every integrating controller operation is open to Claude executions (PR #1289).',
         'tests': ['claude_integrating_execution_reaches_every_controller_operation'],
         'paths': ['src/app/dialogue.rs portable_operation / entry_bound']},
+    'role_instructions': {
+        'status': 'implemented',
+        'detail': 'The general session prompt (its integrator role rules) reaches every Claude turn of the general '
+                  'as session instructions, human originals and deliveries, also while Claude stands in for an '
+                  'exhausted Codex, followed by the controller-relevant turn contract; a native session recorded '
+                  'without them resumes under an alias scope, and a console relaunches on changed instructions '
+                  'with the same native session.',
+        'tests': ['claude_general_turns_carry_role_instructions_and_keep_one_native_session'],
+        'paths': ['src/app/foreground.rs run_portable_turn',
+                  'src/app/foreground/general_delivery.rs general_instructions / GENERAL_TURN_CONTRACT',
+                  'adapters/claude/gateway-worker.mjs instructionAliases',
+                  'adapters/claude/session-instructions-resume.test.mjs',
+                  'adapters/claude/console-worker.py standing_identity_stale']},
     'goal_controls': {
         'status': 'gap',
         'detail': 'The controller goal operation sends Claude /goal; Telegram /goal in the Claude general '

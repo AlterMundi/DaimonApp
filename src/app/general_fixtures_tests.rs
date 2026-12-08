@@ -1646,3 +1646,105 @@ async fn claude_general_creates_topics_of_every_configured_harness() {
     );
     assert_eq!(qwen["stage"], "before_intent", "{qwen:#}");
 }
+
+/// Records every start; the native scope covers the session instructions, so
+/// an instruction-less session recorded earlier resumes once under its alias
+/// (`previousSessionScope`), as the Claude worker does.
+const INSTRUCTED_WORKER: &str = r#"
+import json, os, sys
+state = sys.argv[1]
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+with open(os.path.join(state, "starts.jsonl"), "a") as f:
+    f.write(json.dumps(first) + "\n")
+prior = first.get("resume")
+native = prior["sessionId"] if prior else first["freshNativeSessionId"]
+scope = ("b" if "sessionInstructions" in first else "a") * 64
+moved = {"previousSessionScope": prior["scope"]} if prior and prior["scope"] != scope else {}
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope=scope, **moved,
+                      **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
+assert json.loads(sys.stdin.readline())["committed"] is True
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      text="Received"))), flush=True)
+"#;
+
+/// The general's role rules (its session prompt) and the turn contract reach
+/// every Claude turn of the general, human originals and deliveries, as the
+/// Codex general's developer and per-turn instructions do. A native session
+/// recorded before the general carried instructions continues across the
+/// scope change, and later turns resume the new scope.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_turns_carry_role_instructions_and_keep_one_native_session() {
+    let mut fixture = Fixture::new(false, false);
+    std::fs::write(fixture._root.path().join("worker.py"), INSTRUCTED_WORKER).unwrap();
+    with_tribu(&mut fixture);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let store = &app.shared.store;
+    let rules = "Integrator role fixture: route exact retained input; never replay.";
+    store.set_session_prompt(entry, Some(rules)).unwrap();
+    let before = Box::pin(human_original(&app, entry, "Hola")).await;
+    Box::pin(reply(&app, &before)).await;
+    // That turn as a release without general instructions recorded it.
+    let conn = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE turns SET execution_native_scope=?1 WHERE execution_harness='claude'",
+        [&"a".repeat(64)],
+    )
+    .unwrap();
+    let human = Box::pin(human_original(&app, entry, "¿Qué sigue?")).await;
+    Box::pin(reply(&app, &human)).await;
+    let record = tribu_record("@daimon resumí el plan");
+    Box::pin(conversation_inputs::admit_tribu(&app, record))
+        .await
+        .unwrap();
+    wait_for("the Tribu delivery", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    let after = Box::pin(human_original(&app, entry, "Gracias")).await;
+    Box::pin(reply(&app, &after)).await;
+
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 4, "{starts:#?}");
+    let instructions = starts[0]["sessionInstructions"].as_str().unwrap();
+    assert!(
+        instructions.starts_with(&format!("{rules}\n\n[Gateway turn contract]\n"))
+            && instructions.contains("publish_tasks"),
+        "{instructions}"
+    );
+    for start in &starts {
+        assert_eq!(start["sessionInstructions"], instructions, "{start}");
+    }
+    assert_eq!(starts[2]["humanOriginal"], false);
+    let native = starts[1]["resume"]["sessionId"].as_str().unwrap();
+    assert_eq!(starts[1]["resume"]["scope"], "a".repeat(64));
+    for start in &starts[2..] {
+        assert_eq!(start["resume"]["sessionId"], native, "{start}");
+        assert_eq!(start["resume"]["scope"], "b".repeat(64), "{start}");
+    }
+    // The human's text reaches Claude unchanged; the rules are instructions.
+    assert_eq!(starts[1]["text"], "¿Qué sigue?");
+    let recorded: Vec<(String, String)> = conn
+        .prepare("SELECT native_thread_id,execution_native_scope FROM turns WHERE execution_harness='claude' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(recorded.len(), 4, "{recorded:?}");
+    assert!(
+        recorded.iter().all(|(session, _)| session == native),
+        "{recorded:?}"
+    );
+    assert_eq!(recorded[0].1, "a".repeat(64));
+    assert!(
+        recorded[1..]
+            .iter()
+            .all(|(_, scope)| *scope == "b".repeat(64)),
+        "{recorded:?}"
+    );
+}

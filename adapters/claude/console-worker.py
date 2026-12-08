@@ -1267,16 +1267,17 @@ def system_options_in(argv):
 
 
 def standing_identity_stale(launched, start, binary):
-    """Whether a running console was started without the standing identity at
-    the rank this turn selects. Claude reads its system prompt only at start
-    and a console outlives Gateway rollouts and identity revisions, so the
-    worker reads the running process back instead of trusting its launch."""
-    identity = start.get("standingIdentity")
-    if launched is None or not isinstance(identity, str) or not identity.strip():
+    """Whether a running console was started with other system prompt options
+    than this turn selects: the standing identity at its rank and the topic's
+    appended session instructions, compared whole. Claude reads its system
+    prompt only at start and a console outlives Gateway rollouts, identity
+    revisions and instruction changes, so the worker reads the running
+    process back instead of trusting its launch. The caller relaunches it on
+    the same native session. A turn that selects neither keeps the console."""
+    if launched is None:
         return False
-    if start.get("standingIdentityFirst") is True:
-        return launched.get("--system-prompt") != cmw.identity_first_prompt(identity, binary)
-    return "--system-prompt" in launched or not launched.get("--append-system-prompt", "").startswith(identity)
+    selected = system_options_in(system_prompt_options(start, binary))
+    return bool(selected) and launched != selected
 
 
 def restart_idle(console, profile, native):

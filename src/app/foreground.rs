@@ -1011,8 +1011,9 @@ async fn execute_worker_inner(
                         .as_str()
                         .filter(|value| valid_claude_scope(value))
                         .context("Claude preparation omitted its authorization scope")?;
-                    // The owner-selected worker can attest a new account scope
-                    // for a previously offered native session. The predecessor
+                    // The owner-selected worker can attest a new account scope,
+                    // or its first instructed scope, for a previously offered
+                    // native session. The predecessor
                     // must be one of this attempt's verified continuations.
                     let prior_scope = frame.get("previousSessionScope");
                     let expected = if let Some(previous) = prior_scope {
@@ -2752,14 +2753,16 @@ pub(super) async fn run_portable_turn(
         {
             tracing::warn!(input_id = %input.id, "Device-reported context left out of an oversized portable turn");
         }
+        // The general's role rules and turn contract, as the Codex general's
+        // developer and per-turn instructions.
+        let instructions = general_session
+            .as_ref()
+            .and_then(general_delivery::general_instructions);
         // A Claude-served general names its topic and workspace, so a console
         // keeps one native session for it, shared with its deliveries.
-        let general = match cfg.general_claude(request.session_key) {
-            Some(_) => store.get_session(request.session_key)?.and_then(|session| {
-                general_topic(config, &session).map(|topic| (topic, session.cwd))
-            }),
-            None => None,
-        };
+        let general = general_session.as_ref().and_then(|session| {
+            general_topic(config, session).map(|topic| (topic, session.cwd.clone()))
+        });
         // While Claude stands in for an exhausted Codex general, work turns
         // carry the fallback's continuity block until one that carried it
         // completes (docs/provider-fallback.md#the-general-conversation).
@@ -2787,7 +2790,7 @@ pub(super) async fn run_portable_turn(
                 native_goal_command,
                 routed_human: false,
                 routed_host_access: false,
-                session_instructions: None,
+                session_instructions: instructions.as_deref(),
                 standing_identity: standing_identity.as_ref(),
                 workspace: general.as_ref().map(|(_, cwd)| cwd.as_path()),
                 topic_id: general.as_ref().map(|(topic, _)| *topic),
@@ -2837,6 +2840,16 @@ pub(super) async fn run_portable_turn(
             },
             |prepared| {
                 if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                // As routed topics do: the role rules sent are still current.
+                if general_session.is_some()
+                    && !general_delivery::general_instructions_current(
+                        store,
+                        request.session_key,
+                        instructions.as_deref(),
+                    )?
+                {
                     return Ok(false);
                 }
                 if let Some(seed) = &continuity {
