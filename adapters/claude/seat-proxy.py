@@ -17,6 +17,13 @@ Anthropic API. The response streams back unchanged.
   sent once more on the next slot. A session moves only between requests.
 - Usage: the provider's unified rate-limit headers are recorded for the slot in
   the broker's usage table, so every body's use counts in one ranking.
+- Each slot is tried at most once per request. A provider 401 marks the slot
+  unusable for ten minutes; a 429 records its reset. When no slot can serve,
+  the body gets 529 overloaded_error, which Claude Code retries; a provider
+  401 is never passed through (a placeholder login cannot sign in again).
+- Idle slots: nothing on the body refreshes a seat token. Each slot's token is
+  refreshed by Claude Code running in that slot on the pool host; keep the
+  pool host's periodic slot use (or report --verify) so idle seats stay live.
 - A slot whose token expires within ten minutes is skipped for new requests;
   its own Claude Code refreshes it. The proxy never refreshes a token itself,
   so it never races a slot's own refresh.
@@ -67,6 +74,8 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "accept-encoding"}
 WINDOW_PREFIX = {"5h": "five_hour", "7d": "seven_day", "7d_opus": "seven_day_opus", "7d_sonnet": "seven_day_sonnet"}
 EXPIRY_MARGIN = 600
+LOGIN_BACKOFF = 600
+LENGTH = re.compile(r"[0-9]{1,10}")
 # Only model inference crosses the proxy. A seat's credential has account
 # scopes too (files, remote sessions, connectors); those endpoints would mix
 # the data of every body sharing the seat, so they are refused here.
@@ -91,6 +100,11 @@ def load_config(path):
             or not set(config) <= {"pool", "state", "bodies", "perSlot", "upstream"}
             or not isinstance(bodies, dict) or not 1 <= len(bodies) <= 32):
         raise ValueError("invalid seat proxy configuration")
+    upstream = config.get("upstream", UPSTREAM)
+    if (not isinstance(upstream, dict) or set(upstream) != {"host", "port", "tls"}
+            or not isinstance(upstream["host"], str) or type(upstream["port"]) is not int
+            or not isinstance(upstream["tls"], bool)):
+        raise ValueError("invalid seat proxy upstream")
     per_slot = config.get("perSlot", 4)
     if type(per_slot) is not int or not 1 <= per_slot <= 32:
         raise ValueError("invalid seat proxy configuration")
@@ -143,7 +157,10 @@ class Allowance:
 def slot_token(directory, now=None):
     """The slot's current access token, or None when it expires within the margin. Never logged."""
     now = time.time() if now is None else now
-    data = json.loads(pooler.private_file(Path(directory) / ".credentials.json", limit=65536))
+    try:
+        data = json.loads(pooler.private_file(Path(directory) / ".credentials.json", limit=65536))
+    except (OSError, ValueError):
+        return None  # Missing, or being rewritten by the slot's own refresh: skip it for this request.
     oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
     if not isinstance(oauth, dict) or not isinstance(oauth.get("accessToken"), str):
         return None
@@ -194,8 +211,11 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
         def log_message(self, *args):
             pass
 
-        def refuse(self, status, code, resets=None):
-            kind = "rate_limit_error" if status == 429 else "seat_proxy"
+        def refuse(self, status, code, resets=None, close=False):
+            if close:
+                self.close_connection = True
+            kind = {429: "rate_limit_error", 403: "permission_error", 413: "request_too_large",
+                    529: "overloaded_error"}.get(status, "invalid_request_error")
             payload = json.dumps({"type": "error", "error": {"type": kind, "message": code}}).encode()
             self.send_response(status)
             if status == 429:
@@ -208,26 +228,47 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
             self.wfile.write(payload)
 
         def forward(self):
+            # Body framing first: anything not read exactly would be parsed as the next request.
+            if self.headers.get("transfer-encoding"):
+                return self.refuse(411, "content_length_required", close=True)
+            raw_length = self.headers.get("content-length") or "0"
+            if not LENGTH.fullmatch(raw_length):
+                return self.refuse(400, "invalid_content_length", close=True)
+            length = int(raw_length)
+            if length > MAX_BODY:
+                return self.refuse(413, "request_too_large", close=True)
             if (self.command, self.path.split("?")[0]) not in ALLOWED:
                 log({"body": body_name, "method": self.command, "path": "refused", "status": 403})
-                return self.refuse(403, "seat_proxy_inference_only")
-            length = int(self.headers.get("content-length") or 0)
-            if length > MAX_BODY:
-                return self.refuse(413, "request_too_large")
+                return self.refuse(403, "seat_proxy_inference_only", close=True)
             payload = self.rfile.read(length) if length else None
             if not allowance.admit(body_name, cap):
-                return self.refuse(429, "daily_request_cap")
+                midnight = (int(time.time()) // 86400 + 1) * 86400
+                return self.refuse(429, "daily_request_cap", midnight)
+            try:
+                return self.relay(payload)
+            except Exception as error:  # broker or upstream failure: an answer Claude Code retries
+                log({"body": body_name, "method": self.command, "path": self.path.split("?")[0],
+                     "status": 529, "error": type(error).__name__})
+                if not self.wfile.closed:
+                    try:
+                        self.refuse(529, "seat_proxy_upstream_unavailable", close=True)
+                    except OSError:
+                        pass
+
+        def relay(self, payload):
             session = self.headers.get("x-claude-code-session-id") or "none"
             if not SESSION.fullmatch(session):
                 session = "none"
             key = body_name + ":" + session
             headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
             headers["Accept-Encoding"] = "identity"
-            tried = []
+            tried, limited = [], False
             pool = pooler.load_pool(pool_path)
             while True:
                 lease = pooler.lease(pool, key=key, exclude=tried, per_slot=per_slot)
                 if "slot" not in lease:
+                    if tried and not limited:
+                        return self.refuse(529, "claude_subscription_pool_unavailable")
                     return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
                 token = slot_token(lease["configurationDirectory"])
                 if token is None:
@@ -249,9 +290,14 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log):
                     log({"body": body_name, "slot": lease["slot"], "method": self.command,
                          "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
                          "moved": lease.get("moved", False)})
-                    if refused and len(tried) + 1 < len(pool["accounts"]):
+                    if refused:
                         response.read()
+                        if response.status == 401:
+                            pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
+                                                              "resetsAt": int(time.time()) + LOGIN_BACKOFF}],
+                                                directory=lease["configurationDirectory"])
                         if response.status == 429:
+                            limited = True
                             reset = refusal_reset(received)
                             if reset:
                                 pooler.record_usage(pool, None, [{"window": "five_hour", "status": "rejected",
@@ -330,7 +376,11 @@ def serve(config_path, ready=None):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if path.is_socket():
             path.unlink()
-        server = UnixServer(str(path), handler)
+        previous = os.umask(0o177)
+        try:
+            server = UnixServer(str(path), handler)
+        finally:
+            os.umask(previous)
         os.chmod(path, 0o600)
         servers.append(server)
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
@@ -375,7 +425,11 @@ def bridge(listen, port, cid=2):
             other.join()
             upstream.close()
 
-    server = socketserver.ThreadingUnixStreamServer(str(path), Relay)
+    previous = os.umask(0o177)
+    try:
+        server = socketserver.ThreadingUnixStreamServer(str(path), Relay)
+    finally:
+        os.umask(previous)
     server.daemon_threads = True
     os.chmod(path, 0o600)
     server.serve_forever()

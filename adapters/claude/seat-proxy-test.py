@@ -26,6 +26,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = []
     limited = set()
+    unauthorized = set()
 
     def log_message(self, *args):
         pass
@@ -35,7 +36,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
         token = self.headers.get("authorization", "")
         Provider.seen.append({"auth": token, "session": self.headers.get("x-claude-code-session-id"),
                               "body": body, "path": self.path})
-        if token in Provider.limited:
+        if token in Provider.unauthorized:
+            payload = b'{"type":"error","error":{"type":"authentication_error"}}'
+            self.send_response(401)
+        elif token in Provider.limited:
             payload = b'{"type":"error","error":{"type":"rate_limit_error"}}'
             self.send_response(429)
             self.send_header("anthropic-ratelimit-unified-reset", str(int(time.time()) + 3600))
@@ -87,14 +91,14 @@ class SeatProxyTest(unittest.TestCase):
         os.chmod(self.pool, 0o600)
         for slot, token in (("slot-a", "token-a"), ("slot-b", "token-b")):
             self.credential(root / slot / "config", token, 3600)
-        self.socket = root / "bodies" / "oliva.sock"
+        self.socket = root / "bodies" / "body-a.sock"
         self.config = root / "proxy.json"
-        self.other = root / "bodies" / "eko.sock"
+        self.other = root / "bodies" / "body-b.sock"
         self.config.write_text(json.dumps({
             "pool": str(self.pool), "state": str(root / "proxy-state"), "perSlot": 4,
             "upstream": {"host": "127.0.0.1", "port": self.provider.server_address[1], "tls": False},
-            "bodies": {"oliva": {"socket": str(self.socket), "dailyRequests": 5},
-                       "eko": {"socket": str(self.other), "dailyRequests": 5}}}))
+            "bodies": {"body-a": {"socket": str(self.socket), "dailyRequests": 5},
+                       "body-b": {"socket": str(self.other), "dailyRequests": 5}}}))
         os.chmod(self.config, 0o600)
         self.servers = []
         ready = threading.Event()
@@ -175,6 +179,43 @@ class SeatProxyTest(unittest.TestCase):
             connection.close()
         self.assertEqual(Provider.seen, [])
 
+    def test_framing_is_enforced_before_anything_is_forwarded(self):
+        for headers, status in (({"Transfer-Encoding": "chunked"}, 411), ({"Content-Length": "-1"}, 400),
+                                ({"Content-Length": "abc"}, 400)):
+            sock = socket.socket(socket.AF_UNIX)
+            sock.connect(str(self.socket))
+            lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+            sock.sendall(f"POST /v1/messages HTTP/1.1\r\nHost: x\r\n{lines}\r\n".encode())
+            reply = sock.recv(4096)
+            sock.close()
+            self.assertIn(f" {status} ".encode(), reply.split(b"\r\n")[0] + b" ")
+        self.assertEqual(Provider.seen, [])
+
+    def test_upstream_failure_answers_overloaded_and_torn_credential_is_skipped(self):
+        (self.root / "slot-a" / "config" / ".credentials.json").write_text("{torn")
+        os.chmod(self.root / "slot-a" / "config" / ".credentials.json", 0o600)
+        self.send(session="torn")
+        self.assertEqual({s["auth"] for s in Provider.seen}, {"Bearer token-b"})
+        self.provider.shutdown()
+        self.provider.server_close()
+        status, body = self.send(session="down")
+        self.assertEqual(status, 529)
+        self.assertIn(b"overloaded_error", body)
+        self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        threading.Thread(target=self.provider.serve_forever, daemon=True).start()
+
+    def test_provider_401_is_never_passed_through_and_marks_the_slot(self):
+        Provider.limited.add("Bearer token-a")
+        Provider.unauthorized = {"Bearer token-a"}
+        try:
+            first = self.send(session="first")
+            self.assertEqual(first[0], 200)
+            Provider.seen.clear()
+            self.send(session="second")
+            self.assertEqual([s["auth"] for s in Provider.seen], ["Bearer token-b"])
+        finally:
+            Provider.unauthorized = set()
+
     def test_daily_cap_refuses_before_the_provider(self):
         for _ in range(5):
             self.assertEqual(self.send()[0], 200)
@@ -202,29 +243,29 @@ class SeatProxyTest(unittest.TestCase):
             proxy.load_config(str(path))
 
     def test_bodies_sharing_a_seat_never_share_state(self):
-        """Nicolás 39efa0a3: sharing the pool never crosses sessions between daimons."""
-        secret = b'{"messages":[{"content":"OLIVA-PRIVATE-MARKER"}]}'
+        """Sharing the pool never crosses sessions between bodies."""
+        secret = b'{"messages":[{"content":"BODY-A-PRIVATE-MARKER"}]}'
         session = "11111111-2222-3333-4444-555555555555"
         self.send(session=session, body=secret)
-        self.send(session=session, socket_path=self.other, body=b'{"messages":[{"content":"EKO"}]}')
+        self.send(session=session, socket_path=self.other, body=b'{"messages":[{"content":"BODY-B-MARKER"}]}')
         # (2) stateless: nothing the proxy or the broker stores holds request or response content.
         stored = b""
         for path in self.root.rglob("*"):
             if path.is_file() and "config" not in path.parts:
                 stored += path.read_bytes()
-        self.assertNotIn(b"OLIVA-PRIVATE-MARKER", stored)
-        self.assertNotIn(b"EKO", stored.replace(b"eko", b""))
+        self.assertNotIn(b"BODY-A-PRIVATE-MARKER", stored)
+        self.assertNotIn(b"BODY-B-MARKER", stored)
         # (3) the same native session ID from two bodies is two leases, never one.
         pool = pooler.load_pool(str(self.pool))
         with pooler.Transaction(pool) as db:
             keys = sorted(row[0] for row in db.execute("SELECT key FROM leases"))
             # (5) usage rows carry slot, window and numbers only.
             columns = [row[1] for row in db.execute("PRAGMA table_info(usage)")]
-        self.assertEqual(keys, ["eko:" + session, "oliva:" + session])
+        self.assertEqual(keys, ["body-a:" + session, "body-b:" + session])
         self.assertEqual(columns, ["email", "window", "utilization", "resets", "status", "observed"])
         # (1) a body's request reaches the provider only as itself: no other body's content rides along.
         self.assertEqual(Provider.seen[0]["body"], secret)
-        self.assertNotIn(b"OLIVA", Provider.seen[1]["body"])
+        self.assertNotIn(b"BODY-A", Provider.seen[1]["body"])
         # (4) the proxy has no session storage to move: the only thing that changes on failover is the lease.
         self.assertFalse(any("projects" in p.parts for p in (self.root / "proxy-state").rglob("*")))
 

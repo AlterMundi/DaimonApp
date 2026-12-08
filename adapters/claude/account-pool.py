@@ -729,7 +729,12 @@ def lease(pool, *, key, now=None, exclude=(), per_slot=4):
             return result
         db.execute("""INSERT INTO leases VALUES(?,?,?) ON CONFLICT(key)
                       DO UPDATE SET email=excluded.email, last=excluded.last""", (key, account["email"], now))
-        touch(db, "lease:" + key, account["email"], now)
+        db.execute("DELETE FROM leases WHERE last<?", (now - 30 * 86400,))
+        # Live load counts the session once per lease, not once per HTTP request.
+        if pinned is None or moved:
+            touch(db, "lease:" + key, account["email"], now)
+        else:
+            db.execute("UPDATE activity SET last=? WHERE native=?", (now, "lease:" + key))
         if pinned is None:
             db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
                        (account["email"],))
