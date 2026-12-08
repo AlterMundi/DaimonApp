@@ -131,6 +131,8 @@ const sizes=(process.env.QUALIFICATION_SIZES||'1366x768,1920x1080,390x844').spli
    });
    const arrive=async()=>{await page.evaluate(async()=>{await fetch('/fixture/arrive');document.querySelector('#conversation-refresh')?.click();});};
    for(const [dir,sign] of [['up',-1],['down',1]]){
+    // A fling may still be moving the view: the next direction starts once it has stopped.
+    await page.waitForFunction(()=>new Promise(resolve=>{const log=document.querySelector('.session-messages');let last=log.scrollTop,still=0;const tick=()=>{if(log.scrollTop===last){if(++still>=20)return resolve(true);}else{still=0;last=log.scrollTop;}requestAnimationFrame(tick);};tick();}),null,{timeout:15000});
     await page.evaluate(dir=>{window.scrollDirection=dir;},dir);
     const start=await page.evaluate(()=>({first:document.querySelector('.session-messages').firstElementChild?.dataset.event}));
     // Wheel: notched steps at a steady pace.
@@ -146,6 +148,7 @@ const sizes=(process.env.QUALIFICATION_SIZES||'1366x768,1920x1080,390x844').spli
    }
    // Reading just above the latest message while a reply arrives: the view
    // stays where the reader moved it.
+   await page.waitForTimeout(1500);
    await page.evaluate(()=>{window.scrollDirection='up';});
    for(let n=0;n<6;n++){
     if(mobile)await drag(30);else await page.mouse.wheel(0,-30);
