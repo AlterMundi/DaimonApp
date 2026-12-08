@@ -1112,9 +1112,127 @@ pub(super) fn workspace_migration_plan(
         "last_retained_native_item":observation.native_item,
         "active":current.busy || observation.local_turn.as_ref().is_some_and(|(_, phase, _)| phase == "running"),
         "writer_held":store.native_writer_held(key)?,
+        "archived":store.bot_state_value(&topic_archive_key(key))?.is_some(),
         "native_relocation":"requires_exact_resume_proof",
         "changes_applied":false,
     }))
+}
+
+fn topic_archive_key(key: SessionKey) -> String {
+    format!("topic_archived:{}:{}", key.chat_id, key.thread_id)
+}
+
+fn topic_archive_readback(topic: i64, record: &Value) -> Value {
+    json!({
+        "schema":"daimon.topic-archive/v1",
+        "topic":topic,
+        "session_id":record["session_id"],
+        "hold":record["hold"],
+        "telegram":record["telegram"],
+        "archived_at":record["archived_at"],
+    })
+}
+
+/// Archive an owned topic that is no longer used: keep its history, hold its
+/// native writer and close (never delete) the Telegram forum topic.
+pub(super) async fn archive_owner_command(app: &App, human: i64, args: &str) -> Result<Value> {
+    const USAGE: &str = "Expected topics archive TOPIC SESSION_ID";
+    let cfg = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .context("Interaction is unavailable")?;
+    anyhow::ensure!(cfg.human_id == human, "Topic archive owner mismatch");
+    let [topic, session] = args.split_whitespace().collect::<Vec<_>>()[..] else {
+        bail!(USAGE);
+    };
+    let topic = topic.parse::<i64>().context(USAGE)?;
+    let session = session.parse::<i64>().context(USAGE)?;
+    anyhow::ensure!(topic > 0, "A specific topic is required");
+    let key = SessionKey::new(cfg.chat_id, Some(topic));
+    anyhow::ensure!(
+        key != cfg.entry(),
+        "The general conversation cannot be archived"
+    );
+    let store = &app.shared.store;
+    let archive_key = topic_archive_key(key);
+    if let Some(raw) = store.bot_state_value(&archive_key)? {
+        let record: Value = serde_json::from_str(&raw)?;
+        anyhow::ensure!(
+            record["session_id"] == session,
+            "Topic was archived with another session"
+        );
+        return Ok(topic_archive_readback(topic, &record));
+    }
+    store
+        .get_session(key)?
+        .filter(|row| row.id == session)
+        .context("Topic session changed")?;
+    let active = || -> Result<bool> {
+        let busy = store.get_session(key)?.is_some_and(|row| row.busy);
+        let running = store
+            .interaction_observation(key, human)?
+            .is_some_and(|value| {
+                value
+                    .local_turn
+                    .as_ref()
+                    .is_some_and(|(_, phase, _)| phase == "running")
+            });
+        Ok(busy || running)
+    };
+    anyhow::ensure!(!active()?, "Topic is active; archive it when idle");
+    let hold_key = format!("native_writer_hold:{}:{}", key.chat_id, key.thread_id);
+    let hold_value = format!("archived-topic:{session}");
+    // A hold created by an interrupted archive of this session is ours, not pre-existing.
+    let hold = if store.claim_bot_state(&hold_key, &hold_value)?
+        || store.bot_state_value(&hold_key)?.as_deref() == Some(hold_value.as_str())
+    {
+        "created"
+    } else {
+        "existing"
+    };
+    if active()? {
+        if hold == "created" {
+            store.take_bot_state(&hold_key)?;
+        }
+        bail!("Topic is active; archive it when idle");
+    }
+    let telegram = match app
+        .catalogued_topic_lifecycle(key.chat_id, topic, false)
+        .await
+    {
+        Ok(_) => "closed",
+        Err(error) if super::support::is_forum_topic_not_modified(&error) => {
+            if store
+                .observe_topic(
+                    key,
+                    None,
+                    None,
+                    Some("closed"),
+                    json!({"kind":"lifecycle_receipt","operation":"close","not_modified":true}),
+                )
+                .is_err()
+            {
+                tracing::warn!("Already closed topic could not be retained in catalog");
+            }
+            "already_closed"
+        }
+        Err(error) => return Err(error),
+    };
+    let record = json!({
+        "session_id":session,
+        "archived_at":chrono::Utc::now().to_rfc3339(),
+        "hold":hold,
+        "telegram":telegram,
+    });
+    if !store.claim_bot_state(&archive_key, &record.to_string())? {
+        let raw = store
+            .bot_state_value(&archive_key)?
+            .context("Topic archive record missing")?;
+        return Ok(topic_archive_readback(topic, &serde_json::from_str(&raw)?));
+    }
+    Ok(topic_archive_readback(topic, &record))
 }
 
 pub(super) fn set_topic_cwd(

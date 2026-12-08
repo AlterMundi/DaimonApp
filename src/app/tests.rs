@@ -1366,6 +1366,121 @@ async fn rollout_window_holds_a_plain_topic_message_until_the_window_ends() {
     assert!(store.rollout_held_update_topics().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn topic_archive_holds_the_writer_closes_once_and_keeps_history() {
+    let (api, server) = crate::telegram::tests::serve_api(vec![
+        (200, serde_json::json!({"ok":true,"result":true})),
+        (
+            400,
+            serde_json::json!({"ok":false,"error_code":400,"description":"Bad Request: TOPIC_NOT_MODIFIED"}),
+        ),
+    ]);
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.telegram = TelegramClient::new("synthetic".into(), api);
+    shared.config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, Some(13));
+    let held = SessionKey::new(100, Some(14));
+    let entry = app
+        .ensure_session(SessionKey::new(100, Some(12)), 100)
+        .unwrap();
+    let stored = app.ensure_session(key, 100).unwrap();
+    let other = app.ensure_session(held, 100).unwrap();
+    let store = &app.shared.store;
+    let archive = |topic: i64, session: i64| format!("topics archive {topic} {session}");
+
+    // Owner, entry, session and paired-route refusals change nothing.
+    for (human, args) in [
+        (101, archive(13, stored.id)),
+        (100, archive(12, entry.id)),
+        (100, archive(0, stored.id)),
+        (100, archive(13, other.id)),
+        (100, "topics archive 13".into()),
+    ] {
+        assert!(stopping::command(&app, human, &args, None).await.is_err());
+    }
+    assert!(
+        stopping::telegram_command(&app, 100, &archive(13, stored.id), None)
+            .await
+            .is_err()
+    );
+    store.set_session_busy(key, true).unwrap();
+    let busy = stopping::command(&app, 100, &archive(13, stored.id), None)
+        .await
+        .unwrap_err();
+    assert!(busy.to_string().contains("active"));
+    assert!(!store.native_writer_held(key).unwrap());
+    assert!(
+        store
+            .bot_state_value("topic_archived:100:13")
+            .unwrap()
+            .is_none()
+    );
+    store.set_session_busy(key, false).unwrap();
+
+    // A new hold is created and Telegram closes the topic exactly once.
+    let first = stopping::command(&app, 100, &archive(13, stored.id), None)
+        .await
+        .unwrap();
+    assert_eq!(first["schema"], "daimon.topic-archive/v1");
+    assert_eq!(first["topic"], 13);
+    assert_eq!(first["session_id"], stored.id);
+    assert_eq!(first["hold"], "created");
+    assert_eq!(first["telegram"], "closed");
+    assert!(first["archived_at"].is_string());
+    assert_eq!(
+        store
+            .bot_state_value("native_writer_hold:100:13")
+            .unwrap()
+            .as_deref(),
+        Some(format!("archived-topic:{}", stored.id).as_str())
+    );
+    let again = stopping::command(&app, 100, &archive(13, stored.id), None)
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    assert!(
+        stopping::command(&app, 100, &archive(13, other.id), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get_session(key).unwrap().unwrap().id, stored.id);
+    let plan = creation::workspace_owner_command(&app, 100, &format!("plan 13 {}", stored.id));
+    assert_eq!(plan.unwrap()["archived"], true);
+
+    // An existing hold is preserved and an already closed topic is accepted.
+    store
+        .save_bot_state("native_writer_hold:100:14", "fixture-hold")
+        .unwrap();
+    let existing = stopping::command(&app, 100, &archive(14, other.id), None)
+        .await
+        .unwrap();
+    assert_eq!(existing["hold"], "existing");
+    assert_eq!(existing["telegram"], "already_closed");
+    assert_eq!(
+        store
+            .bot_state_value("native_writer_hold:100:14")
+            .unwrap()
+            .as_deref(),
+        Some("fixture-hold")
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|(path, _)| path.contains("closeForumTopic"))
+    );
+    assert_eq!(requests[0].1["message_thread_id"], 13);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_session() {
@@ -1596,6 +1711,7 @@ async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
         "older-native-thread"
     );
     assert_eq!(preview["writer_held"], false);
+    assert_eq!(preview["archived"], false);
     assert_eq!(
         preview["workspace"]["working_directory"],
         serde_json::json!(checkout.path())

@@ -13,6 +13,30 @@ It also reports the exact execution binding and retained output identity
 available to Gateway and whether a writer is active or fenced.
 It does not allocate a folder, clone, write checkpoints, or switch cwd.
 
+## Archiving a topic that is no longer used
+
+An archived topic is excluded from the one-folder-per-topic rule. Its folder may
+stay shared with other topics and it needs no migration. Its history, session,
+native transcript and folder are kept; nothing is deleted.
+
+The owner runs `topics archive TOPIC SESSION_ID` through the same control
+route. It refuses the general conversation, a session that does not match the
+topic and a busy topic or running turn. It keeps an existing native writer hold
+untouched or else creates one with the value `archived-topic:SESSION_ID`, so no
+new native writer is admitted. It then closes, never deletes, the Telegram
+forum topic; a topic Telegram already reports as closed is accepted as
+`already_closed`. The durable record is `topic_archived:CHAT:THREAD`. A rerun
+with the same session returns the same readback without calling Telegram
+again:
+
+```json
+{"schema":"daimon.topic-archive/v1","topic":13,"session_id":42,
+ "hold":"existing|created","telegram":"closed|already_closed",
+ "archived_at":"RFC 3339 time"}
+```
+
+`topics workspace plan` reports `archived` for the selected topic.
+
 ## Prepare, commit and abort
 
 The local operator runs these through the same control route. The migration ID

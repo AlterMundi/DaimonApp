@@ -61,6 +61,7 @@ pub(super) async fn telegram_command(
         bail!("Empty topic controls require the local owner socket");
     }
     if args.starts_with("topics workspace ")
+        || args.starts_with("topics archive ")
         || args.starts_with("topics renew-claude ")
         || args.starts_with("topics continuity ")
     {
@@ -192,6 +193,9 @@ pub(super) async fn command(
     }
     if let Some(selected) = args.strip_prefix("topics workspace ") {
         return creation::workspace_owner_command(app, human, selected);
+    }
+    if let Some(selected) = args.strip_prefix("topics archive ") {
+        return creation::archive_owner_command(app, human, selected).await;
     }
     if let Some(selected) = args.strip_prefix("topics continuity ") {
         return creation::continuity_owner_command(app, human, selected);
