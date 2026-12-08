@@ -118,9 +118,17 @@ def live_return(binary):
         j.admit('/self#Alpha Work on the selected task and consult Beta if useful.',topic=1)
         j.wait(lambda:j.instructions(7) and j.instructions(7)[0][1]=='accepted')
         ok,caps=j.tool(7,'capabilities',{});assert ok and 'session_request' in caps['operations']
+        # Every owned topic is listed for any topic session, compactly at the top too.
+        assert 'targets' in caps['operations'] and any(d.endswith('(t8)') for d in caps['destinations']),caps
+        def listed(caller,other):
+            ok,listed=j.tool(caller,'targets',{});assert ok,listed
+            selectors={t['stable_selector']:t for t in listed['targets']}
+            assert listed['caller']==f't{caller}' and other in selectors and selectors[f't{caller}'].get('self'),listed
+        listed(7,'t8')
         ok,inputs=j.tool(7,'inputs',{});assert ok and inputs['inputs'][0]['eligible_human_parent']
         args,admitted=j.request()
         j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
+        listed(8,'t7')  # and back: the helper topic lists its caller too
         helper=j.instructions(8)[0][0]
         ok,repeated=j.tool(7,'session_request',args);assert ok and not repeated['new_admission']
         assert repeated['request']['id']==admitted['request']['id'] and len(j.instructions(8))==1

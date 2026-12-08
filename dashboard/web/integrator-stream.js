@@ -71,7 +71,7 @@
   // originals that still wait last. Authored originals (goal rounds, session
   // returns) and statuses are not messages.
   function thread(events) {
-    const items = [], originals = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set();
+    const items = [], originals = new Map(), byUpdate = new Map(), byTurn = new Map(), turnStatus = new Map(), replyTurns = new Set(), results = new Set();
     let lastReply = 0, lastAck;
     const doc = (event) => (event.doc && typeof event.doc === "object" ? event.doc : {});
     for (const event of events) {
@@ -85,6 +85,7 @@
       const id = inputId(event, d);
       if (id) item.input_id = id;
       originals.set(key(d.input_id ?? event.key), item);
+      if (key(d.update_id)) byUpdate.set(key(d.update_id), item);
       items.push(item);
     }
     for (const event of events) {
@@ -93,12 +94,25 @@
         if (event.source === "interaction_instructions") {
           const original = originals.get(key(d.input_id));
           if (!original) continue;
+          if (d.native_accepted === true) { original.native_accepted = true; continue; }
           if (typeof d.phase === "string") original.phase = d.phase;
           const turn = key(d.local_turn);
           if (turn && original.turn !== turn) {
             original.turn = turn;
             if (!byTurn.has(turn)) byTurn.set(turn, []);
             byTurn.get(turn).push(original);
+          }
+        } else if (event.source === "native_input_receipts" || event.source === "conversation_inputs") {
+          // Native acceptance: the harness has the original and prepares its reply.
+          const original = event.source === "native_input_receipts" ? byUpdate.get(key(d.update_id)) : originals.get(key(d.input_id));
+          if (original && (d.native_accepted === true || d.phase === "accepted")) {
+            original.native_accepted = true;
+            const turn = key(d.local_turn);
+            if (turn && original.turn === undefined) {
+              original.turn = turn;
+              if (!byTurn.has(turn)) byTurn.set(turn, []);
+              byTurn.get(turn).push(original);
+            }
           }
         } else if (event.source === "turns") {
           const turn = key(d.local_turn);
@@ -143,6 +157,11 @@
       original.pending = waiting;
       if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
       if (phase === "uncertain" && !waiting) original.unconfirmed = true;
+      // The visible receipt of a human original not yet answered: received by
+      // the Gateway, then natively accepted (the model is preparing its reply).
+      const answered = turn !== undefined ? replyTurns.has(turn) : lastReply > original.seq;
+      if (!answered && original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase))
+        original.receipt = original.native_accepted || (running && phase === "accepted") ? "working" : "received";
     }
     // Capture order, except that a turn's reply follows the originals of that
     // turn (a steer recorded later still precedes its answer) and originals
