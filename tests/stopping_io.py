@@ -56,6 +56,40 @@ class Stopping(Goals):
         reply=json.loads(data)
         assert reply.get('ok') is True,reply
         return reply
+    def raw_socket(self,request):
+        import socket
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(30);stream.connect(str(self.socket))
+            stream.sendall(json.dumps(request).encode()+b'\n')
+            data=b''
+            while b'\n' not in data:
+                block=stream.recv(65536)
+                if not block:break
+                data+=block
+        return json.loads(data)
+    def retained_stop(self,topics=(7,8)):
+        """Seed an observed stopped operation as one created before global Stop was disabled."""
+        import uuid
+        ident=str(uuid.uuid4())
+        targets=[]
+        for topic in topics:
+            chat,native=self.row('SELECT chat_id,codex_thread_id FROM sessions WHERE thread_id=?',(topic,))[0]
+            targets.append({'key':{'chat_id':chat,'thread_id':topic},'native':native,'was_busy':True,'resume_goal':False,
+                            'before':None,'paused':None,'phase':'native_stopped','reason':'','resume_turn':None,
+                            'physical':None,'children':[],'child_goals':{}})
+        document={'id':ident,'human':100,'phase':'stopped','targets':targets}
+        with sqlite3.connect(self.root/'state.sqlite') as db:
+            db.execute('INSERT INTO stop_operations VALUES(?,?,?,?,?)',(ident,100,'pre-switch-'+ident,'stopped',json.dumps(document)))
+            db.execute("INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(ident,))
+        return ident
+    def interrupted_pair(self):
+        """Two topics whose running turns were interrupted per topic, as a Stop leaves them."""
+        self.start();self.admit('Original unfinished first request',topic=7)
+        self.wait(lambda:self.holding.get('native-topic-7'))
+        self.admit('Original unfinished second request',topic=8)
+        self.wait(lambda:self.holding.get('native-topic-8'))
+        self.command('/stop','Stop signal sent.',topic=7);self.command('/stop','Stop signal sent.',topic=8)
+        self.wait(lambda:not self.holding);self.idle()
     def operation(self):
         return self.row('SELECT id,phase FROM stop_operations ORDER BY rowid DESC LIMIT 1')[0]
     def preload(self,thread,status):
@@ -155,6 +189,91 @@ def maintenance_restart(binary):
         print('PASS explicit one-reboot maintenance notices, active goal/turn continuation, preserved paused goal and no replay on a second reboot')
     finally:j.close()
 
+def retained_operation_resume_and_release(binary):
+    """An operation from before the switch is still readable, resumable and releasable."""
+    j=Stopping(binary)
+    try:
+        j.interrupted_pair();turns=j.native_turns
+        ident=j.retained_stop()
+        held=j.admit('New input during the retained Stop',topic=8)
+        j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('stop_held',)])
+        j.wait(lambda:j.has('/stop release '+ident,8))
+        assert j.native_turns==turns
+        assert j.control('status '+ident)['result']['state']=='stopped'
+        j.control('resume '+ident)
+        j.wait(lambda:j.native_turns==turns+2)
+        j.wait(lambda:j.operation()==(ident,'resumed'))
+        starts=[x['params']['input'][0]['text'] for x in j.rpc if x.get('method')=='turn/start'][-2:]
+        assert all('explicitly requested Resume' in text for text in starts),starts
+        assert not any('Original unfinished' in text or 'retained Stop' in text for text in starts)
+        j.control('resume '+ident,False);assert j.native_turns==turns+2
+        # The fixture holds resumed turns; end them per topic before the next case.
+        j.wait(lambda:j.holding.get('native-topic-7') and j.holding.get('native-topic-8'))
+        j.command('/stop','Stop signal sent.',topic=7);j.command('/stop','Stop signal sent.',topic=8)
+        j.wait(lambda:not j.holding);j.idle()
+        second=j.retained_stop(topics=(7,))
+        assert j.control('release '+second)['result']['state']=='released'
+        assert j.operation()==(second,'released')
+        after=j.native_turns;j.admit('A new message after release',topic=7)
+        j.wait(lambda:j.native_turns==after+1)
+        print('PASS retained operation: held input answered with its ID, status, non-replaying Resume once, then release lifts the fence')
+    finally:j.close()
+
+def retained_operation_restart(binary):
+    """A retained operation's explicit restart continuation still runs once after a service restart."""
+    j=Stopping(binary)
+    try:
+        j.interrupted_pair();turns=j.native_turns
+        ident=j.retained_stop()
+        j.control('restart '+ident)
+        before=[m for m in j.messages if 'Restarting after coordinated Stop' in m[1]['text']]
+        assert sorted(m[1]['message_thread_id'] for m in before)==[7,8]
+        j.stop();j.start()
+        j.wait(lambda:j.native_turns==turns+2)
+        j.stop();j.start();time.sleep(.4)
+        assert j.native_turns==turns+2
+        print('PASS retained operation: one explicit post-restart continuation, none on a second restart')
+    finally:j.close()
+
+def global_stop_disabled(binary):
+    """Global Stop is refused on every route with no effect; per-topic Stop still works."""
+    j=Stopping(binary)
+    try:
+        j.seed()
+        epoch=j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")
+        turns=j.native_turns
+        # Telegram /stop all from the paired human.
+        j.command('/stop all','Global Stop is disabled',topic=7)
+        # The terminal client refuses without asking or sending anything.
+        cli=subprocess.run([j.binary,'--control',str(j.config),'stop','all'],capture_output=True,text=True,timeout=35,stdin=subprocess.DEVNULL)
+        assert cli.returncode!=0 and 'Global Stop is disabled' in cli.stderr,(cli.returncode,cli.stdout,cli.stderr)
+        # The owner socket refuses the bare incident request and the confirmed human-origin forms.
+        import uuid
+        for request in ({'command':'all','nonce':None},
+                        {'command':'all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'dashboard'},
+                        {'command':'stop all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'human-terminal'}):
+            reply=j.raw_socket(request)
+            assert reply.get('ok') is False and 'Global Stop is disabled' in reply['error'],reply
+        time.sleep(.5)
+        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
+        assert j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")==epoch
+        assert j.holding.get('native-topic-7') and j.holding.get('native-topic-8')
+        assert not any(r.get('method')=='turn/interrupt' for r in j.rpc)
+        assert j.goals['native-topic-7']['status']=='active' and j.native_turns==turns
+        # Per-topic Stop still stops only its own topic.
+        j.command('/stop','Stop signal sent.',topic=7)
+        j.wait(lambda:not j.holding.get('native-topic-7'))
+        assert j.holding.get('native-topic-8')
+        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
+        print('PASS global Stop refused on Telegram, terminal and owner socket with no fence, operation or epoch change; per-topic Stop still works')
+    finally:j.close()
+
 if __name__=='__main__':
-    binary=str(pathlib.Path(sys.argv[1]).resolve());stop_restart_resume(binary);changed_goal_and_other_hold(binary);native_children_and_ancestry(binary);maintenance_restart(binary)
+    binary=str(pathlib.Path(sys.argv[1]).resolve())
+    global_stop_disabled(binary)
+    retained_operation_resume_and_release(binary)
+    retained_operation_restart(binary)
+    # The coordinator journeys below (stop_restart_resume, changed_goal_and_other_hold,
+    # native_children_and_ancestry, maintenance_restart) need a global Stop entry.
+    # They return with the bounded transaction; until then the entry is refused.
 

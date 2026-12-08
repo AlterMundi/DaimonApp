@@ -20,7 +20,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse, RedirectResponse
 from init_data_py import errors, validate_by_signature
 
-from .provider import OwnerControlReplyUnavailable, Provider, ProviderUnavailable, SubmissionRefused
+from .provider import (GLOBAL_STOP_DISABLED, OwnerControlReplyUnavailable, Provider, ProviderUnavailable,
+                       SubmissionRefused)
 from .computer_health import ComputerHealth, HealthUnavailable
 from .coordination import Coordination, CoordinationUnavailable, ControlRejected
 from .visual import VisualSelectionInvalid
@@ -1648,6 +1649,9 @@ def create_app(config=None, provider=None, validator=validate_launch, alerts=Non
                 raise ValueError()
         except (ValueError, KeyError, TypeError):
             raise HTTPException(400, 'Invalid control request') from None
+        if kind == 'stop':
+            # Global Stop is disabled: answer plainly, journal nothing, send nothing.
+            return JSONResponse({'state': 'disabled', 'detail': GLOBAL_STOP_DISABLED}, status_code=409)
         # Separate action/operation namespaces; never reuse another intent's receipt.
         journal_nonce = nonce if kind == 'stop' else 'resume:' + digest(operation + ':' + nonce)
         with database() as db:

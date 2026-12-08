@@ -618,6 +618,9 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("attach-active ") {
         return goals::attach_active(app, human, selected).await;
     }
+    if args == "all" && !GLOBAL_STOP_ENABLED {
+        bail!("{GLOBAL_STOP_DISABLED}");
+    }
     if !app.shared.config.codex.shared_app_server {
         bail!(
             "Coordinated Stop requires the receiving shared native App Server; no replacement was started"
@@ -705,11 +708,13 @@ pub(super) async fn command(
         return resume(app, human, id.trim()).await;
     }
     bail!(
-        "Usage: /stop all | /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop retains its single-turn behavior."
+        "Usage: /stop status ID | /stop resume ID | /stop restart ID | /stop release ID. Bare /stop stops this topic's turn; /stop all is disabled."
     )
 }
 /// The exact confirmation a socket client must carry for a global Stop.
-pub(crate) use crate::control_client::GLOBAL_STOP_CONFIRMATION;
+pub(crate) use crate::control_client::{
+    GLOBAL_STOP_CONFIRMATION, GLOBAL_STOP_DISABLED, GLOBAL_STOP_ENABLED,
+};
 /// Socket origins that attest a fresh human action (a terminal prompt or the
 /// dashboard's confirmation dialog). Anything else is refused.
 const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
@@ -724,6 +729,9 @@ pub(crate) fn socket_global_stop_refusal(request: &Value) -> Option<String> {
     let command = request["command"].as_str().unwrap_or("").trim();
     if !matches!(command, "all" | "stop all") {
         return None;
+    }
+    if !GLOBAL_STOP_ENABLED {
+        return Some(GLOBAL_STOP_DISABLED.to_string());
     }
     let confirmed = request["confirm"].as_str() == Some(GLOBAL_STOP_CONFIRMATION);
     let origin = request["origin"]
@@ -1455,7 +1463,6 @@ mod global_stop_guard_tests {
         let probe = json!({"command":"all","nonce":null});
         let refusal = socket_global_stop_refusal(&probe).expect("must refuse");
         assert!(refusal.contains("Nothing was stopped"));
-        assert!(refusal.contains("not a listing"));
         for request in [
             json!({"command":"stop all","nonce":"n-1"}),
             json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION}),
@@ -1470,10 +1477,14 @@ mod global_stop_guard_tests {
     }
 
     #[test]
-    fn confirmed_human_origin_and_other_commands_pass() {
+    fn confirmed_human_origin_is_refused_while_disabled_and_other_commands_pass() {
+        assert!(!GLOBAL_STOP_ENABLED);
         for origin in ["dashboard", "human-terminal"] {
-            let request = json!({"command":"all","nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":origin});
-            assert!(socket_global_stop_refusal(&request).is_none());
+            for command in ["all", "stop all", " all "] {
+                let request = json!({"command":command,"nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":origin});
+                let refusal = socket_global_stop_refusal(&request).expect("disabled");
+                assert!(refusal.contains("Global Stop is disabled"), "{refusal}");
+            }
         }
         for command in [
             "status",

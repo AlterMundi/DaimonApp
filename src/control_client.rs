@@ -7,6 +7,9 @@ pub async fn run(config: &crate::config::Config, command: &str) -> Result<()> {
         .as_ref()
         .context("No receiving session_control configured")?;
     if matches!(command.trim(), "all" | "stop all") {
+        if !GLOBAL_STOP_ENABLED {
+            bail!("{GLOBAL_STOP_DISABLED}");
+        }
         confirm_global_stop_on_terminal()?;
         return exchange_with(
             &cfg.socket_path,
@@ -17,6 +20,16 @@ pub async fn run(config: &crate::config::Config, command: &str) -> Result<()> {
     }
     exchange(&cfg.socket_path, command).await
 }
+
+/// Global Stop is off on every route. On 2026-12-08 one left the heartbeat
+/// producer retired and alert attention dead for 17 hours after its hold was
+/// lifted. It returns only as a bounded transaction (stop, fixed hold,
+/// automatic resume that re-arms and verifies every producer, revert and alert
+/// on failure) once a fixture Gateway proves the round trip end to end.
+pub const GLOBAL_STOP_ENABLED: bool = false;
+
+/// The refusal every route gives while global Stop is disabled.
+pub const GLOBAL_STOP_DISABLED: &str = "Global Stop is disabled on every route (Telegram, dashboard, terminal client, owner socket) until it is a bounded transaction that resumes and verifies by itself. Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic. An existing operation still answers /stop status ID, /stop release ID and /stop resume ID.";
 
 /// The exact confirmation the receiver requires before a socket-side global Stop.
 pub const GLOBAL_STOP_CONFIRMATION: &str = "stop-all-owned-sessions";

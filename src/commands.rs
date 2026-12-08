@@ -466,7 +466,7 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         ),
         bot_command(
             "stop",
-            "/stop [all|status [ID]|resume [ID]|restart [ID]|release [ID]] - bare: current turn; all: pause owned work; resume: continue retained work",
+            "/stop [status [ID]|resume [ID]|restart [ID]|release [ID]] - bare: current turn; resume: continue retained work",
         ),
         bot_command(
             "retry",
