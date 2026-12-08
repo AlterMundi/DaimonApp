@@ -930,12 +930,13 @@ async fn claude_general_human_turn_keeps_its_coordination_powers() {
     reply(&app, &id).await;
     let replies = fixture.replies();
     assert_eq!(replies.len(), 8, "{replies:#?}");
-    assert!(
-        replies
-            .iter()
-            .all(|r| (r["success"] == true) != (r["operation"] == "target_inputs")),
-        "{replies:#?}"
-    );
+    for reply in &replies {
+        if reply["operation"] == "target_inputs" {
+            assert_eq!(reply["success"], false, "{reply}");
+        } else {
+            assert_eq!(reply["success"], true, "{reply}");
+        }
+    }
     // As on Codex: the direct human original of this turn is its accepted
     // coordination parent, with the human's authorship and budget.
     let inputs = body(reply_named(&replies, "coordination_inputs")[0]);

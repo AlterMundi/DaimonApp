@@ -281,7 +281,11 @@ pub(super) fn tool_call(
             // A human original of the general's own Claude turn is its accepted
             // direct parent, as on Codex: coordination_inputs lists it and a
             // session_request or goal without parent_instruction anchors on it.
-            let own_original = if general_turn {
+            // Only those operations retain it; every other call stays a read.
+            let anchoring = request.arguments["operation"].as_str().is_some_and(|operation| {
+                ["inputs", "coordination_inputs", "session_request", "goal", super::session_goal::OPERATION].contains(&operation)
+            });
+            let own_original = if general_turn && anchoring {
                 app.shared.store.general_claude_direct_parent(key, human, request.local_turn, &request.native_turn)
                     .unwrap_or_else(|error| {
                         tracing::warn!(cause=%error, local_turn=request.local_turn, "General original is not a coordination parent");
@@ -422,7 +426,7 @@ pub(super) fn tool_call(
                 // The Claude-served general is not a routed topic and receives no
                 // attributed instruction: refuse its own goal instead of driving
                 // the Codex goal control of a session Codex does not serve.
-                if super::general::claude(&app.shared,target).is_some() && !super::goals::general_codex_goal(&app.shared,target) {
+                if super::general::claude(&app.shared,target).is_some() {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"The Claude-served general conversation has no Gateway-controlled native goal yet. Nothing was sent; goal_inspect reads its state."}));
                 }
@@ -651,6 +655,10 @@ pub(super) fn tool_call(
                     if args.parent_instruction.is_empty() && let Some(own)=&own_original {
                         args.parent_instruction.clone_from(own);
                     }
+                    if args.parent_instruction.is_empty() {
+                        return Ok(json!({"kind":"session_request_rejected","admitted":false,
+                            "reason":"Supply parent_instruction from coordination_inputs, a stable request_id, the destination and scoped text."}));
+                    }
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
@@ -761,7 +769,7 @@ pub(super) fn tool_call(
                 "kind":"session_dependency_limit","admitted":false,"limit":crate::store::MAX_LOCAL_SESSION_DEPENDENCIES,
                 "detail":"This original reached its local dependency limit. Retained results and exact existing requests remain readable."
             }).to_string()),
-            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":super::dialogue::controller_cause(&e),"replayed":false}).to_string())
+            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":super::dialogue::controller_cause(&e).unwrap_or_else(||super::dialogue::redacted_line(&e.to_string())),"replayed":false}).to_string())
         };
         let _ = send.send(value);
     });

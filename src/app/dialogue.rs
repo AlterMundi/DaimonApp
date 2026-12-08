@@ -723,35 +723,41 @@ pub(super) fn tool_call(
             Ok(value)=>crate::execution::ToolReply::new(true,value.to_string()),
             Err(error) if error.to_string()==ORIGINAL_UNAVAILABLE =>
                 crate::execution::ToolReply::new(false,ORIGINAL_UNAVAILABLE.into()),
-            Err(error)=>crate::execution::ToolReply::new(false,super::creation::rejection(&error).or_else(||crate::store::workflow_rejection(&error)).or_else(||crate::store::live_context_rejection(&error)).map(|value|value.to_string()).unwrap_or_else(||format!("Routing unavailable for this original input, binding, generation or selection. No uncertain operation was retried. Inspect any retained per-target outcomes before recovery. Cause: {}",controller_cause(&error))))
+            Err(error)=>crate::execution::ToolReply::new(false,super::creation::rejection(&error).or_else(||crate::store::workflow_rejection(&error)).or_else(||crate::store::live_context_rejection(&error)).map(|value|value.to_string()).unwrap_or_else(||{
+                const GENERIC:&str="Routing unavailable for this original input, binding, generation or selection. No uncertain operation was retried. Inspect any retained per-target outcomes before recovery.";
+                controller_cause(&error).map_or_else(||GENERIC.to_owned(),|cause|format!("{GENERIC} Cause: {cause}"))
+            }))
         };
         let _ = send.send(result);
     });
     recv
 }
 
-/// The actual cause of a refused controller call, so the caller can correct
-/// its arguments: the error chain on one line, at most 400 characters, with
-/// absolute and home-relative filesystem paths replaced by `[path]`.
-pub(super) fn controller_cause(error: &anyhow::Error) -> String {
+/// The cause of a refused controller call that the caller may read, so it can
+/// correct its arguments. Only two kinds are shown: an argument
+/// deserialization error (its chain) and this crate's own message (an
+/// `anyhow!`, `bail!`, `ensure!` or context text, top level only). Store, IO and
+/// other foreign errors show nothing beyond the generic text. What is shown
+/// is one line of at most 400 characters with URLs, identifiers, paths and
+/// hosts replaced.
+pub(super) fn controller_cause(error: &anyhow::Error) -> Option<String> {
+    let text = if error.chain().any(|cause| cause.is::<serde_json::Error>()) {
+        format!("{error:#}")
+    } else if error.is::<&'static str>() || error.is::<String>() {
+        error.to_string()
+    } else {
+        return None;
+    };
+    Some(redacted_line(&text))
+}
+
+/// One bounded line with URLs, Matrix and mail identifiers, filesystem paths
+/// and host names replaced by a marker.
+pub(super) fn redacted_line(text: &str) -> String {
     const LIMIT: usize = 400;
-    let text = format!("{error:#}");
     let redacted = text
         .split_whitespace()
-        .map(|word| {
-            let start = word.find(['/', '~']);
-            let path = start.filter(|i| {
-                let rest = &word[*i..];
-                let rest = rest.strip_prefix('~').unwrap_or(rest);
-                word[..*i].chars().all(|c| !c.is_alphanumeric())
-                    && rest.starts_with('/')
-                    && rest[1..].contains('/')
-            });
-            match path {
-                Some(i) => format!("{}[path]", &word[..i]),
-                None => word.to_owned(),
-            }
-        })
+        .map(|word| redacted_word(word).unwrap_or(word).to_owned())
         .collect::<Vec<_>>()
         .join(" ");
     if redacted.chars().count() <= LIMIT {
@@ -760,6 +766,37 @@ pub(super) fn controller_cause(error: &anyhow::Error) -> String {
     let mut bounded: String = redacted.chars().take(LIMIT - 1).collect();
     bounded.push('…');
     bounded
+}
+
+fn redacted_word(word: &str) -> Option<&'static str> {
+    let core = word.trim_matches(|c: char| "\"'`()[]{}<>,;.".contains(c));
+    let value = core.rsplit_once('=').map_or(core, |(_, value)| value);
+    if core.contains("://") {
+        return Some("[url]");
+    }
+    if core.contains('@') || (value.starts_with(['!', '#', '$', '+']) && value.contains(':')) {
+        return Some("[id]");
+    }
+    if core.contains('/') || core.contains('\\') {
+        return Some("[path]");
+    }
+    let host_label = |label: &str| {
+        !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if let Some((host, port)) = value.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && host.split('.').all(host_label)
+    {
+        return Some("[host]");
+    }
+    let labels: Vec<&str> = value.split('.').collect();
+    let dotted = labels.len() >= 3 && labels.iter().all(|label| host_label(label));
+    let named = labels
+        .last()
+        .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
+    let address = labels.len() == 4 && labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit()));
+    (dotted && (named || address)).then_some("[host]")
 }
 
 /// Reuse Telegram task-local attribution only for an actual Telegram update.
@@ -784,29 +821,59 @@ mod foreground_tests {
     use super::*;
 
     #[test]
-    fn controller_cause_is_one_bounded_line_without_paths() {
-        let error = anyhow::anyhow!("missing field `selector`")
-            .context("Invalid arguments\nfor target_inputs")
-            .context("Could not open /srv/private/store.sqlite or \"~/.config/x/y\" (/goal stays)");
-        let cause = super::controller_cause(&error);
+    fn controller_cause_shows_only_argument_and_own_messages() {
+        // An argument deserialization error shows its chain.
+        let argument = serde_json::from_value::<std::collections::HashMap<String, u8>>(
+            serde_json::json!({"selector": "x"}),
+        )
+        .unwrap_err();
+        let argument = anyhow::Error::new(argument).context("Invalid arguments\nfor target_inputs");
+        let cause = super::controller_cause(&argument).unwrap();
         assert!(!cause.contains('\n'), "{cause}");
-        assert!(cause.contains("missing field `selector`"), "{cause}");
         assert!(
-            cause.contains("Invalid arguments for target_inputs"),
+            cause.starts_with("Invalid arguments for target_inputs: "),
             "{cause}"
         );
+        assert!(cause.contains("invalid type"), "{cause}");
+        // This crate's own message shows its top level only.
+        let own = anyhow::Error::new(std::io::Error::other("inner io detail"))
+            .context("The selected topic does not use Claude");
+        assert_eq!(
+            super::controller_cause(&own).as_deref(),
+            Some("The selected topic does not use Claude")
+        );
+        assert_eq!(
+            super::controller_cause(&anyhow::anyhow!("own {} message", "formatted")).as_deref(),
+            Some("own formatted message")
+        );
+        // Store, IO and other foreign errors show nothing.
+        assert!(super::controller_cause(&anyhow::Error::new(std::io::Error::other("x"))).is_none());
         assert!(
-            !cause.contains("/srv") && !cause.contains(".config"),
+            super::controller_cause(&anyhow::Error::new(rusqlite::Error::QueryReturnedNoRows))
+                .is_none()
+        );
+        // Identifiers, paths, URLs and hosts are replaced even in own text.
+        let leaky = anyhow::anyhow!(
+            "fetch https://example.org/a?b=1 for @someone:example.org or user@example.org \
+             in path=/x and file=/srv/a/b (!room:example.org) on example.org:8448, \
+             node.example.org and 10.0.0.1 /goal"
+        );
+        let cause = super::controller_cause(&leaky).unwrap();
+        for secret in [
+            "https", "someone", "user@", "/x", "/srv", "room", "8448", "node.", "10.0", "/goal",
+        ] {
+            assert!(!cause.contains(secret), "{secret} in {cause}");
+        }
+        for marker in ["[url]", "[id]", "[path]", "[host]"] {
+            assert!(cause.contains(marker), "{marker} missing in {cause}");
+        }
+        assert!(
+            cause.starts_with("fetch [url] for [id] or [id] in [path]"),
             "{cause}"
         );
-        assert!(
-            cause.contains("[path]") && cause.contains("(/goal"),
-            "{cause}"
-        );
-        let long = anyhow::anyhow!("x".repeat(2000));
-        let bounded = super::controller_cause(&long);
-        assert_eq!(bounded.chars().count(), 400);
-        assert!(bounded.ends_with('…'));
+        let long = super::controller_cause(&anyhow::anyhow!("x ".repeat(2000))).unwrap();
+        assert_eq!(long.chars().count(), 400);
+        assert!(long.ends_with('…'));
     }
 
     #[test]
