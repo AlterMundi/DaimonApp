@@ -24,6 +24,9 @@ import threading
 import time
 import traceback
 
+# See Journey.wait: CI sets this to give the bounded waits room on a loaded runner.
+WAIT_SCALE = max(1.0, float(os.environ.get('TELECODEX_TEST_WAIT_SCALE') or 1))
+
 
 class Journey:
     def __init__(self, binary, mode, *, state=None, resume=False):
@@ -271,7 +274,13 @@ import_desktop_history=false
             return self.sequence
 
     def wait(self, condition, seconds=15):
-        deadline = time.monotonic() + seconds
+        # A wait returns as soon as its condition holds, so its budget only bounds
+        # a real failure. The CI text job runs four Gateways with their fixtures
+        # on a four-CPU hosted runner, where the same boundaries can take several
+        # times longer than locally (bounded waits of 5-15 s failed at different
+        # boundaries across runs). CI scales every budget with
+        # TELECODEX_TEST_WAIT_SCALE instead of raising them one by one.
+        deadline = time.monotonic() + seconds * WAIT_SCALE
         while time.monotonic() < deadline:
             assert not self.errors, self.errors
             exit_code = self.process.poll() if self.process is not None else None
