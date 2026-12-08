@@ -707,10 +707,11 @@ pub(super) fn notice_context_unavailable(
     human: i64,
     local_turn: i64,
 ) {
+    let text = context_unavailable_notice(human_spanish(&shared));
     notice_when(
         shared,
         origin,
-        "Your message is saved. Claude Code could not recover the earlier context it needs.".into(),
+        text.into(),
         Some(ExpectedNotice {
             instruction: id,
             human,
@@ -718,6 +719,24 @@ pub(super) fn notice_context_unavailable(
             failure: Some(NoticeFailure::Context(local_turn)),
         }),
     );
+}
+
+fn human_spanish(shared: &AppShared) -> bool {
+    matches!(
+        shared.config.telegram.human_request_language,
+        crate::config::HumanRequestLanguage::Es
+    )
+}
+
+/// One line for an original held because the exact message it quoted could
+/// not be attached (the only cause Gateway reports as context unavailable).
+/// It promises no automatic delivery: the same quote would be refused again.
+pub(super) fn context_unavailable_notice(spanish: bool) -> &'static str {
+    if spanish {
+        "Tu mensaje quedó guardado, pero no llegó a la sesión: no pude adjuntarle el mensaje que citaste. Mandalo de nuevo sin citarlo."
+    } else {
+        "Your message is saved but did not reach the session: the message you quoted could not be attached. Send it again without the quote."
+    }
 }
 
 pub(super) fn is_native_session_unavailable(reason: &str) -> bool {
@@ -860,15 +879,25 @@ pub(super) fn notice_goal_control_unavailable(
     input: &Instruction,
     local_turn: i64,
 ) {
+    let spanish = human_spanish(&shared);
+    let text = match (crate::interaction::claude_goal_resume(&input.text), spanish) {
+        (true, true) => {
+            "No encontré un objetivo en pausa para retomar en esta sesión de Claude. Usá /goal para ver su estado."
+        }
+        (true, false) => {
+            "Gateway could not verify a paused goal to resume in this Claude session. Use /goal to check its status."
+        }
+        (false, true) => {
+            "Esta sesión de Claude no pudo aplicar el control del objetivo. Usá /goal para ver su estado."
+        }
+        (false, false) => {
+            "This Claude session could not apply the goal control. Use /goal to check its status."
+        }
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        if crate::interaction::claude_goal_resume(&input.text) {
-            "Gateway could not verify a paused goal to resume in this Claude session. Use /goal to check its status.".into()
-        } else {
-            "This Claude session could not apply the goal control. Use /goal to check its status."
-                .into()
-        },
+        text.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
@@ -883,11 +912,15 @@ pub(super) fn notice_native_tool_declined(
     input: &Instruction,
     local_turn: i64,
 ) {
+    let text = if human_spanish(&shared) {
+        "Tu mensaje quedó guardado. Se rechazó un pedido de herramienta y la sesión terminó sin responder."
+    } else {
+        "A tool request was declined and the session ended without a reply. Your message is saved."
+    };
     notice_when(
         shared,
         input.origin.clone(),
-        "A tool request was declined and the session ended without a reply. Your message is saved."
-            .into(),
+        text.into(),
         Some(ExpectedNotice {
             instruction: input.id.clone(),
             human: input.human_id,
@@ -3598,6 +3631,21 @@ mod held_original_notice_tests {
             "a retry stays silent"
         );
         assert!(claim_held_original_notice(&store, "another"));
+    }
+
+    #[test]
+    fn a_held_quote_is_one_plain_line_in_the_human_language() {
+        let es = context_unavailable_notice(true);
+        let en = context_unavailable_notice(false);
+        assert!(es.starts_with("Tu mensaje quedó guardado") && es.contains("citaste"));
+        assert!(en.starts_with("Your message is saved") && en.contains("quoted"));
+        for text in [es, en] {
+            assert!(!text.contains('\n'), "one line: {text}");
+            assert!(
+                !text.contains("Claude Code") && !text.contains("context"),
+                "{text}"
+            );
+        }
     }
 }
 

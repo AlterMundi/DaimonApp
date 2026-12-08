@@ -2629,7 +2629,7 @@ state_root={json.dumps(str(state_root))}
                     self.assertIs(replay["routing"]["context_unavailable"], True)
                 else:
                     journey.wait(lambda: any(
-                        "Claude Code could not recover the earlier context" in message["text"]
+                        "the message you quoted could not be attached" in message["text"]
                         and payload.get("reply_parameters", {}).get("message_id") == int(pending)
                         for message, payload in journey.messages
                     ), seconds=15)
