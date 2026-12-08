@@ -770,6 +770,30 @@ Stages2/3/4 are being developed together where they depend on each other. The
 selected Android part of stage6 proceeds with them; other stages5–7 remain the
 visible horizon, not hidden prerequisites or completed features.
 
+### Freehand as a Gateway harness — planned
+
+Qualify [Microsoft Research Freehand](https://github.com/microsoft/FreeHand)
+as another selectable Gateway harness. The alpha exposes a headless CLI:
+activity goes to stderr, the final summary to stdout, and the native session
+can be resumed. Freehand gives the model one shell and control of its context
+and timeouts. Its [paper](https://arxiv.org/abs/2612.02442) reports gains with
+frontier models in its evaluated settings and weaker results with lower-tier
+models; treat those as published results, not Gateway acceptance.
+
+- Run it like the other Gateway harnesses, with the same system
+  permissions and no sandbox.
+- Bind the Gateway topic to the exact Freehand session in durable storage. Qualify reattachment after worker restart without silently
+  selecting the directory's last session or replaying an uncertain original.
+- Map goals onto the existing [Gateway-run goal lifecycle](native-goals.md#gateway-run-goals-for-other-harnesses).
+  Evaluate an end-of-reply `/goal` line as a control input to that lifecycle,
+  not as a separate goal store. Verify pause, resume, and completion.
+- Compare Freehand and an existing Gateway harness on one representative
+  repository task, with the same frontier model, budget, and acceptance
+  tests. Record task success, time to first visible response, total time,
+  cost, and whether the same session resumes and publishes exactly once.
+
+This roadmap item does not install or enable Freehand or change any default.
+
 ## Dedicated voice view and attention — human selection, 28 October 2026
 
 Tap the existing avatar to enter a fullscreen avatar view dedicated to direct
