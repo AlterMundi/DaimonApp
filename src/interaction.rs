@@ -1902,13 +1902,13 @@ mod tests {
         assert_eq!(
             selected
                 .arbiter(SessionKey::new(-5, Some(20)))
-                .map(|a| a.daily_requests_per_caller),
+                .and_then(|a| a.daily_requests_per_caller),
             Some(2)
         );
         assert_eq!(
             selected
                 .arbiter(SessionKey::new(-5, Some(21)))
-                .map(|a| a.daily_requests_per_caller),
+                .and_then(|a| a.daily_requests_per_caller),
             Some(3)
         );
         assert!(selected.arbiter(SessionKey::new(-5, Some(7))).is_none());

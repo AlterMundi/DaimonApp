@@ -152,6 +152,9 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                   assert.equal(options.cwd, ${JSON.stringify(alternateWorkspace)});
                   assert.equal(options.model, 'claude-fable-5-2');
                   assert.equal(options.effort, 'high');
+                  // The topic's subagents run on its cheaper model, never Fable.
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL, 'sonnet');
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, '1');
                   assert.equal(options.resume, undefined);
                 }
                 const relocatedWorkspace = text === 'Synthetic relocated workspace.';
@@ -169,6 +172,8 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                 if (ownerDefault) {
                   assert.equal(options.model, 'fixture-model');
                   assert.notEqual(options.effort, 'high');
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL, undefined);
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, undefined);
                 }
                 const objectSchemas = text === 'Synthetic paired Tribe chat tools.';
                 const withMessaging = objectSchemas || text === 'Synthetic paired chat tools.';
@@ -240,7 +245,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
         sdk, cwd: root, home: root, configurationDirectory: root, binary: cli, apiKeyFile, maxBudgetUsd: 0.10,
         cliVersion: 'fixture-version', model: 'fixture-model', displayName: 'Design fixture · claude@fixture-host',
         hostTools: ['Read', 'Bash'], bodyGuidanceFile, sharedSkillsDirectory, skillResumeAnchor,
-        topicModels: [{ topicId: '63', model: 'claude-fable-5-2', effort: 'high' }],
+        topicModels: [{ topicId: '63', model: 'claude-fable-5-2', effort: 'high', subagentModel: 'sonnet' }],
         matrixStatusCommand: [process.execPath, '-e', 'console.log(process.argv[1])',
           JSON.stringify(status), '--'],
         body,

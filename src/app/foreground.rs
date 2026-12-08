@@ -3740,6 +3740,7 @@ pub(super) async fn run_routed_portable(
     // A pipe worker that failed after its native exposure: execute_worker
     // killed and reaped its whole process group before returning.
     let mut reaped_exposed_writer = false;
+    let arbiter_deadline = super::goals::arbiter_turn_deadline(&app.shared, input.target, &cancel);
     let mut outcome = async {
         // The retained Conversation original is paired even when its prompt
         // needs a routed envelope. Session requests and results cannot attach
@@ -4228,6 +4229,9 @@ pub(super) async fn run_routed_portable(
         tracing::warn!(local_turn=local, harness=engine.harness().name(), cause=%error, "Routed portable turn failed inside Gateway");
         crate::interaction::delivery_failure::outcome("routed_turn", &error)
     });
+    if let Some(task) = arbiter_deadline {
+        task.abort();
+    }
     if !crate::interaction::delivery_failure::failed(&outcome)
         && let Some(obj) = outcome.as_object_mut()
     {

@@ -904,6 +904,7 @@ pub(super) async fn process_turn(
             }
         }));
     }
+    let arbiter_deadline = super::goals::arbiter_turn_deadline(&shared, session.key, &cancel);
     let runner = if let Some(goal) = queued.goal.clone() {
         runner.with_goal_activation(goal)
     } else {
@@ -1538,6 +1539,9 @@ pub(super) async fn process_turn(
     } else {
         run.await
     };
+    if let Some(task) = arbiter_deadline {
+        task.abort();
+    }
     steered_files
         .completed
         .store(run_result.is_ok(), std::sync::atomic::Ordering::Release);

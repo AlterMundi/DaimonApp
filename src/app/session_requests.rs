@@ -36,9 +36,9 @@ struct SendArgs {
 pub(super) const YIELD_GUIDANCE: &str = "Nonblocking admission. If the dependency will outlast this step, save what you will do with its result in continuation (same request_id) and end this turn now: do not wait, sleep or poll inside the turn. The result returns once to this original as session-authored context with your saved continuation, and newer human messages are served first.";
 
 fn arbiter_capability() -> Value {
-    json!({"description":"Consult-only arbiter topics (targets with arbiter limits) accept a session_request with reason and evidence. Each request receives exactly one answer, bounded by the topic's answer token cap, and is always visible in both topics. Over the caller's daily or weekly quota the request is held until its next window, not dropped. Goal and loop control on an arbiter topic are refused. A follow-up needs a new human original.",
-        "session_request_arguments":{"reason":"required: why this consultation is needed, at most 2000 bytes",
-            "evidence":"required: 1-16 evidence items (strings), each at most 2000 bytes",
+    json!({"description":"Consult-only arbiter topics (targets with arbiter limits) accept a session_request. The arbiter works with its full native tools for one bounded turn (the owner may cap its minutes) and returns exactly one answer per request, always visible in both topics. A follow-up is a new request. Owner-configured limits apply only when set: required reason and evidence, an answer token cap, and daily or weekly per-caller quotas (excess is held until its next window, not dropped). Goal and loop control on an arbiter topic are refused, and an arbiter cannot start requests of its own.",
+        "session_request_arguments":{"reason":"why this consultation is needed, at most 2000 bytes (required only where the arbiter requires it)",
+            "evidence":"0-16 evidence items (strings), each at most 2000 bytes (at least one where the arbiter requires it)",
             "report_to_topic":"omit; false is refused","hold":"omit; the Gateway schedules over-quota requests"},
         "arbiter_usage":"read the caller's current daily and weekly use for each arbiter topic"})
 }
@@ -603,7 +603,16 @@ pub(super) fn tool_call(
                             return Ok(json!({"kind":"goal_rejected","admitted":false,
                                 "reason":"Goal and loop control are refused on a consult-only arbiter topic."}));
                         }
-                        match crate::interaction::arbiter::ArbiterRequest::new(args.reason.as_deref(),args.evidence.as_deref()) {
+                        // A Codex arbiter while Codex is exhausted cannot answer:
+                        // report it to the caller now instead of a failed turn.
+                        if cfg.native_harness(targets[0])==Some(crate::execution::Harness::Codex)
+                            && app.shared.store.provider_fallback_active(targets[0])?.is_none()
+                            && let Some(until)=super::provider_fallback::codex_exhausted_until(&app.shared).await {
+                            return Ok(json!({"kind":"arbiter_unavailable","admitted":false,
+                                "reason":"This arbiter runs on Codex, whose usage limit is exhausted. Nothing was sent. Consult another arbiter or ask again after the reset.",
+                                "provider":"codex","resets_at":chrono::DateTime::from_timestamp(until,0)}));
+                        }
+                        match crate::interaction::arbiter::ArbiterRequest::with_policy(args.reason.as_deref(),args.evidence.as_deref(),policy.require_reason_and_evidence) {
                             Ok(arbiter) => Some((policy,arbiter)),
                             Err(error) => return Ok(json!({"kind":"arbiter_request_rejected","admitted":false,
                                 "reason":error.to_string(),"arbiter":arbiter_capability()})),

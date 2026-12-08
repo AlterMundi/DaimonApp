@@ -1351,11 +1351,12 @@ impl Store {
                     report_to_topic != Some(false),
                     "An arbiter consultation is always visible in both topics; report_to_topic cannot be false"
                 );
-                anyhow::ensure!(
-                    crate::interaction::arbiter::estimate_tokens(text) <= policy.max_request_tokens,
-                    "The consultation exceeds this arbiter's cap of {} request tokens",
-                    policy.max_request_tokens
-                );
+                if let Some(cap) = policy.max_request_tokens {
+                    anyhow::ensure!(
+                        crate::interaction::arbiter::estimate_tokens(text) <= cap,
+                        "The consultation exceeds this arbiter's cap of {cap} request tokens"
+                    );
+                }
                 Some(true)
             }
         };
@@ -1681,6 +1682,7 @@ impl Store {
             author["arbiter_consultation"] = json!({
                 "single_answer": true,
                 "max_answer_tokens": policy.max_answer_tokens,
+                "max_turn_minutes": policy.max_turn_minutes,
             });
         }
         if route.is_some() {
@@ -2111,7 +2113,7 @@ impl Store {
         };
         let status = match result_status {
             _ if answer.is_some() => {
-                "Arbiter answer: the single answer to this consultation. No follow-up is accepted on this request; a new question needs a new human original."
+                "Arbiter answer: the single answer to this consultation. No follow-up is accepted on this request; ask again with a new request."
             }
             "goal_control_confirmed" => "Gateway verified the exact native goal control receipt.",
             "progress" => "Worker reported progress and left this dependency open.",
@@ -4100,10 +4102,12 @@ mod tests {
     ) -> crate::interaction::arbiter::ArbiterTopic {
         crate::interaction::arbiter::ArbiterTopic {
             topic_id: topic,
-            daily_requests_per_caller: daily,
-            weekly_requests_per_caller: weekly,
-            max_request_tokens: request_tokens,
-            max_answer_tokens: answer_tokens,
+            daily_requests_per_caller: Some(daily),
+            weekly_requests_per_caller: Some(weekly),
+            max_request_tokens: Some(request_tokens),
+            max_answer_tokens: Some(answer_tokens),
+            require_reason_and_evidence: true,
+            max_turn_minutes: None,
         }
     }
 
@@ -4276,15 +4280,16 @@ mod tests {
             && body.contains("Question:\nWhich design?")));
         // An exact replay keeps its identity and is not charged twice.
         assert!(!consult("visible", "Which design?", None, None).unwrap().2);
-        // A second question from the same original is a follow-up: refused.
-        let follow_up = consult("follow-up", "And now?", None, None).unwrap_err();
-        assert!(follow_up.to_string().contains("one arbiter consultation"));
+        // A second question from the same original is its own consultation,
+        // charged and answered separately.
+        let (follow_up, _, fresh) = consult("follow-up", "And now?", None, None).unwrap();
+        assert!(fresh && follow_up.id != call.id);
         let log = consultations(&store);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0]["request_id"], call.id);
-        assert_eq!(log[0]["reason"], "Two designs disagree");
-        assert_eq!(log[0]["evidence"], json!(["benchmark: 41ms vs 55ms"]));
-        assert_eq!(log[0]["answered_at"], Value::Null);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1]["request_id"], call.id);
+        assert_eq!(log[1]["reason"], "Two designs disagree");
+        assert_eq!(log[1]["evidence"], json!(["benchmark: 41ms vs 55ms"]));
+        assert_eq!(log[1]["answered_at"], Value::Null);
         // A non-arbiter destination does not accept arbiter fields.
         let mut ordinary = profile.clone();
         ordinary.arbiter_topics.clear();
@@ -4428,6 +4433,79 @@ mod tests {
             .map(|(topic, _, _)| topic)
             .collect();
         assert_eq!(results, vec![7, 8]);
+    }
+
+    #[test]
+    fn open_arbiter_takes_plain_questions_and_returns_whole_answers() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![crate::interaction::arbiter::ArbiterTopic {
+            topic_id: 8,
+            max_turn_minutes: Some(45),
+            ..Default::default()
+        }];
+        let plain =
+            crate::interaction::arbiter::ArbiterRequest::with_policy(None, None, false).unwrap();
+        let consult = |id: &str, question: &str| {
+            store.interaction_arbiter_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                question,
+                &Default::default(),
+                None,
+                &profile,
+                None,
+                None,
+                &plain,
+            )
+        };
+        // No quota, no request cap: a long plain question is charged now.
+        let long = "Read the deploy log and explain the failure. ".repeat(200);
+        let (call, child, fresh) = consult("open", &long).unwrap();
+        assert!(fresh && call.report_to_topic && call.hold.is_none());
+        assert!(
+            child
+                .text
+                .starts_with("[Arbiter consultation]\n\nQuestion:\nRead the deploy log")
+        );
+        let author = store.interaction_author(&child.id, 100).unwrap().unwrap();
+        assert_eq!(author["arbiter_consultation"]["max_turn_minutes"], 45);
+        assert_eq!(author["arbiter_consultation"]["single_answer"], true);
+        // Goal and loop control stay refused.
+        assert!(consult("loop", "/loop 5m keep checking").is_err());
+        // The whole answer returns, once.
+        let delivery = result(&store, &target, &child);
+        let returned = store
+            .interaction_session_return_scoped(&delivery.id, 100, &profile)
+            .unwrap()
+            .expect("one answer returns");
+        assert!(
+            !returned
+                .text
+                .contains(crate::interaction::arbiter::TRUNCATION_MARKER)
+        );
+        assert!(
+            store
+                .interaction_session_return_scoped(&delivery.id, 100, &profile)
+                .unwrap()
+                .is_none()
+        );
+        // A later question from the same original is another consultation.
+        let (second, _, fresh) = consult("open-2", "And the rollback?").unwrap();
+        assert!(fresh && second.hold.is_none() && second.id != call.id);
+        let log = consultations(&store);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1]["answer_truncated"], false);
+        assert_eq!(
+            store.arbiter_usage(100, caller.key, &profile).unwrap()[0]["day_used"],
+            2
+        );
     }
 
     #[test]
