@@ -77,6 +77,46 @@ function boot(options){
  draft.setTopic(topic);
  assert.equal(field.value,'Draft for the topic');
 
+ // An uncertain send never locks or occupies the composer: it is listed for
+ // its own message, checked automatically with backoff, dismissible, and
+ // resubmitted only by an explicit retry with the same identity.
+ {
+  const tick=()=>new Promise(resolve=>setImmediate(resolve)),plain=value=>JSON.parse(JSON.stringify(value));
+  const composer={value:''},shown=[],checks=[],known=new Set(),own='d'.repeat(64);
+  const pendingDraft=direct.window.ConversationSurface.mountDraft({field:composer,api:async()=>({revision:0,text:''}),busy:()=>false,
+    show:(state,primary,other,pendings)=>shown.push({state,pendings:pendings||[]}),
+    check:async original=>{checks.push(original);if(!known.has(original))throw Error('Message status unconfirmed');return {id:original,binding:own,phase:'accepted'};},
+    retry:async()=>{throw Error('no automatic retry');}});
+  pendingDraft.bind('a'.repeat(64),own);
+  const first=id(),second=id(),third=id();
+  composer.value='Uncertain words';pendingDraft.change('Uncertain words');
+  pendingDraft.attempt({id:first,binding:own,text:'Uncertain words'});pendingDraft.observe();
+  assert.equal(pendingDraft.lockedText(),undefined,'an uncertain send never locks the composer');
+  assert.equal(shown.at(-1).state,'','the composer carries no uncertain-send banner');
+  assert.deepEqual(plain(shown.at(-1).pendings.map(p=>[p.id,p.text])),[[first,'Uncertain words']]);
+  assert.ok(Number.isSafeInteger(shown.at(-1).pendings[0].at),'the attempt time is shown on its message');
+  pendingDraft.change('');
+  assert.equal(pendingDraft.hasUnconfirmed('A new message'),false,'a new message can be sent at once');
+  assert.equal(pendingDraft.hasUnconfirmed('Uncertain words'),true,'identical text is never sent under a second identity');
+  pendingDraft.attempt({id:second,binding:own,text:'A new message'});pendingDraft.confirm({id:second,binding:own,phase:'accepted'});
+  assert.deepEqual(plain(shown.at(-1).pendings.map(p=>p.id)),[first],'a later message does not hide the earlier uncertain one');
+  const due=()=>direct.timers.filter(t=>!t.closed&&!t.ran&&t.ms>=2000);
+  let wait=due().at(-1);assert.equal(wait.ms,2000);wait.ran=true;wait.fn();await tick();
+  assert.deepEqual(checks,[first]);assert.equal(shown.at(-1).pendings[0].checks,1);
+  wait=due().at(-1);assert.equal(wait.ms,4000,'automatic checks back off');
+  known.add(first);wait.ran=true;wait.fn();await tick();
+  assert.deepEqual(plain(shown.at(-1).pendings),[],'the notice disappears once the server shows the original accepted');
+  assert.equal(due().length,0,'a resolved original is no longer polled');
+  pendingDraft.attempt({id:third,binding:own,text:'Dismiss me'});pendingDraft.observe();
+  pendingDraft.bind('a'.repeat(64),'e'.repeat(64));pendingDraft.bind('a'.repeat(64),own);await tick();
+  assert.equal(checks.at(-1),third,'a reloaded uncertain original is checked, never resent');
+  assert.deepEqual(plain(shown.at(-1).pendings.map(p=>p.id)),[third]);
+  shown.at(-1).pendings[0].discard();
+  assert.deepEqual(plain(shown.at(-1).pendings),[],'the notice is dismissible');
+  assert.equal(due().length,0,'a dismissed attempt is no longer polled');
+  assert.deepEqual(plain(pendingDraft.pending()),[]);
+ }
+
  const b=boot();assert.equal(b.sent.length,1);assert.equal(b.sent[0].message.type,'ready');
  assert.equal(b.sent[0].origin,'https://world.test');
  await assert.rejects(b.ui.prepare({id:id(),binding,modality:'text'}));
