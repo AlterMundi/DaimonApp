@@ -1096,7 +1096,10 @@ pub(in crate::app) async fn execute_worker(
             }
             if committed
                 && frame["targetedInterrupt"] == true
-                && ((engine == ForegroundEngine::Claude && steering.is_some())
+                // The Claude console offers its native interrupt key for every
+                // paired or host-access turn, with or without live steering;
+                // the SDK worker offers it only with steering.
+                && (engine == ForegroundEngine::Claude
                     || acp_topic.is_some()
                     || matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax))
             {
