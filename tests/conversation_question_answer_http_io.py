@@ -53,7 +53,9 @@ def qualify(binary):
         second = b.get('/api/interaction/requests/' + question['id'])
         assert second['question_index'] == 1 and second['revision'] != question['revision']
         assert b.client.get('/api/interaction/part',params={**frozen,'offset':0},headers=b.headers).status_code == 409
-        assert post('An old selected question is not the next one.', frozen)[1].status_code == 503
+        # A Gateway refusal that left no journal row is "not sent" (409).
+        stale = post('An old selected question is not the next one.', frozen)[1]
+        assert stale.status_code == 409 and stale.json()['code'] == 'not_submitted', stale.text
         voice, _ = b.voice(reference(second))
         j.wait(lambda: b.status(voice)['phase'] == 'answered')
         j.wait(lambda: any(v['id'] == 'canonical-selected-question' for v in j.native_answers))
@@ -107,7 +109,8 @@ def qualify(binary):
         j.wait(lambda:any(v['kind']=='approval' for v in b.get('/api/interaction/requests')['items']))
         approval=next(v for v in b.get('/api/interaction/requests')['items'] if v['kind']=='approval')
         approval=b.get('/api/interaction/requests/'+approval['id'])
-        assert post('Accept',reference(approval))[1].status_code==503
+        refused=post('Accept',reference(approval))[1]
+        assert refused.status_code==409 and refused.json()['code']=='not_submitted', refused.text
         assert not any(v['id']=='canonical-selected-approval' for v in j.native_answers)
 
         late = emit(7, 'canonical-retired-question', 1)
