@@ -1621,6 +1621,9 @@ impl Store {
         tx.commit()?;
         Ok(if retaining_review { None } else { Some(result) })
     }
+    /// `delivered_in` is the local turn of a Claude-served general that
+    /// carries this batch: the batch is reviewed inside the delivery turn, before
+    /// that turn settles its receipt, as Codex reviews an accepted tool output.
     pub(crate) fn heartbeat_reported(
         &self,
         human: i64,
@@ -1628,6 +1631,7 @@ impl Store {
         native: &str,
         id: &str,
         revision: &str,
+        delivered_in: Option<i64>,
     ) -> Result<()> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -1637,8 +1641,10 @@ impl Store {
             "Heartbeat owner retired"
         );
         let r = &p.native_returns[index];
+        let in_delivery =
+            delivered_in.is_some_and(|local| r.local == Some(local) && r.phase == "submitting");
         anyhow::ensure!(
-            r.envelope["revision"] == revision && r.phase.starts_with("accepted"),
+            r.envelope["revision"] == revision && (r.phase.starts_with("accepted") || in_delivery),
             "Heartbeat batch was not accepted at this exact revision"
         );
         if r.reported_revision.as_deref() == Some(revision) {
