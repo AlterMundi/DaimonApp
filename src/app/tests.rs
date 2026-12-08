@@ -1564,6 +1564,173 @@ async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_se
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+async fn root_chat_codex_session_moves_into_its_own_folder_and_keeps_its_thread() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let previous = tempfile::tempdir().unwrap();
+    let canonical = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    // The validated entry (general conversation) is always a topic > 0, so the
+    // root chat is never the general conversation and has no portable route.
+    let key = SessionKey::new(100, None);
+    assert_ne!(app.shared.config.interaction.as_ref().unwrap().entry(), key);
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, previous.path()).unwrap();
+    store
+        .set_session_codex_thread(key, "root-native-thread")
+        .unwrap();
+    let run = |args: String| creation::workspace_owner_command(&app, 100, &args);
+
+    let status = run("status 0".into()).unwrap();
+    assert_eq!(status["topic"], 0);
+    assert_eq!(status["folder_ready"], false);
+    let plan = run(format!("plan 0 {}", stored.id)).unwrap();
+    assert_eq!(plan["harness"], "codex");
+    assert_eq!(plan["changes_applied"], false);
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+
+    // Adoption, set-cwd and a repository stay per topic.
+    std::process::Command::new("git")
+        .current_dir(canonical.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    let repo = canonical.path().canonicalize().unwrap();
+    let id = "018f0c7e-0000-7000-8000-0000000000cc";
+    for refused in [
+        format!("adopt 0 {}", stored.id),
+        format!("set-cwd 0 {} {}", stored.id, root.path().display()),
+        format!("plan 0 {} {}", stored.id, repo.display()),
+        format!("prepare 0 {} {id} {}", stored.id, repo.display()),
+        format!("prepare -1 {} {id}", stored.id),
+    ] {
+        assert!(run(refused.clone()).is_err(), "{refused} must be refused");
+    }
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+
+    // Preparation adopts a root-chat folder that no topic parser accepts.
+    let prepare = format!("prepare 0 {} {id}", stored.id);
+    let first = run(prepare.clone()).unwrap();
+    assert_eq!(first["state"], "prepared");
+    assert_eq!(first["topic"], 0);
+    assert_eq!(first["harness"], "codex");
+    assert_eq!(first["native_session"], "root-native-thread");
+    assert_eq!(first["continuity_created"], true);
+    let folder = store.topic_folder(key, 100).unwrap().unwrap();
+    assert_eq!(
+        folder,
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join("Root chat--100-root")
+    );
+    assert_eq!(first["target_cwd"], serde_json::json!(folder));
+    let continuity = std::fs::read_to_string(folder.join("CONTINUITY.md")).unwrap();
+    assert!(continuity.starts_with("# Root chat\n"));
+    assert!(continuity.contains("Source: the root chat"));
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    let mut retried = run(prepare.clone()).unwrap();
+    assert_eq!(retried["continuity_created"], false);
+    retried["continuity_created"] = serde_json::json!(true);
+    assert_eq!(retried, first);
+
+    // Commit switches the cwd and keeps the same Codex thread for the next turn.
+    let commit = format!("commit 0 {} {id}", stored.id);
+    let committed = run(commit.clone()).unwrap();
+    assert_eq!(committed["state"], "committed");
+    assert_eq!(committed["native_resume_pending"], true);
+    assert_eq!(committed["working_directory"], serde_json::json!(folder));
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.id, stored.id);
+    assert_eq!(current.cwd, folder);
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("root-native-thread")
+    );
+    assert_eq!(run(commit).unwrap(), committed);
+    assert_eq!(run(prepare).unwrap(), committed);
+    assert_eq!(run("status 0".into()).unwrap()["folder_ready"], true);
+
+    // Before any input in the new folder the owner can restore the old cwd.
+    let reverted = run(format!("abort 0 {} {id}", stored.id)).unwrap();
+    assert_eq!(reverted["state"], "reverted");
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    assert!(folder.join("CONTINUITY.md").exists(), "the folder is kept");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn root_chat_served_by_claude_keeps_its_directory() {
+    let (mut app, db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let mut interaction: crate::interaction::InteractionConfig =
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(serde_json::json!({
+            "transport":{"command":["/bin/false"],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/bin/false"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    let routes = interaction.fallback_routes.clone();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(interaction);
+    let key = SessionKey::new(100, None);
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    let previous = store.get_session(key).unwrap().unwrap().cwd;
+    let run = |args: String| creation::workspace_owner_command(&app, 100, &args);
+    let id = "018f0c7e-0000-7000-8000-0000000000dd";
+    let prepare = format!("prepare 0 {} {id}", stored.id);
+
+    // A root chat answered by Claude (here through a provider fallback).
+    routes.replace([(0, crate::execution::Harness::Claude)]);
+    assert_eq!(
+        run(format!("plan 0 {}", stored.id)).unwrap()["harness"],
+        "claude"
+    );
+    assert!(run(prepare.clone()).is_err());
+
+    // A Codex-routed root chat that already holds a Claude transcript.
+    routes.replace([]);
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
+             VALUES(?1,100,'fixture','completed','2026-01-01T00:00:00Z','claude','claude-native')",
+            [stored.id],
+        )
+        .unwrap();
+    assert_eq!(
+        run(format!("plan 0 {}", stored.id)).unwrap()["harness"],
+        "codex"
+    );
+    assert!(run(prepare).is_err());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert_eq!(store.get_session(key).unwrap().unwrap().cwd, previous);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
 async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let (mut app, _db) = sample_app();
     let root = tempfile::tempdir().unwrap();

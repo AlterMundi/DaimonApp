@@ -18,6 +18,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Label of the paired chat's root conversation (thread 0) in its own folder.
+const ROOT_CHAT_TITLE: &str = "Root chat";
+
 #[cfg(unix)]
 mod acceptance_reactions;
 mod activity_telegram;
@@ -2704,7 +2707,13 @@ impl App {
             );
             (path, claim)
         } else {
-            let path = root.join(format!("{label}--{}-{}", key.chat_id, key.thread_id));
+            let path = if key.thread_id == 0 {
+                // The root chat's folder ends in "-root", so it never matches
+                // a topic folder "<title>--<chat>-<thread>" with thread > 0.
+                root.join(format!("{ROOT_CHAT_TITLE}--{}-root", key.chat_id))
+            } else {
+                root.join(format!("{label}--{}-{}", key.chat_id, key.thread_id))
+            };
             match fs::symlink_metadata(&path) {
                 Ok(_) => bail!("The new topic folder is already in use"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
