@@ -1344,8 +1344,15 @@ async function main() {
         hostTools, fullAccess, scopeController, sessionInstructions];
       const beforeContinuity = turnScope(...beforeInputs);
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope].includes(first.resume.scope)
-        ? first.resume : undefined;
+      // Sessions recorded under an earlier DMK command are proved the same way.
+      const earlierScopes = (before.sharedDmk ? before.dmkResumeCommands ?? [] : []).flatMap(command => {
+        const earlier = { ...before, sharedDmk: { ...before.sharedDmk, command } };
+        const inputs = [earlier, binding ?? '', skillScopeRevision(earlier, skills), foundation,
+          hostTools, fullAccess, scopeController, sessionInstructions];
+        return messaging ? [turnScope(...inputs), turnScope(...inputs, messaging)] : [turnScope(...inputs)];
+      });
+      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
+        .includes(first.resume.scope) ? first.resume : undefined;
       // A quota move follows the broker's recorded decision: it is journaled
       // first and commits only while that decision is still the latest.
       const journal = prior && Number.isSafeInteger(handoff.decision)
@@ -1379,6 +1386,8 @@ async function main() {
         }
         hostEnvironment();
         selectScopes();
+        // No move is pending any more: the turn is an ordinary pinned resume.
+        handoff = undefined;
       } else {
         await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: { phase: 'not_submitted',
           reason: committed?.reason ?? 'claude_pinned_subscription_scope_unavailable' } }, stop.signal);
@@ -1423,12 +1432,12 @@ async function main() {
     const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
     if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
       // The slot is usable but the retained scope matches none this profile
-      // can resume (for example an owner changed a scope input). Waiting for
-      // capacity would never help: report the session itself as unavailable,
-      // so Gateway shows that honestly instead of holding the input forever.
+      // can resume (for example an owner changed a scope input). Capacity
+      // would never help, and the transcript is not proven gone either: hold
+      // the input for an owner configuration fix, keeping the session.
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
         outcome: { phase: 'not_submitted', reason: handoff ? 'claude_pinned_subscription_scope_unavailable'
-          : 'claude_resume_session_missing', ...(handoff ? {} : { resumeUnavailable: first.resume }) },
+          : 'claude_resume_scope_unproved' },
       }, stop.signal);
       return;
     }

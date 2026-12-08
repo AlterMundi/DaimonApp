@@ -802,6 +802,10 @@ pub(super) fn held_original_notice(reason: &str, spanish: bool) -> Option<&'stat
             "Recibí tu mensaje y quedó guardado. Ahora no hay una cuenta de Claude con capacidad para esta conversación; lo entrego apenas haya una. No hace falta que lo reenvíes.",
             "Your message is saved. No Claude account has room for this conversation right now; it will be delivered as soon as one does. There is no need to resend it.",
         ),
+        "claude_resume_scope_unproved" => (
+            "Recibí tu mensaje y quedó guardado. La configuración actual no permite retomar la sesión de esta conversación; hace falta un ajuste del operador y la sesión se conserva. Lo entrego apenas se corrija. No hace falta que lo reenvíes.",
+            "Your message is saved. The current configuration cannot resume this conversation's session; it needs an operator fix and the session is kept. It will be delivered once that is fixed. There is no need to resend it.",
+        ),
         "console_quota_menu" => (
             "Recibí tu mensaje y quedó guardado. La consola de Claude está detenida en el aviso de límite de uso; lo entrego apenas se libere. No hace falta que lo reenvíes.",
             "Your message is saved. The Claude console is stopped at its usage-limit prompt; it will be delivered as soon as that clears. There is no need to resend it.",
@@ -3675,6 +3679,7 @@ mod held_original_notice_tests {
             "claude_pinned_subscription_scope_unavailable",
             "claude_pinned_subscription_unavailable",
             "claude_subscription_pool_unavailable",
+            "claude_resume_scope_unproved",
             "console_quota_menu",
             "console_writer_busy",
             "console_workspace_busy",

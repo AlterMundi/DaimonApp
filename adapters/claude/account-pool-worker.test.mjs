@@ -399,6 +399,15 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
       assert.deepEqual((await exposures()).at(-1), { config: slots[0], resume: native });
       assert.deepEqual((await pool(root, 'report')).recentTransitions, []);
 
+      // An early offer for a retained scope this profile cannot prove (for
+      // example after a scope input changed) continues on the usable origin's
+      // rules: the input is held for the owner, never as a capacity wait.
+      await nearlyFull();
+      const drifted = await turn({ freshNativeSessionId: other, resume: { sessionId: native, scope: 'e'.repeat(64) } });
+      assert.deepEqual(drifted.first, { ...correlation, type: 'outcome', outcome: {
+        phase: 'not_submitted', reason: 'claude_resume_scope_unproved' } });
+      assert.deepEqual((await pool(root, 'report')).recentTransitions, []);
+
       // Without the conflict the same early offer commits before any refusal.
       await rm(join(conflict, native + '.jsonl'));
       await nearlyFull();
@@ -414,24 +423,27 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
     }
   });
 
-test('a usable slot with an unknown retained scope reports the session unavailable; listed earlier DMK commands resume',
+test('a usable slot with an unknown retained scope holds for the owner; listed earlier DMK commands resume and move',
   { timeout: 60_000 }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'claude-pool-dmk-'));
     try {
-      const slot = join(root, 'ai001', 'config');
-      await mkdir(slot, { recursive: true, mode: 0o700 });
-      await chmod(join(slot, '..'), 0o700);
-      await chmod(slot, 0o700);
+      const [slot, spare] = ['ai001', 'ai002'].map(name => join(root, name, 'config'));
+      for (const directory of [slot, spare]) {
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        await chmod(join(directory, '..'), 0o700);
+        await chmod(directory, 0o700);
+      }
       await mkdir(join(root, 'state'), { mode: 0o700 });
       await chmod(join(root, 'state'), 0o700);
       const cli = join(root, 'claude-fixture');
       const sdk = join(root, 'fixture.mjs');
       const exposure = join(root, 'exposure.jsonl');
-      await writeFile(cli, '#!' + process.execPath + '\n'
+      const emailOf = 'const emailOf = dir => dir?.includes("/ai002/") ? "b@example.test" : "a@example.test";';
+      await writeFile(cli, '#!' + process.execPath + '\n' + emailOf + '\n'
         + 'if (process.argv.slice(2).join(" ") !== "auth status") process.exit(2);\n'
         + 'console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty",'
-        + ' email: "a@example.test", apiKeySource: null }));\n', { mode: 0o700 });
-      await writeFile(sdk, [
+        + ' email: emailOf(process.env.CLAUDE_CONFIG_DIR), apiKeySource: null }));\n', { mode: 0o700 });
+      await writeFile(sdk, emailOf + '\n' + [
         "import { appendFile } from 'node:fs/promises';",
         'export const tool = (name) => ({ name });',
         'export const createSdkMcpServer = (description) => description;',
@@ -439,14 +451,14 @@ test('a usable slot with an unknown retained scope reports the session unavailab
         '  return {',
         '    async initializationResult() {',
         "      return { claude_code_version: 'fixture-version', account: {",
-        "        email: 'a@example.test', apiProvider: 'firstParty', subscriptionType: 'max' } };",
+        "        email: emailOf(options.env.CLAUDE_CONFIG_DIR), apiProvider: 'firstParty', subscriptionType: 'max' } };",
         '    },',
         '    async supportedCommands() { return []; },',
         "    async mcpServerStatus() { return [{ name: 'matrix', source: 'sdk', status: 'connected', tools: options.mcpServers.matrix.tools },",
         "      { name: 'hmk', source: 'dynamic', status: 'connected', tools: [{ name: 'dmk_recall' }, { name: 'hmk_recall' }] }]; },",
         '    async *[Symbol.asyncIterator]() {',
         '      for await (const request of prompt) {',
-        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
+        '        await appendFile(' + JSON.stringify(exposure) + ', JSON.stringify({ config: options.env.CLAUDE_CONFIG_DIR, resume: options.resume ?? null, dmk: options.mcpServers.hmk?.args?.at(-3) ?? null }) + "\\n");',
         "        yield { type: 'system', subtype: 'status', session_id: request.session_id, user_message_uuids: [request.uuid] };",
         "        yield { type: 'result', subtype: 'success', is_error: false, session_id: request.session_id, result: 'Fixture reply.' };",
         '      }',
@@ -510,11 +522,12 @@ test('a usable slot with an unknown retained scope reports the session unavailab
       const recorded = { sessionId: native, scope: opened.first.sessionScope };
 
       // An upgraded DMK runtime changes the scope. The usable slot does not
-      // pretend to wait for capacity: the session is reported unavailable.
+      // pretend to wait for capacity, and the session is not declared gone:
+      // the input is held for an owner configuration fix.
       await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' } });
       const refused = await turn({ freshNativeSessionId: other, resume: recorded });
       assert.deepEqual(refused.first, { ...correlation, type: 'outcome', outcome: {
-        phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: recorded } });
+        phase: 'not_submitted', reason: 'claude_resume_scope_unproved' } });
 
       // A listed earlier command resumes the same native session on the new runtime.
       await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before] });
@@ -525,10 +538,36 @@ test('a usable slot with an unknown retained scope reports the session unavailab
       assert.equal(resumed.last.outcome.phase, 'completed');
       assert.equal((await exposures()).at(-1).resume, native);
 
-      // The current command is not an earlier one.
+      // A quota move of that session proves the same earlier-command scope.
+      await rm(join(root, 'pool.json'));
+      await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
+        accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot },
+          { slot: 'ai002', email: 'b@example.test', configurationDirectory: spare }], failover: true }),
+      { mode: 0o600 });
+      const history = join(slot, 'projects', root.replace(/[^A-Za-z0-9-]/g, '-'));
+      await mkdir(history, { recursive: true, mode: 0o700 });
+      await writeFile(join(history, native + '.jsonl'), '{"type":"user"}\n', { mode: 0o600 });
+      await chmod(join(history, native + '.jsonl'), 0o600);
+      await pool(root, 'limit', { native, resetsAt: Math.floor(Date.now() / 1000) + 3600 });
+      const moved = await turn({ freshNativeSessionId: other, resume: recorded });
+      assert.equal(moved.first.type, 'prepare_submission', JSON.stringify(moved.first));
+      assert.equal(moved.first.nativeSessionId, native);
+      assert.equal(moved.last.outcome.phase, 'completed');
+      assert.deepEqual((await exposures()).at(-1).config, spare);
+      assert.deepEqual((await pool(root, 'report')).recentTransitions.map(({ origin, target }) => [origin, target]),
+        [['ai001', 'ai002']]);
+
+      // The current command is not an earlier one, and earlier commands need a DMK selection.
+      const checked = async () => {
+        const check = spawn(process.execPath, [executable, '--check-profile', selection], { stdio: 'ignore' });
+        return (await once(check, 'close'))[0];
+      };
+      await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [before] });
+      assert.equal(await checked(), 0);
       await profile({ sharedDmk: { command: current, bindingFile, bodyRef: 'body-dmk' }, dmkResumeCommands: [current] });
-      const check = spawn(process.execPath, [executable, '--check-profile', selection], { stdio: 'ignore' });
-      assert.notEqual((await once(check, 'close'))[0], 0);
+      assert.notEqual(await checked(), 0);
+      await profile({ dmkResumeCommands: [before] });
+      assert.notEqual(await checked(), 0);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
