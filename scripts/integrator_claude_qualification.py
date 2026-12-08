@@ -112,10 +112,20 @@ GATEWAY_DUTIES = {
         'tests': [],
         'paths': ['src/app/foreground.rs run_portable_turn', 'src/app/conversation_inputs.rs submit (steer)']},
     'voice_and_files': {
-        'status': 'gap',
-        'detail': 'Voice and attachments to the general still select Codex; the Claude route takes text.',
-        'tests': [],
-        'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit']},
+        'status': 'implemented',
+        'detail': 'Telegram voice transcripts, app voice originals (after transcription), app files/images and '
+                  'direct Telegram documents/photos of a Claude-served general take its Claude route with the '
+                  'routed Claude attachments contract and machine-transcription attribution; a Codex general '
+                  'keeps its path.',
+        'tests': ['telegram_voice_to_claude_general_takes_the_claude_route_with_transcript_attribution',
+                  'app_voice_original_to_claude_general_takes_the_claude_route_after_transcription',
+                  'app_file_submit_to_claude_general_reaches_the_worker_with_the_attachment',
+                  'telegram_document_to_claude_general_reaches_the_worker_with_the_attachment',
+                  'codex_general_keeps_voice_and_files_on_codex',
+                  'visual_submit_to_codex_general_on_claude_fallback_reaches_the_worker_with_the_image'],
+        'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit / voice_submit / '
+                  'submit_general_telegram_original', 'src/app.rs general attachments',
+                  'src/app/foreground.rs run_portable_turn']},
     'observer_card_for_entry': {
         'status': 'not_required',
         'detail': 'The fresh Integradora boots from declared sources, not from the old history; no seed or '
@@ -367,6 +377,8 @@ def qualify(root, rust_results=None):
 
 def full_name(name):
     """Exact libtest path of a fixture."""
+    if name in GATEWAY_DUTIES['voice_and_files']['tests']:
+        return 'app::general_media_tests::' + name
     if name.startswith(('one_attributed', 'a_restart')):
         return 'store::general_deliveries::tests::' + name
     if name.startswith(('claude_general_', 'switching_the_general_', 'owner_settles_', 'codex_general_')):

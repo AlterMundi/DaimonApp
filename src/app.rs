@@ -1093,8 +1093,57 @@ impl App {
             )
             .await;
         }
+        // A direct file or photo original of a Claude-served general takes its
+        // Claude route with the routed Claude attachments contract. A repeated
+        // update is the same original: it is never downloaded or sent again.
+        if direct_human_attachment
+            && !forwarded
+            && message.has_own_attachment()
+            && general::claude(&self.shared, topic_key).is_some()
+            && self
+                .shared
+                .config
+                .interaction
+                .as_ref()
+                .is_some_and(|cfg| cfg.human_id == from.id)
+        {
+            if conversation_inputs::general_telegram_original_retained(
+                self,
+                from.id,
+                update.update_id,
+            )? {
+                return Ok(());
+            }
+            match self.retain_portable_attachments(&message).await {
+                Ok(files) => {
+                    conversation_inputs::submit_general_telegram_original(
+                        self,
+                        from.id,
+                        update.update_id,
+                        message.attachment_caption(),
+                        files,
+                        None,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    tracing::warn!(kind = %error, "Could not retain a general conversation attachment");
+                    routing::notice(
+                        self.shared.clone(),
+                        crate::interaction::ReturnRoute {
+                            chat_id: message.chat.id,
+                            thread_id: message.message_thread_id.unwrap_or(0),
+                            message_id: Some(message.message_id),
+                        },
+                        "I couldn't open this attachment. Try sending the file again (up to 20 MB)."
+                            .into(),
+                    );
+                }
+            }
+            return Ok(());
+        }
         // A Claude-served general takes Telegram text through its Claude route;
-        // commands and attachments keep their existing handlers.
+        // commands keep their existing handlers.
         if direct_human_text
             && !forwarded
             && !message.has_own_attachment()
@@ -4060,5 +4109,7 @@ fn format_stale_history_page(
 
 #[cfg(test)]
 mod general_fixtures_tests;
+#[cfg(test)]
+mod general_media_tests;
 #[cfg(test)]
 mod tests;

@@ -26,6 +26,22 @@ struct PreviousExecution {
     body: Option<String>,
 }
 
+impl Selection {
+    /// The Claude route of an authenticated body for this exact binding.
+    pub(super) fn claude(body: &MatrixDestination, binding: &str) -> Result<Self> {
+        body.validate()?;
+        anyhow::ensure!(
+            matches!(body, MatrixDestination::Body { .. }),
+            "Invalid selected portable destination"
+        );
+        Ok(Self {
+            harness: Harness::Claude,
+            body: body.clone(),
+            binding: binding.into(),
+        })
+    }
+}
+
 impl ConversationInput {
     pub(crate) fn targets_claude(&self) -> bool {
         self.private_matrix.is_some()
@@ -224,6 +240,11 @@ fn signed_predecessor(
 }
 
 impl Store {
+    /// Capture one original for the selected Claude route. Files and a visual
+    /// selection follow the attachments contract of routed Claude topics. A
+    /// voice original arrives already transcribed (a Telegram clip committed
+    /// by its own journal), so it never prepares recognition again.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_portable_turn(
         &self,
         human: i64,
@@ -232,32 +253,41 @@ impl Store {
         id: &str,
         text: &str,
         body: &MatrixDestination,
+        visual: Option<crate::visual::VisualSelection>,
+        files: Vec<crate::files::FileReference>,
+        voice: Option<ConversationVoice>,
     ) -> Result<(ConversationInput, bool)> {
         body.validate()?;
         anyhow::ensure!(
             matches!(body, MatrixDestination::Body { .. }) && text.len() <= 16384,
             "Invalid selected portable destination"
         );
+        if let Some(voice) = &voice {
+            voice.validate()?;
+            anyhow::ensure!(
+                voice.transcription.is_some()
+                    && !text.trim().is_empty()
+                    && visual.is_none()
+                    && files.is_empty(),
+                "A portable voice original carries only its committed transcript"
+            );
+        }
         self.capture_original_mode(
             human,
             entry,
             binding,
             id,
             text,
-            None,
+            voice,
             true,
             None,
+            visual,
             None,
             None,
+            files,
             None,
-            Vec::new(),
             None,
-            None,
-            Some(SelectedRoute::Portable(Selection {
-                harness: Harness::Claude,
-                body: body.clone(),
-                binding: binding.into(),
-            })),
+            Some(SelectedRoute::Portable(Selection::claude(body, binding)?)),
         )
     }
 
@@ -453,7 +483,7 @@ impl Store {
                 && current.local_turn.is_none()
                 && request.session_key == current.entry
                 && request.from_user_id == current.human
-                && request.prompt == current.text
+                && request.prompt == current.portable_prompt()
                 && admitted_on(&tx, &current, &self.instance_id)?,
             "Portable original cannot begin"
         );
