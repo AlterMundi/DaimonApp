@@ -106,6 +106,10 @@ A console turn that did not negotiate steering when it started cannot take a
 steer: its new originals stay queued with the busy status above, and nothing is
 pasted outside the turn protocol.
 
+While an original waits, the supervisor also writes a per-console marker that
+the Claude console hooks read to refuse blocking tools and end native goal
+continuations. See [Human waiting](human-waiting.md).
+
 ## Owner controls
 
 On the local owner socket: `input circuit list` shows open and resolved

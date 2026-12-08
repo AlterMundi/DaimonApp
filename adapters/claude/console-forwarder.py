@@ -105,6 +105,24 @@ def reply_text(row):
     return text if text and row.get("uuid") else None
 
 
+def recent_rows(path, limit=1024 * 1024):
+    """The transcript's last rows, for the own-goal confirmation."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            raw = stream.read()
+    except OSError:
+        return []
+    rows = []
+    for line in raw.splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            pass
+    return rows
+
+
 def split_reply(text, limit=PART_CHARS):
     """Ordered parts within the control bound, cut at a line or word when possible."""
     parts = []
@@ -181,6 +199,9 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
         text = reply_text(row) if start >= floor else None
+        if text is None and start >= floor and not active:
+            # A goal continuation the human-waiting guard ended outside a Gateway turn.
+            text = guard_notice(row)
         if text and (not active or cursor["pending"] == row["uuid"]):
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
@@ -194,6 +215,152 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
         cursor.update(offset=position, pending=None, done=0)
     save_state(cursor_file, cursor)
     return True
+
+
+OWN_GOAL = "own-goal.json"
+GUARD_PREFIX = "[human-waiting guard]"
+WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+GOAL_TYPE_RETRY_SECONDS = 20
+
+
+def guard_notice(row):
+    """A short topic line for a native goal continuation the guard ended."""
+    if not (isinstance(row, dict) and row.get("type") == "system"
+            and row.get("subtype") == "stop_hook_summary" and not row.get("isSidechain")
+            and row.get("preventedContinuation") is True and row.get("uuid")):
+        return None
+    reason = row.get("stopReason")
+    if not (isinstance(reason, str) and reason.startswith(GUARD_PREFIX)):
+        return None
+    return "Goal continuation held. " + reason[len(GUARD_PREFIX):].strip()
+
+
+class Tmux:
+    """The console's own tmux server (same naming as the console worker)."""
+
+    def __init__(self, state):
+        self.socket = Path(f"/tmp/tmux-{os.getuid()}") / f"dm-claude-console-{Path(state).name}"
+
+    def run(self, *args):
+        return subprocess.run(["/usr/bin/tmux", "-N", "-S", str(self.socket), *args],
+                              capture_output=True, text=True, timeout=10)
+
+    def screen(self):
+        out = self.run("capture-pane", "-p", "-t", "main")
+        return out.stdout if out.returncode == 0 else None
+
+    def type(self, text):
+        for start in range(0, len(text), 40):
+            self.run("send-keys", "-l", "-t", "main", "--", text[start:start + 40])
+            time.sleep(.07)
+        self.run("send-keys", "-t", "main", "Enter")
+
+
+def idle_with_empty_composer(screen):
+    """Claude is not working and its composer holds no draft."""
+    if not screen or any(marker in screen.lower() for marker in WORKING_MARKERS):
+        return False
+    if "❯" not in screen:
+        return False
+    draft = screen.rsplit("❯", 1)[-1].split("\n", 1)[0]
+    return not draft.strip()
+
+
+def goal_command(hold):
+    if hold.get("action") in ("clear", "complete"):
+        return "/goal clear"
+    condition = hold.get("newCondition")
+    if hold.get("action") == "set" and isinstance(condition, str) and condition.strip():
+        return "/goal " + " ".join(part.strip() for part in condition.splitlines() if part.strip())
+    return None
+
+
+def goal_applied(hold, rows):
+    """Whether the native goal_status sentinel confirms the typed command."""
+    for row in rows:
+        status = row.get("attachment") if isinstance(row, dict) else None
+        if (row.get("type") != "attachment" or row.get("isSidechain") or not isinstance(status, dict)
+                or status.get("type") != "goal_status" or status.get("sentinel") is not True):
+            continue
+        if hold["action"] in ("clear", "complete") and status.get("met") is True:
+            return True
+        if (hold["action"] == "set" and status.get("met") is False
+                and status.get("condition") == goal_command(hold)[len("/goal "):]):
+            return True
+    return False
+
+
+def announce_text(hold):
+    action = hold.get("action")
+    return {"pause": "Paused its own goal; continuations are held.",
+            "resume": "Resumed its own goal.",
+            "clear": "Cleared its own goal.",
+            "complete": "Marked its own goal complete and cleared it.",
+            "set": f"Set its own goal: {hold.get('newCondition', '')}"[:PART_CHARS]}.get(action)
+
+
+def own_goal_step(state, rows, chat, thread, gateway, config, send=post, console=None, lock=None):
+    """Announce the session's own goal change and apply clear or set natively.
+
+    Typing happens only outside Gateway turns, with the console idle, its
+    composer empty and the writer lease free (never waited for), and is
+    confirmed by the native goal sentinel. Gateway applies and announces a
+    change that a Gateway turn also took (via "gateway")."""
+    path = Path(state) / OWN_GOAL
+    try:
+        hold = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(hold, dict) or not isinstance(hold.get("operation"), str):
+        return
+    changed = False
+    if hold.get("via") != "gateway" and not hold.get("announced"):
+        text = announce_text(hold)
+        source = str(uuid.uuid5(uuid.NAMESPACE_URL, "own-goal/" + hold["operation"]))
+        if text and send(gateway, config, chat, thread, source, text):
+            hold["announced"] = changed = True
+    if hold.get("action") == "resume" and (hold.get("announced") or hold.get("via") == "gateway"):
+        path.unlink(missing_ok=True)
+        return
+    command = goal_command(hold) if hold.get("via") != "gateway" else None
+    if command and hold.get("typedAt") and goal_applied(hold, rows):
+        path.unlink(missing_ok=True)
+        return
+    due = not hold.get("typedAt") or time.time() - hold["typedAt"] >= GOAL_TYPE_RETRY_SECONDS
+    if command and due and not (Path(state) / "turn-active").exists():
+        console = console or Tmux(state)
+        if idle_with_empty_composer(console.screen()):
+            with (lock or writer_lease)(state) as held:
+                if held:
+                    console.type(command)
+                    hold["typedAt"] = int(time.time())
+                    changed = True
+    if changed:
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(hold))
+        os.replace(temporary, path)
+
+
+class writer_lease:
+    """The console's writer lease, taken only when free (never waited for)."""
+
+    def __init__(self, state):
+        self.path = Path(state) / "writer.lock"
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        return False
 
 
 def main(state, chat, thread, gateway, config, pool_file=None):
@@ -210,6 +377,10 @@ def main(state, chat, thread, gateway, config, pool_file=None):
         if not path or not path.exists():
             continue
         delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path)
+        try:
+            own_goal_step(state, recent_rows(path), chat, thread, gateway, config)
+        except Exception:  # noqa: BLE001 - the own-goal step never stops forwarding
+            pass
         delay = FIRST_RETRY_SECONDS if delivered else min(delay * 2, MAX_RETRY_SECONDS)
 
 
