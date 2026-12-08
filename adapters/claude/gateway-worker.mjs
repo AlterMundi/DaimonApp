@@ -497,10 +497,13 @@ function topicProfile(profile, topicId) {
   } : profile;
 }
 
-// Claude Code resolves every subagent model (Agent tool argument, agent
-// definition or inherited) through CLAUDE_CODE_SUBAGENT_MODEL first.
+// CLAUDE_CODE_SUBAGENT_MODEL alone is only the default; with
+// CLAUDE_CODE_SUBAGENT_MODEL_FORCE Claude Code ignores the Agent tool's model
+// argument, "inherit" and agent definitions, so every subagent uses it.
 function applySubagentModel(env, profile) {
-  if (profile.subagentModel) env.CLAUDE_CODE_SUBAGENT_MODEL = profile.subagentModel;
+  if (!profile.subagentModel) return env;
+  env.CLAUDE_CODE_SUBAGENT_MODEL = profile.subagentModel;
+  env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE = '1';
   return env;
 }
 

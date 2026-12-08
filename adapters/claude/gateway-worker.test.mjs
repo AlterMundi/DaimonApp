@@ -154,6 +154,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                   assert.equal(options.effort, 'high');
                   // The topic's subagents run on its cheaper model, never Fable.
                   assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL, 'sonnet');
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, '1');
                   assert.equal(options.resume, undefined);
                 }
                 const relocatedWorkspace = text === 'Synthetic relocated workspace.';
@@ -172,6 +173,7 @@ console.log(JSON.stringify(key === ${JSON.stringify(fixtureKey)}
                   assert.equal(options.model, 'fixture-model');
                   assert.notEqual(options.effort, 'high');
                   assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL, undefined);
+                  assert.equal(options.env.CLAUDE_CODE_SUBAGENT_MODEL_FORCE, undefined);
                 }
                 const objectSchemas = text === 'Synthetic paired Tribe chat tools.';
                 const withMessaging = objectSchemas || text === 'Synthetic paired chat tools.';

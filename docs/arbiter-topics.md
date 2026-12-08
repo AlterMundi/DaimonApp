@@ -54,8 +54,9 @@ An arbiter may use native subagents, on a cheaper model than its own:
 
 - **Claude**: the topic's `topicModels` entry in the Claude owner profile takes
   `subagentModel` (for example `"sonnet"` or `"haiku"`). The worker sets
-  `CLAUDE_CODE_SUBAGENT_MODEL`, which Claude Code applies to every subagent
-  before the Agent tool's own `model` argument or an agent definition. A
+  `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`, so
+  Claude Code uses that model for every subagent and ignores the Agent tool's
+  own `model` argument, `inherit` and agent definitions. A
   `subagentModel` naming Fable is refused at profile validation, so a Fable
   topic never fans out to Fable.
 - **Codex**: the topic's `codex.session_profiles` profile file may carry
