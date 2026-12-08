@@ -77,11 +77,25 @@ fn origin(
 /// room again. True when nothing is left waiting for this pass.
 pub(super) async fn run(app: &App) -> Result<bool> {
     let cfg = routing::profile(&app.shared)?;
-    if cfg.general_harness() != Harness::Codex || app.shared.shutdown.is_cancelled() {
+    if app.shared.shutdown.is_cancelled() {
         return Ok(true);
     }
     let entry = cfg.entry();
     let store = &app.shared.store;
+    // Continuations the retired provider fallback queued on Claude and that
+    // are still known unsent: a Claude-served general delivers them there
+    // (at most three requeues); a Codex-served general continues them on its
+    // own Codex thread instead. An uncertain one is never resent.
+    if cfg.general_claude(entry).is_some() {
+        for refusal in store.general_quota_refusal_on_claude(entry, cfg.human_id)? {
+            super::general::deliver_quota(app, &refusal, entry).await?;
+        }
+        return Ok(true);
+    }
+    if cfg.general_harness() != Harness::Codex {
+        return Ok(true);
+    }
+    store.general_quota_refusal_reopen_on_codex(entry, cfg.human_id)?;
     let Some(refusal) = store.general_quota_refusal_due(entry, cfg.human_id)? else {
         return Ok(true);
     };

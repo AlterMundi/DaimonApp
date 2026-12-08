@@ -2983,6 +2983,15 @@ fn codex_switch_context(
     conversation: Option<&str>,
     routed: Option<&str>,
 ) -> Result<Option<String>> {
+    // The return seed of a retired provider fallback rides with the first
+    // Codex turn that completes (docs/provider-quota.md).
+    let fallback = if update.is_some() || conversation.is_some() || routed.is_some() {
+        shared
+            .store
+            .provider_fallback_codex_seed(session.id, local)?
+    } else {
+        None
+    };
     let Some((prior, exchange)) = shared.store.codex_claude_predecessor(
         local,
         session,
@@ -2992,7 +3001,7 @@ fn codex_switch_context(
         routed,
     )?
     else {
-        return Ok(None);
+        return Ok(fallback.map(|seed| serde_json::json!({"providerFallback": seed}).to_string()));
     };
     let verified = match super::routing::profile(shared) {
         Ok(cfg) if cfg.human_id == human => shared
@@ -3009,13 +3018,16 @@ fn codex_switch_context(
             .topic_folder_claim(session.key, human)?
             .and_then(|(folder, claim)| super::creation::topic_project_checkpoint(&folder, &claim))
     };
-    if exchange.is_none() && checkpoint.is_none() {
+    if exchange.is_none() && checkpoint.is_none() && fallback.is_none() {
         return Ok(None);
     }
-    let context = serde_json::json!({
+    let mut context = serde_json::json!({
         "previousHarness": "claude", "previousTurn": prior,
         "ownedExchanges": exchange, "projectCheckpoint": checkpoint,
     });
+    if let Some(seed) = fallback {
+        context["providerFallback"] = seed;
+    }
     Ok(Some(serde_json::to_string(&context)?))
 }
 

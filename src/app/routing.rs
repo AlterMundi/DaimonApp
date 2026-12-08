@@ -885,11 +885,16 @@ pub(super) fn notice_provider_exhausted(
     harness: crate::execution::Harness,
     resets_at: Option<i64>,
 ) {
+    // Without a named reset, one notice per hour at most: an unknown reset
+    // never silences later exhaustions of the same topic for good.
+    let window = resets_at.map_or_else(
+        || format!("unknown-{}", Utc::now().timestamp() / 3600),
+        |reset| reset.to_string(),
+    );
     let key = format!(
-        "provider_quota_notice:{}:{}:exhausted:{}",
+        "provider_quota_notice:{}:{}:exhausted:{window}",
         harness.name(),
         input.target_session,
-        resets_at.unwrap_or_default()
     );
     if !shared
         .store
@@ -898,11 +903,19 @@ pub(super) fn notice_provider_exhausted(
     {
         return;
     }
-    let text = super::provider_quota::quota_wait_text(
+    // A Claude original stays retained and is delivered to Claude by the
+    // ordinary schedule once an account has room (live, or as late context
+    // after a long wait); it is not continued at a promised instant.
+    let follow = if harness == crate::execution::Harness::Claude {
+        "queued"
+    } else {
+        "saved"
+    };
+    let text = super::provider_quota::quota_wait_text_with(
         shared.config.telegram.human_request_language,
         harness,
         resets_at,
-        harness == crate::execution::Harness::Claude,
+        follow,
     );
     notice(shared, input.origin.clone(), text);
 }
@@ -2161,14 +2174,14 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
-    let configured = cfg
+    let route = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));
     let selected = i
         .target_execution
         .as_ref()
         .and_then(|binding| binding.body.as_ref().map(|body| (binding.harness, body)));
-    if configured != selected
+    if route != selected
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
         || !shared
             .store

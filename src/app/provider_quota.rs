@@ -81,6 +81,22 @@ pub(crate) fn quota_wait_text(
     resets_at: Option<i64>,
     resumes: bool,
 ) -> String {
+    let follow = if resumes && resets_at.is_some() {
+        "resume"
+    } else {
+        "saved"
+    };
+    quota_wait_text_with(language, harness, resets_at, follow)
+}
+
+/// The same notice with an explicit follow-up line from the lexicon
+/// (`resume`, `queued` or `saved`).
+pub(crate) fn quota_wait_text_with(
+    language: crate::config::HumanRequestLanguage,
+    harness: Harness,
+    resets_at: Option<i64>,
+    follow: &str,
+) -> String {
     let lexicon: serde_json::Value =
         serde_json::from_str(LEXICON).expect("the alert lexicon is valid JSON");
     let section = &lexicon["provider_quota_wait"];
@@ -100,12 +116,10 @@ pub(crate) fn quota_wait_text(
         None => words["unknown"].as_str(),
     }
     .unwrap_or_default();
-    let follow = if resumes && reset.is_some() {
-        words["resume"].as_str()
-    } else {
-        words["saved"].as_str()
-    }
-    .unwrap_or_default();
+    let follow = words[follow]
+        .as_str()
+        .unwrap_or_default()
+        .replace("{provider}", display_name(harness));
     format!(
         "{} {}",
         template

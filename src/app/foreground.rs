@@ -3,7 +3,8 @@ mod general_delivery;
 #[cfg(target_os = "linux")]
 mod resident;
 pub(in crate::app) use general_delivery::{
-    GeneralSource, attributed_packet, general_topic, run_general_delivery, tribu_packet,
+    GeneralSource, attributed_packet, general_topic, quota_packet, run_general_delivery,
+    tribu_packet,
 };
 
 use super::AppShared;

@@ -244,7 +244,7 @@ timeout_seconds=5
         claude_plan.write_text(json.dumps({first: [f"claude_account_limited:{RESET}", "ok"]}))
         journey.admit(first, topic=7)
         wait(lambda: waiting(7, "Claude"))
-        assert "lo retomo automáticamente" in waiting(7, "Claude")[0], waiting(7, "Claude")
+        assert "le llega a Claude" in waiting(7, "Claude")[0], waiting(7, "Claude")
         assert not codex(first), "Codex never receives a Claude topic's original"
         wait(lambda: journey.has("Reply to: " + first, 7), seconds=RESET + 60)
         assert not codex(first) and len(waiting(7, "Claude")) == 1, "the human hears once"
@@ -276,7 +276,12 @@ timeout_seconds=5
         journey.admit(muse, topic=9)
         wait(lambda: waiting(9, "Muse"))
         assert "escribime de nuevo" in waiting(9, "Muse")[0], waiting(9, "Muse")
-        time.sleep(12)
+        # Past the reset: the saved original is not redelivered by itself (the
+        # notice asks the human to write again, so a resend is not a duplicate).
+        time.sleep(RESET + 20)
+        assert [e["step"] for e in entries(muse_log, muse)] == [f"provider_quota_exhausted:{RESET}"], \
+            entries(muse_log, muse)
+        assert not journey.has("Reply to: " + muse, 9)
         assert not entries(claude_log, muse) and not codex(muse), "no other provider is called"
         assert len(waiting(9, "Muse")) == 1 and fallbacks() == 0
         print("PASS Muse limited: no other provider answered; the human heard once")
