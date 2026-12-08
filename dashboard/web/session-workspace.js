@@ -65,7 +65,13 @@
     viewBar.append(heading,technicalButton);view.append(viewBar,historyStatus,retryHistory,entries);
     let historyScrollTop=0,touchStart;
     function pageAtEdge(direction){
-      if(!view.hidden&&streamTopic&&streamTopic===expanded?.id){streamPage(direction);return;}
+      // The topic view keeps a bounded window of its stream; move it only
+      // when the reader reaches that window's edge, never on every scroll.
+      if(!view.hidden&&streamTopic&&streamTopic===expanded?.id){
+        const margin=Math.max(24,entries.clientHeight/2);
+        if(direction==='before'?entries.scrollTop<=margin:entries.scrollHeight-entries.clientHeight-entries.scrollTop<=margin)streamPage(direction);
+        return;
+      }
       if(view.hidden||!retryHistory.hidden||!activeHistory)return;
       if(direction==='before'&&activeHistory.hasEarlier&&entries.scrollTop<=24)void history('before');
       if(direction==='after'&&activeHistory.moreAfter&&entries.scrollHeight-entries.clientHeight-entries.scrollTop<=24)void history('after');
@@ -623,8 +629,13 @@
       if(start<0||end-start<STREAM_WINDOW)start=Math.max(0,end-STREAM_WINDOW);
       const shown=items.slice(start,end);
       streamFrom=shown[0]?.id;
-      const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop,first=entries.children[0];
+      const previousHeight=entries.scrollHeight,previousTop=entries.scrollTop;
       const nearEnd=previousHeight-previousTop-entries.clientHeight<80;
+      // Anchor on the first message in view, so adding or trimming messages
+      // above or below it leaves what the reader sees where it was.
+      const viewportTop=entries.getBoundingClientRect?.().top;
+      const anchor=viewportTop===undefined?undefined:[...entries.children].find(box=>box.getBoundingClientRect?.().bottom>viewportTop);
+      const anchorTop=anchor?.getBoundingClientRect().top;
       const keep=new Set();
       const present=new Map([...entries.children].map(box=>[box.dataset.event,box]));
       shown.forEach((item,at)=>{
@@ -641,8 +652,8 @@
       historyStatus.textContent=shown.length?'':stream.hasEarlier?'Reading earlier messages…':'No messages yet.';
       retryHistory.hidden=true;
       if(opening)openAtLatest();
-      else if(first&&first.parentNode===entries&&entries.children[0]!==first)entries.scrollTop=previousTop+entries.scrollHeight-previousHeight;
       else if(nearEnd&&streamTo===undefined)entries.scrollTop=entries.scrollHeight;
+      else if(anchor&&anchor.parentNode===entries)entries.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
       historyScrollTop=entries.scrollTop;
       onReady(true);
     }
