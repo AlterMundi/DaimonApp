@@ -3912,7 +3912,14 @@ pub(super) async fn run_routed_portable(
         {
             return Ok(json!({"phase":"not_submitted","reason":"topic_native_session_unavailable"}));
         }
+        // A worker that never resumes (no ACP topic store and not a bounded ACP
+        // harness, for example the release's stateless deploy canary worker on
+        // a storeless Goose slot) starts every turn fresh by design: its
+        // earlier native session is not continuity this turn could lose.
+        // Fencing it left the canary topic unavailable after its first turn.
+        let resumable = acp_workspace.is_some() || bounded_acp;
         if engine != ForegroundEngine::Claude
+            && resumable
             && let Some(previous) = predecessor.as_deref()
             && acp_resume.as_deref().or(bounded_acp_resume.as_deref()) != Some(previous)
         {
