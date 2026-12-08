@@ -30,7 +30,6 @@ let snapshot,
   controlIntent;
 let conversationMode = false;
 const acknowledgmentRequests = new Map();
-let resolvedHistoryExpanded = false;
 let alertTrailOpened = false;
 let conversationAlertsRead, conversationAlertsAgain=false, conversationAlertsDenied=false, conversationAlertsGeneration=0, lastConversationAlerts;
 const statuses = {
@@ -402,7 +401,7 @@ function alerts(data) {
   }
   section.hidden = false;
   const open = (data.incidents || []).filter((i) => i.projection.processing_state === "open").length;
-  const unacknowledged = [...(data.incidents || []), ...(data.resolved_incidents || [])]
+  const unacknowledged = (data.incidents || [])
     .filter((i) => i.projection.processing_state === "open" && !i.acknowledgments.length).length;
   section.dataset.attention = String(unacknowledged > 0);
   if (!conversationMode && !alertTrailOpened && unacknowledged > 0) { section.open = true; alertTrailOpened = true; }
@@ -425,15 +424,8 @@ function alerts(data) {
     $("#alerts-state").textContent += " " + explanations[data.error];
   const target = $("#incidents"); target.replaceChildren();
   target.append(el("h3", `Open incidents · ${open}`, "incident-group-title"));
-  const resolvedItems = [...(data.incidents || []), ...(data.resolved_incidents || [])]
-    .filter((i) => i.projection.processing_state === "resolved");
-  const history = el("details", undefined, "incident-history");
-  history.open = resolvedHistoryExpanded;
-  history.addEventListener("toggle", () => { resolvedHistoryExpanded = history.open; });
-  const unseenHistory = resolvedItems.filter((i) => !i.acknowledgments.length).length;
-  history.append(el("summary", `Resolved history · ${resolvedItems.length}`
-    + (unseenHistory ? ` · ${unseenHistory} unacknowledged` : "")));
-  for (const incident of [...(data.incidents || []), ...(data.resolved_incidents || [])]) {
+  // Resolved incidents leave the human's view entirely; their record stays in the service.
+  for (const incident of (data.incidents || []).filter((i) => i.projection.processing_state === "open")) {
     const p = incident.projection;
     const resolved = p.processing_state === "resolved";
     const acknowledged = incident.acknowledgments.length > 0;
@@ -483,7 +475,7 @@ function alerts(data) {
           // Reflect confirmed acceptance immediately; polling supplies durable state.
           const accepted = (items) => (items || []).map((i) => i === incident
             ? {...i, acknowledgments:[acknowledgment]} : i);
-          alerts({...data, incidents:accepted(data.incidents), resolved_incidents:accepted(data.resolved_incidents)});
+          alerts({...data, incidents:accepted(data.incidents)});
         } catch (e) {
           if (conversationMode || modeGeneration !== conversationAlertsGeneration) return;
           $("#alerts-state").textContent = e.message; button.disabled = false;
@@ -491,12 +483,10 @@ function alerts(data) {
       });
       item.append(button);
     }
-    (resolved ? history : target).append(item);
+    target.append(item);
   }
   if (!data.incidents?.length && data.state === "available") target.append(el("p", "No open incidents reported in this receiving scope."));
   if (data.truncated) target.append(el("p", "Partial view: more incidents exist in this receiving scope.", "note"));
-  if (data.history_truncated) history.append(el("p", "Resolved history is partial; open incidents are listed separately.", "note"));
-  if (resolvedItems.length || data.history_truncated) target.append(history);
   const uncertain = (data.local_deliveries || []).filter((d) =>
     ["uncertain", "failed"].includes(d.outcome) || d.state === "claim_unconfirmed").length;
   if (uncertain) target.append(el("p", `${uncertain} recent delivery attempt(s) failed or unconfirmed. No automatic resend.`, "note"));

@@ -488,24 +488,18 @@ class Receiver:
         """send, wait, or a withholding reason; the human only hears what concerns them."""
         value = delivery['projection']
         if value['processing_state'] == 'resolved':
-            # A resolution note only follows an open notice the human may have seen.
-            # An interrupted withhold stays uncertain in the service; its local intent says it was never sent.
-            with self.database() as db:
-                withheld = {row[0] for row in db.execute('SELECT delivery_id FROM withheld')}
-            shown = any(d['adapter_id'] == self.adapter and d['delivery_id'] != delivery['delivery_id']
-                        and d['projection']['processing_state'] == 'open'
-                        and (d['state'] == 'delivered'
-                             or d['state'] == 'uncertain' and d['delivery_id'] not in withheld)
-                        for d in self.incident_of(value)['deliveries'])
-            return 'send' if shown else 'open_notice_not_shown'
+            # A resolved incident simply leaves the human's view: no resolution note is
+            # ever sent. The resolution reason stays in the service record and the daimon report.
+            return 'resolution_silent'
         key = (value['producer_id'], value['incident_id'])
         current = open_keys.get(key)
         if current is None:
             # Not in the open view (resolved or beyond a truncated view): confirm before deciding.
             current = self.incident_of(value)['projection']
-            if (current['processing_state'] == 'resolved'
-                    and current['updated_at'] - delivery['created_at'] < self.grace):
-                return 'resolved_within_grace'
+            if current['processing_state'] == 'resolved':
+                # Already resolved before this receiver could tell it: nothing left to show.
+                return ('resolved_within_grace' if current['updated_at'] - delivery['created_at'] < self.grace
+                        else 'already_resolved')
         # The current severity decides, so a later escalation still reaches the human.
         waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < self.grace
         if waiting:

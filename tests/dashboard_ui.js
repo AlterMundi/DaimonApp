@@ -326,11 +326,6 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(dates.children[1].datetime,new Date(dated.projection.source_at*1000).toISOString());
   assert.equal(dates.children[2].textContent," · Updated: ");
   assert.equal(dates.children[3].datetime,new Date(dated.projection.updated_at*1000).toISOString());
-  vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[],resolved_incidents:[{...dated,
-    projection:{...dated.projection,processing_state:"resolved"}}]})+')',independent.context);
-  const datedHistory = independent.nodes.get("#incidents").children.find(n=>n.className==="incident-history");
-  assert.equal(datedHistory.open,false);
-  assert.equal(datedHistory.children[1].children[5].children[2].textContent," · Updated: ");
   // Current and legacy memory producers identify DMK without hiding exact provenance.
   for (const producer of ["hmk-compaii", "dmk-oliva", "other-reporter"]) {
     const attributed = {...incident, projection:{...incident.projection,producer_id:producer,
@@ -354,22 +349,18 @@ const hung = (options) => new Promise((resolve, reject) => {
   await activeArticle().children.at(-1).handlers.click();
   assert.equal(JSON.parse(independent.requests.filter((r) => r.route === "api/alerts/acknowledge").at(-1).options.body).request_id,original);
   assert.equal(independent.requests.some((r) => r.route === "api/stop" || r.route === "api/resume"),false);
-  // Resolved history retains acknowledgment state without active attention.
+  // A resolved incident disappears from the human's view: no history, badge, note or attention.
   const resolved = {...incident, projection:{...incident.projection,processing_state:"resolved"}};
-  vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[],resolved_incidents:[resolved]})+')',independent.context);
-  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
-  assert.match(independent.nodes.get("#operations-summary").textContent,/0 open/);
-  assert.doesNotMatch(independent.nodes.get("#operations-summary").textContent,/⚠|unacknowledged/);
-  const history = independent.nodes.get("#incidents").children.find((n) => n.className === "incident-history");
-  assert.equal(history.open,false);
-  assert.equal(history.children[1].dataset.processingState,"resolved");
-  assert.equal(history.children[1].dataset.acknowledgment,"unacknowledged");
-  assert.match(history.children[0].textContent,/1 unacknowledged/);
-  history.open=true;history.handlers.toggle();
-  resolved.acknowledgments=[{request_id:"ack-confirmed"}];
-  vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[],resolved_incidents:[resolved]})+')',independent.context);
-  assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
-  assert.equal(independent.nodes.get("#incidents").children.find((n) => n.className === "incident-history").open,true);
+  for (const shape of [{incidents:[],resolved_incidents:[resolved]},{incidents:[resolved],resolved_incidents:[resolved]}]) {
+    vm.runInContext('alerts('+JSON.stringify({...operations,...shape})+')',independent.context);
+    assert.equal(independent.nodes.get("#operations").dataset.attention,"false");
+    assert.match(independent.nodes.get("#operations-summary").textContent,/0 open/);
+    assert.doesNotMatch(independent.nodes.get("#operations-summary").textContent,/⚠|unacknowledged/);
+    const shown = independent.nodes.get("#incidents").children;
+    assert.equal(shown.some((n) => n.className === "incident-history"),false);
+    assert.equal(shown.some((n) => n.dataset?.processingState === "resolved"),false);
+    assert.doesNotMatch(shown.map((n) => n.textContent || "").join(" "),/Resolved/);
+  }
   // Acknowledgment changes attention; it never moves an open failure into history.
   const acknowledgedOpen = {...incident,acknowledgments:[{request_id:"ack-confirmed"}]};
   vm.runInContext('alerts('+JSON.stringify({...operations,incidents:[acknowledgedOpen],resolved_incidents:[resolved]})+')',independent.context);

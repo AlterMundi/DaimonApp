@@ -198,8 +198,12 @@ class Receiving(unittest.TestCase):
         with self.assertRaises(AlertsUnavailable): self.receiver.acknowledge('fixture', 'foreign', 'no')
         self.publish(dict(self.projection, revision=2, processing_state='resolved'))
         self.receiver.tick()
-        self.assertEqual(len(self.sender.calls), 2)
-        self.assertEqual(self.sender.calls[-1]['processing_state'], 'resolved')
+        # A resolution leaves the human's view silently: no resolution notice is sent.
+        self.assertEqual(len(self.sender.calls), 1)
+        resolution = [d for d in self.incident()['deliveries'] if d['projection']['processing_state'] == 'resolved']
+        self.assertEqual([d['state'] for d in resolution], ['failed'])
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertEqual(local[resolution[0]['delivery_id']]['withheld_reason'], 'resolution_silent')
         self.assertEqual(self.receiver.snapshot()['incidents'], [])
         self.assertEqual(self.receiver.snapshot()['resolved_incidents'][0]['projection']['processing_state'], 'resolved')
 
@@ -508,12 +512,12 @@ class Receiving(unittest.TestCase):
         local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
         self.assertEqual({local[d['delivery_id']]['outcome'] for d in deliveries}, {'withheld'})
         self.assertEqual({local[d['delivery_id']]['withheld_reason'] for d in deliveries},
-                         {'open_notice_not_shown', 'resolved_within_grace'})
+                         {'resolution_silent', 'resolved_within_grace'})
         # A restart cannot turn a withheld notice into a late send.
         self.make_receiver().tick()
         self.assertEqual([p['incident_id'] for p in self.sender.calls], [])
 
-    def test_persistent_critical_incident_is_told_once_and_its_resolution_follows(self):
+    def test_persistent_critical_incident_is_told_once_and_its_resolution_is_silent(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
         self.publish(self.attention_incident('attention-2'))
@@ -526,9 +530,9 @@ class Receiving(unittest.TestCase):
         self.publish(self.attention_incident('attention-2', revision=2, processing_state='resolved'))
         self.receiver.tick()
         sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-2']
-        self.assertEqual(sent, ['open', 'resolved'])
+        self.assertEqual(sent, ['open'])
 
-    def test_escalation_within_grace_and_unnoticed_long_outage_reach_the_human(self):
+    def test_escalation_within_grace_reaches_the_human_and_resolved_outage_stays_silent(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
         self.publish(self.attention_incident('attention-4', severity='warning'))
@@ -537,14 +541,17 @@ class Receiving(unittest.TestCase):
         self.receiver.grace = 0
         self.receiver.tick()
         self.assertIn('attention-4', [p['incident_id'] for p in self.sender.calls])
-        # Resolved before this receiver saw it, but it lasted longer than the grace period.
+        # Resolved before this receiver saw it, even after a long outage: nothing reaches the human.
         self.receiver.grace = 180
         self.publish(self.attention_incident('attention-5'))
         self.publish(self.attention_incident('attention-5', revision=2, processing_state='resolved'))
         self.receiver.grace = -1  # Its duration exceeds the grace period.
         self.receiver.tick()
         sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-5']
-        self.assertEqual(sent, ['open', 'resolved'])
+        self.assertEqual(sent, [])
+        local = {d['outcome'] for d in self.receiver.snapshot()['local_deliveries']
+                 if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
+        self.assertEqual(local, {'withheld'})
 
     def test_interrupted_withhold_never_releases_a_resolution_note(self):
         self.config['alerts']['human_grace_seconds'] = 180
