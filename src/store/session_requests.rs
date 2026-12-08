@@ -1225,6 +1225,7 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn interaction_session_request_scoped(
         &self,
         caller: SessionKey,
@@ -1242,6 +1243,45 @@ impl Store {
         hold: Option<HoldSpec>,
         claude_goal: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
+        self.interaction_session_request_gated(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            portable_local,
+            config,
+            report_to_topic,
+            hold,
+            claude_goal,
+            None,
+        )
+    }
+
+    /// The same admission with the plan reference gate of a fresh request.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_session_request_gated(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: Option<&crate::interaction::InteractionConfig>,
+        report_to_topic: Option<bool>,
+        hold: Option<HoldSpec>,
+        claude_goal: bool,
+        plan: Option<&super::PlanGate>,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
         self.session_request_admission(
             caller,
             human,
@@ -1258,6 +1298,7 @@ impl Store {
             hold,
             claude_goal,
             None,
+            plan,
         )
     }
 
@@ -1302,6 +1343,7 @@ impl Store {
             hold,
             false,
             Some(arbiter),
+            None,
         )
     }
 
@@ -1323,6 +1365,7 @@ impl Store {
         hold: Option<HoldSpec>,
         claude_goal: bool,
         arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
+        plan: Option<&super::PlanGate>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         // Consult-only arbiter topics: refuse before any durable effect.
         let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
@@ -1592,6 +1635,12 @@ impl Store {
             return Err(anyhow!(
                 "Unattributed local source cannot become a session request"
             ));
+        }
+        // A fresh admission cites the plan reference of its human original
+        // (inherited when already recorded). Exact retries returned above.
+        if let Some(gate) = plan {
+            let original = super::plan_refs::instruction_original_on(&tx, human, parent)?;
+            super::plan_refs::require_on(&tx, human, &original, gate, Some(client))?;
         }
         save_epoch(&tx, &mut i, epoch)?;
         // An arbiter consultation is charged to now or, over quota, held by
@@ -6380,5 +6429,94 @@ mod tests {
             .query_row("SELECT count(*) FROM turns", [], |r| r.get(0))
             .unwrap();
         assert_eq!(turns, 2);
+    }
+
+    /// The plan reference gate in the admission path: a fresh request needs
+    /// a reference once per human original, later requests and attributed
+    /// handoffs inherit it, the first one is never replaced, and an exact
+    /// retry of an admitted request is never refused.
+    #[test]
+    fn plan_reference_gate_records_once_inherits_and_spares_retries() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, target, parent, profile) = paired_codex_handoff_fixture(&store);
+        let gate = |supplied: Option<&str>| super::super::PlanGate {
+            operation: "session_request",
+            supplied: supplied.map(str::to_owned),
+        };
+        let request = |id: &str, plan: Option<&super::super::PlanGate>| {
+            store.interaction_session_request_gated(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                id,
+                target.key,
+                "Please review the plan",
+                &Default::default(),
+                None,
+                Some(&profile),
+                Some(false),
+                None,
+                false,
+                plan,
+            )
+        };
+        let original = store.plan_ref_original(100, &parent.id).unwrap();
+        assert!(original.starts_with("conversation:"), "{original}");
+        // Admitted before the gate existed; its exact retry is never refused.
+        assert!(request("before", None).unwrap().2);
+        assert!(!request("before", Some(&gate(None))).unwrap().2);
+        assert!(store.plan_ref_recorded(100, &original).unwrap().is_none());
+        // A fresh request without a reference is refused with its fix, and
+        // nothing is retained.
+        let count = || -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM interaction_session_requests",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let (notices, requests) = (handoff_notices(&store).len(), count());
+        let refused = request("fresh", Some(&gate(None))).unwrap_err();
+        assert!(refused.is::<super::super::PlanRefRefused>());
+        assert_eq!(refused.to_string(), super::super::PLAN_REF_REQUIRED);
+        assert_eq!(handoff_notices(&store).len(), notices);
+        assert_eq!(count(), requests);
+        // Cited once, then inherited; a later different reference never
+        // replaces the first.
+        let (_, child, fresh) = request("fresh", Some(&gate(Some("cg-1a2b3c4d")))).unwrap();
+        assert!(fresh);
+        assert!(request("inherits", Some(&gate(None))).unwrap().2);
+        assert!(
+            request("other", Some(&gate(Some("cg-ffffffff"))))
+                .unwrap()
+                .2
+        );
+        assert_eq!(
+            store.plan_ref_recorded(100, &original).unwrap().as_deref(),
+            Some("cg-1a2b3c4d")
+        );
+        let history = store.plan_ref_history(100, &original).unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert_eq!(history[0]["request_id"], "fresh");
+        // The attributed handoff answers the same human original.
+        assert_eq!(store.plan_ref_original(100, &child.id).unwrap(), original);
+        // The table is append-only.
+        let conn = store.conn.lock().unwrap();
+        assert!(
+            conn.execute("DELETE FROM interaction_plan_refs", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("UPDATE interaction_plan_refs SET plan_ref='x'", [])
+                .is_err()
+        );
     }
 }

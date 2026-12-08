@@ -106,9 +106,14 @@ pub(crate) use routed_portable::{
 pub(crate) use routed_portable::{ConsoleTerminalReceipt, ConsoleUnansweredReceipt};
 #[cfg(target_os = "linux")]
 pub(crate) use routed_portable::{ResidentControllerClaim, ResidentRecovery};
+mod plan_refs;
 mod routing;
 mod session_requests;
 mod team_board;
+pub(crate) use plan_refs::{
+    PLAN_REF_REQUIRED, PlanGate, PlanRefRefused, reference_key as plan_original_key,
+    source_key as plan_source_key,
+};
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
     MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
@@ -467,6 +472,7 @@ impl Store {
         store.init_routing()?;
         store.init_session_requests()?;
         store.init_team_board()?;
+        store.init_plan_refs()?;
         store.init_workflows()?;
         store.init_workflow_returns()?;
         store.init_delivery_audiences()?;

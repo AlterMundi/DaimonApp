@@ -306,6 +306,23 @@ pub struct InteractionConfig {
     /// shows "Daimon", the dashboard's default.
     #[serde(default)]
     pub daimon_name: Option<String>,
+    /// Optional distributed work record for the plan reference gate. Absent
+    /// leaves work dispatch ungated, as before.
+    #[serde(default)]
+    pub work_record: Option<WorkRecordConfig>,
+}
+
+/// The project's work record and the command that reads and writes it
+/// (`work_record.py`), run locally with `--root`; no network is used.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkRecordConfig {
+    pub root: std::path::PathBuf,
+    /// Program and leading arguments, e.g. ["python3", "/path/work_record.py"].
+    pub command: Vec<String>,
+    /// Bounded wait for one record call; default 10 seconds.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
@@ -2015,6 +2032,7 @@ mod tests {
             arbiter_topics: vec![],
             general_harness: None,
             daimon_name: None,
+            work_record: None,
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,

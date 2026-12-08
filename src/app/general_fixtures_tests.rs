@@ -1146,3 +1146,70 @@ async fn claude_general_reviews_its_heartbeat_batch() {
     );
     assert_eq!(body(&replies[0])["reviewed"], true, "{replies:#?}");
 }
+
+/// The plan reference gate on a Claude general's controller calls: reads and
+/// capabilities pass, a goal set without a reference is refused with its
+/// fix, and a cited reference is recorded against the human original.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_goal_set_needs_a_plan_reference_once() {
+    let mut fixture = Fixture::new(false, false).with_work_topic();
+    let record = fixture.state.join("record");
+    std::fs::create_dir_all(&record).unwrap();
+    let tool = fixture.state.join("work_record.py");
+    std::fs::write(
+        &tool,
+        "import json, sys\nitem = sys.argv[sys.argv.index('ref') + 1].lower()\nprint(json.dumps(dict(alias=item, state='open', open=True)))\n",
+    )
+    .unwrap();
+    fixture.config.interaction.as_mut().unwrap().work_record = Some(
+        serde_json::from_value(json!({"root":record,"command":["/usr/bin/python3",tool]})).unwrap(),
+    );
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!([
+        ["capabilities", {}],
+        ["coordination_inputs", {}],
+        ["goal_inspect", {"selector":"general"}],
+        ["session_goal", {"action":"status"}],
+        ["session_goal", {"action":"set","condition":"Finish the review loop"}]
+    ]));
+    let id = human_original(&app, entry, "Keep the review loop going").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 5, "{replies:#?}");
+    assert!(
+        replies[..4].iter().all(|r| r["success"] == true),
+        "{replies:#?}"
+    );
+    let capabilities = body(reply_named(&replies, "capabilities")[0]);
+    assert!(
+        capabilities["operations"]["session_request"]["plan_reference"].is_object(),
+        "{capabilities}"
+    );
+    let refused = reply_named(&replies, "session_goal")[1];
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(refused["text"], crate::store::PLAN_REF_REQUIRED);
+
+    // The next original cites an open item; the goal passes the gate and
+    // the reference is recorded against that original.
+    std::fs::remove_file(fixture.path("replies.jsonl")).unwrap();
+    fixture.script(json!([
+        ["session_goal", {"action":"set","condition":"Finish the review loop","plan_ref":"cg-1a2b3c4d"}]
+    ]));
+    let cited = human_original(&app, entry, "Set the review goal").await;
+    reply(&app, &cited).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    assert_ne!(
+        replies[0]["text"],
+        crate::store::PLAN_REF_REQUIRED,
+        "{replies:#?}"
+    );
+    let recorded = app
+        .shared
+        .store
+        .plan_ref_recorded(HUMAN, &format!("conversation:{cited}"))
+        .unwrap();
+    assert_eq!(recorded.as_deref(), Some("cg-1a2b3c4d"));
+}

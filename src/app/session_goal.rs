@@ -241,6 +241,20 @@ pub(super) fn apply_reply_directive(
     tokio::spawn(async move {
         let shown = async {
             let cfg = super::routing::profile(&app.shared)?;
+            // A goal line has no arguments of its own: setting one inherits
+            // the plan reference already recorded for its human original.
+            if super::plan_ref::goal_activates(arguments["action"].as_str()) {
+                let original = app.shared.store.plan_ref_original(human, &id).ok();
+                super::plan_ref::require(
+                    &app.shared,
+                    human,
+                    original.as_deref(),
+                    &super::plan_ref::PlanArg::default(),
+                    OPERATION,
+                    None,
+                )
+                .await?;
+            }
             plan(&app, &cfg, target, human, &id, Some(id.clone()), arguments).await
         }
         .await;
@@ -253,6 +267,8 @@ pub(super) fn apply_reply_directive(
                 None
             }
             Ok(Plan::Claude(..)) => None,
+            // The plan reference refusal is shown: it names its own fix.
+            Err(error) if error.is::<crate::store::PlanRefRefused>() => Some(error.to_string()),
             Err(error) => {
                 tracing::warn!(%error, "Reply goal line not applied");
                 None

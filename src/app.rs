@@ -57,6 +57,7 @@ mod native_recovery;
 mod nexus;
 mod observer;
 mod original_delivery;
+mod plan_ref;
 mod presentation;
 #[cfg(target_os = "linux")]
 mod private_projection;

@@ -477,6 +477,13 @@ pub(super) fn tool_call(
             };
         }
     }
+    // Plan arguments never reach an operation's strict parser.
+    let mut plan_arg = super::plan_ref::take(&mut request.arguments);
+    if request.tool == "interaction_workflow"
+        && let Some(nested) = request.arguments.get_mut("arguments")
+    {
+        plan_arg = plan_arg.or(super::plan_ref::take(nested));
+    }
     if request.tool == "interaction_candidates" {
         return super::observer::tool_call(app.shared.clone(), key, human, request, closed);
     }
@@ -514,7 +521,30 @@ pub(super) fn tool_call(
                 capabilities["operations"]["coordination_inputs"]=json!({"arguments":{},"description":"Accepted direct originals and eligible attributed handoffs available to this execution. Use inputs for the original references accepted by dispatch."});
                 capabilities["operations"]["session_request"]=json!({"arguments":{"parent_instruction":"eligible instruction from coordination_inputs","request_id":"stable caller-chosen identifier","selector":"exact enrolled topic label or stable tID","text":"bounded coordination request with session authorship","report_to_topic":"omit for the default (visible in both topics when the paired human owns both and the destination supports it, otherwise private); false keeps it private","continuation":"optional, at most 4000 bytes: what you will do with the result when it returns. Save it and end this turn instead of waiting; the result brings it back once with this original"},"description":"Coordinate within the current original human instruction's shared budget. An attributed handoff permits bounded onward consultation. Nonblocking: yield the turn while the dependency works; newer human messages are served first."});
                 capabilities["operations"]["session_requests"]=json!({"arguments":{"request_id":"one exact request","list":"true for recent requests"},"description":"Read local coordination receipts, including actual transport and turn status."});
+                super::plan_ref::document(shared,&mut capabilities);
                 return Ok(capabilities);
+            }
+            match request.tool.as_str() {
+                "interaction_matrix_request"|"interaction_create" => {
+                    let operation=if request.tool=="interaction_create" {"create"} else {"matrix_request"};
+                    let original=super::plan_ref::input_original(&request.arguments);
+                    super::plan_ref::require(shared,human,original.as_deref(),&plan_arg,operation,None).await?;
+                }
+                "interaction_workflow" if request.arguments["operation"]=="workflow_declare" => {
+                    let declared=&request.arguments["arguments"];
+                    let original=super::plan_ref::input_original(declared);
+                    super::plan_ref::require(shared,human,original.as_deref(),&plan_arg,"workflow_declare",declared["request_id"].as_str()).await?;
+                }
+                "interaction_publish_tasks" => {
+                    let original=super::plan_ref::turn_original(shared,key,human,&request);
+                    super::plan_ref::require(shared,human,original.as_deref(),&plan_arg,"publish_tasks",None).await?;
+                }
+                "interaction_goal_prepare" if super::plan_ref::goal_activates(request.arguments["plan"]["action"].as_str()) => {
+                    let original=super::plan_ref::input_original(&request.arguments)
+                        .or_else(||super::plan_ref::turn_original(shared,key,human,&request));
+                    super::plan_ref::require(shared,human,original.as_deref(),&plan_arg,"goal_prepare",None).await?;
+                }
+                _ => {}
             }
             if matches!(request.tool.as_str(),"interaction_matrix_request"|"interaction_matrix_status") {
                 return super::matrix::tool(&app,key,human,&bound.native_session,request.arguments,&closed,request.tool=="interaction_matrix_request").await;
@@ -721,6 +751,8 @@ pub(super) fn tool_call(
         }).await;
         let result=match outcome {
             Ok(value)=>crate::execution::ToolReply::new(true,value.to_string()),
+            Err(error) if error.is::<crate::store::PlanRefRefused>() =>
+                crate::execution::ToolReply::new(false,error.to_string()),
             Err(error) if error.to_string()==ORIGINAL_UNAVAILABLE =>
                 crate::execution::ToolReply::new(false,ORIGINAL_UNAVAILABLE.into()),
             Err(error)=>crate::execution::ToolReply::new(false,super::creation::rejection(&error).or_else(||crate::store::workflow_rejection(&error)).or_else(||crate::store::live_context_rejection(&error)).map(|value|value.to_string()).unwrap_or_else(||"Routing unavailable for this original input, binding, generation or selection. No uncertain operation was retried. Inspect any retained per-target outcomes before recovery.".into()))

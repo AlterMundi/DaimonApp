@@ -507,6 +507,8 @@ pub(super) fn delegated_call(
     closed: CancellationToken,
 ) -> oneshot::Receiver<crate::execution::ToolReply> {
     let (send, recv) = oneshot::channel();
+    let mut args = args;
+    let plan_arg = super::plan_ref::take(&mut args);
     tokio::spawn(async move {
         let result:Result<Value>=async {
             if closed.is_cancelled() || request.namespace.is_some() || args.to_string().len()>16000 ||
@@ -517,6 +519,7 @@ pub(super) fn delegated_call(
                 "capabilities" if args==json!({}) => {
                     let mut view=json!({"schema":"telecodex.delegated-goals/v1","operations":{},"scope":"retained human delegation; current owned native sessions only","native_origin":"automatic"});
                     delegated_capabilities(&mut view);
+                    super::plan_ref::document(&app.shared,&mut view);
                     Ok(view)
                 }
                 "goal_inspect" => {
@@ -529,12 +532,22 @@ pub(super) fn delegated_call(
                     if targets.len()!=1 {return Ok(json!({"kind":"clarification_required","candidates":targets,"read_only":true}));}
                     super::goals::inspect_target(&app,human,targets[0]).await
                 }
-                "goal_prepare"|"goal_status"|"goal_execute" => tool(&app,key,human,&request,&operation,args,&closed).await,
+                "goal_prepare"|"goal_status"|"goal_execute" => {
+                    if operation=="goal_prepare" && super::plan_ref::goal_activates(args["plan"]["action"].as_str()) {
+                        let original=super::plan_ref::input_original(&args)
+                            .or_else(||super::plan_ref::turn_original(&app.shared,key,human,&request));
+                        super::plan_ref::require(&app.shared,human,original.as_deref(),&plan_arg,"goal_prepare",None).await?;
+                    }
+                    tool(&app,key,human,&request,&operation,args,&closed).await
+                }
                 _=>bail!("Unsupported delegated goal operation"),
             }
         }.await;
         let result = match result {
             Ok(value) => crate::execution::ToolReply::new(true, value.to_string()),
+            Err(error) if error.is::<crate::store::PlanRefRefused>() => {
+                crate::execution::ToolReply::new(false, error.to_string())
+            }
             Err(error) => crate::execution::ToolReply::new(
                 false,
                 format!(
