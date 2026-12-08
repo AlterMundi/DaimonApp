@@ -110,10 +110,15 @@ impl Store {
         let round = goal["rounds"].as_i64().unwrap_or(0) + 1;
         let id = goal["id"].as_str().unwrap_or_default().to_owned();
         let origin = super::routing::source_on(&tx, &prior.id, cfg.human_id)?.origin;
-        let text = format!(
+        let mut text = format!(
             "[Gateway goal, round {round}] A goal set in the paired human's chain is active for this topic. Objective:\n\n{}\n\nContinue working toward it from where you are, using your history and files. When the objective is fully met, call interaction_controller operation goal with action complete. If only Nicolás can decide something, call goal with action pause and say why. Do not repeat effects that are uncertain.",
             goal["objective"].as_str().unwrap_or_default()
         );
+        // After two automatic rounds in a row, the round sees its own recent replies.
+        if let Some(context) = super::repetition_guard::continuation_context_on(&tx, key)? {
+            text.push_str("\n\n");
+            text.push_str(&context);
+        }
         let source = SourceInput {
             channel: GOAL_CHANNEL.into(),
             event_id: Uuid::new_v5(

@@ -49,6 +49,17 @@ the next human prompt resumes it, and Gateway's own stop clears it. On the
 2026-12-08 transcript this refuses within about 30 seconds of the loop
 starting (the loop ran 85 minutes).
 
+## Continuation context
+
+A Gateway goal round starts with a few lines about the topic's own recent replies. This happens only once the topic has had two or more automatic continuations in a row with no human message. The block contains:
+
+- one line per recent reply (up to five), with the UTC time and the first 80 characters;
+- a closing line such as "7 automatic continuations without human input; last 5 replies ~100% similar."
+
+The whole block is at most 600 characters. It is built from what the guard already recorded; no model is called. Ordinary turns get nothing new.
+
+Claude's native `/goal` and Codex's native thread goal relaunch the model themselves. Claude Code's Stop hook can only add context by forcing another continuation. That would relaunch a goal that was already met, so the console gets the velocity refusal instead of the block.
+
 ## Cost on ordinary work
 
 Nothing runs before a reply is delivered, and nothing is added to what the

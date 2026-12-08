@@ -117,7 +117,7 @@ impl Store {
                 "CREATE TABLE IF NOT EXISTS topic_repetition_replies(
                    id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
                    at INTEGER NOT NULL,source TEXT NOT NULL,normalized TEXT NOT NULL,human_mark INTEGER NOT NULL,
-                   suppressed_by TEXT,body TEXT,after_prompt INTEGER NOT NULL DEFAULT 0);
+                   suppressed_by TEXT,body TEXT,after_prompt INTEGER NOT NULL DEFAULT 0,excerpt TEXT);
                  CREATE INDEX IF NOT EXISTS topic_repetition_replies_topic
                    ON topic_repetition_replies(chat_id,thread_id,id);
                  CREATE TABLE IF NOT EXISTS topic_repetition_trips(
@@ -136,6 +136,7 @@ impl Store {
             "after_prompt",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        super::add_column_if_missing(&conn, "topic_repetition_replies", "excerpt", "TEXT")?;
         Ok(())
     }
 
@@ -233,10 +234,10 @@ impl Store {
             .then(|| observation.open.clone())
             .flatten();
         tx.execute(
-            "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body,after_prompt)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body,after_prompt,excerpt)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![key.chat_id, key.thread_id, now, source, normalized, mark,
-                    suppressed_by, suppressed_by.as_ref().map(|_| text), event.console_prompt as i64],
+                    suppressed_by, suppressed_by.as_ref().map(|_| text), event.console_prompt as i64, excerpt(text)],
         )?;
         let row = tx.last_insert_rowid();
         if observation.open.is_none() {
@@ -505,4 +506,148 @@ fn source_class(source: &str) -> String {
         .chars()
         .take(32)
         .collect()
+}
+
+/// The first characters of a reply on one line, for the continuation context.
+fn excerpt(text: &str) -> String {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = line.chars().take(EXCERPT_CHARS).collect();
+    if line.chars().count() > EXCERPT_CHARS {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+const EXCERPT_CHARS: usize = 80;
+/// The whole continuation context block stays within this many characters.
+const CONTEXT_CHARS: usize = 600;
+/// Lines of earlier replies shown.
+const CONTEXT_REPLIES: usize = 5;
+
+/// A tiny block for an automatic continuation, only once the topic has had at
+/// least two automatic continuations in a row with no human message: its own
+/// recent replies (time and first characters) and how alike they are. Made
+/// from what Gateway already recorded; no model call.
+pub(super) fn continuation_context_on(
+    conn: &Connection,
+    key: SessionKey,
+) -> Result<Option<String>> {
+    let mut q = conn.prepare(
+        "SELECT at,human_mark,normalized,COALESCE(excerpt,'') FROM topic_repetition_replies
+         WHERE chat_id=?1 AND thread_id=?2 ORDER BY id DESC LIMIT 32",
+    )?;
+    let rows: Vec<(i64, i64, String, String)> = q
+        .query_map(params![key.chat_id, key.thread_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some(newest) = rows.first() else {
+        return Ok(None);
+    };
+    let run: Vec<&(i64, i64, String, String)> =
+        rows.iter().take_while(|row| row.1 == newest.1).collect();
+    let continuations = run.len().saturating_sub(1);
+    if continuations < 2 {
+        return Ok(None);
+    }
+    let shown: Vec<_> = run.iter().take(CONTEXT_REPLIES).rev().collect();
+    let mut low: f64 = 1.0;
+    for (i, a) in shown.iter().enumerate() {
+        for b in &shown[i + 1..] {
+            low = low.min(crate::repetition::similarity(&a.2, &b.2));
+        }
+    }
+    let header = "[Gateway: your own last replies in this topic]";
+    let summary = format!(
+        "{continuations} automatic continuations without human input; last {} replies ~{}% similar.",
+        shown.len().min(CONTEXT_REPLIES),
+        (low * 100.0).round() as i64
+    );
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|row| {
+            let at = chrono::DateTime::from_timestamp(row.0, 0)
+                .map(|t| t.format("%H:%M:%S").to_string())
+                .unwrap_or_default();
+            format!("{at} {}", row.3)
+        })
+        .collect();
+    let size = |lines: &[String]| {
+        header.chars().count()
+            + summary.chars().count()
+            + lines.iter().map(|l| l.chars().count() + 1).sum::<usize>()
+            + 1
+    };
+    // Drop the oldest reply lines first to stay within the bound.
+    while lines.len() > 1 && size(&lines) > CONTEXT_CHARS {
+        lines.remove(0);
+    }
+    let block = format!("{header}\n{}\n{summary}", lines.join("\n"));
+    Ok(Some(block.chars().take(CONTEXT_CHARS).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::NamedTempFile, Store) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        (file, store)
+    }
+
+    #[test]
+    fn continuation_context_appears_after_two_automatic_rounds_and_stays_tiny() {
+        let (_file, store) = store();
+        let key = SessionKey::new(100, Some(7));
+        let policy = Policy {
+            consecutive: 0,
+            consecutive_with_human: 0,
+            rate_replies: 0,
+            velocity_continuations: 0,
+            ..Policy::default()
+        };
+        let context = |store: &Store| {
+            let conn = store.conn.lock().unwrap();
+            continuation_context_on(&conn, key).unwrap()
+        };
+        let long = "Sigo esperando tu mensaje y no hay nada corriendo. ".repeat(10);
+        store
+            .repetition_observe(key, 100, "turn:1", &long, &policy, 1_000)
+            .unwrap();
+        store
+            .repetition_observe(key, 100, "turn:2", &long, &policy, 1_004)
+            .unwrap();
+        assert!(
+            context(&store).is_none(),
+            "One automatic continuation adds nothing"
+        );
+        for at in 0..6 {
+            store
+                .repetition_observe(key, 100, "turn:n", &long, &policy, 1_008 + at)
+                .unwrap();
+        }
+        let block = context(&store).unwrap();
+        assert!(
+            block.chars().count() <= CONTEXT_CHARS,
+            "{}",
+            block.chars().count()
+        );
+        assert!(block.starts_with("[Gateway: your own last replies in this topic]"));
+        assert!(
+            block.ends_with(
+                "7 automatic continuations without human input; last 5 replies ~100% similar."
+            ),
+            "{block}"
+        );
+        assert!(
+            block
+                .lines()
+                .skip(1)
+                .all(|line| line.chars().count() <= 100),
+            "{block}"
+        );
+        assert!(!block.contains("\n\n"));
+    }
 }

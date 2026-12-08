@@ -1196,10 +1196,19 @@ pub(super) fn continue_gateway_goal(
     if outcome["phase"] != "completed" {
         return;
     }
-    // Every completed routed reply is observed by the repetition guard, after
-    // delivery and off this path, except the deploy canary's synthetic probe.
-    // A trip clears this topic's Gateway goal from the recovery loop.
+    // Every completed routed reply is observed by the repetition guard, except
+    // the deploy canary's synthetic probe. In a topic with an active Gateway
+    // goal (automatic work) it is observed first, so the next round sees it
+    // and a looping topic gets no next round. Otherwise it is observed after
+    // delivery, off this path.
     if let Some(text) = outcome["text"].as_str() {
+        let goal_active = app
+            .shared
+            .store
+            .gateway_goal(input.target, input.human_id)
+            .ok()
+            .flatten()
+            .is_some_and(|goal| goal["status"] == "active");
         let (shared, key, human, id, text) = (
             app.shared.clone(),
             input.target,
@@ -1207,15 +1216,26 @@ pub(super) fn continue_gateway_goal(
             input.id.clone(),
             text.to_owned(),
         );
-        tokio::task::spawn_blocking(move || {
-            if !shared
+        let observe = move || {
+            !shared
                 .store
                 .instruction_is_deploy_canary(&id)
                 .unwrap_or(false)
-            {
-                super::repetition_guard::observe(&shared, key, human, &format!("turn:{id}"), &text);
-            }
-        });
+                && super::repetition_guard::observe(
+                    &shared,
+                    key,
+                    human,
+                    &format!("turn:{id}"),
+                    &text,
+                )
+                .open
+                .is_some()
+        };
+        if !goal_active {
+            tokio::task::spawn_blocking(observe);
+        } else if observe() {
+            return;
+        }
     }
     let Ok(cfg) = super::routing::profile(&app.shared) else {
         return;
