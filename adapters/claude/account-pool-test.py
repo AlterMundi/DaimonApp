@@ -108,6 +108,7 @@ class BrokerTest(unittest.TestCase):
     def test_a_fast_burning_slot_with_many_subagents_moves_before_it_is_exhausted(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
+            slots.pool["proactiveMoves"] = True
             native = str(uuid4())
             first = slots.select(native)
             private_write(slots.transcript(0, native)[1], b'{"turn":1}\n')
@@ -121,29 +122,132 @@ class BrokerTest(unittest.TestCase):
             def offered(agents=0, at=now):
                 result = slots.select(native, resumed=True, scope="a" * 64, now=at, activeAgents=agents)
                 return result.get("handoff", {}).get("reason")
-            self.assertIsNone(offered(agents=20))
-            # Twenty parallel subagents burned 30 points in ten minutes: at that
-            # rate the slot is exhausted long before the next turn boundary.
+            self.assertIsNone(offered())
+            # The slot burned 30 points in ten minutes: at that rate it is
+            # exhausted long before the next turn boundary.
             observe(.50, now - 600)
             observe(.65, now - 300)
             observe(.80, now)
             with pooler.closing(pooler.database(slots.pool)) as db:
                 self.assertEqual(round(pooler.proactive_threshold(db, first["email"], now)), 60)
-            self.assertEqual(offered(agents=20), "headroom")
+            # Never while subagents of the session work: the move would restart the console.
+            self.assertIsNone(offered(agents=1))
+            self.assertEqual(offered(), "headroom")
+            # Off unless the owner enables early moves.
+            slots.pool["proactiveMoves"] = False
+            self.assertIsNone(offered())
+            slots.pool["proactiveMoves"] = True
             # Load spreading: a new session avoids the slot that is burning fastest.
             other = slots.select(str(uuid4()), now=now)
             self.assertNotEqual(other["slot"], first["slot"])
             # The early move commits once; the session does not move early again at once.
-            target = slots.select(native, resumed=True, scope="a" * 64, now=now, activeAgents=20)["handoff"]["to"]
+            target = slots.select(native, resumed=True, scope="a" * 64, now=now)["handoff"]["to"]
             moved = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
                                     origin=first["email"], target=target["email"], reason="headroom",
-                                    authenticate=slots.authenticate, now=now, activeAgents=20)
+                                    authenticate=slots.authenticate, now=now)
             self.assertTrue(moved["handedOff"])
             pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed",
                                                       "utilization": .95, "resetsAt": reset}], now=now + 60)
-            self.assertIsNone(offered(agents=20, at=now + 120))
-            self.assertEqual(offered(agents=20, at=now + pooler.PROACTIVE_INTERVAL_SECONDS + 60), "headroom")
+            self.assertIsNone(offered(at=now + 120))
+            self.assertEqual(offered(at=now + pooler.PROACTIVE_INTERVAL_SECONDS + 60), "headroom")
 
+
+    def test_early_moves_are_off_by_default_and_refused_at_commit_with_working_subagents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native)
+            private_write(slots.transcript(0, native)[1], b'{"turn":1}\n')
+            now = int(time.time())
+            pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed",
+                                                      "utilization": .99, "resetsAt": now + 3600}], now=now)
+            self.assertNotIn("handoff", slots.select(native, resumed=True, scope="a" * 64, now=now))
+            target = slots.pool["accounts"][1]["email"]
+            def commit(agents):
+                return pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                       origin=first["email"], target=target, reason="headroom",
+                                       authenticate=slots.authenticate, now=now, activeAgents=agents)
+            self.assertEqual(commit(0), {"reason": "claude_pool_headroom_changed"})
+            slots.pool["proactiveMoves"] = True
+            self.assertEqual(commit(2), {"reason": "claude_pool_headroom_changed"})
+            self.assertTrue(commit(0)["handedOff"])
+
+    def test_arbiter_sessions_keep_off_slots_other_sessions_use(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            caller = slots.select(str(uuid4()))
+            arbiter = str(uuid4())
+            fresh = slots.select(arbiter, separate=True)
+            self.assertNotEqual(fresh["slot"], caller["slot"])
+            private_write(slots.transcript([a["slot"] for a in slots.pool["accounts"]].index(fresh["slot"]),
+                                           arbiter)[1], b'{"turn":1}\n')
+            # A caller later lands on the arbiter's slot: the resumed SDK arbiter is offered a free one.
+            intruder = str(uuid4())
+            with pooler.Transaction(slots.pool) as db:
+                pooler.touch(db, intruder, fresh["email"], int(time.time()))
+            offered = slots.select(arbiter, resumed=True, scope="a" * 64, separate=True, sdk=True)
+            self.assertEqual(offered["reason"], "claude_pool_separate_handoff")
+            self.assertNotIn(offered["handoff"]["to"]["slot"], {caller["slot"], fresh["slot"]})
+            # Without the arbiter flag nothing moves.
+            self.assertNotIn("handoff", slots.select(arbiter, resumed=True, scope="a" * 64, sdk=True))
+
+    def test_limit_hits_and_waste_are_counted_from_records_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            slots.select(native)
+            now = int(time.time())
+            day = time.strftime("%Y-%m-%d", time.gmtime(now))
+            reset = now + 3600
+            for _ in range(3):  # several sources report the same limit: one hit
+                pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "rejected",
+                                                          "utilization": 1.0, "resetsAt": reset}], now=now)
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now))
+            rows = [
+                {"type": "assistant", "uuid": "a1", "timestamp": stamp,
+                 "message": {"usage": {"input_tokens": 10, "output_tokens": 90, "cache_read_input_tokens": 900}}},
+                {"type": "assistant", "uuid": "a2", "timestamp": stamp, "error": "rate_limit",
+                 "message": {"content": "PRIVATE-TEXT"}},
+                {"type": "assistant", "uuid": "a3", "timestamp": stamp,
+                 "message": {"usage": {"input_tokens": 4, "output_tokens": 6, "cache_creation_input_tokens": 300}}},
+            ]
+            private_write(slots.transcript(0, native)[1], "\n".join(json.dumps(r) for r in rows).encode())
+            result = pooler.limit_waste(slots.pool, day, threshold=0.2)
+            self.assertEqual(result["hits"], 1)
+            self.assertEqual(result["transcriptRefusals"], 1)
+            self.assertEqual(result["wastedTokens"], 304)
+            self.assertEqual(result["totalTokens"], 1310)
+            self.assertTrue(result["overThreshold"])
+            self.assertNotIn("PRIVATE-TEXT", json.dumps(result))
+            self.assertNotIn("@", json.dumps(result))
+
+    def test_refresh_idle_runs_claude_only_inside_the_cli_refresh_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = time.time()
+            names = [a["slot"] for a in slots.pool["accounts"]]
+            def login(index, seconds):
+                path = Path(slots.pool["accounts"][index]["configurationDirectory"]) / ".credentials.json"
+                private_write(path, json.dumps({"claudeAiOauth": {"accessToken": "never-read",
+                                                                  "expiresAt": int((now + seconds) * 1000)}}).encode())
+            login(0, 3 * 3600)   # hours away: the CLI would answer "not needed"
+            login(1, 120)        # inside the CLI's five-minute window
+            calls = []
+            def run(argv, env, **kwargs):
+                calls.append(argv)
+                # Model of the installed CLI: it refreshes only within five minutes of expiry.
+                directory = env["CLAUDE_CONFIG_DIR"]
+                index = next(i for i, a in enumerate(slots.pool["accounts"]) if a["configurationDirectory"] == directory)
+                left = pooler.token_expiry(directory) - now
+                if left <= 300:
+                    login(index, 8 * 3600)
+            result = pooler.refresh_idle(slots.pool, now=now, run=run, home=directory)
+            actions = {s["slot"]: s["action"] for s in result["slots"]}
+            self.assertEqual(actions, {names[0]: "not_due", names[1]: "refreshed", names[2]: "no_login"})
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--strict-mcp-config", calls[0])
+            self.assertIn('{"disableAllHooks":true}', calls[0])
+            self.assertNotIn("never-read", json.dumps(result))
 
     def write_pool(self, slots):
         path = Path(slots.root) / "pool.json"
@@ -153,6 +257,7 @@ class BrokerTest(unittest.TestCase):
     def test_console_status_line_feeds_its_slot_and_a_high_window_offers_an_early_move(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
+            slots.pool["proactiveMoves"] = True
             pool_file = self.write_pool(slots)
             native = str(uuid4())
             first = slots.select(native)
@@ -240,6 +345,7 @@ class BrokerTest(unittest.TestCase):
     def test_eligible_slot_moves_before_observed_quota_is_exhausted(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
+            slots.pool["proactiveMoves"] = True
             native = str(uuid4())
             first = slots.select(native)
             _, source, _ = slots.transcript(0, native)
