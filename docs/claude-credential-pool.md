@@ -13,7 +13,8 @@ for example `ai003`.
   Credentials never leave that directory. Do not copy them to another host,
   directory or artifact. A body on another host does not use these slots.
   Serving it would need remote execution on ITACA, which this pool does not
-  provide.
+  provide. Such a body uses this same pool through a seat proxy on this host,
+  under qualification: see [fleet-body-claude-pool.md](fleet-body-claude-pool.md).
 - **Broker.** `adapters/claude/account-pool.py` with the private pool file
   and `rotation.sqlite3` in its `stateDirectory`. Every Claude worker on the
   host calls it and serializes on one immediate SQLite transaction.
@@ -34,18 +35,46 @@ for example `ai003`.
   sessions and moves rank by headroom minus what the slot's observed burn
   would use before a turn boundary (20 minutes), so load spreads away from a
   slot that is being spent fast.
-- **Before the console limit.** At the next turn boundary, an active subscription
-  can move early if another verified slot has at least 15 percentage points
-  more headroom. Its threshold is the larger of 15% and the projected use
-  until the following boundary: the slot's burn per minute from two
-  consecutive observations at least a minute apart (within the last hour,
-  same reset), times 20 minutes, plus 10% per subagent of the session that
-  wrote in the last ten minutes (at most 90%). A session does not move early
-  again within 15 minutes of its last early move. A busy console keeps using its usable
-  slot. The pool reads provider observations and never estimates a reset from
-  silence or unused capacity. Both workers opt in. When an SDK turn's early
-  move cannot commit (the copy diverged, the offer changed), the turn runs on
-  its still usable origin instead of being refused.
+- **Moves happen at the limit.** A session moves when its slot is limited,
+  expired, logged out or draining. Early (headroom) moves restart the console
+  and stop its running subagents, so they are off unless the pool file sets
+  `"proactiveMoves": true`. Even then, a session never moves early while its
+  subagents work: the offer, the commit and the console's last check before
+  stopping all refuse it. With early moves on, at the next turn boundary an
+  active subscription can move if another verified slot has at least 15
+  percentage points more headroom. The threshold is the larger of 15% and the
+  slot's projected use until the following boundary (its burn per minute from
+  two consecutive observations, times 20 minutes). A session does not move
+  early again within 15 minutes. An older release refuses a pool file with
+  `proactiveMoves`: remove the key before selecting one.
+- **Arbiter seats.** A topic whose `topicModels` entry (owner profile) or
+  console profile sets `"separateSeat": true` never shares a slot with
+  another session active in the last five hours, when a free slot exists:
+  - a fresh session takes the least used free slot;
+  - a resumed SDK session whose slot gained another active session is offered a
+    `separate` move (no console to restart, at most every 15 minutes).
+
+  This spreads the 5-hour use of an arbiter and its caller over different
+  seats.
+- **Limit costs.** `account-pool.py limit-waste POOL [--day YYYY-MM-DD]
+  [--threshold 0.05]` counts, from records only and with no model call:
+  - limit hits per slot and window;
+  - refusals found in transcripts;
+  - the tokens the next answered request had to send or cache again;
+  - the day's total and their share;
+  - moves by reason.
+- **Idle slots.** `account-pool.py refresh-idle POOL`, run by a user timer
+  every two minutes, keeps slots used only through the seat proxy logged in.
+  - It acts only when a slot's login expires within five minutes, or has
+    expired: Claude Code refreshes a login only inside that window.
+  - It then runs one minimal haiku request in that slot, with no hooks, no
+    tools and no MCP servers, and Claude Code refreshes its own login first.
+  - The cost is one tiny request per idle slot per token lifetime (hours).
+    Slots that consoles use are refreshed by their own work and are skipped.
+  - Only the expiry time is read. A slot with no readable login is reported
+    as `no_login` and left alone.
+  - The proxy skips a token only in its last minute.
+  - Exit 1 means a due slot stayed unrefreshed.
 - **Usage observations.** The SDK worker forwards each provider
   `rate_limit_event`: window, status, utilization and reset. A resident
   console's status line reports the same windows on every refresh; with a
@@ -288,6 +317,109 @@ To retire a plan, set `drainingAt` (no new sessions) and later `expiresAt`
 (no further turns) on its entry. With failover on, its pinned sessions then
 move at their next turn. Do not delete a slot directory while sessions are
 pinned to it.
+
+## Seat proxy for bodies outside the pool host
+
+`adapters/claude/seat-proxy.py` lets a daimon body in another machine use this
+one pool without holding a seat credential. The body runs Claude Code in its
+own machine. Its workspace, tools, MCP servers, transcripts and memory stay
+there. Claude Code sends its model requests to the proxy with a placeholder
+bearer:
+
+```sh
+ANTHROPIC_UNIX_SOCKET=/run/seat-proxy/claude.sock ANTHROPIC_BASE_URL=http://localhost \
+CLAUDE_CODE_OAUTH_TOKEN=seat-proxy-placeholder-not-a-credential CLAUDE_CODE_SUBSCRIPTION_TYPE=team claude ...
+```
+
+`ANTHROPIC_BASE_URL=http://localhost` is required with the socket. Without
+it, Claude Code 2.1.325 refuses every request as a connection error.
+
+For each request, the proxy:
+
+1. asks the broker for a lease (`account-pool.py lease`, key
+   `<body>:<native session>`);
+2. reads the leased slot's current access token in place on the pool host;
+3. replaces the bearer and forwards the request;
+4. records the unified rate-limit headers for the slot in `rotation.sqlite3`.
+
+On the body side, the owner profile and the console profile carry
+`seatProxy: {socket, subscriptionType}` and the body's own
+`configurationDirectory`. They have no `subscriptionEmail` and no
+`accountPoolFile`.
+
+### Stickiness and prompt cache
+
+A session keeps its slot while that slot is eligible, unlimited and has
+headroom. The proxy never rotates per request or per turn. A new session
+takes the best ranked slot, preferring slots with fewer than `perSlot`
+active sessions. A refusal before work (429 or 401) moves the session for
+that request: the request is sent again on the next slot.
+
+The prompt cache is scoped to the provider organization. Measured on a
+disposable VM (one native session, Sonnet):
+
+| Turn | Seat | Cache read | Cache written |
+| --- | --- | ---: | ---: |
+| 1 (new session) | team seat A | 12,572 | 3,681 |
+| 2 | team seat A | 12,881 | 3,389 |
+| 3 | team seat A | 16,270 | 16 |
+| 4 (forced switch) | team seat B | 16,286 | 16 |
+| 5 | team seat B | 16,302 | 21 |
+| 7 (forced switch) | seat in another organization | 12,572 | 3,790 |
+| 8 | same | 16,362 | 16 |
+
+Moving between seats of the same team organization lost no cache. Moving to
+a seat of another organization rewrote the conversation suffix once, then
+reads resumed.
+
+### Isolation between bodies
+
+Sharing seats never crosses sessions, conversations or memory between
+daimons:
+
+1. **Each body's data stays on its own disk.** Transcripts, sessions and
+   memory live only in the body's own configuration directory and disk. That
+   directory has no credential and is never shared.
+2. **The proxy is stateless per request.** It stores no transcript and logs no
+   content: only body, slot, method, path, status and retry flags.
+3. **Leases are per body.** The lease key includes the body, so the same
+   native session ID from two bodies gives two leases. The proxy forwards only
+   `POST /v1/messages` and `/v1/messages/count_tokens`. Account endpoints
+   are refused, so a body cannot reach another body's account state through a
+   shared seat: files, remote sessions, connectors and profile.
+4. **A seat switch moves nothing.** It changes only the lease row. Nothing is
+   copied between storages.
+5. **Usage rows hold no content.** They carry slot, window, utilization,
+   reset, status and time, and lease rows carry body, session ID, slot and
+   time.
+
+Proved on two disposable VMs with no network, on the same seat:
+
+- the second body's `--resume` of the first body's session ID answered "No
+  conversation found";
+- the second body, asked, knew no code word from the first body;
+- `GET /v1/sessions`, `/v1/files`, `/v1/code/sessions` and
+  `/api/oauth/profile` through its socket gave 403;
+- the first body's code word was found only on its own disk, and in no proxy
+  log or state, broker database or other body;
+- after a forced seat switch, the first body still recalled its code word.
+
+### Channels
+
+- **A virtual machine on the pool host** uses a vsock port. The proxy refuses
+  any other context ID before reading. In the guest,
+  `seat-proxy.py bridge --listen <socket> --vsock-port <port>` relays a
+  private unix socket to that port.
+- **A body on another host** (design, not built) uses mutual TLS over the
+  private VPN:
+  - each body has its own key pair, and its certificate is issued by a private
+    CA held on the pool host;
+  - the proxy pins each body's certificate fingerprint in its configuration,
+    so removing the entry cuts the body off;
+  - the body-side bridge relays its private unix socket to that TLS endpoint;
+  - the daily request cap and the lease key apply as for a local body;
+  - no seat credential and no transcript crosses the VPN, only model requests
+    and responses.
 
 ## Session-free calls (pool-call)
 

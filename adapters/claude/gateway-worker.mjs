@@ -63,6 +63,18 @@ function validSkillContinuity(value) {
       && typeof hash === 'string' && SCOPE_HASH.test(hash));
 }
 
+// Earlier DMK server commands (for example the previous runtime release path).
+// Sessions recorded under one of them resume; the current command serves them.
+function validDmkResumeCommands(value) {
+  const commands = value.dmkResumeCommands;
+  const current = JSON.stringify(value.sharedDmk?.command);
+  return Array.isArray(commands) && commands.length >= 1 && commands.length <= 4
+    && new Set(commands.map(command => JSON.stringify(command))).size === commands.length
+    && commands.every(command => Array.isArray(command) && command.length >= 2 && command.length <= 8
+      && command.every(arg => typeof arg === 'string' && arg.length > 0 && arg.length <= 4096)
+      && isAbsolute(command[0]) && JSON.stringify(command) !== current);
+}
+
 function turnScope(profile, bytes, skills, foundation, hostTools, fullAccess, controller, sessionInstructions, messaging) {
   const selector = profile.sharedDmk;
   return createHash('sha256')
@@ -115,17 +127,36 @@ async function runConsole(profilePath, first, input) {
   process.exitCode = code ?? 1;
 }
 
+// A seat-proxied body holds no seat credential: its Claude Code reaches the
+// shared pool's seat proxy through a private socket with a placeholder bearer,
+// and keeps its transcripts in its own configuration directory.
+const SEAT_PROXY_PLACEHOLDER = 'seat-proxy-placeholder-not-a-credential';
+const SUBSCRIPTION_TYPES = ['pro', 'max', 'team', 'enterprise'];
+
+function validSeatProxy(value) {
+  return closed(value, ['socket', 'subscriptionType']) && typeof value.socket === 'string'
+    && isAbsolute(value.socket) && !value.socket.includes('\0') && SUBSCRIPTION_TYPES.includes(value.subscriptionType);
+}
+
+function subscribed(profile) {
+  return !!(profile?.subscriptionEmail || profile?.seatProxy);
+}
+
 async function ownerProfile(path) {
   const value = JSON.parse(await privateBytes(path, 16 * 1024));
+  const proxied = Object.hasOwn(value ?? {}, 'seatProxy');
   const subscription = Object.hasOwn(value ?? {}, 'subscriptionEmail');
-  const authFields = subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
-  const paths = subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
+  const authFields = proxied ? ['seatProxy', 'configurationDirectory']
+    : subscription ? ['subscriptionEmail'] : ['configurationDirectory', 'apiKeyFile'];
+  const paths = proxied ? [value?.configurationDirectory] : subscription ? [] : [value?.configurationDirectory, value?.apiKeyFile];
   const pool = Object.hasOwn(value ?? {}, 'accountPoolFile') ? ['accountPoolFile'] : [];
   const effort = Object.hasOwn(value ?? {}, 'effort') ? ['effort'] : [];
   const topicModels = Object.hasOwn(value ?? {}, 'topicModels') ? ['topicModels'] : [];
   const validEffort = effort => ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
   const validTopicModel = item => closed(item, ['topicId', 'model', 'effort',
-    ...(Object.hasOwn(item ?? {}, 'subagentModel') ? ['subagentModel'] : [])])
+    ...(Object.hasOwn(item ?? {}, 'subagentModel') ? ['subagentModel'] : []),
+    ...(Object.hasOwn(item ?? {}, 'separateSeat') ? ['separateSeat'] : [])])
+    && (!Object.hasOwn(item, 'separateSeat') || item.separateSeat === true)
     && typeof item.topicId === 'string' && /^[1-9][0-9]{0,18}$/.test(item.topicId)
     && typeof item.model === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(item.model)
     && validEffort(item.effort)
@@ -133,6 +164,7 @@ async function ownerProfile(path) {
   const displayName = Object.hasOwn(value ?? {}, 'displayName') ? ['displayName'] : [];
   const guidance = Object.hasOwn(value ?? {}, 'bodyGuidanceFile') ? ['bodyGuidanceFile'] : [];
   const memory = Object.hasOwn(value ?? {}, 'sharedDmk') ? ['sharedDmk'] : [];
+  const memoryAnchor = Object.hasOwn(value ?? {}, 'dmkResumeCommands') ? ['dmkResumeCommands'] : [];
   const skills = Object.hasOwn(value ?? {}, 'sharedSkillsDirectory') ? ['sharedSkillsDirectory'] : [];
   const skillAnchor = Object.hasOwn(value ?? {}, 'skillResumeAnchor') ? ['skillResumeAnchor'] : [];
   const skillContinuity = Object.hasOwn(value ?? {}, 'skillContinuity') ? ['skillContinuity'] : [];
@@ -144,9 +176,10 @@ async function ownerProfile(path) {
   const budget = Object.hasOwn(value ?? {}, 'maxBudgetUsd') ? ['maxBudgetUsd'] : [];
   const consoleDefault = Object.hasOwn(value ?? {}, 'consoleDefault') ? ['consoleDefault'] : [];
   if (!closed(value, ['sdk', 'binary', 'cwd', 'home', ...authFields, ...pool, ...consoleDefault,
-      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
+      'cliVersion', 'model', ...effort, ...topicModels, ...displayName, ...guidance, ...memory, ...memoryAnchor, ...skills, ...skillAnchor, ...skillContinuity, ...foundation, ...messaging, ...homePublisher, ...hostTools,
       ...hostToolDirectory, ...budget, 'matrixStatusCommand', 'body'])
       || !closed(value.body, ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'])
+      || (proxied && (subscription || pool.length || !validSeatProxy(value.seatProxy)))
       || (pool.length && (!subscription || typeof value.accountPoolFile !== 'string'
         || !isAbsolute(value.accountPoolFile)))
       || ![value.sdk, value.binary, value.cwd, value.home, ...paths]
@@ -159,6 +192,7 @@ async function ownerProfile(path) {
         || new Set(value.skillResumeAnchor).size !== value.skillResumeAnchor.length
         || !value.skillResumeAnchor.every(hash => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))))
       || (skillContinuity.length > 0 && (!skills.length || !validSkillContinuity(value.skillContinuity)))
+      || (memoryAnchor.length > 0 && (!memory.length || !validDmkResumeCommands(value)))
       || (messaging.length > 0 && !(typeof value.matrixMessaging === 'string'
         ? isAbsolute(value.matrixMessaging)
         : closed(value.matrixMessaging, ['connection', 'objectToolSchemas'])
@@ -462,7 +496,14 @@ async function providerEnvironment(profile, signal) {
   const env = {
     PATH: '/usr/bin:/bin', HOME: profile.home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
-  if (profile.apiKeyFile) {
+  if (profile.seatProxy) {
+    Object.assign(env, {
+      CLAUDE_CONFIG_DIR: profile.configurationDirectory,
+      ANTHROPIC_UNIX_SOCKET: profile.seatProxy.socket, ANTHROPIC_BASE_URL: 'http://localhost',
+      CLAUDE_CODE_OAUTH_TOKEN: SEAT_PROXY_PLACEHOLDER,
+      CLAUDE_CODE_SUBSCRIPTION_TYPE: profile.seatProxy.subscriptionType,
+    });
+  } else if (profile.apiKeyFile) {
     const key = (await privateBytes(profile.apiKeyFile, 4096)).toString('utf8').trim();
     if (!/^[!-~]+$/.test(key)) throw new Error('Invalid provider credential');
     env.ANTHROPIC_API_KEY = key;
@@ -474,7 +515,9 @@ async function providerEnvironment(profile, signal) {
     cwd: profile.cwd, env, signal, timeout: 5000, maxBuffer: 8192,
   });
   const auth = JSON.parse(stdout);
-  const selected = profile.subscriptionEmail
+  const selected = profile.seatProxy
+    ? auth.authMethod === 'oauth_token' && auth.apiKeySource == null
+    : profile.subscriptionEmail
     ? auth.authMethod === 'claude.ai' && auth.email === profile.subscriptionEmail && auth.apiKeySource == null
     : auth.authMethod === 'api_key' && auth.apiKeySource === 'ANTHROPIC_API_KEY';
   if (auth.loggedIn !== true || auth.apiProvider !== 'firstParty' || !selected) {
@@ -494,6 +537,7 @@ function topicProfile(profile, topicId) {
   return selection ? {
     ...profile, model: selection.model, effort: selection.effort,
     ...(selection.subagentModel ? { subagentModel: selection.subagentModel } : {}),
+    ...(selection.separateSeat === true ? { separateSeat: true } : {}),
   } : profile;
 }
 
@@ -606,6 +650,8 @@ async function observeFailover(owner, native) {
 }
 
 async function observeUsage(profile) {
+  // A proxied body's usage is recorded centrally by the seat proxy.
+  if (profile.seatProxy) return {};
   const deadline = AbortSignal.timeout(10000);
   const env = await providerEnvironment(profile, deadline);
   // The SDK suppresses account-limit retrieval under this option. The
@@ -935,6 +981,30 @@ async function main() {
     process.exitCode = code ?? 1;
     return;
   }
+  if (flag === '--console-workspace-settle' && extra.length === 0) {
+    // An owner settle of a committed topic workspace move: the selected
+    // console worker moves its profile, transcript and resident console.
+    const request = (await frames(process.stdin).next()).value;
+    const fields = ['topicId', 'workspace', 'from', 'sessionId'];
+    if (request === null || typeof request !== 'object' || Array.isArray(request)
+        || !Object.keys(request).every(key => fields.includes(key))
+        || typeof request.topicId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.topicId)
+        || typeof request.workspace !== 'string' || !isAbsolute(request.workspace)
+        || typeof request.from !== 'string' || !isAbsolute(request.from)
+        || ('sessionId' in request && (typeof request.sessionId !== 'string' || !UUID.test(request.sessionId)))) {
+      throw new Error('Invalid workspace settle request');
+    }
+    const profile = await consoleSelection(request.topicId);
+    if (!profile) throw new Error('No owner-selected console for this topic');
+    const child = spawn('/usr/bin/python3', ['-B',
+      join(dirname(new URL(import.meta.url).pathname), 'console-worker.py'), '--workspace-settle', profile],
+      { stdio: ['pipe', 'inherit', 'inherit'] });
+    const finished = once(child, 'exit');
+    child.stdin.end(JSON.stringify(request) + '\n');
+    const [code] = await finished;
+    process.exitCode = code ?? 1;
+    return;
+  }
   if (flag === '--sdk-topic-receipt' && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
@@ -1099,7 +1169,7 @@ async function main() {
       || (handoffAcknowledgement && (!routedHostAccess
         || nativeGoalCommand || progressOffered || attachments !== undefined
         || outputDirectory !== undefined))
-      || (subscriptionRequired && !profile.subscriptionEmail)
+      || (subscriptionRequired && !subscribed(profile))
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
@@ -1191,6 +1261,8 @@ async function main() {
         native: first.resume?.sessionId ?? first.freshNativeSessionId,
         resumed: !!first.resume, scope: first.resume?.scope,
         sdk: true,
+        // An arbiter topic keeps off the slots other sessions are using.
+        ...(profile.separateSeat === true ? { separate: true } : {}),
         // An early (headroom) move that cannot commit continues on the usable origin.
         allowProactive: true,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
@@ -1219,7 +1291,7 @@ async function main() {
       env = await providerEnvironment(profile, stop.signal);
     } catch {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
-        outcome: { phase: 'not_submitted', reason: profile.subscriptionEmail
+        outcome: { phase: 'not_submitted', reason: subscribed(profile)
           ? 'claude_subscription_auth_unverified' : 'claude_api_auth_unverified' },
       }, stop.signal);
       return;
@@ -1241,7 +1313,7 @@ async function main() {
       // The API-key path needs subprocess credential isolation. The paired
       // subscription environment contains no provider credential variables.
       // On Linux the scrub option also confines Bash in a user namespace.
-      if (!profile.subscriptionEmail) env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+      if (!subscribed(profile)) env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
       if (profile.hostToolDirectory) env.PATH += `:${profile.hostToolDirectory}`;
     };
     hostEnvironment();
@@ -1255,7 +1327,7 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const forSkills = (revision, chat) => turnScope(profile, binding ?? '', revision,
+    const forSkills = (revision, chat, selected = profile) => turnScope(selected, binding ?? '', revision,
       foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
     let selectedSkillRevision, continuityScope, activeScope, resumeScopes;
     const selectScopes = () => {
@@ -1266,11 +1338,22 @@ async function main() {
       // Topics started before an owner selected the compatible layout may be
       // indexed by its exact inventory digest. Keep the original scope for
       // those sessions. All other scope coordinates are still recomputed.
+      const revisions = new Set([selectedSkillRevision]);
       if (compatibleSkillLayout(profile.skillContinuity, skills)) {
         for (const revision of new Set([skills.revision, profile.skillContinuity.inventoryRevision])) {
           if (!revision) continue;
+          revisions.add(revision);
           resumeScopes.add(forSkills(revision));
           if (messaging) resumeScopes.add(forSkills(revision, messaging));
+        }
+      }
+      // A DMK runtime upgrade changes only its server command; the owner lists
+      // the earlier commands so the sessions recorded under them keep history.
+      for (const command of profile.sharedDmk ? profile.dmkResumeCommands ?? [] : []) {
+        const earlier = { ...profile, sharedDmk: { ...profile.sharedDmk, command } };
+        for (const revision of revisions) {
+          resumeScopes.add(forSkills(revision, undefined, earlier));
+          if (messaging) resumeScopes.add(forSkills(revision, messaging, earlier));
         }
       }
     };
@@ -1319,8 +1402,15 @@ async function main() {
         hostTools, fullAccess, scopeController, sessionInstructions];
       const beforeContinuity = turnScope(...beforeInputs);
       const beforeActive = messaging ? turnScope(...beforeInputs, messaging) : beforeContinuity;
-      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope].includes(first.resume.scope)
-        ? first.resume : undefined;
+      // Sessions recorded under an earlier DMK command are proved the same way.
+      const earlierScopes = (before.sharedDmk ? before.dmkResumeCommands ?? [] : []).flatMap(command => {
+        const earlier = { ...before, sharedDmk: { ...before.sharedDmk, command } };
+        const inputs = [earlier, binding ?? '', skillScopeRevision(earlier, skills), foundation,
+          hostTools, fullAccess, scopeController, sessionInstructions];
+        return messaging ? [turnScope(...inputs), turnScope(...inputs, messaging)] : [turnScope(...inputs)];
+      });
+      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
+        .includes(first.resume.scope) ? first.resume : undefined;
       // A quota move follows the broker's recorded decision: it is journaled
       // first and commits only while that decision is still the latest.
       const journal = prior && Number.isSafeInteger(handoff.decision)
@@ -1340,8 +1430,8 @@ async function main() {
         account = { ...account, previousScope: prior.scope };
         handedOff = { sessionId: prior.sessionId,
           scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
-      } else if (handoff.reason === 'headroom') {
-        // An early move offered before any refusal did not commit. The pinned
+      } else if (handoff.reason === 'headroom' || handoff.reason === 'separate') {
+        // An early or separating move offered before any refusal did not commit. The pinned
         // origin is still usable: run this turn there, as if none was offered.
         account = handoff.from;
         profile = withSubscription(profile, account);
@@ -1354,6 +1444,8 @@ async function main() {
         }
         hostEnvironment();
         selectScopes();
+        // No move is pending any more: the turn is an ordinary pinned resume.
+        handoff = undefined;
       } else {
         await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: { phase: 'not_submitted',
           reason: committed?.reason ?? 'claude_pinned_subscription_scope_unavailable' } }, stop.signal);
@@ -1397,8 +1489,13 @@ async function main() {
     const continuedAccount = account?.previousScope === first.resume?.scope && account?.previousScope !== undefined;
     const retained = previous ?? legacy ?? (continuedAccount ? first.resume : undefined);
     if (account && first.resume && retained?.sessionId !== first.resume.sessionId) {
+      // The slot is usable but the retained scope matches none this profile
+      // can resume (for example an owner changed a scope input). Capacity
+      // would never help, and the transcript is not proven gone either: hold
+      // the input for an owner configuration fix, keeping the session.
       await writeFrame(process.stdout, { ...correlation, type: 'outcome',
-        outcome: { phase: 'not_submitted', reason: 'claude_pinned_subscription_scope_unavailable' },
+        outcome: { phase: 'not_submitted', reason: handoff ? 'claude_pinned_subscription_scope_unavailable'
+          : 'claude_resume_scope_unproved' },
       }, stop.signal);
       return;
     }
@@ -1407,7 +1504,7 @@ async function main() {
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
       let current = await ownerProfile(path);
-      if (subscriptionRequired && !current.subscriptionEmail) return false;
+      if (subscriptionRequired && !subscribed(current)) return false;
       if (current.accountPoolFile !== profile.accountPoolFile) return false;
       if (account) {
         const latest = await subscriptionPool(current, 'select', { ...poolSelection, allowHandoff: false }, stop.signal);
@@ -1571,7 +1668,7 @@ async function main() {
         recoveredHistory = historySeed;
       }
     }
-    const nativeCatalog = fullAccess && !!profile.subscriptionEmail && profile.hostTools === undefined;
+    const nativeCatalog = fullAccess && subscribed(profile) && profile.hostTools === undefined;
     const turnCwd = legacy ? profileCwd : profile.cwd;
     // Background agents exist only with the native tool catalog, whose
     // claude_code preset also provides SendMessage to resume them by ID.

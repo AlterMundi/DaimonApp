@@ -187,8 +187,7 @@ admission can still be settling) is retried with a fresh binding every two
 seconds until `timeout_seconds`. The receipt keeps `submit_refusals` and the
 Gateway's own refusal text (`last_refusal`, the JSON error the control command
 prints on stdout).
-While Claude serves the general conversation, or stands in for an exhausted
-Codex, the Gateway sends every original to the general's Claude route, which
+While Claude serves the general conversation, the Gateway sends every original to the general's Claude route, which
 only the paired human reaches. The canary's original (client surface
 `deploy-canary` with an explicit `#<target>` selector) keeps the ordinary
 selector route instead. Before that, on 2026-12-08, every canary was refused

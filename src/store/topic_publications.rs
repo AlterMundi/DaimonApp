@@ -537,6 +537,8 @@ pub(super) fn accepted_portable_original_on(
 }
 
 // The transport receives one derived view of an ordinary completed exchange.
+// A Telegram-authored original is already in the human's Telegram chat, so
+// the entry projection carries only the reply; legacy rows remain drainable.
 const PORTABLE_EXCHANGE_SCOPE: &str = r#"(p.kind IN ('portable_topic_exchange','portable_entry_exchange','portable_topic_original','portable_entry_original')
     AND t.status='completed' AND t.execution_harness<>'codex' AND t.private_handoff=0
     AND EXISTS(
@@ -569,6 +571,9 @@ pub(super) fn portable_exchange_on(
     {
         return Ok(());
     }
+    // The human's own Telegram text is never echoed back into Telegram: the
+    // entry topic shares the chat (and Telegram's combined view) with the
+    // topic where it was written. Only an app original is projected.
     let (target, kind, label) = match source.channel.as_str() {
         "conversation" => (input.target, "portable_topic_exchange", "Conversation"),
         channel
@@ -591,7 +596,7 @@ pub(super) fn portable_exchange_on(
          JOIN sessions w ON w.id=t.session_id
          WHERE t.id=?6 AND t.from_user_id=?1 AND t.private_handoff=0 AND r.item_id='final' AND length(trim(r.body))>0
            AND EXISTS(SELECT 1 FROM users u WHERE u.tg_user_id=?1 AND u.allowed=1)
-           AND (projection.position<>0 OR (length(trim(?4))>0
+           AND (projection.position<>0 OR (?2<>'portable_entry_exchange' AND length(trim(?4))>0
              AND NOT EXISTS(SELECT 1 FROM topic_publications original
                WHERE original.local_turn=t.id AND original.session_id=s.id
                  AND original.kind=projection.kind AND original.source=current.id)))

@@ -176,17 +176,6 @@ pub(super) fn arbiter_goal_refused(shared: &AppShared, key: SessionKey) -> bool 
         .is_some_and(|cfg| cfg.arbiter(key).is_some())
 }
 
-/// While Claude stands in for an exhausted Codex general, the general's goal
-/// is still its Codex thread's native goal (docs/provider-fallback.md): goal
-/// controls keep reaching that goal, as they do when Codex serves it.
-pub(super) fn general_codex_goal(shared: &AppShared, key: SessionKey) -> bool {
-    shared.config.interaction.as_ref().is_some_and(|cfg| {
-        cfg.entry() == key
-            && cfg.general_harness() == crate::execution::Harness::Codex
-            && cfg.general_claude(key).is_some()
-    })
-}
-
 /// Owner-configured wall-clock cap of one arbiter turn, if any.
 pub(super) fn arbiter_turn_cap(shared: &AppShared, key: SessionKey) -> Option<std::time::Duration> {
     shared
@@ -223,9 +212,6 @@ pub(super) fn portable_goal_unavailable(
     shared: &AppShared,
     key: SessionKey,
 ) -> Option<&'static str> {
-    if general_codex_goal(shared, key) {
-        return None;
-    }
     if super::general::claude(shared, key).is_some() {
         return Some(crate::interaction::ForegroundEngine::Claude.name());
     }

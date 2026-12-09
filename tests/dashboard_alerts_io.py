@@ -198,8 +198,12 @@ class Receiving(unittest.TestCase):
         with self.assertRaises(AlertsUnavailable): self.receiver.acknowledge('fixture', 'foreign', 'no')
         self.publish(dict(self.projection, revision=2, processing_state='resolved'))
         self.receiver.tick()
-        self.assertEqual(len(self.sender.calls), 2)
-        self.assertEqual(self.sender.calls[-1]['processing_state'], 'resolved')
+        # A resolution leaves the human's view silently: no resolution notice is sent.
+        self.assertEqual(len(self.sender.calls), 1)
+        resolution = [d for d in self.incident()['deliveries'] if d['projection']['processing_state'] == 'resolved']
+        self.assertEqual([d['state'] for d in resolution], ['failed'])
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertEqual(local[resolution[0]['delivery_id']]['withheld_reason'], 'resolution_silent')
         self.assertEqual(self.receiver.snapshot()['incidents'], [])
         self.assertEqual(self.receiver.snapshot()['resolved_incidents'][0]['projection']['processing_state'], 'resolved')
 
@@ -508,12 +512,12 @@ class Receiving(unittest.TestCase):
         local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
         self.assertEqual({local[d['delivery_id']]['outcome'] for d in deliveries}, {'withheld'})
         self.assertEqual({local[d['delivery_id']]['withheld_reason'] for d in deliveries},
-                         {'open_notice_not_shown', 'resolved_within_grace'})
+                         {'resolution_silent', 'resolved_within_grace'})
         # A restart cannot turn a withheld notice into a late send.
         self.make_receiver().tick()
         self.assertEqual([p['incident_id'] for p in self.sender.calls], [])
 
-    def test_persistent_critical_incident_is_told_once_and_its_resolution_follows(self):
+    def test_persistent_critical_incident_is_told_once_and_its_resolution_is_silent(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
         self.publish(self.attention_incident('attention-2'))
@@ -526,9 +530,9 @@ class Receiving(unittest.TestCase):
         self.publish(self.attention_incident('attention-2', revision=2, processing_state='resolved'))
         self.receiver.tick()
         sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-2']
-        self.assertEqual(sent, ['open', 'resolved'])
+        self.assertEqual(sent, ['open'])
 
-    def test_escalation_within_grace_and_unnoticed_long_outage_reach_the_human(self):
+    def test_escalation_within_grace_reaches_the_human_and_resolved_outage_stays_silent(self):
         self.config['alerts']['human_grace_seconds'] = 180
         self.receiver = self.make_receiver()
         self.publish(self.attention_incident('attention-4', severity='warning'))
@@ -537,14 +541,161 @@ class Receiving(unittest.TestCase):
         self.receiver.grace = 0
         self.receiver.tick()
         self.assertIn('attention-4', [p['incident_id'] for p in self.sender.calls])
-        # Resolved before this receiver saw it, but it lasted longer than the grace period.
+        # Resolved before this receiver saw it, even after a long outage: nothing reaches the human.
         self.receiver.grace = 180
         self.publish(self.attention_incident('attention-5'))
         self.publish(self.attention_incident('attention-5', revision=2, processing_state='resolved'))
         self.receiver.grace = -1  # Its duration exceeds the grace period.
         self.receiver.tick()
         sent = [p['processing_state'] for p in self.sender.calls if p['incident_id'] == 'attention-5']
-        self.assertEqual(sent, ['open', 'resolved'])
+        self.assertEqual(sent, [])
+        local = {d['outcome'] for d in self.receiver.snapshot()['local_deliveries']
+                 if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
+        self.assertEqual(local, {'withheld'})
+        reasons = {d['withheld_reason'] for d in self.receiver.snapshot()['local_deliveries']
+                   if d['delivery_id'] in {x['delivery_id'] for x in self.deliveries_of('attention-5')}}
+        self.assertEqual(reasons, {'already_resolved', 'resolution_silent'})
+
+    def test_resolved_outage_with_unconfirmed_work_is_told_once(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-7'))
+        self.publish(self.attention_incident('attention-7', revision=2, processing_state='resolved',
+                                             work_preserved=False))
+        self.receiver.grace = -1  # Its duration exceeds the grace period.
+        self.receiver.tick()
+        sent = [p for p in self.sender.calls if p['incident_id'] == 'attention-7']
+        # Possible work loss is never hidden: the open notice goes out once, carrying the loss.
+        self.assertEqual([(p['processing_state'], p['work_preserved']) for p in sent], [('open', False)])
+        self.make_receiver().tick()
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-7']), 1)
+
+    def test_incident_resolved_after_triage_is_withheld_before_send(self):
+        self.publish(self.attention_incident('attention-8'))
+        original = self.receiver.dispatch
+        def resolved_meanwhile(delivery, withhold=None):
+            # The open view was read at tick start; the incident resolves before the send.
+            if delivery['incident_id'] == 'attention-8' and delivery['projection']['processing_state'] == 'open':
+                self.publish(self.attention_incident('attention-8', revision=2, processing_state='resolved'))
+            return original(delivery, withhold=withhold)
+        self.receiver.dispatch = resolved_meanwhile
+        self.receiver.tick()
+        self.receiver.dispatch = original
+        self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
+        local = {d['delivery_id']: d for d in self.receiver.snapshot()['local_deliveries']}
+        [opened] = [d for d in self.deliveries_of('attention-8') if d['projection']['processing_state'] == 'open']
+        self.assertEqual(opened['state'], 'failed')
+        self.assertEqual(local[opened['delivery_id']]['withheld_reason'], 'already_resolved')
+        # A restart cannot turn the withheld notice into a late send.
+        self.make_receiver().tick()
+        self.assertNotIn('attention-8', [p['incident_id'] for p in self.sender.calls])
+
+    def test_failed_reread_before_send_retries_and_still_delivers(self):
+        self.publish(self.attention_incident('attention-9'))
+        original, failures = self.client.call, []
+        def transient(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-9') and not failures:
+                failures.append(path)
+                raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = transient
+        self.receiver.tick()
+        self.client.call = original
+        self.assertEqual(len(failures), 1)
+        self.assertNotIn('attention-9', [p['incident_id'] for p in self.sender.calls])
+        # Nothing was claimed: the notice stays pending and is not stranded locally.
+        self.assertEqual({d['state'] for d in self.deliveries_of('attention-9')}, {'pending'})
+        local = {d['delivery_id'] for d in self.receiver.snapshot()['local_deliveries']}
+        self.assertFalse(local & {d['delivery_id'] for d in self.deliveries_of('attention-9')})
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-9'],
+                         ['attention-9'])
+
+    def test_persistently_failing_reread_does_not_block_other_deliveries(self):
+        self.publish(self.attention_incident('attention-11'))
+        self.publish(self.attention_incident('attention-12'))
+        original, failures = self.client.call, []
+        def gone(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-11'):
+                failures.append(path)
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = gone
+        self.receiver.tick()
+        self.client.call = original
+        self.assertTrue(failures)
+        self.assertEqual([p['incident_id'] for p in self.sender.calls if p['incident_id'] == 'attention-12'],
+                         ['attention-12'])
+        self.assertNotIn('attention-11', [p['incident_id'] for p in self.sender.calls])
+        self.assertEqual({d['state'] for d in self.deliveries_of('attention-11')}, {'pending'})
+        # A delivery already claimed here returns before any re-read, even if that read now fails.
+        [sent] = self.deliveries_of('attention-12')
+        def unreadable(method, path, shape, value=None):
+            if method == 'GET' and path.endswith('/incidents/fixture/attention-12'):
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = unreadable
+        self.receiver.dispatch({**sent, 'projection': {**sent['projection'], 'processing_state': 'open'}})
+        self.client.call = original
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-12']), 1)
+
+    def test_failed_claim_stops_the_tick_and_strands_no_later_delivery(self):
+        self.publish(self.attention_incident('attention-13'))
+        self.publish(self.attention_incident('attention-14'))
+        original, claims = self.client.call, []
+        def down(method, path, shape, value=None):
+            if method == 'POST' and path.endswith('/claim'):
+                claims.append(path)
+                raise AlertsUnavailable('service_unavailable')
+            return original(method, path, shape, value)
+        self.client.call = down
+        self.receiver.tick()
+        self.client.call = original
+        # The first claim failed after its local intent; no later delivery was claimed locally.
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(self.sender.calls, [])
+        snapshot = self.receiver.snapshot()
+        self.assertEqual((snapshot['state'], snapshot['error']), ('unavailable', 'service_unavailable'))
+        local = {d['delivery_id'] for d in snapshot['local_deliveries']}
+        self.assertEqual(len(local), 1)
+        others = [d for i in ('credit-1', 'attention-13', 'attention-14') for d in self.deliveries_of(i)
+                  if d['delivery_id'] not in local]
+        self.assertEqual(len(others), 2)
+        self.assertEqual({d['state'] for d in others}, {'pending'})
+        # They are still delivered once the service is back.
+        self.receiver.tick()
+        self.assertEqual(len(self.sender.calls), 2)
+
+    def test_failing_rereads_take_no_slot_from_other_deliveries(self):
+        failing = [f'attention-gone-{n}' for n in range(10)]
+        for incident in failing:
+            self.publish(self.attention_incident(incident))
+        self.publish(self.attention_incident('attention-15'))
+        original = self.client.call
+        def gone(method, path, shape, value=None):
+            if method == 'GET' and path.rsplit('/', 1)[-1] in failing:
+                raise AlertsUnavailable('not_found')
+            return original(method, path, shape, value)
+        self.client.call = gone
+        self.receiver.tick()
+        self.client.call = original
+        sent = [p['incident_id'] for p in self.sender.calls]
+        self.assertIn('attention-15', sent)
+        self.assertFalse(set(failing) & set(sent))
+        for incident in failing:
+            self.assertEqual({d['state'] for d in self.deliveries_of(incident)}, {'pending'})
+
+    def test_resolved_within_grace_with_unconfirmed_work_is_still_told(self):
+        self.config['alerts']['human_grace_seconds'] = 180
+        self.receiver = self.make_receiver()
+        self.publish(self.attention_incident('attention-10'))
+        self.publish(self.attention_incident('attention-10', revision=2, processing_state='resolved',
+                                             work_preserved=False))
+        self.receiver.tick()
+        sent = [p for p in self.sender.calls if p['incident_id'] == 'attention-10']
+        self.assertEqual([(p['processing_state'], p['work_preserved']) for p in sent], [('open', False)])
+        self.make_receiver().tick()
+        self.assertEqual(len([p for p in self.sender.calls if p['incident_id'] == 'attention-10']), 1)
 
     def test_interrupted_withhold_never_releases_a_resolution_note(self):
         self.config['alerts']['human_grace_seconds'] = 180

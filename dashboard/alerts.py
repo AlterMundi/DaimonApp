@@ -30,6 +30,10 @@ class AlertsUnavailable(Exception):
     """Safe codes only; never propagate credential-bearing network exceptions."""
 
 
+class DeliveryDeferred(AlertsUnavailable):
+    """A pre-claim incident re-read for one delivery failed; nothing local or remote was claimed."""
+
+
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
         raise AlertsUnavailable('invalid_identifier')
@@ -424,18 +428,28 @@ class Receiver:
                     self.sender.verify()
                 deliveries, _ = self.client.collection('/v1/deliveries', 'DeliveryPage',
                     adapter_id=self.adapter, state='pending')
-                handled, now = 0, time.time()
+                handled, now, failed = 0, time.time(), None
                 open_keys = {(r['projection']['producer_id'], r['projection']['incident_id']): r['projection']
                              for r in incidents}
                 for delivery in deliveries:
                     if self.closed.is_set() or handled >= 10:
                         break
                     if delivery['receiving_scope'] == self.scope and delivery['adapter_id'] == self.adapter:
-                        decision = self.triage(delivery, now, open_keys)
-                        if decision == 'wait':
+                        try:
+                            decision = self.triage(delivery, now, open_keys)
+                            if decision == 'wait':
+                                continue
+                            self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+                        except DeliveryDeferred as error:
+                            # Only a failed re-read before any claim is isolated: the delivery
+                            # stays pending, retries next tick and takes no slot from the others.
+                            # Anything at or after the local claim, or any transport failure,
+                            # stops the tick so no later delivery is claimed into a dead service.
+                            failed = failed or error
                             continue
                         handled += 1
-                        self.dispatch(delivery, withhold=None if decision == 'send' else decision)
+                if failed is not None:
+                    raise failed
         except (AlertsUnavailable, ProviderUnavailable, OSError, ValueError, KeyError, sqlite3.Error) as error:
             code = str(error) if isinstance(error, AlertsUnavailable) else 'receiving_unavailable'
             with self.lock:
@@ -467,6 +481,15 @@ class Receiver:
             self.authorized()
             self.receipt(row['delivery_id'], json.loads(row['receipt']))
 
+    def reread(self, value):
+        """Pre-claim re-read; an incident gone or rebound defers only this delivery."""
+        try:
+            return self.incident_of(value)
+        except AlertsUnavailable as error:
+            if str(error) in ('not_found', 'incident_binding_mismatch'):
+                raise DeliveryDeferred(str(error)) from None
+            raise
+
     def incident_of(self, value):
         route = f"/v1/incidents/{identifier(value['producer_id'])}/{identifier(value['incident_id'])}"
         current = self.client.call('GET', route, 'Incident')
@@ -488,24 +511,21 @@ class Receiver:
         """send, wait, or a withholding reason; the human only hears what concerns them."""
         value = delivery['projection']
         if value['processing_state'] == 'resolved':
-            # A resolution note only follows an open notice the human may have seen.
-            # An interrupted withhold stays uncertain in the service; its local intent says it was never sent.
-            with self.database() as db:
-                withheld = {row[0] for row in db.execute('SELECT delivery_id FROM withheld')}
-            shown = any(d['adapter_id'] == self.adapter and d['delivery_id'] != delivery['delivery_id']
-                        and d['projection']['processing_state'] == 'open'
-                        and (d['state'] == 'delivered'
-                             or d['state'] == 'uncertain' and d['delivery_id'] not in withheld)
-                        for d in self.incident_of(value)['deliveries'])
-            return 'send' if shown else 'open_notice_not_shown'
+            # A resolved incident simply leaves the human's view: no resolution note is
+            # ever sent. The resolution reason stays in the service record and the daimon report.
+            return 'resolution_silent'
         key = (value['producer_id'], value['incident_id'])
         current = open_keys.get(key)
         if current is None:
             # Not in the open view (resolved or beyond a truncated view): confirm before deciding.
-            current = self.incident_of(value)['projection']
-            if (current['processing_state'] == 'resolved'
-                    and current['updated_at'] - delivery['created_at'] < self.grace):
-                return 'resolved_within_grace'
+            current = self.reread(value)['projection']
+            if current['processing_state'] == 'resolved':
+                if current['work_preserved']:
+                    # Already resolved before this receiver could tell it, with nothing lost.
+                    return ('resolved_within_grace' if current['updated_at'] - delivery['created_at'] < self.grace
+                            else 'already_resolved')
+                # Possible work loss is never hidden, not even within the grace: the open
+                # notice is sent once and its wording carries the unconfirmed work.
         # The current severity decides, so a later escalation still reaches the human.
         waiting = current['processing_state'] == 'open' and now - delivery['created_at'] < self.grace
         if waiting:
@@ -540,6 +560,24 @@ class Receiver:
                 or value['incident_id'] != delivery['incident_id']):
             raise AlertsUnavailable('delivery_binding_mismatch')
         delivery_id, request_id = identifier(delivery['delivery_id']), secrets.token_hex(16)
+        with self.database() as db:
+            # Read-only: a delivery already claimed here returns before any service call,
+            # so a re-read that can no longer succeed never touches it again.
+            claimed = db.execute("SELECT 1 FROM attempts WHERE delivery_id=? AND NOT (state='receipted' AND updated<?)",
+                                 (delivery_id, int(time.time()) - 30 * 86400)).fetchone()
+        if claimed:
+            return  # Restart or a parallel receiver can never repeat the send.
+        if not withhold and value['processing_state'] == 'open':
+            # The open view was read at tick start; an incident resolved since then,
+            # with nothing lost, is withheld instead of announced as a stale outage.
+            # Re-read before any local or service claim, so a failure here only
+            # retries on the next tick and never strands an unsent notice.
+            current = self.reread(value)['projection']
+            if current['processing_state'] == 'resolved' and current['work_preserved']:
+                withhold = 'already_resolved'
+            elif current['processing_state'] == 'resolved':
+                # Resolved with work not confirmed safe: the open notice carries that loss.
+                value = {**value, 'work_preserved': False}
         with self.database() as db:
             db.execute("DELETE FROM attempts WHERE state='receipted' AND updated<?", (int(time.time()) - 30 * 86400,))
             db.execute('DELETE FROM withheld WHERE delivery_id NOT IN (SELECT delivery_id FROM attempts)')

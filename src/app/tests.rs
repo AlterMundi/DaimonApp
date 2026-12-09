@@ -1565,6 +1565,194 @@ async fn topic_workspace_migration_prepares_idempotently_and_keeps_the_native_se
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+async fn root_chat_codex_session_moves_into_its_own_folder_and_keeps_its_thread() {
+    let (mut app, _db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    let previous = tempfile::tempdir().unwrap();
+    let canonical = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    // The validated entry (general conversation) is always a topic > 0, so the
+    // root chat is never the general conversation and has no portable route.
+    let key = SessionKey::new(100, None);
+    assert_ne!(app.shared.config.interaction.as_ref().unwrap().entry(), key);
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    store.set_session_cwd(key, previous.path()).unwrap();
+    store
+        .set_session_codex_thread(key, "root-native-thread")
+        .unwrap();
+    let run = |args: String| creation::workspace_owner_command(&app, 100, &args);
+
+    let status = run("status 0".into()).unwrap();
+    assert_eq!(status["topic"], 0);
+    assert_eq!(status["folder_ready"], false);
+    let plan = run(format!("plan 0 {}", stored.id)).unwrap();
+    assert_eq!(plan["harness"], "codex");
+    assert_eq!(plan["changes_applied"], false);
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+
+    // Adoption, set-cwd and a repository stay per topic.
+    std::process::Command::new("git")
+        .current_dir(canonical.path())
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    let repo = canonical.path().canonicalize().unwrap();
+    let id = "018f0c7e-0000-7000-8000-0000000000cc";
+    for refused in [
+        format!("adopt 0 {}", stored.id),
+        format!("set-cwd 0 {} {}", stored.id, root.path().display()),
+        format!("plan 0 {} {}", stored.id, repo.display()),
+        format!("prepare 0 {} {id} {}", stored.id, repo.display()),
+        format!("prepare -1 {} {id}", stored.id),
+    ] {
+        assert!(run(refused.clone()).is_err(), "{refused} must be refused");
+    }
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+
+    // Preparation adopts a root-chat folder that no topic parser accepts.
+    let prepare = format!("prepare 0 {} {id}", stored.id);
+    let first = run(prepare.clone()).unwrap();
+    assert_eq!(first["state"], "prepared");
+    assert_eq!(first["topic"], 0);
+    assert_eq!(first["harness"], "codex");
+    assert_eq!(first["native_session"], "root-native-thread");
+    assert_eq!(first["continuity_created"], true);
+    let folder = store.topic_folder(key, 100).unwrap().unwrap();
+    assert_eq!(
+        folder,
+        root.path()
+            .canonicalize()
+            .unwrap()
+            .join("Root chat--100-root")
+    );
+    assert_eq!(first["target_cwd"], serde_json::json!(folder));
+    let continuity = std::fs::read_to_string(folder.join("CONTINUITY.md")).unwrap();
+    assert!(continuity.starts_with("# Root chat\n"));
+    assert!(continuity.contains("Source: the root chat"));
+    assert!(continuity.contains("purpose of this conversation"));
+    assert!(continuity.contains("this conversation moved into its own workspace"));
+    assert!(!continuity.contains("this topic"));
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    let mut retried = run(prepare.clone()).unwrap();
+    assert_eq!(retried["continuity_created"], false);
+    retried["continuity_created"] = serde_json::json!(true);
+    assert_eq!(retried, first);
+
+    // Commit switches the cwd and keeps the same Codex thread for the next turn.
+    let commit = format!("commit 0 {} {id}", stored.id);
+    let committed = run(commit.clone()).unwrap();
+    assert_eq!(committed["state"], "committed");
+    assert_eq!(committed["native_resume_pending"], true);
+    assert_eq!(committed["working_directory"], serde_json::json!(folder));
+    let current = store.get_session(key).unwrap().unwrap();
+    assert_eq!(current.id, stored.id);
+    assert_eq!(current.cwd, folder);
+    assert_eq!(
+        current.codex_thread_id.as_deref(),
+        Some("root-native-thread")
+    );
+    assert_eq!(run(commit).unwrap(), committed);
+    assert_eq!(run(prepare).unwrap(), committed);
+    assert_eq!(run("status 0".into()).unwrap()["folder_ready"], true);
+
+    // A topic created outside a managed root from the root chat (here in
+    // another chat) never inherits the root chat's folder or a directory
+    // under it; it starts in the receiving defaults.
+    let nested = folder.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let unrelated = tempfile::tempdir().unwrap();
+    for (thread, cwd) in [(5, folder.clone()), (6, nested.clone())] {
+        let mut template = store.get_session(key).unwrap().unwrap();
+        template.cwd = cwd;
+        template.add_dirs = vec![nested.clone(), unrelated.path().to_path_buf()];
+        template.codex_thread_id = None;
+        template.force_fresh_thread = true;
+        let other = SessionKey::new(200, Some(thread));
+        app.initialize_topic_session(other, 100, &template).unwrap();
+        let created = store.get_session(other).unwrap().unwrap();
+        assert_eq!(created.cwd, app.shared.session_defaults.cwd);
+        assert_eq!(created.add_dirs, vec![unrelated.path().to_path_buf()]);
+    }
+    // The environments dashboard and import never offer the claimed folder.
+    let environment = |cwd: &std::path::Path| crate::codex_history::CodexEnvironmentSummary {
+        cwd: cwd.to_path_buf(),
+        name: "fixture".into(),
+        latest_thread_id: Some("root-native-thread".into()),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let offered = app
+        .unclaimed_environments(vec![
+            environment(&folder),
+            environment(&nested),
+            environment(unrelated.path()),
+        ])
+        .unwrap();
+    assert_eq!(
+        offered.iter().map(|e| e.cwd.clone()).collect::<Vec<_>>(),
+        vec![unrelated.path().to_path_buf()]
+    );
+
+    // Before any input in the new folder the owner can restore the old cwd.
+    let reverted = run(format!("abort 0 {} {id}", stored.id)).unwrap();
+    assert_eq!(reverted["state"], "reverted");
+    assert_eq!(
+        store.get_session(key).unwrap().unwrap().cwd,
+        previous.path()
+    );
+    assert!(folder.join("CONTINUITY.md").exists(), "the folder is kept");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn root_chat_served_by_claude_keeps_its_directory() {
+    let (mut app, db) = sample_app();
+    let root = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut app.shared).unwrap().config.interaction = Some(
+        serde_json::from_value(serde_json::json!({
+            "human_id": 100, "chat_id": 100, "topic_id": 12,
+            "topic_workspace_root": root.path()
+        }))
+        .unwrap(),
+    );
+    let key = SessionKey::new(100, None);
+    let stored = app.ensure_session(key, 100).unwrap();
+    let store = &app.shared.store;
+    let previous = store.get_session(key).unwrap().unwrap().cwd;
+    let run = |args: String| creation::workspace_owner_command(&app, 100, &args);
+    let id = "018f0c7e-0000-7000-8000-0000000000dd";
+
+    // Routing gives the root chat no portable route (targets are topics > 0),
+    // so it is planned as Codex; a Claude transcript retained there still
+    // keeps it out of the migration.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,execution_harness,native_thread_id)
+             VALUES(?1,100,'fixture','completed','2026-01-01T00:00:00Z','claude','claude-native')",
+            [stored.id],
+        )
+        .unwrap();
+    assert_eq!(
+        run(format!("plan 0 {}", stored.id)).unwrap()["harness"],
+        "codex"
+    );
+    assert!(run(format!("prepare 0 {} {id}", stored.id)).is_err());
+    assert!(store.topic_folder(key, 100).unwrap().is_none());
+    assert_eq!(store.get_session(key).unwrap().unwrap().cwd, previous);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
 async fn owned_existing_topic_adopts_one_folder_without_moving_native_work() {
     let (mut app, _db) = sample_app();
     let root = tempfile::tempdir().unwrap();
@@ -5259,197 +5447,6 @@ print(json.dumps(dict(ids, type="outcome", outcome=outcome)), flush=True)
             .unwrap()
             .is_none()
     );
-}
-
-/// A Codex usage-limit refusal of the general continued on Claude keeps the
-/// integrator's controller: from that continuation turn the refused human
-/// original is the one it can read and route, once, to a topic.
-#[cfg(unix)]
-#[tokio::test]
-async fn general_codex_quota_continuation_routes_its_original_once() {
-    use serde_json::json;
-
-    let root = tempfile::tempdir().unwrap();
-    let database = root.path().join("general.sqlite");
-    let log = root.path().join("replies.jsonl");
-    let transport = root.path().join("transport.py");
-    let worker = root.path().join("worker.py");
-    std::fs::write(
-        &transport,
-        r#"
-import json, sys
-input = json.load(sys.stdin)
-source = input["source"]
-print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_hash="a"*64,
-                 being_ref=source["being_ref"], local_origin=dict(
-                     incarnation_id="incarnation:test", embodiment_id=source["embodiment_id"]))))
-"#,
-    )
-    .unwrap();
-    std::fs::write(&worker, r#"
-import json, sys
-log = sys.argv[1]
-first = json.loads(sys.stdin.readline())
-ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
-native = first["freshNativeSessionId"]
-print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
-assert json.loads(sys.stdin.readline())["committed"] is True
-call = 0
-def controller(operation, arguments):
-    global call
-    call += 1
-    print(json.dumps(dict(ids, type="controller_call", nativeSessionId=native, callId=call,
-                          operation=operation, arguments=arguments)), flush=True)
-    reply = json.loads(sys.stdin.readline())
-    with open(log, "a") as f:
-        f.write(json.dumps(dict(operation=operation, success=reply["success"], text=reply["text"])) + "\n")
-    return reply
-inputs = controller("inputs", {})
-if inputs["success"]:
-    original = json.loads(inputs["text"])["inputs"][0]["input_ref"]
-    route = dict(input_ref=original, destinations=[dict(selector="t5", relation="new", requests=[])])
-    controller("dispatch", route)
-    controller("dispatch", route)
-    controller("coordination_inputs", {})
-print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native, text="Routed"))), flush=True)
-"#).unwrap();
-    let mut config = cold_interaction_config(database.clone(), root.path().into(), 100);
-    let interaction = config.interaction.as_mut().unwrap();
-    interaction.targets = serde_json::from_value(json!([{"name":"work","topic_id":5}])).unwrap();
-    interaction.claude_foreground = Some(
-        serde_json::from_value(json!({
-            "transport":{"command":["/usr/bin/python3",transport],
-                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
-                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
-            "worker_command":["/usr/bin/python3",worker,log],
-            "interaction_direct": true
-        }))
-        .unwrap(),
-    );
-    interaction.validate().unwrap();
-    let entry = interaction.entry();
-    let work = SessionKey::new(100, Some(5));
-    let app = App::bootstrap(config.clone()).await.unwrap();
-    let store = &app.shared.store;
-    app.ensure_session(entry, 100).unwrap();
-    app.ensure_session(work, 100).unwrap();
-    store
-        .set_session_codex_thread(entry, "codex-general")
-        .unwrap();
-    store.set_session_codex_thread(work, "codex-work").unwrap();
-    let binding = store
-        .interaction_presentation_list(100, entry, 0, 0)
-        .unwrap()["binding"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // The web original Codex refused at its usage limit before any work.
-    let id = uuid::Uuid::now_v7().to_string();
-    store
-        .conversation_input_capture(
-            100,
-            entry,
-            &binding,
-            &id,
-            "Ask the work topic to review the plan",
-        )
-        .unwrap();
-    let session = store.get_session(entry).unwrap().unwrap();
-    let refused = store
-        .record_turn_started(
-            session.id,
-            &TurnRequest {
-                session_key: entry,
-                from_user_id: 100,
-                prompt: "Ask the work topic to review the plan".into(),
-                runtime_instructions: None,
-                attachments: vec![],
-                review_mode: None,
-                override_search_mode: None,
-            },
-        )
-        .unwrap();
-    {
-        let conn = rusqlite::Connection::open(&database).unwrap();
-        conn.execute(
-            "UPDATE turns SET status='failed',completed_at=datetime('now'),native_thread_id='codex-general',
-               execution_harness='codex' WHERE id=?1",
-            [refused],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE conversation_inputs SET phase='accepted',local_turn=?2 WHERE id=?1",
-            rusqlite::params![id, refused],
-        )
-        .unwrap();
-    }
-    let reset = chrono::Utc::now().timestamp() + 3600;
-    assert!(
-        store
-            .general_quota_refusal_record(refused, 100, "codex-general", "codex-turn", reset)
-            .unwrap()
-    );
-    store
-        .provider_fallback_activate(
-            entry,
-            100,
-            crate::execution::Harness::Codex,
-            crate::execution::Harness::Claude,
-            "codex_usage_limit",
-            reset,
-            true,
-        )
-        .unwrap();
-    provider_fallback::sync(&app.shared).unwrap();
-    assert!(
-        store
-            .general_quota_refusal_claim(refused, "claude")
-            .unwrap()
-    );
-    let refusal = store.general_quota_refusal(refused).unwrap().unwrap();
-    general::deliver_quota(&app, &refusal, entry).await.unwrap();
-    let replies = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
-    for _ in 0..400 {
-        if replies().len() == 4 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let replies = replies();
-    assert_eq!(replies.len(), 4, "{replies:#?}");
-    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
-    let inputs: serde_json::Value =
-        serde_json::from_str(replies[0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(inputs["inputs"][0]["input_ref"], json!(id), "{inputs}");
-    let first: serde_json::Value =
-        serde_json::from_str(replies[1]["text"].as_str().unwrap()).unwrap();
-    let again: serde_json::Value =
-        serde_json::from_str(replies[2]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(first["results"][0]["new_admission"], true, "{first}");
-    assert_eq!(
-        again["results"][0]["new_admission"], false,
-        "routed once: {again}"
-    );
-    assert_eq!(
-        first["results"][0]["instruction"],
-        again["results"][0]["instruction"]
-    );
-    let routed: i64 = rusqlite::Connection::open(&database)
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
-             WHERE s.channel='conversation' AND s.event_id=?1",
-            [&id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(routed, 1);
 }
 
 #[test]

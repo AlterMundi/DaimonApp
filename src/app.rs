@@ -18,6 +18,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Internal label of the paired chat's root conversation (thread 0). It names
+/// only the root chat's folder and the heading of its CONTINUITY.md; no
+/// Telegram notice renders it, so it is never shown to the human as a message
+/// and needs no es/en variant.
+const ROOT_CHAT_TITLE: &str = "Root chat";
+
 #[cfg(unix)]
 mod acceptance_reactions;
 mod activity_telegram;
@@ -60,7 +66,7 @@ mod original_delivery;
 mod presentation;
 #[cfg(target_os = "linux")]
 mod private_projection;
-mod provider_fallback;
+mod provider_quota;
 #[cfg(not(target_os = "linux"))]
 mod private_projection {
     use super::*;
@@ -496,6 +502,18 @@ impl App {
             // identity. A retained Codex thread stays the anchor unchanged.
             if profile.general_claude(profile.entry()).is_some() {
                 store.general_binding_anchor(profile.entry())?;
+            }
+            // Close out fallbacks still active from before the retirement
+            // before any worker starts; a busy one waits for the delivery pass.
+            match store.close_out_provider_fallbacks() {
+                Ok(closed) if !closed.is_empty() => tracing::info!(
+                    ?closed,
+                    "Retired provider fallbacks returned to their native harness at startup"
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Provider fallback close-out waits for the delivery pass")
+                }
             }
         }
         store.save_bot_state(
@@ -1000,19 +1018,6 @@ impl App {
             )?
         {
             return Ok(());
-        }
-        if (direct_human_text || direct_human_attachment) && !forwarded && !text.starts_with('/') {
-            provider_fallback::preflight(
-                self,
-                topic_key,
-                from.id,
-                crate::interaction::ReturnRoute {
-                    chat_id: message.chat.id,
-                    thread_id: message.message_thread_id.unwrap_or_default(),
-                    message_id: Some(message.message_id),
-                },
-            )
-            .await;
         }
         if let Some((engine, profile)) = routing::portable_topic(&self.shared, topic_key) {
             if !forwarded
@@ -1750,6 +1755,7 @@ impl App {
                             self.shared.config.codex.import_cli_history,
                             &self.shared.config.codex.seed_workspaces,
                         )?;
+                        let environments = self.unclaimed_environments(environments)?;
                         let sessions = self
                             .prune_missing_forum_sessions(
                                 &message.chat,
@@ -2721,7 +2727,13 @@ impl App {
             );
             (path, claim)
         } else {
-            let path = root.join(format!("{label}--{}-{}", key.chat_id, key.thread_id));
+            let path = if key.thread_id == 0 {
+                // The root chat's folder ends in "-root", so it never matches
+                // a topic folder "<title>--<chat>-<thread>" with thread > 0.
+                root.join(format!("{ROOT_CHAT_TITLE}--{}-root", key.chat_id))
+            } else {
+                root.join(format!("{label}--{}-{}", key.chat_id, key.thread_id))
+            };
             match fs::symlink_metadata(&path) {
                 Ok(_) => bail!("The new topic folder is already in use"),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2797,7 +2809,52 @@ impl App {
                 None,
             );
         }
-        self.initialize_topic_session_with_folder(key, user_id, template, None, None)
+        let template = self.unshared_topic_template(template)?;
+        self.initialize_topic_session_with_folder(key, user_id, &template, None, None)
+    }
+
+    /// Codex environments that no conversation has reserved as its own folder.
+    /// A claimed folder (a migrated topic or the root chat) belongs to that
+    /// conversation; importing it would bind a second topic to its directory
+    /// and native thread.
+    fn unclaimed_environments(
+        &self,
+        environments: Vec<crate::codex_history::CodexEnvironmentSummary>,
+    ) -> Result<Vec<crate::codex_history::CodexEnvironmentSummary>> {
+        let mut unclaimed = Vec::with_capacity(environments.len());
+        for environment in environments {
+            if !self
+                .shared
+                .store
+                .inside_claimed_topic_folder(&environment.cwd)?
+            {
+                unclaimed.push(environment);
+            }
+        }
+        Ok(unclaimed)
+    }
+
+    /// A new topic outside a managed root keeps its template's settings but
+    /// never a directory inside a folder another conversation has reserved
+    /// (a migrated topic or the root chat): it starts in the receiving
+    /// defaults instead, so no two conversations share a working directory.
+    fn unshared_topic_template(
+        &self,
+        template: &crate::models::SessionRecord,
+    ) -> Result<crate::models::SessionRecord> {
+        let store = &self.shared.store;
+        let mut unshared = template.clone();
+        if store.inside_claimed_topic_folder(&unshared.cwd)? {
+            unshared.cwd = self.shared.session_defaults.cwd.clone();
+        }
+        let mut add_dirs = Vec::with_capacity(unshared.add_dirs.len());
+        for dir in std::mem::take(&mut unshared.add_dirs) {
+            if !store.inside_claimed_topic_folder(&dir)? {
+                add_dirs.push(dir);
+            }
+        }
+        unshared.add_dirs = add_dirs;
+        Ok(unshared)
     }
 
     fn managed_topic_workspace_root(&self, chat: i64, human: i64) -> Result<Option<PathBuf>> {
@@ -3253,10 +3310,15 @@ impl App {
         template.codex_thread_id = None;
         template.force_fresh_thread = true;
         self.initialize_topic_session(session_key, user.tg_user_id, &template)?;
+        let workspace = self
+            .shared
+            .store
+            .get_session(session_key)?
+            .map_or(template.cwd, |session| session.cwd);
         self.send_status(
             target_chat_id,
             Some(topic.message_thread_id),
-            &format!("New topic ready.\nWorkspace: `{}`", template.cwd.display()),
+            &format!("New topic ready.\nWorkspace: `{}`", workspace.display()),
         )
         .await?;
         self.send_status(

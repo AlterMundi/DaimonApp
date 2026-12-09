@@ -1450,8 +1450,8 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::NativeTurnFailure { thread_id: native, id: native_turn, error } => {
-                                if super::provider_fallback::usage_limited(&error) {
-                                    super::provider_fallback::codex_usage_limited(&shared).await;
+                                if super::provider_quota::usage_limited(&error) {
+                                    super::provider_quota::codex_usage_limited(&shared).await;
                                     if human_turn && !native_work.load(std::sync::atomic::Ordering::Acquire) {
                                         super::general_quota::refused(&routing_app,session_key,requester_user_id,turn_id,&native,&native_turn);
                                     }
@@ -2983,8 +2983,8 @@ fn codex_switch_context(
     conversation: Option<&str>,
     routed: Option<&str>,
 ) -> Result<Option<String>> {
-    // A provider fallback seed (Codex standing in, or the topic back on its
-    // native Codex session) rides with the first Codex turn that completes.
+    // The return seed of a retired provider fallback rides with the first
+    // Codex turn that completes (docs/provider-quota.md).
     let fallback = if update.is_some() || conversation.is_some() || routed.is_some() {
         shared
             .store

@@ -264,12 +264,14 @@ pub use conversation_inputs::{
 pub use stopping::{StopOperation, StopTarget};
 mod continuity_seed;
 mod general_quota;
+mod lean_resume;
 mod native_recovery;
 mod nexus;
 mod observer;
 mod observer_cards;
 mod project_checkpoint;
-pub(crate) mod provider_fallback;
+pub(crate) mod provider_quota;
+mod retired_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
@@ -1390,6 +1392,23 @@ impl Store {
             Some((folder, expected_cwd)),
             creation,
         )
+    }
+
+    /// Whether `path` is, or lies under, a folder reserved by any conversation.
+    pub(crate) fn inside_claimed_topic_folder(&self, path: &Path) -> Result<bool> {
+        let canonical = path.canonicalize().ok();
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut statement =
+            conn.prepare("SELECT topic_folder FROM sessions WHERE topic_folder IS NOT NULL")?;
+        let folders = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(folders.iter().map(Path::new).any(|folder| {
+            path.starts_with(folder)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with(folder))
+        }))
     }
 
     pub(crate) fn topic_folder(&self, key: SessionKey, human: i64) -> Result<Option<PathBuf>> {

@@ -241,7 +241,8 @@ class QuestbookCards(unittest.TestCase):
         self.receiver.tick()
         [card] = self.questbook.board(OWN_PROJECT)
         self.assertEqual((card['status'], card['revision']), ('done', 2))
-        self.assertEqual([c[0]['processing_state'] for c in self.sender.calls], ['open', 'resolved'])
+        # The resolution itself is never announced; the incident just leaves the human's view.
+        self.assertEqual([c[0]['processing_state'] for c in self.sender.calls], ['open'])
         self.receiver.tick()
         self.assertEqual(len(self.applies()), 2)
 

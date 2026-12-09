@@ -991,20 +991,30 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         .context("Interaction is unavailable")?;
     anyhow::ensure!(cfg.human_id == human, "Topic workspace owner mismatch");
     // Migration commands take an ID; set-cwd and plan keep a trailing path intact.
-    let limit = if matches!(args.split(' ').next(), Some("prepare" | "commit" | "abort")) {
-        5
-    } else {
-        4
+    let limit = match args.split(' ').next() {
+        Some("prepare" | "commit" | "abort") => 5,
+        // The previous directory is last and may contain spaces.
+        Some("repair") => 6,
+        _ => 4,
     };
     let parts: Vec<_> = args.splitn(limit, ' ').collect();
     let topic = parts
         .get(1)
         .context("A specific topic is required")?
         .parse::<i64>()?;
-    anyhow::ensure!(topic > 0, "A specific topic is required");
+    // The paired chat's root conversation (0) moves only through a
+    // projectless migration; adoption, set-cwd and repositories stay per topic.
+    let root_chat_verb = matches!(
+        parts.as_slice(),
+        ["status", _] | ["plan", _, _] | ["prepare", _, _, _] | ["commit" | "abort", _, _, _]
+    );
+    anyhow::ensure!(
+        topic > 0 || (topic == 0 && root_chat_verb),
+        "A specific topic is required; the root chat (0) accepts only status, plan, prepare, commit and abort without a repository"
+    );
     let key = SessionKey::new(cfg.chat_id, Some(topic));
     match parts.as_slice() {
-        ["status", _] => workspace_for_topic(app, key, human, None),
+        ["status", _] => workspace_for_migration(app, key, human, None),
         ["adopt", _, session] => workspace_for_topic(app, key, human, Some(session.parse()?)),
         ["set-cwd", _, session, path] => set_topic_cwd(app, key, human, session.parse()?, path),
         ["plan", _, session] => workspace_migration_plan(app, key, human, session.parse()?, None),
@@ -1023,8 +1033,11 @@ pub(super) fn workspace_owner_command(app: &App, human: i64, args: &str) -> Resu
         ["abort", _, session, id] => {
             super::workspace_migration::abort(app, key, human, session.parse()?, id)
         }
+        ["repair", _, session, id, native, from] => {
+            super::workspace_migration::repair(app, key, human, session.parse()?, id, native, from)
+        }
         _ => bail!(
-            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID or abort TOPIC SESSION_ID MIGRATION_ID"
+            "Expected topics workspace status TOPIC, adopt TOPIC SESSION_ID, set-cwd TOPIC SESSION_ID PATH, plan TOPIC SESSION_ID [CANONICAL_REPO], prepare TOPIC SESSION_ID MIGRATION_ID [CANONICAL_REPO], commit TOPIC SESSION_ID MIGRATION_ID, abort TOPIC SESSION_ID MIGRATION_ID, settle TOPIC SESSION_ID MIGRATION_ID or repair TOPIC SESSION_ID MIGRATION_ID NATIVE_SESSION PREVIOUS_DIRECTORY"
         ),
     }
 }
@@ -1074,7 +1087,11 @@ pub(super) fn workspace_migration_plan(
     session: i64,
     repository: Option<&str>,
 ) -> Result<Value> {
-    let binding = workspace_for_topic(app, key, human, None)?;
+    anyhow::ensure!(
+        key.thread_id > 0 || repository.is_none(),
+        "The root chat moves only into its own folder, without a repository"
+    );
+    let binding = workspace_for_migration(app, key, human, None)?;
     let cfg = super::routing::profile(&app.shared)?;
     let root = cfg
         .topic_workspace_root
@@ -1165,11 +1182,36 @@ pub(super) fn topic_workspace_pinned(
     Ok(fixed_worker || pinned_empty_worker)
 }
 
+/// The workspace binding of one owned forum topic (thread > 0).
 pub(super) fn workspace_for_topic(
     app: &App,
     key: SessionKey,
     human: i64,
     expected: Option<i64>,
+) -> Result<Value> {
+    workspace_binding(app, key, human, expected, false)
+}
+
+/// The workspace binding read and adopted by the owner migration controls:
+/// a forum topic, or the paired chat's root conversation (thread 0). Only the
+/// projectless Codex migration in workspace_migration.rs adopts a root-chat
+/// folder; adopt, set-cwd and the session workspace tool use
+/// [`workspace_for_topic`] and keep refusing thread 0.
+pub(super) fn workspace_for_migration(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    expected: Option<i64>,
+) -> Result<Value> {
+    workspace_binding(app, key, human, expected, true)
+}
+
+fn workspace_binding(
+    app: &App,
+    key: SessionKey,
+    human: i64,
+    expected: Option<i64>,
+    root_chat: bool,
 ) -> Result<Value> {
     let cfg = app
         .shared
@@ -1178,7 +1220,9 @@ pub(super) fn workspace_for_topic(
         .as_ref()
         .context("Interaction is unavailable")?;
     anyhow::ensure!(
-        cfg.human_id == human && cfg.chat_id == key.chat_id && key.thread_id > 0,
+        cfg.human_id == human
+            && cfg.chat_id == key.chat_id
+            && (key.thread_id > 0 || (root_chat && key.thread_id == 0)),
         "Topic workspace owner mismatch"
     );
     let store = &app.shared.store;

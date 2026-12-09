@@ -8,6 +8,7 @@ directories on the same host so the same native session resumes elsewhere.
 
 Reports name slots, never accounts or credential material.
 """
+import calendar
 from contextlib import closing
 import hashlib
 import json
@@ -93,7 +94,8 @@ def load_pool(path):
     pool = json.loads(private_file(path))
     required = {"binary", "stateDirectory", "accounts"}
     if (not isinstance(pool, dict) or not required <= pool.keys()
-            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory"}
+            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory", "proactiveMoves"}
+            or pool.get("proactiveMoves", False) not in (True, False)
             or not Path(pool["binary"]).is_absolute()
             or not Path(pool.get("profileDirectory", "/")).is_absolute()
             or not 1 <= len(pool["accounts"]) <= 32
@@ -186,6 +188,9 @@ def database(pool):
                 previous_scope TEXT NOT NULL, email TEXT NOT NULL, config TEXT, binary TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS decisions(native TEXT NOT NULL, revision INTEGER NOT NULL,
                 doc TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(native, revision));
+            CREATE TABLE IF NOT EXISTS limit_hits(email TEXT NOT NULL, resets INTEGER NOT NULL, window TEXT,
+                at INTEGER NOT NULL, PRIMARY KEY(email, resets));
+            CREATE TABLE IF NOT EXISTS leases(key TEXT PRIMARY KEY, email TEXT NOT NULL, last INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY, native TEXT NOT NULL,
                 decision INTEGER, origin TEXT NOT NULL, target TEXT NOT NULL, step TEXT NOT NULL,
                 detail TEXT, transition INTEGER, started INTEGER NOT NULL, updated INTEGER NOT NULL);
@@ -254,6 +259,17 @@ def proactive_threshold(db, email, now, agents=0):
     """Headroom percent at or below which a session on this slot moves early."""
     projected = 100 * burn(db, email, now) * BOUNDARY_MINUTES * (1 + SUBAGENT_SCALE * max(0, int(agents)))
     return min(PROACTIVE_CEILING, max(PROACTIVE_FLOOR, projected))
+
+
+def others(db, email, native, now):
+    """Sessions other than this one active on the slot in the last five hours."""
+    return db.execute("SELECT COUNT(*) FROM activity WHERE email=? AND last>? AND native!=?",
+                      (email, now - ACTIVE_SECONDS, native)).fetchone()[0]
+
+
+def recently_moved(db, native, now, reason):
+    return db.execute("SELECT 1 FROM transitions WHERE native=? AND reason=? AND at>?",
+                      (native, reason, now - PROACTIVE_INTERVAL_SECONDS)).fetchone() is not None
 
 
 def recently_moved_early(db, native, now):
@@ -569,7 +585,15 @@ def transfer_history(pool, native=None, limit=20):
 
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
-                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0):
+                   authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0,
+                   separate=False):
+    """Select or keep the session's slot.
+
+    `separate` (arbiter sessions): never share a slot with another session active
+    in the last five hours when a free slot exists. A fresh session takes the
+    least used free slot; a resumed SDK session whose slot gained another active
+    session is offered a move (`separate`), which needs no console restart.
+    """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
     now = int(time.time()) if now is None else now
@@ -618,7 +642,10 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                               AND target=?""", (now, native, account["slot"]))
                 current = {**effective, "binary": binary, "slot": account["slot"], **scope_receipt}
                 room = round(100 * headroom(db, email, now))
-                if (pool.get("failover") and allowHandoff and allowProactive and resumed
+                # An early (headroom) move restarts the console, so it is off unless the
+                # owner enables it, and never happens while subagents of the session work.
+                if (pool.get("failover") and pool.get("proactiveMoves", False) and allowHandoff
+                        and allowProactive and resumed and not activeAgents
                         and room <= proactive_threshold(db, email, now, activeAgents)
                         and not recently_moved_early(db, native, now)):
                     for target in ranked(db, pool, now, exclude={email})[0]:
@@ -627,6 +654,15 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                             return {"reason": "claude_pool_headroom_handoff", "handoff": {
                                 "from": current, "to": account_result(target, pool["binary"]),
                                 "reason": "headroom"}}
+                if (separate and sdk and pool.get("failover") and allowHandoff and resumed
+                        and others(db, email, native, now)
+                        and not recently_moved(db, native, now, "separate")):
+                    for target in ranked(db, pool, now, exclude={email})[0]:
+                        if not others(db, target["email"], native, now) and authenticate(
+                                pool["binary"], target, home, workspace):
+                            return {"reason": "claude_pool_separate_handoff", "handoff": {
+                                "from": current, "to": account_result(target, pool["binary"]),
+                                "reason": "separate"}}
                 touch(db, native, email, now)
                 return current
             result = {"reason": "claude_pinned_subscription_unavailable"}
@@ -656,6 +692,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             return result
 
         candidates, resets = ranked(db, pool, now)
+        if separate:
+            # Free slots first, then the least used; ranking order breaks ties.
+            candidates = sorted(candidates, key=lambda a: others(db, a["email"], native, now))
         for account in candidates:
             if not authenticate(pool["binary"], account, home, workspace):
                 continue
@@ -694,6 +733,68 @@ def select_call(pool, *, now=None, exclude=()):
     return result
 
 
+LEASE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9_-]{1,64}")
+
+
+def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4):
+    """The slot that serves one proxied session (seat proxy), pinned while usable.
+
+    `key` is `<body>:<native session>`. A pinned slot keeps the session while it
+    is eligible, not limited and has headroom; otherwise the best ranked slot
+    takes it, preferring slots with fewer than `per_slot` sessions active in
+    the last five hours. Slots in `exclude` (by slot name) were just refused for
+    this request and move the session. Slots in `skip` are unusable for this
+    request only (a token about to be refreshed, a login backoff): the request
+    goes elsewhere and the session's pin stays. The result names the slot and its configuration directory;
+    the proxy reads that slot's credential in place and never returns it.
+    """
+    if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
+        raise ValueError("Invalid lease key")
+    now = int(time.time()) if now is None else now
+    named(pool)
+    refused = {a["email"] for a in pool["accounts"] if a["slot"] in set(exclude)}
+    passing = {a["email"] for a in pool["accounts"] if a["slot"] in set(skip)}
+    with Transaction(pool) as db:
+        candidates, resets = ranked(db, pool, now, exclude=refused)
+        candidates = [a for a in candidates if a["configurationDirectory"] is not None]
+        pinned = db.execute("SELECT email FROM leases WHERE key=?", (key,)).fetchone()
+        if pinned and pinned[0] in passing and any(a["email"] == pinned[0] for a in candidates):
+            # The pinned slot is still the session's slot; only this request goes elsewhere.
+            others = [a for a in candidates if a["email"] not in passing]
+            if not others:
+                return {"reason": "claude_subscription_pool_unavailable"}
+            return {"slot": others[0]["slot"], "configurationDirectory": others[0]["configurationDirectory"],
+                    "moved": False, "temporary": True}
+        candidates = [a for a in candidates if a["email"] not in passing]
+        account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
+        moved = pinned is not None and account is None
+        if account is None:
+            light = [a for a in candidates if load(db, a["email"], now) < per_slot]
+            account = (light or candidates or [None])[0]
+        if account is None:
+            result = {"reason": "claude_subscription_pool_unavailable"}
+            if resets:
+                result["resetsAt"] = min(resets)
+            return result
+        db.execute("""INSERT INTO leases VALUES(?,?,?) ON CONFLICT(key)
+                      DO UPDATE SET email=excluded.email, last=excluded.last""", (key, account["email"], now))
+        db.execute("DELETE FROM leases WHERE last<?", (now - 30 * 86400,))
+        # Live load counts the session once per lease, not once per HTTP request.
+        if pinned is None or moved:
+            touch(db, "lease:" + key, account["email"], now)
+        else:
+            db.execute("UPDATE activity SET last=? WHERE native=?", (now, "lease:" + key))
+        if pinned is None:
+            db.execute("INSERT INTO cursor VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET email=excluded.email",
+                       (account["email"],))
+        if moved:
+            origin = next((a["slot"] for a in pool["accounts"] if a["email"] == pinned[0]), "unknown")
+            db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
+                       ("lease:" + key, origin, account["slot"], "lease", now))
+        return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
+                "moved": moved}
+
+
 def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
     with closing(database(pool)) as db:
         return db.execute("""
@@ -726,6 +827,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
     account = accounts.get(target)
     if not pool.get("failover") or account is None or target == origin:
         return {"reason": "claude_pinned_subscription_unavailable"}
+    # The same rule as the offer, again at commit: an early move only when the
+    # owner enabled it and no subagent of the session works.
+    if reason == "headroom" and (not pool.get("proactiveMoves", False) or activeAgents):
+        return {"reason": "claude_pool_headroom_changed"}
     with Transaction(pool) as db:
         def refused(value):
             if transfer is not None:
@@ -762,7 +867,7 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         origin_slot = accounts[origin]["slot"] if origin in accounts else "retired"
         transition = db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
                                 (native, origin_slot, account["slot"],
-                                 reason if reason in {"quota", "expired", "auth", "headroom"} else "quota", now)).lastrowid
+                                 reason if reason in {"quota", "expired", "auth", "headroom", "separate"} else "quota", now)).lastrowid
         if console_scopes is not None:
             profile_scope, previous_scope = console_scopes
             db.execute("INSERT OR REPLACE INTO console_handoffs VALUES(?,?,?,?,?,?,?)",
@@ -843,7 +948,146 @@ def record_usage(pool, native, observations, now=None, directory=None):
             if status == "rejected" and resets is not None and resets > now:
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
+                note_hit(db, pin[0], window, resets, now)
     return True
+
+
+def note_hit(db, email, window, resets, now):
+    """Count one limit hit per slot and reset, however many sources report it. No content."""
+    db.execute("INSERT OR IGNORE INTO limit_hits VALUES(?,?,?,?)", (email, resets, window, now))
+
+
+def usage_tokens(usage):
+    if not isinstance(usage, dict):
+        return 0
+    return sum(usage.get(key) or 0 for key in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                                               "cache_read_input_tokens") if type(usage.get(key) or 0) is int)
+
+
+def limit_waste(pool, day=None, *, roots=(), threshold=0.05):
+    """Counters for one UTC day, from records only (no model call, no content read out).
+
+    hits: limit refusals per slot and window. wastedTokens: for each refusal in a
+    transcript, what the next answered request of that conversation had to
+    send again or rebuild (input plus cache writes). totalTokens: every answered
+    request that day. headroomMoves: early moves recorded by the broker.
+    """
+    day = day or time.strftime("%Y-%m-%d", time.gmtime())
+    start = calendar.timegm(time.strptime(day, "%Y-%m-%d"))
+    end = start + 86400
+    named(pool)
+    slot_of = {a["email"]: a["slot"] for a in pool["accounts"]}
+    with closing(database(pool)) as db:
+        hits = [{"slot": slot_of.get(email, "retired"), "window": window}
+                for email, window in db.execute("SELECT email, window FROM limit_hits WHERE at>=? AND at<?",
+                                                (start, end))]
+        moves = dict(db.execute("SELECT reason, COUNT(*) FROM transitions WHERE at>=? AND at<? GROUP BY reason",
+                                (start, end)))
+    folders = [Path(a["configurationDirectory"]) / "projects" for a in pool["accounts"]
+               if a.get("configurationDirectory")] + [Path(root) for root in roots]
+    seen, total, wasted, refusals = set(), 0, 0, 0
+    for folder in folders:
+        for path in folder.rglob("*.jsonl") if folder.is_dir() else []:
+            try:
+                if path.is_symlink() or path.stat().st_mtime < start:
+                    continue
+                lines = path.read_text(errors="replace").splitlines()
+            except OSError:
+                continue
+            pending = False
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "assistant":
+                    continue
+                stamp = row.get("timestamp")
+                try:
+                    at = calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+                except (TypeError, ValueError):
+                    continue
+                if not start <= at < end:
+                    continue
+                if row.get("error") == "rate_limit":
+                    refusal = (row.get("uuid"), "refusal")
+                    if refusal not in seen:
+                        seen.add(refusal)
+                        refusals += 1
+                    pending = True
+                    continue
+                usage = (row.get("message") or {}).get("usage") if isinstance(row.get("message"), dict) else None
+                key = (row.get("uuid") or row.get("requestId"), "answer")
+                if usage is None or key in seen:
+                    continue
+                seen.add(key)
+                total += usage_tokens(usage)
+                if pending:
+                    wasted += (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0)
+                    pending = False
+    share = wasted / total if total else 0.0
+    by_slot = {}
+    for hit in hits:
+        by_slot[hit["slot"]] = by_slot.get(hit["slot"], 0) + 1
+    return {"day": day, "hits": len(hits), "hitsBySlot": by_slot, "transcriptRefusals": refusals,
+            "wastedTokens": wasted, "totalTokens": total, "share": round(share, 4),
+            "overThreshold": share > threshold, "threshold": threshold, "moves": moves}
+
+
+# Claude Code refreshes a login only within five minutes of its expiry (or
+# after it); earlier it reports the refresh as not needed. Run this often
+# (every two minutes) and act only inside that window.
+REFRESH_DUE = 5 * 60
+
+
+def token_expiry(directory):
+    """Only the expiry time of a slot's login, in seconds; None when unreadable. Never the token."""
+    try:
+        data = json.loads(private_file(Path(directory) / ".credentials.json", limit=65536))
+        expires = data["claudeAiOauth"]["expiresAt"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return expires / 1000 if type(expires) in (int, float) else None
+
+
+def refresh_idle(pool, *, due=REFRESH_DUE, now=None, run=subprocess.run, home=None):
+    """Keep idle slots' logins fresh with Claude Code itself.
+
+    Bodies served by the seat proxy never run Claude Code in a slot, so a slot
+    they alone use would let its access token lapse. For each slot whose token
+    expires within `due` seconds (or has expired), run one minimal Claude Code
+    request in that slot's configuration directory, with no hooks and no MCP
+    servers; Claude Code refreshes its own login first, under its own lock.
+    The proxy and this command never refresh a token themselves. A slot with
+    no readable login is reported and left alone.
+    """
+    now = time.time() if now is None else now
+    home = home or str(Path.home())
+    results = []
+    for account in pool["accounts"]:
+        directory = account.get("configurationDirectory")
+        if not directory or not eligible(account, int(now), False):
+            continue
+        before = token_expiry(directory)
+        if before is None:
+            results.append({"slot": account["slot"], "action": "no_login"})
+            continue
+        if before - now > due:
+            results.append({"slot": account["slot"], "action": "not_due"})
+            continue
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": directory,
+               "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        try:
+            run([pool["binary"], "-p", "Reply with the single word: ok", "--model", "haiku",
+                 "--max-turns", "1", "--no-session-persistence", "--tools", "",
+                 "--strict-mcp-config", "--settings", '{"disableAllHooks":true}'],
+                env=env, cwd=home, capture_output=True, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        after = token_expiry(directory)
+        results.append({"slot": account["slot"], "action": "refreshed" if after and after - now > due
+                        else "still_expiring"})
+    return {"slots": results}
 
 
 def transcript_limit(row):
@@ -889,6 +1133,7 @@ def record_transcript_limit(pool, row, *, directory=None, now=None):
             email = pin[0]
         db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                       DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, resets))
+        note_hit(db, email, window, resets, now)
         if window is not None:
             db.execute("""INSERT INTO usage VALUES(?,?,1.0,?,'rejected',?) ON CONFLICT(email, window) DO UPDATE SET
                           utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
@@ -1311,8 +1556,23 @@ def session_plugins(pool_path, directory):
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile"}:
+    if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
+                                       "refresh-idle"}:
         operation, path = argv[1], argv[2]
+        if operation == "refresh-idle":
+            result = refresh_idle(load_pool(path))
+            print(json.dumps(result, indent=1))
+            raise SystemExit(1 if any(s["action"] == "still_expiring" for s in result["slots"]) else 0)
+        if operation == "limit-waste":
+            import argparse
+            parser = argparse.ArgumentParser(prog="account-pool.py limit-waste POOL")
+            parser.add_argument("--day", type=lambda v: time.strftime("%Y-%m-%d", time.strptime(v, "%Y-%m-%d")))
+            parser.add_argument("--threshold", type=float, default=0.05)
+            parser.add_argument("--root", action="append", default=[])
+            parsed = parser.parse_args(argv[3:])
+            day, threshold, roots = parsed.day, parsed.threshold, parsed.root
+            print(json.dumps(limit_waste(load_pool(path), day, roots=roots, threshold=threshold), indent=1))
+            return
         if operation == "report":
             pool = load_pool(path)
             print(json.dumps(report(pool, verify="--verify" in argv[3:],
@@ -1348,6 +1608,9 @@ def main(argv):
     elif operation == "select-call":
         selected = select_call(pool, exclude=request.get("exclude", ()))
         print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
+    elif operation == "lease":
+        print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()),
+                               skip=request.get("skip", ()))))
     elif operation == "capacity":
         print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":

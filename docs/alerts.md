@@ -66,15 +66,21 @@ no-action wording. A daimon-handled lower-severity incident is never sent to
 the human.
 
 Incidents that resolve within `alerts.human_grace_seconds` (default 180, bounded
-0–3600) never reach the human. The current severity decides after the grace, so
-an escalation to critical still notifies; an outage longer than the grace that
-resolved before the receiver saw it is still told, followed by its resolution. A resolution note is sent only when its open notice
-was delivered or is uncertain. A notice not sent for these reasons is *withheld*:
+0–3600) with their work preserved never reach the human. The current severity decides after the grace, so
+an escalation to critical still notifies; an incident already resolved with its work
+preserved when the receiver first sees it, or that resolves between the receiver's view
+and its send, is not told (`already_resolved`). One resolved with `work_preserved` false
+is still told once through its open notice, whose wording carries the unconfirmed work,
+even within the grace, so possible work loss is never hidden. The receiver re-reads the
+incident just before it records its intent, so a failed re-read only retries on the
+next tick. A resolution is never announced:
+the incident simply leaves the human's Telegram notices and the Sessions view, and its
+resolution reason stays in the service record and the daimon report. A notice not sent for these reasons is *withheld*:
 the receiver records the withholding intent before its claim, as for a send,
 and then a final non-delivery, so it can never
 be sent late or twice. v1 has no withheld outcome, so the service receipt is
 `failed` without a message reference; the local journal keeps the actual reason
-(`resolved_within_grace`, `daimon_handles`, `open_notice_not_shown`), and
+(`resolved_within_grace`, `already_resolved`, `daimon_handles`, `resolution_silent`), and
 Sessions shows it as `withheld`, not as a failed send.
 
 ## Questbook cards for the responsible human
@@ -213,8 +219,8 @@ indicator is therefore a colored emoji in the label: red for error/critical, ora
 for warning, blue for information, plain Apps when clear. Only open unacknowledged
 incidents request attention. Acknowledgment does not resolve their conditions.
 Unavailable/stale/unobserved or truncated observation displays a white unknown
-indicator unless a known error/critical already warrants red. Resolved history
-does not request attention. Rendering and refresh timing depend on Telegram clients.
+indicator unless a known error/critical already warrants red. Resolved incidents
+are not shown and do not request attention. Rendering and refresh timing depend on Telegram clients.
 
 The existing Alerts receiving loop owns this projection. Updates happen only on
 attention transitions, at most once per minute, and respect the receiving traffic
@@ -231,7 +237,7 @@ The same `attention_projection` drives the Telegram menu, launcher card/banner
 and Sessions summary. Only open unacknowledged incidents contribute. The compact
 projection includes a count, at most three plain headlines in the human's language
 (the alert lexicon's `headline` with whether the human needs to act) and matching
-severity symbols. Producer summaries stay in the Sessions incident disclosure. Resolved history and acknowledgment remain separate from recovery.
+severity symbols. Producer summaries stay in the Sessions incident disclosure. Resolved incidents are not shown; acknowledgment remains separate from recovery.
 
 An explicit `alerts.launcher_origins` list enables **only** the read-only
 `POST /api/alerts/attention` route for selected exact HTTPS origins. It validates
