@@ -129,63 +129,6 @@ impl Default for SupervisionConfig {
     }
 }
 
-/// Answer through the other harness while a topic's provider is exhausted.
-/// See docs/provider-fallback.md.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderFallbackConfig {
-    #[serde(default = "original_delivery_enabled")]
-    pub enabled: bool,
-    /// How long a fallback lasts when the provider names no reset, before
-    /// Gateway tries the topic's own harness again.
-    #[serde(default = "provider_fallback_window")]
-    pub unknown_reset_seconds: u64,
-    /// A reset this close is awaited on the native provider instead.
-    #[serde(default = "provider_fallback_min_wait")]
-    pub min_wait_seconds: u64,
-}
-
-fn provider_fallback_min_wait() -> u64 {
-    60
-}
-
-fn provider_fallback_window() -> u64 {
-    3600
-}
-
-impl Default for ProviderFallbackConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            unknown_reset_seconds: provider_fallback_window(),
-            min_wait_seconds: provider_fallback_min_wait(),
-        }
-    }
-}
-
-/// The harness each topic answers through while a provider fallback is
-/// active. The store owns the durable record; this shared view lets every
-/// clone of the profile route the topic the same way.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct FallbackRoutes(
-    std::sync::Arc<std::sync::RwLock<std::collections::HashMap<i64, crate::execution::Harness>>>,
-);
-
-impl FallbackRoutes {
-    pub(crate) fn get(&self, topic: i64) -> Option<crate::execution::Harness> {
-        self.0.read().ok()?.get(&topic).copied()
-    }
-
-    pub(crate) fn replace(
-        &self,
-        routes: impl IntoIterator<Item = (i64, crate::execution::Harness)>,
-    ) {
-        if let Ok(mut current) = self.0.write() {
-            *current = routes.into_iter().collect();
-        }
-    }
-}
-
 impl Default for OriginalDeliveryConfig {
     fn default() -> Self {
         Self {
@@ -269,12 +212,12 @@ pub struct InteractionConfig {
     /// handoff starts its work in the receiving topic's first turn.
     #[serde(default, rename = "handoff_acknowledgement_topics")]
     pub _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-    /// Answer through the other harness while the topic's provider is exhausted.
-    #[serde(default)]
-    pub provider_fallback: ProviderFallbackConfig,
-    /// Active provider fallbacks, loaded from the store; never configured.
-    #[serde(skip)]
-    pub(crate) fallback_routes: FallbackRoutes,
+    /// Retired. Gateway never answers a topic through another provider when
+    /// its own is exhausted (Nicolás, 2026-12-08): the topic keeps its quota
+    /// notice and waits; switching provider is only an explicit human
+    /// decision. Accepted so existing profiles still load, and ignored.
+    #[serde(default, rename = "provider_fallback")]
+    pub _retired_provider_fallback: serde::de::IgnoredAny,
     pub goose_foreground: Option<ForegroundConfig>,
     pub muse_foreground: Option<ForegroundConfig>,
     pub qwen_foreground: Option<ForegroundConfig>,
@@ -707,37 +650,13 @@ impl InteractionConfig {
             .unwrap_or(crate::execution::Harness::Codex)
     }
 
-    /// The Claude worker that serves the general conversation: the selected
-    /// harness, or Claude standing in for an exhausted Codex while a provider
-    /// fallback is active (docs/provider-fallback.md#the-general-conversation).
-    /// See docs/general-conversation-harness.md.
+    /// The Claude worker that serves the general conversation when the owner
+    /// selected Claude for it. See docs/general-conversation-harness.md.
     pub(crate) fn general_claude(&self, key: SessionKey) -> Option<&ForegroundConfig> {
-        use crate::execution::Harness;
-        let claude = key == self.entry()
-            && match self.general_harness() {
-                Harness::Claude => true,
-                Harness::Codex => {
-                    self.provider_fallback.enabled
-                        && self.fallback_routes.get(self.topic_id) == Some(Harness::Claude)
-                }
-                _ => false,
-            };
-        claude
+        (key == self.entry() && self.general_harness() == crate::execution::Harness::Claude)
             .then_some(self.claude_foreground.as_ref())
             .flatten()
             .filter(|worker| worker.interaction_direct)
-    }
-
-    /// A Codex-served general can answer through Claude while Codex is
-    /// exhausted: provider fallback is on and an interaction-direct Claude
-    /// worker is configured.
-    pub(crate) fn general_codex_fallback(&self) -> bool {
-        self.general_harness() == crate::execution::Harness::Codex
-            && self.provider_fallback.enabled
-            && self
-                .claude_foreground
-                .as_ref()
-                .is_some_and(|worker| worker.interaction_direct)
     }
 
     /// The selected integrator reads its mailbox without a model; see
@@ -814,7 +733,7 @@ impl InteractionConfig {
                     *id > 0
                         && *id != self.topic_id
                         && self
-                            .configured_route(SessionKey::new(self.chat_id, Some(*id)))
+                            .portable_route(SessionKey::new(self.chat_id, Some(*id)))
                             .is_some_and(|(engine, _)| engine == ForegroundEngine::Claude)
                 }),
             "Claude quota recovery requires explicitly selected owned Claude work topics"
@@ -827,7 +746,7 @@ impl InteractionConfig {
                     *id > 0
                         && *id != self.topic_id
                         && self
-                            .configured_route(SessionKey::new(self.chat_id, Some(*id)))
+                            .portable_route(SessionKey::new(self.chat_id, Some(*id)))
                             .is_some_and(|(engine, _)| engine == ForegroundEngine::Muse)
                 }),
             "Muse quota recovery requires explicitly selected owned Muse work topics"
@@ -844,7 +763,7 @@ impl InteractionConfig {
                         *id > 0
                             && *id != self.topic_id
                             && self
-                                .configured_route(SessionKey::new(self.chat_id, Some(*id)))
+                                .portable_route(SessionKey::new(self.chat_id, Some(*id)))
                                 .is_some_and(|(engine, worker)| {
                                     engine == ForegroundEngine::Antigravity && worker.agy_cli
                                 })
@@ -1076,7 +995,7 @@ impl InteractionConfig {
                 .harness
                 .is_some_and(crate::execution::Harness::is_portable)
                 && self
-                    .configured_route(SessionKey::new(self.chat_id, Some(target.topic_id)))
+                    .portable_route(SessionKey::new(self.chat_id, Some(target.topic_id)))
                     .is_none()
             {
                 bail!("The routed harness requires its configured direct worker");
@@ -1243,36 +1162,14 @@ impl InteractionConfig {
         &self,
         key: SessionKey,
     ) -> Option<(ForegroundEngine, &ForegroundConfig)> {
-        self.route(key, true)
-    }
-
-    /// The configured route, ignoring an active provider fallback.
-    pub(crate) fn configured_route(
-        &self,
-        key: SessionKey,
-    ) -> Option<(ForegroundEngine, &ForegroundConfig)> {
-        self.route(key, false)
-    }
-
-    fn route(
-        &self,
-        key: SessionKey,
-        fallback: bool,
-    ) -> Option<(ForegroundEngine, &ForegroundConfig)> {
         if key.chat_id != self.chat_id {
             return None;
         }
-        let configured = self
+        let harness = self
             .targets
             .iter()
             .find(|target| target.topic_id == key.thread_id)?
-            .harness;
-        // An active provider fallback answers through the other harness
-        // (Codex has no portable route) until the topic returns.
-        let harness = fallback
-            .then(|| self.fallback_routes.get(key.thread_id))
-            .flatten()
-            .or(configured)?;
+            .harness?;
         let engine = ForegroundEngine::for_harness(harness)?;
         let config = self
             .foreground(engine)
@@ -1280,7 +1177,7 @@ impl InteractionConfig {
         Some((engine, config))
     }
 
-    /// The topic's own harness, ignoring any active provider fallback.
+    /// The topic's own configured harness.
     pub(crate) fn native_harness(&self, key: SessionKey) -> Option<crate::execution::Harness> {
         if key.chat_id != self.chat_id || key.thread_id == self.topic_id {
             return None;
@@ -1862,6 +1759,16 @@ pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
 mod tests {
     use super::*;
 
+    /// A profile that still names the retired provider fallback loads.
+    #[test]
+    fn a_retired_provider_fallback_section_still_loads() {
+        let cfg = toml::from_str::<InteractionConfig>(
+            "human_id=100\nchat_id=-5\ntopic_id=1\n[provider_fallback]\nenabled=true\nmin_wait_seconds=5\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn claude_quota_resume_topics_accept_all_or_a_list() {
         let parse =
@@ -2030,8 +1937,7 @@ mod tests {
             original_delivery: Default::default(),
             supervision: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
-            provider_fallback: Default::default(),
-            fallback_routes: Default::default(),
+            _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,
             muse_foreground: None,
             qwen_foreground: None,

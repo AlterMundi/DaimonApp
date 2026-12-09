@@ -38,12 +38,6 @@ struct Fixture {
 }
 
 async fn general(harness: Option<crate::execution::Harness>) -> Fixture {
-    general_with(harness, false).await
-}
-
-/// A general fixture; `fallback` enables provider fallback, so a Codex
-/// general can be served by Claude while Codex is exhausted.
-async fn general_with(harness: Option<crate::execution::Harness>, fallback: bool) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let database = root.path().join("general.sqlite");
     let log = root.path().join("starts.jsonl");
@@ -66,7 +60,6 @@ async fn general_with(harness: Option<crate::execution::Harness>, fallback: bool
         .unwrap(),
     );
     interaction.general_harness = harness;
-    interaction.provider_fallback.enabled = fallback;
     interaction.validate().unwrap();
     let entry = interaction.entry();
     let app = App::bootstrap(config).await.unwrap();
@@ -348,73 +341,6 @@ async fn app_file_submit_to_claude_general_reaches_the_worker_with_the_attachmen
     )
     .await;
     assert!(refused.is_err());
-}
-
-/// A Codex general answered through its Claude fallback while Codex is
-/// exhausted takes a selected image on the Claude route: the original is
-/// captured and the retained image reaches the Claude worker. The web
-/// client's reported surface does not stop the turn from beginning.
-#[cfg(unix)]
-#[tokio::test]
-async fn visual_submit_to_codex_general_on_claude_fallback_reaches_the_worker_with_the_image() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = general_with(None, true).await;
-    let store = &f.app.shared.store;
-    store
-        .provider_fallback_activate(
-            f.entry,
-            100,
-            crate::execution::Harness::Codex,
-            crate::execution::Harness::Claude,
-            "usage_limit",
-            chrono::Utc::now().timestamp() + 3600,
-            true,
-        )
-        .unwrap();
-    super::provider_fallback::sync(&f.app.shared).unwrap();
-    assert!(
-        super::routing::profile(&f.app.shared)
-            .unwrap()
-            .general_claude(f.entry)
-            .is_some()
-    );
-    // A retained PNG exactly as the visual store keeps it.
-    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    png.extend_from_slice(&4u32.to_be_bytes());
-    png.extend_from_slice(&3u32.to_be_bytes());
-    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let sha = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&png));
-    let path = crate::visual::image_path(&f.database, &sha);
-    let directory = path.parent().unwrap();
-    std::fs::create_dir_all(directory).unwrap();
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(&path, &png).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let now = chrono::Utc::now().to_rfc3339();
-    let visual = json!({"source_kind":"selected_image","source_id":uuid::Uuid::now_v7().to_string(),
-        "image_sha256":sha,"width":4,"height":3,"captured_at":now,"selected_at":now,
-        "selected_revision":sha,"state":"selected","point":null});
-    let id = uuid::Uuid::now_v7().to_string();
-    let submitted = stopping::command(
-        &f.app,
-        100,
-        &format!(
-            "input submit-human {}",
-            json!({"binding":f.binding(),"id":id,"text":"Mirá esta imagen","visual":visual,
-                "client":{"surface":"daimonapp-web","device":"phone"}})
-        ),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(submitted["target"], "claude");
-    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
-    let starts = f.starts();
-    assert_eq!(starts.len(), 1);
-    let attachments = starts[0]["attachments"].as_array().unwrap();
-    assert_eq!(attachments.len(), 1);
-    assert_eq!(attachments[0]["mime"], "image/png");
-    assert!(attachments[0]["path"].as_str().unwrap().ends_with(&sha));
 }
 
 /// A direct Telegram document of a Claude-served general, once retained like

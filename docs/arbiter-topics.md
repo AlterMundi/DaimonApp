@@ -124,9 +124,9 @@ A consultation of a Codex arbiter while Codex is known exhausted (a recorded
 usage limit or a current window at 100%) is not admitted: the caller receives
 `arbiter_unavailable` with `resets_at`, and nothing is sent. The caller can
 consult another arbiter or ask again after the reset. A human message typed in
-the arbiter topic itself follows the ordinary
-[provider fallback](provider-fallback.md): it answers through Claude, and the
-human hears the switch once.
+the arbiter topic itself waits for Codex like any topic
+([provider-quota.md](provider-quota.md)); it is never answered through another
+provider.
 
 ## Qualification boundary
 

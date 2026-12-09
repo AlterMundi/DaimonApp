@@ -210,6 +210,46 @@ impl Store {
         Ok(rows)
     }
 
+    /// A refusal the retired provider fallback continued on Claude whose
+    /// delivery is still known unsent, on a general now served by Codex: the
+    /// delivery is superseded and the refusal is retained again, so it
+    /// continues once on its own Codex thread. An uncertain delivery is never
+    /// reopened.
+    pub(crate) fn general_quota_refusal_reopen_on_codex(
+        &self,
+        entry: SessionKey,
+        human: i64,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let turns: Vec<i64> = tx
+            .prepare(
+                "SELECT r.local_turn FROM general_quota_refusals r JOIN sessions s ON s.id=r.session_id
+                  JOIN general_deliveries d ON d.kind=?4 AND d.source=CAST(r.local_turn AS TEXT)
+                  WHERE s.chat_id=?1 AND s.thread_id=?2 AND r.human=?3 AND r.state='continued'
+                    AND r.continued_via='claude' AND d.phase IN ('retained','retained_unsent')",
+            )?
+            .query_map(
+                params![entry.chat_id, entry.thread_id, human, QUOTA_KIND],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        for local in &turns {
+            tx.execute(
+                "UPDATE general_deliveries SET phase='superseded',updated_at=?3
+                  WHERE kind=?1 AND source=CAST(?2 AS TEXT) AND phase IN ('retained','retained_unsent')",
+                params![QUOTA_KIND, local, now_string()],
+            )?;
+            tx.execute(
+                "UPDATE general_quota_refusals SET state='retained',continued_via=NULL,continued_at=NULL
+                  WHERE local_turn=?1 AND state='continued' AND continued_via='claude'",
+                [local],
+            )?;
+        }
+        tx.commit()?;
+        Ok(turns.len())
+    }
+
     /// Claim the one continuation of a retained refusal on `via` (codex or
     /// claude). Older retained refusals of the same session are superseded.
     pub(crate) fn general_quota_refusal_claim(&self, local: i64, via: &str) -> Result<bool> {
@@ -255,6 +295,23 @@ impl Store {
         Ok(())
     }
 
+    /// A general delivery that is known unsent may be queued again (at most
+    /// three automatic requeues).
+    pub(crate) fn general_delivery_requeue_allowed(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
+            .query_row(
+                "SELECT phase IN ('retained','retained_unsent') AND requeues<3
+                   FROM general_deliveries WHERE id=?1",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Claim the one "saved, resumes at the reset" notice of a refusal.
     pub(crate) fn general_quota_notice_once(&self, local: i64) -> Result<bool> {
         Ok(self.conn.lock().expect("store mutex poisoned").execute(
@@ -274,23 +331,6 @@ impl Store {
                 read_row,
             )
             .optional()?)
-    }
-
-    /// A general delivery that is known unsent may be queued again (at most
-    /// three automatic requeues).
-    pub(crate) fn general_delivery_requeue_allowed(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .lock()
-            .expect("store mutex poisoned")
-            .query_row(
-                "SELECT phase IN ('retained','retained_unsent') AND requeues<3
-                   FROM general_deliveries WHERE id=?1",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .optional()?
-            .unwrap_or(false))
     }
 
     /// Record that a general Claude turn carries the still-pending

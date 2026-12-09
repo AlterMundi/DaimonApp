@@ -28,8 +28,8 @@ or uncertain work is never continued. Before the reset, the same original
 continues once on another pool slot when the broker's `claude-pool-decision/v1`
 names a transfer target whose room a model-free probe verifies (every five
 minutes until the reset); the worker moves the session when it resumes it.
-A Codex-served general is covered by
-[provider-fallback.md](provider-fallback.md#the-general-conversation). This uses
+A Codex-served general waits for Codex and is never answered through Claude
+([provider-quota.md](provider-quota.md#the-general-conversation-on-codex)). This uses
 the existing recovery driver and interval. Codex goal
 recovery keeps its independent `goal_recovery.enabled` setting.
 The first route requires the adapter's exact no-work terminal receipt, a pinned

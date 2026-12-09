@@ -16,9 +16,6 @@ pub(super) async fn run(app: App) {
     let Some(cfg) = app.shared.config.interaction.clone() else {
         return;
     };
-    if super::provider_fallback::sync(&app.shared).is_err() {
-        tracing::warn!("Active provider fallbacks could not be loaded");
-    }
     let settings = cfg.original_delivery.clone();
     if !settings.enabled {
         return;
@@ -52,10 +49,18 @@ pub(super) async fn run(app: App) {
 /// One bounded pass. Each candidate keeps its own retry schedule.
 pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let store = &app.shared.store;
-    if let Err(error) = super::provider_fallback::returns(app).await {
-        tracing::warn!(%error, "Provider fallback returns wait for the next pass");
+    // Fallbacks still active from before the retirement end at a boundary.
+    match store.close_out_provider_fallbacks() {
+        Ok(closed) if !closed.is_empty() => {
+            tracing::info!(
+                ?closed,
+                "Retired provider fallbacks returned to their native harness"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "Provider fallback close-out waits for the next pass"),
     }
-    // The general conversation never stays stopped by a Codex usage limit.
+    // A Codex general refused at its usage limit continues on Codex.
     if let Err(error) = super::general_quota::run(app).await {
         tracing::warn!(%error, "General quota continuation waits for the next pass");
     }
@@ -72,20 +77,6 @@ pub(super) async fn tick(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         if !routing::enrolled(&app.shared, candidate.target) {
             store.original_delivery_attempt(&candidate.id, "target_not_enrolled")?;
             continue;
-        }
-        // An exhausted provider: answer through the other harness now.
-        match super::provider_fallback::route_candidate(app, human, &candidate.id, candidate.target)
-            .await
-        {
-            Ok(Some((moved, outcome))) => {
-                delivered += usize::from(moved);
-                store.original_delivery_attempt(&candidate.id, &outcome)?;
-                continue;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(%error, instruction = candidate.id, "Provider fallback unavailable for this pass");
-            }
         }
         #[cfg(target_os = "linux")]
         if candidate.claude
