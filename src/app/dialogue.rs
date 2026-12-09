@@ -770,6 +770,10 @@ pub(super) fn tool_call(
             }
             if matches!(request.tool.as_str(),"interaction_goal_prepare"|"interaction_goal_decide"|"interaction_goal_status"|"interaction_goal_execute") {
                 let operation=request.tool.strip_prefix("interaction_").expect("matched goal operation");
+                // A portable target's goal runs through session_goal; Codex stays native.
+                if let Some(value)=super::portable_goal_controls::tool(&app,key,human,&request,operation,&request.arguments,&closed).await? {
+                    return Ok(value);
+                }
                 return super::goal_controls::tool(&app,key,human,&bound,operation,request.arguments.clone(),&closed).await;
             }
             if request.tool==crate::store::COORDINATION_GRAPH {

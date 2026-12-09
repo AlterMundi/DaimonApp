@@ -929,10 +929,13 @@ pub(super) async fn inspect_shared(
         .get_session(target)?
         .context("Selected session is unavailable")?;
     if let Some(harness) = portable_goal_unavailable(shared, target) {
-        return Ok(
-            json!({"kind":"goal_inspection","target":target,"harness":harness,
-            "availability":"unsupported","target_binding":binding,"receiver_busy":session.busy,"read_only":true,
-            "detail":"Goal controls are not connected for this session's selected harness."}),
+        return super::portable_goal_controls::inspect(
+            shared,
+            human,
+            target,
+            harness,
+            binding,
+            session.busy,
         );
     }
     let Some(native) = session.codex_thread_id.as_deref() else {

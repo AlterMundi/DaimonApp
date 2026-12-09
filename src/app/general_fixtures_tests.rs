@@ -59,11 +59,14 @@ if script is not None:
     import re
     os.remove(script_path)
     memo = {}
+    raw = {}
     review = re.search(r'"after_review":\{"arguments":\{"return_id":"([^"]+)","revision":"([^"]+)"', first["text"])
     if review:
         memo["RETURN"], memo["REVISION"] = review.group(1), review.group(2)
     for call, (operation, arguments) in enumerate(script, 1):
         text = json.dumps(arguments)
+        for k, v in raw.items():
+            text = text.replace('"$' + k + '"', v)
         for k, v in memo.items():
             if k == "CATALOG_NEXT":
                 text = text.replace('"$' + k + '"', v)
@@ -77,6 +80,12 @@ if script is not None:
             body = json.loads(reply["text"])
         except Exception:
             body = None
+        if isinstance(body, dict) and "target_binding" in body:
+            raw["BINDING"] = json.dumps(body["target_binding"])
+        if isinstance(body, dict) and isinstance(body.get("snapshot"), dict):
+            memo["GOAL_REVISION"] = str(body["snapshot"].get("revision"))
+        if isinstance(body, dict) and isinstance(body.get("control"), dict) and "id" in body["control"]:
+            memo["CONTROL"] = body["control"]["id"]
         if isinstance(body, dict) and body.get("inputs"):
             first_input = body["inputs"][0]
             if "instruction" in first_input:
@@ -889,6 +898,19 @@ impl Fixture {
             .collect()
     }
 
+    /// A Claude topic, a Codex topic and a Muse topic (Gateway goal loop).
+    fn with_portable_topics(mut self) -> Self {
+        let interaction = self.config.interaction.as_mut().unwrap();
+        interaction.targets = serde_json::from_value(json!([
+            {"name":"work","topic_id":5,"harness":"claude"},
+            {"name":"codexwork","topic_id":6},
+            {"name":"summary","topic_id":7,"harness":"muse"}
+        ]))
+        .unwrap();
+        interaction.muse_foreground = interaction.claude_foreground.clone();
+        self
+    }
+
     fn with_work_topic(mut self) -> Self {
         self.config.interaction.as_mut().unwrap().targets =
             serde_json::from_value(json!([{"name":"work","topic_id":5}])).unwrap();
@@ -1220,4 +1242,120 @@ async fn claude_general_repeated_task_publication_across_turns() {
     assert_eq!(ids[0], ids[1], "{replies:#?}");
     assert_ne!(ids[0], ids[2], "{replies:#?}");
     assert_eq!(body(&replies[3])["items"].as_array().unwrap().len(), 2);
+}
+
+/// The integrator's goal controls reach a Claude topic from a Claude-served
+/// general: inspect, prepare, status and execute through session_goal, once.
+/// session_goal for another topic anchors on the general's current original.
+/// A Codex topic keeps the native path; a paused Gateway goal stays paused.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_runs_goal_controls_of_claude_topics() {
+    let fixture = Fixture::new(false, false).with_portable_topics();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let (claude, codex, muse) = (
+        SessionKey::new(HUMAN, Some(5)),
+        SessionKey::new(HUMAN, Some(6)),
+        SessionKey::new(HUMAN, Some(7)),
+    );
+    for key in [claude, codex, muse] {
+        app.ensure_session(key, HUMAN).unwrap();
+    }
+    // A Gateway goal the paired human paused earlier on the Muse topic.
+    app.shared
+        .store
+        .gateway_goal_set(muse, HUMAN, "Summarize the week", "earlier-original")
+        .unwrap();
+    app.shared
+        .store
+        .gateway_goal_status(muse, HUMAN, "paused", None)
+        .unwrap();
+    fixture.script(json!([
+        ["goal_inspect", {"selector":"t5"}],
+        ["goal_prepare", {"selector":"t5","target_binding":"$BINDING",
+            "plan":{"action":"start","expected":{"revision":"$GOAL_REVISION"},
+                "objective":"Ship the release notes"},
+            "reason":"The paired human asked for this goal"}],
+        ["goal_status", {"id":"$CONTROL"}],
+        ["goal_execute", {"id":"$CONTROL"}],
+        ["goal_execute", {"id":"$CONTROL"}],
+        ["goal_inspect", {"selector":"t5"}],
+        ["session_goal", {"action":"pause","selector":"t5"}],
+        ["goal_inspect", {"selector":"t6"}],
+        ["goal_prepare", {"selector":"t6","target_binding":"$BINDING",
+            "plan":{"action":"start","expected":{"revision":"r1"},"objective":"Codex work"},
+            "reason":"Codex topics keep the native path"}],
+        ["goal_inspect", {"selector":"t7"}]
+    ]));
+    let id = human_original(&app, entry, "Set the release goal on the work topic").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 10, "{replies:#?}");
+    let bodies: Vec<Value> = replies.iter().map(body).collect();
+    for (index, reply) in replies.iter().enumerate() {
+        // Only the Codex topic's prepare fails: it has no native context.
+        assert_eq!(reply["success"], index != 8, "{index}: {reply}");
+    }
+    let first = &bodies[0];
+    assert_eq!(first["kind"], "goal_inspection", "{first}");
+    assert_eq!(first["harness"], "claude", "{first}");
+    assert_eq!(first["availability"], "gateway_retained", "{first}");
+    assert_eq!(first["snapshot"]["goal"], Value::Null, "{first}");
+    let prepared = &bodies[1];
+    assert_eq!(prepared["kind"], "goal_control", "{prepared}");
+    assert_eq!(prepared["native_mutation"], false, "{prepared}");
+    assert_eq!(prepared["control"]["phase"], "prepared", "{prepared}");
+    assert_eq!(bodies[2]["phase"], "prepared", "{}", bodies[2]);
+    // Executed once, through session_goal, under this turn's own original.
+    let executed = &bodies[3];
+    assert_eq!(executed["phase"], "submitted", "{executed}");
+    let request = &executed["result"];
+    assert_eq!(request["kind"], "local_session_request", "{executed}");
+    assert_eq!(request["new_admission"], true, "{executed}");
+    let sent = |request: &Value| {
+        let id = request["request"]["target_instruction"].as_str().unwrap();
+        let instruction = app.shared.store.interaction_instruction(id, HUMAN).unwrap();
+        instruction.unwrap().text
+    };
+    assert_eq!(sent(request), "/goal Ship the release notes");
+    let parent = request["request"]["parent_instruction"].clone();
+    assert!(parent.is_string(), "{executed}");
+    // The second execute returns the retained outcome; nothing is replayed.
+    assert_eq!(bodies[4], *executed);
+    let after = &bodies[5];
+    assert_eq!(
+        after["snapshot"]["goal"]["retained_condition"], "Ship the release notes",
+        "{after}"
+    );
+    assert_ne!(after["snapshot"]["revision"], first["snapshot"]["revision"]);
+    // session_goal for another topic anchors on the same current original.
+    let paused = &bodies[6];
+    assert_eq!(paused["kind"], "local_session_request", "{paused}");
+    assert_eq!(paused["new_admission"], true, "{paused}");
+    assert_eq!(paused["request"]["parent_instruction"], parent, "{paused}");
+    assert_eq!(sent(paused), "/goal pause");
+    // The Codex topic keeps the native goal path.
+    let codex_view = &bodies[7];
+    assert_eq!(codex_view["kind"], "goal_inspection", "{codex_view}");
+    assert!(codex_view.get("harness").is_none(), "{codex_view}");
+    assert_ne!(codex_view["availability"], "gateway_retained");
+    assert!(
+        replies[8]["text"]
+            .as_str()
+            .unwrap()
+            .contains("native context"),
+        "{}",
+        replies[8]
+    );
+    // The paused Gateway goal is read, not resumed.
+    let muse_view = &bodies[9];
+    assert_eq!(muse_view["harness"], "muse", "{muse_view}");
+    assert_eq!(
+        muse_view["snapshot"]["goal"]["goal"]["status"], "paused",
+        "{muse_view}"
+    );
+    let retained = app.shared.store.gateway_goal(muse, HUMAN).unwrap().unwrap();
+    assert_eq!(retained["status"], "paused", "{retained}");
+    assert!(app.shared.store.gateway_goals_pending().unwrap().is_empty());
 }
