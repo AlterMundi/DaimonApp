@@ -65,80 +65,71 @@ def goal_arguments(arguments):
 
 OWN_GOAL = "own-goal.json"
 REFUSED = re.compile(r'admitted\\*"\s*:\s*false')
-TAIL = 4 * 1024 * 1024
 
 
-def native_goal(state):
-    """The active native goal condition of this console's main thread, or None."""
-    try:
-        transcript = Path((Path(state) / "transcript-path").read_text().strip())
-        with open(transcript, "rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - TAIL))
-            raw = stream.read()
-    except (OSError, ValueError):
-        return None
-    active = None
-    for line in raw.splitlines():
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        status = row.get("attachment") if isinstance(row, dict) else None
-        if (row.get("type") != "attachment" or row.get("isSidechain") or not isinstance(status, dict)
-                or status.get("type") != "goal_status"):
-            continue
-        if status.get("met") is True or status.get("failed"):
-            active = None
-        elif status.get("met") is False and isinstance(status.get("condition"), str):
-            active = status["condition"]
-    return active
+def _guard():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _text(value):
+    return {"content": [{"type": "text", "text": json.dumps(value)}]}
 
 
 def own_goal(state, arguments, via_gateway=False):
     """Apply a session's change to its OWN native goal in this console, in any
-    circumstance: no Gateway turn is needed. The Stop hook holds the goal from
-    the next Stop on (pause, clear, complete, set); the console forwarder types
-    the native /goal when the console is idle and announces each change in the
-    topic. When a Gateway turn also took the change, Gateway types and
-    announces it and the forwarder only keeps the hold."""
+    circumstance: no Gateway turn is needed. The hold is tied to the exact
+    goal (the uuid of its goal_status row) and ends with the next typed
+    prompt, so a new /goal, also the human's, always overrides it. The Stop
+    hook holds the goal from the next Stop on (pause, clear, complete, set);
+    the console forwarder types the native /goal after Gateway confirmed the
+    topic is not held by a Coordinated Stop, and announces each change in the
+    topic. When a Gateway turn took the change, Gateway types and announces it."""
     state = Path(state)
+    guard = _guard()
     action = arguments["action"]
     path = state / OWN_GOAL
-    current = native_goal(state)
+    try:
+        transcript = Path((state / "transcript-path").read_text().strip())
+    except OSError:
+        transcript = None
+    goal = guard.goal_state(transcript) if transcript else None
     try:
         held = json.loads(path.read_text())
     except (OSError, ValueError):
         held = None
     if action == "status":
         hold = held.get("action") if isinstance(held, dict) else None
-        return {"content": [{"type": "text", "text": json.dumps(
-            {"kind": "own_goal_status", "condition": current, "hold": hold})}]}
+        return _text({"kind": "own_goal_status", "condition": goal and goal["condition"], "hold": hold})
     if action == "set" and not arguments.get("condition"):
         raise ValueError("Invalid goal condition")
-    if action in ("pause", "clear", "complete") and current is None:
-        return {"content": [{"type": "text", "text": json.dumps(
-            {"kind": "own_goal", "applied": False, "reason": "no_active_native_goal"})}]}
-    if action == "resume" and not (isinstance(held, dict) and held.get("action") == "pause"):
-        return {"content": [{"type": "text", "text": json.dumps(
-            {"kind": "own_goal", "applied": False, "reason": "goal_not_paused_by_this_session"})}]}
-    record = {"schema": "own-goal/v1", "operation": str(uuid.uuid4()), "action": action,
-              "condition": current, "at": int(time.time()), "via": "gateway" if via_gateway else "local"}
+    if action in ("pause", "resume", "clear", "complete") and goal is None:
+        return _text({"kind": "own_goal", "applied": False, "reason": "no_active_native_goal"})
+    if action == "resume" and not (isinstance(held, dict) and held.get("action") == "pause"
+                                   and held.get("goalId") == goal["id"]):
+        return _text({"kind": "own_goal", "applied": False, "reason": "goal_not_paused_by_this_session"})
+    record = {"schema": "own-goal/v2", "operation": str(uuid.uuid4()), "action": action,
+              "condition": goal and goal["condition"], "goalId": goal and goal["id"],
+              "offset": goal["offset"] if goal else None,
+              "at": int(time.time()), "via": "gateway" if via_gateway else "local"}
     if action == "set":
         record["newCondition"] = arguments["condition"]
-    temporary = state / (OWN_GOAL + ".tmp")
+    temporary = state / f"{OWN_GOAL}.{os.getpid()}.tmp"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as stream:
         stream.write(json.dumps(record))
     os.replace(temporary, path)
-    effect = {"pause": "Continuations stop from the next Stop on; resume to let them run again.",
+    effect = {"pause": "Continuations stop from the next Stop on until resume or the next message.",
               "resume": "The hold is lifted; the goal continues at its next turn.",
               "clear": "Continuations stop now; the console clears the native goal when idle.",
               "complete": "Continuations stop now; the console clears the native goal when idle.",
-              "set": "The console sets the new native goal when idle."}[action]
-    return {"content": [{"type": "text", "text": json.dumps(
-        {"kind": "own_goal", "applied": True, "operation": record["operation"], "action": action,
-         "effect": effect, "announced": "in this topic by the console"})}]}
+              "set": "The console sets the new native goal when idle, unless a Coordinated Stop holds the topic."}[action]
+    return _text({"kind": "own_goal", "applied": True, "operation": record["operation"], "action": action,
+                  "effect": effect, "announced": "in this topic by the console"})
 
 
 def own_topic(arguments):
@@ -159,11 +150,13 @@ def call(path, params):
                 forwarded = call(path, {"name": "interaction_controller", "arguments": {
                     "operation": "session_goal", "arguments": goal}})
             except NotSent:
+                # No Gateway turn: the console applies it (the forwarder checks
+                # the Coordinated Stop fence with Gateway before typing).
                 return own_goal(Path(path).parent, goal)
             if forwarded.get("isError") is not True and not REFUSED.search(json.dumps(forwarded)):
                 own_goal(Path(path).parent, goal, via_gateway=True)
-                return forwarded
-            return own_goal(Path(path).parent, goal)
+            # A Gateway refusal (Coordinated Stop, arbiter topic) ends the change here.
+            return forwarded
         arguments = {"operation": "session_goal", "arguments": goal}
     elif params.get("name") != "interaction_controller" or not isinstance(arguments, dict):
         raise ValueError("Unknown controller tool")

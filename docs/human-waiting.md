@@ -11,7 +11,8 @@ waits. Nothing here sends a global Stop, cancels a tool or discards work.
 The silence supervisor (`src/app/silence.rs`, every `interval_seconds`)
 lists the paired human's originals that are not yet incorporated by their
 native session (phases `queued`, `submitting`, `steering`,
-`retained_unsent`, captured within the last two hours), leaves out the root
+`retained_unsent` without a delivered late packet, captured within the last
+two hours), leaves out the root
 the topic is executing, and writes one marker per console:
 
 `<dir>/<session>.json`, where `<session>` is the Gateway session that names
@@ -35,39 +36,40 @@ ignored, so a stopped Gateway never keeps a console refused. Set
 
 ## Hooks (every Claude console)
 
-The console worker installs two Claude Code hooks in every console's settings
-(`adapters/claude/human-waiting-hook.py`). Each command starts with a shell
-test of the marker (and, for Stop, of the session's own goal hold), so a turn
-with nobody waiting runs no interpreter. `humanWaitingDirectory` in the console
-profile overrides the directory.
+The console worker installs the guard in every console's settings. Only
+originals still **queued** count; one already pasted into the running turn
+(steering) is taken at its next tool boundary and never refuses a tool.
 
-- **PreToolUse.** Once the oldest waiting original is 20 seconds old, the
-  blocking tools (`Poll`, `REPL`, `Bash`, `Agent`/`Task`, `Monitor`,
-  `Workflow`, `TaskOutput`) are refused with "Ana is waiting (N msgs,
-  Xs): reply now, end the turn; continue work in the next turn or in
-  subagents." Background `Bash` and `Agent` launches stay allowed. From 60
-  seconds on every tool of the main conversation is refused: the turn is
-  interrupted at its next tool boundary without an Escape, so no running tool
-  is cut and no work is lost. Subagents' own tool calls are never refused.
-  Decisions are kept in the console's `human-waiting-decisions.jsonl`, without
-  text.
-- **Stop.** Never blocks. When a native goal is active and a human waits, it
-  answers `continue: false` with a `[human-waiting guard]` stop reason. That
-  ends the native `/goal` continuation (Claude Code gives `continue: false`
+- **PreToolUse** (`adapters/claude/human-waiting-hook.py`). Its command starts
+  with a shell test of the marker, so a turn with nobody waiting runs no
+  interpreter. Once the oldest queued original is 20 seconds old, the blocking
+  tools (`Poll`, `REPL`, `Bash`, `Agent`/`Task`, `Monitor`, `Workflow`,
+  `TaskOutput`) are refused with "Ana is waiting (N msgs, Xs): reply now, end
+  the turn; continue work in the next turn or in subagents." Background `Bash`
+  and `Agent` launches stay allowed. From 60 seconds on every tool of the main
+  conversation is refused, except in a Gateway turn the human drives
+  (`turn-human` in the console state), which keeps its ordinary tools: the
+  turn ends at its next tool boundary without an Escape, so no running tool is
+  cut. Subagents' own tool calls are never refused. Decisions are kept in the
+  console's `human-waiting-decisions.jsonl`, without text.
+- **Stop.** The console has one Stop hook, `console-hook.py`, which logs the
+  event and runs the guard's Stop side. It never blocks. When a native goal is
+  active and a queued original waits, or the session holds its own goal, it
+  answers `continue: false` with a `[human-waiting guard]` reason. That ends
+  the native `/goal` continuation (Claude Code gives `continue: false`
   precedence over the goal's own block), so the console goes idle and Gateway
-  delivers the human's message. The goal stays set; Claude shows it paused
-  until the next message. Without an active goal the Stop is unchanged.
+  delivers the message. The goal stays set; Claude shows it paused until the
+  next message. Without an active goal the Stop is unchanged.
 
-The worker treats such a Stop receipt as the turn's terminal (also in retained
-recovery), whatever goal feedback or notice rows Claude writes around it.
-Outside a Gateway turn the console forwarder posts "Goal continuation held."
-to the topic, so a held goal is visible.
+The worker treats any Stop receipt with `preventedContinuation: true` after
+the answer as the turn's terminal (also in retained recovery), whichever
+Gateway hook ended it, whatever goal feedback or notice rows Claude writes
+around it. Outside a Gateway turn the console forwarder posts "Goal
+continuation held." to the topic, so a held goal is visible.
 
-Steering is unchanged: a human original admitted into a running turn is still
-pasted at once and taken at the next tool boundary. The guard covers what
-steering cannot: turns that did not negotiate steering, native work that
-continues after its Gateway turn closed, and single tool calls that wait for
-minutes.
+Steering is unchanged. The guard covers what steering cannot: turns that did
+not negotiate steering, native work that continues after its Gateway turn
+closed, and single tool calls that wait for minutes.
 
 ## The session's own goal, in any circumstance
 
@@ -75,24 +77,38 @@ minutes.
 own goal also when no Gateway turn holds the controller (a native goal
 continuation, a restart, a hook). For the own topic (no `selector`):
 
-- `pause` and `resume` are always applied in the console: the session
-  writes its hold (`own-goal.json` in the console state, tied to the goal
-  condition) and the Stop hook ends every continuation of that goal from the
-  next Stop on. A new goal makes an old pause stale and it is removed.
-- `clear`, `complete` and `set` are sent to Gateway when a turn is open
-  (Gateway records, types and announces them as before) and are also held
-  locally at once. Without a Gateway turn the console forwarder types the
-  native `/goal clear` or `/goal <condition>` when Claude is idle, its
-  composer is empty, no Gateway turn is active and the writer lease is free
-  (never waited for), and confirms it by the native goal sentinel.
-- Every local change is announced in the topic by the forwarder ("Paused its
-  own goal", "Cleared its own goal", …). `status` reports the native goal and
-  the hold.
+- The hold (`own-goal.json` in the console state) is tied to the exact goal,
+  the uuid of the `goal_status` row that set it, and ends with the next typed
+  prompt. A new `/goal`, also the human's with the same text, or the human's
+  next message always overrides it.
+- `pause` and `resume` are always applied in the console: the Stop hook ends
+  every continuation of the held goal from the next Stop on.
+- `clear`, `complete` and `set` go to Gateway when a turn is open. When
+  Gateway admits them it records, types and announces them as before, and the
+  hold applies at once. When Gateway refuses (a Coordinated Stop holds the
+  topic, an arbiter topic) the change ends there: there is no local fallback.
+- Without a Gateway turn the console forwarder applies them. It asks Gateway
+  first (`topics own-goal-allowed CHAT THREAD` on the owner socket); a
+  Coordinated Stop or arbiter topic refuses: `set` is dropped and announced,
+  `clear` keeps holding continuations without typing. Otherwise it types the
+  native `/goal clear` or `/goal <condition>` with the console's own keystroke
+  helper, only with the writer lease free (never waited for) and, checked
+  again under the lease, no Gateway turn, Claude idle and an empty composer.
+  At most three attempts; only a native goal sentinel written after the
+  keystroke confirms it. Writes to the hold are compare-and-swap on its
+  operation id.
+- Every local change is announced in the topic ("Paused its own goal",
+  "Cleared its own goal", or why it was not applied). `status` reports the
+  native goal and the hold.
 
 Another topic's goal (`selector`) still goes through a Gateway turn.
 
 ## Not covered
 
+- The default marker directory is per Unix user. Two Gateways of one user
+  must set distinct `human_waiting_dir` values.
+- A goal waiting for the human's answer while nobody has written yet is not
+  covered here (see the repetition guard).
 - Codex and the other harnesses read no marker yet; Codex steers natively
   through `turn/steer`. The SDK worker keeps its Bash wait guard
   (`wait-guard.mjs`).

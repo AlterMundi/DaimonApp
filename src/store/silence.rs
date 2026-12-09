@@ -478,6 +478,7 @@ impl Store {
                AND julianday(s.created_at)>=julianday(?3)
                AND i.phase IN ('queued','submitting','steering','retained_unsent')
                AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+               AND json_type(i.doc,'$.late_context') IS NULL
              ORDER BY s.created_at,i.rowid LIMIT ?4",
         )?;
         let rows = q
@@ -855,6 +856,13 @@ mod tests {
         let left = store.human_waiting(100, &cutoff, past, 16)?;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, first.id);
+        // Delivered in a late packet: it keeps its retained phase but nobody
+        // waits for it any more.
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.late_context',json('{\"state\":\"delivered_as_late_context\"}')) WHERE id=?1",
+            [&first.id],
+        )?;
+        assert!(store.human_waiting(100, &cutoff, past, 16)?.is_empty());
         Ok(())
     }
 

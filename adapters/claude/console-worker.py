@@ -1109,18 +1109,17 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
 
 
 
-GUARD_STOP_PREFIX = "[human-waiting guard]"
-
-
 def guard_stop_summary(row, native=None):
-    """The Stop receipt of a turn the human-waiting guard ended: the guard's
-    continue:false stopped a native goal continuation after the answer. It is
-    the turn's terminal; Claude can write goal feedback, a stopped-continuation
+    """The Stop receipt of a turn a Gateway-installed Stop hook ended with
+    continue:false (the human-waiting guard, the session's own goal hold or
+    the repetition guard's velocity breaker, each with its stopReason): no
+    continuation follows, so it is
+    the turn's terminal. Claude can write goal feedback, a stopped-continuation
     notice or a paused-goal line around it, in any order."""
     reason = row.get("stopReason")
     return (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
             and not row.get("isSidechain") and row.get("preventedContinuation") is True
-            and isinstance(reason, str) and reason.startswith(GUARD_STOP_PREFIX)
+            and isinstance(reason, str) and bool(reason.strip())
             and (native is None or row.get("sessionId") == native)
             and bool(cmw.canonical_uuid(row.get("uuid"))))
 
@@ -1151,28 +1150,23 @@ def human_waiting_marker(state, directory=None):
     return Path(directory or HUMAN_WAITING_ROOT) / f"{Path(state).name}.json"
 
 
-def human_waiting_hooks(state, directory=None):
-    """PreToolUse and Stop hooks of the human-waiting guard. Each starts with a
-    shell test, so a turn with nobody waiting and no own goal hold runs no
-    interpreter at all."""
+def human_waiting_pre_hook(state, directory=None):
+    """The guard's PreToolUse hook. Its command starts with a shell test of the
+    marker, so a turn with nobody waiting runs no interpreter at all."""
     script = str(adapter_link(state) / "human-waiting-hook.py")
     marker = str(human_waiting_marker(state, directory))
-    hold = str(state / "own-goal.json")
-
-    def command(mode, *paths):
-        test = " || ".join(f"[ -e {shlex.quote(path)} ]" for path in paths)
-        run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, mode, marker, str(state)))
-        return "/bin/sh -c " + shlex.quote(f"{test} || exit 0; exec {run}")
-
-    return ([{"hooks": [{"type": "command", "command": command("pre", marker)}]}],
-            [{"hooks": [{"type": "command", "command": command("stop", marker, hold)}]}])
+    run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, "pre", marker, str(state)))
+    command = "/bin/sh -c " + shlex.quote(f"[ -e {shlex.quote(marker)} ] || exit 0; exec {run}")
+    return [{"hooks": [{"type": "command", "command": command}]}]
 
 
 def hooks_settings(state, pool=None, waiting_dir=None):
+    # One Stop hook: the event log plus the human-waiting guard's Stop side.
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
-    pre, stop = human_waiting_hooks(state, waiting_dir)
+    stop_hook = hook + [str(human_waiting_marker(state, waiting_dir))]
+    stop = [{"hooks": [{"type": "command", "command": " ".join(shlex.quote(part) for part in stop_hook)}]}]
     # Claude Code hands its status line command the account windows; keep them for /status.
     status = [sys.executable, "-B", str(adapter_link(state) / "console-statusline.py"),
               str(state / "statusline.json")]
@@ -1181,7 +1175,8 @@ def hooks_settings(state, pool=None, waiting_dir=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
-    return {"hooks": {"Stop": entry + stop, "UserPromptSubmit": entry, "PreToolUse": pre},
+    return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
+                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
@@ -2805,6 +2800,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
+    human_marker = console.state / "turn-human"
+    if start.get("humanOriginal") is True and not goal_condition:
+        # The human-waiting guard never refuses every tool of a human-driven turn.
+        human_marker.write_text(start["inputId"])
+    else:
+        human_marker.unlink(missing_ok=True)
     goal_marker = console.state / "turn-goal"
     if goal_condition and not live_replies:
         # Older collectors use the console forwarder while a native goal is open.
@@ -3143,6 +3144,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             (console.state / "turn-goal").unlink()
         except FileNotFoundError:
             pass
+        (console.state / "turn-human").unlink(missing_ok=True)
         if listener:
             listener.close()
             try:

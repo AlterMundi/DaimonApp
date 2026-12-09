@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Keep a console from holding a waiting human, and honour the session's own goal hold.
 
-Installed by the console worker as a Claude Code hook (see docs/human-waiting.md):
+Installed by the console worker as the PreToolUse hook (see docs/human-waiting.md):
 
-  human-waiting-hook.py pre  MARKER STATE   PreToolUse
-  human-waiting-hook.py stop MARKER STATE   Stop
+  human-waiting-hook.py pre MARKER STATE
 
 MARKER is the per-console file Gateway writes while a paired human original
 waits for this console (telecodex.human-waiting/v1); STATE is the console's
 state directory, where the session's own goal hold (own-goal.json) lives.
 
-PreToolUse refuses blocking tools once a human waited 20 s and every tool of
-the main thread after 60 s (the next tool boundary); subagents keep working.
-Stop never blocks: while a human waits, or while the session holds its own
-goal, it ends a native /goal continuation with continue:false. Nothing here
-reads or sends a message, interrupts a tool, or stops anything else.
+PreToolUse refuses blocking tools once a queued human original waited 20 s,
+and every tool of the main thread after 60 s (the next tool boundary) unless
+the running Gateway turn is itself driven by the human; subagents keep
+working. Originals already pasted into the turn (steering) never refuse tools.
+
+The Stop side (`stop_decision`) runs inside the console's one Stop hook,
+console-hook.py: it never blocks, and ends a native /goal continuation with
+continue:false while a queued human original waits or the session holds its
+own goal. Nothing here reads or sends a message, interrupts a tool, or stops
+anything else.
 """
 import json
 import os
@@ -29,13 +33,16 @@ BLOCKING = {"Poll", "REPL", "Bash", "Agent", "Task", "Monitor", "Workflow", "Tas
 BACKGROUND = {"Bash", "Agent", "Task"}
 GUARD_PREFIX = "[human-waiting guard]"
 OWN_GOAL = "own-goal.json"
-HOLDING = {"pause", "clear", "complete", "set"}
+HOLDING = {"pause", "resume", "clear", "complete", "set"}
 TAIL = 4 * 1024 * 1024
 DECISIONS_LIMIT = 256 * 1024
 
 
 def waiting(marker, now=None):
-    """(count, age seconds, human) of a valid marker, or None."""
+    """(count, age seconds, human) of the queued originals in a valid marker, or None.
+
+    Originals already pasted into the running turn (steering) are taken at its
+    next tool boundary; they never count here."""
     now = time.time() if now is None else now
     try:
         value = json.loads(Path(marker).read_text())
@@ -43,7 +50,7 @@ def waiting(marker, now=None):
         return None
     if not isinstance(value, dict) or value.get("schema") != "telecodex.human-waiting/v1":
         return None
-    count, oldest, until = value.get("count"), value.get("oldestCapturedAt"), value.get("validUntil")
+    count, oldest, until = value.get("queued"), value.get("queuedOldestCapturedAt"), value.get("validUntil")
     if not (isinstance(count, int) and count > 0 and isinstance(oldest, (int, float))
             and isinstance(until, (int, float)) and now <= until):
         return None
@@ -69,7 +76,9 @@ def pre_decision(event, state, now=None):
         return None
     name = event.get("tool_name") or ""
     tool = event.get("tool_input") if isinstance(event.get("tool_input"), dict) else {}
-    if age < BOUNDARY_AFTER:
+    human_turn = (Path(state["dir"]) / "turn-human").exists()
+    if age < BOUNDARY_AFTER or human_turn:
+        # A turn the human drives keeps its ordinary tools; only waits are refused.
         if name not in BLOCKING:
             return None
         if name in BACKGROUND and tool.get("run_in_background") is True:
@@ -78,36 +87,74 @@ def pre_decision(event, state, now=None):
             "reason": notice(count, age, human)}
 
 
-def goal_state(transcript):
-    """The active native goal condition of the main thread, None when none is
-    active, or False when the transcript cannot be read."""
+def tail_rows(transcript, limit=TAIL):
+    """(rows, end offset) of the transcript tail; ([], None) when unreadable."""
     try:
         with open(transcript, "rb") as stream:
             stream.seek(0, os.SEEK_END)
             size = stream.tell()
-            stream.seek(max(0, size - TAIL))
+            start = max(0, size - limit)
+            stream.seek(start)
             raw = stream.read()
     except (OSError, TypeError):
-        return False
-    active = None
-    for line in raw.splitlines():
+        return [], None
+    rows, position = [], start
+    for line in raw.splitlines(keepends=True):
+        here, position = position, position + len(line)
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        status = row.get("attachment") if isinstance(row, dict) else None
+        if isinstance(row, dict):
+            rows.append((here, row))
+    return rows, size
+
+
+COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
+
+
+def typed_prompt(row):
+    """A prompt typed or pasted into the console (a human message, a Gateway
+    original or steer), not a hook, tool result or slash command."""
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+        return False
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content
+                          if isinstance(item, dict) and item.get("type") == "text")
+    return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
+
+
+def goal_state(transcript):
+    """The main thread's active native goal as {condition, id, offset} (id: the
+    uuid of the goal_status row that set it, offset: the transcript size read),
+    or None when no goal is active or the transcript is unreadable."""
+    rows, size = tail_rows(transcript)
+    active = None
+    for _, row in rows:
+        status = row.get("attachment")
         if (row.get("type") != "attachment" or row.get("isSidechain") or not isinstance(status, dict)
                 or status.get("type") != "goal_status"):
             continue
         if status.get("met") is True or status.get("failed"):
             active = None
         elif status.get("met") is False and isinstance(status.get("condition"), str):
-            active = status["condition"]
+            if status.get("sentinel") is True or active is None or active["condition"] != status["condition"]:
+                active = {"condition": status["condition"], "id": row.get("uuid")}
+    if active is not None:
+        active["offset"] = size
     return active
 
 
-def own_hold(state_dir, condition):
-    """The session's own goal hold for this condition, removing a stale one."""
+def prompt_since(transcript, offset):
+    rows, _ = tail_rows(transcript)
+    return any(here >= offset and typed_prompt(row) for here, row in rows)
+
+
+def own_hold(state_dir, goal, transcript):
+    """The session's own hold on this exact goal. A hold on another goal (a new
+    /goal, also the human's with the same text) or one followed by a typed
+    prompt (the human's next message) no longer applies and is removed."""
     path = Path(state_dir) / OWN_GOAL
     try:
         hold = json.loads(path.read_text())
@@ -115,23 +162,31 @@ def own_hold(state_dir, condition):
         return None
     if not isinstance(hold, dict) or hold.get("action") not in HOLDING:
         return None
-    if hold.get("condition") != condition:
-        if condition is not None and hold.get("action") in ("pause", "clear", "complete"):
-            # A new goal replaced the held one: the hold no longer applies.
-            try:
-                path.unlink()
-            except OSError:
-                pass
+    stale = (hold.get("goalId") != goal["id"]
+             or (isinstance(hold.get("offset"), int) and prompt_since(transcript, hold["offset"])))
+    if stale:
+        if hold.get("action") in ("pause", "resume") or hold.get("goalId") != goal["id"]:
+            remove_if(path, hold.get("operation"))
         return None
     return hold
 
 
+def remove_if(path, operation):
+    """Remove the hold only while it is still the one that was read."""
+    try:
+        current = json.loads(Path(path).read_text())
+        if current.get("operation") == operation:
+            Path(path).unlink()
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def stop_decision(event, state, now=None):
-    condition = goal_state(event.get("transcript_path"))
-    if not condition:
+    goal = goal_state(event.get("transcript_path"))
+    if not goal:
         return None  # No native goal: Claude stops by itself, nothing to change.
-    hold = own_hold(state["dir"], condition)
-    if hold is not None:
+    hold = own_hold(state["dir"], goal, event.get("transcript_path"))
+    if hold is not None and hold.get("action") != "resume":
         return {"decision": "goal_held", "action": hold.get("action"),
                 "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
     found = waiting(state["marker"], now)
