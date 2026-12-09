@@ -160,13 +160,17 @@ def drain_console(directory, config, publish, now=None):
                 resolve("decider")
         elif decision == "goal_review":
             raise_or_update("review", "review", entry, entry.get("continuations"))
+        elif decision in ("human_prompt", "decider_progress"):
+            # A human message to this topic closes the session's open loop and
+            # review incidents; a progress verdict closes its loop incident.
+            # An automatic turn never closes either.
+            for name in (("stop", "review") if decision == "human_prompt" else ("stop",)):
+                if name in tracks and tracks[name]["session"] == entry.get("session"):
+                    resolve(name)
         elif decision in STOPS:
             same = tracks.get("stop") and tracks["stop"]["session"] == entry.get("session")
             raise_or_update("stop", "stop", entry, (tracks["stop"]["count"] + 1) if same else 1)
     state["offset"] += end
-    for name in ("stop", "review"):
-        if name in tracks and resumed(directory, tracks[name]):
-            resolve(name)
     write_json(directory / STATE, state)
     return published
 

@@ -302,8 +302,10 @@ class Guard(unittest.TestCase):
         log = (self.state / "human-waiting-decisions.jsonl").read_text()
         self.assertIn('"verdict": "progress"', log)
         spooled = [json.loads(line) for line in (self.state / "loop-guard-alerts.jsonl").read_text().splitlines()]
-        self.assertEqual([row["decision"] for row in spooled], ["goal_review", "goal_review"])
-        self.assertEqual([row["continuations"] for row in spooled], [12, 24])
+        reviews = [row for row in spooled if row["decision"] == "goal_review"]
+        self.assertEqual([row["continuations"] for row in reviews], [12, 24])
+        self.assertEqual({row["decision"] for row in spooled}, {"goal_review", "decider_progress"})
+        self.assertEqual(calls[0]["turn"], "automatic")
 
     def test_a_fresh_goal_after_a_pause_starts_its_own_count(self):
         self.looping_goal(3)
@@ -525,6 +527,35 @@ class Guard(unittest.TestCase):
         self.assertEqual(answers[2]["decision"], "block")
         self.assertEqual(answers[5]["continue"], False)
 
+    def test_the_seat_proxy_route_carries_its_placeholder_credentials(self):
+        proxy = {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock", "ANTHROPIC_BASE_URL": "http://localhost",
+                 "CLAUDE_CODE_OAUTH_TOKEN": "placeholder", "CLAUDE_CODE_SUBSCRIPTION_TYPE": "max"}
+        with mock.patch.dict(os.environ, proxy), mock.patch.object(hook, "other_seat",
+                                                                   side_effect=ValueError("no pool")):
+            seat = hook.decider_seat(str(self.state))
+        self.assertEqual(seat["slot"], "caller")
+        self.assertEqual(seat["env"], proxy)
+        ran = {}
+
+        def run(argv, **kwargs):
+            ran.update(kwargs["env"])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(
+                {"structured_output": {"verdict": "progress", "reason": "ok"}}).encode(), b"")
+        with mock.patch.object(hook.subprocess, "run", run):
+            hook.call_decider(seat, {}, 15)
+        for key, value in proxy.items():
+            self.assertEqual(ran[key], value)
+
+    def test_the_human_started_turn_is_marked_for_the_decider(self):
+        patch, calls = self.decided(["progress"])
+        self.prompt()
+        with patch:
+            for n in range(40):
+                self.tool("Bash", f"Varied output number {n} from a different command")
+        self.assertEqual(calls[0]["turn"], "human-started")
+        self.assertIn("answer progress when unsure", hook.DECIDER_SYSTEM)
+        self.assertIn("answer loop when unsure", hook.DECIDER_SYSTEM)
+
     def test_the_own_seat_retry_logs_one_failure(self):
         self.down.stop()
 
@@ -618,7 +649,20 @@ class Guard(unittest.TestCase):
         # Nothing new, not resumed: nothing published.
         self.assertEqual(drain.drain_console(self.state, config, publish, now=1400), 0)
         # A failing publish leaves the state for the next run.
-        hook.reset_tool_guard(str(self.state), "s1", now=1500)  # the human's next prompt
+        # An automatic Gateway turn (no human mark) never closes them.
+        (self.state / "turn-active").write_text("heartbeat-1")
+        self.prompt()
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1450), 0)
+        # A progress verdict closes the loop incident only; the review stays for a human.
+        spool(1460, "decider_progress")
+        sent.clear()
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1470), 1)
+        self.assertEqual((sent[0]["incident_id"].split("-")[2], sent[0]["processing_state"]), ("stop", "resolved"))
+        spool(1480, "tool_loop_stop", repeats=6, calls=3)
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1490), 1)  # a new loop incident
+        # The human's next message to this topic.
+        (self.state / "turn-human").write_text("input-2")
+        self.prompt()
 
         def broken(cfg, value):
             raise OSError("down")
@@ -627,7 +671,7 @@ class Guard(unittest.TestCase):
         sent.clear()
         self.assertEqual(drain.drain_console(self.state, config, publish, now=1700), 2)
         self.assertEqual(sorted((v["incident_id"].split("-")[2], v["revision"], v["processing_state"]) for v in sent),
-                         [("review", 4, "resolved"), ("stop", 3, "resolved")])
+                         [("review", 4, "resolved"), ("stop", 2, "resolved")])
         sys.path.insert(0, str(HERE.parents[1]))
         from dashboard.alerts_contract import validate
         for value in review + stops + sent:
