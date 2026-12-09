@@ -300,6 +300,12 @@ class Console:
         # notices after a countdown was cancelled (2026-12-09).
         return live_working(self.screen())
 
+    def attached_clients(self):
+        """How many tmux clients (a person at a terminal) view the console;
+        None when tmux cannot tell, which callers treat as attached."""
+        out = self.tmux("list-clients", "-t", "main", "-F", "#{client_name}", check=False, capture=True)
+        return len([line for line in out.stdout.splitlines() if line.strip()]) if out.returncode == 0 else None
+
     def session_file(self):
         return self.state / "native-session"
 
@@ -1271,6 +1277,30 @@ def standing_identity_stale(launched, start, binary):
     if start.get("standingIdentityFirst") is True:
         return launched.get("--system-prompt") != cmw.identity_first_prompt(identity, binary)
     return "--system-prompt" in launched or not launched.get("--append-system-prompt", "").startswith(identity)
+
+
+def restart_idle(console, profile, native):
+    """Whether a resident console may be stopped now without losing work.
+
+    Stopping the unit kills its whole control group, so idle means more than
+    no spinner: no live working footer, no background subagent writing its
+    transcript, no background shell or agent named in the footer, an empty
+    composer (no unsent draft) and no person attached through tmux. An empty
+    capture means tmux could not be read and counts as busy.
+    """
+    screen = console.screen()
+    if not screen.strip() or live_working(screen) or not empty_composer(screen):
+        return False
+    footer = re.split(r"(?m)^─{16,}\s*$", screen.lower())[-1]
+    if re.search(r"\b(?:background tasks?|shells?|agents?|monitors?)\b", footer):
+        return False
+    clients = getattr(console, "attached_clients", None)
+    if clients is None or clients() != 0:
+        return False
+    return active_subagents(profile, native) == 0
+
+
+IDENTITY_RESTART_DUE = "identity-restart-due"
 
 
 def adapter_link(state):
@@ -2714,12 +2744,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     packet = command if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    # An idle resident console started with another standing identity (an
-    # earlier revision or rank) restarts on the same transcript.
+    # A resident console started with another standing identity (an earlier
+    # revision or rank) restarts on the same transcript once it is truly idle.
+    # While it is busy the restart stays due; staleness is read back from the
+    # running process, so the next idle turn restarts it.
     readback = getattr(console, "launched_system_options", None)
     identity_stale = (readback is not None and bool(profile.get("binary")) and console.server_alive()
-                      and not console.working()
                       and standing_identity_stale(readback(), start, profile["binary"]))
+    if identity_stale and not restart_idle(console, profile, native):
+        identity_stale = False
+        try:
+            (console.state / IDENTITY_RESTART_DUE).write_text(str(int(time.time())))
+        except OSError:
+            pass
 
     resumed = start.get("resume") if isinstance(start.get("resume"), dict) else {}
     quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
@@ -2737,6 +2774,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 raise
             console.session_file().write_text(native)
             (console.state / "workspace").write_text(workspace)
+            (console.state / IDENTITY_RESTART_DUE).unlink(missing_ok=True)
             if code_mode_requested(profile) and native_code_mode(transcript, native) == "ordinary":
                 print("Claude confirms ordinary tools in this existing native session.", file=sys.stderr, flush=True)
         else:
