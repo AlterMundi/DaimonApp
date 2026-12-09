@@ -3384,5 +3384,24 @@ worker.main(profile)
                              "console_workspace_mismatch")
             self.assertEqual(json.loads(profile.read_text())["workspace"], str(base / "old"))
 
+
+class ConsoleEntrypointTest(unittest.TestCase):
+    def test_workspace_settle_is_a_reachable_entry_point(self):
+        """Gateway runs console-worker.py --workspace-settle PROFILE; the argv guard must accept it."""
+        import subprocess
+        import sys
+        import tempfile
+        worker = Path(__file__).with_name("console-worker.py")
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", str(worker), "--workspace-settle",
+                                     str(Path(directory) / "missing.json")], input="{}\n",
+                                    capture_output=True, text=True, timeout=30)
+        # The request names no workspace, so the settle itself refuses with its own
+        # receipt: the guard let the flag through (before the fix it exited 1, silent).
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["schema"], "daimon-gateway.claude-workspace-settle/v1")
+        self.assertFalse(receipt["settled"])
+
 if __name__ == "__main__":
     unittest.main()
