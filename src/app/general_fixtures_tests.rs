@@ -1341,8 +1341,8 @@ async fn claude_general_creates_topics_of_every_configured_harness() {
     let fixture = Fixture::new(false, false).with_creation_harnesses();
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
     fixture.script(json!([["capabilities", {}]]));
-    let id = human_original(&app, fixture.entry, "What can you create?").await;
-    reply(&app, &id).await;
+    let id = Box::pin(human_original(&app, fixture.entry, "What can you create?")).await;
+    Box::pin(reply(&app, &id)).await;
     let capabilities = body(reply_named(&fixture.replies(), "capabilities")[0]);
     let create = &capabilities["operations"]["create"];
     assert_eq!(
@@ -1364,31 +1364,46 @@ async fn claude_general_creates_topics_of_every_configured_harness() {
         assert!(harnesses["enum"].as_array().unwrap().contains(&json!(name)));
     }
 
-    let agy = create_from_claude_general(
+    let agy = Box::pin(create_from_claude_general(
         &fixture,
         &app,
         "Neon",
         json!({"harness":"antigravity","model":"fixture-model","effort":"high"}),
-    )
+    ))
     .await;
     assert_eq!(agy["kind"], "created_empty_destination", "{agy:#}");
     assert_eq!(agy["binding"]["harness"], "antigravity", "{agy:#}");
     assert_own_folder(&app, &fixture, &agy);
 
-    let claude =
-        create_from_claude_general(&fixture, &app, "Empty Claude", json!({"harness":"claude"}))
-            .await;
+    let claude = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Empty Claude",
+        json!({"harness":"claude"}),
+    ))
+    .await;
     assert_eq!(claude["kind"], "created_empty_destination", "{claude:#}");
     assert_eq!(claude["binding"]["harness"], "claude", "{claude:#}");
     assert_own_folder(&app, &fixture, &claude);
 
-    let codex =
-        create_from_claude_general(&fixture, &app, "Empty Codex", json!({"harness":"codex"})).await;
+    let codex = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Empty Codex",
+        json!({"harness":"codex"}),
+    ))
+    .await;
     assert_eq!(codex["kind"], "created_empty_destination", "{codex:#}");
     assert_eq!(codex["binding"]["harness"], "codex", "{codex:#}");
     assert_own_folder(&app, &fixture, &codex);
 
-    let qwen = create_from_claude_general(&fixture, &app, "Qwen", json!({"harness":"qwen"})).await;
+    let qwen = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Qwen",
+        json!({"harness":"qwen"}),
+    ))
+    .await;
     assert_eq!(qwen["kind"], "creation_rejected", "{qwen:#}");
     assert_eq!(
         qwen["code"], "empty_profile_harness_unconfigured",
