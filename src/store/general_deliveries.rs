@@ -206,6 +206,127 @@ pub(in crate::store) fn newer_delivery_turn_on(
     )?)
 }
 
+/// A running, exposed Claude turn of the general session that a steer may enter.
+pub(in crate::store) fn general_turn_running_on(
+    conn: &Connection,
+    session: i64,
+    human: i64,
+    local: i64,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN conversation_entry_generations g ON g.session_id=t.session_id
+          WHERE t.id=?1 AND t.session_id=?2 AND t.from_user_id=?3 AND t.status='running'
+            AND t.execution_harness='claude' AND t.native_thread_id IS NOT NULL
+            AND t.execution_generation=g.generation)",
+        params![local, session, human],
+        |r| r.get(0),
+    )?)
+}
+
+/// One input that entered a general turn as a steer, echoed with that turn.
+/// `reply` is set when the worker answered it separately.
+pub(in crate::store) struct SteeredEcho {
+    pub source: String,
+    pub author: String,
+    pub input: String,
+    pub reply: Option<String>,
+}
+
+/// Settle the steers a general turn accepted, in the same transaction as the
+/// turn itself: `completed` replies them, otherwise they stay unconfirmed
+/// (never resent). Returns the echoes of a completed turn, in ingress (capture) order.
+pub(in crate::store) fn settle_general_steers_on(
+    conn: &Connection,
+    session: i64,
+    human: i64,
+    local: i64,
+    outcome: &Value,
+    completed: bool,
+) -> Result<Vec<SteeredEcho>> {
+    let separate = |id: &str| -> Option<String> {
+        outcome["steerResults"].as_array()?.iter().find(|result| {
+            result["ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|value| value == id))
+        })?["text"]
+            .as_str()
+            .map(|text| crate::interaction::visible_answer(text).to_owned())
+    };
+    let mut echoes = Vec::new();
+    let inputs: Vec<(String, String, bool)> = {
+        let mut statement = conn.prepare(
+            "SELECT id,json_extract(doc,'$.text'),json_type(doc,'$.voice') IS NOT NULL
+             FROM conversation_inputs WHERE session_id=?1 AND human_id=?2 AND local_turn=?3
+               AND phase='accepted' AND json_extract(doc,'$.general_steer')=1 ORDER BY rowid",
+        )?;
+        statement
+            .query_map(params![session, human, local], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, text, voice) in inputs {
+        let reply = separate(&id).filter(|_| completed);
+        conn.execute(
+            "UPDATE conversation_inputs SET phase=?2,
+               doc=CASE WHEN ?3 IS NULL THEN doc ELSE json_set(doc,'$.general_steer_reply',?3) END
+             WHERE id=?1 AND phase='accepted'",
+            params![
+                id,
+                if completed {
+                    "claude_replied"
+                } else {
+                    "claude_unconfirmed"
+                },
+                reply
+            ],
+        )?;
+        if completed {
+            echoes.push(SteeredEcho {
+                source: id,
+                author: if voice {
+                    "Your voice transcript"
+                } else {
+                    "You · app"
+                }
+                .into(),
+                input: text,
+                reply,
+            });
+        }
+    }
+    let deliveries: Vec<(String, String, String, String, u8)> = {
+        let mut statement = conn.prepare(
+            "SELECT id,input_id,kind,source,attempt FROM general_deliveries
+             WHERE session_id=?1 AND human_id=?2 AND local_turn=?3 AND phase='accepted' ORDER BY rowid",
+        )?;
+        statement
+            .query_map(params![session, human, local], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (id, input_id, kind, source, attempt) in deliveries {
+        conn.execute(
+            "UPDATE general_deliveries SET phase=?2,updated_at=?3 WHERE id=?1 AND phase='accepted'",
+            params![
+                id,
+                if completed { "delivered" } else { "uncertain" },
+                now_string()
+            ],
+        )?;
+        if completed {
+            echoes.push(SteeredEcho {
+                reply: separate(&input_id),
+                source: id,
+                author: format!("Gateway · {kind}"),
+                input: format!("Return {source} (attempt {attempt})"),
+            });
+        }
+    }
+    Ok(echoes)
+}
+
 /// Prefix of the binding anchor given to a fresh Claude-served general.
 pub(crate) const GENERAL_ANCHOR_PREFIX: &str = "claude-general:";
 
@@ -302,8 +423,17 @@ impl Store {
             [&self.instance_id],
         )?;
         conn.execute(
-            "UPDATE general_deliveries SET phase='uncertain',updated_at=?2 WHERE instance_id<>?1 AND phase='sending'",
+            "UPDATE general_deliveries SET phase='uncertain',updated_at=?2
+             WHERE instance_id<>?1 AND phase IN ('sending','steering','accepted')",
             params![self.instance_id, now],
+        )?;
+        // A previous writer's general steer may have reached the native
+        // session; it stays unconfirmed and is never resent.
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='claude_unconfirmed'
+             WHERE instance_id<>?1 AND json_extract(doc,'$.general_steer')=1
+               AND phase IN ('steering','accepted','uncertain')",
+            [&self.instance_id],
         )?;
         conn.execute(
             "UPDATE general_deliveries SET phase='retained_unsent',updated_at=?2
@@ -515,6 +645,14 @@ impl Store {
             params![id, phase, now_string()],
         )?;
         tx.execute("UPDATE sessions SET busy=0 WHERE id=?1", [record.session])?;
+        let steered = settle_general_steers_on(
+            &tx,
+            record.session,
+            record.human,
+            local,
+            outcome,
+            phase == "delivered",
+        )?;
         if phase == "delivered" {
             let (chat, thread): (i64, i64) = tx.query_row(
                 "SELECT chat_id,thread_id FROM sessions WHERE id=?1",
@@ -556,6 +694,7 @@ impl Store {
                 &record.id,
                 &author,
                 &text,
+                &steered,
             )?;
         }
         tx.commit()?;
@@ -692,6 +831,108 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(json!({"id": id, "phase": "settled", "settlement": settlement}))
+    }
+
+    /// Enter a retained, non-heartbeat delivery into the general's running
+    /// turn `local` as a steer.
+    pub(crate) fn general_delivery_steer_begin(&self, id: &str, local: i64) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = read_on(&tx, id)?.context("Delivery missing")?;
+        if !matches!(record.phase.as_str(), "retained" | "retained_unsent")
+            || !general_turn_running_on(&tx, record.session, record.human, local)?
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE general_deliveries SET phase='steering',instance_id=?2,local_turn=?3,updated_at=?4
+             WHERE id=?1 AND phase IN ('retained','retained_unsent')",
+            params![id, self.instance_id, local, now_string()],
+        )?;
+        if !admitted_on(&tx, &record, &self.instance_id)? {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Admission of a delivery steer at the moment the worker would take it.
+    pub(crate) fn general_delivery_steer_validate(&self, id: &str, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let record = read_on(&conn, id)?.context("Delivery missing")?;
+        anyhow::ensure!(
+            record.phase == "steering"
+                && record.local_turn == Some(local)
+                && admitted_on(&conn, &record, &self.instance_id)?
+                && general_turn_running_on(&conn, record.session, record.human, local)?,
+            "General delivery admission changed"
+        );
+        Ok(())
+    }
+
+    /// Settle a delivery steer without a native receipt: `unsent` when the
+    /// worker proved it never reached the session, otherwise uncertain.
+    pub(crate) fn general_delivery_steer_settle(
+        &self,
+        id: &str,
+        local: i64,
+        unsent: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE general_deliveries SET phase=?3,
+               local_turn=CASE WHEN ?3='retained_unsent' THEN NULL ELSE local_turn END,updated_at=?4
+             WHERE id=?1 AND local_turn=?2 AND phase='steering'",
+            params![
+                id,
+                local,
+                if unsent {
+                    "retained_unsent"
+                } else {
+                    "uncertain"
+                },
+                now_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The worker's receipt: each steered ID entered the running turn.
+    pub(crate) fn general_steers_accepted(
+        &self,
+        session: i64,
+        human: i64,
+        local: i64,
+        ids: &[&str],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let native: Option<String> = tx
+            .query_row(
+                "SELECT native_thread_id FROM turns WHERE id=?1 AND session_id=?2",
+                params![local, session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        for id in ids {
+            let accepted = tx.execute(
+                "UPDATE conversation_inputs SET phase='accepted'
+                 WHERE id=?1 AND session_id=?2 AND human_id=?3 AND local_turn=?4 AND phase='steering'
+                   AND json_extract(doc,'$.general_steer')=1",
+                params![id, session, human, local],
+            )? + tx.execute(
+                "UPDATE general_deliveries SET phase='accepted',native_session=?5,updated_at=?6
+                 WHERE input_id=?1 AND session_id=?2 AND human_id=?3 AND local_turn=?4 AND phase='steering'",
+                params![id, session, human, local, native, now_string()],
+            )?;
+            anyhow::ensure!(
+                accepted == 1,
+                "The native worker acknowledged an unknown general steer"
+            );
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Owner diagnostics: the retained deliveries of the general, newest first.

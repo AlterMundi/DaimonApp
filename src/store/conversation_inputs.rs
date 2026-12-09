@@ -3,6 +3,7 @@
 mod portable;
 use super::*;
 use anyhow::bail;
+pub(crate) use portable::PortableSteerBegin;
 pub(super) use portable::portable_controller_input_on;
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,10 @@ pub struct ConversationInput {
     pub(crate) private_matrix_host_access: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) paired_actor: bool,
+    /// The native worker reported that this original of a Claude-served
+    /// general entered its session. An observation, not a reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) native_input_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_matrix_origin: Option<PrivateMatrixOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1705,6 +1710,7 @@ impl Store {
             portable,
             private_matrix_host_access,
             paired_actor,
+            native_input_accepted: false,
             private_matrix_origin: None,
             private_matrix_reply: None,
             tribu_source: tribu.map(|(source, _)| source),

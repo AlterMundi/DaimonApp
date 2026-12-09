@@ -6,7 +6,9 @@
 //! so every harness path records the acceptance in the same transaction as
 //! its receipt: Codex native input receipts, and the native acceptance of a
 //! direct original routed to Claude (SDK or console), Codex, Antigravity,
-//! Muse or another ACP worker. Each message is reacted to at most once.
+//! Muse or another ACP worker, and the native acceptance (or accepted steer)
+//! of a Telegram original of a Claude-served general. Each message is
+//! reacted to at most once.
 use super::*;
 
 /// Acceptances older than this are not shown: a late reaction after the
@@ -34,6 +36,10 @@ impl Store {
             "DELETE FROM telegram_acceptance_reactions WHERE observed_at<?1",
             [&stale],
         )?;
+        conn.execute(
+            "DELETE FROM general_telegram_originals WHERE created_at<?1",
+            [&stale],
+        )?;
         let mut claim = conn.prepare_cached(
             "UPDATE telegram_acceptance_reactions SET claimed_at=?1
              WHERE claimed_at IS NULL AND observed_at>=?2
@@ -46,6 +52,18 @@ impl Store {
             )?
             .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
         Ok(rows)
+    }
+
+    /// Remember the Telegram update of a Claude-served general's original,
+    /// before it is captured, so its native acceptance can react to it.
+    pub(crate) fn general_telegram_origin(&self, input: &str, update: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO general_telegram_originals(input_id,update_id,created_at)
+             VALUES(?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            params![input, update],
+        )?;
+        Ok(())
     }
 }
 
@@ -80,6 +98,26 @@ BEGIN
       AND json_extract(NEW.doc,'$.origin.chat_id')=json_extract(NEW.doc,'$.target.chat_id')
       AND json_extract(NEW.doc,'$.origin.thread_id')=json_extract(NEW.doc,'$.target.thread_id');
 END;
+CREATE TABLE IF NOT EXISTS general_telegram_originals(
+    input_id TEXT PRIMARY KEY,
+    update_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS acceptance_reaction_general_telegram_originals
+AFTER UPDATE OF phase,doc ON conversation_inputs
+WHEN json_valid(NEW.doc) AND (
+    (json_extract(NEW.doc,'$.native_input_accepted')=1
+     AND coalesce(json_extract(CASE WHEN json_valid(OLD.doc) THEN OLD.doc END,'$.native_input_accepted'),0)=0)
+    OR (NEW.phase='accepted' AND OLD.phase IS NOT 'accepted'))
+BEGIN
+    INSERT OR IGNORE INTO telegram_acceptance_reactions(chat_id,message_id,observed_at)
+    SELECT json_extract(i.payload_json,'$.message.chat.id'),json_extract(i.payload_json,'$.message.message_id'),
+           strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM general_telegram_originals o JOIN incoming_updates i ON i.update_id=o.update_id
+    WHERE o.input_id=NEW.id AND json_valid(i.payload_json)
+      AND json_extract(i.payload_json,'$.message.from.id')=NEW.human_id
+      AND json_extract(i.payload_json,'$.message.chat.id') IS NOT NULL
+      AND json_extract(i.payload_json,'$.message.message_id') IS NOT NULL;
+END;
 ";
 
 #[cfg(test)]
@@ -91,7 +129,8 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY,payload_json TEXT NOT NULL);
              CREATE TABLE native_input_receipts(update_id INTEGER PRIMARY KEY,native_thread TEXT NOT NULL,native_turn TEXT NOT NULL,observed_at TEXT NOT NULL);
-             CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT NOT NULL,doc TEXT NOT NULL);",
+             CREATE TABLE interaction_instructions(id TEXT PRIMARY KEY,phase TEXT NOT NULL,doc TEXT NOT NULL);
+             CREATE TABLE conversation_inputs(id TEXT PRIMARY KEY,human_id INTEGER NOT NULL,phase TEXT NOT NULL,doc TEXT NOT NULL);",
         )
         .unwrap();
         conn.execute_batch(super::ACCEPTANCE_REACTIONS_SCHEMA)
@@ -125,6 +164,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reactions(&conn), vec![(100, 55)]);
+    }
+
+    #[test]
+    fn general_telegram_original_acceptance_and_accepted_steer_record_once() {
+        let conn = fixture();
+        conn.execute_batch(
+            r#"INSERT INTO incoming_updates VALUES
+                 (8,'{"message":{"chat":{"id":100},"message_id":70,"from":{"id":100}}}'),
+                 (9,'{"message":{"chat":{"id":100},"message_id":71,"from":{"id":100}}}'),
+                 (10,'{"message":{"chat":{"id":100},"message_id":72,"from":{"id":999}}}');
+               INSERT INTO general_telegram_originals VALUES('t1',8,'now'),('t2',9,'now'),('t3',10,'now');
+               INSERT INTO conversation_inputs VALUES
+                 ('t1',100,'sending','{}'),('t2',100,'steering','{}'),('t3',100,'sending','{}'),
+                 ('app',100,'sending','{}');"#,
+        )
+        .unwrap();
+        // Dispatch alone is not native acceptance.
+        conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.local_turn',1)",
+            [],
+        )
+        .unwrap();
+        assert!(reactions(&conn).is_empty());
+        conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+             WHERE id IN ('t1','t3','app')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='accepted' WHERE id='t2'",
+            [],
+        )
+        .unwrap();
+        // Repeated receipts and later phases add nothing; another sender's
+        // update and an app original are never reacted to.
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='claude_replied',
+               doc=json_set(doc,'$.native_input_accepted',json('true'))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(reactions(&conn), vec![(100, 70), (100, 71)]);
     }
 
     #[test]

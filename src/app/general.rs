@@ -56,6 +56,110 @@ pub(super) fn owner_status(app: &App, human: i64) -> Result<serde_json::Value> {
     }))
 }
 
+/// Enter one retained return into the general's running Claude turn, as
+/// Codex steers its general. False keeps the queued behavior (no running turn
+/// offered steering, or the return could not be linked to it). The worker's
+/// receipt accepts it; a proven unsent attempt keeps the reservation's bounded
+/// retry; anything else is uncertain and never replayed.
+fn steer_delivery(
+    app: &App,
+    selected: &crate::store::ReturnDispatch,
+    record: &crate::store::GeneralDeliveryRecord,
+) -> Result<bool> {
+    let store = &app.shared.store;
+    let Some(active) = app
+        .shared
+        .general_steer
+        .lock()
+        .expect("general steer mutex poisoned")
+        .clone()
+    else {
+        return Ok(false);
+    };
+    let local = active.turn_id;
+    if !store.general_delivery_steer_begin(&record.id, local)? {
+        return Ok(false);
+    }
+    if store.workflow_native_link(&selected.id, local).is_err() {
+        // Nothing was submitted: the delivery takes its own turn instead.
+        store.general_delivery_steer_settle(&record.id, local, true)?;
+        return Ok(false);
+    }
+    if let Err(error) = store.workflow_native_submitting(&selected.id) {
+        store.general_delivery_steer_settle(&record.id, local, true)?;
+        return Err(error);
+    }
+    let (send, receive) = oneshot::channel();
+    let shared = app.shared.clone();
+    let (delivery, source) = (record.id.clone(), selected.id.clone());
+    let packet = crate::codex::CodexSteerRequest {
+        tool_output: None,
+        observation: None,
+        images: vec![],
+        text: record.body.clone(),
+        client_message_id: Some(format!(
+            "{}{}",
+            super::foreground::GENERAL_RETURN_STEER,
+            record.input_id
+        )),
+        goal: None,
+        admission_check: Some(crate::codex::SteerInputAdmission::Sync(Arc::new(
+            move || {
+                shared.store.workflow_native_validate(&source)?;
+                shared
+                    .store
+                    .general_delivery_steer_validate(&delivery, local)
+            },
+        ))),
+        response: send,
+    };
+    let (id, attempt, delivery) = (selected.id.clone(), selected.attempts, record.id.clone());
+    let entry = selected.entry;
+    if active.sender.send(packet).is_err() {
+        store.general_delivery_steer_settle(&delivery, local, true)?;
+        store.workflow_native_outcome_attempt(&id, attempt, "retained_unsent", None)?;
+        return Ok(true);
+    }
+    let shared = app.shared.clone();
+    tokio::spawn(async move {
+        let (phase, native) = delivery_steer_phase(receive.await);
+        if phase != "accepted"
+            && let Err(error) = shared.store.general_delivery_steer_settle(
+                &delivery,
+                local,
+                phase == "retained_unsent",
+            )
+        {
+            tracing::warn!(%error, "General delivery steer outcome unavailable");
+        }
+        if let Err(error) =
+            shared
+                .store
+                .workflow_native_outcome_attempt(&id, attempt, phase, native.as_deref())
+        {
+            tracing::warn!(%error, "General delivery steer receipt unavailable");
+        }
+        super::topic_publications::wake(shared, entry);
+    });
+    Ok(true)
+}
+
+/// The journal phase of a delivery steer from the worker's answer. A refusal
+/// the worker proves unsent (a rejection, or a turn that requires a fresh
+/// execution) keeps the reservation's bounded retry, as a human steer is
+/// requeued; anything else may have reached the session and is uncertain.
+pub(super) fn delivery_steer_phase(
+    answer: Result<crate::codex::CodexSteerResponse, oneshot::error::RecvError>,
+) -> (&'static str, Option<String>) {
+    match answer {
+        Ok(Ok(Some(native))) => ("accepted", Some(native)),
+        Ok(Err(error)) if super::conversation_inputs::steer_proven_unsent(&error) => {
+            ("retained_unsent", None)
+        }
+        _ => ("uncertain", None),
+    }
+}
+
 /// Deliver one reserved return to a Claude-served general as an attributed
 /// next-turn input. Errors leave the reservation known unsent for the caller.
 pub(super) async fn deliver_claude(
@@ -84,6 +188,10 @@ pub(super) async fn deliver_claude(
         crate::execution::Harness::Claude,
         &body,
     )?;
+    // A non-heartbeat return enters a running turn that offered steering.
+    if selected.attention_generation.is_none() && steer_delivery(app, &selected, &record)? {
+        return Ok(());
+    }
     enqueue(
         app,
         &record,

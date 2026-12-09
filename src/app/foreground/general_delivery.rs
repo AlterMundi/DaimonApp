@@ -152,6 +152,15 @@ pub(in crate::app) async fn run_general_delivery(
     let cancel = app.shared.shutdown.child_token();
     *slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
     let physical = format!("claude-delivery:{local}");
+    // Later human originals and returns may enter this running turn.
+    let mut steering = WorkerSteering::general(
+        app,
+        request.session_key,
+        request.from_user_id,
+        session.id,
+        session.cwd.as_path(),
+        local,
+    );
     let outcome = async {
         linked?;
         let (_, body) = tokio::select! {
@@ -224,7 +233,7 @@ pub(in crate::app) async fn run_general_delivery(
                 body: body.clone(),
                 cancel: &cancel,
                 shutdown: &app.shared.shutdown,
-                steering: None,
+                steering: Some(&mut steering),
                 acceptance: None,
                 progress: None,
                 resident: None,
@@ -254,6 +263,9 @@ pub(in crate::app) async fn run_general_delivery(
     }
     .await
     .unwrap_or(Value::Null);
+    if let Err(error) = steering.finish_general(&outcome) {
+        tracing::warn!(%error, "General steers retained without a settled receipt");
+    }
     log_topic_continuation_failure(local, ForegroundEngine::Claude, &outcome);
     let phase = store.general_delivery_finish(&id, local, &outcome)?;
     let (receipt, native) = match phase.as_str() {

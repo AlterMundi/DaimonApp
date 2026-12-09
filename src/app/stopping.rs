@@ -568,7 +568,10 @@ pub(super) async fn command(
         return super::foreground::recover_claude_console(app, human, &id, receipt).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
-        return conversation_inputs::command(app, human, selected).await;
+        // Boxed: the input command's future is large, and callers that await
+        // this dispatcher inline (tests' block_on, owner routes) keep it off
+        // their stack.
+        return Box::pin(conversation_inputs::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("attach-active ") {
         return goals::attach_active(app, human, selected).await;
