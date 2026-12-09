@@ -17,6 +17,15 @@ the session takes the message within that time, nothing is shown, also while
 the topic's circuit is open. A reply notice that another path already sent to
 the same message counts as its status, so the human never gets two.
 
+A message written in the topic that receives it, and still on its way there
+(queued, being submitted or steering into the running turn), gets no text
+status: its reactions in that topic (👀 received, then ✍ being answered)
+already show it, and a bot reply quoting it reads as the message being sent
+again. It gets a status only if it is then retained, uncertain or not
+accepted. A message relayed from another conversation (the general routing it
+to a topic) keeps its status where the human wrote it. The independent
+observer's projection still counts every message without a status.
+
 Each human message has at most one status line. The first notice for a
 message is a reply to it and its Telegram message is retained
 (`original_status_lines`); every later notice for the same message (a held
