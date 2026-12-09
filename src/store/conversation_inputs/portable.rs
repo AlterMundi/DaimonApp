@@ -465,7 +465,7 @@ impl Store {
                 doc=json_remove(json_set(doc,'$.quota_continuation',
                     json_object('refused_turn',local_turn,'resets_at',?4,'at',?5,
                         'failover',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END))),
-                    '$.queue_start_claimed')
+                    '$.queue_start_claimed','$.general_steer_held')
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
                AND phase='claude_rejected'
                AND json_extract(doc,'$.subscription_limit.resets_at')=?4
@@ -494,8 +494,11 @@ impl Store {
             && admitted_on(&tx, &current, &self.instance_id)?
             && pending < 4;
         let phase = if ready { "queued" } else { "retained_unsent" };
+        // Admitted or declined, the original no longer waits behind a steer:
+        // a stale hold would otherwise hold every later original of the
+        // session once this one is retained again (a quota continuation).
         let changed = tx.execute(
-            "UPDATE conversation_inputs SET phase=?1
+            "UPDATE conversation_inputs SET phase=?1,doc=json_remove(doc,'$.general_steer_held')
             WHERE id=?2 AND instance_id=?3 AND phase='retained'",
             params![phase, input.id, self.instance_id],
         )?;

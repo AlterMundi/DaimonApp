@@ -804,3 +804,75 @@ fn a_fresh_execution_refusal_proves_a_general_steer_unsent() {
         ("accepted", Some("native".into()))
     );
 }
+
+/// An original requeued behind a refused steer carries a hold until it is
+/// admitted. Admission clears it whether the queue takes the original or
+/// declines it, so a later return to `retained` (a quota continuation) never
+/// leaves a stale hold that would hold every later original of the session.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_admission_clears_a_requeued_steer_hold() {
+    let (app, root, log, binding, entry) = claude_general_steer_fixture("serial").await;
+    let first = submit_general_text(&app, &binding, "Hold: plan the release").await;
+    let mut queued = Vec::new();
+    for n in 0..5 {
+        queued.push(submit_general_text(&app, &binding, &format!("Follow-up {n}")).await);
+    }
+    let store = &app.shared.store;
+    let db = rusqlite::Connection::open(root.path().join("steer.sqlite")).unwrap();
+    let held = |id: &str| -> bool {
+        db.query_row(
+            "SELECT json_extract(doc,'$.general_steer_held') IS NOT NULL FROM conversation_inputs WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let phases: Vec<String> = queued
+        .iter()
+        .map(|id| store.conversation_input_read(100, entry, id).unwrap().phase)
+        .collect();
+    let pending = phases.iter().filter(|phase| *phase == "queued").count();
+    // The running original still counts as queued: four in all.
+    assert_eq!(pending, 3, "{phases:?}");
+    // Requeue one queued original as a refused steer leaves it: retained,
+    // held behind the steer, then offered to admission.
+    let requeued = &queued[0];
+    db.execute(
+        "UPDATE conversation_inputs SET phase='retained',
+           doc=json_set(doc,'$.general_steer_held',json('true')) WHERE id=?1",
+        [requeued],
+    )
+    .unwrap();
+    // Three are queued: admission takes it.
+    let input = store.conversation_input_read(100, entry, requeued).unwrap();
+    assert!(store.queue_portable_turn(&input).unwrap());
+    assert!(!held(requeued));
+    // Four are queued: admission declines it, and the hold is gone too.
+    let declined = queued
+        .iter()
+        .zip(&phases)
+        .find(|(_, phase)| *phase != "queued")
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    db.execute(
+        "UPDATE conversation_inputs SET phase='retained',
+           doc=json_set(doc,'$.general_steer_held',json('true')) WHERE id=?1",
+        [&declined],
+    )
+    .unwrap();
+    let input = store
+        .conversation_input_read(100, entry, &declined)
+        .unwrap();
+    assert!(!store.queue_portable_turn(&input).unwrap());
+    assert_eq!(
+        store
+            .conversation_input_read(100, entry, &declined)
+            .unwrap()
+            .phase,
+        "retained_unsent"
+    );
+    assert!(!held(&declined));
+    std::fs::write(log.with_extension("jsonl.release"), "").unwrap();
+    general_reply(&app, &first).await;
+}
