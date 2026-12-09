@@ -646,6 +646,9 @@ pub(super) fn tool_call(
                 capabilities["operations"]["heartbeat_control"]=json!({"arguments":{"action":"status, pause, resume, set_paused, set_lane_paused, pause_lane, resume_lane, configure_resources or configure_producer","generation":"exact global generation for resume/configure/set_paused; exact lane generation for resume_lane/set_lane_paused","global_generation":"set_lane_paused requires the exact observed global generation as well","paused":"set_paused/set_lane_paused require a boolean; configuration alone does not activate","lane":"lane actions only: messaging, workflow_returns, reports, session_progress. sensory/issues/tasks/bitacora stay unsupported and paused","contract":"configure_resources only: initial finite HeartbeatResources object; existing accounts cannot be replenished; configure_producer selects an independent finite observation policy (interval_seconds30–3600, max_checks1–1024, expiry within seven days; missing/expired/exhausted inference resources do not authorize native execution), matrix_replies/workflows sources, optional session_progress (new already-visible worker commentary only; no private session scan or automatic goal resume), optional purpose (actual accepted input_ref and its conversation or current Telegram channel; never new text), optional matrix_inbox (exact source body and channel_id matching owner configuration), and reports (at most8 owner paths, IDs and selected JSON pointers; no executable)"},"description":"Shared model-free scoped heartbeat admission control; paused by default and durable across restart. Same handler as owner console heartbeat. Versioned set operations reject stale app state atomically before cancellation. Resume preserves finite counters and cursors; only an explicitly configured finite canonical-offer producer can admit attention. Pause interrupts only exactly owned native execution and separately reports terminal or unconfirmed observations; a transferred human turn is not cancelled. Initial resource configuration requires pause and current generation; status exposes conserved reserved request attempts, not token or monetary spend. Resume/restart/new sources never refill. Does not stop maintenance, change goals/provider funding or invoke global Stop."});
                 capabilities["operations"][crate::store::COORDINATION_GRAPH]=super::session_requests::coordination_graph_capability();
                 capabilities["operations"]["topic_workspace"]=super::session_requests::topic_workspace_capability();
+                if let Ok(cfg)=super::routing::profile(shared) {
+                    capabilities["operations"]["create"]["empty_profile_harnesses"]=json!(super::creation::empty_profile_harnesses(&cfg));
+                }
                 super::goal_controls::capabilities(&mut capabilities);
                 super::workflows::capabilities(&mut capabilities,true);
                 super::team_board::capabilities(&mut capabilities,true);
@@ -770,6 +773,10 @@ pub(super) fn tool_call(
             }
             if matches!(request.tool.as_str(),"interaction_goal_prepare"|"interaction_goal_decide"|"interaction_goal_status"|"interaction_goal_execute") {
                 let operation=request.tool.strip_prefix("interaction_").expect("matched goal operation");
+                // A portable target's goal runs through session_goal; Codex stays native.
+                if let Some(value)=super::portable_goal_controls::tool(&app,key,human,&request,operation,&request.arguments,&closed).await? {
+                    return Ok(value);
+                }
                 return super::goal_controls::tool(&app,key,human,&bound,operation,request.arguments.clone(),&closed).await;
             }
             if request.tool==crate::store::COORDINATION_GRAPH {

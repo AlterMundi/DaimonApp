@@ -7152,8 +7152,21 @@ model = "ignored-tui-field"
                     .is_none()
             );
             assert_eq!(
-                appended.session_prompt.as_deref(),
-                Some("Standing identity.\n\nTopic instructions.")
+                appended.session_prompt,
+                merge_instruction_sections(
+                    Some(&format!(
+                        "Standing identity.\n\n{}",
+                        crate::identity_prompt::SHARED_CONVERSATION_STYLE
+                    )),
+                    Some("Topic instructions.")
+                )
+            );
+            assert!(
+                appended
+                    .session_prompt
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("\n\nTopic instructions.")
             );
         }
 

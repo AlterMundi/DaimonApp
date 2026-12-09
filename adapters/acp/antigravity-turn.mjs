@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 
 import { runAcpTurn, validateSessionId } from './turn.mjs';
 
-const MAX_SYSTEM_APPEND_BYTES = 8 * 1024;
+// The standing identity (at most 8 KiB) with the shared conversation style.
+const MAX_SYSTEM_APPEND_BYTES = 16 * 1024;
 // The user-facing refusal the installed agy release (1.5.22) carries for an
 // exhausted model quota. Its ACP error shape has not been observed, so only
 // this exact sentence in a bounded session/prompt error message qualifies.

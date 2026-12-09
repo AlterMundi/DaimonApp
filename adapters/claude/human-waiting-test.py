@@ -155,6 +155,44 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.stop())
         self.assertFalse((self.state / "own-goal.json").exists())
 
+    def reply(self, text):
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "assistant", "uuid": str(uuid4()),
+                                     "message": {"stop_reason": "end_turn",
+                                                 "content": [{"type": "text", "text": text}]}}) + "\n")
+
+    def test_three_near_identical_continuations_pause_the_goal(self):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n"
+                                   + json.dumps({"type": "user", "uuid": "p", "message": {"content": "go"}}) + "\n")
+        text = "I will now ask Perillas through session_request to finish the last step."
+        self.reply(text)
+        for _ in range(2):
+            self.reply(text + " ")
+            self.assertIsNone(self.stop())
+        self.reply(text.replace("now ", ""))
+        reply = self.stop()
+        self.assertEqual(reply["continue"], False)
+        self.assertIn("near-identical reply 3 times", reply["stopReason"])
+        # Progress (different replies) never trips it, nor do short distinct ones.
+        self.transcript.write_text(json.dumps(goal_rows("count", uid="g2")) + "\n")
+        for number in range(1, 8):
+            self.reply(str(number))
+        self.assertIsNone(self.stop())
+
+    def test_an_operation_refused_outside_a_turn_pauses_the_goal_until_the_next_prompt(self):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        (self.state / "transcript-path").write_text(str(self.transcript))
+        sock = self.state / "controller.sock"  # absent: no Gateway turn
+        mcp.record_out_of_turn(sock, {"name": "interaction_controller",
+                                      "arguments": {"operation": "session_request"}})
+        reply = self.stop()
+        self.assertEqual(reply["continue"], False)
+        self.assertIn("(session_request) needs a Gateway turn", reply["stopReason"])
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "uuid": "p", "message": {"content": "do it now"}}) + "\n")
+        self.assertIsNone(self.stop())
+        self.assertFalse((self.state / "out-of-turn-blocked.json").exists())
+
     def test_the_next_human_prompt_ends_the_hold(self):
         self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
         size = self.transcript.stat().st_size
@@ -340,7 +378,28 @@ class Forwarder(unittest.TestCase):
 
     def step(self, console=None, lock=free, allowed=allow):
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=self.send,
-                                console=console, lock=lock, allowed=allowed)
+                                console=console, lock=lock, allowed=allowed, withdraw=self.withdraw)
+
+    withdrawals = None
+
+    def withdraw(self, *args):
+        self.withdrawals = (self.withdrawals or 0) + 1
+        return True
+
+    def test_a_local_pause_or_clear_withdraws_queued_goal_sets_once(self):
+        self.hold(action="pause", condition="c")
+        self.step(console=FakeConsole(self.IDLE))
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertEqual(self.withdrawals, 1)
+        self.assertTrue(self.held()["withdrawn"])
+        self.withdrawals = None
+        self.hold(action="clear", condition="c", operation="op2")
+        self.step(console=FakeConsole("busy (esc to interrupt)"))
+        self.assertEqual(self.withdrawals, 1)  # also while the console works
+        self.withdrawals = None
+        self.hold(action="clear", condition="c", operation="op3", via="gateway")
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertIsNone(self.withdrawals)  # Gateway already withdrew it on admission
 
     def append(self, row):
         with self.transcript.open("a") as stream:
@@ -454,7 +513,8 @@ class Forwarder(unittest.TestCase):
             return True, {}
 
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=send,
-                                console=FakeConsole(self.IDLE), lock=free, allowed=allow)
+                                console=FakeConsole(self.IDLE), lock=free, allowed=allow,
+                                withdraw=lambda *a: True)
         self.assertEqual(self.held()["operation"], "op2")
 
     def test_pause_is_announced_and_resume_removes_the_hold(self):
@@ -469,7 +529,7 @@ class Forwarder(unittest.TestCase):
         self.hold(action="pause", condition="c")
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg",
                                 send=lambda *a, **k: (False, {}), console=FakeConsole(self.IDLE),
-                                lock=free, allowed=allow)
+                                lock=free, allowed=allow, withdraw=lambda *a: False)
         self.assertFalse(self.held().get("announced"))
 
     def test_a_guard_stop_outside_a_turn_is_posted_once(self):

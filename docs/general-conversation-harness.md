@@ -47,8 +47,9 @@ and queues it on the general's worker. `foreground::run_general_delivery` then:
    deliveries share one native session; `general_continuation_on`);
 3. sends the packet as attributed Gateway context (`humanOriginal: false`,
    `routedHuman` and `routedHostAccess`), with the general's topic and
-   workspace so a Code Mode console keeps one session, and with the
-   integrating controller bound to that exact delivery;
+   workspace so a Code Mode console keeps one session, the general's role
+   rules as session instructions (see below), and with the integrating
+   controller bound to that exact delivery;
 4. settles: `delivered` (reservation `accepted` with the native session id),
    `uncertain` once the worker committed it to a native session (never
    retried), or `retained_unsent` before that (the reservation's normal
@@ -91,6 +92,40 @@ when the general is projected to a private Telegram chat with drafts, live
 progress. A Telegram original remembers its update
 (`general_telegram_originals`), so its native acceptance, or the receipt of
 a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`).
+
+### Role rules and turn contract
+
+The Codex general receives its session prompt (the integrator role rules:
+route exact retained input, amends/context relations, clarification,
+justified creation, admission versus verified effect, no replay, paused
+goals, no global Stop) as developer instructions, plus per-turn instructions.
+A Claude-served general, and Claude standing in for an exhausted Codex
+general, get the same:
+
+- Every Claude turn of the general (human originals and deliveries) carries
+  `sessionInstructions`: the session prompt, then a fixed
+  `[Gateway turn contract]` with the controller-relevant part of the Codex
+  per-turn instructions (conversation style; durable human actions through
+  `publish_tasks`, `human_tasks`, `human_task` and `withdraw_task`). This
+  route has no turn output directory and reads no human-requests manifest,
+  and the contract says so. Over the worker's 16 KiB bound nothing is sent
+  and the omission is logged. Before exposure Gateway checks that the
+  instructions are still the ones it sent, as for routed Claude topics.
+- The Claude worker hashes instructions into the native session scope. A
+  session recorded before the general carried instructions resumes under its
+  instruction-less scope as an alias (beside the skill-layout and earlier
+  DMK command scopes): the worker records the instructed scope with
+  `previousSessionScope`, which Gateway accepts for the offered native
+  session. Later turns resume the instructed scope. Only the
+  absent-instructions scope is an alias: editing the session prompt (or the
+  contract text in a release) later still starts a new native session, or,
+  on a pool, holds the pinned scope for the owner, as for routed topics.
+- A Code Mode console compares its running system prompt options whole
+  (standing identity and appended instructions) with each turn's. An idle
+  console relaunches on the same native session when they differ; a working
+  one is never restarted for it.
+- The human's text reaches Claude unchanged; the instructions travel beside
+  it.
 
 ## Fresh general and echo
 

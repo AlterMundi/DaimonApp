@@ -1173,7 +1173,7 @@ async function main() {
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
-        || Buffer.byteLength(standingIdentity) > 8 * 1024))
+        || Buffer.byteLength(standingIdentity) > 16 * 1024))
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
       || (relocation !== undefined && (workspace === undefined || !closed(relocation, ['sessionId', 'from'])
@@ -1327,14 +1327,29 @@ async function main() {
     // The acknowledgement presents no controller to the SDK. Use the
     // ordinary routed worker's scope so the two turns share native history.
     const scopeController = controllerSelected || handoffAcknowledgement;
-    const forSkills = (revision, chat, selected = profile) => turnScope(selected, binding ?? '', revision,
-      foundation, hostTools, fullAccess, scopeController, sessionInstructions, chat);
-    let selectedSkillRevision, continuityScope, activeScope, resumeScopes;
+    const withInstructions = (instructions, revision, chat, selected = profile) => turnScope(selected,
+      binding ?? '', revision, foundation, hostTools, fullAccess, scopeController, instructions, chat);
+    const forSkills = (revision, chat, selected = profile) =>
+      withInstructions(sessionInstructions, revision, chat, selected);
+    let selectedSkillRevision, continuityScope, activeScope, resumeScopes, instructionAliases;
     const selectScopes = () => {
       selectedSkillRevision = skillScopeRevision(profile, skills);
       continuityScope = forSkills(selectedSkillRevision);
       activeScope = messaging ? forSkills(selectedSkillRevision, messaging) : continuityScope;
       resumeScopes = new Set([continuityScope, activeScope]);
+      // A session recorded before Gateway sent instructions for its topic
+      // (the general conversation until it carried its role rules) resumes
+      // under the same inputs without them, and records the instructed
+      // scope from then on. Only the absent-instructions scope is an alias.
+      instructionAliases = new Map();
+      const alias = (revision, chat, selected = profile) => {
+        if (sessionInstructions !== undefined) {
+          instructionAliases.set(withInstructions(undefined, revision, chat, selected),
+            forSkills(revision, chat, selected));
+        }
+      };
+      alias(selectedSkillRevision);
+      if (messaging) alias(selectedSkillRevision, messaging);
       // Topics started before an owner selected the compatible layout may be
       // indexed by its exact inventory digest. Keep the original scope for
       // those sessions. All other scope coordinates are still recomputed.
@@ -1344,7 +1359,11 @@ async function main() {
           if (!revision) continue;
           revisions.add(revision);
           resumeScopes.add(forSkills(revision));
-          if (messaging) resumeScopes.add(forSkills(revision, messaging));
+          alias(revision);
+          if (messaging) {
+            resumeScopes.add(forSkills(revision, messaging));
+            alias(revision, messaging);
+          }
         }
       }
       // A DMK runtime upgrade changes only its server command; the owner lists
@@ -1353,7 +1372,11 @@ async function main() {
         const earlier = { ...profile, sharedDmk: { ...profile.sharedDmk, command } };
         for (const revision of revisions) {
           resumeScopes.add(forSkills(revision, undefined, earlier));
-          if (messaging) resumeScopes.add(forSkills(revision, messaging, earlier));
+          alias(revision, undefined, earlier);
+          if (messaging) {
+            resumeScopes.add(forSkills(revision, messaging, earlier));
+            alias(revision, messaging, earlier);
+          }
         }
       }
     };
@@ -1409,7 +1432,11 @@ async function main() {
           hostTools, fullAccess, scopeController, sessionInstructions];
         return messaging ? [turnScope(...inputs), turnScope(...inputs, messaging)] : [turnScope(...inputs)];
       });
-      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
+      // The same pinned scope recorded before the topic carried instructions.
+      const uninstructed = sessionInstructions === undefined ? []
+        : [turnScope(...beforeInputs.slice(0, -1), undefined),
+          ...(messaging ? [turnScope(...beforeInputs.slice(0, -1), undefined, messaging)] : [])];
+      const prior = [beforeContinuity, beforeActive, ...uninstructed, handoff.from.previousScope, ...earlierScopes]
         .includes(first.resume.scope) ? first.resume : undefined;
       // A quota move follows the broker's recorded decision: it is journaled
       // first and commits only while that decision is still the latest.
@@ -1429,7 +1456,7 @@ async function main() {
       if (moved) {
         account = { ...account, previousScope: prior.scope };
         handedOff = { sessionId: prior.sessionId,
-          scope: prior.scope === beforeActive && messaging ? activeScope : continuityScope };
+          scope: [beforeActive, uninstructed[1]].includes(prior.scope) && messaging ? activeScope : continuityScope };
       } else if (handoff.reason === 'headroom' || handoff.reason === 'separate') {
         // An early or separating move offered before any refusal did not commit. The pinned
         // origin is still usable: run this turn there, as if none was offered.
@@ -1454,7 +1481,10 @@ async function main() {
     }
     // A missing pooled-account scope is refused below, after the restricted
     // legacy and account-transition scopes have been considered.
-    const previous = handedOff ?? relocated ?? candidates.find(prior => resumeScopes.has(prior?.scope));
+    const previous = handedOff ?? relocated
+      ?? candidates.find(prior => resumeScopes.has(prior?.scope) || instructionAliases.has(prior?.scope));
+    // The instructed scope this turn records for a session found by its alias.
+    const instructed = !handedOff && !relocated && previous ? instructionAliases.get(previous.scope) : undefined;
     if (handoffAcknowledgement && first.resume && previous?.sessionId !== first.resume.sessionId) {
       await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome: {
         phase: 'not_submitted', reason: 'claude_resume_session_missing', resumeUnavailable: first.resume,
@@ -1499,7 +1529,12 @@ async function main() {
       }, stop.signal);
       return;
     }
-    const scope = handedOff?.scope ?? (continuedAccount ? continuityScope : (retained?.scope ?? continuityScope));
+    const scope = handedOff?.scope ?? (continuedAccount ? continuityScope
+      : (retained === previous ? instructed : undefined) ?? retained?.scope ?? continuityScope);
+    // Gateway accepts a recorded scope change only for one offered native
+    // session: an account move, or the first instructed turn of a session.
+    const previousSessionScope = continuedAccount && account.previousScope !== scope ? account.previousScope
+      : retained === previous && instructed === scope && previous.scope !== scope ? previous.scope : undefined;
     const resume = retained !== undefined;
     const nativeSessionId = retained?.sessionId ?? first.freshNativeSessionId;
     async function scopeStillActive() {
@@ -1723,8 +1758,9 @@ async function main() {
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission',
           nativeSessionId: sessionId, sessionScope: scope,
           // An unchanged scope is an ordinary resume; Gateway only accepts a
-          // transition receipt when the account move changed the scope.
-          ...(continuedAccount && account.previousScope !== scope ? { previousSessionScope: account.previousScope } : {}),
+          // transition receipt when an account move or the first instructed
+          // turn changed the scope of an offered session.
+          ...(previousSessionScope === undefined ? {} : { previousSessionScope }),
           inputAcceptance: true, workAcceptance: true,
           ...(handoffAcknowledgement ? { handoffAcknowledgement: true } : {}),
           ...(progressOffered ? { progressStream: true } : {}),
