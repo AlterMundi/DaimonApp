@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -228,6 +229,62 @@ test('pooled Code Mode console status names the slot its native session is pinne
         context: { tokens: 10 },
       });
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+test('resident console status lists its running background work from the transcript',
+  { timeout: 30_000 }, async () => {
+    const { root, cli, profile, base } = await fixture();
+    // A synthetic topic whose console "tmux server" is a socket this test serves.
+    const topic = String(900_000_000 + process.pid);
+    const sockets = `/tmp/tmux-${process.getuid()}`;
+    await mkdir(sockets, { recursive: true, mode: 0o700 });
+    const server = createServer(connection => connection.end());
+    server.listen(join(sockets, `dm-claude-console-${topic}`));
+    await once(server, 'listening');
+    try {
+      await privateJson(profile, base);
+      const workspace = join(root, 'console-work');
+      const config = join(root, 'console-config');
+      await mkdir(workspace);
+      await privateDirectory(config);
+      const consoleProfile = join(root, 'console.json');
+      await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: topic, model: 'claude-opus-5-5',
+        effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, codeMode: false, body });
+      await privateDirectory(join(root, '.config', 'dm-claude-console'));
+      await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { [topic]: consoleProfile });
+      const at = new Date((Math.floor(Date.now() / 1000) - 600) * 1000).toISOString();
+      await transcript(config, workspace, [
+        reply({ input_tokens: 4, output_tokens: 96 }),
+        { type: 'assistant', timestamp: at, message: { content: [{ type: 'tool_use', id: 't1', name: 'Agent',
+          input: { description: 'Review the parser', run_in_background: true } }] } },
+        { type: 'user', timestamp: at, toolUseResult: { status: 'async_launched', agentId: 'a1' },
+          message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'launched' }] } },
+        { type: 'user', timestamp: at, toolUseResult: { status: 'async_launched', agentId: 'a2', description: 'Finished' },
+          message: { content: [{ type: 'tool_result', tool_use_id: 't2', content: 'launched' }] } },
+        { type: 'user', timestamp: at, message: { content:
+          '<task-notification><task-id>a2</task-id><status>completed</status></task-notification>' } },
+      ]);
+      const state = join(root, '.local', 'state', 'dm-claude-console', topic);
+      await privateDirectory(state);
+      await writeFile(join(state, 'native-session'), native + '\n');
+      await writeFile(join(state, 'transcript-path'),
+        join(config, 'projects', slug(workspace), native + '.jsonl'));
+      const observed = await status(root, profile, { topicId: topic, sessionId: native, workspace: root });
+      assert.deepEqual(observed.background, { overflow: 0, items: [
+        { kind: 'agent', description: 'Review the parser', startedAt: Date.parse(at) / 1000 }] });
+      // Another native session in the console is not this topic's work.
+      const other = await status(root, profile, { topicId: topic,
+        sessionId: '1f0e6a52-3c38-4f57-9d0a-7b8a1c2d3e4f', workspace: root });
+      assert.equal(other.background, undefined);
+      // A console that no longer answers has no background work.
+      server.close();
+      await once(server, 'close');
+      assert.equal((await status(root, profile, { topicId: topic, sessionId: native, workspace: root })).background,
+        undefined);
+    } finally {
+      server.close();
       await rm(root, { recursive: true, force: true });
     }
   });

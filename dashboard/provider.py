@@ -54,6 +54,25 @@ class VoiceStorageFull(ProviderUnavailable, RetentionUnavailable):
     pass
 
 
+def background_work(value):
+    """A resident console's running background work from the observer, bounded, or None."""
+    if not isinstance(value,dict) or type(value.get('count')) is not int or not 0<value['count']<=100000:
+        return None
+    items=value.get('items')
+    if not isinstance(items,list) or not 0<len(items)<=10:
+        return None
+    selected=[]
+    for item in items:
+        description=item.get('description') if isinstance(item,dict) else None
+        if (item.get('kind') if isinstance(item,dict) else None) not in ('agent','shell') or not isinstance(description,str) \
+                or not 0<len(description)<=80 or any(not c.isprintable() for c in description):
+            return None
+        started=item.get('started_at')
+        selected.append({'kind':item['kind'],'description':description,
+                         'started_at':started if type(started) in (int,float) and math.isfinite(started) else None})
+    return {'count':max(value['count'],len(selected)),'items':selected}
+
+
 def receiving_authority(receiver, *, legacy_native_helpers=False):
     """Only dependencies that select this dashboard's actor/data/control scope."""
     telegram = receiver.get('telegram', {})
@@ -441,6 +460,7 @@ class Provider:
                     'view_available':portable_view,
                     'result_revision':result_revision(latest_result[0]) if latest_result else None,
                     'latest_reply':entry_latest if chat==self.receiver['interaction']['chat_id'] and topic==self.receiver['interaction']['topic_id'] else latest_replies.get(row['key']),
+                    'background':background_work(row.get('background')),
                     'is_entry':is_entry})
         items.sort(key=lambda v:(-(v['last_activity_at'] or 0),v['id']))
         self.assert_binding()

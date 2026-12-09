@@ -257,6 +257,18 @@ if(require.main===module)(async()=>{
   reviews.showResult();assert.match(state(reviews),/Result available/,'Old visible history cannot clear a new result');
   work.result_revision=result;await reviews.control.refresh('different binding');
   assert.match(state(reviews),/Result available/,'A different binding never inherits a local review');
+  const busy=boot(),backgrounded=busy.getSessions()[1],started=Math.floor(Date.now()/1000)-725;
+  backgrounded.background={count:5,items:[{kind:'agent',description:'Review the parser',started_at:started},
+    {kind:'shell',description:'Build the workspace',started_at:null},{kind:'agent',description:'Write docs',started_at:started},
+    {kind:'agent',description:'Fourth',started_at:started}]};
+  await busy.control.refresh('binding');
+  const quietRow=busy.rows().find(row=>row.children[0].textContent==='Earlier work'),busyRow=busy.rows().find(row=>row.children[0].textContent==='Busy work');
+  assert.equal(quietRow.children[3].textContent,'⚙ 5 in background: agent · Review the parser · 12m; command · Build the workspace; agent · Write docs · 12m (+2 more)');
+  assert.equal(quietRow.children[3].hidden,false);assert.equal(quietRow.children[1].textContent,'○ Idle','The turn state stays the turn state');
+  assert.equal(busyRow.children[3].hidden,true,'No background work, no line');
+  assert.equal(busy.rows()[1],quietRow,'Background work keeps a session among the active ones');
+  backgrounded.background=null;await busy.control.refresh('binding');
+  assert.equal(quietRow.children[3].hidden,true,'Finished background work clears the line');
 
   const storage=new Map(),profile=boot({storage});
   const inventory=profile.getSessions().map((row,i)=>({...row,id:String(i+1).repeat(24)}));

@@ -7,6 +7,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import html
+import importlib.util
 import json
 import math
 import os
@@ -395,7 +396,108 @@ def weekly_label(available, resets_at=None, now=None):
     return label + f' · reset in {duration}'
 
 
-def status_line(status, rollout, children, now, *, automatic=False):
+
+# Quiet seconds after the latest exchange before an automatic card appears,
+# for every harness. A Gateway-shaped config selects it with
+# [interaction] idle_status_card_seconds; see docs/activity-indicator.md.
+DEFAULT_QUIET_SECONDS = 10
+QUIET_RANGE = range(5, 301)
+# An idle topic's background card is edited at most this often.
+BACKGROUND_INTERVAL = 300
+BACKGROUND_LINES = 5
+# Card text for background work; another language is one more table.
+BACKGROUND_LABELS = {
+    'heading': '⚙ {count} background task(s) working · {age}',
+    'during_turn': '⚙ {count} background task(s)',
+    'agent': 'agent', 'shell': 'command', 'more': '+{count} more',
+}
+
+
+def idle_status_card_seconds(config):
+    value = (config.get('interaction') or {}).get('idle_status_card_seconds', DEFAULT_QUIET_SECONDS)
+    if type(value) is not int or value not in QUIET_RANGE:
+        raise ValueError('interaction.idle_status_card_seconds must be between 5 and 300')
+    return value
+
+
+def duration_label(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m'
+    return f'{seconds // 3600}h {seconds % 3600 // 60}m'
+
+
+def load_console_background():
+    """The Claude console's read-only background reader, when this release ships it."""
+    path = pathlib.Path(__file__).resolve().parents[1] / 'adapters/claude/console-background.py'
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('console_background', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def console_sessions(root):
+    """Session ids that have a Claude console state directory."""
+    try:
+        return sorted(int(entry.name) for entry in pathlib.Path(root).iterdir()
+                      if entry.name.isdecimal() and entry.is_dir() and not entry.is_symlink())[:512]
+    except OSError:
+        return []
+
+
+def background_view(observed):
+    """Bounded projection of a console background reading, or None when nothing runs."""
+    if not isinstance(observed, dict) or observed.get('resident') is not True:
+        return None
+    items = [item for item in observed.get('items') or [] if isinstance(item, dict)][:10]
+    if not items:
+        return None
+    overflow = observed.get('overflow') if type(observed.get('overflow')) is int else 0
+    return {'native': observed.get('sessionId'), 'count': len(items) + max(0, overflow),
+            'overflow': max(0, overflow), 'last_reply_at': observed.get('lastReplyAt'),
+            'items': [{'kind': item.get('kind'), 'description': str(item.get('description', ''))[:80],
+                       'started_at': item.get('startedAt') if type(item.get('startedAt')) is int else None}
+                      for item in items]}
+
+
+def background_text(background, now, *, during_turn=False):
+    """One compact card: the count and oldest age, then the first items."""
+    if not background:
+        return None
+    labels = BACKGROUND_LABELS
+    if during_turn:
+        return labels['during_turn'].format(count=background['count'])
+    started = [item['started_at'] for item in background['items'] if item['started_at'] is not None]
+    age = duration_label(now - min(started)) if started else '?'
+    lines = [labels['heading'].format(count=background['count'], age=age)]
+    for item in background['items'][:BACKGROUND_LINES]:
+        line = f"• {labels.get(item['kind'], item['kind'])} · {item['description']}"
+        if item['started_at'] is not None:
+            line += ' · ' + duration_label(now - item['started_at'])
+        lines.append(line)
+    hidden = background['count'] - min(len(background['items']), BACKGROUND_LINES)
+    if hidden > 0:
+        lines.append(labels['more'].format(count=hidden))
+    return '\n'.join(lines)
+
+
+def background_card(background, latest, now, quiet):
+    """An idle topic's background card after the quiet that follows the latest
+    human input or console reply, and the exchange it is positioned after."""
+    last_reply = background['last_reply_at'] if type(background['last_reply_at']) is int else None
+    heard = latest['at'] if latest and latest['at'] is not None else None
+    position = {'exchange': last_reply, 'input_id': latest['message_id'] if latest else None}
+    exchanged = max([value for value in (heard, last_reply) if value is not None], default=None)
+    if exchanged is not None and now - exchanged < quiet:
+        return None, position
+    return background_text(background, now), position
+
+
+def status_line(status, rollout, children, now, *, automatic=False, quiet=DEFAULT_QUIET_SECONDS):
     active_children = sum(value.get('type') == 'active' for value in children)
     kind = status.get('type', 'unknown')
     flags = status.get('activeFlags', [])
@@ -416,7 +518,7 @@ def status_line(status, rollout, children, now, *, automatic=False):
             if rollout.pending_since is None:
                 rollout.pending_since = now
             quiet_since = rollout.pending_since
-        if now - quiet_since < 30:
+        if now - quiet_since < quiet:
             return None
     if 'waitingOnApproval' in flags:
         summary = 'Waiting for approval'
@@ -447,17 +549,20 @@ def status_report(status, rollout, children, now):
     return '⚠️ Native activity unavailable'
 
 
-def activity_topics(database, portable_supported):
+def activity_topics(database, portable_supported, consoles=()):
     portable = """ OR EXISTS (
         SELECT 1 FROM turns t WHERE t.session_id=s.id AND t.status='running'
           AND t.execution_harness IN ('claude','antigravity','goose','muse')
           AND t.from_user_id=s.creator_user_id
     )""" if portable_supported else ''
-    return database.execute(f"""SELECT s.chat_id,s.thread_id,s.codex_thread_id,s.creator_user_id,
+    # A Claude console can keep background work running after its turn.
+    consoles = [int(session) for session in consoles][:512]
+    console = (f" OR s.id IN ({','.join('?' * len(consoles))})" if portable_supported and consoles else '')
+    return database.execute(f"""SELECT s.id AS session_id,s.chat_id,s.thread_id,s.codex_thread_id,s.creator_user_id,
         (SELECT status FROM turns WHERE session_id=s.id ORDER BY id DESC LIMIT 1) AS turn_status
         FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
-        WHERE u.allowed=1 AND ((s.codex_thread_id IS NOT NULL AND s.force_fresh_thread=0){portable})
-        """).fetchall()
+        WHERE u.allowed=1 AND ((s.codex_thread_id IS NOT NULL AND s.force_fresh_thread=0){portable}{console})
+        """, consoles if console else ()).fetchall()
 
 
 def routed_portable(database, chat, topic):
@@ -473,21 +578,38 @@ def routed_portable(database, chat, topic):
     return row is not None and row[0] not in (None, 'codex')
 
 
-def portable_activity(database, chat, topic, human, now):
-    """Read active portable work from Gateway's existing ownership journal."""
-    row = database.execute('''SELECT t.id,t.execution_harness,t.started_at,t.native_thread_id,
-        (SELECT count(*) FROM interaction_instructions i
+def has_table(database, name):
+    return database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def portable_activity(database, chat, topic, human, now, quiet=DEFAULT_QUIET_SECONDS):
+    """Read active portable work from Gateway's existing ownership journal.
+
+    A routed topic's turn is owned through its interaction instruction; a
+    human original of the general conversation through its conversation input."""
+    owner = "(SELECT instance_id FROM app_instance_lock WHERE key='main')"
+    general = waiting_general = ''
+    if has_table(database, 'conversation_inputs'):
+        general = f"""OR EXISTS(SELECT 1 FROM conversation_inputs c
+            WHERE c.local_turn=t.id AND c.session_id=s.id AND c.human_id=t.from_user_id
+              AND c.retired=0 AND c.phase IN ('queued','sending') AND c.instance_id={owner}
+              AND json_extract(c.doc,'$.portable.harness')=t.execution_harness)"""
+        waiting_general = f"""+ (SELECT count(*) FROM conversation_inputs c
+            WHERE c.session_id=s.id AND c.phase='queued' AND c.retired=0 AND c.local_turn IS NULL
+              AND c.instance_id={owner} AND json_extract(c.doc,'$.portable.harness')=t.execution_harness)"""
+    row = database.execute(f'''SELECT t.id,t.execution_harness,t.started_at,t.native_thread_id,
+        ((SELECT count(*) FROM interaction_instructions i
          WHERE i.session_id=s.id AND i.phase='queued'
-           AND i.instance_id=(SELECT instance_id FROM app_instance_lock WHERE key='main')
+           AND i.instance_id={owner}
            AND json_extract(i.doc,'$.target_execution.harness')=t.execution_harness
-           AND json_extract(i.doc,'$.local_turn') IS NULL) AS waiting
+           AND json_extract(i.doc,'$.local_turn') IS NULL) {waiting_general}) AS waiting
         FROM sessions s JOIN turns t ON t.session_id=s.id
-        JOIN interaction_instructions active ON active.session_id=s.id
-          AND json_extract(active.doc,'$.local_turn')=t.id
-          AND active.instance_id=(SELECT instance_id FROM app_instance_lock WHERE key='main')
-          AND active.phase IN ('queued','submitting')
         WHERE s.chat_id=? AND s.thread_id=? AND s.creator_user_id=? AND t.from_user_id=?
           AND t.execution_harness IN ('claude','antigravity','goose','muse') AND t.status='running'
+          AND (EXISTS(SELECT 1 FROM interaction_instructions active WHERE active.session_id=s.id
+                AND json_extract(active.doc,'$.local_turn')=t.id
+                AND active.instance_id={owner}
+                AND active.phase IN ('queued','submitting')) {general})
         ORDER BY t.id DESC LIMIT 1''', (chat, topic, human, human)).fetchone()
     if row is None:
         return None
@@ -500,7 +622,7 @@ def portable_activity(database, chat, topic, human, now):
     if row['waiting']:
         text += f" · {row['waiting']} waiting"
     return {'turn': f"portable:{row['id']}", 'started': started, 'text': text,
-            'native': row['native_thread_id'], 'visible': elapsed >= 30}
+            'native': row['native_thread_id'], 'visible': elapsed >= quiet}
 
 
 def goal_line(goal):
@@ -841,15 +963,15 @@ class Publisher:
         atomic_json(self.path, self.entries)
 
     def update(self, key, chat, topic, turn, text, now, *, requested=False,
-               reply_to=None, active_text=None, position=None, markup=None, native_thread=None):
+               reply_to=None, active_text=None, position=None, markup=None, native_thread=None, interval=30):
         with self.lock:
             self._update(key, chat, topic, turn, text, now, requested=requested,
                          reply_to=reply_to, active_text=active_text, position=position, markup=markup,
-                         native_thread=native_thread)
+                         native_thread=native_thread, interval=interval)
             return self.entries.get(key, {}).get('message_id')
 
     def _update(self, key, chat, topic, turn, text, now, *, requested,
-                reply_to, active_text, position, markup, native_thread):
+                reply_to, active_text, position, markup, native_thread, interval=30):
         entry = self.entries.get(key)
         if (entry and native_thread and entry.get('native_thread') is None
                 and turn is not None and entry.get('turn') == turn
@@ -858,7 +980,7 @@ class Publisher:
             entry['native_thread'] = native_thread
             self.save()
         if entry and native_thread and entry.get('native_thread') not in (None,native_thread):
-            if not str(entry.get('turn')).startswith('portable:'):
+            if not str(entry.get('turn')).startswith(('portable:', 'background:')):
                 return
             # Retire the previous card with its own native receipt.
             self.retire(key, entry, background=not requested)
@@ -903,7 +1025,7 @@ class Publisher:
             return
         if not requested and now < entry.get('next_update', 0):
             return
-        entry['next_update'] = now + 30
+        entry['next_update'] = now + interval
         payload = {'chat_id': chat, 'text': html.escape(text), 'parse_mode': 'HTML',
                    'reply_markup': markup or {'inline_keyboard':[]}}
         signature = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -1206,7 +1328,11 @@ def topic_activity_inventory(database, snapshot, days=7, now=None):
                       'work_started_at': observed.get('work_started_at') if fresh and execution == 'working'
                           and type(observed.get('work_started_at')) in (int,float)
                           and math.isfinite(observed['work_started_at']) and 0 <= observed['work_started_at'] <= now else None,
-                      'last_observed_conversation_at': last, 'recent_conversation': recent})
+                      'last_observed_conversation_at': last, 'recent_conversation': recent,
+                      # A resident Claude console's work; its native session is not a Codex binding.
+                      'background': observed['background'] if connected and isinstance(observed.get('background'), dict)
+                          and observed.get('human') == row['creator_user_id'] and age is not None and 0 <= age <= 20
+                          else None})
     return {'schema': 'telecodex.topic-activity/v1', 'observed_at': now,
             'connected': connected, 'activity_days': days, 'counts': counts,
             'items': items, 'truncated': len(rows) > 512,
@@ -1356,6 +1482,10 @@ def run(args):
     bridge = readonly(config['db_path'])
     portable_supported = any(column['name'] == 'execution_harness'
                              for column in bridge.execute("PRAGMA table_info(turns)"))
+    quiet = idle_status_card_seconds(config)
+    background_reader = load_console_background() if portable_supported else None
+    console_root = pathlib.Path(getattr(args, 'claude_console_state', None) or pathlib.Path.home() / '.local/state/dm-claude-console')
+    background_cache = {}
     if args.restore_topic_markers:
         try:
             markers = TopicMarkers(telegram_transport(config), state / 'topic-markers.json')
@@ -1395,7 +1525,8 @@ def run(args):
                 if native is None:
                     native = Native(str(config['codex'].get('binary', 'codex')))
                 weekly.read(native, time.monotonic())
-                topics = activity_topics(bridge, portable_supported)
+                consoles = console_sessions(console_root) if background_reader else []
+                topics = activity_topics(bridge, portable_supported, consoles)
                 known = set()
                 for topic in topics:
                     tid = topic['codex_thread_id']
@@ -1403,29 +1534,62 @@ def run(args):
                     known.add(key)
                     now = time.time()
                     portable = (portable_activity(bridge, topic['chat_id'], topic['thread_id'],
-                                                  topic['creator_user_id'], now)
+                                                  topic['creator_user_id'], now, quiet)
                                 if portable_supported else None)
+                    background = None
+                    if background_reader and topic['session_id'] in consoles:
+                        try:
+                            background = background_view(background_reader.observe(
+                                console_root / str(topic['session_id']), cache=background_cache))
+                        except (OSError, ValueError):
+                            background = None
                     if portable:
                         portable_native = portable['native']
                         latest = latest_input(bridge, topic['chat_id'], topic['thread_id'])
                         position = {'exchange': None, 'input_id': latest['message_id'] if latest else None}
-                        quiet = latest and latest['at'] is not None and now - latest['at'] < 30
+                        recent = latest and latest['at'] is not None and now - latest['at'] < quiet
                         pending = pending_requests(bridge, topic['chat_id'], topic['thread_id'], topic['creator_user_id'])
                         merge = merge_requests(bridge, topic['chat_id'], topic['thread_id'], topic['creator_user_id'])
                         text = None
-                        if portable['visible'] and not quiet:
-                            text = with_pending(with_merge(portable['text'], merge), pending)
+                        if portable['visible'] and not recent:
+                            text = portable['text']
+                            if background:
+                                text += '\n' + background_text(background, now, during_turn=True)
+                            text = with_pending(with_merge(text, merge), pending)
                         # The Gateway answers explicit /status for routed portable topics.
                         observations.append({'status': 'active', 'visible': bool(text), 'working': True, 'command': False})
                         topic_observations[key] = {
                             'native': portable_native, 'human': topic['creator_user_id'], 'observed_at': now,
                             'execution': 'working', 'goal_state': 'unavailable', 'work_started_at': portable['started'],
+                            'background': background,
                         }
                         if publisher:
                             publications.append((key, topic['chat_id'], topic['thread_id'], portable['turn'],
                                                  text, now, None, position, pending_markup(pending), portable_native))
                         continue
+                    if background:
+                        # No turn runs, but the topic's resident console still works:
+                        # one card after the same quiet, edited at most every few minutes.
+                        latest = latest_input(bridge, topic['chat_id'], topic['thread_id'])
+                        text, position = background_card(background, latest, now, quiet)
+                        pending = pending_requests(bridge, topic['chat_id'], topic['thread_id'], topic['creator_user_id'])
+                        text = with_pending(text, pending) if text else None
+                        started = [item['started_at'] for item in background['items'] if item['started_at'] is not None]
+                        observations.append({'status': 'active', 'visible': bool(text), 'working': True, 'command': False})
+                        topic_observations[key] = {
+                            'native': background['native'], 'human': topic['creator_user_id'], 'observed_at': now,
+                            'execution': 'working', 'goal_state': 'unavailable',
+                            'work_started_at': min(started) if started else None, 'background': background,
+                        }
+                        if publisher:
+                            publications.append((key, topic['chat_id'], topic['thread_id'], f"background:{background['native']}",
+                                                 text, now, None, position,
+                                                 pending_markup(pending), background['native'], BACKGROUND_INTERVAL))
+                        continue
                     if tid is None:
+                        entry = publisher.snapshot().get(key) if publisher else None
+                        if entry:
+                            publisher.retire(key, entry)  # Its turn and background work ended.
                         continue
                     command = command_activity(bridge, topic['chat_id'], topic['thread_id'], time.time())
                     row = native_db.execute('SELECT rollout_path FROM threads WHERE id=? AND archived=0', (tid,)).fetchone()
@@ -1461,12 +1625,12 @@ def run(args):
                     if recovery_text:
                         goal = (goal + '\n' if goal else '') + recovery_text
                     active_text = status_line(status, reader, children, now)
-                    text = status_line(status, reader, children, now, automatic=True)
+                    text = status_line(status, reader, children, now, automatic=True, quiet=quiet)
                     if not text and recovery and recovery['enabled'] is True and recovery['state'] in ('waiting', 'claimed', 'submitted', 'uncertain', 'partial'):
                         text = '⏳ Goal continuation pending'
                     if command:
                         report = active_text = command['line']
-                        text = command['line'] if now-command['started'] >= 30 else None
+                        text = command['line'] if now-command['started'] >= quiet else None
                     work_active = bool(active_text)
                     topic_observations[key] = {
                         'native': tid, 'human': topic['creator_user_id'], 'observed_at': now,
@@ -1488,7 +1652,7 @@ def run(args):
                         active_text = with_pending(active_text,pending)
                         text = with_pending(text,pending)
                     exchange = timestamp(reader.last_exchange)
-                    if (update or pending or merge or recovery) and exchange is not None and now - exchange < 30:
+                    if (update or pending or merge or recovery) and exchange is not None and now - exchange < quiet:
                         text = None
                     latest = latest_input(bridge, topic['chat_id'], topic['thread_id'])
                     position = {'exchange': reader.last_exchange,
@@ -1502,11 +1666,11 @@ def run(args):
                         text = '⚠️ Native activity unavailable · state unconfirmed'
                     if not command and text is None and status.get('type') == 'idle' and topic['turn_status'] == 'running':
                         text = '⏳ Finishing delivery · native work ended'
-                    if latest and latest['at'] is not None and now - latest['at'] < 30:
+                    if latest and latest['at'] is not None and now - latest['at'] < quiet:
                         text = None
                     # Fast turns stay clean; existing active turns qualify immediately.
                     started = timestamp(reader.started)
-                    if text and not command and started is not None and now - started < 30:
+                    if text and not command and started is not None and now - started < quiet:
                         text = None
                     if text:
                         text += ' · ' + weekly.label(native, time.monotonic())
@@ -1531,7 +1695,8 @@ def run(args):
                     for publication in publications:
                         publisher.update(*publication[:6], active_text=publication[6],
                                          position=publication[7], markup=publication[8],
-                                         native_thread=publication[9])
+                                         native_thread=publication[9],
+                                         interval=publication[10] if len(publication) > 10 else 30)
                     for key, entry in publisher.snapshot().items():
                         if key not in known:
                             publisher.retire(key, entry)
@@ -1592,6 +1757,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
     parser.add_argument('--state-dir', required=True)
+    parser.add_argument('--claude-console-state',
+                        help='Claude console state root (default ~/.local/state/dm-claude-console)')
     parser.add_argument('--pending-update-record', help='owner-only heartbeat receipt for an explicitly configured finite bot updater')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--probe', action='store_true', help='read-only; no token or Telegram calls')

@@ -96,9 +96,9 @@ class ActivityIO(unittest.TestCase):
             self.assertEqual([row['thread_id'] for row in activity.activity_topics(database, False)], [8])
             self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, True)), [7, 8])
             started = activity.timestamp('2026-11-26T08:00:00Z')
-            early = activity.portable_activity(database, 100, 7, 100, started + 12)
+            early = activity.portable_activity(database, 100, 7, 100, started + 5)
             self.assertFalse(early['visible'])
-            self.assertIn('Claude Code · starting · 12s · 1 waiting', early['text'])
+            self.assertIn('Claude Code · starting · 5s · 1 waiting', early['text'])
             self.assertIsNone(activity.portable_activity(database, 100, 7, 101, started + 61))
             database.execute("UPDATE turns SET native_thread_id='approved' WHERE id=10")
             database.execute("UPDATE interaction_instructions SET phase='submitting' WHERE json_extract(doc,'$.local_turn')=10")
@@ -109,6 +109,120 @@ class ActivityIO(unittest.TestCase):
             self.assertIn('Claude Code · working · 1m · 1 waiting', active['text'])
             database.execute("UPDATE app_instance_lock SET instance_id='replacement'")
             self.assertIsNone(activity.portable_activity(database, 100, 7, 100, started + 61))
+
+    def test_idle_card_quiet_defaults_to_ten_seconds_and_follows_the_gateway_key(self):
+        self.assertEqual(activity.idle_status_card_seconds({}), 10)
+        self.assertEqual(activity.idle_status_card_seconds({'interaction': {'idle_status_card_seconds': 45}}), 45)
+        for invalid in (4, 301, True, '10', 7.5):
+            with self.assertRaises(ValueError):
+                activity.idle_status_card_seconds({'interaction': {'idle_status_card_seconds': invalid}})
+        # A Codex topic: the automatic card follows the selected quiet.
+        reader = activity.Rollout(self.root / 'unused', 'parent')
+        now = int(time.time())
+        reader.consume({'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now)),
+            'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {'type': 'UserMessage', 'id': 'r'}}})
+        active = {'type': 'active'}
+        self.assertIsNone(activity.status_line(active, reader, [], now+9, automatic=True))
+        self.assertIn('Working', activity.status_line(active, reader, [], now+10, automatic=True))
+        self.assertIsNone(activity.status_line(active, reader, [], now+44, automatic=True, quiet=45))
+        self.assertIn('Working', activity.status_line(active, reader, [], now+45, automatic=True, quiet=45))
+
+    def test_general_claude_original_shows_the_portable_card_after_the_quiet(self):
+        with closing(self.pending_database()) as database:
+            database.executescript("""
+                CREATE TABLE turns(id INTEGER,session_id INTEGER,from_user_id INTEGER,
+                    execution_harness TEXT,status TEXT,started_at TEXT,native_thread_id TEXT);
+                CREATE TABLE interaction_instructions(session_id INTEGER,instance_id TEXT,phase TEXT,doc TEXT);
+                CREATE TABLE conversation_inputs(id TEXT,human_id INTEGER,session_id INTEGER,phase TEXT,
+                    local_turn INTEGER,retired INTEGER,doc TEXT,instance_id TEXT);
+                INSERT INTO turns VALUES(20,1,100,'claude','running','2026-11-26T08:00:00Z','claude-native');
+                INSERT INTO conversation_inputs VALUES
+                    ('now',100,1,'sending',20,0,'{"portable":{"harness":"claude"}}','bridge'),
+                    ('next',100,1,'queued',NULL,0,'{"portable":{"harness":"claude"}}','bridge'),
+                    ('old',100,1,'queued',NULL,0,'{"portable":{"harness":"claude"}}','old');
+            """)
+            started = activity.timestamp('2026-11-26T08:00:00Z')
+            # No interaction instruction: the general conversation's original owns the turn.
+            self.assertFalse(activity.portable_activity(database, 100, 7, 100, started + 9)['visible'])
+            card = activity.portable_activity(database, 100, 7, 100, started + 10)
+            self.assertTrue(card['visible'])
+            self.assertEqual(card['native'], 'claude-native')
+            self.assertIn('Claude Code · working · 10s · 1 waiting', card['text'])
+            self.assertFalse(activity.portable_activity(database, 100, 7, 100, started + 20, 30)['visible'])
+            database.execute("UPDATE conversation_inputs SET phase='claude_replied' WHERE id='now'")
+            self.assertIsNone(activity.portable_activity(database, 100, 7, 100, started + 61))
+            database.execute("UPDATE conversation_inputs SET phase='sending' WHERE id='now'")
+            database.execute("UPDATE app_instance_lock SET instance_id='replacement'")
+            self.assertIsNone(activity.portable_activity(database, 100, 7, 100, started + 61))
+
+    def background(self, count, now, overflow=0):
+        observed = {'resident': True, 'sessionId': 'claude-native', 'overflow': overflow, 'lastReplyAt': now - 100,
+                    'items': [{'kind': 'agent' if n % 2 == 0 else 'shell', 'description': f'Task {n}',
+                               'startedAt': now - 60 * (count - n)} for n in range(count)]}
+        return activity.background_view(observed)
+
+    def test_background_card_is_one_compact_card_after_the_quiet(self):
+        now = int(time.time())
+        self.assertIsNone(activity.background_view({'resident': False, 'items': [{'kind': 'agent'}]}))
+        self.assertIsNone(activity.background_view({'resident': True, 'items': []}))
+        work = self.background(7, now, overflow=3)
+        text = activity.background_text(work, now)
+        self.assertEqual(text.splitlines(), [
+            '⚙ 10 background task(s) working · 7m',
+            '• agent · Task 0 · 7m', '• command · Task 1 · 6m', '• agent · Task 2 · 5m',
+            '• command · Task 3 · 4m', '• agent · Task 4 · 3m', '+5 more'])
+        self.assertEqual(activity.background_text(work, now, during_turn=True), '⚙ 10 background task(s)')
+        latest = {'message_id': 41, 'at': now - 5}
+        hidden, position = activity.background_card(work, latest, now, 10)
+        self.assertIsNone(hidden)
+        self.assertEqual(position, {'exchange': now - 100, 'input_id': 41})
+        shown, _ = activity.background_card(work, latest, now + 5, 10)
+        self.assertEqual(shown, activity.background_text(work, now + 5))
+        # A console reply is an exchange too.
+        work['last_reply_at'] = now
+        self.assertIsNone(activity.background_card(work, None, now + 9, 10)[0])
+        self.assertIsNotNone(activity.background_card(work, None, now + 10, 10)[0])
+
+    def test_background_card_is_edited_at_most_every_few_minutes_and_retired_when_work_ends(self):
+        now = int(time.time())
+        work = self.background(2, now)
+        def publish(at, value=work, **kwargs):
+            text = activity.background_text(value, at) if value else None
+            self.publisher.update('100:7', 100, 7, 'background:claude-native', text, at,
+                                  position={'exchange': now - 100, 'input_id': 41},
+                                  native_thread='claude-native', interval=activity.BACKGROUND_INTERVAL, **kwargs)
+        publish(now)
+        self.assertEqual([method for method, _ in self.calls], ['sendMessage'])
+        self.assertTrue(self.calls[0][1]['disable_notification'])
+        for later in (60, 120, 299):
+            publish(now + later)  # The age changed, the card waits.
+        self.assertEqual(len(self.calls), 1)
+        publish(now + 300)
+        self.assertEqual([method for method, _ in self.calls], ['sendMessage', 'editMessageText'])
+        self.assertIn('2 background task(s) working · 7m', self.calls[1][1]['text'])
+        # The work ended: the one card is retired at once, no new message.
+        publish(now + 310, value=None)
+        self.assertEqual([method for method, _ in self.calls], ['sendMessage', 'editMessageText', 'deleteMessage'])
+        self.assertNotIn('100:7', json.loads(self.path.read_text()))
+
+    def test_console_topics_join_the_sweep_and_background_reaches_the_inventory(self):
+        with closing(self.pending_database()) as database:
+            database.executescript("""
+                ALTER TABLE sessions ADD COLUMN force_fresh_thread INTEGER DEFAULT 0;
+                CREATE TABLE turns(id INTEGER,session_id INTEGER,from_user_id INTEGER,
+                    execution_harness TEXT,status TEXT,started_at TEXT,native_thread_id TEXT);
+                INSERT INTO sessions VALUES(3,100,9,NULL,100,0);
+            """)
+            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, True)), [7, 8])
+            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, True, [3])), [7, 8, 9])
+            self.assertEqual(sorted(row['thread_id'] for row in activity.activity_topics(database, False, [3])), [7, 8])
+        consoles = self.root / 'consoles'
+        for name in ('3', '12', 'tmp', '04x'):
+            (consoles / name).mkdir(parents=True)
+        self.assertEqual(activity.console_sessions(consoles), [3, 12])
+        self.assertEqual(activity.console_sessions(self.root / 'missing'), [])
+        reader = activity.load_console_background()
+        self.assertIsNotNone(reader)
 
     def test_pending_metadata_is_scoped_and_native_channels_require_a_fresh_owner(self):
         database=self.pending_database()
@@ -570,6 +684,7 @@ class ActivityIO(unittest.TestCase):
             self.assertIn('unavailable', activity.status_report({'type': kind}, reader, [], now))
 
     def test_automatic_indicator_shows_silent_work_and_ignores_tool_identity_churn(self):
+        # The thirty-second quiet configured by an older profile.
         reader = activity.Rollout(self.root / 'unused', 'parent')
         now = int(time.time())
         def exchange(kind, at):
@@ -577,21 +692,21 @@ class ActivityIO(unittest.TestCase):
                 'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': kind}})
         exchange({'type': 'UserMessage', 'id': 'request'}, now)
         self.assertIn('Working', activity.status_line({'type': 'active'}, reader, [], now))
-        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now, automatic=True))
-        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+29, automatic=True))
-        self.assertIn('Working', activity.status_line({'type': 'active'}, reader, [], now+30, automatic=True))
+        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now, automatic=True, quiet=30))
+        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+29, automatic=True, quiet=30))
+        self.assertIn('Working', activity.status_line({'type': 'active'}, reader, [], now+30, automatic=True, quiet=30))
         reader.calls['pending-a'] = 'tools'
-        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+31, automatic=True))
+        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+31, automatic=True, quiet=30))
         reader.calls = {'pending-b': 'tools'}
-        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+32, automatic=True))
+        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+32, automatic=True, quiet=30))
         exchange({'type': 'AgentMessage', 'phase': 'commentary'}, now+33)
-        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+33, automatic=True))
-        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+62, automatic=True))
-        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+63, automatic=True))
+        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+33, automatic=True, quiet=30))
+        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+62, automatic=True, quiet=30))
+        self.assertIn('tool call', activity.status_line({'type': 'active'}, reader, [], now+63, automatic=True, quiet=30))
         reader.calls.clear()
         exchange({'type': 'AgentMessage', 'phase': 'final_answer'}, now+64)
-        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+94, automatic=True))
-        self.assertIsNone(activity.status_line({'type': 'idle'}, reader, [], now+94, automatic=True))
+        self.assertIsNone(activity.status_line({'type': 'active'}, reader, [], now+94, automatic=True, quiet=30))
+        self.assertIsNone(activity.status_line({'type': 'idle'}, reader, [], now+94, automatic=True, quiet=30))
 
     def test_status_cache_revalidates_binding_and_marks_stale_snapshots_unconfirmed(self):
         db = sqlite3.connect(':memory:')
@@ -1068,6 +1183,19 @@ class TopicActivityIO(unittest.TestCase):
     def inventory(self, **kwargs):
         return activity.topic_activity_inventory(self.database, self.snapshot, now=self.now, **kwargs)
 
+    def test_inventory_carries_a_fresh_console_background_for_its_human_only(self):
+        work = {'native': 'claude-native', 'count': 1, 'overflow': 0, 'last_reply_at': None,
+                'items': [{'kind': 'agent', 'description': 'Review', 'started_at': int(self.now) - 60}]}
+        self.snapshot['observations']['100:11'] = {'native': 'claude-native', 'human': 100, 'goal_state': 'unavailable',
+            'execution': 'working', 'observed_at': self.now, 'background': work}
+        items = {item['key']: item for item in self.inventory()['items']}
+        self.assertEqual(items['100:11']['background'], work)
+        self.assertIsNone(items['100:7']['background'])
+        self.snapshot['observations']['100:11']['observed_at'] = self.now - 21
+        self.assertIsNone({item['key']: item for item in self.inventory()['items']}['100:11']['background'])
+        self.snapshot['observations']['100:11'].update(observed_at=self.now, human=101)
+        self.assertIsNone({item['key']: item for item in self.inventory()['items']}['100:11']['background'])
+
     def test_goal_work_passive_and_unknown_are_separate_with_evidence_only_recency(self):
         self.snapshot['observations']['100:9']['last_conversation_at'] = self.now - 60
         self.database.execute('INSERT INTO bot_state VALUES(?,?)', ('topic_catalog:100:7',
@@ -1188,7 +1316,8 @@ class TopicActivityIO(unittest.TestCase):
                 pass
         args = SimpleNamespace(config=config, state_dir=state, inventory=False,
             restore_topic_markers=False, probe=True, topic_markers=False,
-            status_requests=False, pending_update_record=None, activity_days=7)
+            status_requests=False, pending_update_record=None, activity_days=7,
+            claude_console_state=self.root / 'consoles')
         with (mock.patch.object(activity, 'Native', Native),
               mock.patch.object(activity.signal, 'signal'),
               mock.patch.dict(os.environ, {'CODEX_HOME': str(home)}),

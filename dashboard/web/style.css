@@ -1039,6 +1039,7 @@ body.conversation-mode #operations[data-conversation-overlay="true"] #incidents 
 .session-name[aria-current="true"] { color:var(--accent);font-weight:700; }
 .session-row[data-attention="true"] .session-row-state { color:var(--warn); }
 .session-row-state { grid-column:1 / -1;grid-row:2;margin:1px 0 0;color:var(--muted);font-size:14px;line-height:1.4;overflow-wrap:anywhere; }
+.session-row-background { grid-column:1 / -1;grid-row:3;margin:1px 0 0;color:var(--muted);font-size:13px;line-height:1.4;overflow-wrap:anywhere; }
 .session-row-actions { grid-column:2;grid-row:1;display:flex;align-items:center;gap:2px; }
 .session-workspace .session-row-actions button { display:grid;place-items:center;min-width:28px;min-height:28px;width:28px;height:28px;padding:4px;border:0;border-radius:6px;background:transparent;font-size:15px;line-height:1; }
 .session-row-actions button:hover:not(:disabled) { background:var(--panel); }

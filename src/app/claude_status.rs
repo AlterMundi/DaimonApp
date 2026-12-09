@@ -45,6 +45,13 @@ pub(super) struct StatusLabels {
     pub weekly: &'static str,
     /// The age of a last known reading; {age} is replaced.
     pub seen_ago: &'static str,
+    /// The console's running background work; {count} is replaced.
+    pub background: &'static str,
+    pub background_running: &'static str,
+    pub background_agent: &'static str,
+    pub background_shell: &'static str,
+    /// Items beyond the bounded list; {count} is replaced.
+    pub background_more: &'static str,
     pub limits: &'static crate::limits::LimitLabels,
 }
 
@@ -74,6 +81,11 @@ pub(super) const STATUS_EN: StatusLabels = StatusLabels {
     five_hour: "5h",
     weekly: "7d",
     seen_ago: "last seen {age} ago",
+    background: "background work",
+    background_running: "{count} running",
+    background_agent: "agent",
+    background_shell: "command",
+    background_more: "+{count} more",
     limits: &crate::limits::LIMIT_LABELS_EN,
 };
 
@@ -97,6 +109,59 @@ pub(super) struct ClaudeObservation {
     pub five_hour: Option<UsageWindow>,
     pub weekly: Option<UsageWindow>,
     pub context_tokens: Option<u64>,
+    /// The resident console's running background work, oldest first.
+    pub background: Vec<BackgroundItem>,
+    /// Running items beyond the bounded list.
+    pub background_overflow: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackgroundKind {
+    Agent,
+    Shell,
+}
+
+/// One running background agent or command, as the console's transcript records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BackgroundItem {
+    pub kind: BackgroundKind,
+    pub description: String,
+    pub started_at: Option<i64>,
+}
+
+/// The worker reports at most this many items, with an overflow count.
+pub(super) const BACKGROUND_ITEMS: usize = 10;
+
+fn background(value: &Value, now: i64) -> Option<(Vec<BackgroundItem>, u64)> {
+    let items = value["items"]
+        .as_array()
+        .filter(|items| items.len() <= BACKGROUND_ITEMS)?;
+    let items = items
+        .iter()
+        .map(|item| {
+            let kind = match item["kind"].as_str()? {
+                "agent" => BackgroundKind::Agent,
+                "shell" => BackgroundKind::Shell,
+                _ => return None,
+            };
+            let description = item["description"].as_str().filter(|text| {
+                !text.trim().is_empty()
+                    && text.chars().count() <= 80
+                    && !text.chars().any(char::is_control)
+            })?;
+            Some(BackgroundItem {
+                kind,
+                description: description.to_owned(),
+                started_at: item["startedAt"]
+                    .as_i64()
+                    .filter(|at| *at > 0 && *at <= now + 60),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let overflow = value["overflow"]
+        .as_u64()
+        .filter(|count| *count <= 100_000)?;
+    Some((items, overflow))
 }
 
 fn label(value: &Value, max: usize) -> Option<String> {
@@ -157,6 +222,13 @@ impl ClaudeObservation {
             context_tokens: value["context"]["tokens"]
                 .as_u64()
                 .filter(|tokens| *tokens <= 100_000_000),
+            ..background(&value["background"], now)
+                .map(|(background, background_overflow)| Self {
+                    background,
+                    background_overflow,
+                    ..Default::default()
+                })
+                .unwrap_or_default()
         })
     }
 }
@@ -211,7 +283,7 @@ pub(super) async fn observe(
         stdin.write_all(&line).await.ok()?;
         drop(stdin);
         let output = child.wait_with_output().await.ok()?;
-        (output.status.success() && output.stdout.len() <= 4096)
+        (output.status.success() && output.stdout.len() <= 16 * 1024)
             .then(|| serde_json::from_slice::<Value>(&output.stdout).ok())
             .flatten()
     };
@@ -251,6 +323,57 @@ fn age(seconds: i64) -> String {
         s if s < 86_400 => format!("{}h", s / 3600),
         s => format!("{}d", s / 86_400),
     }
+}
+
+fn elapsed(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// The background work section: a count, then one line per item.
+pub(super) fn background_lines(
+    items: &[BackgroundItem],
+    overflow: u64,
+    now: i64,
+    labels: &StatusLabels,
+) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let total = items.len() as u64 + overflow;
+    let mut text = format!(
+        "- {}: `{}`",
+        labels.background,
+        labels
+            .background_running
+            .replace("{count}", &total.to_string())
+    );
+    for item in items {
+        let kind = match item.kind {
+            BackgroundKind::Agent => labels.background_agent,
+            BackgroundKind::Shell => labels.background_shell,
+        };
+        text.push_str(&format!(
+            "\n  - ⚙ {kind} · {}",
+            escape_markdown_label(&item.description)
+        ));
+        if let Some(started) = item.started_at {
+            text.push_str(" · ");
+            text.push_str(&elapsed(now - started));
+        }
+    }
+    if overflow > 0 {
+        text.push_str("\n  - ");
+        text.push_str(
+            &labels
+                .background_more
+                .replace("{count}", &overflow.to_string()),
+        );
+    }
+    Some(text)
 }
 
 fn tokens(count: u64) -> String {
@@ -346,6 +469,15 @@ pub(super) fn format_claude_status(view: &ClaudeStatusView<'_>, labels: &StatusL
             tokens(count),
             labels.tokens
         ));
+    }
+    if let Some(lines) = background_lines(
+        &observed.background,
+        observed.background_overflow,
+        view.now,
+        labels,
+    ) {
+        text.push('\n');
+        text.push_str(&lines);
     }
     let now = chrono::DateTime::from_timestamp(view.now, 0)
         .unwrap_or_default()
@@ -610,6 +742,64 @@ mod tests {
         assert_eq!(observation.slot, None);
         assert_eq!(observation.model, None);
         assert_eq!(observation.five_hour, None);
+    }
+
+    #[test]
+    fn console_status_lists_running_background_work_with_its_age_and_overflow() {
+        let mut value = fixture("code_mode");
+        value["background"] = json!({"overflow": 2, "items": [
+            {"kind":"agent","description":"Review the *parser*","startedAt":NOW - 754},
+            {"kind":"shell","description":"Build the workspace","startedAt":NOW - 42},
+            {"kind":"agent","description":"Undated"}]});
+        let observation = ClaudeObservation::parse(&value, NOW).unwrap();
+        assert_eq!(observation.background.len(), 3);
+        let text = render(&observation, &runtime(), None);
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("- background work"))
+            .unwrap();
+        assert_eq!(
+            &lines[start..start + 5],
+            [
+                "- background work: `5 running`",
+                "  - ⚙ agent · Review the \\*parser\\* · 12m",
+                "  - ⚙ command · Build the workspace · 42s",
+                "  - ⚙ agent · Undated",
+                "  - +2 more",
+            ],
+            "{text}"
+        );
+        // Context still precedes it, and the usage windows follow it.
+        assert!(lines[start - 1].starts_with("- context:"), "{text}");
+        assert_eq!(lines[start + 5], "");
+    }
+
+    #[test]
+    fn background_work_is_omitted_when_none_runs_or_the_list_is_malformed() {
+        let mut value = fixture("console");
+        value["background"] = json!({"overflow": 0, "items": []});
+        let text = render(
+            &ClaudeObservation::parse(&value, NOW).unwrap(),
+            &runtime(),
+            None,
+        );
+        assert!(!text.contains("background"), "{text}");
+        for items in [
+            json!([{"kind":"other","description":"x"}]),
+            json!([{"kind":"agent","description":"two\nlines"}]),
+            json!([{"kind":"agent","description":"x".repeat(81)}]),
+            json!(
+                (0..11)
+                    .map(|n| json!({"kind":"agent","description":format!("t{n}")}))
+                    .collect::<Vec<_>>()
+            ),
+        ] {
+            value["background"] = json!({"overflow": 0, "items": items});
+            let observation = ClaudeObservation::parse(&value, NOW).unwrap();
+            assert!(observation.background.is_empty(), "{items}");
+            assert_eq!(observation.model.as_deref(), Some("claude-opus-5-5"));
+        }
     }
 
     #[test]

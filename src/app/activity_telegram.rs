@@ -79,12 +79,17 @@ pub(super) async fn project(app: &App, request: Request) -> Result<Value> {
             .store
             .validate_owned_binding(key, human, &request.native_thread);
         if portable_card && codex.is_err() {
-            shared.store.validate_portable_activity(
-                key,
-                human,
-                &request.native_thread,
-                retiring,
-            )?;
+            shared
+                .store
+                .validate_portable_activity(key, human, &request.native_thread, retiring)
+                .or_else(|_| {
+                    shared.store.validate_portable_background_activity(
+                        key,
+                        human,
+                        &request.native_thread,
+                        retiring,
+                    )
+                })?;
         } else {
             codex?;
         }

@@ -852,6 +852,37 @@ async function consoleWindows(topicId) {
     model: typeof record?.model === 'string' && MODEL_LABEL.test(record.model) ? record.model : undefined };
 }
 
+const BACKGROUND_READER = fileURLToPath(new URL('./console-background.py', import.meta.url));
+const BACKGROUND_KINDS = ['agent', 'shell'];
+
+/**
+ * Running background agents and commands of this topic's resident console,
+ * read from its transcript by console-background.py. Read-only and bounded;
+ * undefined when nothing runs or the reading is unavailable.
+ */
+async function consoleBackground(topicId, sessionId) {
+  const child = spawn('/usr/bin/python3', ['-B', BACKGROUND_READER, join(CONSOLE_STATE, topicId)],
+    { stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' }, timeout: 5000 });
+  let out = '';
+  child.stdout.on('data', chunk => { if (out.length <= 64 * 1024) out += chunk; });
+  const [code] = await once(child, 'close');
+  let value;
+  try {
+    value = code === 0 && out.length <= 64 * 1024 ? JSON.parse(out) : undefined;
+  } catch {
+    return undefined;
+  }
+  if (value?.schema !== 'dm.claude.background/v1' || value.resident !== true || !Array.isArray(value.items)
+      || (sessionId && value.sessionId !== sessionId) || value.items.length > 10
+      || !Number.isSafeInteger(value.overflow) || value.overflow < 0) return undefined;
+  const items = value.items.filter(item => BACKGROUND_KINDS.includes(item?.kind)
+    && typeof item.description === 'string' && item.description.length > 0 && [...item.description].length <= 80
+    && (item.startedAt === null || Number.isSafeInteger(item.startedAt)))
+    .map(({ kind, description, startedAt }) => ({ kind, description, ...(startedAt ? { startedAt } : {}) }));
+  if (items.length !== value.items.length || !items.length) return undefined;
+  return { items, overflow: value.overflow };
+}
+
 /** The newer reading of each window. */
 function newest(...sources) {
   const limits = {};
@@ -922,6 +953,8 @@ async function observeStatus(path, request) {
     }
     status.limits = newest(pooled, reported.limits);
     if (reported.model && reported.sessionId === request.sessionId) status.model = reported.model;
+    // Background work outlives the turn only in a resident console.
+    status.background = await consoleBackground(request.topicId, request.sessionId);
   } else {
     const profile = topicProfile(base, request.topicId);
     status = { mode: 'sdk', model: label(profile.model), effort: effort(profile.effort),
