@@ -169,13 +169,6 @@ INTERRUPT_WAIT_SECONDS = 10
 CLEAR_WAIT_SECONDS = 15
 
 
-def load_console():
-    spec = importlib.util.spec_from_file_location("claude_console_worker", Path(__file__).with_name("console-worker.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
 
 
@@ -236,29 +229,6 @@ def goal_cleared_after(path, offset):
     return False
 
 
-class _Writer:
-    """The console's writer lock (the one every Gateway turn takes), held only
-    around a keystroke so a Gateway turn waits at most that long."""
-
-    def __init__(self, state):
-        self.path = state / "writer.lock"
-
-    def __enter__(self):
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        self.lease = os.fdopen(fd, "a")
-        try:
-            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.lease.close()
-            return False
-        return True
-
-    def __exit__(self, *exc):
-        if not self.lease.closed:
-            self.lease.close()
-        return False
-
-
 def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep):
     """Interrupt this console if it is working, then type /goal clear.
 
@@ -275,7 +245,7 @@ def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep
         return (state / "turn-active").exists() or (path is not None and prompt_after(path, offset))
 
     def press(action):
-        with _Writer(state) as held:
+        with writer_lease(state) as held:
             if not held or owned():
                 return False
             action()
@@ -375,16 +345,19 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
         if typed_prompt(row):
             cursor["prompt"] = True
         text = reply_text(row) if start >= floor else None
+        notice = False
         if text is None and start >= floor and not active:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
+            notice = text is not None
         if text and (not active or cursor["pending"] == row["uuid"]):
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
             at = produced_at(row)
             meta = ",".join([*([f"at={at}"] if at is not None else []), f"first={sources[0]}",
-                             *(["prompt=1"] if cursor.get("prompt") else [])])
+                             *(["prompt=1"] if cursor.get("prompt") else []),
+                             *(["notice=1"] if notice else [])])
             for index in range(done, len(parts)):
                 result = send(gateway, config, chat, thread, sources[index], parts[index], meta)
                 accepted, reply = result if isinstance(result, tuple) else (result, {})

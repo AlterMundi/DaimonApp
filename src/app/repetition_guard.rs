@@ -90,6 +90,8 @@ pub(super) struct ConsoleMeta {
     pub at: Option<i64>,
     pub first: Option<String>,
     pub prompt: bool,
+    /// A Gateway guard's own notice, not a model reply: never observed.
+    pub notice: bool,
 }
 
 impl ConsoleMeta {
@@ -103,6 +105,7 @@ impl ConsoleMeta {
                     parsed.first = Some(value.to_owned());
                 }
                 Some(("prompt", "1")) => parsed.prompt = true,
+                Some(("notice", "1")) => parsed.notice = true,
                 _ => bail!("Unknown console output field"),
             }
         }
@@ -120,6 +123,9 @@ pub(super) fn observe_console(
     text: &str,
     meta: &ConsoleMeta,
 ) -> crate::store::RepetitionObservation {
+    if meta.notice {
+        return Default::default();
+    }
     if let Some(first) = meta.first.as_deref().filter(|first| *first != source) {
         let withheld = shared
             .store
@@ -852,6 +858,7 @@ mod tests {
             StopEffect::Stopped
         );
         assert!(ConsoleMeta::parse("at=12,bogus=1").is_err());
+        assert!(ConsoleMeta::parse("at=12,notice=1").unwrap().notice);
         assert_eq!(ConsoleMeta::parse("").unwrap(), ConsoleMeta::default());
     }
 }
