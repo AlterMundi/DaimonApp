@@ -65,6 +65,19 @@ class DashboardHTTP(unittest.TestCase):
         return self.client.get('/api/state').json()['csrf']
     def stop(self,nonce,csrf):
         return self.client.post('/api/stop',json={'nonce':nonce},headers={**self.headers,'x-dashboard-csrf':csrf})
+    def test_console_background_work_is_projected_bounded_or_not_at_all(self):
+        from dashboard.provider import background_work
+        work={'count':12,'items':[{'kind':'agent','description':'Review the parser','started_at':1800000000},
+                                  {'kind':'shell','description':'Build','started_at':'later'}]}
+        self.assertEqual(background_work(work),{'count':12,'items':[
+            {'kind':'agent','description':'Review the parser','started_at':1800000000},
+            {'kind':'shell','description':'Build','started_at':None}]})
+        for invalid in (None,{'count':0,'items':[]},{'count':1,'items':[]},
+                        {'count':1,'items':[{'kind':'other','description':'x'}]},
+                        {'count':1,'items':[{'kind':'agent','description':'two\nlines'}]},
+                        {'count':1,'items':[{'kind':'agent','description':'x'*81}]},
+                        {'count':11,'items':[{'kind':'agent','description':'x'}]*11}):
+            self.assertIsNone(background_work(invalid),invalid)
     def test_explicit_native_avatar_default_requires_its_configured_route_without_other_tts(self):
         self.provider.conversation_inputs=lambda *args:{'binding':'a'*64,'items':[]}
         self.provider.presentation_list=lambda *args:{'binding':'a'*64,'items':[]}

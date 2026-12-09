@@ -349,7 +349,15 @@ pub struct InteractionConfig {
     /// shows "Daimon", the dashboard's default.
     #[serde(default)]
     pub daimon_name: Option<String>,
+    /// Seconds of quiet after the latest exchange before the Activity
+    /// observer's automatic Telegram card appears, for every harness.
+    /// Omitted means ten seconds; see docs/activity-indicator.md.
+    #[serde(default)]
+    pub idle_status_card_seconds: Option<u64>,
 }
+
+/// The accepted range of `idle_status_card_seconds`.
+pub const IDLE_STATUS_CARD_SECONDS: std::ops::RangeInclusive<u64> = 5..=300;
 
 /// Fixed host purposes retain independent bounded receipts, not actor-selected commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -760,6 +768,12 @@ impl InteractionConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(seconds) = self.idle_status_card_seconds {
+            anyhow::ensure!(
+                IDLE_STATUS_CARD_SECONDS.contains(&seconds),
+                "interaction.idle_status_card_seconds must be between 5 and 300"
+            );
+        }
         if let Some(a) = &self.artifact_store
             && (!a.directory.is_absolute()
                 || a.directory.parent().is_none()
@@ -1991,6 +2005,7 @@ mod tests {
             arbiter_topics: vec![],
             general_harness: None,
             daimon_name: None,
+            idle_status_card_seconds: None,
             discover_owned_sessions: false,
             observer_model: None,
             independent_topic_workspace: None,
@@ -2205,6 +2220,23 @@ mod native_host_restrictions_tests {
         let mut unknown = selected;
         unknown["processLimits"]["writableStorage"]["allocate"] = true.into();
         assert!(serde_json::from_value::<NativeHostRestrictions>(unknown).is_err());
+    }
+
+    #[test]
+    fn idle_status_card_is_optional_and_accepts_a_bounded_override() {
+        let base = "human_id = 100\nchat_id = 100\ntopic_id = 1\n";
+        let config: InteractionConfig = toml::from_str(base).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.idle_status_card_seconds, None);
+        let config: InteractionConfig =
+            toml::from_str(&format!("{base}idle_status_card_seconds = 45\n")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.idle_status_card_seconds, Some(45));
+        for seconds in [0, 4, 301] {
+            let config: InteractionConfig =
+                toml::from_str(&format!("{base}idle_status_card_seconds = {seconds}\n")).unwrap();
+            assert!(config.validate().is_err(), "{seconds}");
+        }
     }
 
     #[test]

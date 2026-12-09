@@ -2467,21 +2467,57 @@ impl Store {
                 JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
                 JOIN turns t ON t.session_id=s.id AND t.from_user_id=s.creator_user_id
                 JOIN conversation_entry_generations g ON g.session_id=s.id
-                JOIN interaction_instructions i ON i.session_id=s.id
-                  AND json_extract(i.doc,'$.local_turn')=t.id
-                  AND json_extract(i.doc,'$.target_execution.harness')=t.execution_harness
-                JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=t.from_user_id
                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
                   AND t.native_thread_id=?4 AND t.execution_harness<>'codex'
-                  AND json_extract(i.doc,'$.native_input_accepted')=1
                   AND (?5 OR (t.status='running' AND t.completed_at IS NULL
                       AND t.execution_generation=g.generation
-                      AND i.instance_id=?6 AND i.phase='submitting'
-                      AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='stopped_turn:'||t.id))))",
+                      AND NOT EXISTS(SELECT 1 FROM bot_state b WHERE b.key='stopped_turn:'||t.id)))
+                  AND (EXISTS(SELECT 1 FROM interaction_instructions i
+                      JOIN interaction_sources src ON src.id=i.input_id AND src.human_id=t.from_user_id
+                      WHERE i.session_id=s.id AND json_extract(i.doc,'$.local_turn')=t.id
+                        AND json_extract(i.doc,'$.target_execution.harness')=t.execution_harness
+                        AND json_extract(i.doc,'$.native_input_accepted')=1
+                        AND (?5 OR (i.instance_id=?6 AND i.phase='submitting')))
+                    -- A human original of the general conversation is a
+                    -- conversation input; its native thread is the acceptance.
+                    OR EXISTS(SELECT 1 FROM conversation_inputs c
+                      WHERE c.local_turn=t.id AND c.session_id=s.id AND c.human_id=t.from_user_id
+                        AND json_extract(c.doc,'$.portable.harness')=t.execution_harness
+                        AND (?5 OR (c.instance_id=?6 AND c.phase='sending' AND c.retired=0)))))",
             params![key.chat_id, key.thread_id, human, native, retiring, self.instance_id],
             |row| row.get(0),
         )?;
         anyhow::ensure!(owned, "Selected Activity turn or native binding changed");
+        Ok(())
+    }
+
+    /// A card about a resident Claude console's background work names the
+    /// topic's current Claude native session: the latest owned turn that
+    /// observed a native thread. Retiring a card accepts any earlier owned one.
+    pub(crate) fn validate_portable_background_activity(
+        &self,
+        key: SessionKey,
+        human: i64,
+        native: &str,
+        retiring: bool,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let owned: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sessions s
+                JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+                JOIN turns t ON t.session_id=s.id AND t.from_user_id=s.creator_user_id
+                WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
+                  AND t.execution_harness='claude' AND t.native_thread_id=?4
+                  AND (?5 OR t.id=(SELECT MAX(latest.id) FROM turns latest
+                      WHERE latest.session_id=s.id AND latest.native_thread_id IS NOT NULL)))",
+            params![key.chat_id, key.thread_id, human, native, retiring],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            owned,
+            "Selected background card no longer names the topic's native session"
+        );
         Ok(())
     }
 
@@ -6953,6 +6989,118 @@ mod tests {
         assert!(
             store
                 .validate_portable_activity(key, 100, "agy-native", true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn general_claude_original_and_its_console_background_authorize_activity() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100, 101], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "Continue the review.".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local = store.record_turn_started(session.id, &request).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE turns SET native_thread_id='claude-native',execution_harness='claude',
+                    execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?2)
+                 WHERE id=?1",
+                params![local, session.id],
+            ).unwrap();
+            // The general conversation's human original, as run_portable_turn records it.
+            conn.execute(
+                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,local_turn,retired,doc,instance_id,created_at)
+                 VALUES('original',100,?1,'codex-anchor','sending',?2,0,?3,?4,?5)",
+                params![session.id, local, json!({"portable":{"harness":"claude"}}).to_string(),
+                    store.instance_id, now_string()],
+            ).unwrap();
+        }
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "claude-native", false)
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_portable_activity(key, 101, "claude-native", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "other-native", false)
+                .is_err()
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE conversation_inputs SET phase='claude_replied'", [])
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET status='completed',completed_at=?1 WHERE id=?2",
+                params![now_string(), local],
+            )
+            .unwrap();
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "claude-native", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_portable_activity(key, 100, "claude-native", true)
+                .is_ok()
+        );
+        // After the turn, the console's background card names the same native session.
+        assert!(
+            store
+                .validate_portable_background_activity(key, 100, "claude-native", false)
+                .is_ok()
+        );
+        for (target, human, native) in [
+            (SessionKey::new(100, Some(8)), 100, "claude-native"),
+            (key, 101, "claude-native"),
+            (key, 100, "other-native"),
+        ] {
+            assert!(
+                store
+                    .validate_portable_background_activity(target, human, native, false)
+                    .is_err()
+            );
+        }
+        // A later native session supersedes the old card, which may still be retired.
+        let later = store.record_turn_started(session.id, &request).unwrap();
+        store.conn.lock().unwrap().execute(
+            "UPDATE turns SET native_thread_id='claude-successor',execution_harness='claude' WHERE id=?1",
+            [later]).unwrap();
+        assert!(
+            store
+                .validate_portable_background_activity(key, 100, "claude-native", false)
+                .is_err()
+        );
+        assert!(
+            store
+                .validate_portable_background_activity(key, 100, "claude-native", true)
+                .is_ok()
+        );
+        assert!(
+            store
+                .validate_portable_background_activity(key, 100, "claude-successor", false)
                 .is_ok()
         );
     }

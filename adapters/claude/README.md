@@ -937,6 +937,13 @@ session and submits nothing. It names a slot, never an account. Gateway renders
 it as `/status` in the Codex layout. The SDK worker's `/usage` reading fills
 the windows only when the topic uses that same account.
 
+For a resident console it also reports `background`: the running background
+agents and commands `console-background.py` reads from the console's native
+transcript, at most ten with an overflow count, with redacted descriptions.
+A stopped console, one that runs another native session, and work launched
+before the console's current process started report none. See
+[background work of a Claude console](../../docs/activity-indicator.md#background-work-of-a-claude-console).
+
 ### Console selection and shared workspaces
 
 `~/.config/dm-claude-console/topics.json` maps the Gateway session ID (the
