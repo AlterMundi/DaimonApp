@@ -9,16 +9,18 @@ import { controllerBridge, controllerCallKey } from './controller-bridge.mjs';
 import { SESSION_GOAL, sessionGoalCall } from '../session-goal.mjs';
 
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
+import { selectedWorkspace, validTopicWorkspaceRoot } from './topic-workspace.mjs';
 
 export const BODY = ['beingRef', 'embodimentId', 'incarnationId', 'manifestHash'];
 
 export function validBoundedProfileTools(profile, requiredFields) {
-  const selected = ['sharedSkillsDirectory', 'sharedMemory'].filter(
+  const selected = ['sharedSkillsDirectory', 'sharedMemory', 'topicWorkspaceRoot'].filter(
     field => profile && Object.hasOwn(profile, field));
   return closed(profile, [...requiredFields, ...selected])
     && (profile.sharedSkillsDirectory === undefined
       || (typeof profile.sharedSkillsDirectory === 'string' && isAbsolute(profile.sharedSkillsDirectory)))
-    && (profile.sharedMemory === undefined || validSharedMemory(profile.sharedMemory));
+    && (profile.sharedMemory === undefined || validSharedMemory(profile.sharedMemory))
+    && validTopicWorkspaceRoot(profile);
 }
 
 export function boundedMcpServers(profile, controller) {
@@ -61,7 +63,7 @@ export async function runBoundedWorker(schema, profile, controllerTitle, runTurn
     if (!closed(input, fields)
         || input.schema !== schema || input.type !== 'start'
         || !UUID.test(input.inputId) || !UUID.test(input.sessionId)
-        || input.workspace !== profile.cwd
+        || await selectedWorkspace(profile, input?.workspace) === undefined
         || (input.resume !== null && typeof input.resume !== 'string')
         || !closed(input.body, BODY) || !BODY.every(key => input.body[key] === profile.body[key])) {
       throw new Error('Invalid ACP foreground start');

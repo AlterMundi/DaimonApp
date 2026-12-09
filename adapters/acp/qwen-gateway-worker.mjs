@@ -55,8 +55,9 @@ async function ownerProfile(path) {
   return profile;
 }
 
-async function prepareProfile(profile, signal) {
-  await requireCleanProviderSettings(await realpath(profile.cwd), await realpath(profile.stateRoot));
+async function prepareProfile(profile, workspace, signal) {
+  // The topic's own folder, or the fixed cwd; see topic-workspace.mjs.
+  await requireCleanProviderSettings(await realpath(workspace), await realpath(profile.stateRoot));
   if (!(await lstat(SETTINGS)).isFile()) throw new Error('Qwen pilot settings required');
   const document = await readBodyGuidance(profile.bodyGuidanceFile);
   if (profile.standingIdentityFile) await readStandingIdentity(profile.standingIdentityFile);
@@ -69,7 +70,7 @@ async function prepareProfile(profile, signal) {
 async function run(profile) {
   await runBoundedWorker(SCHEMA, profile, 'interaction_controller (matrix MCP Server)', async (input, native) => {
     const { signal } = native;
-    const { document, credential } = await prepareProfile(profile, signal);
+    const { document, credential } = await prepareProfile(profile, input.workspace, signal);
     const env = {
       HOME: profile.stateRoot,
       XDG_CONFIG_HOME: join(profile.stateRoot, 'config'),
@@ -85,7 +86,7 @@ async function run(profile) {
     };
     const acknowledgement = input.handoffAcknowledgement === true;
     return runQwenTurn({
-      binary: profile.binary, cwd: profile.cwd, env, ...native,
+      binary: profile.binary, cwd: input.workspace, env, ...native,
       nativeSessionId: input.resume ?? undefined, freshSessionId: input.sessionId,
       model: profile.model, text: input.text, unrestricted: !acknowledgement, acknowledgement,
       instructions: acknowledgement
@@ -104,7 +105,7 @@ try {
   const profile = await ownerProfile(path);
   if (flag === '--check-profile') {
     await access(profile.binary, constants.X_OK);
-    await prepareProfile(profile, AbortSignal.timeout(8000));
+    await prepareProfile(profile, profile.cwd, AbortSignal.timeout(8000));
   } else {
     await run(profile);
   }

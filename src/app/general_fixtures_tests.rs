@@ -1221,3 +1221,178 @@ async fn claude_general_repeated_task_publication_across_turns() {
     assert_ne!(ids[0], ids[2], "{replies:#?}");
     assert_eq!(body(&replies[3])["items"].as_array().unwrap().len(), 2);
 }
+
+// --- Topic creation from a Claude-served general (#1255) ---
+
+impl Fixture {
+    /// A permanent topic workspace root and owner-selected worker profiles
+    /// for Claude and Antigravity (agy), as a host with several harnesses has.
+    fn with_creation_harnesses(mut self) -> Self {
+        let root = self.state.parent().unwrap().to_owned();
+        let topics = root.join("topics");
+        let claude_cwd = root.join("claude-cwd");
+        let agy_cwd = root.join("agy-cwd");
+        for dir in [&topics, &claude_cwd, &agy_cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude_profile = root.join("claude-profile.json");
+        std::fs::write(
+            &claude_profile,
+            json!({"subscriptionEmail":"seat@example.invalid","cwd":claude_cwd}).to_string(),
+        )
+        .unwrap();
+        let agy_profile = root.join("agy-profile.json");
+        std::fs::write(
+            &agy_profile,
+            json!({"adapter":"agy","model":"fixture-model","effort":"high","cwd":agy_cwd,
+                "topicWorkspaceRoot":topics})
+            .to_string(),
+        )
+        .unwrap();
+        let interaction = self.config.interaction.as_mut().unwrap();
+        interaction.topic_workspace_root = Some(topics);
+        let claude = interaction.claude_foreground.as_mut().unwrap();
+        let mut command = claude.worker_command.clone();
+        command.splice(
+            3..3,
+            ["--profile".into(), claude_profile.display().to_string()],
+        );
+        claude.worker_command = command;
+        let mut agy = claude.clone();
+        agy.agy_cli = true;
+        agy.worker_command = vec![
+            "/usr/bin/python3".into(),
+            self.state
+                .parent()
+                .unwrap()
+                .join("worker.py")
+                .display()
+                .to_string(),
+            self.state.display().to_string(),
+            "--profile".into(),
+            agy_profile.display().to_string(),
+        ];
+        interaction.antigravity_foreground = Some(agy);
+        interaction.validate().unwrap();
+        self
+    }
+}
+
+/// One human original in the Claude general asks for an empty topic of the
+/// selected harness; the general's Claude turn calls `create` for it.
+async fn create_from_claude_general(
+    fixture: &Fixture,
+    app: &App,
+    name: &str,
+    profile: Value,
+) -> Value {
+    let before = fixture.replies().len();
+    fixture.script(json!([
+        ["inputs", {}],
+        ["create", {"input_ref":"$INPUT","name":name,
+            "reason":"The paired human explicitly asked for a separate topic.",
+            "context_selectors":[],"empty_profile":profile}]
+    ]));
+    let id = human_original(
+        app,
+        fixture.entry,
+        &format!("Open a new topic named {name}"),
+    )
+    .await;
+    reply(app, &id).await;
+    let replies = fixture.replies();
+    let create = reply_named(&replies[before..], "create");
+    assert_eq!(create.len(), 1, "{replies:#?}");
+    let mut outcome = body(create[0]);
+    if outcome.is_null() {
+        outcome = json!({"error": create[0]["text"]});
+    }
+    outcome["success"] = create[0]["success"].clone();
+    outcome
+}
+
+/// The created topic's session runs in its own claimed folder under the root.
+fn assert_own_folder(app: &App, fixture: &Fixture, outcome: &Value) {
+    let topic: i64 = outcome["selector"].as_str().unwrap()[1..].parse().unwrap();
+    let key = SessionKey::new(HUMAN, Some(topic));
+    let session = app.shared.store.get_session(key).unwrap().unwrap();
+    let root = fixture
+        .config
+        .interaction
+        .as_ref()
+        .unwrap()
+        .topic_workspace_root
+        .clone();
+    assert_eq!(session.cwd.parent(), root.as_deref(), "{outcome:#}");
+    assert_eq!(
+        app.shared.store.topic_folder(key, HUMAN).unwrap().as_ref(),
+        Some(&session.cwd)
+    );
+    assert!(session.cwd.join(".daimon-topic").is_file());
+}
+
+/// From a Claude-served general, `create` opens empty topics of Codex,
+/// Claude and Antigravity, each in its own folder (#1255, #1441). The
+/// capabilities name exactly the selectable harnesses, and a harness this
+/// host does not configure is refused clearly before any intent.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_creates_topics_of_every_configured_harness() {
+    let fixture = Fixture::new(false, false).with_creation_harnesses();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!([["capabilities", {}]]));
+    let id = human_original(&app, fixture.entry, "What can you create?").await;
+    reply(&app, &id).await;
+    let capabilities = body(reply_named(&fixture.replies(), "capabilities")[0]);
+    let create = &capabilities["operations"]["create"];
+    assert_eq!(
+        create["empty_profile_harnesses"],
+        json!([{"harness":"codex"},{"harness":"claude"},
+            {"harness":"antigravity","model":"fixture-model","effort":"high"}]),
+        "{create:#}"
+    );
+    let harnesses = &create["input_schema"]["properties"]["empty_profile"]["properties"]["harness"];
+    for name in [
+        "codex",
+        "claude",
+        "antigravity",
+        "goose",
+        "muse",
+        "qwen",
+        "minimax",
+    ] {
+        assert!(harnesses["enum"].as_array().unwrap().contains(&json!(name)));
+    }
+
+    let agy = create_from_claude_general(
+        &fixture,
+        &app,
+        "Neon",
+        json!({"harness":"antigravity","model":"fixture-model","effort":"high"}),
+    )
+    .await;
+    assert_eq!(agy["kind"], "created_empty_destination", "{agy:#}");
+    assert_eq!(agy["binding"]["harness"], "antigravity", "{agy:#}");
+    assert_own_folder(&app, &fixture, &agy);
+
+    let claude =
+        create_from_claude_general(&fixture, &app, "Empty Claude", json!({"harness":"claude"}))
+            .await;
+    assert_eq!(claude["kind"], "created_empty_destination", "{claude:#}");
+    assert_eq!(claude["binding"]["harness"], "claude", "{claude:#}");
+    assert_own_folder(&app, &fixture, &claude);
+
+    let codex =
+        create_from_claude_general(&fixture, &app, "Empty Codex", json!({"harness":"codex"})).await;
+    assert_eq!(codex["kind"], "created_empty_destination", "{codex:#}");
+    assert_eq!(codex["binding"]["harness"], "codex", "{codex:#}");
+    assert_own_folder(&app, &fixture, &codex);
+
+    let qwen = create_from_claude_general(&fixture, &app, "Qwen", json!({"harness":"qwen"})).await;
+    assert_eq!(qwen["kind"], "creation_rejected", "{qwen:#}");
+    assert_eq!(
+        qwen["code"], "empty_profile_harness_unconfigured",
+        "{qwen:#}"
+    );
+    assert_eq!(qwen["stage"], "before_intent", "{qwen:#}");
+}

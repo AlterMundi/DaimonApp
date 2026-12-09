@@ -63,7 +63,7 @@ async function run(path) {
     await observeMatrixBody(profile.matrixStatusCommand, profile.body, signal);
     await requireSelectedAccount(profile, env, signal);
     return runMiniMaxTurn({
-      binary: profile.binary, cwd: profile.cwd, env, ...native,
+      binary: profile.binary, cwd: input.workspace, env, ...native,
       nativeSessionId: input.resume ?? undefined, text: input.text,
       guidanceFile: profile.bodyGuidanceFile,
     });
