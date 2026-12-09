@@ -261,6 +261,9 @@ pub(super) fn tool_call(
     tokio::spawn(async move {
         // A forwarded session_goal for a Claude target, announced once admitted.
         let mut goal_note: Option<super::session_goal::Note> = None;
+        // A session_goal call fails before any goal effect until its plan runs.
+        let goal_call = request.arguments["operation"] == super::session_goal::OPERATION;
+        let mut goal_effect_started = false;
         let goal_app = app.clone();
         let mut result:Result<Value>=async {
             let cfg=super::routing::profile(&app.shared)?;
@@ -390,6 +393,7 @@ pub(super) fn tool_call(
             // Claude target continues through the goal operation below.
             if args.operation==super::session_goal::OPERATION {
                 let parent=active_inputs()?.into_iter().next().map(|i| i.id);
+                goal_effect_started = true;
                 match super::session_goal::plan(&app,&cfg,key,human,&request.native_turn,parent,args.arguments.clone()).await? {
                     super::session_goal::Plan::Done(value) => return Ok(value),
                     super::session_goal::Plan::Claude(goal,note) => {
@@ -430,7 +434,13 @@ pub(super) fn tool_call(
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"The Claude-served general conversation has no Gateway-controlled native goal yet. Nothing was sent; goal_inspect reads its state."}));
                 }
-                match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
+                let engine=super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine);
+                // A Claude goal planned by session_goal reaches only a Claude target.
+                if goal_note.as_ref().is_some_and(|note| note.harness()=="claude") && !matches!(engine,Some(crate::interaction::ForegroundEngine::Claude)) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"The topic's harness changed since the goal was planned; nothing was sent."}));
+                }
+                match engine {
                     None => return super::goals::session_control(&app, target, human, &goal.action, condition).await,
                     Some(crate::interaction::ForegroundEngine::Claude) => {}
                     Some(_) => return super::goals::gateway_control(&app, &cfg, target, human, &goal.parent_instruction, &goal.action, condition).await,
@@ -787,7 +797,11 @@ pub(super) fn tool_call(
                 "kind":"session_dependency_limit","admitted":false,"limit":crate::store::MAX_LOCAL_SESSION_DEPENDENCIES,
                 "detail":"This original reached its local dependency limit. Retained results and exact existing requests remain readable."
             }).to_string()),
-            Err(e)=>crate::execution::ToolReply::new(false,json!({"kind":"local_session_operation_refused","detail":super::dialogue::controller_cause(&e).unwrap_or_else(||super::dialogue::redacted_line(&e.to_string())),"replayed":false}).to_string())
+            Err(e)=>{
+                let mut refused=json!({"kind":"local_session_operation_refused","detail":super::dialogue::controller_cause(&e).unwrap_or_else(||super::dialogue::redacted_line(&e.to_string())),"replayed":false});
+                if goal_call && !goal_effect_started { refused["goal_effect_started"]=json!(false); }
+                crate::execution::ToolReply::new(false,refused.to_string())
+            }
         };
         let _ = send.send(value);
     });

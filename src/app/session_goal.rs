@@ -24,6 +24,10 @@ struct Args {
     request_id: Option<String>,
     #[serde(default)]
     report_to_topic: bool,
+    /// The harness a prepared goal control was checked against; a topic that
+    /// moved to another harness since then is refused before any effect.
+    #[serde(default)]
+    expected_harness: Option<String>,
 }
 
 pub(super) fn capability() -> Value {
@@ -206,6 +210,13 @@ async fn announce(app: &App, note: &Note) -> Value {
     record
 }
 
+impl Note {
+    /// The harness this forwarded goal was planned for.
+    pub(super) fn harness(&self) -> &'static str {
+        self.harness
+    }
+}
+
 /// A forwarded Claude goal is announced once, when it is newly admitted.
 pub(super) async fn settle(app: &App, note: Note, response: &Value) -> Option<Value> {
     if response["kind"] == "local_session_request" && response["new_admission"] == true {
@@ -352,6 +363,16 @@ pub(super) async fn plan(
     } else {
         super::routing::portable_topic(&app.shared, target).map(|(engine, _)| engine)
     };
+    let harness = engine.map_or("codex", |engine| engine.name());
+    if args
+        .expected_harness
+        .as_deref()
+        .is_some_and(|expected| expected != harness)
+    {
+        return Ok(Plan::Done(rejected(
+            "The topic's harness changed since the goal control was prepared; nothing was sent.",
+        )));
+    }
     let note = |harness| Note {
         target,
         source: key,
