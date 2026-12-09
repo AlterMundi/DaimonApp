@@ -532,8 +532,10 @@ class Guard(unittest.TestCase):
     def test_the_seat_proxy_route_carries_its_placeholder_credentials(self):
         proxy = {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock", "ANTHROPIC_BASE_URL": "http://localhost",
                  "CLAUDE_CODE_OAUTH_TOKEN": hook.SEAT_PROXY_PLACEHOLDER, "CLAUDE_CODE_SUBSCRIPTION_TYPE": "max"}
+        # CI runners have no claude binary: the caller's route needs one that exists.
         with mock.patch.dict(os.environ, proxy), mock.patch.object(hook, "other_seat",
-                                                                   side_effect=ValueError("no pool")):
+                                                                   side_effect=ValueError("no pool")), \
+                mock.patch.object(hook.shutil, "which", return_value=sys.executable):
             seat = hook.decider_seat(str(self.state))
         self.assertEqual(seat["slot"], "caller")
         self.assertEqual(seat["env"], proxy)
