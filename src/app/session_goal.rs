@@ -135,6 +135,17 @@ pub(super) fn record_human(shared: &AppShared, target: SessionKey, action: &str)
     }
 }
 
+/// Retain that the repetition guard cleared this topic's goal.
+pub(super) fn record_guard(shared: &AppShared, target: SessionKey) {
+    let value = json!({"by":"guard","action":"clear","at":chrono::Utc::now().to_rfc3339()});
+    if let Err(error) = shared
+        .store
+        .save_bot_state(&attribution_key(target), &value.to_string())
+    {
+        tracing::warn!(%error, "Goal attribution not retained");
+    }
+}
+
 fn record_session(shared: &AppShared, note: &Note) -> Value {
     let value = json!({"by":"session","actor":daimon_name(shared),
         "source_topic":note.source,"source_label":topic_label(shared, note.source),
@@ -173,6 +184,9 @@ pub(super) fn status_line(shared: &AppShared, target: SessionKey) -> Option<Stri
         .unwrap_or_default();
     if value["by"] == "human" {
         return Some(format!("Goal last {action} by you{when}"));
+    }
+    if value["by"] == "guard" {
+        return Some(format!("Goal last {action} by the repetition guard{when}"));
     }
     let mut text = format!(
         "Goal last {action} by {}",

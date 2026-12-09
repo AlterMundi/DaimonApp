@@ -1199,6 +1199,27 @@ pub(super) fn continue_gateway_goal(
     if outcome["phase"] != "completed" {
         return;
     }
+    // Every completed routed reply is observed by the repetition guard, after
+    // delivery and off this path, except the deploy canary's synthetic probe.
+    // A trip clears this topic's Gateway goal from the recovery loop.
+    if let Some(text) = outcome["text"].as_str() {
+        let (shared, key, human, id, text) = (
+            app.shared.clone(),
+            input.target,
+            input.human_id,
+            input.id.clone(),
+            text.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            if !shared
+                .store
+                .instruction_is_deploy_canary(&id)
+                .unwrap_or(false)
+            {
+                super::repetition_guard::observe(&shared, key, human, &format!("turn:{id}"), &text);
+            }
+        });
+    }
     let Ok(cfg) = super::routing::profile(&app.shared) else {
         return;
     };

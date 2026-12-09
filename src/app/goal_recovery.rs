@@ -100,6 +100,8 @@ pub(super) async fn run(app: App) {
                 "Shared goal recovery observation remains pending; no uncertain work replayed"
             );
         }
+        // Topics that keep repeating the same reply: stop their loops once.
+        super::repetition_guard::run_pending(&app).await;
         if let Some(human) = session_holds {
             // Repeatedly failing topics raise one incident and tell the human once.
             let alerts = settings.alerts.as_ref();
