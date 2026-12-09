@@ -3100,7 +3100,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt", "--workspace-settle"}:
             raise ValueError("Select an owner console profile")
         if sys.argv[1] in {"--terminal-receipt", "--correction-receipt"}:
             profile, _ = load_profile(sys.argv[2])

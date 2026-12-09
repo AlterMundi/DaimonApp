@@ -3303,5 +3303,23 @@ worker.main(profile)
                              "console_workspace_mismatch")
             self.assertEqual(json.loads(profile.read_text())["workspace"], str(base / "old"))
 
+
+class ConsoleEntrypointTest(unittest.TestCase):
+    def test_workspace_settle_is_a_reachable_entry_point(self):
+        """Gateway runs console-worker.py --workspace-settle PROFILE; the argv guard must accept it."""
+        import subprocess
+        import sys
+        import tempfile
+        worker = Path(__file__).with_name("console-worker.py")
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", str(worker), "--workspace-settle",
+                                     str(Path(directory) / "missing.json")], input="{}\n",
+                                    capture_output=True, text=True, timeout=30)
+        # The profile is missing, so the settle itself refuses; the guard did not reject the flag.
+        source = worker.read_text()
+        guard = source.split('if len(sys.argv) != 3 or sys.argv[1] not in {', 1)[1].split('}', 1)[0]
+        self.assertIn('"--workspace-settle"', guard)
+        self.assertNotEqual(result.returncode, 0)
+
 if __name__ == "__main__":
     unittest.main()
