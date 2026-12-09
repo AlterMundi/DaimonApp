@@ -2226,6 +2226,9 @@ class ConsoleQuota(unittest.TestCase):
         wrapped = ("● Usage limit reached · continuing automatically at 4am\n  · esc to cancel\n"
                    "● Automatic continue cancelled\n")
         self.assertFalse(console.live_working(f"{wrapped}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"))
+        # A tool still running in the last notice block is live; a finished one is not.
+        self.assertTrue(console.live_working(f"{history}● Bash(sleep 600)\n  ⎿  Running…\n{rule}\n❯ \n{rule}\n  x\n"))
+        self.assertFalse(console.live_working(f"● Bash(sleep 600)\n  ⎿  Running…\n{history}{rule}\n❯ \n{rule}\n  x\n"))
 
     def test_console_working_and_siblings_read_only_the_live_region(self):
         # Refactor, 2026-12-09 02:04-02:39Z: a scrollback "esc to cancel" made an
@@ -2467,7 +2470,8 @@ class ConsolePoolFailover(unittest.TestCase):
                        "binary": "/fixture/claude", "slot": "ai002"}
         self.native = str(uuid4())
         self.events = []
-        self.console = SimpleNamespace(working=lambda: False, screen=lambda: "",
+        self.idle = "────────────────\n❯ \n────────────────\n  ⏵⏵ bypass permissions on\n"
+        self.console = SimpleNamespace(working=lambda: False, screen=lambda: self.idle,
                                        stop=lambda: self.events.append("stop"),
                                        owned_server=lambda: True, running_session=lambda: self.native)
 
@@ -2526,7 +2530,7 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
 
     def test_quota_history_does_not_prevent_handoff_after_countdown_is_cancelled(self):
-        self.console.working = lambda: True
+        self.console.working = lambda: self.module.live_working(self.console.screen())
         screen = ("● Usage limit reached · continuing automatically · esc to cancel\n"
                   "────────────────\n❯\n────────────────\n"
                   "⚠ Usage limit reached · limit resets 2:50am")
@@ -2547,6 +2551,35 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.screen = lambda: screen.replace("❯", "❯ draft") + countdown
         self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
         self.assertEqual(self.events, [])
+
+    def test_transfer_never_stops_a_console_still_in_use(self):
+        # Review of #1470: every move reason checks console_in_use before stop().
+        console = self.module
+        self.console.working = lambda: console.live_working(self.console.screen())
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        rule = "────────────────"
+        busy = {
+            "draft": f"{rule}\n❯\u00a0half typed draft\n{rule}\n  ⏵⏵ bypass\n",
+            "background": f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass · 2 background tasks\n",
+            "tool": f"● Bash(sleep 600)\n  ⎿  Running…\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n",
+        }
+        early = {"reason": "claude_pool_headroom_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "headroom"}}
+        for name, screen in busy.items():
+            self.console.screen = lambda screen=screen: screen
+            member, _, moved = self.select(prior)
+            self.assertIn(member.get("reason"), ("console_not_idle", "console_writer_busy"), name)
+            self.assertFalse(moved, name)
+            member, _, moved = self.select(prior, select=lambda *_, **__: early)
+            self.assertEqual((member, moved), (self.origin, False), name)
+            self.assertEqual(self.events, [], name)
+        self.console.screen = lambda: self.idle
+        with patch.object(self.module, "active_subagents", return_value=2):
+            member, _, moved = self.select(prior)
+        self.assertEqual((member.get("reason"), moved), ("console_subagents_active", False))
+        self.assertEqual(self.events, [])
+        self.assertTrue(self.select(prior)[2])
+        self.assertEqual(self.events[0], "stop")
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}

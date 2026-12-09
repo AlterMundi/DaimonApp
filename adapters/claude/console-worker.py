@@ -43,6 +43,10 @@ WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
 # Claude's active spinner: a glyph, a verb and an ellipsis ("✻ Thinking…").
 # A finished turn reads "✻ Worked for 3m", without the ellipsis.
 SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
+# A tool call still in progress under its notice ("⎿  Running…").
+RUNNING_TOOL = re.compile(r"⎿\s+running…")
+# Footer counts of work that outlives a turn ("2 background tasks", "1 shell").
+BACKGROUND_WORK = re.compile(r"\b\d+\s+(?:background\s+)?(?:tasks?|shells?|agents?)\b")
 STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 # The refusal names a clock time, and a weekly reset more than a day away
@@ -1537,8 +1541,9 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
-def live_region(screen):
-    """The lines above the composer that are live, or None without a composer.
+def live_split(screen):
+    """(live lines, lines of the last notice block) above the composer, or
+    None without a composer.
 
     Conversation history keeps old notices such as "Usage limit reached ·
     continuing automatically at … · esc to cancel" after the countdown was
@@ -1550,30 +1555,42 @@ def live_region(screen):
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
         return None
-    live, notice = [], False
+    live, block, notice = [], [], False
     for line in sections[-3].splitlines():
         if not line.strip():
             continue
         if not line[0].isspace():
             notice = line.startswith("●")
             if notice:
-                live = []  # Everything above a notice is history.
-        if not notice:
-            live.append(line.strip())
-    return live
+                live, block = [], []  # Everything above a notice is history.
+        (block if notice else live).append(line.strip())
+    return live, block
+
+
+def live_region(screen):
+    split = live_split(screen)
+    return None if split is None else split[0]
 
 
 def live_working(screen):
     """Whether the console is working now, read only from its live region
     and the footer below the composer. A spinner line ("✻ Thinking…") counts
-    even when its "esc to interrupt" hint is cut off."""
-    live = live_region(screen)
-    if live is None:
+    even when its "esc to interrupt" hint is cut off, and so does a tool call
+    still running in the last notice block ("● Bash(…)" / "⎿  Running…")."""
+    split = live_split(screen)
+    if split is None:
         return any(marker in screen.lower() for marker in WORKING_MARKERS)
-    if any(SPINNER_LINE.match(line) for line in live):
+    live, block = split
+    if any(SPINNER_LINE.match(line) for line in live) or any(RUNNING_TOOL.match(line) for line in block):
         return True
     footer = re.split(r"(?m)^─{16,}\s*$", screen.lower())[-1]
     return any(marker in part for part in live + [footer] for marker in WORKING_MARKERS)
+
+
+def background_work(screen):
+    """The footer reports background shells, tasks or agents still running."""
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None
 
 
 def idle_quota_footer(screen):
@@ -1581,9 +1598,11 @@ def idle_quota_footer(screen):
     if len(sections) < 3:
         return ""
     composer, footer = sections[-2:]
+    live = live_region(screen) or []
     if (not re.fullmatch(r"\s*❯\s*", composer)
             or "usage limit reached · limit resets" not in footer
-            or "esc to interrupt" in screen.lower()):
+            or "esc to interrupt" in footer
+            or any(SPINNER_LINE.match(line) or "esc to interrupt" in line for line in live)):
         return ""
     return footer
 
@@ -2073,11 +2092,16 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, "console_writer_busy")
             return kept({"reason": "console_writer_busy"}, "console_writer_busy")
+        # Whatever the reason for the move, never stop a console someone or
+        # something still uses: a typed draft, a running tool, background
+        # work, an attached client or active subagents.
+        busy = console_in_use(console, profile, native, profile["workspace"])
+        if busy:
+            if member["handoff"].get("reason") == "headroom":
+                return kept(origin, busy)
+            return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
-            # Count again right before the writer stops: an early move never cuts a working subagent.
             agents = active_subagents(profile, native)
-            if agents:
-                return kept(origin, "console_subagents_active")
         console.stop()
         if transfer is not None:
             account_pool.transfer_step(pool, transfer, "writer_retired")
@@ -2379,7 +2403,8 @@ def console_in_use(console, profile, native, source):
     attached client or recently active subagents all mean someone or
     something still uses it."""
     screen = console.screen()
-    if console.working() or blocking_dialog(screen) or not empty_composer(screen):
+    if (console.working() or blocking_dialog(screen) or not empty_composer(screen)
+            or background_work(screen)):
         return "console_not_idle"
     tmux = getattr(console, "tmux", None)
     if tmux is not None and tmux("list-clients", check=False, capture=True).stdout.strip():
