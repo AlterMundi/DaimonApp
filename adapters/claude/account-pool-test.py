@@ -672,6 +672,30 @@ class BrokerTest(unittest.TestCase):
             self.assertEqual(pooler.prepare_slot(str(path), "ai010")["profile"], "synced")
             self.assertTrue((Path(directory) / "ai010" / "config" / "settings.json").is_file())
 
+    def test_sync_profile_carries_the_profile_hooks_to_every_slot(self):
+        # The loop guard's tool hooks live in the seat user settings, which
+        # Claude Code reloads while it runs; the canonical profile carries them,
+        # so a sync installs them everywhere and never drops them.
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            path = Path(directory) / "pool.json"
+            private_write(path, json.dumps(slots.pool).encode())
+            first, second = (Path(a["configurationDirectory"]) for a in slots.pool["accounts"])
+            hook = {"hooks": [{"type": "command", "timeout": 30,
+                               "command": "/usr/bin/python3 -B /opt/loop-guard/console-hook.py --dispatch /run/c"}]}
+            hooks = {"PostToolUse": [hook], "PostToolUseFailure": [hook]}
+            private_write(first / "settings.json", json.dumps({"enabledPlugins": {}, "hooks": hooks}).encode())
+            private_write(second / "settings.json", json.dumps({"enabledPlugins": {}}).encode())
+            result = pooler.sync_profile(str(path), seed=str(first))
+            self.assertTrue(all(s["drift"] == [] for s in result["slots"]))
+            for config in (first, second):
+                self.assertEqual(json.loads((config / "settings.json").read_text())["hooks"], hooks)
+            # A later sync keeps them; a slot that lost them gets them back.
+            private_write(second / "settings.json", json.dumps({"enabledPlugins": {}}).encode())
+            again = pooler.sync_profile(str(path))
+            self.assertIn("settings.json", again["slots"][1]["changed"])
+            self.assertEqual(json.loads((second / "settings.json").read_text())["hooks"], hooks)
+
     def test_pool_file_accepts_deployed_continuations_and_rejects_bad_slots(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)

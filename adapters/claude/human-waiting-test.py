@@ -58,6 +58,13 @@ class Guard(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""})
         self.env.start()
         self.addCleanup(self.env.stop)
+        # A decider call that fails (the fail-closed path); tests that judge override it.
+
+        def down(evidence, state_dir):
+            raise ValueError("decider down")
+        self.down = mock.patch.object(hook, "ask_decider", down)
+        self.down.start()
+        self.addCleanup(self.down.stop)
         self.tmp = TemporaryDirectory(prefix="human-waiting-")
         self.root = Path(self.tmp.name)
         self.state = self.root / "444"
@@ -76,6 +83,7 @@ class Guard(unittest.TestCase):
         # The installed Stop hook is console-hook.py, which runs the guard's Stop side.
         console_hook = load("console_hook", "console-hook.py")
         console_hook.DEFAULT_MARKER_ROOT = self.root
+        console_hook.guard = lambda: hook  # the test's module, so a patched decider applies
         out = io.StringIO()
         event = {"hook_event_name": "Stop", "transcript_path": str(self.transcript)}
         # legacy: settings written before the guard pass only the event log.
@@ -347,7 +355,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(answers[2]["decision"], "block")
         self.assertIn("Stop retrying", answers[2]["reason"])
         self.assertEqual(answers[5]["continue"], False)
-        self.assertIn("same tool result came back 6 times", answers[5]["stopReason"])
+        self.assertIn("same failure came back 6 times in a row", answers[5]["stopReason"])
         # The event log keeps Stop and UserPromptSubmit only.
         names = {json.loads(line)["hook_event_name"]
                  for line in (self.state / "events.jsonl").read_text().splitlines()}
@@ -408,6 +416,57 @@ class Guard(unittest.TestCase):
         self.assertNotIn("repetition_guard",
                          json.loads((self.state / "events.jsonl").read_text().splitlines()[-1]))
 
+    def test_repeats_count_in_a_row_and_successes_only_hint(self):
+        self.prompt()
+        refusal = {"isError": True, "content": [{"type": "text", "text": mcp.NO_TURN}]}
+        other = {"isError": True, "content": [{"type": "text", "text": "A different failure, long enough to count."}]}
+        # Interleaved with a different failure: the run starts over each time.
+        for _ in range(4):
+            self.assertIsNone(self.tool("mcp__gateway__interaction_controller", refusal))
+            self.assertIsNone(self.tool("mcp__gateway__interaction_controller", other))
+        # Reads and waits in between leave a run as it is.
+        self.prompt()
+        answers = []
+        for _ in range(6):
+            answers.append(self.tool("mcp__gateway__interaction_controller", refusal))
+            self.assertIsNone(self.tool("Read", "<error>same text in a file</error> and more file content here"))
+        self.assertEqual(answers[-1]["continue"], False)
+        # Polling an unchanged status: one hint at 3, never a stop.
+        self.prompt()
+        status = {"stdout": '{"status": "in_progress", "conclusion": null, "name": "ci"}', "stderr": ""}
+        polled = [self.tool("Bash", status) for _ in range(10)]
+        self.assertEqual([answer is not None for answer in polled], [False, False, True] + [False] * 7)
+        self.assertEqual(polled[2]["decision"], "block")
+        self.assertIn("wait longer between checks", polled[2]["reason"])
+
+    def test_read_and_grep_content_with_error_tags_never_counts(self):
+        self.prompt()
+        for name in ("Read", "Grep", "Edit"):
+            for number in range(7):
+                self.assertIsNone(self.tool(name, {"filePath": f"t{number}.py", "originalFile":
+                                                   "x = '<error>controller refused: no Gateway turn</error>'"}))
+
+    def test_subagent_tool_calls_are_left_to_their_turn(self):
+        self.prompt()
+        console_hook = load("console_hook", "console-hook.py")
+        refusal = {"isError": True, "content": [{"type": "text", "text": mcp.NO_TURN}]}
+        for _ in range(8):
+            out = io.StringIO()
+            console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(
+                {"hook_event_name": "PostToolUse", "session_id": "s1", "agent_id": "a1", "tool_name": "mcp__x",
+                 "tool_input": {}, "tool_response": refusal})), stdout=out)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_no_usable_seat_lets_the_goal_continue_until_the_cap(self):
+        def none(evidence, state_dir):
+            raise hook.Unavailable("no usable seat")
+        with mock.patch.object(hook, "ask_decider", none):
+            self.looping_goal(3)
+            self.assertIsNone(self.stop_direct())
+            self.looping_goal(12)
+            self.assertEqual(self.stop_direct()["verdict"], "hard_cap")
+        self.assertIn('"verdict": "unavailable"', (self.state / "human-waiting-decisions.jsonl").read_text())
+
     def test_a_repl_eval_error_repeated_is_seen_through_poll(self):
         self.prompt()
         answers = []
@@ -430,14 +489,70 @@ class Guard(unittest.TestCase):
         self.assertEqual(len(calls), 2)  # at 40 and 80 calls
         self.assertEqual(calls[0]["tool_calls_without_human"], 40)
 
-    def test_a_long_turn_judged_a_loop_or_undecidable_is_stopped(self):
-        for verdict in ("loop", ValueError("no seat")):
-            patch, _ = self.decided([verdict])
-            self.prompt()
-            with patch:
-                answers = [self.tool("Bash", f"Varied output number {n} from a different command") for n in range(40)]
-            self.assertEqual(answers[-1]["continue"], False)
-            self.assertIn("after 40 tool calls", answers[-1]["stopReason"])
+    def long_turn(self, verdict):
+        patch, calls = self.decided([verdict])
+        self.prompt()
+        with patch:
+            answers = [self.tool("Bash", f"Varied output number {n} from a different command") for n in range(40)]
+        return answers[-1], calls
+
+    def test_a_human_started_turn_stops_only_on_an_explicit_loop_verdict(self):
+        # Typed straight into the console (no Gateway turn) or a human-driven Gateway turn.
+        for human_mark in (False, True):
+            if human_mark:
+                (self.state / "turn-active").write_text("input-1")
+                (self.state / "turn-human").write_text("input-1")
+            answer, _ = self.long_turn("loop")
+            self.assertEqual(answer["continue"], False)
+            self.assertIn("after 40 tool calls", answer["stopReason"])
+            for failure in (ValueError("no seat"), subprocess.TimeoutExpired("claude", 15)):
+                answer, calls = self.long_turn(failure)
+                self.assertIsNone(answer)  # fail-open: everyday long work is never cut
+                self.assertEqual(len(calls), 1)
+        log = (self.state / "human-waiting-decisions.jsonl").read_text()
+        self.assertIn('"verdict": "error"', log)
+        self.assertIn('"human": true', log)
+
+    def test_spooled_stops_raise_one_incident_per_session_and_resolve_on_resume(self):
+        drain = load("loop_guard_alerts", "loop-guard-alerts.py")
+        config = {"producer_id": "p", "receiving_scope": "s", "resource_ref": "r"}
+        sent = []
+        publish = lambda cfg, value: sent.append(value)  # noqa: E731
+        hook.reset_tool_guard(str(self.state), "s1", now=1000)
+        for at in (1100, 1200):
+            with mock.patch.object(hook.time, "time", return_value=at):
+                hook.spool_alert(str(self.state), "s1", "tool_loop_stop", "same refusal 6 times")
+        hook.spool_alert(str(self.state), "s1", "goal_yield", "not a loop")  # not alerted
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1300), 1)
+        self.assertEqual(sent[0]["processing_state"], "open")
+        self.assertEqual(sent[0]["problem_code"], "worker_stalled")
+        self.assertLessEqual(len(sent[0]["summary"]), 280)
+        # Nothing new, not resumed: nothing published.
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1400), 0)
+        # A failing publish leaves the state for the next run.
+        hook.reset_tool_guard(str(self.state), "s1", now=1500)  # the human's next prompt
+
+        def broken(cfg, value):
+            raise OSError("down")
+        with self.assertRaises(OSError):
+            drain.drain_console(self.state, config, broken, now=1600)
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1700), 1)
+        self.assertEqual(sent[-1]["processing_state"], "resolved")
+        self.assertEqual(sent[-1]["incident_id"], sent[0]["incident_id"])
+        self.assertEqual(sent[-1]["revision"], 2)
+        sys.path.insert(0, str(HERE.parents[1]))
+        from dashboard.alerts_contract import validate
+        for value in sent:
+            validate(value, "IncidentInput")
+
+    def test_a_heartbeat_or_goal_round_is_fail_closed(self):
+        # A Gateway turn without the human mark (heartbeat, goal round).
+        (self.state / "turn-active").write_text("heartbeat-1")
+        answer, _ = self.long_turn(ValueError("no seat"))
+        self.assertEqual(answer["continue"], False)
+        spooled = [json.loads(line) for line in (self.state / "loop-guard-alerts.jsonl").read_text().splitlines()]
+        self.assertEqual([row["decision"] for row in spooled], ["tool_loop_stop"])
+        self.assertEqual(spooled[0]["session"], "s1")
 
     def test_seat_settings_dispatch_reaches_a_console_started_without_tool_hooks(self):
         console_hook = load("console_hook", "console-hook.py")

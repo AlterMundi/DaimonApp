@@ -340,37 +340,51 @@ def pool_path(state_dir):
     raise ValueError("console has no subscription pool")
 
 
+class Unavailable(Exception):
+    """No usable seat for the decider (a configuration fact, not a failed call)."""
+
+
+PROXY_ENV = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL")
+
+
 def decider_seat(state_dir):
-    """A pool seat other than the caller's (its CLAUDE_CONFIG_DIR); the caller's
-    own seat only when the console has no pool or the pool has no other seat."""
+    """A pool seat other than the caller's (its CLAUDE_CONFIG_DIR). Without a
+    pool (a seat-proxied or unpooled console) the caller's own route: its
+    CLAUDE_CONFIG_DIR and seat-proxy environment. Unavailable when neither."""
     try:
         return other_seat(state_dir)
-    except Exception:  # noqa: BLE001 - fall back to the caller's own seat
+    except Exception:  # noqa: BLE001 - fall back to the caller's own route
         own = os.environ.get("CLAUDE_CONFIG_DIR")
+        proxy = {key: os.environ[key] for key in PROXY_ENV if os.environ.get(key)}
         binary = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
-        if not own or not Path(binary).exists():
-            raise
-        return {"configurationDirectory": own, "binary": binary, "slot": "caller"}
+        if not (own or proxy) or not Path(binary).exists():
+            raise Unavailable("no usable seat") from None
+        return {"configurationDirectory": own, "binary": binary, "slot": "caller", "env": proxy}
 
 
 def other_seat(state_dir):
     pooler = _sibling("claude_account_pool", "account-pool.py")
     pool = pooler.named(pooler.load_pool(pool_path(state_dir)))
     caller = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or "")
-    exclude = [a["slot"] for a in pool["accounts"]
-               if os.path.realpath(a.get("configurationDirectory") or "/") == caller]
-    selected = pooler.select_call(pool, exclude=exclude)
-    if "reason" in selected:
-        raise ValueError(selected["reason"])
-    return selected
+    skip = {a["email"] for a in pool["accounts"]
+            if os.path.realpath(a.get("configurationDirectory") or "/") == caller}
+    # Read the ranking without moving the pool cursor: new sessions land as before.
+    with pooler.Transaction(pool) as db:
+        candidates, _ = pooler.ranked(db, pool, int(time.time()), exclude=skip)
+    for account in candidates:
+        if account.get("configurationDirectory"):
+            return {"configurationDirectory": account["configurationDirectory"], "binary": pool["binary"],
+                    "slot": account["slot"]}
+    raise ValueError("no other seat")
 
 
 def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT):
     """(verdict, reason) from a Haiku call on another seat; raises on any failure."""
     seat = decider_seat(state_dir)
     with tempfile.TemporaryDirectory(prefix="loop-guard-") as home:
-        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CONFIG_DIR": seat["configurationDirectory"],
-               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+        env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+               **({"CLAUDE_CONFIG_DIR": seat["configurationDirectory"]} if seat["configurationDirectory"] else {}),
+               **seat.get("env", {})}
         argv = [seat["binary"], "-p", "--model", DECIDER_MODEL, "--output-format", "json",
                 "--json-schema", json.dumps(DECIDER_SCHEMA), "--tools", "", "--strict-mcp-config",
                 "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
@@ -395,11 +409,15 @@ def loop_check(goal, transcript, state_dir, count, decide=None):
         return None
     try:
         verdict, why, slot = (decide or ask_decider)(loop_evidence(goal, transcript), state_dir)
+    except Unavailable:
+        verdict, why, slot = "unavailable", "no usable seat", None
     except Exception as error:  # noqa: BLE001 - any failure pauses
         verdict, why, slot = "error", type(error).__name__, None
     entry = {"decision": "goal_loop_check", "continuations": count, "verdict": verdict, "why": why,
              "slot": slot}
-    if verdict == "progress":
+    # No usable seat is a configuration fact: the hard cap and the repetition
+    # checks still bound the goal. A failed call pauses (fail-closed).
+    if verdict in ("progress", "unavailable"):
         record(state_dir, entry)
         return None
     return {**entry, "decision": "goal_loop",
@@ -453,32 +471,34 @@ def _failed(event):
                 or (isinstance(response, dict) and (response.get("isError") is True or response.get("is_error") is True)))
 
 
-def fingerprints(event):
-    """(fingerprint, snippet) of the tool result worth counting as a repeat.
+REPL_TOOLS = {"REPL", "Poll"}
 
-    A failure (a refusal, an error) is keyed on the tool and its message, so
-    the same refusal counts whatever the arguments. A success is keyed on the
-    tool, its input and its output, so different commands never meet; an empty
-    output never counts. REPL eval errors seen through Poll count by message."""
+
+def fingerprints(event):
+    """[(fingerprint, snippet, failure)] of the tool result worth counting.
+
+    Every result is keyed on the tool, its input and its output, so different
+    commands never meet; an empty output never counts. Reads, searches and
+    waits are never counted, and only REPL and Poll output is scanned for the
+    <error> blocks of REPL evals (counted by message: a script retried with
+    new code that fails the same way)."""
     name = event.get("tool_name") or ""
     output = _output(event.get("tool_response"))
     found = []
-    for block in ERROR_BLOCK.findall(output):
-        normal = _normal(block)
-        if len(normal) >= FINGERPRINT_MIN:
-            found.append(("*", normal, block))
-    if _failed(event):
-        message = _text(event.get("error")) or output
+    if name in REPL_TOOLS:
+        for block in ERROR_BLOCK.findall(output):
+            normal = _normal(block)
+            if len(normal) >= FINGERPRINT_MIN:
+                found.append(("repl-error", normal, block, True))
+    elif name not in QUIET_TOOLS:
+        failed = _failed(event)
+        message = (_text(event.get("error")) or output) if failed else output
         normal = _normal(message)
         if len(normal) >= FINGERPRINT_MIN:
-            found.append((name, normal, message))
-    elif name not in QUIET_TOOLS:
-        normal = _normal(output)
-        if len(normal) >= FINGERPRINT_MIN:
             given = json.dumps(event.get("tool_input"), sort_keys=True, ensure_ascii=False, default=str)
-            found.append((f"{name}\0{given}", normal, output))
-    return [(hashlib.sha256(f"{key}\0{normal}".encode()).hexdigest()[:16], part.strip()[:200])
-            for key, normal, part in found]
+            found.append((f"{name}\0{given}", normal, message, failed))
+    return [(hashlib.sha256(f"{key}\0{normal}".encode()).hexdigest()[:16], part.strip()[:200], failed)
+            for key, normal, part, failed in found]
 
 
 def reset_tool_guard(state_dir, session, now=None):
@@ -495,10 +515,23 @@ def _write_json(path, value):
     os.replace(temp, path)
 
 
+def human_turn(state_dir, transcript):
+    """The running turn was started by a human message: a Gateway turn marked
+    human-driven, or a prompt typed straight into the console (no Gateway turn
+    open), and no automatic goal continuation since. Heartbeats and goal rounds
+    are Gateway turns without the human mark."""
+    if continuations_since_prompt(transcript) > 0:
+        return False
+    directory = Path(state_dir)
+    return (directory / "turn-human").exists() or not (directory / "turn-active").exists()
+
+
 def tool_decision(event, state, now=None, decide=None):
     """PostToolUse: feedback after REPEAT_FEEDBACK identical results, stop after
     REPEAT_STOP; every CHECK_CALLS calls or CHECK_SECONDS without a typed prompt
     the decider judges progress (fail-closed). None when nothing applies."""
+    if event.get("agent_id"):
+        return None  # a subagent's calls are bounded by the turn that started it
     now = time.time() if now is None else now
     path = Path(state["dir"]) / TOOL_GUARD
     with open(Path(state["dir"]) / (TOOL_GUARD + ".lock"), "a") as lock:
@@ -511,26 +544,37 @@ def tool_decision(event, state, now=None, decide=None):
             reset_tool_guard(state["dir"], event.get("session_id"), now)
             guard = json.loads(path.read_text())
         guard["calls"] += 1
-        worst = (0, "")
-        for print_, snippet in fingerprints(event):
+        worst = (0, "", False)
+        for print_, snippet, failed in fingerprints(event):
+            # Repeats count in a row: a different counted result starts over;
+            # uncounted results (reads, waits, empty output) leave the run as is.
             count = guard["fingerprints"].get(print_, 0) + 1
-            guard["fingerprints"][print_] = count
-            worst = max(worst, (count, snippet))
+            guard["fingerprints"] = {print_: count}
+            worst = max(worst, (count, snippet, failed))
         name = event.get("tool_name") or ""
         guard["results"] = (guard["results"] + [f"{name}: {_text(event.get('tool_response'))[:160]}"])[-16:]
         check = guard["calls"] >= guard["nextCalls"] or now >= guard["nextAt"]
         if check:
             guard["nextCalls"], guard["nextAt"] = guard["calls"] + CHECK_CALLS, now + CHECK_SECONDS
         _write_json(path, guard)
-    count, snippet = worst
+    count, snippet, failed = worst
+    if count >= REPEAT_FEEDBACK and not failed:
+        # The same successful result (polling an unchanged status): a hint, never a stop.
+        if count == REPEAT_FEEDBACK:
+            return {"decision": "tool_repeat_hint", "repeats": count, "calls": guard["calls"], "stop": False,
+                    "reason": f"{GUARD_PREFIX} The same result came back {count} times in a row: {snippet!r}. "
+                              "If you are waiting for something, wait longer between checks, or end the turn "
+                              "and say what you are waiting for."}
+        count = 0
     if count >= REPEAT_STOP:
         return {"decision": "tool_loop_stop", "repeats": count, "calls": guard["calls"],
-                "stop": True, "reason": f"{GUARD_PREFIX} Turn stopped by loop guard: the same tool result came back "
-                                        f"{count} times without human input: {snippet!r}. Send any message to continue."}
+                "stop": True, "reason": f"{GUARD_PREFIX} Turn stopped by loop guard: the same failure came back "
+                                        f"{count} times in a row without human input: {snippet!r}. Send any message to continue."}
     if count >= REPEAT_FEEDBACK:
         return {"decision": "tool_loop_feedback", "repeats": count, "calls": guard["calls"], "stop": False,
-                "reason": f"{GUARD_PREFIX} The same tool result came back {count} times: {snippet!r}. Stop "
-                          "retrying this step. End the turn now, stating plainly what is blocked and why."}
+                "reason": f"{GUARD_PREFIX} The same failure came back {count} times in a row: {snippet!r}. Stop "
+                          "retrying this step unchanged. Fix the cause, or end the turn stating plainly what is "
+                          "blocked and why."}
     if not check:
         return None
     evidence = loop_evidence(goal_state(event.get("transcript_path")) or {"condition": "(no native goal; "
@@ -540,10 +584,16 @@ def tool_decision(event, state, now=None, decide=None):
     evidence["minutes_without_human"] = int((now - guard["started"]) / 60)
     try:
         verdict, why, slot = (decide or ask_decider)(evidence, state["dir"])
-    except Exception as error:  # noqa: BLE001 - any failure stops the turn
+    except Unavailable:
+        verdict, why, slot = "unavailable", "no usable seat", None
+    except Exception as error:  # noqa: BLE001 - judged below
         verdict, why, slot = "error", type(error).__name__, None
-    entry = {"decision": "tool_loop_check", "calls": guard["calls"], "verdict": verdict, "why": why, "slot": slot}
-    if verdict == "progress":
+    human = human_turn(state["dir"], event.get("transcript_path"))
+    entry = {"decision": "tool_loop_check", "calls": guard["calls"], "verdict": verdict, "why": why, "slot": slot,
+             "human": human}
+    # A turn a human started is fail-open: only an explicit loop verdict stops
+    # it. Automatic continuations, goal rounds and heartbeats are fail-closed.
+    if verdict in ("progress", "unavailable") or (human and verdict != "loop"):
         record(state["dir"], entry)
         return None
     return {**entry, "decision": "tool_loop_stop", "stop": True,
@@ -598,6 +648,24 @@ def stop_decision(event, state, now=None):
     count, age, human = found
     return {"decision": "goal_yield", "count": count, "age": age,
             "reason": f"{GUARD_PREFIX} {notice(count, age, human)}"}
+
+
+ALERT_SPOOL = "loop-guard-alerts.jsonl"
+ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity"}
+
+
+def spool_alert(state_dir, session, decision, reason):
+    """Queue a pause or stop for CompAII's alerts; loop-guard-alerts.py raises
+    the incident later. No network here."""
+    if decision not in ALERTED:
+        return
+    try:
+        fd = os.open(Path(state_dir) / ALERT_SPOOL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as spool:
+            spool.write(json.dumps({"at": int(time.time()), "session": session, "decision": decision,
+                                    "reason": (reason or "")[:240]}) + "\n")
+    except OSError:
+        pass
 
 
 def record(state_dir, entry):

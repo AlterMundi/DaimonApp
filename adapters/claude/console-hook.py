@@ -138,12 +138,15 @@ def decide(event, events=None, marker=None):
             return None
         module.record(state["dir"], {k: v for k, v in decision.items() if k not in ("reason", "stop")})
         if decision["stop"]:
+            module.spool_alert(state["dir"], event.get("session_id"), decision["decision"], decision["reason"])
             return {"continue": False, "stopReason": decision["reason"]}
         return {"decision": "block", "reason": decision["reason"]}
     if name != "Stop":
         return None
     answer = velocity(event)
     if answer or events is None:
+        if answer and events is not None:
+            guard().spool_alert(str(Path(events).parent), event.get("session_id"), "velocity", REFUSAL)
         return answer
     if not marker:
         # Settings written before the guard name only EVENTS, and a running
@@ -156,6 +159,7 @@ def decide(event, events=None, marker=None):
     if not decision:
         return None
     module.record(state["dir"], {k: v for k, v in decision.items() if k != "reason"})
+    module.spool_alert(state["dir"], event.get("session_id"), decision["decision"], decision["reason"])
     return {"continue": False, "stopReason": decision["reason"]}
 
 
