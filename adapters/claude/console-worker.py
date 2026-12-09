@@ -40,6 +40,9 @@ account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+# Claude's active spinner: a glyph, a verb and an ellipsis ("✻ Thinking…").
+# A finished turn reads "✻ Worked for 3m", without the ellipsis.
+SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
 STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 # The refusal names a clock time, and a weekly reset more than a day away
@@ -1391,7 +1394,11 @@ def passive_quota_wait(screen):
     no background shells or agents. It writes nothing in the workspace, so it
     must not hold siblings back (2026-12-08 18:06-18:20Z)."""
     footer = idle_quota_footer(screen)
-    return bool(footer) and re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer) is None
+    if not footer or re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer):
+        return False
+    live = live_region(screen) or []
+    return not any(SPINNER_LINE.match(line) or any(marker in line for marker in WORKING_MARKERS)
+                   for line in live)
 
 
 # Set by main() when a workspace lease must be awaited after the
@@ -1530,27 +1537,43 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
-def live_working(screen):
-    """Whether the console is working now, read only from its live region.
+def live_region(screen):
+    """The lines above the composer that are live, or None without a composer.
 
     Conversation history keeps old notices such as "Usage limit reached ·
     continuing automatically at … · esc to cancel" after the countdown was
-    cancelled. Only the footer below the composer and the spinner lines just
-    above it are live; notice lines ("●") are history.
+    cancelled. The live region is every line above the composer after the
+    last notice ("●") block: the spinner, its task list and queued messages,
+    however long. A notice wrapped onto indented continuation lines stays
+    history.
     """
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
-        return any(marker in screen.lower() for marker in WORKING_MARKERS)
-    # A notice wrapped onto indented continuation lines stays history too.
-    above, notice = [], False
+        return None
+    live, notice = [], False
     for line in sections[-3].splitlines():
         if not line.strip():
             continue
         if not line[0].isspace():
             notice = line.startswith("●")
-        above.append((notice, line.strip()))
-    live = [line for notice, line in above[-6:] if not notice] + [sections[-1]]
-    return any(marker in part for part in live for marker in WORKING_MARKERS)
+            if notice:
+                live = []  # Everything above a notice is history.
+        if not notice:
+            live.append(line.strip())
+    return live
+
+
+def live_working(screen):
+    """Whether the console is working now, read only from its live region
+    and the footer below the composer. A spinner line ("✻ Thinking…") counts
+    even when its "esc to interrupt" hint is cut off."""
+    live = live_region(screen)
+    if live is None:
+        return any(marker in screen.lower() for marker in WORKING_MARKERS)
+    if any(SPINNER_LINE.match(line) for line in live):
+        return True
+    footer = re.split(r"(?m)^─{16,}\s*$", screen.lower())[-1]
+    return any(marker in part for part in live + [footer] for marker in WORKING_MARKERS)
 
 
 def idle_quota_footer(screen):

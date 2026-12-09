@@ -2243,10 +2243,21 @@ class ConsoleQuota(unittest.TestCase):
             "quota-shells": (f"✻ Worked for 3m\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
                              "    Continuing automatically at 7pm · Esc to cancel · 2 shells\n"),
             "spinner": f"{stale}✻ Thinking… (esc to interrupt · 12s)\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n",
+            # A long task list pushes the spinner far above the composer.
+            "todo": (f"{stale}✻ Refactoring… (esc to interrupt · 4m 2s · ↓ 9.1k tokens)\n"
+                     + "".join(f"  ⎿  ☐ Step {n} of the plan\n" for n in range(1, 13))
+                     + f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"),
+            # Queued human messages under a spinner whose hint was cut off.
+            "queued": (f"{stale}✶ Compiling…\n"
+                       + "".join(f"> queued message {n}\n  with a second line\n" for n in range(1, 6))
+                       + f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"),
+            "quota-spinner": (f"✻ Thinking…\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                              "    Continuing automatically at 7pm · Esc to cancel\n"),
         }
         with TemporaryDirectory(prefix="claude-console-siblings-") as root:
             console.STATE_ROOT = Path(root) / "state"
-            for name, expected in (("stale", False), ("quota", True), ("quota-shells", True), ("spinner", True)):
+            for name in screens:
+                expected = name != "stale"
                 with patch.object(console.Console, "screen", return_value=screens[name]):
                     self.assertIs(console.Console("63").working(), expected, name)
                     self.assertIs(console.idle_now(console.Console("63")), not expected, name)
@@ -2254,7 +2265,8 @@ class ConsoleQuota(unittest.TestCase):
             workspace.mkdir()
             mine = console.Console("71")
             (console.Console("63").state / "workspace").write_text(str(workspace))
-            for name, holder in (("stale", None), ("quota", None), ("quota-shells", "63"), ("spinner", "63")):
+            for name, holder in (("stale", None), ("quota", None), ("quota-shells", "63"), ("spinner", "63"),
+                             ("todo", "63"), ("queued", "63"), ("quota-spinner", "63")):
                 with (patch.object(console.Console, "server_alive", return_value=True),
                       patch.object(console.Console, "screen", return_value=screens[name])):
                     self.assertEqual(console.sibling_working(mine, str(workspace)), holder, name)
