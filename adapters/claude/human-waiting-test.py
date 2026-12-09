@@ -494,6 +494,22 @@ class Guard(unittest.TestCase):
         for marker in ("[url]", "[path]", "[host]", "[id]", "[token]", "API_TOKEN=[secret]", "password=[secret]"):
             self.assertIn(marker, payload)
         self.assertIn("tests pass", payload)  # ordinary words stay
+        self.assertNotIn("abc'", payload.replace("[secret]", ""))
+        forms = {
+            "json": '{"password": "letmein", "api_key": "abc123XYZ", "key": "k9short"}',
+            "header": "Authorization: Bearer abcDEF123456789xyz and X-Api-Key: 0123abcdEF45 sent",
+            "flag": "run --token s3cr3tValue99 --password=pw77 --verbose done",
+            "pem": "key -----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXk AAAA== -----END OPENSSH PRIVATE KEY----- ok",
+            "tail": "-----BEGIN RSA PRIVATE KEY----- MIIEow AAAA==",
+            "cookie": "Cookie: sid=xyz12 then Basic dXNlcjpwYXNz",
+        }
+        for form, text in forms.items():
+            clean = hook.redacted(text)
+            for secret in ("letmein", "abc123XYZ", "k9short", "abcDEF123456789xyz", "0123abcdEF45", "s3cr3tValue99",
+                           "pw77", "b3BlbnNzaC1rZXk", "AAAA==", "MIIEow", "xyz12", "dXNlcjpwYXNz"):
+                self.assertNotIn(secret, clean, form)
+        self.assertIn("--verbose done", hook.redacted(forms["flag"]))
+        self.assertTrue(hook.redacted(forms["pem"]).endswith("ok"))
 
     def test_a_repeated_result_with_several_repl_errors_counts(self):
         self.prompt()
@@ -564,23 +580,35 @@ class Guard(unittest.TestCase):
         self.assertIn('"verdict": "error"', log)
         self.assertIn('"human": true', log)
 
-    def test_spooled_stops_raise_one_incident_per_session_and_resolve_on_resume(self):
+    def test_published_incidents_per_track_update_and_resolve_on_resume(self):
         drain = load("loop_guard_alerts", "loop-guard-alerts.py")
         config = {"producer_id": "p", "receiving_scope": "s", "resource_ref": "r"}
         sent = []
         publish = lambda cfg, value: sent.append(value)  # noqa: E731
         hook.reset_tool_guard(str(self.state), "s1", now=1000)
-        for at in (1100, 1200):
+
+        def spool(at, decision, **facts):
             with mock.patch.object(hook.time, "time", return_value=at):
-                hook.spool_alert(str(self.state), "s1", "tool_loop_stop",
-                                 {"repeats": 6, "calls": 9, "reason": "transcript text never spooled"})
-        hook.spool_alert(str(self.state), "s1", "goal_yield")  # not alerted
+                hook.spool_alert(str(self.state), "s1", decision, facts)
+        spool(1100, "goal_review", continuations=12)
+        spool(1110, "goal_review", continuations=24)
+        spool(1120, "tool_loop_stop", repeats=6, calls=9, reason="transcript text never spooled")
+        spool(1130, "goal_review", continuations=36)
+        spool(1140, "velocity")
+        spool(1150, "goal_yield")  # not alerted
         self.assertNotIn("transcript text", (self.state / "loop-guard-alerts.jsonl").read_text())
-        self.assertEqual(drain.drain_console(self.state, config, publish, now=1300), 1)
-        self.assertEqual(sent[0]["processing_state"], "open")
-        self.assertEqual(sent[0]["problem_code"], "worker_stalled")
-        self.assertIn("(repeats 6, calls 9)", sent[0]["summary"])
-        self.assertLessEqual(len(sent[0]["summary"]), 280)
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1300), 5)
+        review = [v for v in sent if v["incident_id"].startswith("loop-guard-review-")]
+        stops = [v for v in sent if v["incident_id"].startswith("loop-guard-stop-")]
+        # Every review threshold reaches the alerts as a new revision of one incident.
+        self.assertEqual([(v["revision"], v["processing_state"]) for v in review], [(1, "open"), (2, "open"), (3, "open")])
+        self.assertEqual(len({v["incident_id"] for v in review}), 1)
+        self.assertIn("continuations 36", review[-1]["summary"])
+        # A later stop of the same session is published, not swallowed.
+        self.assertEqual([v["revision"] for v in stops], [1, 2])
+        self.assertIn("repeats 6, calls 9", stops[0]["summary"])
+        self.assertIn("stops 2", stops[1]["summary"])
+        self.assertTrue(all(v["problem_code"] == "worker_stalled" and len(v["summary"]) <= 280 for v in sent))
         # Nothing new, not resumed: nothing published.
         self.assertEqual(drain.drain_console(self.state, config, publish, now=1400), 0)
         # A failing publish leaves the state for the next run.
@@ -590,13 +618,13 @@ class Guard(unittest.TestCase):
             raise OSError("down")
         with self.assertRaises(OSError):
             drain.drain_console(self.state, config, broken, now=1600)
-        self.assertEqual(drain.drain_console(self.state, config, publish, now=1700), 1)
-        self.assertEqual(sent[-1]["processing_state"], "resolved")
-        self.assertEqual(sent[-1]["incident_id"], sent[0]["incident_id"])
-        self.assertEqual(sent[-1]["revision"], 2)
+        sent.clear()
+        self.assertEqual(drain.drain_console(self.state, config, publish, now=1700), 2)
+        self.assertEqual(sorted((v["incident_id"].split("-")[2], v["revision"], v["processing_state"]) for v in sent),
+                         [("review", 4, "resolved"), ("stop", 3, "resolved")])
         sys.path.insert(0, str(HERE.parents[1]))
         from dashboard.alerts_contract import validate
-        for value in sent:
+        for value in review + stops + sent:
             validate(value, "IncidentInput")
 
     def test_a_decider_failure_is_alerted_retried_on_another_seat_and_resolved(self):

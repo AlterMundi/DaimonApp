@@ -60,7 +60,8 @@ def write_json(path, value):
 
 def payload(config, incident, revision, console, entry, now, state="open"):
     label = LABELS.get(entry.get("decision"), "the loop guard stopped a session")
-    facts = ", ".join(f"{key} {entry[key]}" for key in ("cause", "verdict", "continuations", "repeats", "calls")
+    facts = ", ".join(f"{key} {entry[key]}" for key in ("cause", "verdict", "continuations", "repeats", "calls",
+                                                         "stops")
                       if isinstance(entry.get(key), (int, str)) and not isinstance(entry.get(key), bool))
     # Label, counts and cause only; transcript text stays in the local decisions log.
     summary = clean(f"Loop guard, Claude console {console}: {label}." + (f" ({facts})" if facts else ""), 280)
@@ -75,19 +76,69 @@ def payload(config, incident, revision, console, entry, now, state="open"):
             "work_preserved": True}
 
 
-def resumed(directory, open_incident):
+STOPS = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity"}
+
+
+def resumed(directory, track):
     guard = read_json(Path(directory) / TOOL_GUARD) or {}
-    if guard.get("session") not in (None, open_incident["session"]):
+    if guard.get("session") not in (None, track["session"]):
         return True
-    return isinstance(guard.get("started"), (int, float)) and guard["started"] > open_incident["at"]
+    return isinstance(guard.get("started"), (int, float)) and guard["started"] > track["at"]
+
+
+def _incident(directory, kind, entry):
+    digest = hashlib.sha256(f"{directory.name}:{kind}:{entry.get('session')}:{entry.get('at')}".encode()).hexdigest()
+    return f"loop-guard-{kind}-{re.sub('[^A-Za-z0-9_-]', '-', directory.name)[:32]}-{digest[:12]}"
 
 
 def drain_console(directory, config, publish, now=None):
-    """Process one console; returns the number of incidents published."""
+    """Process one console; returns the number of incident revisions published.
+
+    Three tracks per console, each with at most one open incident: stops (any
+    pause or stop of a session: a later stop of the same session publishes a
+    new revision with the updated count), reviews (a goal still running at 12,
+    24, ... continuations: a new revision per threshold) and decider failures.
+    Stop and review incidents resolve once their session resumes; the decider
+    incident once a call succeeds again."""
     now = int(time.time()) if now is None else now
     directory = Path(directory)
-    state = read_json(directory / STATE) or {"offset": 0, "open": None}
+    state = read_json(directory / STATE) or {"offset": 0}
+    tracks = state.setdefault("tracks", {})
+    if state.get("open"):  # state written before tracks
+        tracks["stop"] = {**state.pop("open"), "count": 1}
+    if state.get("decider"):
+        tracks["decider"] = state.pop("decider")
+    state.pop("open", None), state.pop("decider", None)
     published = 0
+
+    def put(value):
+        nonlocal published
+        publish(config, value)
+        published += 1
+
+    def resolve(name):
+        track = tracks.pop(name)
+        put(dict(track["payload"], revision=track["revision"] + 1, updated_at=now,
+                 processing_state="resolved", severity="info"))
+
+    def raise_or_update(name, kind, entry, count):
+        track = tracks.get(name)
+        if track and name != "decider" and track["session"] != entry.get("session"):
+            resolve(name)
+            track = None
+        if track:
+            body = dict(payload(config, track["payload"]["incident_id"], track["revision"] + 1, directory.name,
+                                {**entry, "stops" if name == "stop" else "count": count}, now),
+                        source_at=track["payload"]["source_at"])
+            put(body)
+            tracks[name] = {**track, "revision": track["revision"] + 1, "payload": body, "count": count}
+        else:
+            body = payload(config, _incident(directory, kind, entry), 1, directory.name,
+                           {**entry, **({"stops": count} if name == "stop" else {})}, now)
+            put(body)
+            tracks[name] = {"revision": 1, "payload": body, "session": entry.get("session"),
+                            "at": int(entry.get("at") or now), "count": count}
+
     spool = directory / SPOOL
     raw = b""
     if spool.exists():
@@ -100,43 +151,22 @@ def drain_console(directory, config, publish, now=None):
             entry = json.loads(line)
         except ValueError:
             continue
-        if entry.get("decision") in DECIDER_EVENTS:
-            # One decider incident per console, open until a call succeeds again.
-            failing = state.get("decider")
-            if entry["decision"] == "decider_failure" and not failing:
-                digest = hashlib.sha256(f"{directory.name}:decider:{entry.get('at')}".encode()).hexdigest()
-                incident = f"loop-guard-decider-{re.sub('[^A-Za-z0-9_-]', '-', directory.name)[:32]}-{digest[:12]}"
-                body = payload(config, incident, 1, directory.name, entry, now)
-                publish(config, body)
-                published += 1
-                state["decider"] = {"revision": 1, "payload": body}
-            elif entry["decision"] == "decider_ok" and failing:
-                publish(config, dict(failing["payload"], revision=failing["revision"] + 1, updated_at=now,
-                                     processing_state="resolved", severity="info"))
-                published += 1
-                state["decider"] = None
-            continue
-        current = state["open"]
-        if current and current["session"] == entry.get("session"):
-            continue  # one incident per session
-        if current:
-            publish(config, dict(current["payload"], revision=current["revision"] + 1, updated_at=now,
-                                 processing_state="resolved", severity="info"))
-            published += 1
-        digest = hashlib.sha256(f"{directory.name}:{entry.get('session')}:{entry.get('at')}".encode()).hexdigest()
-        incident = f"loop-guard-{re.sub('[^A-Za-z0-9_-]', '-', directory.name)[:40]}-{digest[:16]}"
-        body = payload(config, incident, 1, directory.name, entry, now)
-        publish(config, body)
-        published += 1
-        state["open"] = {"incident": incident, "revision": 1, "session": entry.get("session"),
-                         "at": int(entry.get("at") or now), "payload": body}
+        decision = entry.get("decision")
+        if decision == "decider_failure":
+            if "decider" not in tracks:
+                raise_or_update("decider", "decider", entry, 1)
+        elif decision == "decider_ok":
+            if "decider" in tracks:
+                resolve("decider")
+        elif decision == "goal_review":
+            raise_or_update("review", "review", entry, entry.get("continuations"))
+        elif decision in STOPS:
+            same = tracks.get("stop") and tracks["stop"]["session"] == entry.get("session")
+            raise_or_update("stop", "stop", entry, (tracks["stop"]["count"] + 1) if same else 1)
     state["offset"] += end
-    current = state["open"]
-    if current and resumed(directory, current):
-        publish(config, dict(current["payload"], revision=current["revision"] + 1, updated_at=now,
-                             processing_state="resolved", severity="info"))
-        published += 1
-        state["open"] = None
+    for name in ("stop", "review"):
+        if name in tracks and resumed(directory, tracks[name]):
+            resolve(name)
     write_json(directory / STATE, state)
     return published
 

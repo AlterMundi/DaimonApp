@@ -410,10 +410,54 @@ def redacted_word(word):
     return "[host]" if dotted and (named or address) else None
 
 
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)")
+SECRET_NAMES = re.compile(r"^(key|token|secret|password|passwd|pass|pwd|auth|authorization|cookie|credentials?|"
+                          r"bearer|basic)$|token|secret|passw|api[_-]?key|private[_-]?key|access[_-]?key|"
+                          r"credential|cookie|auth", re.I)
+SCHEMES = {"bearer", "basic", "token"}
+PUNCT = "\"'`()[]{}<>,;."
+
+
+def _key_name(word):
+    """The name when WORD introduces a value (name:, "name":, --name), else None."""
+    core = word.strip(PUNCT)
+    if "=" in core and not core.endswith("="):
+        return None  # KEY=value: redacted_word replaces the value itself
+    if core.startswith("-"):
+        return core.lstrip("-").rstrip("=") or None
+    stripped = word.rstrip(",;")
+    if stripped.rstrip("\"'").endswith(":") or stripped.endswith(":"):
+        return core.rstrip(":").strip(PUNCT).rstrip(":") or None
+    return None
+
+
 def redacted(text):
+    """TEXT with URLs, identifiers, paths, hosts, tokens and secrets replaced.
+    A secret is the value after a secret-named key in any form (KEY=value,
+    "key": value, Key: value, --key value, Authorization: Bearer value) and any
+    PEM block, whole."""
     if not isinstance(text, str):
         return text
-    return " ".join(redacted_word(word) or word for word in text.split())
+    words, out, hide = PEM.sub(" [secret] ", text).split(), [], False
+    for word in words:
+        if hide:
+            if word.strip(PUNCT).lower() in SCHEMES:
+                out.append(word)  # Authorization: Bearer <value>: the value comes next
+                continue
+            out.append("[secret]")
+            hide = False
+            continue
+        name = _key_name(word)
+        if name and SECRET_NAMES.search(name):
+            out.append(word)
+            hide = True
+            continue
+        if word.strip(PUNCT).lower() in ("bearer", "basic"):
+            out.append(word)
+            hide = True
+            continue
+        out.append(redacted_word(word) or word)
+    return " ".join(out)
 
 
 def redact_evidence(evidence):
