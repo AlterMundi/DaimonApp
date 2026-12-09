@@ -21,6 +21,14 @@ impl ConversationReply {
         self.source.starts_with("delivery:") || self.source.starts_with("native:")
     }
 
+    /// A selection Gateway routes itself, not context for a model: every
+    /// reply that is not marked context-only (a topic view's session
+    /// destination, a result card's session, the answer to a live question,
+    /// a handoff acknowledgement).
+    pub fn routes_by_gateway(&self) -> bool {
+        !self.context_only
+    }
+
     pub(super) fn handoff_question(&self) -> Option<i64> {
         let id = self.source.strip_prefix("handoff-ack:")?;
         let publication = id.parse::<i64>().ok()?;
