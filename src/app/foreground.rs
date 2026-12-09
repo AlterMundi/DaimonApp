@@ -2415,12 +2415,25 @@ pub(super) async fn run_portable_turn(
         } else {
             None
         };
-        let transcribed = portable_transcription_prompt(input);
+        // A foreground (Live/avatar) delegation carries its formulation,
+        // exact sources and Live window, as the Codex integrator received
+        // them. Beyond the worker's bound it is refused before work, never
+        // truncated; the original stays retained.
+        let foreground = match input.portable_foreground_prompt() {
+            Some(Some(text)) => Some(text),
+            Some(None) => {
+                return Ok(
+                    json!({"phase":"not_submitted","reason":"foreground_context_exceeds_bound"}),
+                );
+            }
+            None => None,
+        };
+        let transcribed = foreground.or_else(|| portable_transcription_prompt(input));
         let current = transcribed.as_deref().unwrap_or(&input.text);
         let prompt = runtime_context
             .and_then(|context| {
                 let body = format!("{context}\n\n[Current input]\n{current}");
-                (body.len() <= 16 * 1024).then_some(body)
+                (body.len() <= crate::store::PORTABLE_TEXT_BOUND).then_some(body)
             })
             .or(transcribed.clone());
         // A Claude-served general names its topic and workspace, so a console

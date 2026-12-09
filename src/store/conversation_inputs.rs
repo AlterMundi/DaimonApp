@@ -228,6 +228,9 @@ impl ConversationVoice {
         Ok(())
     }
 }
+/// The Claude worker's bound on one turn's text.
+pub(crate) const PORTABLE_TEXT_BOUND: usize = 16 * 1024;
+
 impl ConversationInput {
     pub(crate) fn selected_claude_goal(&self) -> bool {
         self.paired_actor
@@ -253,6 +256,37 @@ impl ConversationInput {
         self.foreground_delegation.as_ref().map_or_else(String::new, |value| format!(
             "[Voice foreground formulation]\n{}\nThe formulation is an assistant-authored derivative of these exact retained human originals, not a human quotation, extra authority or completed work. Source text and chronology remain authoritative; incorporate later human corrections. This request is delegated to the existing integrator, which owns routing and final return. Ordinary foreground conversation does not start worker tasks.\n\n",
             serde_json::to_string(value).expect("typed foreground delegation")))
+    }
+
+    /// The Claude packet of a foreground (Live/avatar) delegation: the same
+    /// formulation block, exact sources and answer text (Live transcript window
+    /// or committed voice input) that the Codex integrator renders. Over the
+    /// bound, the root source's text is carried once (by the answer text) and
+    /// referenced by its digest in the sources; still over it, `Some(None)`.
+    /// Admission and the turn use this one render, so a delegation accepted on
+    /// the Claude route always fits the worker bound.
+    pub(crate) fn portable_foreground_prompt(&self) -> Option<Option<String>> {
+        self.foreground_delegation.as_ref()?;
+        let answer = self.answer_text();
+        let full = format!("{}{answer}", self.foreground_context());
+        if full.len() <= PORTABLE_TEXT_BOUND {
+            return Some(Some(full));
+        }
+        let mut compact = self.clone();
+        for source in compact
+            .foreground_delegation
+            .iter_mut()
+            .flat_map(|delegation| delegation.sources.iter_mut())
+            .filter(|source| source.id == self.id)
+        {
+            source.text.clear();
+        }
+        let compact = format!(
+            "{}The root source text (id {}) is the input below, given once; its text_sha256 above is of that exact text.\n\n{answer}",
+            compact.foreground_context(),
+            self.id
+        );
+        Some((compact.len() <= PORTABLE_TEXT_BOUND).then_some(compact))
     }
 
     /// Where the human wrote this original from, if it is a human original.
@@ -1294,6 +1328,7 @@ impl Store {
 
     /// Admit one immutable formulation directly to the integrator, never a
     /// voice-selected worker. Exact retries observe; uncertain work is not replayed.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_foreground_delegate(
         &self,
@@ -1305,7 +1340,7 @@ impl Store {
         formulation: &str,
         source_ids: &[String],
     ) -> Result<(ConversationInput, bool)> {
-        self.foreground_delegate_on(
+        self.conversation_foreground_delegate_to(
             human,
             entry,
             binding,
@@ -1317,6 +1352,35 @@ impl Store {
         )
     }
 
+    /// The same admission, through the general's Claude route when `portable`
+    /// names its body: a Claude-served general carries the delegation itself,
+    /// never a Codex turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conversation_foreground_delegate_to(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        intent_id: &str,
+        formulation: &str,
+        source_ids: &[String],
+        portable: Option<&crate::interaction::MatrixDestination>,
+    ) -> Result<(ConversationInput, bool)> {
+        self.foreground_delegate_on(
+            human,
+            entry,
+            binding,
+            id,
+            intent_id,
+            formulation,
+            source_ids,
+            None,
+            portable,
+        )
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn conversation_foreground_live_delegate(
         &self,
@@ -1329,6 +1393,34 @@ impl Store {
         source_ids: &[String],
         text: &str,
         proof: crate::voice::PublicLiveWindow,
+    ) -> Result<(ConversationInput, bool)> {
+        self.conversation_foreground_live_delegate_to(
+            human,
+            entry,
+            binding,
+            id,
+            intent_id,
+            formulation,
+            source_ids,
+            text,
+            proof,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conversation_foreground_live_delegate_to(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        intent_id: &str,
+        formulation: &str,
+        source_ids: &[String],
+        text: &str,
+        proof: crate::voice::PublicLiveWindow,
+        portable: Option<&crate::interaction::MatrixDestination>,
     ) -> Result<(ConversationInput, bool)> {
         use sha2::{Digest, Sha256};
         if text.trim().is_empty()
@@ -1347,6 +1439,7 @@ impl Store {
             formulation,
             source_ids,
             Some((text, proof)),
+            portable,
         )
     }
 
@@ -1361,6 +1454,7 @@ impl Store {
         formulation: &str,
         source_ids: &[String],
         live: Option<(&str, crate::voice::PublicLiveWindow)>,
+        portable: Option<&crate::interaction::MatrixDestination>,
     ) -> Result<(ConversationInput, bool)> {
         use sha2::{Digest, Sha256};
         if Uuid::parse_str(intent_id)
@@ -1493,7 +1587,25 @@ impl Store {
             sources,
             live_window: live.map(|(_, proof)| proof),
         });
-        input.phase = "queued".into();
+        // The general's Claude route is frozen with the delegation in the same
+        // transaction; its writer then queues it like other Claude originals.
+        if let Some(body) = portable {
+            input.portable = Some(portable::Selection::claude(body, binding)?);
+            // Refuse before commit what the Claude worker could not carry, so
+            // the client keeps the exact original instead of a silent
+            // claude_rejected after new_input. The formulation counts too.
+            if input.portable_foreground_prompt() == Some(None) {
+                bail!(
+                    "Foreground delegation exceeds the Claude route's text bound; preserve the exact original"
+                );
+            }
+        }
+        input.phase = if input.portable.is_some() {
+            "retained"
+        } else {
+            "queued"
+        }
+        .into();
         let doc = serde_json::to_string(&input)?;
         // Keep the full retained outcome below the existing256KiB owner reply
         // limit, including JSON escaping, rather than only counting raw text.
@@ -1512,7 +1624,7 @@ impl Store {
         } else {
             "foreground"
         };
-        let changed=tx.execute("UPDATE conversation_inputs SET phase='queued',doc=?1,instance_id=?2 WHERE id=?3 AND human_id=?4 AND phase=?5",params![doc,self.instance_id,id,human,expected_phase])?;
+        let changed=tx.execute("UPDATE conversation_inputs SET phase=?6,doc=?1,instance_id=?2 WHERE id=?3 AND human_id=?4 AND phase=?5",params![doc,self.instance_id,id,human,expected_phase,input.phase])?;
         if changed != 1 {
             bail!("Foreground delegation admission changed");
         }
@@ -3073,6 +3185,120 @@ mod tests {
                 .phase,
             "foreground_captured"
         );
+    }
+
+    /// A Live window delegation on the general's Claude route is retained for
+    /// the Claude writer when its packet fits the worker bound, and refused
+    /// before commit when it does not: the acoustic group keeps its state.
+    #[test]
+    fn live_window_delegation_on_the_claude_route_fits_the_worker_bound_or_is_refused() {
+        use sha2::{Digest, Sha256};
+        let (_file, store, key, binding) = setup();
+        let body: crate::interaction::MatrixDestination = serde_json::from_value(
+            serde_json::json!({"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                "embodiment_id":"fixture-receiver"}),
+        )
+        .unwrap();
+        let capture = |dialogue: &str| {
+            (0..2)
+                .map(|_| {
+                    let id = Uuid::now_v7().to_string();
+                    store
+                        .conversation_foreground_voice_capture(
+                            100,
+                            key,
+                            &binding,
+                            &id,
+                            clip(),
+                            false,
+                            dialogue,
+                            None,
+                        )
+                        .unwrap();
+                    id
+                })
+                .collect::<Vec<_>>()
+        };
+        let proof = |dialogue: &str, text: &str| crate::voice::PublicLiveWindow {
+            dialogue: dialogue.into(),
+            journal_revision: "a".repeat(64),
+            journal_from: 0,
+            journal_after: 200,
+            journal_sha256: "b".repeat(64),
+            text_sha256: format!("{:x}", Sha256::digest(text)),
+            input_events: 2,
+        };
+
+        let dialogue = Uuid::now_v7().to_string();
+        let ids = capture(&dialogue);
+        let root = ids.last().unwrap();
+        let long = "x".repeat(12 * 1024);
+        let refused = store
+            .conversation_foreground_live_delegate_to(
+                100,
+                key,
+                &binding,
+                root,
+                &Uuid::now_v7().to_string(),
+                &"f".repeat(8000),
+                &ids,
+                &long,
+                proof(&dialogue, &long),
+                Some(&body),
+            )
+            .unwrap_err();
+        assert!(refused.to_string().contains("text bound"), "{refused:#}");
+        for id in &ids {
+            let kept = store.conversation_input_read(100, key, id).unwrap();
+            assert_eq!(kept.phase, "foreground_captured");
+            assert!(kept.text.is_empty() && kept.foreground_delegation.is_none());
+            assert!(kept.voice.unwrap().preserve_original.is_none());
+        }
+        // The same window without the Claude route keeps the Codex admission.
+        let (codex, fresh) = store
+            .conversation_foreground_live_delegate_to(
+                100,
+                key,
+                &binding,
+                root,
+                &Uuid::now_v7().to_string(),
+                &"f".repeat(8000),
+                &ids,
+                &long,
+                proof(&dialogue, &long),
+                None,
+            )
+            .unwrap();
+        assert!(fresh && codex.portable.is_none());
+        assert_eq!(codex.phase, "queued");
+
+        let dialogue = Uuid::now_v7().to_string();
+        let ids = capture(&dialogue);
+        let root = ids.last().unwrap();
+        let text = "Use the sole Live transcript.";
+        let (saved, fresh) = store
+            .conversation_foreground_live_delegate_to(
+                100,
+                key,
+                &binding,
+                root,
+                &Uuid::now_v7().to_string(),
+                "Interpret sources",
+                &ids,
+                text,
+                proof(&dialogue, text),
+                Some(&body),
+            )
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(saved.phase, "retained");
+        assert_eq!(
+            saved.portable.as_ref().unwrap().harness,
+            crate::execution::Harness::Claude
+        );
+        let packet = saved.portable_foreground_prompt().unwrap().unwrap();
+        assert!(packet.len() <= PORTABLE_TEXT_BOUND);
+        assert!(packet.contains("[Live input transcript window]") && packet.ends_with(text));
     }
 
     fn setup() -> (tempfile::NamedTempFile, Store, SessionKey, String) {

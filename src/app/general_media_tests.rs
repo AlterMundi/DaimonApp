@@ -14,7 +14,7 @@ print(json.dumps(dict(schema="dm.runtime.status/v1", integrity="ok", manifest_ha
 "#;
 
 const WORKER: &str = r#"
-import json, sys
+import json, os, sys, time
 log = sys.argv[1]
 first = json.loads(sys.stdin.readline())
 ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
@@ -25,6 +25,9 @@ print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, se
                       **({"workspace": first["workspace"]} if "workspace" in first else {}))), flush=True)
 ack = json.loads(sys.stdin.readline())
 assert ack == dict(ids, type="submission_decision", committed=True)
+# A test holds the running turn while this file exists.
+while os.path.exists(log + ".hold"):
+    time.sleep(0.02)
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
                       text="Received"))), flush=True)
 "#;
@@ -439,5 +442,321 @@ async fn codex_general_keeps_voice_and_files_on_codex() {
     assert!(conversation_inputs::general_telegram_original_retained(&f.app, 100, 6303).is_err());
     assert!(general::claude(&f.app.shared, f.entry).is_none());
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(f.starts().is_empty());
+}
+
+/// Retain one foreground (Live/avatar) original of the general and delegate
+/// it with an assistant-authored formulation, as the voice layer does.
+async fn foreground_delegation(f: &Fixture, id: &str, intent: &str) -> Value {
+    let binding = f.binding();
+    stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input foreground delegate {}",
+            json!({"binding":binding,"id":id,"intent_id":intent,
+                "formulation":"Prepare the weekly summary; keep it private.","source_ids":[id]})
+        ),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn retain_foreground(f: &Fixture, text: &str) -> String {
+    let id = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input foreground retain {}",
+            json!({"binding":f.binding(),"id":id,"text":text,
+                "dialogue_id":uuid::Uuid::now_v7().to_string()})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    id
+}
+
+fn turn_harnesses(f: &Fixture) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        &f.database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut query = db
+        .prepare("SELECT coalesce(execution_harness,'codex') FROM turns ORDER BY id")
+        .unwrap();
+    query
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A foreground (Live/avatar) delegation of a Claude-served general reaches
+/// the general's Claude route with its formulation and exact sources, never
+/// a Codex turn. A retried delegation is the same original, not a second turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_delegation_to_claude_general_reaches_the_claude_worker() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    // No Avatar interruption of a Claude turn is advertised.
+    let capabilities = stopping::command(&f.app, 100, "input voice capabilities", None)
+        .await
+        .unwrap();
+    assert!(
+        capabilities["voice_avatar_interrupt"].is_null(),
+        "{capabilities}"
+    );
+    let id = retain_foreground(&f, "Prepará el resumen semanal, sin publicarlo.").await;
+    let intent = uuid::Uuid::now_v7().to_string();
+    let first = foreground_delegation(&f, &id, &intent).await;
+    assert_eq!(first["new_input"], true, "{first}");
+    let status = f.reply(&id).await;
+    assert_eq!(
+        status["claude_reply"]["text"],
+        "Received",
+        "{status} turns={:?}",
+        turn_harnesses(&f)
+    );
+    let again = foreground_delegation(&f, &id, &intent).await;
+    assert_eq!(again["new_input"], false, "{again}");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[Voice foreground formulation]")
+            && text.contains("Prepare the weekly summary; keep it private.")
+            && text.contains(&id)
+            && text.ends_with("Prepará el resumen semanal, sin publicarlo."),
+        "{text}"
+    );
+    assert_eq!(turn_harnesses(&f), vec!["claude".to_owned()]);
+    // A foreground original is never a paired-actor original, so its
+    // delegation is no native goal command and holds no runtime context.
+    let input = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &id)
+        .unwrap();
+    assert!(!input.paired_actor);
+    assert_eq!(starts[0]["nativeGoalCommand"], Value::Null, "{}", starts[0]);
+    assert!(!text.contains("[Current input]"), "{text}");
+}
+
+/// The general's Claude route carries a long delegation with its root source
+/// text once, and refuses one beyond the worker bound before any work.
+#[cfg(unix)]
+#[tokio::test]
+async fn long_foreground_delegation_to_claude_general_stays_within_the_worker_bound() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let delegate = |id: String, formulation: String| {
+        let f = &f;
+        async move {
+            stopping::command(
+                &f.app,
+                100,
+                &format!(
+                    "input foreground delegate {}",
+                    json!({"binding":f.binding(),"id":id,"intent_id":uuid::Uuid::now_v7().to_string(),
+                        "formulation":formulation,"source_ids":[id]})
+                ),
+                None,
+            )
+            .await
+        }
+    };
+    let long = "a".repeat(6000);
+    let id = retain_foreground(&f, &long).await;
+    delegate(id.clone(), "b".repeat(5000)).await.unwrap();
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(
+        text.len() <= crate::store::PORTABLE_TEXT_BOUND,
+        "{}",
+        text.len()
+    );
+    assert_eq!(text.matches(&long).count(), 1);
+    assert!(text.contains(&"b".repeat(5000)) && text.ends_with(&long));
+    assert!(text.contains(&format!("The root source text (id {id})")));
+
+    // The source text alone fits; the formulation's 8 KiB pushes the packet
+    // over the bound. Admission refuses it before commit: the client keeps
+    // the exact original, no turn begins and nothing is reported as new.
+    let oversized = retain_foreground(&f, &"c".repeat(9000)).await;
+    let refused = delegate(oversized.clone(), "d".repeat(8000))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("text bound"), "{refused:#}");
+    let kept = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &oversized)
+        .unwrap();
+    assert_eq!(kept.phase, "foreground");
+    assert!(kept.foreground_delegation.is_none() && kept.portable.is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(f.starts().len(), 1);
+    assert_eq!(turn_harnesses(&f), vec!["claude".to_owned()]);
+}
+
+/// One retained Live acoustic root and its private input journal window, as
+/// the Live layer hands them to `input foreground delegate`.
+#[cfg(unix)]
+fn live_window(f: &Fixture, spoken: &str) -> (String, Value) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dialogue = uuid::Uuid::now_v7().to_string();
+    let root = uuid::Uuid::now_v7().to_string();
+    f.app
+        .shared
+        .store
+        .conversation_foreground_voice_capture(
+            100,
+            f.entry,
+            &f.binding(),
+            &root,
+            crate::store::ConversationVoice {
+                transcription_profile: None,
+                avatar_interrupt: None,
+                preserve_original: None,
+                audio_sha256: "a".repeat(64),
+                mime: "audio/wav".into(),
+                capture_stop: None,
+                transcription: None,
+            },
+            false,
+            &dialogue,
+            None,
+        )
+        .unwrap();
+    let path = f._root.path().join(format!("{dialogue}.events"));
+    let bytes = serde_json::to_string(&json!({"event_id":"in1","sha256":"a".repeat(64),
+        "event":{"event_id":"in1","type":"session.input_transcript.delta","delta":spoken,
+            "start_ms":0,"end_ms":12}}))
+    .unwrap()
+        + "\n";
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let info = path.metadata().unwrap();
+    let proof = json!({
+        "dialogue": dialogue,
+        "journal_revision": format!("{:x}", Sha256::digest(format!("{dialogue}:{}:{}", info.dev(), info.ino()))),
+        "journal_from": 0,
+        "journal_after": bytes.len(),
+        "journal_sha256": format!("{:x}", Sha256::digest(bytes.as_bytes())),
+        "text_sha256": format!("{:x}", Sha256::digest(spoken.as_bytes())),
+        "input_events": 1,
+    });
+    (root, json!({"path": path, "proof": proof}))
+}
+
+/// A Live `/interrupt` delegation of a Claude-served general is queued behind
+/// the running Claude turn: it cancels nothing and starts after it completes,
+/// with its Live transcript window.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_interrupt_delegation_to_claude_general_queues_behind_the_running_turn() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let hold = std::path::PathBuf::from(format!("{}.hold", f.log.display()));
+    std::fs::write(&hold, b"").unwrap();
+    let running = uuid::Uuid::now_v7().to_string();
+    stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input submit-human {}",
+            json!({"binding":f.binding(),"id":running,"text":"Revisá el informe."})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    for _ in 0..200 {
+        if !f.starts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(f.starts().len(), 1);
+
+    let spoken = "/interrupt Pará y resumí lo hecho.";
+    let (root, window) = live_window(&f, spoken);
+    let delegated = stopping::command(
+        &f.app,
+        100,
+        &format!(
+            "input foreground delegate {}",
+            json!({"binding":f.binding(),"id":root,"intent_id":uuid::Uuid::now_v7().to_string(),
+                "formulation":"Stop and summarize the work so far.","source_ids":[root],
+                "live_window":window})
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delegated["new_input"], true, "{delegated}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Still one start: the delegation waits; the running turn is not cancelled.
+    assert_eq!(f.starts().len(), 1);
+    let status = stopping::command(&f.app, 100, &format!("input status {running}"), None)
+        .await
+        .unwrap();
+    assert!(status["claude_reply"].is_null(), "{status}");
+
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(f.reply(&running).await["claude_reply"]["text"], "Received");
+    assert_eq!(f.reply(&root).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(starts[0]["text"], "Revisá el informe.");
+    let text = starts[1]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[Voice foreground formulation]")
+            && text.contains("[Live input transcript window]")
+            && text.ends_with(spoken),
+        "{text}"
+    );
+    assert_eq!(
+        turn_harnesses(&f),
+        vec!["claude".to_owned(), "claude".to_owned()]
+    );
+}
+
+/// A Codex general keeps foreground delegations on its existing Codex path,
+/// with the Avatar interruption capability.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_general_keeps_foreground_delegations_on_codex() {
+    let f = general(None).await;
+    let capabilities = stopping::command(&f.app, 100, "input voice capabilities", None)
+        .await
+        .unwrap();
+    assert_eq!(capabilities["voice_avatar_interrupt"], "v1");
+    let id = retain_foreground(&f, "Prepará el resumen semanal.").await;
+    let first = foreground_delegation(&f, &id, &uuid::Uuid::now_v7().to_string()).await;
+    assert_eq!(first["new_input"], true, "{first}");
+    let input = f
+        .app
+        .shared
+        .store
+        .conversation_input_read(100, f.entry, &id)
+        .unwrap();
+    assert!(input.portable.is_none() && !input.targets_claude());
+    for _ in 0..200 {
+        if !turn_harnesses(&f).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(turn_harnesses(&f), vec!["codex".to_owned()]);
     assert!(f.starts().is_empty());
 }

@@ -725,7 +725,9 @@ impl Store {
         if phase == "claude_replied"
             && !crate::client_surface::ClientSurface::is_deploy_canary(current.client)
         {
-            let author = if current.voice.is_some() {
+            let author = if current.foreground_delegation.is_some() {
+                "Your Live voice request"
+            } else if current.voice.is_some() {
                 "Your voice transcript"
             } else {
                 "You · app"
