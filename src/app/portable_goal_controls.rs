@@ -27,8 +27,9 @@
 //! may have been cleared outside Gateway. Use `start` with the condition the
 //! human states instead.
 //!
-//! Only a portable-harness general uses this path, and never for its own goal
-//! (the general's own Claude goal is served separately).
+//! Only a portable-harness general uses this path. It manages its own goal
+//! here like any other topic's; loops are bounded by the loop guards, not by a
+//! permission gate.
 use super::*;
 use crate::store::GoalAction;
 use serde::Deserialize;
@@ -296,11 +297,6 @@ pub(super) async fn tool(
                 return Ok(None);
             }
             let target = targets[0];
-            if target == cfg.entry() {
-                return Ok(Some(reject(
-                    "The general conversation's own goal is not connected to goal_prepare yet. Nothing was retained.",
-                )));
-            }
             let harness = super::goals::portable_goal_unavailable(&app.shared, target);
             let args: Prepare = serde_json::from_value(args.clone())?;
             if let Some(reference) = &args.input_ref {

@@ -1248,7 +1248,8 @@ async fn claude_general_repeated_task_publication_across_turns() {
 /// general: inspect, prepare, status and execute through session_goal, once,
 /// only under the human original that authorized them. A proposal without
 /// that original never executes, nor does a control in a later turn with
-/// another original. The general's own goal is refused here. session_goal for
+/// another original. The general prepares its own goal like any other.
+/// session_goal for
 /// another topic anchors on the general's current original. A Codex topic
 /// keeps the native path; a paused Gateway goal stays paused.
 #[cfg(unix)]
@@ -1307,6 +1308,7 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
         ["goal_inspect", {"selector":"t5"}],
         control("clear"),
         control("resume"),
+        ["goal_inspect", {"selector":"general"}],
         ["goal_prepare", {"selector":"general","target_binding":"$BINDING","input_ref":"$INPUT",
             "plan":{"action":"clear","expected":{"revision":"$GOAL_REVISION"}},
             "reason":"The general's own goal"}],
@@ -1320,11 +1322,11 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     let id = human_original(&app, entry, "Set the release goal on the work topic").await;
     reply(&app, &id).await;
     let replies = fixture.replies();
-    assert_eq!(replies.len(), 16, "{replies:#?}");
+    assert_eq!(replies.len(), 17, "{replies:#?}");
     let bodies: Vec<Value> = replies.iter().map(body).collect();
     for (index, reply) in replies.iter().enumerate() {
         // Only the Codex topic's prepare fails: it has no native context.
-        assert_eq!(reply["success"], index != 14, "{index}: {reply}");
+        assert_eq!(reply["success"], index != 15, "{index}: {reply}");
     }
     let first = &bodies[1];
     assert_eq!(first["kind"], "goal_inspection", "{first}");
@@ -1379,34 +1381,34 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
         bodies[10]
     );
     assert!(bodies[10]["reason"].as_str().unwrap().contains("resume"));
-    // The general's own goal is not served here.
-    assert_eq!(
-        bodies[11]["kind"], "goal_control_rejected",
-        "{}",
-        bodies[11]
-    );
-    assert!(bodies[11]["reason"].as_str().unwrap().contains("general"));
+    // The general manages its own goal freely: no permission gate.
+    assert_eq!(bodies[11]["harness"], "claude", "{}", bodies[11]);
+    assert_eq!(bodies[11]["target"], json!(entry), "{}", bodies[11]);
+    let own = &bodies[12];
+    assert_eq!(own["kind"], "goal_control", "{own}");
+    assert_eq!(own["control"]["phase"], "prepared", "{own}");
+    assert_eq!(own["control"]["intent"]["target"], json!(entry), "{own}");
     // session_goal for another topic anchors on the same current original.
-    let paused = &bodies[12];
+    let paused = &bodies[13];
     assert_eq!(paused["kind"], "local_session_request", "{paused}");
     assert_eq!(paused["new_admission"], true, "{paused}");
     assert_eq!(paused["request"]["parent_instruction"], parent, "{paused}");
     assert_eq!(sent(paused), "/goal pause");
     // The Codex topic keeps the native goal path.
-    let codex_view = &bodies[13];
+    let codex_view = &bodies[14];
     assert_eq!(codex_view["kind"], "goal_inspection", "{codex_view}");
     assert!(codex_view.get("harness").is_none(), "{codex_view}");
     assert_ne!(codex_view["availability"], "gateway_retained");
     assert!(
-        replies[14]["text"]
+        replies[15]["text"]
             .as_str()
             .unwrap()
             .contains("native context"),
         "{}",
-        replies[14]
+        replies[15]
     );
     // The paused Gateway goal is read, not resumed.
-    let muse_view = &bodies[15];
+    let muse_view = &bodies[16];
     assert_eq!(muse_view["harness"], "muse", "{muse_view}");
     assert_eq!(
         muse_view["snapshot"]["goal"]["goal"]["status"], "paused",
