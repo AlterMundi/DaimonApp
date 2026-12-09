@@ -17,7 +17,7 @@ pub(super) const ACCEPTED: &str = "✍";
 /// The answer is finished.
 pub(super) const DONE: &str = "👌";
 /// The turn ended without an answer.
-pub(super) const FAILED: &str = "💔";
+pub(super) const FAILED: &str = "😱";
 /// Retained unsent until capacity or a usage window allows it.
 pub(super) const HELD: &str = "😴";
 
@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn every_stage_uses_a_reaction_telegram_allows() {
         // Telegram Bot API ReactionTypeEmoji: the allowed subset used here.
-        let allowed = ["👀", "✍", "👌", "💔", "😴"];
+        let allowed = ["👀", "✍", "👌", "😱", "😴"];
         for stage in ["accepted", "done", "failed", "held"] {
             assert!(allowed.contains(&super::reaction(stage).unwrap()));
         }

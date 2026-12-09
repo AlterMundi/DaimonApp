@@ -3426,7 +3426,7 @@ Muse and other portable workers), and SQLite triggers on those receipts are
 the single writer of the stage, sent once per message within ten minutes.
 The reaction then follows the original to its end, recorded once per stage
 by SQLite triggers on the same settle points: 👌 when the answer is finished
-(its turn completed), 💔 when its turn failed, was interrupted or cancelled
+(its turn completed), 😱 when its turn failed, was interrupted or cancelled
 without an answer, and 😴 while it is held unsent for capacity or a usage
 limit (a direct routed original retained unsent, a Claude-served general's
 original refused for a usage window, a retained Codex general refusal, which
