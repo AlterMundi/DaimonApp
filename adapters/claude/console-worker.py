@@ -129,6 +129,30 @@ def seat_proxy_environment(profile):
             "CLAUDE_CODE_SUBSCRIPTION_TYPE": seat["subscriptionType"]}
 
 
+def declare_turn_origin(profile, native, text, human):
+    """Tell the seat proxy who started this typed turn, from Gateway's humanOriginal marker.
+
+    The pool breaker counts a typed turn as human only when it was declared so.
+    Only the session, the text's hash and the origin cross the body channel.
+    Best effort: an undeclared turn counts as automatic, never as human.
+    """
+    seat = profile.get("seatProxy")
+    if not seat or not isinstance(text, str) or not cmw.canonical_uuid(native):
+        return False
+    body = json.dumps({"session": native, "textSha256": account_pool.turn_digest(text),
+                       "origin": "human" if human else "automatic"}).encode()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.settimeout(3)
+            channel.connect(seat["socket"])
+            channel.sendall(b"POST /daimon/turn-origin HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Type: application/json\r\nConnection: close\r\n"
+                            b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            return channel.recv(64).startswith(b"HTTP/1.1 204")
+    except OSError:
+        return False
+
+
 def load_profile(path):
     raw = cmw.private_bytes(path)
     profile = json.loads(raw)
@@ -2869,6 +2893,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     human_marker = console.state / "turn-human"
+    # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
+    human_turn = start.get("humanOriginal") is True
     if start.get("humanOriginal") is True and not goal_condition:
         # The human-waiting guard never refuses every tool of a human-driven turn.
         human_marker.write_text(start["inputId"])
@@ -2911,9 +2937,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         try:
             if command_turn:
                 console.command(packet)
-            elif console.paste(packet) is False:
-                return outcome({"phase": "uncertain", "sessionId": native,
-                                "reason": "console_draft_unconfirmed"})
+            else:
+                declare_turn_origin(profile, native, packet, human_turn)
+                if console.paste(packet) is False:
+                    return outcome({"phase": "uncertain", "sessionId": native,
+                                    "reason": "console_draft_unconfirmed"})
         except (OSError, subprocess.SubprocessError):
             return outcome({"phase": "uncertain", "sessionId": native,
                             "reason": "console_original_write_unconfirmed"})
@@ -2964,6 +2992,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
                         try:
+                            declare_turn_origin(profile, native, steer_packet, human_turn)
                             if console.paste(steer_packet) is False:
                                 return outcome({"phase": "uncertain", "sessionId": native,
                                                 "reason": "console_correction_write_unconfirmed"})

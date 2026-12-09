@@ -20,8 +20,9 @@ for example `ai003`.
   host calls it and serializes on one immediate SQLite transaction.
   Operations: `select`, `handoff`, `decide`, `begin-transfer`, `transfers`,
   `capacity`, `observe`, `limit`, `report`, `prepare-slot`, `enroll`,
-  `sync-profile`, `release` and `breaker-alerts`. The
-  [pool breaker](#pool-breaker) holds runaway sessions instead of moving them.
+  `sync-profile`, `release`, `breaker-alerts` and `breaker-drain`. The
+  [pool breaker](#pool-breaker) never moves automatic sessions to another
+  seat and holds only on sustained request velocity.
 - **One profile for every slot.** Which account serves a session must not
   change its skills, plugins or MCP servers. See
   [Canonical slot profile](#canonical-slot-profile).
@@ -202,122 +203,146 @@ A runaway session must never burn the whole pool seat by seat. The breaker
 is part of the broker (`account-pool.py`) and the seat proxy. It does not
 depend on the model, a Stop event or any console hook. It counts per native
 session (the seat proxy's key is `<body>:<native session>`) from what the
-pool itself sees.
+pool itself sees. Big tasks are legitimate: volume and spend only raise
+alerts. Two rules act on a session:
 
-### Tiers
+1. **No seat move for automatic work.** A session is automatic after
+   `continuations` (3) consecutive automatic continuations or `turns` (8)
+   turns since the last human message. Its current seat keeps serving every
+   request. It is never moved to another seat: a limit move, a broker
+   `handoff`, an early (headroom or separate) move and a proxy `moved`
+   lease are all refused. When a move is refused, a `failover` alert opens
+   and the session waits for its own seat:
+   - the broker's `select` returns `claude_pinned_subscription_unavailable`
+     with the seat's `resetsAt` and `failoverRefused`, so Gateway's
+     ordinary reset wait applies;
+   - the seat proxy answers `429` with `claude_pool_failover_refused` and
+     the seat's reset.
 
-1. **High spend: alert.** When a session's requests or weighted tokens in the
-   alert window (default 10 minutes, and never before its last human message)
-   reach `alertRequests` (60) or `alertTokens` (5,000,000), the broker
-   records one `spend` alert for the session. A session has at most one open
-   `spend` alert. It resolves by itself (`fell_back`) once the window falls
-   below half of both bounds, and on the next human message (`human`). A
-   later window can open a new one.
-2. **No failover for automatic work.** A session whose recent turns started
-   without a human is never moved to another seat: not by a limit move, a
-   broker `handoff`, an early (headroom or separate) move or a proxy
-   `moved` lease. It is automatic after `continuations` (3) consecutive
-   automatic continuations or `turns` (8) turns since the last human
-   message. Where a move would happen, the session is **held**
-   (`failover_continuations` or `failover_turns`). An optional early move
-   is skipped without a hold.
-3. **Hard hold.** A session is held when it sends more than `perMinute` (60)
-   model requests in a minute (`velocity`), or since its last human message
-   reaches `requests` (300) requests or `tokens` (25,000,000) weighted
-   tokens. This includes loops inside one turn, such as a script that retries
-   a failing step, where no Stop event ever fires.
-
-Weighted tokens are input, cache writes and output in full, and cache reads
-at one tenth. Every bound is set in the pool file's optional `breaker`
-object: `{"breaker": {"turns": 12, "tokens": 40000000}}`. Keys that are not
-given keep the defaults above. An older release refuses a pool file with
-`breaker`: remove the key before selecting one.
-
-### Held sessions
-
-A held session gets a clear refusal, never a silent retry or another seat:
-
-- the seat proxy answers `403 permission_error` with
-  `claude_pool_session_held: <reason>`. Claude Code shows it and does not
-  retry;
-- the broker's `select` returns `{"reason": "claude_pool_session_held",
-  "held", "heldAt"}`, so the Gateway input stays `not_submitted`; `handoff`
-  refuses with the same reason, and `capacity` reports `held`.
-
-A hold ends in two ways only:
-
-- a **fresh human message** in the session. Human messages always pass: they
-  are never held, they clear the counters and they release a hold;
-- the **owner command**
-  `account-pool.py release POOL KEY` (KEY is the native session UUID or
-  `<body>:<native session>`), which also restarts the counters.
-
-`report` lists `heldSessions` (key, reason, time, counters),
-`highSpendSessions` and the effective `breaker` bounds.
+   A fresh human message in the session, or the owner's release, allows the
+   move again. An optional early move is simply skipped.
+2. **Velocity hold.** More than `perMinute` (60) model requests in a minute
+   holds the session. This also catches loops inside one turn, where no Stop
+   event fires. The proxy answers `403 permission_error` with
+   `claude_pool_session_held: velocity`, and Claude Code does not retry. A
+   fresh human message or the owner's release ends the hold. This is the only
+   rule that refuses requests on the current seat.
 
 ### Alerts
 
-Every hold and every high-spend alert, and their resolutions, are durable
-rows in `rotation.sqlite3` (`breaker_alerts`). The existing alerts producer
-path reads them:
+| Tier | Severity | Opens when | Resolves |
+|---|---|---|---|
+| `spend` | warning | `alertRequests` (60) requests or `alertTokens` (5,000,000) weighted tokens in the `alertWindow` (600 s), counted from the last human message | by itself when the window falls below half of both, or on a human message |
+| `volume` | error | `requests` (300) requests or `tokens` (25,000,000) weighted tokens since the last human message | human message or owner release |
+| `failover` | error | a seat move of an automatic session was refused | human message or owner release |
+| `hold` | error | the velocity hold | human message or owner release |
 
-```sh
-python3 -B adapters/claude/account-pool.py breaker-alerts "$pool_file" --after "$last_id" \
-  --producer-id "$producer" --receiving-scope "$scope" --resource-ref "$resource"
-```
+Weighted tokens count input, cache writes and output in full, and cache reads
+at one tenth. Each tier has at most one open alert per session. Every bound
+can be set in the pool file's optional `breaker` object, for example
+`{"breaker": {"turns": 12, "perMinute": 90}}`. Keys that are not given keep
+the defaults. An older release refuses a pool file with `breaker` or
+`breakerAlerts`.
 
-Each line is one record with an `incident` projected as a
-`daimon-alerts/v1` `IncidentInput`: one incident per hold or spend window,
-revision 1 `open`, revision 2 `resolved`. Holds are `claude-pool-hold`
-(`error`) and high spend is `claude-pool-spend` (`warning`), both with
-`problem_code: rate_limited`. Pipe one incident at a time to the existing
-upsert client `scripts/goal_recovery_alerts.py --config CONFIG`. Keep the
-last delivered `id`. The alert service's responsibility map routes
-`claude-pool-spend` to the being's integrating conversation and
-`claude-pool-hold` to the operator; the incident itself names no addressee.
+The owner's command is `account-pool.py release POOL KEY`, where KEY is the
+native session UUID or `<body>:<native session>`. `report` lists
+`heldSessions`, `openBreakerAlerts` and the effective `breaker` bounds.
 
-An alert carries metadata only: session key, harness, slot, requests and
-tokens (since the last human and in the window), minutes since the last
-human message, continuation and turn counts, the number of failed tool
-results and how often the same failure repeated. It never carries
-conversation content (replies, tool output, goal text) or workspace state.
-The pool host serves several beings, and the seat proxy keeps no content.
+### Delivery to the integrating conversation
 
-### How a request is classified
+Alerts are durable rows in `rotation.sqlite3` (`breaker_alerts`).
+`breaker-alerts POOL [--after ID] [--producer-id … --receiving-scope …
+--resource-ref …]` prints them, each with its `daimon-alerts/v1`
+`IncidentInput`:
 
-The seat proxy reads each `/v1/messages` request in memory and keeps only a
-kind, a hash and counts:
+- one incident per session, tier and opening, with revision 1 `open` and
+  revision 2 `resolved`;
+- phase `claude-pool-<tier>`, `problem_code: rate_limited`;
+- `operation_id` `claude-pool_<body>_<session>` (an empty body for a
+  broker session).
 
-- a subagent's request (`x-claude-code-agent-id`) continues its parent's
-  turn. Compaction and auxiliary requests (`x-claude-code-compaction`,
-  `x-claude-code-auxiliary-type`, `x-claude-code-request-class`) are not
-  counted;
-- a last user message with a `tool_result` continues the running turn;
-- otherwise the last user message's text, without `<system-reminder>`
-  blocks, decides. `Stop hook feedback`, `Stop hook blocking error` (also
-  native `/goal` continuations) and Gateway goal rounds (`[Gateway goal,
-  round N]`) are continuations. A `<task-notification>` or an empty prompt
-  is automatic. Console commands count as neither. Any other text is taken as
-  a human message;
-- a turn start counts once per hash of message count and text, so a retried
-  request is the same turn and a human repeating the same words is a new one.
+**Drain.** With `"breakerAlerts": "<private producer configuration>"` in the
+pool file, the existing pool-host timer `account-pool.py refresh-idle`
+forwards new records through the existing incident upsert client
+(`scripts/goal_recovery_alerts.py publish`). The configuration is the Alerts
+client settings plus `producer_id`, `receiving_scope` and
+`resource_ref`. `account-pool.py breaker-drain POOL` does the same once.
 
-The broker uses Gateway's explicit marker: workers pass `humanOriginal` to
+- The cursor advances only past an accepted incident.
+- Incident ids and revisions are deterministic, so a replay is idempotent.
+- A resolution is a resolved revision, which the receiver never announces.
+
+**Audience.** No tier is `critical` and `rate_limited` is not a human-action
+code, so the Alerts receiver hands these incidents to the daimon, never to
+the human. They appear in the receiving body's daimon report
+(`daimon-report.json`). Set `receiving_scope` to the scope of the body that
+runs the session.
+
+The report reaches the being's attention through Gateway's heartbeat
+`reports` lane. That lane is paused by default and reads only owner-listed
+report paths, so the owner adds this report path and resumes the lane. A
+direct turn addressed to the integrating (general) conversation for each
+incident is not implemented; it needs a Gateway change.
+
+**Body-side context.** The pool host keeps no conversation content. The body's
+Alerts receiver attaches a `session_brief` to its daimon report for breaker
+incidents about its own sessions. It is configured with
+`[alerts.session_briefs]` `body` and `configuration_directories`, and
+read from the body's own Claude transcripts (`dashboard/session_brief.py`).
+The brief holds:
+
+- the last three assistant replies (trimmed);
+- the open native goal condition;
+- the number of failed tool results, how often the same one repeated, and the
+  last one (trimmed);
+- the workspace's changed files and last three commits.
+
+It is computed once per incident.
+
+### Human and automatic turns
+
+**Broker.** Workers pass Gateway's explicit `humanOriginal` marker to
 `select`. `true` clears the session. `false` counts an automatic turn and
 reads the native transcript on the pool host for continuations, requests and
-tokens since the last human prompt. A caller that passes no marker leaves the
+tokens since the last reset. A caller that passes no marker leaves the
 breaker out of the selection.
 
-Limits of this heuristic:
+**Seat proxy.** The proxy reads each `/v1/messages` request in memory and
+keeps only a kind, hashes and counts:
 
-- the proxy cannot see Gateway's turn marker. A non-human original that
-  Gateway types into a remote console, such as a peer message, looks human to
-  the proxy and resets it. Gateway goal rounds are recognized by their prefix;
-- a human steer appended next to a tool result inside a running turn is not
-  seen as a human message;
-- requests without a native session header are not guarded;
-- pool-host consoles that do not use the proxy are checked at their next
-  Gateway turn, not request by request.
+- a subagent's request (`x-claude-code-agent-id`) continues its parent's
+  turn. Compaction and auxiliary requests are not counted;
+- a last user message with a `tool_result` continues the running turn;
+- `Stop hook feedback`, `Stop hook blocking error` (also native `/goal`
+  continuations) and `[Gateway goal, round N]` are continuations;
+  `<task-notification>` or an empty prompt is automatic;
+- any other typed text is a candidate human turn. It counts as human only
+  when its body declared it human. The console worker sends Gateway's
+  `humanOriginal` for every original and correction it pastes, as
+  `POST /daimon/turn-origin` `{session, textSha256, origin}` over the
+  body's own proxy channel. Peer messages and session requests are declared
+  `automatic`. An undeclared typed turn counts as automatic. A body whose
+  proxy entry sets `"humanSignal": "heuristic"` explicitly falls back to
+  the text: a typed turn without an `automatic` declaration counts as human;
+- a turn start counts once per hash of message count and text, so a retried
+  request is the same turn.
+
+**Rollout.** Update the bodies' console workers before the proxy, or set
+`"humanSignal": "heuristic"` for a body until its worker declares turns.
+Otherwise a body that declares nothing never has a human turn: its sessions
+cannot change seats and only the owner can release a velocity hold.
+
+**Limits.**
+
+- The declaration matches the hash of the pasted text, with
+  `<system-reminder>` blocks and outer whitespace removed. A text that Claude
+  Code changes before sending would count as automatic.
+- A human typing directly into an attached console is not declared, so it
+  counts as automatic for a declaring body.
+- Requests without a session header are not guarded.
+- Pool-host consoles that do not use the proxy are checked at their next
+  Gateway turn, not per request: there is no per-request velocity hold for
+  them.
 
 ## Pool file
 

@@ -105,7 +105,7 @@ class SeatProxyTest(unittest.TestCase):
         self.config.write_text(json.dumps({
             "pool": str(self.pool), "state": str(root / "proxy-state"), "perSlot": 4,
             "upstream": {"host": "127.0.0.1", "port": self.provider.server_address[1], "tls": False},
-            "bodies": {"body-a": {"socket": str(self.socket), "dailyRequests": 5},
+            "bodies": {"body-a": {"socket": str(self.socket), "dailyRequests": 5, "humanSignal": "heuristic"},
                        "body-b": {"socket": str(self.other), "dailyRequests": 5}}}))
         os.chmod(self.config, 0o600)
         self.servers = []
@@ -193,6 +193,7 @@ class SeatProxyTest(unittest.TestCase):
         self.assertEqual(proxy.classify_request({"x-claude-code-auxiliary-type": "generate_session_title"},
                                                 self.turn(1, "title"))[0], "auxiliary")
         self.assertEqual(proxy.classify_request({}, b'{"model":"x"}')[0], "unknown")
+        self.assertEqual(human[3], pooler.turn_digest("please fix it"))
         errors = {"model": "x", "messages": [{"role": "user", "content": [
             {"type": "tool_result", "tool_use_id": str(i), "is_error": True, "content": "same failure"}]}
             for i in range(3)]}
@@ -207,37 +208,86 @@ class SeatProxyTest(unittest.TestCase):
             meter.feed(part)
         self.assertEqual(meter.tokens(), 10 + 100 + 40)
 
-    def test_a_runaway_session_is_held_not_moved_and_a_human_message_resumes_it(self):
+    def declare(self, session, text, origin, socket_path=None):
+        connection = UnixHTTPConnection(str(socket_path or self.socket))
+        connection.request("POST", "/daimon/turn-origin", body=json.dumps({
+            "session": session, "textSha256": pooler.turn_digest(text), "origin": origin}).encode(),
+            headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        return response.status
+
+    def test_the_console_worker_declares_gateway_turn_origins_over_the_body_channel(self):
+        profile = {"seatProxy": {"socket": str(self.other), "subscriptionType": "team"}}
+        native = "55555555-2222-3333-4444-555555555555"
+        self.assertTrue(console.declare_turn_origin(profile, native, "[Gateway original x]\npeer text", False))
+        self.assertTrue(console.declare_turn_origin(profile, native, "human text", True))
+        pool = pooler.load_pool(str(self.pool))
+        key = "body-b:" + native
+        self.assertEqual(pooler.declared_origin(pool, key=key, digest=pooler.turn_digest(
+            "[Gateway original x]\npeer text")), "automatic")
+        self.assertEqual(pooler.declared_origin(pool, key=key, digest=pooler.turn_digest("human text")), "human")
+        # Not seat-proxied, or no proxy listening: nothing is declared and nothing fails.
+        self.assertFalse(console.declare_turn_origin({}, native, "x", True))
+        self.assertFalse(console.declare_turn_origin(
+            {"seatProxy": {"socket": str(self.root / "absent.sock"), "subscriptionType": "team"}}, native, "x", True))
+        self.assertEqual(Provider.seen, [])
+
+    def test_an_automatic_session_keeps_its_seat_but_is_not_moved_and_a_human_message_moves_it(self):
         self.breaker(continuations=2)
         session = "22222222-2222-3333-4444-555555555555"
+        # body-a uses the text heuristic explicitly ("humanSignal": "heuristic").
         self.assertEqual(self.send(session, body=self.turn(1, "please work on it"))[0], 200)
         pinned = Provider.seen[-1]["auth"]
         for count in (3, 5):
             self.assertEqual(self.send(session, body=self.turn(count, "Stop hook feedback:\ngo on"))[0], 200)
+        self.assertEqual(Provider.seen[-1]["auth"], pinned)  # the current seat keeps serving it
         Provider.limited.add(pinned)
         seen = len(Provider.seen)
         status, body = self.send(session, body=self.turn(7, "result", tool=True))
-        self.assertEqual(status, 403)
-        self.assertIn(b"claude_pool_session_held", body)
-        self.assertIn(b"failover_continuations", body)
-        # The refused slot answered once; the session never reached another seat.
+        self.assertEqual(status, 429)
+        self.assertIn(b"claude_pool_failover_refused", body)
+        # The refused seat answered once; the session never reached another seat.
         self.assertEqual([s["auth"] for s in Provider.seen[seen:]], [pinned])
         status, _ = self.send(session, body=self.turn(9, "what happened? continue please"))
         self.assertEqual(status, 200)
         self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
 
-    def test_spend_since_the_last_human_message_holds_the_session(self):
-        self.breaker(tokens=150)
+    def test_only_a_declared_human_turn_counts_as_human_for_a_declaring_body(self):
+        self.breaker(turns=2)
+        session = "44444444-2222-3333-4444-555555555555"
+        other = dict(socket_path=self.other)
+        # body-b declares turns (the default): undeclared typed text, such as a peer
+        # message Gateway typed in, is automatic.
+        self.assertEqual(self.declare(session, "a peer says hi", "automatic", self.other), 204)
+        self.assertEqual(self.send(session, body=self.turn(1, "a peer says hi"), **other)[0], 200)
+        pinned = Provider.seen[-1]["auth"]
+        self.assertEqual(self.send(session, body=self.turn(3, "looks typed, never declared"), **other)[0], 200)
+        Provider.limited.add(pinned)
+        self.assertEqual(self.send(session, body=self.turn(5, "r", tool=True), **other)[0], 429)
+        self.assertEqual(self.declare(session, "<system-reminder>x</system-reminder>please continue", "human",
+                                      self.other), 204)
+        self.assertEqual(self.send(session, body=self.turn(7, "please continue"), **other)[0], 200)
+        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+        self.assertEqual(self.declare(session, "x", "peer", self.other), 400)
+
+    def test_sustained_velocity_holds_the_session_and_volume_never_does(self):
+        self.breaker(perMinute=2, tokens=1)
         session = "33333333-2222-3333-4444-555555555555"
-        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(1, "go"))[0], 200)
-        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(3, "x", tool=True))[0], 200)
+        other = dict(socket_path=self.other)
+        for index in range(2):
+            self.assertEqual(self.send(session, body=self.turn(1 + 2 * index, "x", tool=True), **other)[0], 200)
         seen = len(Provider.seen)
-        status, body = self.send(session, socket_path=self.other, body=self.turn(5, "y", tool=True))
+        status, body = self.send(session, body=self.turn(5, "y", tool=True), **other)
         self.assertEqual((status, len(Provider.seen)), (403, seen))
-        self.assertIn(b"tokens", body)
+        self.assertIn(b"velocity", body)
         pool = pooler.load_pool(str(self.pool))
         self.assertEqual(pooler.release(pool, "body-b:" + session)["released"], True)
-        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(7, "z", tool=True))[0], 200)
+        self.breaker(perMinute=100, tokens=1)
+        self.assertEqual(self.send(session, body=self.turn(7, "z", tool=True), **other)[0], 200)
+        tiers = [r["tier"] for r in pooler.breaker_alerts(pool)]
+        self.assertIn("volume", tiers)
 
     def test_expiring_slot_token_is_skipped(self):
         self.credential(self.root / "slot-a" / "config", "token-a", 60)

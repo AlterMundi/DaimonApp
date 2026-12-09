@@ -66,9 +66,11 @@ each request the proxy:
 2. replaces the bearer with that seat's credential and forwards the request;
 3. records the rate-limit headers for the seat centrally;
 4. enforces the body's daily cap, and can cut one body off at once;
-5. applies the [pool breaker](claude-credential-pool.md#pool-breaker): high
-   spend without a human message raises an alert, and a runaway session is
-   held, never failed over to another seat.
+5. applies the [pool breaker](claude-credential-pool.md#pool-breaker): spend
+   without a human message raises alerts, an automatic session keeps its seat
+   but is never moved to another one, and sustained request velocity holds
+   it. The body's console worker declares Gateway's human marker for each
+   typed turn over the same channel.
 
 Failover moves the pin at a turn boundary. The transcript is already local, so
 nothing is copied.
