@@ -353,6 +353,12 @@ def account_verified(profile, env):
     actual = subprocess.run([profile["binary"], "auth", "status"], env=env, cwd=profile["workspace"],
                             capture_output=True, timeout=5, check=True)
     auth = json.loads(actual.stdout)
+    if profile.get("seatProxy"):
+        # A seat-proxied console holds no account: its placeholder bearer goes to the
+        # shared pool's seat proxy, which names no account to the body.
+        return (auth.get("loggedIn") is True and auth.get("authMethod") == "oauth_token"
+                and auth.get("apiProvider") == "firstParty" and auth.get("apiKeySource") is None
+                and env.get("ANTHROPIC_UNIX_SOCKET") == profile["seatProxy"]["socket"])
     return (auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
             and auth.get("apiProvider") == "firstParty" and auth.get("apiKeySource") is None
             and auth.get("email") == profile["subscriptionEmail"])
