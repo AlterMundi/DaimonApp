@@ -33,7 +33,7 @@ pub(super) fn refused(
         .flatten()
         .unwrap_or(now + super::provider_quota::UNKNOWN_RESET_SECONDS);
     match store.general_quota_refusal_record(local, human, native_thread, native_turn, resets) {
-        Ok(true) => {}
+        Ok(true) => super::acceptance_reactions::wake(&app.shared),
         Ok(false) => return,
         Err(error) => {
             tracing::warn!(%error, "General Codex usage-limit refusal was not retained");

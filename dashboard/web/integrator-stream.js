@@ -18,6 +18,12 @@
   const WAITING = new Set(["queued", "submitting", "steering", "retained_unsent"]);
   // Phases that stay labelled after the original stopped waiting.
   const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled"]);
+  // An original retained unsent until capacity or a usage window allows it.
+  const HELD_PHASES = new Set(["retained_unsent", "retained"]);
+  // Turn statuses that ended without an answer: a failure, or a Stop the
+  // human asked for, which only removes the working label.
+  const FAILED_TURNS = new Set(["failed"]);
+  const STOPPED_TURNS = new Set(["interrupted", "cancelled"]);
   // Replies whose text is a native turn reply the selected history can read
   // again (Listen and Continue reading resolve it there on demand).
   const TURN_REPLIES = new Set(["interaction_native_messages", "interaction_results", "turns"]);
@@ -121,6 +127,17 @@
         } else if (event.source === "native_input_receipts" || event.source === "conversation_inputs") {
           // Native acceptance: the harness has the original and prepares its reply.
           const original = event.source === "native_input_receipts" ? byUpdate.get(key(d.update_id)) : originals.get(key(d.input_id));
+          if (original && event.source === "conversation_inputs" && typeof d.phase === "string") {
+            // The Conversation original's own phase and turn: a refused turn's
+            // original may be retained and taken up again by a later turn.
+            original.input_phase = d.phase;
+            const turn = key(d.local_turn);
+            if (turn && original.turn !== turn && d.phase !== "steering") {
+              original.turn = turn;
+              if (!byTurn.has(turn)) byTurn.set(turn, []);
+              byTurn.get(turn).push(original);
+            }
+          }
           if (original && (d.native_accepted === true || d.phase === "accepted")) {
             original.native_accepted = true;
             const turn = key(d.local_turn);
@@ -183,11 +200,19 @@
       original.pending = waiting;
       if (phase && (waiting || SETTLED_LABELS.has(phase))) original.portable_phase = phase;
       if (phase === "uncertain" && !waiting) original.unconfirmed = true;
-      // The visible receipt of a human original not yet answered: received by
-      // the Gateway, then natively accepted (the model is preparing its reply).
+      // The visible lifecycle of a human original, as its Telegram reactions:
+      // received by the Gateway, natively accepted (the model is preparing its
+      // reply), then done once answered, failed when its turn ended without an
+      // answer, or held while retained unsent for capacity or a usage limit.
       const answered = turn !== undefined ? replyTurns.has(turn) : lastReply > original.seq;
-      if (!answered && original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase))
-        original.receipt = original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+      if (original.role === "user" && !original.unconfirmed && !SETTLED_LABELS.has(phase)) {
+        const status = turn !== undefined ? turnStatus.get(turn) : undefined;
+        original.receipt = answered ? "done"
+          : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
+          : FAILED_TURNS.has(status) ? "failed"
+          : STOPPED_TURNS.has(status) ? undefined
+          : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
+      }
     }
     // Capture order, except that a turn's reply follows the originals of that
     // turn (a steer recorded later still precedes its answer) and originals

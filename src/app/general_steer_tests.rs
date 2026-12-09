@@ -619,10 +619,85 @@ async fn claude_general_telegram_original_records_the_accepted_reaction() {
     assert_eq!(status["native_acceptance"], "observed");
     // Telegram is disabled in the fixture, so the reaction is still unclaimed.
     assert_eq!(
-        app.shared.store.claim_acceptance_reactions().unwrap(),
-        vec![(entry.chat_id, 7301)]
+        app.shared.store.claim_reaction_lifecycle().unwrap(),
+        vec![(entry.chat_id, 7301, "accepted".to_owned())]
     );
     assert!(app.stop_order_interrupt(entry, None).await);
+}
+
+/// A Claude-served general's Telegram original and the Telegram steer its
+/// running turn took in both finish with that turn's answer: the lifecycle
+/// claims done for each once, and the earlier acceptance is not sent after.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_telegram_originals_finish_with_the_answering_turn() {
+    let (app, root, log, _binding, entry) = claude_general_steer_fixture("steer").await;
+    let mut ids = Vec::new();
+    for (update_id, text) in [
+        (7401, "Hold: plan the release"),
+        (7402, "Also check the tests"),
+    ] {
+        let update: crate::telegram::Update = serde_json::from_value(serde_json::json!({
+            "update_id":update_id,"message":{"message_id":update_id,"message_thread_id":entry.thread_id,
+            "from":{"id":100,"is_bot":false,"first_name":"Fixture"},
+            "chat":{"id":entry.chat_id,"type":"private"},"text":text}}))
+        .unwrap();
+        assert!(app.shared.store.admit_update(&update).unwrap());
+        let submitted = conversation_inputs::submit_general_telegram(&app, 100, update_id, text)
+            .await
+            .unwrap();
+        ids.push(submitted["id"].as_str().unwrap().to_owned());
+        if update_id == 7401 {
+            wait_for_general_steer(&app, &log).await;
+        }
+    }
+    for id in &ids {
+        assert_eq!(
+            general_reply(&app, id).await["claude_reply"]["text"],
+            "Answered both"
+        );
+    }
+    // Telegram is disabled in the fixture: the reply's echo is not sent, so
+    // the answered originals are not done yet.
+    assert!(
+        app.shared
+            .store
+            .claim_reaction_lifecycle()
+            .unwrap()
+            .iter()
+            .all(|(_, _, stage)| stage != "done")
+    );
+    // Telegram's receipt for the echoed reply is the observed answer.
+    let db = rusqlite::Connection::open(root.path().join("steer.sqlite")).unwrap();
+    // The publisher reserves the echo's part, then Telegram returns its
+    // message: simulated here, as the fixture has no Telegram.
+    let reserved = db
+        .execute(
+            "INSERT INTO topic_publication_parts(publication,part,body,phase)
+             SELECT id,1,body,'ready' FROM topic_publications WHERE kind='portable_general_exchange'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(reserved, 1);
+    db.execute(
+        "UPDATE topic_publication_parts SET phase='sent',message_id=9001",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        app.shared.store.claim_reaction_lifecycle().unwrap(),
+        vec![
+            (entry.chat_id, 7401, "done".to_owned()),
+            (entry.chat_id, 7402, "done".to_owned())
+        ]
+    );
+    assert!(
+        app.shared
+            .store
+            .claim_reaction_lifecycle()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// The live progress gate of a general original is the routed Claude gate
