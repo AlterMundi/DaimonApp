@@ -1245,9 +1245,12 @@ async fn claude_general_repeated_task_publication_across_turns() {
 }
 
 /// The integrator's goal controls reach a Claude topic from a Claude-served
-/// general: inspect, prepare, status and execute through session_goal, once.
-/// session_goal for another topic anchors on the general's current original.
-/// A Codex topic keeps the native path; a paused Gateway goal stays paused.
+/// general: inspect, prepare, status and execute through session_goal, once,
+/// only under the human original that authorized them. A proposal without
+/// that original never executes, nor does a control in a later turn with
+/// another original. The general's own goal is refused here. session_goal for
+/// another topic anchors on the general's current original. A Codex topic
+/// keeps the native path; a paused Gateway goal stays paused.
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_general_runs_goal_controls_of_claude_topics() {
@@ -1262,6 +1265,12 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     for key in [claude, codex, muse] {
         app.ensure_session(key, HUMAN).unwrap();
     }
+    // The harness is part of the revision: two topics without any goal or
+    // input still differ when their harnesses differ.
+    let empty_claude = portable_goal_controls::observed(&app.shared, HUMAN, claude).unwrap();
+    let empty_muse = portable_goal_controls::observed(&app.shared, HUMAN, muse).unwrap();
+    assert_eq!(empty_claude["goal"], empty_muse["goal"]);
+    assert_ne!(empty_claude["revision"], empty_muse["revision"]);
     // A Gateway goal the paired human paused earlier on the Muse topic.
     app.shared
         .store
@@ -1271,16 +1280,36 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
         .store
         .gateway_goal_status(muse, HUMAN, "paused", None)
         .unwrap();
-    fixture.script(json!([
-        ["goal_inspect", {"selector":"t5"}],
-        ["goal_prepare", {"selector":"t5","target_binding":"$BINDING",
+    let start = |input: Option<&str>| {
+        let mut args = json!({"selector":"t5","target_binding":"$BINDING",
             "plan":{"action":"start","expected":{"revision":"$GOAL_REVISION"},
                 "objective":"Ship the release notes"},
-            "reason":"The paired human asked for this goal"}],
+            "reason":"The paired human asked for this goal"});
+        if let Some(input) = input {
+            args["input_ref"] = json!(input);
+        }
+        json!(["goal_prepare", args])
+    };
+    let control = |action: &str| {
+        json!(["goal_prepare", {"selector":"t5","target_binding":"$BINDING",
+            "input_ref":"$INPUT","plan":{"action":action,"expected":{"revision":"$GOAL_REVISION"}},
+            "reason":"The paired human asked for this change"}])
+    };
+    fixture.script(json!([
+        ["inputs", {}],
+        ["goal_inspect", {"selector":"t5"}],
+        start(None),
+        ["goal_execute", {"id":"$CONTROL"}],
+        start(Some("$INPUT")),
         ["goal_status", {"id":"$CONTROL"}],
         ["goal_execute", {"id":"$CONTROL"}],
         ["goal_execute", {"id":"$CONTROL"}],
         ["goal_inspect", {"selector":"t5"}],
+        control("clear"),
+        control("resume"),
+        ["goal_prepare", {"selector":"general","target_binding":"$BINDING","input_ref":"$INPUT",
+            "plan":{"action":"clear","expected":{"revision":"$GOAL_REVISION"}},
+            "reason":"The general's own goal"}],
         ["session_goal", {"action":"pause","selector":"t5"}],
         ["goal_inspect", {"selector":"t6"}],
         ["goal_prepare", {"selector":"t6","target_binding":"$BINDING",
@@ -1291,24 +1320,35 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     let id = human_original(&app, entry, "Set the release goal on the work topic").await;
     reply(&app, &id).await;
     let replies = fixture.replies();
-    assert_eq!(replies.len(), 10, "{replies:#?}");
+    assert_eq!(replies.len(), 16, "{replies:#?}");
     let bodies: Vec<Value> = replies.iter().map(body).collect();
     for (index, reply) in replies.iter().enumerate() {
         // Only the Codex topic's prepare fails: it has no native context.
-        assert_eq!(reply["success"], index != 8, "{index}: {reply}");
+        assert_eq!(reply["success"], index != 14, "{index}: {reply}");
     }
-    let first = &bodies[0];
+    let first = &bodies[1];
     assert_eq!(first["kind"], "goal_inspection", "{first}");
     assert_eq!(first["harness"], "claude", "{first}");
     assert_eq!(first["availability"], "gateway_retained", "{first}");
     assert_eq!(first["snapshot"]["goal"], Value::Null, "{first}");
-    let prepared = &bodies[1];
+    // Without the human's original the control is a proposal that never runs.
+    let proposal = &bodies[2];
+    assert_eq!(
+        proposal["control"]["phase"], "awaiting_confirmation",
+        "{proposal}"
+    );
+    let refused = &bodies[3];
+    assert_eq!(refused["kind"], "goal_control_rejected", "{refused}");
+    assert_eq!(refused["control"]["phase"], "awaiting_confirmation");
+    let prepared = &bodies[4];
     assert_eq!(prepared["kind"], "goal_control", "{prepared}");
     assert_eq!(prepared["native_mutation"], false, "{prepared}");
     assert_eq!(prepared["control"]["phase"], "prepared", "{prepared}");
-    assert_eq!(bodies[2]["phase"], "prepared", "{}", bodies[2]);
+    assert_eq!(prepared["control"]["harness"], "claude", "{prepared}");
+    assert_ne!(prepared["control"]["id"], proposal["control"]["id"]);
+    assert_eq!(bodies[5]["phase"], "prepared", "{}", bodies[5]);
     // Executed once, through session_goal, under this turn's own original.
-    let executed = &bodies[3];
+    let executed = &bodies[6];
     assert_eq!(executed["phase"], "submitted", "{executed}");
     let request = &executed["result"];
     assert_eq!(request["kind"], "local_session_request", "{executed}");
@@ -1322,34 +1362,51 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     let parent = request["request"]["parent_instruction"].clone();
     assert!(parent.is_string(), "{executed}");
     // The second execute returns the retained outcome; nothing is replayed.
-    assert_eq!(bodies[4], *executed);
-    let after = &bodies[5];
+    assert_eq!(bodies[7], *executed);
+    let after = &bodies[8];
     assert_eq!(
         after["snapshot"]["goal"]["retained_condition"], "Ship the release notes",
         "{after}"
     );
     assert_ne!(after["snapshot"]["revision"], first["snapshot"]["revision"]);
+    let clear = &bodies[9];
+    assert_eq!(clear["control"]["phase"], "prepared", "{clear}");
+    let clear_id = clear["control"]["id"].as_str().unwrap().to_owned();
+    // A Claude resume could re-arm a condition cleared outside Gateway.
+    assert_eq!(
+        bodies[10]["kind"], "goal_control_rejected",
+        "{}",
+        bodies[10]
+    );
+    assert!(bodies[10]["reason"].as_str().unwrap().contains("resume"));
+    // The general's own goal is not served here.
+    assert_eq!(
+        bodies[11]["kind"], "goal_control_rejected",
+        "{}",
+        bodies[11]
+    );
+    assert!(bodies[11]["reason"].as_str().unwrap().contains("general"));
     // session_goal for another topic anchors on the same current original.
-    let paused = &bodies[6];
+    let paused = &bodies[12];
     assert_eq!(paused["kind"], "local_session_request", "{paused}");
     assert_eq!(paused["new_admission"], true, "{paused}");
     assert_eq!(paused["request"]["parent_instruction"], parent, "{paused}");
     assert_eq!(sent(paused), "/goal pause");
     // The Codex topic keeps the native goal path.
-    let codex_view = &bodies[7];
+    let codex_view = &bodies[13];
     assert_eq!(codex_view["kind"], "goal_inspection", "{codex_view}");
     assert!(codex_view.get("harness").is_none(), "{codex_view}");
     assert_ne!(codex_view["availability"], "gateway_retained");
     assert!(
-        replies[8]["text"]
+        replies[14]["text"]
             .as_str()
             .unwrap()
             .contains("native context"),
         "{}",
-        replies[8]
+        replies[14]
     );
     // The paused Gateway goal is read, not resumed.
-    let muse_view = &bodies[9];
+    let muse_view = &bodies[15];
     assert_eq!(muse_view["harness"], "muse", "{muse_view}");
     assert_eq!(
         muse_view["snapshot"]["goal"]["goal"]["status"], "paused",
@@ -1358,4 +1415,44 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     let retained = app.shared.store.gateway_goal(muse, HUMAN).unwrap().unwrap();
     assert_eq!(retained["status"], "paused", "{retained}");
     assert!(app.shared.store.gateway_goals_pending().unwrap().is_empty());
+
+    // A later turn with another original cannot execute the earlier control.
+    fixture.script(json!([["goal_execute", {"id":clear_id}]]));
+    let later = human_original(&app, entry, "Something else entirely").await;
+    reply(&app, &later).await;
+    let replies = fixture.replies();
+    let later_body = body(replies.last().unwrap());
+    assert_eq!(later_body["kind"], "goal_control_rejected", "{later_body}");
+    assert!(
+        later_body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not the one that authorized"),
+        "{later_body}"
+    );
+    assert_eq!(later_body["control"]["phase"], "prepared", "{later_body}");
+
+    // session_goal refuses before any effect when the harness moved.
+    let cfg = routing::profile(&app.shared).unwrap();
+    let planned = session_goal::plan(
+        &app,
+        &cfg,
+        entry,
+        HUMAN,
+        "native-turn",
+        Some("parent".into()),
+        json!({"action":"pause","selector":"t5","expected_harness":"codex"}),
+    )
+    .await
+    .unwrap();
+    let session_goal::Plan::Done(moved) = planned else {
+        panic!("A moved harness must not be forwarded");
+    };
+    assert_eq!(moved["kind"], "goal_rejected", "{moved}");
+    assert!(
+        moved["reason"]
+            .as_str()
+            .unwrap()
+            .contains("harness changed")
+    );
 }

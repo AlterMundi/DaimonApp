@@ -430,7 +430,13 @@ pub(super) fn tool_call(
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"The Claude-served general conversation has no Gateway-controlled native goal yet. Nothing was sent; goal_inspect reads its state."}));
                 }
-                match super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine) {
+                let engine=super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine);
+                // A Claude goal planned by session_goal reaches only a Claude target.
+                if goal_note.as_ref().is_some_and(|note| note.harness()=="claude") && !matches!(engine,Some(crate::interaction::ForegroundEngine::Claude)) {
+                    return Ok(json!({"kind":"goal_rejected","admitted":false,
+                        "reason":"The topic's harness changed since the goal was planned; nothing was sent."}));
+                }
+                match engine {
                     None => return super::goals::session_control(&app, target, human, &goal.action, condition).await,
                     Some(crate::interaction::ForegroundEngine::Claude) => {}
                     Some(_) => return super::goals::gateway_control(&app, &cfg, target, human, &goal.parent_instruction, &goal.action, condition).await,

@@ -6,9 +6,29 @@
 //! `goal_inspect` reports what Gateway itself retains for the topic: the goal
 //! commands it forwarded or the Gateway loop it runs. `goal_prepare` retains
 //! one immutable interpretation against that exact view without any effect;
-//! `goal_execute` submits it once through `session_goal` under the executing
-//! turn's current original, with the same authorship and budget rules as
-//! `session_request`. An uncertain outcome is never replayed.
+//! `goal_execute` submits it once through `session_goal`, with the same
+//! authorship and budget rules as `session_request`. An uncertain outcome is
+//! never replayed.
+//!
+//! Authority is tied to the intent: a control prepared without the current
+//! turn's own original (`input_ref`) is a proposal and never executes; a
+//! prepared control executes only in the turn that prepared it or in a turn
+//! whose original is that same `input_ref`. The harness is fixed at
+//! preparation, is part of the revision and is checked again by
+//! `session_goal` at the effect, so a topic moved to Codex never reaches the
+//! Codex goal control through this path.
+//!
+//! The revision covers what Gateway can observe: the goal commands it
+//! forwarded, the Gateway loop record, the topic's recent receiver-retained
+//! inputs (a `/goal` the human typed there included) and the harness. Goal
+//! changes made inside a Claude console without passing through Gateway (a
+//! repetition-guard clear or a session's own console goal) are not observable
+//! here, so a Claude `resume` is refused: it would re-arm a condition that
+//! may have been cleared outside Gateway. Use `start` with the condition the
+//! human states instead.
+//!
+//! Only a portable-harness general uses this path, and never for its own goal
+//! (the general's own Claude goal is served separately).
 use super::*;
 use crate::store::GoalAction;
 use serde::Deserialize;
@@ -78,9 +98,8 @@ fn selector(shared: &AppShared, target: SessionKey) -> String {
 /// Claude: the condition Gateway last forwarded and the last attributed change.
 /// Other portable harnesses: the Gateway goal loop record.
 pub(super) fn observed(shared: &AppShared, human: i64, target: SessionKey) -> Result<Value> {
-    let goal = if super::goals::portable_goal_unavailable(shared, target)
-        == Some(crate::interaction::ForegroundEngine::Claude.name())
-    {
+    let harness = super::goals::portable_goal_unavailable(shared, target);
+    let goal = if harness == Some(crate::interaction::ForegroundEngine::Claude.name()) {
         let condition = shared.store.bot_state_value(&format!(
             "claude_goal_condition:{}:{}",
             target.chat_id, target.thread_id
@@ -104,7 +123,12 @@ pub(super) fn observed(shared: &AppShared, human: i64, target: SessionKey) -> Re
             .map(|goal| json!({"control":"gateway_goal_loop","goal":goal}))
             .unwrap_or(Value::Null)
     };
-    let digest = sha2::Sha256::digest(goal.to_string().as_bytes());
+    // Any later input to the topic (a human /goal typed there included)
+    // changes the revision, as does a move to another harness.
+    let inputs = shared
+        .store
+        .interaction_recent_target_inputs(target, human)?;
+    let digest = sha2::Sha256::digest(json!([harness, goal, inputs]).to_string().as_bytes());
     let revision = format!(
         "gateway:{}",
         digest
@@ -113,7 +137,7 @@ pub(super) fn observed(shared: &AppShared, human: i64, target: SessionKey) -> Re
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    Ok(json!({"goal":goal,"revision":revision}))
+    Ok(json!({"harness":harness,"goal":goal,"revision":revision}))
 }
 
 /// Read-only inspection of a portable topic, shaped like the Codex inspection.
@@ -179,6 +203,47 @@ fn session_goal_arguments(plan: &Plan) -> std::result::Result<Value, &'static st
     }
 }
 
+/// The executing turn's own original reference, when it has one.
+fn current_original(shared: &AppShared, key: SessionKey, human: i64, local: i64) -> Option<Value> {
+    shared
+        .store
+        .interaction_portable_entry_source(key, human, local)
+        .ok()
+        .map(|source| json!(source.event_id))
+}
+
+/// The retained outcome of one submission. A refused controller call is a
+/// definite refusal before any effect: known unsent, so the same frozen intent
+/// may be executed again. Only a lost reply is uncertain.
+fn outcome(
+    reply: std::result::Result<crate::execution::ToolReply, oneshot::error::RecvError>,
+) -> (&'static str, Value) {
+    match reply {
+        Ok(reply) => {
+            let body = serde_json::from_str::<Value>(&reply.text)
+                .unwrap_or_else(|_| json!({"text":reply.text}));
+            let refused = matches!(
+                body["kind"].as_str(),
+                Some("goal_rejected" | "session_request_rejected" | "clarification_required")
+            ) || body["admitted"] == false;
+            if !reply.success {
+                (
+                    "known_unsent",
+                    json!({"refusal":body,"submitted":false,"automatic_retry":false}),
+                )
+            } else if refused {
+                ("rejected", body)
+            } else {
+                ("submitted", body)
+            }
+        }
+        Err(_) => (
+            "uncertain",
+            json!({"error":"Goal submission acknowledgment unavailable","automatic_retry":false}),
+        ),
+    }
+}
+
 fn read(shared: &AppShared, human: i64, entry: SessionKey, id: &str) -> Result<Option<Value>> {
     Ok(shared
         .store
@@ -209,7 +274,7 @@ pub(super) async fn tool(
     let Ok(cfg) = super::routing::profile(&app.shared) else {
         return Ok(None);
     };
-    if cfg.human_id != human || cfg.entry() != key {
+    if cfg.human_id != human || cfg.entry() != key || !request.harness.is_portable() {
         return Ok(None);
     }
     match operation {
@@ -228,9 +293,30 @@ pub(super) async fn tool(
                 return Ok(None);
             }
             let target = targets[0];
+            if target == cfg.entry() {
+                return Ok(Some(reject(
+                    "The general conversation's own goal is not connected to goal_prepare yet. Nothing was retained.",
+                )));
+            }
+            let harness = super::goals::portable_goal_unavailable(&app.shared, target);
             let args: Prepare = serde_json::from_value(args.clone())?;
             if let Some(reference) = &args.input_ref {
                 reference.validate()?;
+            }
+            let original = current_original(&app.shared, key, human, request.local_turn);
+            if let Some(reference) = &args.input_ref
+                && original.as_ref() != Some(&serde_json::to_value(reference)?)
+            {
+                return Ok(Some(reject(
+                    "input_ref must be this turn's own original (read inputs). Nothing was retained.",
+                )));
+            }
+            if harness == Some(crate::interaction::ForegroundEngine::Claude.name())
+                && matches!(args.plan.action, GoalAction::Resume)
+            {
+                return Ok(Some(reject(
+                    "A Claude topic's goal can be cleared outside Gateway (its repetition guard or its own console), so resume could re-arm a cleared condition. Use start with the condition the human states.",
+                )));
             }
             if args.reason.trim().is_empty() || args.reason.len() > 2000 {
                 return Ok(Some(reject("Give a bounded reason.")));
@@ -269,12 +355,21 @@ pub(super) async fn tool(
                 &Uuid::NAMESPACE_URL,
                 format!(
                     "portable-goal-control:{}",
-                    json!([human, key, target, plan, args.reason, request.local_turn])
+                    json!([
+                        human,
+                        key,
+                        target,
+                        plan,
+                        args.reason,
+                        args.input_ref,
+                        request.local_turn
+                    ])
                 )
                 .as_bytes(),
             );
             arguments["selector"] = json!(selector(&app.shared, target));
             arguments["request_id"] = json!(format!("goal-control-{}", id.simple()));
+            arguments["expected_harness"] = json!(harness);
             let id = id.to_string();
             let _claim = CLAIMS.lock().expect("portable goal claims poisoned");
             if let Some(existing) = read(&app.shared, human, key, &id)? {
@@ -285,12 +380,22 @@ pub(super) async fn tool(
             if closed.is_cancelled() {
                 bail!("Goal intent controller expired before retention");
             }
-            let value = json!({"id":id,"phase":"prepared","harness":super::goals::portable_goal_unavailable(&app.shared,target),
-                "intent":{"entry":key,"target":target,"target_binding":args.target_binding,"plan":plan,
-                    "reason":args.reason,"input_ref":args.input_ref,"session_goal":arguments,
-                    "prepared_in_turn":request.local_turn,"expires_at":Utc::now().timestamp()+WINDOW_SECONDS,
-                    "created_at":Utc::now().to_rfc3339()},
-                "authority":"Executed through session_goal under the executing turn's current original, with its authorship and budget."});
+            // Without the human's own original this is only a proposal.
+            let phase = if args.input_ref.is_some() {
+                "prepared"
+            } else {
+                "awaiting_confirmation"
+            };
+            let value = json!({"id":id,"phase":phase,"harness":harness,
+            "intent":{"entry":key,"target":target,"target_binding":args.target_binding,"plan":plan,
+                "reason":args.reason,"input_ref":args.input_ref,"session_goal":arguments,
+                "prepared_in_turn":request.local_turn,"expires_at":Utc::now().timestamp()+WINDOW_SECONDS,
+                "created_at":Utc::now().to_rfc3339()},
+            "authority":if args.input_ref.is_some() {
+                "Executes once through session_goal in this turn or a turn whose original is this input_ref, with that original's authorship and budget."
+            } else {
+                "Proposal: it never executes. Ask the human; prepare again with the confirming turn's input_ref."
+            }});
             save(&app.shared, human, key, &value)?;
             Ok(Some(
                 json!({"kind":"goal_control","new_intent":true,"control":value,"native_mutation":false}),
@@ -311,6 +416,22 @@ pub(super) async fn tool(
                 let _claim = CLAIMS.lock().expect("portable goal claims poisoned");
                 value = read(&app.shared, human, key, &selection.id)?
                     .context("Portable goal control unavailable")?;
+                if value["phase"] == "awaiting_confirmation" {
+                    return Ok(Some(
+                        json!({"kind":"goal_control_rejected","native_mutation":false,"control":value,
+                        "reason":"This control is a proposal without the human's original. Ask the human, then prepare again with the confirming turn's input_ref."}),
+                    ));
+                }
+                let same_turn = value["intent"]["prepared_in_turn"] == json!(request.local_turn);
+                let same_original = !value["intent"]["input_ref"].is_null()
+                    && current_original(&app.shared, key, human, request.local_turn).as_ref()
+                        == Some(&value["intent"]["input_ref"]);
+                if !same_turn && !same_original {
+                    return Ok(Some(
+                        json!({"kind":"goal_control_rejected","native_mutation":false,"control":value,
+                        "reason":"This turn's original is not the one that authorized this control. Nothing was sent."}),
+                    ));
+                }
                 if !matches!(value["phase"].as_str(), Some("prepared" | "known_unsent")) {
                     // Submitted, rejected and uncertain outcomes are never replayed.
                     return Ok(Some(value));
@@ -320,8 +441,10 @@ pub(super) async fn tool(
                     .is_none_or(|deadline| deadline <= Utc::now().timestamp())
                 {
                     Some("The prepared goal control expired before execution; prepare it again.")
-                } else if super::goals::portable_goal_unavailable(&app.shared, target).is_none() {
-                    Some("The target no longer uses a portable harness.")
+                } else if json!(super::goals::portable_goal_unavailable(&app.shared, target))
+                    != value["harness"]
+                {
+                    Some("The target's harness changed after preparation; nothing was sent.")
                 } else if app
                     .shared
                     .store
@@ -366,29 +489,7 @@ pub(super) async fn tool(
                 portable_local,
             )
             .await;
-            let (phase, result) = match reply {
-                Ok(reply) => {
-                    let body = serde_json::from_str::<Value>(&reply.text)
-                        .unwrap_or_else(|_| json!({"text":reply.text}));
-                    let refused = matches!(
-                        body["kind"].as_str(),
-                        Some(
-                            "goal_rejected" | "session_request_rejected" | "clarification_required"
-                        )
-                    ) || body["admitted"] == false;
-                    if reply.success && refused {
-                        ("rejected", body)
-                    } else if reply.success {
-                        ("submitted", body)
-                    } else {
-                        ("uncertain", json!({"refusal":body,"automatic_retry":false}))
-                    }
-                }
-                Err(_) => (
-                    "uncertain",
-                    json!({"error":"Goal submission acknowledgment unavailable","automatic_retry":false}),
-                ),
-            };
+            let (phase, result) = outcome(reply);
             value["phase"] = json!(phase);
             value["result"] = result;
             save(&app.shared, human, key, &value)?;
@@ -396,5 +497,42 @@ pub(super) async fn tool(
             Ok(Some(value))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_refused_call_is_known_unsent_and_only_a_lost_reply_is_uncertain() {
+        let reply =
+            |success, text: Value| Ok(crate::execution::ToolReply::new(success, text.to_string()));
+        let refused = outcome(reply(
+            false,
+            json!({"kind":"local_session_operation_refused","replayed":false}),
+        ));
+        assert_eq!(refused.0, "known_unsent");
+        assert_eq!(refused.1["submitted"], false);
+        assert_eq!(
+            outcome(reply(
+                true,
+                json!({"kind":"goal_rejected","admitted":false})
+            ))
+            .0,
+            "rejected"
+        );
+        assert_eq!(
+            outcome(reply(
+                true,
+                json!({"kind":"local_session_request","new_admission":true})
+            ))
+            .0,
+            "submitted"
+        );
+        let (send, receive) = oneshot::channel::<crate::execution::ToolReply>();
+        drop(send);
+        let lost = receive.await;
+        assert_eq!(outcome(lost).0, "uncertain");
     }
 }
