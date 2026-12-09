@@ -36,12 +36,34 @@ Anthropic API. The response streams back unchanged.
   seat-proxy.py serve CONFIG
   seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
 
+A body on another host reaches a unix socket body with "peerUid" through an
+SSH unix-socket forward made as a dedicated per-body account (uid U) on the
+pool host. The proxy reads the connecting process's uid (SO_PEERCRED) and
+serves only U: the OS account is the body's identity. The socket's directory
+is created 0711 and owned by the proxy's user, so no other user can take its
+place. Required sshd block for that account (never the pool owner's):
+  Match User seat-<body>
+      ChrootDirectory /srv/seat-chroot/<body>
+      AllowStreamLocalForwarding local
+      AllowTcpForwarding no
+      PermitOpen none
+      PermitTTY no
+      X11Forwarding no
+      AllowAgentForwarding no
+      PermitListen none
+      ForceCommand /bin/false
+The chroot (root-owned, not writable by the account) holds only the proxy
+socket's directory, bind-mounted read-only, so stream-local forwarding can
+reach no other socket on the host (X displays, D-Bus, journal, ssh). The
+account has no supplementary groups and a nologin shell.
+Body side: ssh -N -L /run/seat-proxy/claude.sock:<socket path inside the chroot> seat-<body>@<pool host>.
+
 `bridge` runs inside a VM guest: Claude Code there uses
 ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
 
 CONFIG (private, 0600):
   {"pool": "<pool file>", "state": "<private dir>",
-   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>",
+   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>" [, "peerUid": U],
                          "dailyRequests": N}},
    "perSlot": 4}
 """
@@ -59,6 +81,7 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -109,10 +132,13 @@ def load_config(path):
     per_slot = config.get("perSlot", 4)
     if type(per_slot) is not int or not 1 <= per_slot <= 32:
         raise ValueError("invalid seat proxy configuration")
-    listeners = set()
+    listeners, peers = set(), set()
     for name, body in bodies.items():
         if (not NAME.fullmatch(name) or not isinstance(body, dict)
-                or set(body) not in ({"socket", "dailyRequests"}, {"vsock", "dailyRequests"})
+                or set(body) not in ({"socket", "dailyRequests"}, {"socket", "dailyRequests", "peerUid"},
+                                     {"vsock", "dailyRequests"})
+                or ("peerUid" in body and (type(body["peerUid"]) is not int or body["peerUid"] < 1
+                                           or body["peerUid"] == os.getuid()))
                 or type(body["dailyRequests"]) is not int or not 1 <= body["dailyRequests"] <= 1_000_000):
             raise ValueError("invalid seat proxy body")
         if "socket" in body:
@@ -124,9 +150,11 @@ def load_config(path):
                      and type(vsock["cid"]) is int and 3 <= vsock["cid"] < 2 ** 32 - 1
                      and type(vsock["port"]) is int and 1024 <= vsock["port"] < 2 ** 32 - 1)
             listener = ("vsock", vsock.get("port")) if valid else None
-        if not valid or listener in listeners:
+        if not valid or listener in listeners or body.get("peerUid") in peers:
             raise ValueError("invalid seat proxy body")
         listeners.add(listener)
+        if "peerUid" in body:
+            peers.add(body["peerUid"])
     return config
 
 
@@ -383,6 +411,17 @@ class VsockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    peer_uid = None  # None: the socket is private (0600) and only its owner connects.
+
+    def verify_request(self, request, client_address):
+        if self.peer_uid is None:
+            return True
+        try:
+            _, uid, _ = struct.unpack("3i", request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                               struct.calcsize("3i")))
+        except OSError:
+            return False
+        return uid == self.peer_uid
 
     def get_request(self):
         request, _ = super().get_request()
@@ -410,7 +449,11 @@ def serve(config_path, ready=None):
             servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
             continue
         path = Path(body["socket"])
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        peer = body.get("peerUid")
+        path.parent.mkdir(mode=0o711 if peer else 0o700, parents=True, exist_ok=True)
+        info = path.parent.stat()
+        if info.st_uid != os.getuid() or (not peer and info.st_mode & 0o077):
+            raise ValueError("seat proxy socket directory must be the proxy user's and private")
         if path.is_socket():
             path.unlink()
         previous = os.umask(0o177)
@@ -418,7 +461,13 @@ def serve(config_path, ready=None):
             server = UnixServer(str(path), handler)
         finally:
             os.umask(previous)
-        os.chmod(path, 0o600)
+        if peer:
+            # Reachable by the per-body account only: SO_PEERCRED is checked per connection.
+            server.peer_uid = peer
+            os.chmod(path.parent, 0o711)
+            os.chmod(path, 0o666)
+        else:
+            os.chmod(path, 0o600)
         servers.append(server)
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
     for thread in threads:
