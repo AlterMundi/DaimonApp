@@ -1256,8 +1256,10 @@ def hooks_settings(state, pool=None, waiting_dir=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
+    # PostToolUse(Failure): the loop guard inside one turn (human-waiting-hook.py tool_decision).
     return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
-                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
+                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir),
+                      "PostToolUse": entry, "PostToolUseFailure": entry},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             # Nobody reads a console's suggested next prompt, and its faint text
             # in the composer looked like a typed draft (visible_screen).
