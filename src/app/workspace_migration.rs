@@ -8,7 +8,7 @@
 
 use super::creation::{
     topic_workspace_fixed_worker, topic_workspace_pinned, workspace_for_migration,
-    workspace_migration_plan,
+    workspace_for_topic, workspace_migration_plan,
 };
 use super::*;
 use crate::store::WorkspaceMigration;
