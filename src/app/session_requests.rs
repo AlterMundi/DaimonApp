@@ -458,6 +458,16 @@ pub(super) fn tool_call(
                 if !crate::interaction::native_claude_goal(&text) {
                     return Ok(json!({"kind":"goal_rejected","admitted":false,"reason":"Condition exceeds 4000 characters."}));
                 }
+                // A clear, pause or completion supersedes a native goal set that
+                // has not reached the console yet: it is withdrawn, never
+                // delivered after the goal is over.
+                if matches!(goal.action.as_str(), "clear" | "pause") {
+                    let withdrawn = app.shared.store.cancel_pending_claude_goal_sets(target, human)?;
+                    if !withdrawn.is_empty() {
+                        tracing::info!(topic = target.thread_id, withdrawn = withdrawn.len(),
+                            "Pending native goal set withdrawn by a later goal change");
+                    }
+                }
                 let mut send=json!({"parent_instruction":goal.parent_instruction,"request_id":goal.request_id,
                     "selector":format!("t{}",target.thread_id),"text":text});
                 if let Some(hold)=goal.hold { send["hold"]=hold; }

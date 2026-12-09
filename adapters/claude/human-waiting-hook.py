@@ -181,10 +181,79 @@ def remove_if(path, operation):
         pass
 
 
+REPEAT_CONTINUATIONS = 3
+REPEAT_SIMILARITY = 0.9
+BLOCKED = "out-of-turn-blocked.json"
+
+
+def _norm(text):
+    return " ".join(text.lower().split())
+
+
+def near_identical(first, second):
+    a, b = _norm(first), _norm(second)
+    if len(a) < 20 or len(b) < 20:
+        return a == b
+    import difflib
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() >= REPEAT_SIMILARITY
+
+
+def replies_since_prompt(rows):
+    """Main-thread final replies since the last typed prompt, oldest first."""
+    replies = []
+    for _, row in rows:
+        if typed_prompt(row):
+            replies = []
+        elif row.get("type") == "assistant" and not row.get("isSidechain"):
+            message = row.get("message") or {}
+            if message.get("stop_reason") == "end_turn":
+                text = "".join(item.get("text", "") for item in message.get("content", [])
+                               if isinstance(item, dict) and item.get("type") == "text").strip()
+                if text:
+                    replies.append(text)
+    return replies
+
+
+def repeating(transcript):
+    """More than REPEAT_CONTINUATIONS automatic continuations in a row whose
+    replies are near-identical to the one before: the goal makes no progress."""
+    rows, _ = tail_rows(transcript)
+    replies = replies_since_prompt(rows)[-(REPEAT_CONTINUATIONS + 1):]
+    return (len(replies) == REPEAT_CONTINUATIONS + 1
+            and all(near_identical(a, b) for a, b in zip(replies, replies[1:])))
+
+
+def out_of_turn_blocked(state_dir, transcript):
+    """A Gateway operation the goal needs was refused because no Gateway turn
+    is open, and nobody typed a prompt since: continuing cannot progress."""
+    path = Path(state_dir) / BLOCKED
+    try:
+        blocked = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    offset = blocked.get("offset") if isinstance(blocked, dict) else None
+    if not isinstance(offset, int) or prompt_since(transcript, offset):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return None
+    return blocked.get("operation") if isinstance(blocked.get("operation"), str) else "controller"
+
+
 def stop_decision(event, state, now=None):
     goal = goal_state(event.get("transcript_path"))
     if not goal:
         return None  # No native goal: Claude stops by itself, nothing to change.
+    blocked = out_of_turn_blocked(state["dir"], event.get("transcript_path"))
+    if blocked:
+        return {"decision": "goal_blocked", "operation": blocked,
+                "reason": f"{GUARD_PREFIX} the goal's next step ({blocked}) needs a Gateway turn, which "
+                          "this console does not have now; goal paused until the next message."}
+    if repeating(event.get("transcript_path")):
+        return {"decision": "goal_repeating",
+                "reason": f"{GUARD_PREFIX} the goal repeated a near-identical reply "
+                          f"{REPEAT_CONTINUATIONS} times in a row; goal paused until the next message."}
     hold = own_hold(state["dir"], goal, event.get("transcript_path"))
     if hold is not None and hold.get("action") != "resume":
         return {"decision": "goal_held", "action": hold.get("action"),

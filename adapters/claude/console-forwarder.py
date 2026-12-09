@@ -231,6 +231,17 @@ def accepted(result):
     return bool(result[0] if isinstance(result, tuple) else result)
 
 
+def own_goal_withdraw(gateway, config, chat, thread):
+    """Ask Gateway to withdraw this topic's session goal sets not yet delivered
+    to the console. True once Gateway answered."""
+    try:
+        result = subprocess.run([gateway, "--control", config, "topics", "own-goal-withdraw", chat, thread],
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def own_goal_allowed(gateway, config, chat, thread):
     """(allowed, reason): Gateway refuses while a Coordinated Stop holds the
     topic or for an arbiter topic. Unreachable means not allowed now."""
@@ -353,7 +364,7 @@ def remove_hold(path, operation):
 
 
 def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=post, console=None,
-                  lock=None, allowed=own_goal_allowed):
+                  lock=None, allowed=own_goal_allowed, withdraw=own_goal_withdraw):
     """Announce the session's own goal change and apply clear or set natively.
 
     Typing happens only outside Gateway turns, after Gateway confirmed no
@@ -386,6 +397,10 @@ def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=po
         return False
 
     local = hold.get("via") != "gateway"
+    if (local and hold.get("action") in ("pause", "clear", "complete") and not hold.get("withdrawn")
+            and withdraw(gateway, config, chat, thread)):
+        # A goal set still queued in Gateway must not start the goal again.
+        hold["withdrawn"] = changed = True
     if local and not hold.get("announced") and hold.get("action") in ("pause", "resume"):
         changed |= announce()
     if hold.get("action") == "resume" and (hold.get("announced") or not local):

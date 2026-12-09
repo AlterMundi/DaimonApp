@@ -61,6 +61,19 @@ originals still **queued** count; one already pasted into the running turn
   delivers the message. The goal stays set; Claude shows it paused until the
   next message. Without an active goal the Stop is unchanged.
 
+The same Stop side also pauses a native goal that cannot progress, with nobody
+waiting:
+
+- **Refused outside a turn.** When the console's `gateway` MCP refuses an
+  operation because no Gateway turn holds the controller (for example a
+  `session_request` a goal's last step needs), it records it
+  (`out-of-turn-blocked.json`). The next Stop ends the continuation ("the
+  goal's next step (session_request) needs a Gateway turn…"). The next typed
+  prompt clears it.
+- **Repetition.** More than three automatic continuations in a row whose
+  replies are near-identical to the one before (normalised text, similarity
+  at least 0.9; short replies must match exactly) end the continuation.
+
 The worker treats any Stop receipt with `preventedContinuation: true` after
 the answer as the turn's terminal (also in retained recovery), whichever
 Gateway hook ended it, whatever goal feedback or notice rows Claude writes
@@ -102,6 +115,22 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   native goal and the hold.
 
 Another topic's goal (`selector`) still goes through a Gateway turn.
+
+A session's goal set travels to its Claude console as a queued `/goal`
+input, delivered at the next turn boundary. A later `clear`, `pause` or
+`complete` from a session, or the human's own `/goal`, withdraws every such
+set for that topic that has not crossed the native submission fence, so a goal
+that is already over is never started afterwards (Harmonic Flow incident,
+2026-12-09). Human text and goal controls (clear, pause, resume, status) are
+never withdrawn. The withdrawal runs before the clear or pause itself is
+admitted, so it never withdraws the change that caused it. A pause, clear or
+complete a session applies in its console without a Gateway turn reaches the
+same withdrawal through the console forwarder (owner control
+`topics own-goal-withdraw CHAT THREAD`), once per change.
+
+A session blocked on a step it cannot do from its turn calls `session_goal`
+`pause`: it works inside native goal continuations and ends the loop at the
+next stop.
 
 ## Not covered
 
