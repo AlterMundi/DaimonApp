@@ -40,6 +40,71 @@ account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+# SGR sequences and the other escapes tmux capture-pane -e can print.
+ANSI_SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+ANSI_OTHER = re.compile(r"\x1b(?:\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
+
+
+def sgr_faint(parameters, faint):
+    """Whether text after one SGR sequence is faint.
+
+    Only a standalone 2 turns faint on; 0, an empty sequence and 22 turn it
+    off. The operands of an extended colour (38, 48 or 58 followed by 5;n or
+    2;r;g;b, with ; or : separators) are skipped, so the 2 in "38;2;r;g;b" or
+    "38;5;2" is a colour, never faint.
+    """
+    if parameters == "":
+        return False
+    codes = parameters.split(";")
+    index = 0
+    while index < len(codes):
+        code = codes[index]
+        if ":" in code:
+            # Colon form keeps its operands inside one parameter: 38:2::r:g:b.
+            index += 1
+            continue
+        if code in ("38", "48", "58"):
+            mode = codes[index + 1] if index + 1 < len(codes) else ""
+            index += 3 if mode == "5" else 6 if mode == "2" else 2
+            continue
+        if code == "2":
+            faint = True
+        elif code in ("", "0", "22"):
+            faint = False
+        index += 1
+    return faint
+
+
+def faint_free(line):
+    """The line without its faint (SGR 2) spans and without escapes."""
+    kept, faint, position = [], False, 0
+    for found in ANSI_SGR.finditer(line):
+        if not faint:
+            kept.append(line[position:found.start()])
+        faint = sgr_faint(found.group(1), faint)
+        position = found.end()
+    if not faint:
+        kept.append(line[position:])
+    return ANSI_OTHER.sub("", "".join(kept))
+
+
+def visible_screen(raw):
+    """The screen as plain text, without the composer's prompt suggestion.
+
+    Claude Code shows a predicted next prompt as faint text after "❯" in an
+    empty composer (#Refactor, 2026-12-09 05:01-05:03Z: "❯ seguí con Emma y
+    los chicos"). A plain capture shows it as a typed draft, so an idle
+    console paused on its quota countdown refused every seat transfer with
+    console_writer_busy. Only the composer line drops faint text; spinner and
+    footer hints keep theirs.
+    """
+    lines = []
+    for line in raw.splitlines():
+        plain = ANSI_OTHER.sub("", ANSI_SGR.sub("", line))
+        if plain.lstrip().startswith("❯"):
+            plain = faint_free(line)
+        lines.append(plain)
+    return "\n".join(lines) + ("\n" if raw.endswith("\n") else "")
 # Claude's active spinner: a glyph, a verb and an ellipsis ("✻ Thinking…").
 # A finished turn reads "✻ Worked for 3m", without the ellipsis.
 SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
@@ -292,8 +357,10 @@ class Console:
 
 
     def screen(self):
-        out = self.tmux("capture-pane", "-p", "-t", "main", check=False, capture=True)
-        return out.stdout if out.returncode == 0 else ""
+        # With -e the faint prompt suggestion Claude Code shows in an empty
+        # composer can be told apart from text someone typed (visible_screen).
+        out = self.tmux("capture-pane", "-p", "-e", "-t", "main", check=False, capture=True)
+        return visible_screen(out.stdout) if out.returncode == 0 else ""
 
     def working(self):
         # Only the live region counts: scrollback keeps old "esc to cancel"
@@ -1192,6 +1259,9 @@ def hooks_settings(state, pool=None, waiting_dir=None):
     return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
                       "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
+            # Nobody reads a console's suggested next prompt, and its faint text
+            # in the composer looked like a typed draft (visible_screen).
+            "promptSuggestionEnabled": False,
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
