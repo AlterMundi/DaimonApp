@@ -327,6 +327,29 @@ class ActivityIO(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)  # Unknown delivery is never replayed.
         database.close()
 
+    def test_status_is_not_supplemented_for_a_topic_served_outside_codex(self):
+        # Refactor, 2026-12-09 02:27Z: an idle Claude topic with a retained Codex
+        # thread got a second /status line with the Codex account's weekly quota.
+        database = sqlite3.connect(':memory:')
+        database.row_factory = sqlite3.Row
+        database.executescript('''CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY,
+            payload_json TEXT,status TEXT,updated_at TEXT);
+            CREATE TABLE users(tg_user_id INTEGER PRIMARY KEY,allowed INTEGER);
+            CREATE TABLE sessions(id INTEGER,chat_id INTEGER,thread_id INTEGER,codex_thread_id TEXT,creator_user_id INTEGER);
+            CREATE TABLE turns(id INTEGER,session_id INTEGER,execution_harness TEXT);
+            INSERT INTO users VALUES(1,1);
+            INSERT INTO sessions VALUES(63,100,7,'retained-codex',1),(64,100,8,'codex-a',1);
+            INSERT INTO turns VALUES(1,63,'codex'),(2,63,'claude'),(3,64,'claude'),(4,64,'codex');''')
+        requests = activity.StatusRequests(database, self.telegram, self.root / 'served.json')
+        for identifier, topic in ((1, 7), (2, 8)):
+            payload = {'message': {'chat': {'id': 100}, 'message_thread_id': topic,
+                'from': {'id': 1}, 'message_id': identifier + 1000, 'text': '/status'}}
+            database.execute("INSERT INTO incoming_updates VALUES(?,?,'handled',datetime('now'))",
+                             (identifier, json.dumps(payload)))
+        requests.respond({'100:7': '◻️ Idle', '100:8': '◻️ Idle'}, lambda: 'weekly 0% available')
+        self.assertEqual([payload['message_thread_id'] for _, payload in self.calls], [8])
+        database.close()
+
     def test_disconnect_and_recovery_replace_live_claim_without_waiting_for_cadence(self):
         self.publisher.update('100:7', 100, 7, 'turn-a', 'Working', 100)
         self.publisher.update('100:7', 100, 7, 'turn-a', '⚠️ Connection unavailable', 101)
