@@ -378,6 +378,21 @@ impl TelegramClient {
         message_id: i64,
         emoji: &str,
     ) -> Result<bool> {
+        self.post_message_reaction(chat_id, message_id, Some(emoji))
+            .await
+    }
+
+    /// Best-effort removal of the bot's reaction on a human's original.
+    pub async fn clear_message_reaction(&self, chat_id: i64, message_id: i64) -> Result<bool> {
+        self.post_message_reaction(chat_id, message_id, None).await
+    }
+
+    async fn post_message_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) -> Result<bool> {
         #[derive(Serialize)]
         struct Reaction<'a> {
             #[serde(rename = "type")]
@@ -388,7 +403,7 @@ impl TelegramClient {
         struct Payload<'a> {
             chat_id: i64,
             message_id: i64,
-            reaction: [Reaction<'a>; 1],
+            reaction: Vec<Reaction<'a>>,
         }
 
         self.post(
@@ -396,10 +411,13 @@ impl TelegramClient {
             Some(&Payload {
                 chat_id,
                 message_id,
-                reaction: [Reaction {
-                    kind: "emoji",
-                    emoji,
-                }],
+                reaction: emoji
+                    .map(|emoji| Reaction {
+                        kind: "emoji",
+                        emoji,
+                    })
+                    .into_iter()
+                    .collect(),
             }),
         )
         .await

@@ -188,6 +188,12 @@ if(require.main===module)(async()=>{
   assert.equal(receipts()['Failing question'],'received');
   r.turn('b',23,'running');r.turn('b',23,'failed');
   assert.equal(receipts()['Failing question'],'failed');
+  // A turn the human stopped is not a failure: the working label goes away.
+  r.original('b','rc-5','Stopped question',{update:45});r.instruction('b','rc-5','accepted',25);
+  r.turn('b',25,'running');
+  assert.equal(receipts()['Stopped question'],'working');
+  r.turn('b',25,'interrupted');
+  assert.equal(receipts()['Stopped question'],undefined);
   r.original('b','rc-4','Held question',{update:44});r.instruction('b','rc-4','retained_unsent');
   assert.equal(receipts()['Held question'],'held');
   r.instruction('b','rc-4','accepted',24);r.turn('b',24,'running');

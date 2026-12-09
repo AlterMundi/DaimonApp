@@ -1,9 +1,11 @@
 //! The visible Telegram receipt on a human's original, after stage one
 //! (`RECEIVED`, set when the Gateway receives the message): `ACCEPTED` once
 //! the selected harness natively accepted the message (the model has it and
-//! is preparing its reply), then `DONE` when the answer is finished,
-//! `FAILED` when its turn ended without one, or `HELD` while it is retained
-//! unsent for capacity or a usage limit. The store records each stage once
+//! is preparing its reply), then `DONE` once its turn completed and the
+//! answer was observed sent, `FAILED` when its turn failed without one, no
+//! reaction at all when its turn was interrupted or cancelled (a Stop the
+//! human asked for is not a failure), or `HELD` while it is retained unsent
+//! for capacity or a usage limit. The store records each stage once
 //! (see store/acceptance_reactions.rs); a finished answer is never
 //! downgraded. All are best effort; a failed reaction never affects the
 //! input. Telegram's reaction set has no check mark, cross or hourglass, so
@@ -14,9 +16,9 @@ use super::*;
 pub(super) const RECEIVED: &str = "👀";
 /// The harness natively accepted it: the model is preparing the reply.
 pub(super) const ACCEPTED: &str = "✍";
-/// The answer is finished.
+/// The turn completed and its answer was observed sent.
 pub(super) const DONE: &str = "👌";
-/// The turn ended without an answer.
+/// The turn failed without an answer.
 pub(super) const FAILED: &str = "😱";
 /// Retained unsent until capacity or a usage window allows it.
 pub(super) const HELD: &str = "😴";
@@ -55,14 +57,19 @@ pub(super) fn wake(shared: &Arc<AppShared>) {
             }
         };
         for (chat, message, stage) in claimed {
-            let Some(emoji) = reaction(&stage) else {
+            // An interrupted or cancelled turn only removes the working
+            // reaction: the Stop was the human's own request.
+            let sent = if stage == "cleared" {
+                shared.telegram.clear_message_reaction(chat, message).await
+            } else if let Some(emoji) = reaction(&stage) {
+                shared
+                    .telegram
+                    .set_message_reaction(chat, message, emoji)
+                    .await
+            } else {
                 continue;
             };
-            if let Err(error) = shared
-                .telegram
-                .set_message_reaction(chat, message, emoji)
-                .await
-            {
+            if let Err(error) = sent {
                 tracing::debug!(%error, stage, "Telegram did not accept the lifecycle reaction");
             }
         }
@@ -80,5 +87,6 @@ mod tests {
         }
         assert!(allowed.contains(&super::RECEIVED));
         assert_eq!(super::reaction("received"), None);
+        assert_eq!(super::reaction("cleared"), None);
     }
 }

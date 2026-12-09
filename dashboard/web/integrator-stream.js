@@ -20,8 +20,10 @@
   const SETTLED_LABELS = new Set(["uncertain", "rejected", "cancelled"]);
   // An original retained unsent until capacity or a usage window allows it.
   const HELD_PHASES = new Set(["retained_unsent", "retained"]);
-  // Turn statuses that ended without an answer.
-  const FAILED_TURNS = new Set(["failed", "interrupted", "cancelled"]);
+  // Turn statuses that ended without an answer: a failure, or a Stop the
+  // human asked for, which only removes the working label.
+  const FAILED_TURNS = new Set(["failed"]);
+  const STOPPED_TURNS = new Set(["interrupted", "cancelled"]);
   // Replies whose text is a native turn reply the selected history can read
   // again (Listen and Continue reading resolve it there on demand).
   const TURN_REPLIES = new Set(["interaction_native_messages", "interaction_results", "turns"]);
@@ -208,6 +210,7 @@
         original.receipt = answered ? "done"
           : HELD_PHASES.has(phase) || HELD_PHASES.has(original.input_phase) ? "held"
           : FAILED_TURNS.has(status) ? "failed"
+          : STOPPED_TURNS.has(status) ? undefined
           : original.native_accepted || (running && phase === "accepted") ? "working" : "received";
       }
     }

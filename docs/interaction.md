@@ -3425,22 +3425,33 @@ native acceptance of a direct original for Claude SDK and console, Antigravity,
 Muse and other portable workers), and SQLite triggers on those receipts are
 the single writer of the stage, sent once per message within ten minutes.
 The reaction then follows the original to its end, recorded once per stage
-by SQLite triggers on the same settle points: 👌 when the answer is finished
-(its turn completed), 😱 when its turn failed, was interrupted or cancelled
-without an answer, and 😴 while it is held unsent for capacity or a usage
-limit (a direct routed original retained unsent, a Claude-served general's
-original refused for a usage window, a retained Codex general refusal, which
-its continuation then answers). Telegram's reaction set has no ✅, ❌ or ⏳,
-so these allowed emoji stand for them. A steered original finishes with the
-turn that answers it. An original the general routes elsewhere finishes with
-the general's own reply to it; the routed worker's result is not awaited. A
-finished answer is final: a late acceptance never replaces 👌, and a held
-original taken up again goes back to ✍. The newest unsent stage replaces an
-older one, so each message gets at most one request per stage, sent in
-order. Neither reaction is a reply. The web session view shows the same
-stages on the human bubble (✓ received, ✍ model working, ✅ answered, ❌
-failed, ⏳ held) from the integrator stream's acceptance, phase and turn
-statuses. A turn accepts up to
+by SQLite triggers on the same settle points: 👌 once its turn completed and
+that turn's answer was observed sent to Telegram (the Codex turn message
+Telegram accepted, a delivered routed result with its Telegram message
+receipt, or a sent part of the projected final answer or of the
+Claude-served general's echoed reply), 😱 when its turn failed without an
+answer, and 😴 while it is held unsent for capacity or a usage limit (a
+direct routed original retained unsent, a Claude-served general's original
+refused for a usage window, a retained Codex general refusal of an
+acknowledged original, which its continuation then answers). A completed
+turn whose answer was never observed sent gets no 👌. A turn the human
+stopped (interrupted or cancelled) only removes ✍: a Stop is not a failure,
+so nothing replaces it. Telegram's reaction set has no ✅, ❌ or ⏳, so these
+allowed emoji stand for them. A steered original finishes with the turn that
+answers it; a steer attempt the turn never acknowledged is not settled by it.
+An original the general routes elsewhere finishes with the general's own
+reply to it; the routed worker's result is not awaited. A finished answer is
+final: done rows outlive the pruning of older stages, so neither a late
+acceptance nor a later settlement replaces 👌. A held direct routed original
+taken up again goes back to ✍; a held original of a Claude-served general
+keeps 😴 until it is answered. The newest unsent stage replaces an older
+one, so each message gets at most one request per stage, sent in order. The
+requests are best effort: one Telegram drops (a rate limit, say) is not
+retried, and the earlier reaction stays. Neither reaction is a reply. The
+web session view shows the same stages on the human bubble (✓ received, ✍
+model working, ✅ answered once the reply appears in the stream, ❌ failed,
+⏳ held, and no label after a Stop) from the integrator stream's acceptance,
+phase and turn statuses. A turn accepts up to
 32 live corrections. A typed correction whose closing clause is exactly one stop
 phrase, exclaimed or in capitals ("probemos si anda: PARA!!!"), is a stop order.
 A committed human original that waits more than ten seconds for another

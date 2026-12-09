@@ -3350,6 +3350,8 @@ mod tests {
             vec![(100, 1, "accepted".to_owned())]
         );
         assert!(store.claim_reaction_lifecycle().unwrap().is_empty());
+        // Telegram accepted the answer: the completed turn is done for it.
+        store.record_turn_answer_sent(turn).unwrap();
         store
             .record_turn_finished(turn, "completed", Some("answer"))
             .unwrap();
