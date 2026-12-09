@@ -348,8 +348,22 @@ class Unavailable(Exception):
 
 # The seat proxy's route: its socket or URL plus the placeholder subscription
 # credentials the console runs with (the proxy swaps in the real ones).
-PROXY_ENV = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
-             "CLAUDE_CODE_SUBSCRIPTION_TYPE")
+PROXY_ROUTE = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL")
+PROXY_CREDENTIALS = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SUBSCRIPTION_TYPE")
+PROXY_ENV = PROXY_ROUTE + PROXY_CREDENTIALS
+# console-worker.py / code-mode-worker.py SEAT_PROXY_PLACEHOLDER: the bearer a
+# seat-proxied console holds, which the proxy replaces; never a credential.
+SEAT_PROXY_PLACEHOLDER = "seat-proxy-placeholder-not-a-credential"
+
+
+def seat_proxy_env(environ):
+    """The seat-proxy route of this console. The two credential variables are
+    forwarded only with a route variable present and the token being the
+    proxy placeholder; any other token in the environment is never copied."""
+    route = {key: environ[key] for key in PROXY_ROUTE if environ.get(key)}
+    if route and environ.get("CLAUDE_CODE_OAUTH_TOKEN") == SEAT_PROXY_PLACEHOLDER:
+        route.update({key: environ[key] for key in PROXY_CREDENTIALS if environ.get(key)})
+    return route
 
 
 def decider_seat(state_dir, exclude=()):
@@ -362,7 +376,7 @@ def decider_seat(state_dir, exclude=()):
         if "caller" in exclude:
             raise
         own = os.environ.get("CLAUDE_CONFIG_DIR")
-        proxy = {key: os.environ[key] for key in PROXY_ENV if os.environ.get(key)}
+        proxy = seat_proxy_env(os.environ)
         binary = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
         if not (own or proxy) or not Path(binary).exists():
             raise Unavailable("no usable seat") from None

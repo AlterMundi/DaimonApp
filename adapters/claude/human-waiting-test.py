@@ -529,7 +529,7 @@ class Guard(unittest.TestCase):
 
     def test_the_seat_proxy_route_carries_its_placeholder_credentials(self):
         proxy = {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock", "ANTHROPIC_BASE_URL": "http://localhost",
-                 "CLAUDE_CODE_OAUTH_TOKEN": "placeholder", "CLAUDE_CODE_SUBSCRIPTION_TYPE": "max"}
+                 "CLAUDE_CODE_OAUTH_TOKEN": hook.SEAT_PROXY_PLACEHOLDER, "CLAUDE_CODE_SUBSCRIPTION_TYPE": "max"}
         with mock.patch.dict(os.environ, proxy), mock.patch.object(hook, "other_seat",
                                                                    side_effect=ValueError("no pool")):
             seat = hook.decider_seat(str(self.state))
@@ -545,6 +545,15 @@ class Guard(unittest.TestCase):
             hook.call_decider(seat, {}, 15)
         for key, value in proxy.items():
             self.assertEqual(ran[key], value)
+        # A real token is never copied, nor credentials without a proxy route.
+        real = {**proxy, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-realtoken"}
+        self.assertEqual(hook.seat_proxy_env(real), {k: proxy[k] for k in hook.PROXY_ROUTE})
+        no_route = {"CLAUDE_CODE_OAUTH_TOKEN": hook.SEAT_PROXY_PLACEHOLDER, "CLAUDE_CODE_SUBSCRIPTION_TYPE": "max"}
+        self.assertEqual(hook.seat_proxy_env(no_route), {})
+        with mock.patch.dict(os.environ, {**no_route, "ANTHROPIC_UNIX_SOCKET": "", "ANTHROPIC_BASE_URL": ""}), \
+                mock.patch.object(hook, "other_seat", side_effect=ValueError("no pool")), \
+                self.assertRaises(hook.Unavailable):
+            hook.decider_seat(str(self.state))
 
     def test_the_human_started_turn_is_marked_for_the_decider(self):
         patch, calls = self.decided(["progress"])
