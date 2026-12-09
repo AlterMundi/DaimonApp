@@ -42,14 +42,17 @@ item is not merged; a step that keeps all of them may delete anything else.
 | C7 | **What was published stays reachable** | Home artifacts, publications and their links keep resolving |
 | C8 | **The human keeps the brake** | At every moment the paired human can stop a conversation's work and see that it stopped |
 
-**Decisions already taken that must keep working now and survive the rewrite:**
+**Functions already decided that must keep working now and survive the rewrite.**
+Each is a function, not a mechanism: the current choice is named, and any part
+may be replaced, or a better alternative adopted, when it serves the function
+better, recorded as an ADR (§7).
 
-| # | What survives | Source |
-|---|---|---|
-| C9 | **Homes and Holodeck**: a daimon publishes through Gateway and the same A2UI surface appears in its web home and its Holodeck house, with one permission check (two projections of one thing) | Refactor roadmap of 2026-11-29, "Done when" 1 and 5 (private operations record); [project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md) |
-| C10 | **The stack**: Rust core; every action a CLI command and an MCP tool with typed results; A2A between beings and topics; A2UI as the only interface output | Default app stack, 2026-11-29; architecture review of 2026-12-06 (private operations record) |
-| C11 | **Project order**: work that continues lives in Git, with its issues and state in the project's own distributed record beside it, and the topic linked to project, repository and commit | [Project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md); [work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 2-4 |
-| C12 | **Workspace separation**: one permanent workspace per topic, its own checkout, never shared, kept across a harness change | [Work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 1-2 |
+| # | Function that survives | Current choice | Source |
+|---|---|---|---|
+| C9 | **One publication, every surface**: what a daimon publishes appears in its home and its shared places under one permission check | Daimon Home on the web and the Holodeck house, rendering the same surface | Refactor roadmap of 2026-11-29, "Done when" 1 and 5 (private operations record); [project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md) |
+| C10 | **Organizing principle, not a fixed stack**: every action is available as a CLI command and as an MCP tool with typed results; beings and conversations coordinate agent to agent; one UI description layer is shared by homes, Holodeck and apps | Rust core, A2A, A2UI | Default app stack, 2026-11-29; architecture review of 2026-12-06 (private operations record) |
+| C11 | **Work keeps its order**: continuing work is versioned, its issues and state live with the project and stay recoverable without a forge, and each conversation knows which project and revision it is working on | Git repositories, the project's distributed work record | [Project contract](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/project-contract.md); [work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 2-4 |
+| C12 | **Each conversation has its own place to work**, never shared with another and kept across a harness change | One permanent workspace folder per topic with its own checkout | [Work standard](https://github.com/AlterMundi/daimon-matrix/blob/main/docs/work-standard.md) clauses 1-2 |
 
 Everything not in these tables is a mechanism: owner-socket commands, client API
 shapes, projected text formats, Telegram command names, heartbeat batching,
