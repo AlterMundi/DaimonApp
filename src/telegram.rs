@@ -238,7 +238,8 @@ impl TelegramClient {
             allowed_updates: Vec<&'static str>,
         }
 
-        let mut allowed_updates = vec!["message", "callback_query"];
+        // A stop pressed on a stoppable draft; it ends only the live preview.
+        let mut allowed_updates = vec!["message", "callback_query", "stopped_message_generation"];
         if self.capture_message_reactions {
             allowed_updates.push("message_reaction");
         }
@@ -400,6 +401,23 @@ impl TelegramClient {
                     kind: "emoji",
                     emoji,
                 }],
+            }),
+        )
+        .await
+    }
+
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool> {
+        #[derive(Serialize)]
+        struct Payload {
+            chat_id: i64,
+            message_id: i64,
+        }
+        self.post_outbound(
+            chat_id,
+            "deleteMessage",
+            Some(&Payload {
+                chat_id,
+                message_id,
             }),
         )
         .await
@@ -1535,6 +1553,9 @@ pub struct Update {
     /// Raw JSON keeps actor and future reaction types without narrowing receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_reaction: Option<serde_json::Value>,
+    /// The human pressed the stop button of a bot draft (Bot API 10.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_message_generation: Option<MessageGenerationStopped>,
     /// Set at authenticated Bot API ingress before narrowing the raw message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) direct_human_text: bool,
@@ -1723,6 +1744,14 @@ pub struct User {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageGenerationStopped {
+    pub chat: Chat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
+    pub draft_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: i64,
     #[serde(rename = "type")]
@@ -1854,6 +1883,9 @@ pub struct SendMessage {
     pub reply_markup: Option<InlineKeyboardMarkup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_parameters: Option<ReplyParameters>,
+    /// Deliver silently: interim progress must not buzz the human's phone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_notification: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1876,6 +1908,12 @@ pub struct SendMessageDraft {
     pub draft_id: i64,
     pub text: String,
     pub parse_mode: String,
+    /// Show the human a button that stops further drafts (Bot API 10.3).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_stop: bool,
+    /// Keep the shown draft until the bot's next message after a stop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_on_stop: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1928,6 +1966,7 @@ impl SendMessage {
             link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: None,
             reply_parameters: None,
+            disable_notification: false,
         }
     }
 }
@@ -1953,6 +1992,17 @@ impl SendMessageDraft {
             draft_id,
             text,
             parse_mode: "HTML".to_string(),
+            can_stop: false,
+            keep_on_stop: false,
+        }
+    }
+
+    /// The human can stop this draft; the bot is told and keeps it shown.
+    pub fn stoppable(self) -> Self {
+        Self {
+            can_stop: true,
+            keep_on_stop: true,
+            ..self
         }
     }
 }
@@ -2168,6 +2218,48 @@ mod rate_limit_tests {
         assert_eq!(value["draft_id"], 123);
         assert_eq!(value["text"], "partial");
         assert_eq!(value["parse_mode"], "HTML");
+        assert!(value.get("can_stop").is_none());
+        assert!(value.get("keep_on_stop").is_none());
+        let stoppable =
+            serde_json::to_value(SendMessageDraft::html(42, None, 9, "p".into()).stoppable())
+                .unwrap();
+        assert_eq!(stoppable["can_stop"], true);
+        assert_eq!(stoppable["keep_on_stop"], true);
+        assert!(stoppable.get("message_thread_id").is_none());
+    }
+
+    #[test]
+    fn send_message_is_silent_only_when_asked() {
+        let loud = serde_json::to_value(SendMessage::html(42, None, "x".into())).unwrap();
+        assert!(loud.get("disable_notification").is_none());
+        let quiet = serde_json::to_value(SendMessage {
+            disable_notification: true,
+            ..SendMessage::html(42, None, "x".into())
+        })
+        .unwrap();
+        assert_eq!(quiet["disable_notification"], true);
+    }
+
+    #[test]
+    fn stopped_message_generation_update_is_parsed_and_journaled() {
+        let update = Update::from_poll(serde_json::json!({
+            "update_id": 7,
+            "stopped_message_generation": {
+                "chat": {"id": 42, "type": "private"},
+                "message_thread_id": 5,
+                "draft_id": 321
+            }
+        }))
+        .unwrap();
+        let stop = update.stopped_message_generation.as_ref().unwrap();
+        assert_eq!(
+            (stop.chat.id, stop.message_thread_id, stop.draft_id),
+            (42, Some(5), 321)
+        );
+        assert!(update.message.is_none() && !update.direct_human_text);
+        let journal = serde_json::to_string(&update).unwrap();
+        let back = Update::from_journal(&journal, None).unwrap();
+        assert_eq!(back.stopped_message_generation.unwrap().draft_id, 321);
     }
 }
 

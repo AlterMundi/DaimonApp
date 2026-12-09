@@ -125,7 +125,7 @@ import_desktop_history=false
             write_config()
             process = start()
             wait(lambda: polls())
-            assert polls()[0]['allowed_updates'] == ['message', 'callback_query']
+            assert polls()[0]['allowed_updates'] == ['message', 'callback_query', 'stopped_message_generation']
             database = sqlite3.connect(root / 'state.sqlite')
             # An already queued reaction may arrive even without a subscription.
             queued = reaction(1, [], [dict(type='emoji', emoji='👍')])
@@ -138,7 +138,7 @@ import_desktop_history=false
             after = len(calls)
             process = start()
             wait(lambda: polls(after))
-            assert polls(after)[0]['allowed_updates'] == ['message', 'callback_query', 'message_reaction']
+            assert polls(after)[0]['allowed_updates'] == ['message', 'callback_query', 'stopped_message_generation', 'message_reaction']
             assert polls(after)[0]['offset'] == 2
             emoji = dict(type='emoji', emoji='💚')
             custom = dict(type='custom_emoji', custom_emoji_id='synthetic-custom-id')
@@ -169,7 +169,7 @@ import_desktop_history=false
             after = len(calls)
             process = start()
             wait(lambda: polls(after))
-            assert polls(after)[0]['allowed_updates'] == ['message', 'callback_query']
+            assert polls(after)[0]['allowed_updates'] == ['message', 'callback_query', 'stopped_message_generation']
             assert polls(after)[0]['offset'] == 8
             enqueue(events[-1])
             enqueue(reaction(8, [emoji], []))
