@@ -110,6 +110,18 @@ pub(super) fn human_action(argument: &str) -> &'static str {
 /// Retain who last changed this topic's goal. A human /goal records the
 /// human; a session call records the being and the topic it called from.
 pub(super) fn record_human(shared: &AppShared, target: SessionKey, action: &str) {
+    // The human's own /goal overrides a session's goal set still on its way.
+    if let Some(human) = shared.config.interaction.as_ref().map(|cfg| cfg.human_id) {
+        match shared.store.cancel_pending_claude_goal_sets(target, human) {
+            Ok(withdrawn) if !withdrawn.is_empty() => tracing::info!(
+                topic = target.thread_id,
+                withdrawn = withdrawn.len(),
+                "Pending native goal set withdrawn by the human's /goal"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Pending native goal sets not checked"),
+        }
+    }
     let value = json!({"by":"human","action":action,"at":chrono::Utc::now().to_rfc3339()});
     if let Err(error) = shared
         .store

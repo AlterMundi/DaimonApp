@@ -40,7 +40,9 @@ GOAL_TOOL = {
                     "to this topic; selector names another owned topic of this being (or general). Gateway "
                     "types the native /goal into this console at its next turn boundary, announces it in "
                     "the topic as set by you and shows it in /status. The human's /goal always overrides it. "
-                    "Your own goal in this console works in any circumstance, also without a Gateway "
+                    "Blocked (a step that cannot be done from here)? Call pause with no selector: it "
+                    "works inside native goal continuations, ends the loop at the next stop and is "
+                    "announced. Your own goal in this console works in any circumstance, also without a Gateway "
                     "turn (native goal continuations): pause and resume act at once through the Stop "
                     "hook; clear, complete and set are typed into this console when it is idle; each "
                     "change is announced in the topic."),

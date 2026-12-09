@@ -298,6 +298,63 @@ fn local_portable_route(
     Ok(route.map(|(engine, worker)| (engine, &worker.transport.source, worker.agy_cli)))
 }
 
+impl Store {
+    /// Withdraw every session-authored native goal set for this topic that has
+    /// not crossed the native submission fence (queued or retained, never
+    /// incorporated). A later complete, clear or pause, or the human's own
+    /// /goal, supersedes it: delivering it afterwards would start a goal that
+    /// is already over. Returns the withdrawn instructions.
+    pub(crate) fn cancel_pending_claude_goal_sets(
+        &self,
+        target: SessionKey,
+        human: i64,
+    ) -> Result<Vec<String>> {
+        let pending: Vec<String> = {
+            let conn = self.conn.lock().expect("store mutex poisoned");
+            let mut q = conn.prepare(
+                "SELECT i.doc FROM interaction_instructions i
+                 JOIN interaction_sources s ON s.id=i.input_id
+                 WHERE s.human_id=?1 AND i.phase IN ('queued','retained_unsent')
+                   AND json_extract(i.doc,'$.target.chat_id')=?2
+                   AND COALESCE(json_extract(i.doc,'$.target.thread_id'),0)=?3
+                   AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0",
+            )?;
+            let docs = q
+                .query_map(params![human, target.chat_id, target.thread_id], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut ids = Vec::new();
+            for doc in docs {
+                let Ok(instruction) = serde_json::from_str::<Instruction>(&doc) else {
+                    continue;
+                };
+                let text = instruction.text.trim();
+                let sets_goal = crate::interaction::native_claude_goal(text)
+                    && !crate::interaction::native_claude_goal_control(text)
+                    && !["/goal pause", "/goal resume"]
+                        .iter()
+                        .any(|c| text.eq_ignore_ascii_case(c));
+                if sets_goal
+                    && author_on(&conn, &instruction.input_id)?.is_some_and(|author| {
+                        author["kind"] == "session_request" && author["claude_goal"] == true
+                    })
+                {
+                    ids.push(instruction.id);
+                }
+            }
+            ids
+        };
+        let mut withdrawn = Vec::new();
+        for id in pending {
+            if self.interaction_cancel_unsent(&id, human)? {
+                withdrawn.push(id);
+            }
+        }
+        Ok(withdrawn)
+    }
+}
+
 pub(super) fn author_on(conn: &Connection, input: &str) -> Result<Option<Value>> {
     let raw: Option<String> = conn
         .query_row(

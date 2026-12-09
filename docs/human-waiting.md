@@ -116,6 +116,17 @@ continuation, a restart, a hook). For the own topic (no `selector`):
 
 Another topic's goal (`selector`) still goes through a Gateway turn.
 
+A session's goal set travels to its Claude console as a queued `/goal`
+input, delivered at the next turn boundary. A later `clear`, `pause` or
+`complete` from a session, or the human's own `/goal`, withdraws every such
+set for that topic that has not crossed the native submission fence, so a goal
+that is already over is never started afterwards (Harmonic Flow incident,
+2026-12-09). Human text and goal controls are never withdrawn.
+
+A session blocked on a step it cannot do from its turn calls `session_goal`
+`pause`: it works inside native goal continuations and ends the loop at the
+next stop.
+
 ## Not covered
 
 - The default marker directory is per Unix user. Two Gateways of one user
