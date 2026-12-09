@@ -316,13 +316,11 @@ class SeatProxyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 console.load_profile(str(path))
 
-    def test_loopback_listener_serves_one_body_on_127_0_0_1_only(self):
+    def test_peer_uid_socket_serves_only_its_account(self):
         config = json.loads(self.config.read_text())
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        config["bodies"] = {"remote-body": {"loopback": port, "dailyRequests": 5}}
-        path = self.root / "loopback.json"
+        remote = self.root / "remote" / "body.sock"
+        config["bodies"] = {"remote-body": {"socket": str(remote), "peerUid": os.getuid() + 1, "dailyRequests": 5}}
+        path = self.root / "remote.json"
         path.write_text(json.dumps(config))
         os.chmod(path, 0o600)
         servers, ready = [], threading.Event()
@@ -330,21 +328,26 @@ class SeatProxyTest(unittest.TestCase):
                          kwargs={"ready": lambda s: (servers.extend(s), ready.set())}, daemon=True).start()
         self.assertTrue(ready.wait(5))
         try:
-            self.assertEqual(servers[0].server_address[0], "127.0.0.1")
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            connection.request("POST", "/v1/messages", body=b'{"model":"x"}',
-                               headers={"Authorization": "Bearer placeholder", "x-claude-code-session-id": "s"})
-            self.assertEqual(connection.getresponse().status, 200)
-            connection.close()
-            self.assertNotIn("placeholder", Provider.seen[-1]["auth"])
+            # This test runs as another uid than the body's account: refused before anything is read.
+            with self.assertRaises((ConnectionError, http.client.RemoteDisconnected, OSError)):
+                connection = UnixHTTPConnection(str(remote))
+                connection.request("POST", "/v1/messages", body=b'{"model":"x"}',
+                                   headers={"Authorization": "Bearer placeholder"})
+                connection.getresponse()
+            self.assertEqual(Provider.seen, [])
+            self.assertEqual(oct(remote.parent.stat().st_mode & 0o777), "0o711")
+            # The same body for this test's own uid is served.
+            servers[0].peer_uid = os.getuid()
+            self.assertEqual(self.send(socket_path=remote)[0], 200)
         finally:
             for server in servers:
                 server.shutdown()
                 server.server_close()
-        bad = dict(config, bodies={"x": {"loopback": 80, "dailyRequests": 5}})
-        path.write_text(json.dumps(bad))
-        with self.assertRaises(ValueError):
-            proxy.load_config(str(path))
+        for bad in (os.getuid(), 0, "1000"):
+            config["bodies"] = {"x": {"socket": str(remote), "peerUid": bad, "dailyRequests": 5}}
+            path.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                proxy.load_config(str(path))
 
     def test_observations_parse_unified_headers(self):
         parsed = proxy.observations([("anthropic-ratelimit-unified-5h-status", "allowed"),

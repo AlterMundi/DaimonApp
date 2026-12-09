@@ -36,17 +36,29 @@ Anthropic API. The response streams back unchanged.
   seat-proxy.py serve CONFIG
   seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
 
-A body on another host uses a loopback listener reached through an SSH
-forward made with a key restricted to that one port:
-  restrict,port-forwarding,permitopen="127.0.0.1:P",command="/bin/false" ssh-ed25519 ...
-and on the body: ssh -N -L /run/seat-proxy/claude.sock:127.0.0.1:P <pool host>.
+A body on another host reaches a unix socket body with "peerUid" through an
+SSH unix-socket forward made as a dedicated per-body account (uid U) on the
+pool host. The proxy reads the connecting process's uid (SO_PEERCRED) and
+serves only U: the OS account is the body's identity. The socket's directory
+is created 0711 and owned by the proxy's user, so no other user can take its
+place. Required sshd block for that account (never the pool owner's):
+  Match User seat-<body>
+      AllowStreamLocalForwarding local
+      AllowTcpForwarding no
+      PermitOpen none
+      PermitTTY no
+      X11Forwarding no
+      AllowAgentForwarding no
+      PermitListen none
+      ForceCommand /bin/false
+Body side: ssh -N -L /run/seat-proxy/claude.sock:<socket> seat-<body>@<pool host>.
 
 `bridge` runs inside a VM guest: Claude Code there uses
 ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
 
 CONFIG (private, 0600):
   {"pool": "<pool file>", "state": "<private dir>",
-   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>" | "loopback": P,
+   "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>" [, "peerUid": U],
                          "dailyRequests": N}},
    "perSlot": 4}
 """
@@ -64,6 +76,7 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -117,18 +130,15 @@ def load_config(path):
     listeners = set()
     for name, body in bodies.items():
         if (not NAME.fullmatch(name) or not isinstance(body, dict)
-                or set(body) not in ({"socket", "dailyRequests"}, {"vsock", "dailyRequests"},
-                                     {"loopback", "dailyRequests"})
+                or set(body) not in ({"socket", "dailyRequests"}, {"socket", "dailyRequests", "peerUid"},
+                                     {"vsock", "dailyRequests"})
+                or ("peerUid" in body and (type(body["peerUid"]) is not int or body["peerUid"] < 1
+                                           or body["peerUid"] == os.getuid()))
                 or type(body["dailyRequests"]) is not int or not 1 <= body["dailyRequests"] <= 1_000_000):
             raise ValueError("invalid seat proxy body")
         if "socket" in body:
             listener = body["socket"]
             valid = isinstance(listener, str) and Path(listener).is_absolute()
-        elif "loopback" in body:
-            # A body on another host reaches this port only through its own
-            # restricted SSH key (permitopen to exactly this port); the key is its identity.
-            valid = type(body["loopback"]) is int and 1024 <= body["loopback"] < 65536
-            listener = ("loopback", body["loopback"]) if valid else None
         else:
             vsock = body["vsock"]
             valid = (isinstance(vsock, dict) and set(vsock) == {"cid", "port"}
@@ -392,21 +402,19 @@ class VsockServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         return isinstance(client_address, tuple) and client_address[0] == self.expected_cid
 
 
-class LoopbackServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """127.0.0.1 only: reached through one body's restricted SSH forward."""
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
-
-    def verify_request(self, request, client_address):
-        return client_address[0] == "127.0.0.1"
-
-
 class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    peer_uid = None  # None: the socket is private (0600) and only its owner connects.
+
+    def verify_request(self, request, client_address):
+        if self.peer_uid is None:
+            return True
+        try:
+            _, uid, _ = struct.unpack("3i", request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                               struct.calcsize("3i")))
+        except OSError:
+            return False
+        return uid == self.peer_uid
 
     def get_request(self):
         request, _ = super().get_request()
@@ -433,11 +441,9 @@ def serve(config_path, ready=None):
         if "vsock" in body:
             servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
             continue
-        if "loopback" in body:
-            servers.append(LoopbackServer(("127.0.0.1", body["loopback"]), handler))
-            continue
         path = Path(body["socket"])
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        peer = body.get("peerUid")
+        path.parent.mkdir(mode=0o711 if peer else 0o700, parents=True, exist_ok=True)
         if path.is_socket():
             path.unlink()
         previous = os.umask(0o177)
@@ -445,7 +451,13 @@ def serve(config_path, ready=None):
             server = UnixServer(str(path), handler)
         finally:
             os.umask(previous)
-        os.chmod(path, 0o600)
+        if peer:
+            # Reachable by the per-body account only: SO_PEERCRED is checked per connection.
+            server.peer_uid = peer
+            os.chmod(path.parent, 0o711)
+            os.chmod(path, 0o666)
+        else:
+            os.chmod(path, 0o600)
         servers.append(server)
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
     for thread in threads:
