@@ -2446,6 +2446,11 @@ def console_in_use(console, profile, native, source):
     A native turn, a dialog, text in the composer (a person typing), an
     attached client or recently active subagents all mean someone or
     something still uses it."""
+    # A stopped console (no tmux server) is not in use: its empty screen must
+    # not read as "not idle" and block a seat move or relocation.
+    alive = getattr(console, "server_alive", None)
+    if alive is not None and not alive():
+        return None
     screen = console.screen()
     if (console.working() or blocking_dialog(screen) or not empty_composer(screen)
             or background_work(screen)):
