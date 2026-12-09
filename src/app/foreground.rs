@@ -4011,11 +4011,8 @@ pub(super) async fn run_routed_portable(
         )
     {
         let configured = super::creation::empty_workspace(&cfg, profile)?;
-        let permanent = if engine == ForegroundEngine::Claude {
-            store.topic_folder(input.target, input.human_id)?
-        } else {
-            None
-        };
+        // A created topic runs in its own permanent folder (#1441).
+        let permanent = store.topic_folder(input.target, input.human_id)?;
         anyhow::ensure!(
             configured == session.cwd || permanent.as_ref() == Some(&session.cwd),
             "Selected topic worker workspace changed"

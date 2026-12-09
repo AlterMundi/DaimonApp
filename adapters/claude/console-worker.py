@@ -40,6 +40,71 @@ account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+# SGR sequences and the other escapes tmux capture-pane -e can print.
+ANSI_SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+ANSI_OTHER = re.compile(r"\x1b(?:\[[0-9;:?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9])")
+
+
+def sgr_faint(parameters, faint):
+    """Whether text after one SGR sequence is faint.
+
+    Only a standalone 2 turns faint on; 0, an empty sequence and 22 turn it
+    off. The operands of an extended colour (38, 48 or 58 followed by 5;n or
+    2;r;g;b, with ; or : separators) are skipped, so the 2 in "38;2;r;g;b" or
+    "38;5;2" is a colour, never faint.
+    """
+    if parameters == "":
+        return False
+    codes = parameters.split(";")
+    index = 0
+    while index < len(codes):
+        code = codes[index]
+        if ":" in code:
+            # Colon form keeps its operands inside one parameter: 38:2::r:g:b.
+            index += 1
+            continue
+        if code in ("38", "48", "58"):
+            mode = codes[index + 1] if index + 1 < len(codes) else ""
+            index += 3 if mode == "5" else 6 if mode == "2" else 2
+            continue
+        if code == "2":
+            faint = True
+        elif code in ("", "0", "22"):
+            faint = False
+        index += 1
+    return faint
+
+
+def faint_free(line):
+    """The line without its faint (SGR 2) spans and without escapes."""
+    kept, faint, position = [], False, 0
+    for found in ANSI_SGR.finditer(line):
+        if not faint:
+            kept.append(line[position:found.start()])
+        faint = sgr_faint(found.group(1), faint)
+        position = found.end()
+    if not faint:
+        kept.append(line[position:])
+    return ANSI_OTHER.sub("", "".join(kept))
+
+
+def visible_screen(raw):
+    """The screen as plain text, without the composer's prompt suggestion.
+
+    Claude Code shows a predicted next prompt as faint text after "❯" in an
+    empty composer (#Refactor, 2026-12-09 05:01-05:03Z: "❯ seguí con Emma y
+    los chicos"). A plain capture shows it as a typed draft, so an idle
+    console paused on its quota countdown refused every seat transfer with
+    console_writer_busy. Only the composer line drops faint text; spinner and
+    footer hints keep theirs.
+    """
+    lines = []
+    for line in raw.splitlines():
+        plain = ANSI_OTHER.sub("", ANSI_SGR.sub("", line))
+        if plain.lstrip().startswith("❯"):
+            plain = faint_free(line)
+        lines.append(plain)
+    return "\n".join(lines) + ("\n" if raw.endswith("\n") else "")
 # Claude's active spinner: a glyph, a verb and an ellipsis ("✻ Thinking…").
 # A finished turn reads "✻ Worked for 3m", without the ellipsis.
 SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
@@ -127,6 +192,30 @@ def seat_proxy_environment(profile):
     return {"ANTHROPIC_UNIX_SOCKET": seat["socket"], "ANTHROPIC_BASE_URL": "http://localhost",
             "CLAUDE_CODE_OAUTH_TOKEN": SEAT_PROXY_PLACEHOLDER,
             "CLAUDE_CODE_SUBSCRIPTION_TYPE": seat["subscriptionType"]}
+
+
+def declare_turn_origin(profile, native, text, human):
+    """Tell the seat proxy who started this typed turn, from Gateway's humanOriginal marker.
+
+    The pool breaker counts a typed turn as human only when it was declared so.
+    Only the session, the text's hash and the origin cross the body channel.
+    Best effort: an undeclared turn counts as automatic, never as human.
+    """
+    seat = profile.get("seatProxy")
+    if not seat or not isinstance(text, str) or not cmw.canonical_uuid(native):
+        return False
+    body = json.dumps({"session": native, "textSha256": account_pool.turn_digest(text),
+                       "origin": "human" if human else "automatic"}).encode()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.settimeout(3)
+            channel.connect(seat["socket"])
+            channel.sendall(b"POST /daimon/turn-origin HTTP/1.1\r\nHost: localhost\r\n"
+                            b"Content-Type: application/json\r\nConnection: close\r\n"
+                            b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            return channel.recv(64).startswith(b"HTTP/1.1 204")
+    except OSError:
+        return False
 
 
 def load_profile(path):
@@ -292,13 +381,21 @@ class Console:
 
 
     def screen(self):
-        out = self.tmux("capture-pane", "-p", "-t", "main", check=False, capture=True)
-        return out.stdout if out.returncode == 0 else ""
+        # With -e the faint prompt suggestion Claude Code shows in an empty
+        # composer can be told apart from text someone typed (visible_screen).
+        out = self.tmux("capture-pane", "-p", "-e", "-t", "main", check=False, capture=True)
+        return visible_screen(out.stdout) if out.returncode == 0 else ""
 
     def working(self):
         # Only the live region counts: scrollback keeps old "esc to cancel"
         # notices after a countdown was cancelled (2026-12-09).
         return live_working(self.screen())
+
+    def attached_clients(self):
+        """How many tmux clients (a person at a terminal) view the console;
+        None when tmux cannot tell, which callers treat as attached."""
+        out = self.tmux("list-clients", "-t", "main", "-F", "#{client_name}", check=False, capture=True)
+        return len([line for line in out.stdout.splitlines() if line.strip()]) if out.returncode == 0 else None
 
     def session_file(self):
         return self.state / "native-session"
@@ -1183,9 +1280,14 @@ def hooks_settings(state, pool=None, waiting_dir=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
+    # PostToolUse(Failure): the loop guard inside one turn (human-waiting-hook.py tool_decision).
     return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
-                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
+                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir),
+                      "PostToolUse": entry, "PostToolUseFailure": entry},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
+            # Nobody reads a console's suggested next prompt, and its faint text
+            # in the composer looked like a typed draft (visible_screen).
+            "promptSuggestionEnabled": False,
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
@@ -1271,6 +1373,30 @@ def standing_identity_stale(launched, start, binary):
     if start.get("standingIdentityFirst") is True:
         return launched.get("--system-prompt") != cmw.identity_first_prompt(identity, binary)
     return "--system-prompt" in launched or not launched.get("--append-system-prompt", "").startswith(identity)
+
+
+def restart_idle(console, profile, native):
+    """Whether a resident console may be stopped now without losing work.
+
+    Stopping the unit kills its whole control group, so idle means more than
+    no spinner: no live working footer, no background subagent writing its
+    transcript, no background shell or agent named in the footer, an empty
+    composer (no unsent draft) and no person attached through tmux. An empty
+    capture means tmux could not be read and counts as busy.
+    """
+    screen = console.screen()
+    if not screen.strip() or live_working(screen) or not empty_composer(screen):
+        return False
+    footer = re.split(r"(?m)^─{16,}\s*$", screen.lower())[-1]
+    if re.search(r"\b(?:background tasks?|shells?|agents?|monitors?)\b", footer):
+        return False
+    clients = getattr(console, "attached_clients", None)
+    if clients is None or clients() != 0:
+        return False
+    return active_subagents(profile, native) == 0
+
+
+IDENTITY_RESTART_DUE = "identity-restart-due"
 
 
 def adapter_link(state):
@@ -2080,7 +2206,7 @@ def active_subagents(profile, native, now=None):
         return 0
 
 
-def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True):
+def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
     With failover on, a resumed session whose pinned slot is limited, expired
@@ -2097,6 +2223,9 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         original={"email": profile["subscriptionEmail"],
                   "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
         allowHandoff=allow_handoff, activeAgents=agents,
+        # Gateway's turn marker arms the pool breaker: a human original clears it,
+        # an automatic turn of a runaway session is held instead of moved.
+        humanOriginal=human_original,
         # An arbiter console starts on a slot no other session is using (no move on resume: it would restart).
         separate=profile.get("separateSeat") is True,
     )
@@ -2249,7 +2378,8 @@ def main(path):
             # A workspace relocation moves history inside one slot; it never
             # combines with a slot move, as in the SDK worker.
             member, scope, moved = pooled_account(pool, profile, scope, prior, native, console,
-                                                  allow_handoff=not acknowledgement and "relocation" not in start)
+                                                  allow_handoff=not acknowledgement and "relocation" not in start,
+                                                  human_original=start.get("humanOriginal") is True)
             if "reason" in member:
                 refused = {"phase": "not_submitted", "reason": member["reason"]}
                 if "resetsAt" in member:
@@ -2446,6 +2576,11 @@ def console_in_use(console, profile, native, source):
     A native turn, a dialog, text in the composer (a person typing), an
     attached client or recently active subagents all mean someone or
     something still uses it."""
+    # A stopped console (no tmux server) is not in use: its empty screen must
+    # not read as "not idle" and block a seat move or relocation.
+    alive = getattr(console, "server_alive", None)
+    if alive is not None and not alive():
+        return None
     screen = console.screen()
     if (console.working() or blocking_dialog(screen) or not empty_composer(screen)
             or background_work(screen)):
@@ -2714,12 +2849,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     packet = command if command_turn else cmw.contextual_packet(
         {k: v for k, v in start.items() if k != "sessionInstructions"}, text)
 
-    # An idle resident console started with another standing identity (an
-    # earlier revision or rank) restarts on the same transcript.
+    # A resident console started with another standing identity (an earlier
+    # revision or rank) restarts on the same transcript once it is truly idle.
+    # While it is busy the restart stays due; staleness is read back from the
+    # running process, so the next idle turn restarts it.
     readback = getattr(console, "launched_system_options", None)
     identity_stale = (readback is not None and bool(profile.get("binary")) and console.server_alive()
-                      and not console.working()
                       and standing_identity_stale(readback(), start, profile["binary"]))
+    if identity_stale and not restart_idle(console, profile, native):
+        identity_stale = False
+        try:
+            (console.state / IDENTITY_RESTART_DUE).write_text(str(int(time.time())))
+        except OSError:
+            pass
 
     resumed = start.get("resume") if isinstance(start.get("resume"), dict) else {}
     quota_resume = resumed.get("quotaBoundary") is True and resumed.get("sessionId") == native and not command_turn
@@ -2737,6 +2879,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 raise
             console.session_file().write_text(native)
             (console.state / "workspace").write_text(workspace)
+            (console.state / IDENTITY_RESTART_DUE).unlink(missing_ok=True)
             if code_mode_requested(profile) and native_code_mode(transcript, native) == "ordinary":
                 print("Claude confirms ordinary tools in this existing native session.", file=sys.stderr, flush=True)
         else:
@@ -2865,6 +3008,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     human_marker = console.state / "turn-human"
+    # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
+    human_turn = start.get("humanOriginal") is True
     if start.get("humanOriginal") is True and not goal_condition:
         # The human-waiting guard never refuses every tool of a human-driven turn.
         human_marker.write_text(start["inputId"])
@@ -2907,9 +3052,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         try:
             if command_turn:
                 console.command(packet)
-            elif console.paste(packet) is False:
-                return outcome({"phase": "uncertain", "sessionId": native,
-                                "reason": "console_draft_unconfirmed"})
+            else:
+                declare_turn_origin(profile, native, packet, human_turn)
+                if console.paste(packet) is False:
+                    return outcome({"phase": "uncertain", "sessionId": native,
+                                    "reason": "console_draft_unconfirmed"})
         except (OSError, subprocess.SubprocessError):
             return outcome({"phase": "uncertain", "sessionId": native,
                             "reason": "console_original_write_unconfirmed"})
@@ -2960,6 +3107,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
                         try:
+                            declare_turn_origin(profile, native, steer_packet, human_turn)
                             if console.paste(steer_packet) is False:
                                 return outcome({"phase": "uncertain", "sessionId": native,
                                                 "reason": "console_correction_write_unconfirmed"})

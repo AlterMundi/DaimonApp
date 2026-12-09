@@ -59,11 +59,14 @@ if script is not None:
     import re
     os.remove(script_path)
     memo = {}
+    raw = {}
     review = re.search(r'"after_review":\{"arguments":\{"return_id":"([^"]+)","revision":"([^"]+)"', first["text"])
     if review:
         memo["RETURN"], memo["REVISION"] = review.group(1), review.group(2)
     for call, (operation, arguments) in enumerate(script, 1):
         text = json.dumps(arguments)
+        for k, v in raw.items():
+            text = text.replace('"$' + k + '"', v)
         for k, v in memo.items():
             if k == "CATALOG_NEXT":
                 text = text.replace('"$' + k + '"', v)
@@ -77,6 +80,12 @@ if script is not None:
             body = json.loads(reply["text"])
         except Exception:
             body = None
+        if isinstance(body, dict) and "target_binding" in body:
+            raw["BINDING"] = json.dumps(body["target_binding"])
+        if isinstance(body, dict) and isinstance(body.get("snapshot"), dict):
+            memo["GOAL_REVISION"] = str(body["snapshot"].get("revision"))
+        if isinstance(body, dict) and isinstance(body.get("control"), dict) and "id" in body["control"]:
+            memo["CONTROL"] = body["control"]["id"]
         if isinstance(body, dict) and body.get("inputs"):
             first_input = body["inputs"][0]
             if "instruction" in first_input:
@@ -889,6 +898,19 @@ impl Fixture {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// A Claude topic, a Codex topic and a Muse topic (Gateway goal loop).
+    fn with_portable_topics(mut self) -> Self {
+        let interaction = self.config.interaction.as_mut().unwrap();
+        interaction.targets = serde_json::from_value(json!([
+            {"name":"work","topic_id":5,"harness":"claude"},
+            {"name":"codexwork","topic_id":6},
+            {"name":"summary","topic_id":7,"harness":"muse"}
+        ]))
+        .unwrap();
+        interaction.muse_foreground = interaction.claude_foreground.clone();
+        self
     }
 
     fn with_work_topic(mut self) -> Self {
@@ -1718,4 +1740,405 @@ async fn claude_general_goal_rounds_yield_to_heartbeat_and_returns() {
         .find(|d| d["id"] == heartbeat["id"])
         .unwrap();
     assert_eq!(sent["phase"], "delivered", "{sent}");
+}
+
+/// The integrator's goal controls reach a Claude topic from a Claude-served
+/// general: inspect, prepare, status and execute through session_goal, once,
+/// only under the human original that authorized them. A proposal without
+/// that original never executes, nor does a control in a later turn with
+/// another original. The general prepares its own goal like any other.
+/// session_goal for
+/// another topic anchors on the general's current original. A Codex topic
+/// keeps the native path; a paused Gateway goal stays paused.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_runs_goal_controls_of_claude_topics() {
+    let fixture = Fixture::new(false, false).with_portable_topics();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let (claude, codex, muse) = (
+        SessionKey::new(HUMAN, Some(5)),
+        SessionKey::new(HUMAN, Some(6)),
+        SessionKey::new(HUMAN, Some(7)),
+    );
+    for key in [claude, codex, muse] {
+        app.ensure_session(key, HUMAN).unwrap();
+    }
+    // The harness is part of the revision: two topics without any goal or
+    // input still differ when their harnesses differ.
+    let empty_claude = portable_goal_controls::observed(&app.shared, HUMAN, claude).unwrap();
+    let empty_muse = portable_goal_controls::observed(&app.shared, HUMAN, muse).unwrap();
+    assert_eq!(empty_claude["goal"], empty_muse["goal"]);
+    assert_ne!(empty_claude["revision"], empty_muse["revision"]);
+    // A Gateway goal the paired human paused earlier on the Muse topic.
+    app.shared
+        .store
+        .gateway_goal_set(muse, HUMAN, "Summarize the week", "earlier-original")
+        .unwrap();
+    app.shared
+        .store
+        .gateway_goal_status(muse, HUMAN, "paused", None)
+        .unwrap();
+    let start = |input: Option<&str>| {
+        let mut args = json!({"selector":"t5","target_binding":"$BINDING",
+            "plan":{"action":"start","expected":{"revision":"$GOAL_REVISION"},
+                "objective":"Ship the release notes"},
+            "reason":"The paired human asked for this goal"});
+        if let Some(input) = input {
+            args["input_ref"] = json!(input);
+        }
+        json!(["goal_prepare", args])
+    };
+    let control = |action: &str| {
+        json!(["goal_prepare", {"selector":"t5","target_binding":"$BINDING",
+            "input_ref":"$INPUT","plan":{"action":action,"expected":{"revision":"$GOAL_REVISION"}},
+            "reason":"The paired human asked for this change"}])
+    };
+    fixture.script(json!([
+        ["inputs", {}],
+        ["goal_inspect", {"selector":"t5"}],
+        start(None),
+        ["goal_execute", {"id":"$CONTROL"}],
+        start(Some("$INPUT")),
+        ["goal_status", {"id":"$CONTROL"}],
+        ["goal_execute", {"id":"$CONTROL"}],
+        ["goal_execute", {"id":"$CONTROL"}],
+        ["goal_inspect", {"selector":"t5"}],
+        control("clear"),
+        control("resume"),
+        ["goal_inspect", {"selector":"general"}],
+        ["goal_prepare", {"selector":"general","target_binding":"$BINDING","input_ref":"$INPUT",
+            "plan":{"action":"clear","expected":{"revision":"$GOAL_REVISION"}},
+            "reason":"The general's own goal"}],
+        ["session_goal", {"action":"pause","selector":"t5"}],
+        ["goal_inspect", {"selector":"t6"}],
+        ["goal_prepare", {"selector":"t6","target_binding":"$BINDING",
+            "plan":{"action":"start","expected":{"revision":"r1"},"objective":"Codex work"},
+            "reason":"Codex topics keep the native path"}],
+        ["goal_inspect", {"selector":"t7"}]
+    ]));
+    let id = human_original(&app, entry, "Set the release goal on the work topic").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 17, "{replies:#?}");
+    let bodies: Vec<Value> = replies.iter().map(body).collect();
+    for (index, reply) in replies.iter().enumerate() {
+        // Only the Codex topic's prepare fails: it has no native context.
+        assert_eq!(reply["success"], index != 15, "{index}: {reply}");
+    }
+    let first = &bodies[1];
+    assert_eq!(first["kind"], "goal_inspection", "{first}");
+    assert_eq!(first["harness"], "claude", "{first}");
+    assert_eq!(first["availability"], "gateway_retained", "{first}");
+    assert_eq!(first["snapshot"]["goal"], Value::Null, "{first}");
+    // Without the human's original the control is a proposal that never runs.
+    let proposal = &bodies[2];
+    assert_eq!(
+        proposal["control"]["phase"], "awaiting_confirmation",
+        "{proposal}"
+    );
+    let refused = &bodies[3];
+    assert_eq!(refused["kind"], "goal_control_rejected", "{refused}");
+    assert_eq!(refused["control"]["phase"], "awaiting_confirmation");
+    let prepared = &bodies[4];
+    assert_eq!(prepared["kind"], "goal_control", "{prepared}");
+    assert_eq!(prepared["native_mutation"], false, "{prepared}");
+    assert_eq!(prepared["control"]["phase"], "prepared", "{prepared}");
+    assert_eq!(prepared["control"]["harness"], "claude", "{prepared}");
+    assert_ne!(prepared["control"]["id"], proposal["control"]["id"]);
+    assert_eq!(bodies[5]["phase"], "prepared", "{}", bodies[5]);
+    // Executed once, through session_goal, under this turn's own original.
+    let executed = &bodies[6];
+    assert_eq!(executed["phase"], "submitted", "{executed}");
+    let request = &executed["result"];
+    assert_eq!(request["kind"], "local_session_request", "{executed}");
+    assert_eq!(request["new_admission"], true, "{executed}");
+    let sent = |request: &Value| {
+        let id = request["request"]["target_instruction"].as_str().unwrap();
+        let instruction = app.shared.store.interaction_instruction(id, HUMAN).unwrap();
+        instruction.unwrap().text
+    };
+    assert_eq!(sent(request), "/goal Ship the release notes");
+    let parent = request["request"]["parent_instruction"].clone();
+    assert!(parent.is_string(), "{executed}");
+    // The second execute returns the retained outcome; nothing is replayed.
+    assert_eq!(bodies[7], *executed);
+    let after = &bodies[8];
+    assert_eq!(
+        after["snapshot"]["goal"]["retained_condition"], "Ship the release notes",
+        "{after}"
+    );
+    assert_ne!(after["snapshot"]["revision"], first["snapshot"]["revision"]);
+    let clear = &bodies[9];
+    assert_eq!(clear["control"]["phase"], "prepared", "{clear}");
+    let clear_id = clear["control"]["id"].as_str().unwrap().to_owned();
+    // A Claude resume could re-arm a condition cleared outside Gateway.
+    assert_eq!(
+        bodies[10]["kind"], "goal_control_rejected",
+        "{}",
+        bodies[10]
+    );
+    assert!(bodies[10]["reason"].as_str().unwrap().contains("resume"));
+    // The general manages its own goal freely: no permission gate.
+    assert_eq!(bodies[11]["harness"], "claude", "{}", bodies[11]);
+    assert_eq!(bodies[11]["target"], json!(entry), "{}", bodies[11]);
+    let own = &bodies[12];
+    assert_eq!(own["kind"], "goal_control", "{own}");
+    assert_eq!(own["control"]["phase"], "prepared", "{own}");
+    assert_eq!(own["control"]["intent"]["target"], json!(entry), "{own}");
+    // session_goal for another topic anchors on the same current original.
+    let paused = &bodies[13];
+    assert_eq!(paused["kind"], "local_session_request", "{paused}");
+    assert_eq!(paused["new_admission"], true, "{paused}");
+    assert_eq!(paused["request"]["parent_instruction"], parent, "{paused}");
+    assert_eq!(sent(paused), "/goal pause");
+    // The Codex topic keeps the native goal path.
+    let codex_view = &bodies[14];
+    assert_eq!(codex_view["kind"], "goal_inspection", "{codex_view}");
+    assert!(codex_view.get("harness").is_none(), "{codex_view}");
+    assert_ne!(codex_view["availability"], "gateway_retained");
+    assert!(
+        replies[15]["text"]
+            .as_str()
+            .unwrap()
+            .contains("native context"),
+        "{}",
+        replies[15]
+    );
+    // The paused Gateway goal is read, not resumed.
+    let muse_view = &bodies[16];
+    assert_eq!(muse_view["harness"], "muse", "{muse_view}");
+    assert_eq!(
+        muse_view["snapshot"]["goal"]["goal"]["status"], "paused",
+        "{muse_view}"
+    );
+    let retained = app.shared.store.gateway_goal(muse, HUMAN).unwrap().unwrap();
+    assert_eq!(retained["status"], "paused", "{retained}");
+    assert!(app.shared.store.gateway_goals_pending().unwrap().is_empty());
+
+    // A later turn with another original cannot execute the earlier control.
+    fixture.script(json!([["goal_execute", {"id":clear_id}]]));
+    let later = human_original(&app, entry, "Something else entirely").await;
+    reply(&app, &later).await;
+    let replies = fixture.replies();
+    let later_body = body(replies.last().unwrap());
+    assert_eq!(later_body["kind"], "goal_control_rejected", "{later_body}");
+    assert!(
+        later_body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not the one that authorized"),
+        "{later_body}"
+    );
+    assert_eq!(later_body["control"]["phase"], "prepared", "{later_body}");
+
+    // session_goal refuses before any effect when the harness moved.
+    let cfg = routing::profile(&app.shared).unwrap();
+    let planned = session_goal::plan(
+        &app,
+        &cfg,
+        entry,
+        HUMAN,
+        "native-turn",
+        Some("parent".into()),
+        json!({"action":"pause","selector":"t5","expected_harness":"codex"}),
+    )
+    .await
+    .unwrap();
+    let session_goal::Plan::Done(moved) = planned else {
+        panic!("A moved harness must not be forwarded");
+    };
+    assert_eq!(moved["kind"], "goal_rejected", "{moved}");
+    assert!(
+        moved["reason"]
+            .as_str()
+            .unwrap()
+            .contains("harness changed")
+    );
+}
+
+/// One human original in the Claude general asks for an empty topic of the
+/// selected harness; the general's Claude turn calls `create` for it.
+async fn create_from_claude_general(
+    fixture: &Fixture,
+    app: &App,
+    name: &str,
+    profile: Value,
+) -> Value {
+    let before = fixture.replies().len();
+    fixture.script(json!([
+        ["inputs", {}],
+        ["create", {"input_ref":"$INPUT","name":name,
+            "reason":"The paired human explicitly asked for a separate topic.",
+            "context_selectors":[],"empty_profile":profile}]
+    ]));
+    let id = human_original(
+        app,
+        fixture.entry,
+        &format!("Open a new topic named {name}"),
+    )
+    .await;
+    reply(app, &id).await;
+    let replies = fixture.replies();
+    let create = reply_named(&replies[before..], "create");
+    assert_eq!(create.len(), 1, "{replies:#?}");
+    let mut outcome = body(create[0]);
+    if outcome.is_null() {
+        outcome = json!({"error": create[0]["text"]});
+    }
+    outcome["success"] = create[0]["success"].clone();
+    outcome
+}
+
+/// The created topic's session runs in its own claimed folder under the root.
+fn assert_own_folder(app: &App, fixture: &Fixture, outcome: &Value) {
+    let topic: i64 = outcome["selector"].as_str().unwrap()[1..].parse().unwrap();
+    let key = SessionKey::new(HUMAN, Some(topic));
+    let session = app.shared.store.get_session(key).unwrap().unwrap();
+    let root = fixture
+        .config
+        .interaction
+        .as_ref()
+        .unwrap()
+        .topic_workspace_root
+        .clone();
+    assert_eq!(session.cwd.parent(), root.as_deref(), "{outcome:#}");
+    assert_eq!(
+        app.shared.store.topic_folder(key, HUMAN).unwrap().as_ref(),
+        Some(&session.cwd)
+    );
+    assert!(session.cwd.join(".daimon-topic").is_file());
+}
+
+/// From a Claude-served general, `create` opens empty topics of Codex,
+/// Claude and Antigravity, each in its own folder (#1255, #1441). The
+/// capabilities name exactly the selectable harnesses, and a harness this
+/// host does not configure is refused clearly before any intent.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_creates_topics_of_every_configured_harness() {
+    let fixture = Fixture::new(false, false).with_creation_harnesses();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!([["capabilities", {}]]));
+    let id = Box::pin(human_original(&app, fixture.entry, "What can you create?")).await;
+    Box::pin(reply(&app, &id)).await;
+    let capabilities = body(reply_named(&fixture.replies(), "capabilities")[0]);
+    let create = &capabilities["operations"]["create"];
+    assert_eq!(
+        create["empty_profile_harnesses"],
+        json!([{"harness":"codex"},{"harness":"claude"},
+            {"harness":"antigravity","model":"fixture-model","effort":"high"}]),
+        "{create:#}"
+    );
+    let harnesses = &create["input_schema"]["properties"]["empty_profile"]["properties"]["harness"];
+    for name in [
+        "codex",
+        "claude",
+        "antigravity",
+        "goose",
+        "muse",
+        "qwen",
+        "minimax",
+    ] {
+        assert!(harnesses["enum"].as_array().unwrap().contains(&json!(name)));
+    }
+
+    let agy = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Neon",
+        json!({"harness":"antigravity","model":"fixture-model","effort":"high"}),
+    ))
+    .await;
+    assert_eq!(agy["kind"], "created_empty_destination", "{agy:#}");
+    assert_eq!(agy["binding"]["harness"], "antigravity", "{agy:#}");
+    assert_own_folder(&app, &fixture, &agy);
+
+    let claude = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Empty Claude",
+        json!({"harness":"claude"}),
+    ))
+    .await;
+    assert_eq!(claude["kind"], "created_empty_destination", "{claude:#}");
+    assert_eq!(claude["binding"]["harness"], "claude", "{claude:#}");
+    assert_own_folder(&app, &fixture, &claude);
+
+    let codex = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Empty Codex",
+        json!({"harness":"codex"}),
+    ))
+    .await;
+    assert_eq!(codex["kind"], "created_empty_destination", "{codex:#}");
+    assert_eq!(codex["binding"]["harness"], "codex", "{codex:#}");
+    assert_own_folder(&app, &fixture, &codex);
+
+    let qwen = Box::pin(create_from_claude_general(
+        &fixture,
+        &app,
+        "Qwen",
+        json!({"harness":"qwen"}),
+    ))
+    .await;
+    assert_eq!(qwen["kind"], "creation_rejected", "{qwen:#}");
+    assert_eq!(
+        qwen["code"], "empty_profile_harness_unconfigured",
+        "{qwen:#}"
+    );
+    assert_eq!(qwen["stage"], "before_intent", "{qwen:#}");
+}
+
+impl Fixture {
+    fn with_creation_harnesses(mut self) -> Self {
+        let root = self.state.parent().unwrap().to_owned();
+        let topics = root.join("topics");
+        let claude_cwd = root.join("claude-cwd");
+        let agy_cwd = root.join("agy-cwd");
+        for dir in [&topics, &claude_cwd, &agy_cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude_profile = root.join("claude-profile.json");
+        std::fs::write(
+            &claude_profile,
+            json!({"subscriptionEmail":"seat@example.invalid","cwd":claude_cwd}).to_string(),
+        )
+        .unwrap();
+        let agy_profile = root.join("agy-profile.json");
+        std::fs::write(
+            &agy_profile,
+            json!({"adapter":"agy","model":"fixture-model","effort":"high","cwd":agy_cwd,
+                "topicWorkspaceRoot":topics})
+            .to_string(),
+        )
+        .unwrap();
+        let interaction = self.config.interaction.as_mut().unwrap();
+        interaction.topic_workspace_root = Some(topics);
+        let claude = interaction.claude_foreground.as_mut().unwrap();
+        let mut command = claude.worker_command.clone();
+        command.splice(
+            3..3,
+            ["--profile".into(), claude_profile.display().to_string()],
+        );
+        claude.worker_command = command;
+        let mut agy = claude.clone();
+        agy.agy_cli = true;
+        agy.worker_command = vec![
+            "/usr/bin/python3".into(),
+            self.state
+                .parent()
+                .unwrap()
+                .join("worker.py")
+                .display()
+                .to_string(),
+            self.state.display().to_string(),
+            "--profile".into(),
+            agy_profile.display().to_string(),
+        ];
+        interaction.antigravity_foreground = Some(agy);
+        interaction.validate().unwrap();
+        self
+    }
 }

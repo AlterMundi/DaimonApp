@@ -2023,6 +2023,107 @@ mod tests {
                 .is_err()
         );
     }
+    /// Harmonic Flow, 2026-12-09: a session's goal set reached the console an
+    /// hour later, after the same session had completed the goal, and started
+    /// a Stop-hook loop. A later clear withdraws an undelivered set.
+    #[test]
+    fn a_pending_session_goal_set_is_withdrawn_but_controls_and_human_text_stay() {
+        use crate::interaction::{RequestRelation as R, TransportPhase as P};
+        use serde_json::json;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let session = target(&store, 7, 100);
+        let mut admitted = Vec::new();
+        for (event, text, session_goal) in [
+            (1, "/goal notify Perillas", true),
+            (2, "/goal clear", true),
+            (3, "/goal ship it", false),
+            (4, "Please continue", true),
+        ] {
+            let mut source = input(event, &[session.id]);
+            source.text = text.into();
+            let (instruction, _) = store
+                .interaction_admit(&source, session.key, R::New)
+                .unwrap();
+            if session_goal {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO interaction_session_authors(input_id,doc) VALUES(?1,?2)",
+                        params![
+                            instruction.input_id,
+                            json!({"kind":"session_request","claude_goal":true}).to_string()
+                        ],
+                    )
+                    .unwrap();
+            }
+            admitted.push(instruction);
+        }
+        // Another topic's pending set is not touched.
+        let other = target(&store, 9, 100);
+        let mut source = input(5, &[other.id]);
+        source.text = "/goal elsewhere".into();
+        let (elsewhere, _) = store.interaction_admit(&source, other.key, R::New).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO interaction_session_authors(input_id,doc) VALUES(?1,?2)",
+                params![
+                    elsewhere.input_id,
+                    json!({"kind":"session_request","claude_goal":true}).to_string()
+                ],
+            )
+            .unwrap();
+        let withdrawn = store
+            .cancel_pending_claude_goal_sets(session.key, 100)
+            .unwrap();
+        assert_eq!(withdrawn, vec![admitted[0].id.clone()]);
+        let phase = |id: &str| {
+            store
+                .interaction_instruction(id, 100)
+                .unwrap()
+                .unwrap()
+                .phase
+        };
+        assert_eq!(phase(&admitted[0].id), P::Cancelled);
+        for kept in &admitted[1..] {
+            assert_ne!(phase(&kept.id), P::Cancelled);
+        }
+        assert_ne!(phase(&elsewhere.id), P::Cancelled);
+        // Once a set crossed the submission fence it is never withdrawn.
+        let mut source = input(6, &[session.id]);
+        source.text = "/goal later".into();
+        let (late, _) = store
+            .interaction_admit(&source, session.key, R::New)
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO interaction_session_authors(input_id,doc) VALUES(?1,?2)",
+                params![
+                    late.input_id,
+                    json!({"kind":"session_request","claude_goal":true}).to_string()
+                ],
+            )
+            .unwrap();
+        let execution = local(&store, &session);
+        store
+            .interaction_transport(&late.id, 100, execution, P::Submitting, None)
+            .unwrap();
+        assert!(
+            store
+                .cancel_pending_claude_goal_sets(session.key, 100)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn cancellation_is_before_submission_and_does_not_affect_other_requests() {
         use crate::interaction::{RequestRelation as R, TransportPhase as P};

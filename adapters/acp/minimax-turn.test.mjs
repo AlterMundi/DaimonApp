@@ -261,7 +261,7 @@ if (process.argv[2] === 'provider') {
     const signed = { binary, cwd, stateRoot: home, bodyGuidanceFile, body, hostToolDirectory,
       matrixStatusCommand: [process.execPath, status] };
     const worker = fileURLToPath(new URL('./minimax-gateway-worker.mjs', import.meta.url));
-    async function prepare(config, kind, mode) {
+    async function prepare(config, kind, mode, workspace = cwd) {
       const interrupt = mode === 'interrupt';
       const refused = mode === 'late-correction';
       const control = mode === 'control' || mode === 'mismatch';
@@ -276,7 +276,7 @@ if (process.argv[2] === 'provider') {
       const pipe = frames(child.stdout);
       const start = { schema: 'daimon-gateway.minimax-turn/v1', type: 'start',
         inputId: randomUUID(), sessionId: randomUUID(), text: 'Kept original.',
-        body: config.body, workspace: cwd, resume: null };
+        body: config.body, workspace, resume: null };
       if (control) Object.assign(start, {
         text:mode === 'mismatch' ? 'Mismatched fixture.' : 'Coordinate fixture.', controller:true,
       });
@@ -284,7 +284,7 @@ if (process.argv[2] === 'provider') {
       const preparation = await pipe.next();
       if (preparation.done) return (await done)[0];
       assert.equal(preparation.value.nativeSessionId, 'minimax-selected');
-      assert.equal(preparation.value.workspace, cwd);
+      assert.equal(preparation.value.workspace, workspace);
       assert.equal(preparation.value.targetedInterrupt, true);
       assert.equal(preparation.value.longTurn, true);
       assert.equal(preparation.value.steering, true);
@@ -348,6 +348,14 @@ if (process.argv[2] === 'provider') {
     assert.equal(await prepare(signed, 'minimax-oauth', 'control'), 0);
     assert.equal(await prepare(signed, 'minimax-oauth', 'mismatch'), 0);
     assert.equal(await prepare(signed, 'minimax-oauth', 'late-correction'), 0);
+    // A created topic runs in its own Gateway-claimed folder only when the
+    // owner profile names the topic workspace root.
+    const topics = join(home, 'topics');
+    const folder = join(topics, 'MiniMax--100-6');
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+    await writeFile(join(folder, '.daimon-topic'), 'claim', { mode: 0o600 });
+    assert.equal(await prepare(signed, 'minimax-oauth', undefined, folder), 1);
+    assert.equal(await prepare({ ...signed, topicWorkspaceRoot: topics }, 'minimax-oauth', undefined, folder), 0);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

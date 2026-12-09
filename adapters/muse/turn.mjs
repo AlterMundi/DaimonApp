@@ -18,7 +18,8 @@ export function museCommandId() {
 
 const COMMAND = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_TEXT = 16 * 1024;
-const MAX_SYSTEM_APPEND_BYTES = 8 * 1024;
+// The standing identity (at most 8 KiB) with the shared conversation style.
+const MAX_SYSTEM_APPEND_BYTES = 16 * 1024;
 /** Gateway-authored continuity block placed before the original in a lean session. */
 export const MAX_LEAN_SEED_BYTES = 24 * 1024;
 const LEAN_MARKERS = ['[Gateway original ', '[Gateway continuity block', '[end Gateway continuity block]'];

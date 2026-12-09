@@ -1793,6 +1793,18 @@ pub(super) async fn process_turn(
                 if result.is_ok() && !shared.store.conversation_turn_return(turn_id)? {
                     notify_turn_completion(&shared, session.key, turn_id).await;
                 }
+                if result.is_ok() {
+                    // After delivery and off this turn's path.
+                    let (guard, key, human, text) = (
+                        shared.clone(),
+                        session.key,
+                        queued.request.from_user_id,
+                        summary.assistant_text.clone(),
+                    );
+                    tokio::task::spawn_blocking(move || {
+                        super::repetition_guard::observe(&guard, key, human, &format!("turn:{turn_id}"), &text);
+                    });
+                }
                 result
             }
             Err(error) => {

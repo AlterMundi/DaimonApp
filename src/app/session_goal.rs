@@ -24,6 +24,10 @@ struct Args {
     request_id: Option<String>,
     #[serde(default)]
     report_to_topic: bool,
+    /// The harness a prepared goal control was checked against; a topic that
+    /// moved to another harness since then is refused before any effect.
+    #[serde(default)]
+    expected_harness: Option<String>,
 }
 
 pub(super) fn capability() -> Value {
@@ -110,7 +114,30 @@ pub(super) fn human_action(argument: &str) -> &'static str {
 /// Retain who last changed this topic's goal. A human /goal records the
 /// human; a session call records the being and the topic it called from.
 pub(super) fn record_human(shared: &AppShared, target: SessionKey, action: &str) {
+    // The human's own /goal overrides a session's goal set still on its way.
+    if let Some(human) = shared.config.interaction.as_ref().map(|cfg| cfg.human_id) {
+        match shared.store.cancel_pending_claude_goal_sets(target, human) {
+            Ok(withdrawn) if !withdrawn.is_empty() => tracing::info!(
+                topic = target.thread_id,
+                withdrawn = withdrawn.len(),
+                "Pending native goal set withdrawn by the human's /goal"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "Pending native goal sets not checked"),
+        }
+    }
     let value = json!({"by":"human","action":action,"at":chrono::Utc::now().to_rfc3339()});
+    if let Err(error) = shared
+        .store
+        .save_bot_state(&attribution_key(target), &value.to_string())
+    {
+        tracing::warn!(%error, "Goal attribution not retained");
+    }
+}
+
+/// Retain that the repetition guard cleared this topic's goal.
+pub(super) fn record_guard(shared: &AppShared, target: SessionKey) {
+    let value = json!({"by":"guard","action":"clear","at":chrono::Utc::now().to_rfc3339()});
     if let Err(error) = shared
         .store
         .save_bot_state(&attribution_key(target), &value.to_string())
@@ -169,6 +196,9 @@ pub(super) fn status_line(shared: &AppShared, target: SessionKey) -> Option<Stri
     if value["by"] == "human" {
         return Some(format!("Goal last {action} by you{when}"));
     }
+    if value["by"] == "guard" {
+        return Some(format!("Goal last {action} by the repetition guard{when}"));
+    }
     let mut text = format!(
         "Goal last {action} by {}",
         value["actor"].as_str().unwrap_or("Daimon")
@@ -203,6 +233,13 @@ async fn announce(app: &App, note: &Note) -> Value {
         Err(_) => tracing::debug!("Goal announcement unconfirmed"),
     }
     record
+}
+
+impl Note {
+    /// The harness this forwarded goal was planned for.
+    pub(super) fn harness(&self) -> &'static str {
+        self.harness
+    }
 }
 
 /// A forwarded Claude goal is announced once, when it is newly admitted.
@@ -351,6 +388,16 @@ pub(super) async fn plan(
     } else {
         super::routing::portable_topic(&app.shared, target).map(|(engine, _)| engine)
     };
+    let harness = engine.map_or("codex", |engine| engine.name());
+    if args
+        .expected_harness
+        .as_deref()
+        .is_some_and(|expected| expected != harness)
+    {
+        return Ok(Plan::Done(rejected(
+            "The topic's harness changed since the goal control was prepared; nothing was sent.",
+        )));
+    }
     let note = |harness| Note {
         target,
         source: key,

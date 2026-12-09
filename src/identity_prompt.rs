@@ -12,6 +12,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_BYTES: usize = 8 * 1024;
+const MAX_STYLE_BYTES: usize = 2 * 1024;
+
+/// The shared conversation style every daimon receives with its standing
+/// identity, at the same rank, unless its owner turns it off or overrides it.
+/// Versioned here so every Gateway serves the same revision by default.
+pub(crate) const SHARED_CONVERSATION_STYLE: &str =
+    include_str!("../identity/conversation-style.md");
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +65,13 @@ pub(crate) struct IdentityPromptConfig {
     muse_topics: Vec<i64>,
     #[serde(default)]
     muse_all_topics: bool,
+    /// The shared conversation style follows the standing identity at the
+    /// same rank. `false` turns it off for this being.
+    #[serde(default = "default_conversation_style")]
+    conversation_style: bool,
+    /// Owner override: this file's text replaces the shared style.
+    #[serde(default)]
+    conversation_style_file: Option<PathBuf>,
 }
 
 /// The native harness receiving the standing identity, each at the highest
@@ -72,6 +86,11 @@ pub(crate) enum IdentityHarness {
 
 /// Identity first is the default; `identity_first = false` rolls it back.
 fn default_identity_first() -> bool {
+    true
+}
+
+/// The shared conversation style is on unless the owner turns it off.
+fn default_conversation_style() -> bool {
     true
 }
 
@@ -143,9 +162,41 @@ impl StandingIdentity {
 #[derive(Serialize)]
 pub(crate) struct IdentityPreview<'a> {
     file: &'a Path,
+    /// Digest of the served text (identity and conversation style), the
+    /// value each worker reads back from its harness.
     revision_sha256: String,
+    /// Digest of the owner's identity file alone.
+    identity_sha256: String,
+    conversation_style: StylePreview,
     position: &'static str,
     text: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct StylePreview {
+    /// "shared", "override" or "off".
+    source: &'static str,
+    sha256: Option<String>,
+}
+
+fn sha256_hex(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// The identity, a blank line, then the conversation style. The identity
+/// bytes stay an exact prefix of what is served.
+fn compose(identity: &str, style: Option<&str>) -> String {
+    match style {
+        None => identity.to_owned(),
+        Some(style) => {
+            let separator = if identity.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            format!("{identity}{separator}{style}")
+        }
+    }
 }
 
 impl IdentityPromptConfig {
@@ -158,6 +209,10 @@ impl IdentityPromptConfig {
                 && self.muse_topics.iter().all(|id| *id > 0)
                 && self.codex_topics.iter().all(|id| *id > 0)
                 && self.identity_first_disabled_topics.iter().all(|id| *id > 0)
+                && self
+                    .conversation_style_file
+                    .as_ref()
+                    .is_none_or(|path| path.is_absolute() && self.conversation_style)
                 && self.claude_identity_first_topics.iter().all(
                     |id| *id > 0 && (self.claude_all_topics || self.claude_topics.contains(id))
                 ),
@@ -186,26 +241,26 @@ impl IdentityPromptConfig {
     }
 
     fn read(&self) -> Result<String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.file)
-            .context("Standing identity source unavailable")?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.mode() & 0o022 == 0,
-            "Standing identity must be an owner-controlled regular file"
-        );
-        let mut text = String::new();
-        file.take((MAX_BYTES + 1) as u64)
-            .read_to_string(&mut text)?;
-        ensure!(
-            !text.trim().is_empty() && text.len() <= MAX_BYTES && !text.contains('\0'),
-            "Invalid standing identity text"
-        );
-        Ok(text)
+        let (identity, style) = self.read_parts()?;
+        Ok(compose(
+            &identity,
+            style.as_ref().map(|(_, text)| text.as_str()),
+        ))
+    }
+
+    /// The owner's identity file and the conversation style with its source.
+    fn read_parts(&self) -> Result<(String, Option<(&'static str, String)>)> {
+        let identity = read_owner_text(&self.file, MAX_BYTES)?;
+        let style = match (&self.conversation_style_file, self.conversation_style) {
+            (_, false) => None,
+            (Some(path), true) => Some((
+                "override",
+                read_owner_text(path, MAX_STYLE_BYTES)
+                    .context("Invalid conversation style override")?,
+            )),
+            (None, true) => Some(("shared", SHARED_CONVERSATION_STYLE.to_owned())),
+        };
+        Ok((identity, style))
     }
 
     pub(crate) fn for_claude(
@@ -275,11 +330,23 @@ impl IdentityPromptConfig {
         if !self.selects(harness, topic) {
             return Ok(None);
         }
-        let text = self.read()?;
+        let (identity, style) = self.read_parts()?;
+        let text = compose(&identity, style.as_ref().map(|(_, text)| text.as_str()));
         let first = self.identity_first(harness, topic);
         Ok(Some(IdentityPreview {
             file: &self.file,
-            revision_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            revision_sha256: sha256_hex(&text),
+            identity_sha256: sha256_hex(&identity),
+            conversation_style: match &style {
+                None => StylePreview {
+                    source: "off",
+                    sha256: None,
+                },
+                Some((source, text)) => StylePreview {
+                    source,
+                    sha256: Some(sha256_hex(text)),
+                },
+            },
             position: match harness {
                 IdentityHarness::Claude if first => "claude_code.system_prompt.custom.first",
                 IdentityHarness::Claude => "claude_code.system_prompt.append.first",
@@ -291,6 +358,30 @@ impl IdentityPromptConfig {
             text,
         }))
     }
+}
+
+/// An owner-controlled regular file (no symlink, not group/world writable)
+/// holding non-empty text of at most `max` bytes.
+fn read_owner_text(path: &Path, max: usize) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("Standing identity source unavailable")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o022 == 0,
+        "Standing identity must be an owner-controlled regular file"
+    );
+    let mut text = String::new();
+    file.take((max + 1) as u64).read_to_string(&mut text)?;
+    ensure!(
+        !text.trim().is_empty() && text.len() <= max && !text.contains('\0'),
+        "Invalid standing identity text"
+    );
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -317,6 +408,8 @@ mod tests {
             antigravity_all_topics: false,
             muse_topics: vec![],
             muse_all_topics: false,
+            conversation_style: false,
+            conversation_style_file: None,
         };
         let body = json!({"beingRef": "dm:being:v1:fixture"});
         let foreign = json!({"beingRef": "dm:being:v1:foreign"});
@@ -382,7 +475,9 @@ mod tests {
         assert!(!agy.identity_first);
         assert_eq!(
             agy.sha256(),
-            format!("{:x}", Sha256::digest(b"Standing identity.\n"))
+            sha256_hex(&format!(
+                "Standing identity.\n\n{SHARED_CONVERSATION_STYLE}"
+            ))
         );
         assert!(
             config
@@ -507,5 +602,99 @@ mod tests {
             assert!(composed.ends_with(appendix.trim_end()));
         }
         assert!(codex_base_instructions(identity, Some("unreviewed-model")).is_none());
+    }
+    #[test]
+    fn shared_conversation_style_follows_the_identity_unless_off_or_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("standing.md");
+        let style = dir.path().join("style.md");
+        std::fs::write(&file, "Standing identity.").unwrap();
+        std::fs::write(&style, "Own style.\n").unwrap();
+        let load = |extra: &str| -> IdentityPromptConfig {
+            toml::from_str(&format!(
+                "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\ncodex_all_topics = true\nmuse_all_topics = true\nantigravity_all_topics = true\n{extra}",
+                file
+            ))
+            .unwrap()
+        };
+        let body = json!({"beingRef": "dm:being:v1:fixture"});
+        let shared = load("");
+        shared.validate().unwrap();
+        let expected = format!("Standing identity.\n\n{SHARED_CONVERSATION_STYLE}");
+        for harness in [
+            IdentityHarness::Claude,
+            IdentityHarness::Antigravity,
+            IdentityHarness::Muse,
+            IdentityHarness::Codex,
+        ] {
+            let served = shared
+                .for_harness(harness, Some(3), &body)
+                .unwrap()
+                .unwrap();
+            assert_eq!(served.text, expected);
+            let preview = shared.preview(harness, Some(3)).unwrap().unwrap();
+            assert_eq!(preview.text, expected);
+            assert_eq!(preview.revision_sha256, served.sha256());
+            assert_eq!(preview.identity_sha256, sha256_hex("Standing identity."));
+            assert_eq!(preview.conversation_style.source, "shared");
+            assert_eq!(
+                preview.conversation_style.sha256,
+                Some(sha256_hex(SHARED_CONVERSATION_STYLE))
+            );
+        }
+        assert_eq!(shared.for_codex(3).unwrap().unwrap().text, expected);
+
+        let off = load("conversation_style = false\n");
+        off.validate().unwrap();
+        assert_eq!(
+            off.for_codex(3).unwrap().unwrap().text,
+            "Standing identity."
+        );
+        let preview = off
+            .preview(IdentityHarness::Claude, Some(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.conversation_style.source, "off");
+        assert_eq!(preview.conversation_style.sha256, None);
+        assert_eq!(preview.revision_sha256, preview.identity_sha256);
+
+        let own = load(&format!("conversation_style_file = {:?}\n", style));
+        own.validate().unwrap();
+        assert_eq!(
+            own.for_codex(3).unwrap().unwrap().text,
+            "Standing identity.\n\nOwn style.\n"
+        );
+        assert_eq!(
+            own.preview(IdentityHarness::Muse, Some(3))
+                .unwrap()
+                .unwrap()
+                .conversation_style
+                .source,
+            "override"
+        );
+        std::fs::write(&style, "x".repeat(MAX_STYLE_BYTES + 1)).unwrap();
+        assert!(own.for_codex(3).is_err());
+
+        assert!(
+            load("conversation_style_file = \"relative.md\"\n")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            load(&format!(
+                "conversation_style = false\nconversation_style_file = {:?}\n",
+                style
+            ))
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_conversation_style_is_short_and_being_neutral() {
+        let style = SHARED_CONVERSATION_STYLE;
+        assert!(style.ends_with('\n') && style.len() <= MAX_STYLE_BYTES);
+        assert!(style.lines().count() <= 12);
+        assert!(!style.contains("CompAII"));
     }
 }
