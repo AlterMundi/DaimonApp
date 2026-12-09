@@ -502,6 +502,18 @@ impl App {
             if profile.general_claude(profile.entry()).is_some() {
                 store.general_binding_anchor(profile.entry())?;
             }
+            // Close out fallbacks still active from before the retirement
+            // before any worker starts; a busy one waits for the delivery pass.
+            match store.close_out_provider_fallbacks() {
+                Ok(closed) if !closed.is_empty() => tracing::info!(
+                    ?closed,
+                    "Retired provider fallbacks returned to their native harness at startup"
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Provider fallback close-out waits for the delivery pass")
+                }
+            }
         }
         store.save_bot_state(
             "goal_recovery_backend",

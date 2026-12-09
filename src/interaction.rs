@@ -1759,6 +1759,16 @@ pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
 mod tests {
     use super::*;
 
+    /// A profile that still names the retired provider fallback loads.
+    #[test]
+    fn a_retired_provider_fallback_section_still_loads() {
+        let cfg = toml::from_str::<InteractionConfig>(
+            "human_id=100\nchat_id=-5\ntopic_id=1\n[provider_fallback]\nenabled=true\nmin_wait_seconds=5\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn claude_quota_resume_topics_accept_all_or_a_list() {
         let parse =

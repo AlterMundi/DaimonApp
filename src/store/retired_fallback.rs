@@ -190,6 +190,20 @@ impl Store {
                                 now
                             ],
                         )?;
+                    } else {
+                        // Another continuity seed is still waiting for this
+                        // topic; it is kept and this return seed is recorded
+                        // here instead of being dropped silently.
+                        tx.execute(
+                            "INSERT INTO audit_log(actor_user_id,action,details_json,created_at)
+                             VALUES(NULL,'provider_fallback_return_seed_skipped',?1,?2)",
+                            params![
+                                json!({"fallback":row.id,"topic":row.key.thread_id,
+                                    "reason":"continuity_seed_pending","seed":seed})
+                                .to_string(),
+                                now_string()
+                            ],
+                        )?;
                     }
                 }
                 Harness::Codex => {
@@ -350,6 +364,33 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(active, 0);
+        Ok(())
+    }
+
+    /// A return seed that cannot be staged because another continuity seed
+    /// is still pending is recorded in the audit log, not dropped silently.
+    #[test]
+    fn a_return_seed_behind_a_pending_seed_is_audited() -> Result<()> {
+        let (_file, store, claude, _codex) = fixture()?;
+        active(&store, "behind-pending", claude, 7, "claude", "codex")?;
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO claude_continuity_seeds(migration_id,chat_id,thread_id,human,session_id,sha256,
+                text,state,created_at,updated_at)
+             VALUES('00000000-0000-4000-8000-000000000001',100,7,100,?1,'x','owner seed','pending',
+                '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+            [claude],
+        )?;
+        assert_eq!(store.close_out_provider_fallbacks()?, ["behind-pending"]);
+        let conn = store.conn.lock().unwrap();
+        let (seeds, audited): (i64, i64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM claude_continuity_seeds WHERE session_id=?1),
+                    (SELECT count(*) FROM audit_log WHERE action='provider_fallback_return_seed_skipped'
+                       AND json_extract(details_json,'$.fallback')='behind-pending'
+                       AND json_extract(details_json,'$.seed') LIKE 'Provider fallback ended.%')",
+            [claude],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((seeds, audited), (1, 1));
         Ok(())
     }
 }
