@@ -317,6 +317,44 @@ class SeatProxyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 console.load_profile(str(path))
 
+    def test_peer_uid_socket_serves_only_its_account(self):
+        config = json.loads(self.config.read_text())
+        remote = self.root / "remote" / "body.sock"
+        config["bodies"] = {"remote-body": {"socket": str(remote), "peerUid": os.getuid() + 1, "dailyRequests": 5}}
+        path = self.root / "remote.json"
+        path.write_text(json.dumps(config))
+        os.chmod(path, 0o600)
+        servers, ready = [], threading.Event()
+        threading.Thread(target=proxy.serve, args=(str(path),),
+                         kwargs={"ready": lambda s: (servers.extend(s), ready.set())}, daemon=True).start()
+        self.assertTrue(ready.wait(5))
+        try:
+            # This test runs as another uid than the body's account: refused before anything is read.
+            with self.assertRaises((ConnectionError, http.client.RemoteDisconnected, OSError)):
+                connection = UnixHTTPConnection(str(remote))
+                connection.request("POST", "/v1/messages", body=b'{"model":"x"}',
+                                   headers={"Authorization": "Bearer placeholder"})
+                connection.getresponse()
+            self.assertEqual(Provider.seen, [])
+            self.assertEqual(oct(remote.parent.stat().st_mode & 0o777), "0o711")
+            # The same body for this test's own uid is served.
+            servers[0].peer_uid = os.getuid()
+            self.assertEqual(self.send(socket_path=remote)[0], 200)
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+        config["bodies"] = {"a": {"socket": str(remote), "peerUid": os.getuid() + 1, "dailyRequests": 5},
+                            "b": {"socket": str(remote) + "2", "peerUid": os.getuid() + 1, "dailyRequests": 5}}
+        path.write_text(json.dumps(config))
+        with self.assertRaises(ValueError):
+            proxy.load_config(str(path))
+        for bad in (os.getuid(), 0, "1000"):
+            config["bodies"] = {"x": {"socket": str(remote), "peerUid": bad, "dailyRequests": 5}}
+            path.write_text(json.dumps(config))
+            with self.assertRaises(ValueError):
+                proxy.load_config(str(path))
+
     def fake_claude(self, auth):
         path = self.root / "fake-claude"
         path.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps(auth) + "'\n")
