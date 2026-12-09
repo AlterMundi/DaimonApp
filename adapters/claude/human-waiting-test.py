@@ -545,6 +545,64 @@ class Guard(unittest.TestCase):
         for value in sent:
             validate(value, "IncidentInput")
 
+    def test_a_decider_failure_is_alerted_retried_on_another_seat_and_resolved(self):
+        self.down.stop()  # the real ask_decider, with seats and calls faked
+        seats = iter([{"slot": "slot-2", "configurationDirectory": "/c2", "binary": "claude"},
+                      {"slot": "slot-3", "configurationDirectory": "/c3", "binary": "claude"}])
+        asked = []
+
+        def seat(state_dir, exclude=()):
+            asked.append(tuple(exclude))
+            return next(seats)
+
+        def first_fails(seat, evidence, timeout):
+            if seat["slot"] == "slot-2":
+                raise hook.DeciderError("timeout", "no answer within 15 s", "slot-2")
+            return "progress", "new files", seat["slot"]
+        with mock.patch.object(hook, "decider_seat", seat):
+            answer = hook.ask_decider({}, str(self.state), call=first_fails)
+        self.assertEqual(answer, ("progress", "new files", "slot-3"))
+        self.assertEqual(asked, [(), ("slot-2",)])
+        spooled = [json.loads(line) for line in (self.state / "loop-guard-alerts.jsonl").read_text().splitlines()]
+        self.assertEqual([row["decision"] for row in spooled], ["decider_failure", "decider_ok"])
+        self.assertIn("timeout on slot-2", spooled[0]["reason"])
+        log = (self.state / "human-waiting-decisions.jsonl").read_text()
+        self.assertIn('"cause": "timeout"', log)
+        # Both seats fail: both alerted (deduplicated by the drain), the last error raised.
+        seats = iter([{"slot": "slot-2", "configurationDirectory": "/c2", "binary": "claude"},
+                      {"slot": "slot-3", "configurationDirectory": "/c3", "binary": "claude", "env": {"X": "1"}}])
+
+        def refused(seat, evidence, timeout):
+            raise hook.DeciderError("seat_refused", "status 429: rate limited", seat["slot"])
+        with mock.patch.object(hook, "decider_seat", seat), self.assertRaises(hook.DeciderError) as caught:
+            hook.ask_decider({}, str(self.state), call=refused)
+        self.assertEqual(caught.exception.slot, "slot-3")
+        self.assertTrue((self.state / "decider-failing").exists())
+        drain = load("loop_guard_alerts", "loop-guard-alerts.py")
+        sent = []
+        config = {"producer_id": "p", "receiving_scope": "s", "resource_ref": "r"}
+        drain.drain_console(self.state, config, lambda cfg, value: sent.append(value), now=5000)
+        # The first episode opened and resolved; the second is open, once.
+        self.assertEqual([v["processing_state"] for v in sent], ["open", "resolved", "open"])
+        self.assertIn("seat_refused", sent[-1]["summary"])
+
+    def test_the_decider_probe_runs_only_with_an_active_goal_and_at_most_every_30_minutes(self):
+        drain = load("loop_guard_alerts", "loop-guard-alerts.py")
+        (self.state / "settings.json").write_text("{}")
+        calls = []
+        fake = mock.Mock()
+        fake.goal_state = hook.goal_state
+        fake.ask_decider = lambda evidence, state_dir: calls.append(state_dir) or ("progress", "", "slot-2")
+        (self.state / "transcript-path").write_text(str(self.transcript))
+        self.assertIsNone(drain.probe(self.root, "/unused", now=10_000, guard=fake))  # no active goal
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        self.assertTrue(drain.probe(self.root, "/unused", now=10_000, guard=fake)["ok"])
+        self.assertIsNone(drain.probe(self.root, "/unused", now=10_000 + 1700, guard=fake))
+        fake.ask_decider = mock.Mock(side_effect=hook.DeciderError("proxy_error", "exit 1", "caller"))
+        failed = drain.probe(self.root, "/unused", now=10_000 + 1800, guard=fake)
+        self.assertEqual(failed, {"at": 11_800, "ok": False, "cause": "proxy_error"})
+        self.assertEqual(calls, [str(self.state)])
+
     def test_a_heartbeat_or_goal_round_is_fail_closed(self):
         # A Gateway turn without the human mark (heartbeat, goal round).
         (self.state / "turn-active").write_text("heartbeat-1")

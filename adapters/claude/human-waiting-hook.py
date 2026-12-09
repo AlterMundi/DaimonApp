@@ -347,13 +347,15 @@ class Unavailable(Exception):
 PROXY_ENV = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL")
 
 
-def decider_seat(state_dir):
+def decider_seat(state_dir, exclude=()):
     """A pool seat other than the caller's (its CLAUDE_CONFIG_DIR). Without a
     pool (a seat-proxied or unpooled console) the caller's own route: its
     CLAUDE_CONFIG_DIR and seat-proxy environment. Unavailable when neither."""
     try:
-        return other_seat(state_dir)
+        return other_seat(state_dir, exclude)
     except Exception:  # noqa: BLE001 - fall back to the caller's own route
+        if "caller" in exclude:
+            raise
         own = os.environ.get("CLAUDE_CONFIG_DIR")
         proxy = {key: os.environ[key] for key in PROXY_ENV if os.environ.get(key)}
         binary = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
@@ -362,12 +364,12 @@ def decider_seat(state_dir):
         return {"configurationDirectory": own, "binary": binary, "slot": "caller", "env": proxy}
 
 
-def other_seat(state_dir):
+def other_seat(state_dir, exclude=()):
     pooler = _sibling("claude_account_pool", "account-pool.py")
     pool = pooler.named(pooler.load_pool(pool_path(state_dir)))
     caller = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or "")
     skip = {a["email"] for a in pool["accounts"]
-            if os.path.realpath(a.get("configurationDirectory") or "/") == caller}
+            if os.path.realpath(a.get("configurationDirectory") or "/") == caller or a["slot"] in exclude}
     # Read the ranking without moving the pool cursor: new sessions land as before.
     with pooler.Transaction(pool) as db:
         candidates, _ = pooler.ranked(db, pool, int(time.time()), exclude=skip)
@@ -378,9 +380,22 @@ def other_seat(state_dir):
     raise ValueError("no other seat")
 
 
-def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT):
-    """(verdict, reason) from a Haiku call on another seat; raises on any failure."""
-    seat = decider_seat(state_dir)
+class DeciderError(Exception):
+    """A decider call that failed; cause is seat_refused, proxy_error,
+    provider_error, timeout or unparsable."""
+
+    def __init__(self, cause, detail, slot=None):
+        super().__init__(f"{cause}: {detail}")
+        self.cause, self.detail, self.slot = cause, detail, slot
+
+
+DECIDER_FAILING = "decider-failing"
+REFUSED_STATUS = {401, 402, 403, 429}
+
+
+def call_decider(seat, evidence, timeout=DECIDER_TIMEOUT):
+    """One Haiku call on SEAT; (verdict, reason, slot) or DeciderError."""
+    slot = seat["slot"]
     with tempfile.TemporaryDirectory(prefix="loop-guard-") as home:
         env = {"HOME": home, "PATH": "/usr/bin:/bin", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
                **({"CLAUDE_CONFIG_DIR": seat["configurationDirectory"]} if seat["configurationDirectory"] else {}),
@@ -389,13 +404,84 @@ def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT):
                 "--json-schema", json.dumps(DECIDER_SCHEMA), "--tools", "", "--strict-mcp-config",
                 "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
                 "--no-session-persistence", "--system-prompt", DECIDER_SYSTEM]
-        done = subprocess.run(argv, input=json.dumps(evidence, ensure_ascii=False).encode(), cwd=home,
-                              env=env, capture_output=True, timeout=timeout)
-    final = json.loads(done.stdout)
+        try:
+            done = subprocess.run(argv, input=json.dumps(evidence, ensure_ascii=False).encode(), cwd=home,
+                                  env=env, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise DeciderError("timeout", f"no answer within {timeout} s", slot) from None
+        except OSError as error:
+            raise DeciderError("provider_error", f"{type(error).__name__}: {error}"[:200], slot) from None
+    try:
+        final = json.loads(done.stdout)
+    except ValueError:
+        tail = (done.stderr or done.stdout or b"").decode(errors="replace").strip()[-200:]
+        cause = "proxy_error" if seat.get("env") else "provider_error"
+        raise DeciderError(cause, f"exit {done.returncode}: {tail or 'no output'}", slot) from None
+    if not isinstance(final, dict):
+        raise DeciderError("unparsable", "the answer is not a JSON object", slot)
+    if final.get("is_error"):
+        status = final.get("api_error_status")
+        text = str(final.get("result") or final.get("subtype") or "error")[:200]
+        login = any(word in text.lower() for word in ("login", "logged in", "authenticat", "rate limit"))
+        cause = ("seat_refused" if status in REFUSED_STATUS or login else
+                 "proxy_error" if seat.get("env") else "provider_error")
+        raise DeciderError(cause, f"status {status}: {text}", slot)
     answer = final.get("structured_output")
-    if final.get("is_error") or not isinstance(answer, dict) or answer.get("verdict") not in ("progress", "loop"):
-        raise ValueError("unparsable decider answer")
-    return answer["verdict"], str(answer.get("reason") or "")[:500], seat["slot"]
+    if not isinstance(answer, dict) or answer.get("verdict") not in ("progress", "loop"):
+        raise DeciderError("unparsable", f"no verdict in {str(answer)[:160]!r}", slot)
+    return answer["verdict"], str(answer.get("reason") or "")[:500], slot
+
+
+def decider_failed(state_dir, error):
+    """A decider failure is a fault to fix: log it with its cause and queue an
+    alert at once; the alert stays open until a call succeeds again."""
+    record(state_dir, {"decision": "decider_failure", "cause": error.cause, "detail": error.detail,
+                       "slot": error.slot})
+    spool_alert(state_dir, None, "decider_failure", f"{error.cause} on {error.slot or 'no seat'}: {error.detail}")
+    try:
+        (Path(state_dir) / DECIDER_FAILING).write_text(error.cause)
+    except OSError:
+        pass
+
+
+def decider_recovered(state_dir):
+    flag = Path(state_dir) / DECIDER_FAILING
+    if flag.exists():
+        spool_alert(state_dir, None, "decider_ok", "the decider answers again")
+        flag.unlink(missing_ok=True)
+
+
+def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT, call=None):
+    """(verdict, reason, slot) from Haiku, retried once on another seat. Every
+    failure is logged and alerted; the last one is raised (DeciderError), or
+    Unavailable when there is no seat at all."""
+    call = call or call_decider
+    tried, last = [], None
+    for _ in range(2):
+        try:
+            seat = decider_seat(state_dir, exclude=tried)
+        except Unavailable:
+            if last is None:
+                error = DeciderError("seat_refused", "no usable seat: no pool, config directory or seat proxy")
+                decider_failed(state_dir, error)
+                raise
+            break
+        except Exception as failure:  # noqa: BLE001 - the pool refused every seat
+            last = DeciderError("seat_refused", f"{type(failure).__name__}: {failure}"[:200])
+            decider_failed(state_dir, last)
+            break
+        if seat["slot"] in tried:
+            break
+        tried.append(seat["slot"])
+        try:
+            answer = call(seat, evidence, timeout)
+        except DeciderError as error:
+            last = error
+            decider_failed(state_dir, error)
+            continue
+        decider_recovered(state_dir)
+        return answer
+    raise last
 
 
 def loop_check(goal, transcript, state_dir, count, decide=None):
@@ -411,8 +497,8 @@ def loop_check(goal, transcript, state_dir, count, decide=None):
         verdict, why, slot = (decide or ask_decider)(loop_evidence(goal, transcript), state_dir)
     except Unavailable:
         verdict, why, slot = "unavailable", "no usable seat", None
-    except Exception as error:  # noqa: BLE001 - any failure pauses
-        verdict, why, slot = "error", type(error).__name__, None
+    except Exception as error:  # noqa: BLE001 - any failure pauses (already alerted)
+        verdict, why, slot = "error", str(error)[:240] or type(error).__name__, getattr(error, "slot", None)
     entry = {"decision": "goal_loop_check", "continuations": count, "verdict": verdict, "why": why,
              "slot": slot}
     # No usable seat is a configuration fact: the hard cap and the repetition
@@ -586,8 +672,8 @@ def tool_decision(event, state, now=None, decide=None):
         verdict, why, slot = (decide or ask_decider)(evidence, state["dir"])
     except Unavailable:
         verdict, why, slot = "unavailable", "no usable seat", None
-    except Exception as error:  # noqa: BLE001 - judged below
-        verdict, why, slot = "error", type(error).__name__, None
+    except Exception as error:  # noqa: BLE001 - judged below (already alerted)
+        verdict, why, slot = "error", str(error)[:240] or type(error).__name__, getattr(error, "slot", None)
     human = human_turn(state["dir"], event.get("transcript_path"))
     entry = {"decision": "tool_loop_check", "calls": guard["calls"], "verdict": verdict, "why": why, "slot": slot,
              "human": human}
@@ -651,7 +737,7 @@ def stop_decision(event, state, now=None):
 
 
 ALERT_SPOOL = "loop-guard-alerts.jsonl"
-ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity"}
+ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity", "decider_failure", "decider_ok"}
 
 
 def spool_alert(state_dir, session, decision, reason):

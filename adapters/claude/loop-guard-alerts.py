@@ -16,6 +16,7 @@ untouched for the next run.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,11 @@ SPOOL = "loop-guard-alerts.jsonl"
 STATE = "loop-guard-alerts.state.json"
 TOOL_GUARD = "tool-guard.json"
 CONSOLE_ROOT = Path.home() / ".local/state/dm-claude-console"
-LABELS = {"goal_loop": "a native goal was paused after automatic continuations judged a loop or past the cap",
+PROBE = ".loop-guard-probe.json"
+PROBE_EVERY = 30 * 60
+DECIDER_EVENTS = {"decider_failure", "decider_ok"}
+LABELS = {"decider_failure": "the loop-guard decider (Haiku) failed; goals and turns fall back to the fail rule",
+          "goal_loop": "a native goal was paused after automatic continuations judged a loop or past the cap",
           "goal_repeating": "a native goal was paused after near-identical replies",
           "tool_loop_stop": "a turn was stopped after repeated identical tool results or a loop verdict",
           "velocity": "a session relaunching itself every few seconds was stopped"}
@@ -91,6 +96,22 @@ def drain_console(directory, config, publish, now=None):
             entry = json.loads(line)
         except ValueError:
             continue
+        if entry.get("decision") in DECIDER_EVENTS:
+            # One decider incident per console, open until a call succeeds again.
+            failing = state.get("decider")
+            if entry["decision"] == "decider_failure" and not failing:
+                digest = hashlib.sha256(f"{directory.name}:decider:{entry.get('at')}".encode()).hexdigest()
+                incident = f"loop-guard-decider-{re.sub('[^A-Za-z0-9_-]', '-', directory.name)[:32]}-{digest[:12]}"
+                body = payload(config, incident, 1, directory.name, entry, now)
+                publish(config, body)
+                published += 1
+                state["decider"] = {"revision": 1, "payload": body}
+            elif entry["decision"] == "decider_ok" and failing:
+                publish(config, dict(failing["payload"], revision=failing["revision"] + 1, updated_at=now,
+                                     processing_state="resolved", severity="info"))
+                published += 1
+                state["decider"] = None
+            continue
         current = state["open"]
         if current and current["session"] == entry.get("session"):
             continue  # one incident per session
@@ -114,6 +135,43 @@ def drain_console(directory, config, publish, now=None):
         state["open"] = None
     write_json(directory / STATE, state)
     return published
+
+
+def active_goal(directory, guard):
+    try:
+        transcript = (Path(directory) / "transcript-path").read_text().strip()
+    except OSError:
+        return False
+    return bool(transcript) and guard.goal_state(transcript) is not None
+
+
+def probe(root, release, now=None, every=PROBE_EVERY, guard=None):
+    """At most every EVERY seconds, and only while some console has an active
+    native goal: one tiny decider call. A failure is alerted through that
+    console's spool (the decider's own failure path); success resolves it."""
+    now = int(time.time()) if now is None else now
+    marker = Path(root) / PROBE
+    last = (read_json(marker) or {}).get("at", 0)
+    if now - last < every:
+        return None
+    if guard is None:
+        spec = importlib.util.spec_from_file_location(
+            "human_waiting_hook", Path(release) / "adapters" / "claude" / "human-waiting-hook.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+    consoles = [d for d in sorted(Path(root).iterdir())
+                if d.is_dir() and (d / "settings.json").exists() and active_goal(d, guard)]
+    if not consoles:
+        return None
+    evidence = {"goal": "Health probe: answer progress.", "last_replies": ["Probe step 1 wrote a.txt.",
+                "Probe step 2 wrote b.txt."], "recent_actions": [], "repeated_tool_errors": []}
+    try:
+        verdict = guard.ask_decider(evidence, str(consoles[0]))[0]
+        result = {"at": now, "ok": True, "verdict": verdict}
+    except Exception as error:  # noqa: BLE001 - alerted by the decider's failure path
+        result = {"at": now, "ok": False, "cause": getattr(error, "cause", type(error).__name__)}
+    write_json(marker, result)
+    return result
 
 
 def publisher(release):
@@ -145,6 +203,10 @@ def main(argv=None):
     except Exception:  # noqa: BLE001 - no credential-bearing text in logs
         print("loop-guard alerts: configuration unavailable", file=sys.stderr)
         return 1
+    try:
+        probe(args.root, args.release)
+    except Exception:  # noqa: BLE001 - the probe never blocks the drain
+        print("loop-guard alerts: decider probe could not run", file=sys.stderr)
     failed = 0
     for spool in sorted(Path(args.root).glob(f"*/{SPOOL}")):
         try:
