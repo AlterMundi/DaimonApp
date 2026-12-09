@@ -338,7 +338,9 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
     let now = Utc::now();
     let after = settings.status_after_seconds.clamp(1, 120) as i64;
     let mut shown = 0;
-    for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16)? {
+    // In the topic the human wrote in, reactions show a message on its way;
+    // only a relay from another conversation gets a text status there.
+    for original in store.silent_originals(human, cutoff, &now.to_rfc3339(), 16, true)? {
         let age = chrono::DateTime::parse_from_rfc3339(&original.captured_at)
             .map(|at| now.timestamp() - at.timestamp())
             .unwrap_or(i64::MAX);
