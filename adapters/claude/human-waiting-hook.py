@@ -413,8 +413,22 @@ def redacted_word(word):
 PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)")
 SECRET_NAMES = re.compile(r"^(key|token|secret|password|passwd|pass|pwd|auth|authorization|cookie|credentials?|"
                           r"bearer|basic)$|token|secret|passw|api[_-]?key|private[_-]?key|access[_-]?key|"
-                          r"credential|cookie|auth", re.I)
+                          r"credential|cookie|auth(?:orization|entication)?(?![a-z])", re.I)
 SCHEMES = {"bearer", "basic", "token"}
+# A secret-named key glued to its value, with or without quotes or spaces:
+# {"secret":"q7w8e9"}, api_key:abc, 'token'= 'x'. The word pass handles the rest.
+SECRET_PAIR = re.compile(
+    r"""(?<![A-Za-z0-9_.-])(?P<key>(?P<q>["']?)(?:[A-Za-z0-9_.-]*(?:token|secret|passw|pwd|api[_-]?key|"""
+    r"""private[_-]?key|access[_-]?key|credential|cookie|auth(?:orization|entication)?(?![a-z]))"""
+    r"""[A-Za-z0-9_.-]*|key)(?P=q))\s*(?P<sep>[:=])\s*"""
+    r"""(?P<value>"(?:[^"\\]|\\.)*"|'[^']*'|[^\s,;}\]]+)""", re.I)
+
+
+def _pair(match):
+    value = match.group("value").strip("\"'")
+    if value.lower() in SCHEMES or not value:
+        return match.group(0)  # Authorization: Bearer <value>: the word pass hides what follows
+    return f"{match.group('key')}{match.group('sep')}[secret]"
 PUNCT = "\"'`()[]{}<>,;."
 
 
@@ -438,7 +452,8 @@ def redacted(text):
     PEM block, whole."""
     if not isinstance(text, str):
         return text
-    words, out, hide = PEM.sub(" [secret] ", text).split(), [], False
+    text = SECRET_PAIR.sub(_pair, PEM.sub(" [secret] ", text))
+    words, out, hide = text.split(), [], False
     for word in words:
         if hide:
             if word.strip(PUNCT).lower() in SCHEMES:

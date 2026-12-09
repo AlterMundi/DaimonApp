@@ -502,14 +502,20 @@ class Guard(unittest.TestCase):
             "pem": "key -----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXk AAAA== -----END OPENSSH PRIVATE KEY----- ok",
             "tail": "-----BEGIN RSA PRIVATE KEY----- MIIEow AAAA==",
             "cookie": "Cookie: sid=xyz12 then Basic dXNlcjpwYXNz",
+            "compact": '{"secret":"q7w8e9","api_key":"zz11yy","token":\'tt55\',"nested":{"password":"pp66"}}',
+            "glued": "api_key:gg77 then AUTH_TOKEN= hh88 and 'key':'kk99'",
         }
         for form, text in forms.items():
             clean = hook.redacted(text)
             for secret in ("letmein", "abc123XYZ", "k9short", "abcDEF123456789xyz", "0123abcdEF45", "s3cr3tValue99",
-                           "pw77", "b3BlbnNzaC1rZXk", "AAAA==", "MIIEow", "xyz12", "dXNlcjpwYXNz"):
+                           "pw77", "b3BlbnNzaC1rZXk", "AAAA==", "MIIEow", "xyz12", "dXNlcjpwYXNz", "q7w8e9",
+                           "zz11yy", "tt55", "pp66", "gg77", "hh88", "kk99"):
                 self.assertNotIn(secret, clean, form)
         self.assertIn("--verbose done", hook.redacted(forms["flag"]))
         self.assertTrue(hook.redacted(forms["pem"]).endswith("ok"))
+        self.assertIn('"nested":', hook.redacted(forms["compact"]))
+        self.assertEqual(hook.redacted("status: ok, count: 3"), "status: ok, count: 3")
+        self.assertEqual(hook.redacted("monkey: banana, author: Ana"), "monkey: banana, author: Ana")
 
     def test_a_repeated_result_with_several_repl_errors_counts(self):
         self.prompt()
