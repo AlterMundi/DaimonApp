@@ -63,6 +63,7 @@ mod native_recovery;
 mod nexus;
 mod observer;
 mod original_delivery;
+mod portable_goal_controls;
 mod presentation;
 #[cfg(target_os = "linux")]
 mod private_projection;
@@ -84,6 +85,7 @@ mod private_projection {
 }
 mod questions;
 mod rename;
+mod repetition_guard;
 mod routing;
 mod scoped_maintenance;
 mod session_goal;
@@ -1915,6 +1917,11 @@ impl App {
                                 {
                                     text.push_str(&format!("\n{goal}"));
                                 }
+                                if let Some(guard) =
+                                    repetition_guard::status_line(&self.shared, session_key)
+                                {
+                                    text.push_str(&format!("\n{guard}"));
+                                }
                                 self.send_status(message.chat.id, message.message_thread_id, &text)
                                     .await?;
                                 return Ok(());
@@ -1980,6 +1987,11 @@ impl App {
                             {
                                 text.push_str(&format!("\n{goal}"));
                             }
+                            if let Some(guard) =
+                                repetition_guard::status_line(&self.shared, session_key)
+                            {
+                                text.push_str(&format!("\n{guard}"));
+                            }
                             self.send_status(message.chat.id, message.message_thread_id, &text)
                                 .await?;
                             return Ok(());
@@ -2021,6 +2033,11 @@ impl App {
                         }
                         if let Some(goal) = session_goal::status_line(&self.shared, session_key) {
                             text.push_str(&format!("\n- {goal}"));
+                        }
+                        if let Some(guard) =
+                            repetition_guard::status_line(&self.shared, session_key)
+                        {
+                            text.push_str(&format!("\n- {guard}"));
                         }
                         text.push_str(
                             &self

@@ -115,6 +115,15 @@ provider. The [deployed retained-original path](https://github.com/AlterMundi/Da
 created the two live topics from their distinct owner originals. Gateway
 verified one topic per backend with zero native turns at creation.
 
+Any integrating conversation, Codex or Claude, can now create an empty topic
+of every harness this host configures (#1255). Each created topic starts in its
+own folder under the permanent root. agy, Goose, Qwen and MiniMax join only
+when their profile names that root as `topicWorkspaceRoot` ([A topic in its
+own folder](README.md#a-topic-in-its-own-folder)). Fixture-qualified: a Claude-served
+general creating Codex, Claude and Antigravity topics, and the agy and MiniMax
+workers running in the claimed folder. Live creation on a served host remains
+unobserved.
+
 The paired Qwen worker selects Qwen Code's native YOLO approval mode. The
 loopback fixture verifies a native read outside the topic workspace and a signed
 MCP call within the same turn, followed by an exact result and steer receipt.

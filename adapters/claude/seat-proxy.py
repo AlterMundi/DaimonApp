@@ -32,6 +32,17 @@ Anthropic API. The response streams back unchanged.
   remote sessions, connectors) that other bodies on the same seat created.
 - Never logged: credentials, request or response bodies. Logged: body, slot,
   method, path, status and whether the request was retried.
+- Pool breaker (docs/claude-credential-pool.md#pool-breaker): each request of
+  a native session is classified in memory (a fresh human prompt, an automatic
+  continuation, or work inside the running turn) and counted with the tokens
+  its answer used. Spend and volume without a human message raise alerts and
+  never stop a session. A session whose recent turns are automatic keeps its
+  slot but is never moved: when its slot runs out it gets a 429 that says so
+  and waits. Sustained request velocity holds it with a 403. A typed turn is
+  human only when its body declared it so (POST /daimon/turn-origin, the
+  console worker's Gateway marker, by text hash), or, for a body configured
+  with "humanSignal": "heuristic", when the text looks typed. Only counts,
+  flags and hashes reach the broker, never content.
 
   seat-proxy.py serve CONFIG
   seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
@@ -64,12 +75,13 @@ ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
 CONFIG (private, 0600):
   {"pool": "<pool file>", "state": "<private dir>",
    "bodies": {"<name>": {"vsock": {"cid": N, "port": P} | "socket": "<path>" [, "peerUid": U],
-                         "dailyRequests": N}},
+                         "dailyRequests": N [, "humanSignal": "declared" | "heuristic"]}},
    "perSlot": 4}
 """
 from contextlib import closing
 from datetime import datetime, timezone
 import argparse
+import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -104,8 +116,100 @@ LENGTH = re.compile(r"[0-9]{1,10}")
 # scopes too (files, remote sessions, connectors); those endpoints would mix
 # the data of every body sharing the seat, so they are refused here.
 ALLOWED = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
+# The body's declaration of who started a typed turn (pool breaker); never forwarded.
+TURN_ORIGIN = ("POST", "/daimon/turn-origin")
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = {"host": "api.anthropic.com", "port": 443, "tls": True}
+# Claude Code marks requests that are not the main conversation's own turns.
+AUXILIARY_CLASSES = {"compaction", "auxiliary"}
+USAGE_LIMIT = 8 * 1024 * 1024
+
+
+def classify_request(headers, payload):
+    """(kind, fingerprint, context, digest) of one /v1/messages request for the pool breaker.
+
+    Heuristic over what Claude Code sends (see account-pool.py classify_text):
+    a subagent's request (x-claude-code-agent-id) continues its parent's turn;
+    compaction and auxiliary requests (titles, memory passes) are not counted;
+    otherwise the last message decides. The fingerprint (message count and
+    text, hashed) makes a retried request the same turn and a human repeating
+    the same words a new one. `digest` (account-pool.py turn_digest) is what a
+    body declares for a typed turn. The context has counts and flags only.
+    """
+    lowered = {key.lower(): value for key, value in headers.items()}
+    if (lowered.get("x-claude-code-auxiliary-type") or lowered.get("x-claude-code-compaction")
+            or lowered.get("x-claude-code-request-class", "").lower() in AUXILIARY_CLASSES):
+        return "auxiliary", None, None, None
+    try:
+        body = json.loads(payload or b"{}")
+    except ValueError:
+        return "unknown", None, None, None
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        return "unknown", None, None, None
+    errors, kinds = {}, []
+    for message in messages[-40:]:
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+                digest = hashlib.sha256(json.dumps(block.get("content"), sort_keys=True).encode()).hexdigest()
+                errors[digest] = errors.get(digest, 0) + 1
+        if isinstance(message, dict) and message.get("role") == "user":
+            kinds.append(pooler.message_kind(message))
+    context = {"harness": "claude-code", "toolErrors": sum(errors.values()),
+               "repeatedToolError": max(errors.values(), default=0),
+               "continuationTurns": kinds.count("continuation")}
+    if lowered.get("x-claude-code-agent-id"):
+        return "tool", None, context, None
+    last = messages[-1]
+    if last.get("role") != "user":
+        return "unknown", None, context, None
+    kind = pooler.message_kind(last)
+    if kind not in ("human", "continuation", "automatic"):
+        return ("tool" if kind == "tool" else "unknown"), None, context, None
+    content = last.get("content")
+    typed = content if isinstance(content, str) else "".join(
+        block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"
+        and isinstance(block.get("text"), str))
+    text = json.dumps(content, sort_keys=True)
+    return (kind, hashlib.sha256(f"{len(messages)}:{text}".encode()).hexdigest(), context,
+            pooler.turn_digest(typed))
+
+
+class UsageMeter:
+    """Weighted tokens of one answer, read from its usage fields as it streams; nothing else is kept."""
+
+    def __init__(self, content_type):
+        self.stream = "text/event-stream" in (content_type or "")
+        self.pending, self.body, self.usage = b"", b"", {}
+
+    def feed(self, chunk):
+        if not self.stream:
+            if len(self.body) + len(chunk) <= USAGE_LIMIT:
+                self.body += chunk
+            return
+        lines = (self.pending + chunk).split(b"\n")
+        self.pending = lines.pop()
+        if len(self.pending) > USAGE_LIMIT:
+            self.pending = b""
+        for line in lines:
+            if line.startswith(b"data:") and b'"usage"' in line:
+                try:
+                    event = json.loads(line[5:])
+                except ValueError:
+                    continue
+                usage = (event.get("message") or {}).get("usage") if event.get("type") == "message_start" \
+                    else event.get("usage")
+                if isinstance(usage, dict):
+                    self.usage.update({k: v for k, v in usage.items() if type(v) is int})
+
+    def tokens(self):
+        if not self.stream:
+            try:
+                self.usage = json.loads(self.body).get("usage") or {}
+            except (ValueError, AttributeError):
+                return 0
+        return pooler.weighted_tokens(self.usage)
 
 
 def private_state(path):
@@ -135,8 +239,10 @@ def load_config(path):
     listeners, peers = set(), set()
     for name, body in bodies.items():
         if (not NAME.fullmatch(name) or not isinstance(body, dict)
-                or set(body) not in ({"socket", "dailyRequests"}, {"socket", "dailyRequests", "peerUid"},
-                                     {"vsock", "dailyRequests"})
+                or body.get("humanSignal", "declared") not in ("declared", "heuristic")
+                or set(body) - {"humanSignal"} not in ({"socket", "dailyRequests"},
+                                                       {"socket", "dailyRequests", "peerUid"},
+                                                       {"vsock", "dailyRequests"})
                 or ("peerUid" in body and (type(body["peerUid"]) is not int or body["peerUid"] < 1
                                            or body["peerUid"] == os.getuid()))
                 or type(body["dailyRequests"]) is not int or not 1 <= body["dailyRequests"] <= 1_000_000):
@@ -258,7 +364,7 @@ def quota_refusal(headers):
     return False
 
 
-def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None):
+def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None, human_signal="declared"):
     backoff = backoff or LoginBackoff()
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -292,6 +398,8 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             length = int(raw_length)
             if length > MAX_BODY:
                 return self.refuse(413, "request_too_large", close=True)
+            if (self.command, self.path.split("?")[0]) == TURN_ORIGIN:
+                return self.turn_origin(length)
             if (self.command, self.path.split("?")[0]) not in ALLOWED:
                 log({"body": body_name, "method": self.command, "path": "refused", "status": 403})
                 return self.refuse(403, "seat_proxy_inference_only", close=True)
@@ -313,6 +421,39 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     except OSError:
                         pass
 
+        def turn_origin(self, length):
+            """Record the body's declaration for one typed turn: session, text hash and origin only."""
+            if length > 4096:
+                return self.refuse(413, "request_too_large", close=True)
+            try:
+                value = json.loads(self.rfile.read(length) or b"{}")
+                session = value["session"]
+                if not isinstance(session, str) or not SESSION.fullmatch(session) or set(value) != {
+                        "session", "textSha256", "origin"}:
+                    raise ValueError
+                pooler.declare_origin(pooler.load_pool(pool_path), key=body_name + ":" + session,
+                                      digest=value["textSha256"], origin=value["origin"])
+            except (ValueError, KeyError, TypeError):
+                return self.refuse(400, "invalid_turn_origin")
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def failover_refused(self, refusal):
+            log({"body": body_name, "event": "breaker_failover_refused", "reason": refusal.get("refused"),
+                 "status": 429})
+            return self.refuse(429, f"{pooler.FAILOVER_REFUSED}: {refusal.get('refused')}. This session's "
+                               "recent turns started without a human message, so the Claude pool does not move "
+                               "it to another seat. It waits for its own seat, a human message in this "
+                               "session, or the owner's release.", refusal.get("resetsAt"))
+
+        def held(self, refusal):
+            log({"body": body_name, "event": "breaker_held", "reason": refusal.get("held"), "status": 403})
+            return self.refuse(403, f"{pooler.BREAKER_HELD}: {refusal.get('held')}. This session sent model "
+                               "requests faster than the Claude pool breaker allows and is held, not moved "
+                               "to another seat. A human message in this session, or the owner's release, "
+                               "resumes it.")
+
         def relay(self, payload):
             session = self.headers.get("x-claude-code-session-id") or "none"
             if not SESSION.fullmatch(session):
@@ -322,9 +463,27 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             headers["Accept-Encoding"] = "identity"
             tried, skipped, limited = [], [], False
             pool = pooler.load_pool(pool_path)
+            # The breaker guards native sessions' inference; token counting is free work.
+            guard = session != "none" and self.path.split("?")[0] == "/v1/messages"
+            if guard:
+                kind, fingerprint, context, digest = classify_request(self.headers, payload)
+                if kind == "human":
+                    # Human only when the body declared it (Gateway's marker), or by the
+                    # text heuristic for a body explicitly configured with it.
+                    declared = pooler.declared_origin(pool, key=key, digest=digest)
+                    if declared != "human" and (declared == "automatic" or human_signal != "heuristic"):
+                        kind = "automatic"
+                observed = pooler.breaker_observe(pool, key=key, kind=kind, fingerprint=fingerprint,
+                                                  context=context and {**context, "body": body_name})
+                if observed.get("reason") == pooler.BREAKER_HELD:
+                    return self.held(observed)
             while True:
                 lease = pooler.lease(pool, key=key, exclude=tried, skip=skipped + backoff.active(),
-                                     per_slot=per_slot)
+                                     per_slot=per_slot, guard=guard)
+                if lease.get("reason") == pooler.BREAKER_HELD:
+                    return self.held(lease)
+                if lease.get("reason") == pooler.FAILOVER_REFUSED:
+                    return self.failover_refused(lease)
                 if "slot" not in lease:
                     if limited or not (tried or skipped):
                         return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
@@ -375,14 +534,22 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             self.send_header(name, value)
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    while True:
-                        chunk = response.read1(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                    meter = UsageMeter(response.getheader("content-type")) if guard else None
+                    try:
+                        while True:
+                            chunk = response.read1(65536)
+                            if not chunk:
+                                break
+                            if meter:
+                                meter.feed(chunk)
+                            self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
+                    finally:
+                        if meter:
+                            # Spend counts also when the body went away mid-answer.
+                            pooler.breaker_spend(pool, key=key, tokens=meter.tokens(), slot=lease["slot"])
                     return
                 finally:
                     connection.close()
@@ -444,7 +611,8 @@ def serve(config_path, ready=None):
     servers = []
     for name, body in config["bodies"].items():
         handler = make_handler(name, body["dailyRequests"], config["pool"], allowance,
-                               config.get("perSlot", 4), upstream, log, backoff)
+                               config.get("perSlot", 4), upstream, log, backoff,
+                               human_signal=body.get("humanSignal", "declared"))
         if "vsock" in body:
             servers.append(VsockServer(body["vsock"]["port"], body["vsock"]["cid"], handler))
             continue

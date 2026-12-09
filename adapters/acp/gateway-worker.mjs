@@ -18,6 +18,7 @@ import { sharedSkill } from './shared-skills.mjs';
 import { validateSessionId } from './turn.mjs';
 import { recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
 import { HOME_PUBLISHER_SERVER, HOME_PUBLISHER_TOOLS, homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
+import { selectedWorkspace, validTopicWorkspaceRoot } from './topic-workspace.mjs';
 
 const GOOSE_SCHEMA = 'daimon-gateway.goose-turn/v1';
 const AGY_SCHEMA = 'daimon-gateway.antigravity-turn/v2';
@@ -309,7 +310,8 @@ async function main(path) {
     }
     if (profile && Object.hasOwn(profile, 'selectedMemory')) fields.push('selectedMemory');
     if (profile && Object.hasOwn(profile, 'providerPort')) fields.push('providerPort');
-    if (!closed(profile, fields) || !validBinding(profile)
+    if (profile && Object.hasOwn(profile, 'topicWorkspaceRoot')) fields.push('topicWorkspaceRoot');
+    if (!closed(profile, fields) || !validBinding(profile) || !validTopicWorkspaceRoot(profile)
         || ![profile.binary, profile.cwd].every(absolute)
         || (!agy && (![profile.stateRoot, profile.providerKeyFile].every(absolute)
           || !Object.hasOwn(GOOSE_PROVIDER_KEYS, profile.provider)))
@@ -348,8 +350,12 @@ async function main(path) {
         outcome: { phase: 'not_submitted', reason: 'retained_antigravity_profile_changed' } }, stop.signal);
       return;
     }
+    // A topic runs in the folder Gateway selected for it: the fixed cwd, or
+    // its own folder under the owner's topicWorkspaceRoot.
+    let topicWorkspace = profile.cwd;
     if (topic) {
-      if (first.workspace !== profile.cwd || await realpath(profile.cwd) !== profile.cwd) {
+      topicWorkspace = await selectedWorkspace(profile, first.workspace);
+      if (topicWorkspace === undefined || await realpath(profile.cwd) !== profile.cwd) {
         throw new Error('ACP workspace differs from the owner selection');
       }
       if (!agy) {
@@ -376,7 +382,7 @@ async function main(path) {
     const { sharedSkillsDirectory } = profile;
     const binding = { body: profile.body, matrixStatusCommand: profile.matrixStatusCommand,
       selectedMemory, sharedSkillsDirectory, sharedMemory: profile.sharedMemory,
-      ...(acknowledgement ? { acknowledgementWorkspace: profile.cwd } : {}) };
+      ...(acknowledgement ? { acknowledgementWorkspace: topicWorkspace } : {}) };
     if (first.controller === true) {
       bridge = await controllerBridge(correlation, process.stdout, stop);
       binding.controller = bridge.access;
@@ -427,7 +433,7 @@ async function main(path) {
     }
     const run = agy ? runAntigravityTurn : runGooseTurn;
     let outcome = await run({
-      binary: profile.binary, cwd: profile.cwd, env, signal: stop.signal,
+      binary: profile.binary, cwd: topicWorkspace, env, signal: stop.signal,
       nativeSessionId: first.resumeNativeSessionId ?? undefined,
       interruptSignal: topic && !acknowledgement ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
@@ -475,7 +481,7 @@ async function main(path) {
           }
         }
         await writeFrame(process.stdout, { ...correlation, type: 'prepare_submission', nativeSessionId,
-          ...(topic ? { workspace: profile.cwd, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
+          ...(topic ? { workspace: topicWorkspace, ...(!agy ? { storeId: first.storeId } : {}) } : {}),
           ...(agy ? { inputAcceptance: true, workAcceptance: true, longTurn: true } : {}),
           // The session opened with this exact text at agy's system prompt rank.
           ...(identityDigest ? { standingIdentitySha256: identityDigest } : {}),

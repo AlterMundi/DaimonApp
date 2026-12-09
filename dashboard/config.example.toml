@@ -47,6 +47,9 @@ Development = "/your-development-mount"
 # human_grace_seconds = 180 # Incidents resolved within this grace never notify the human (0-3600).
 # [alerts.questbook] # One card per human-actionable incident in the responsible human's Questbook (docs/alerts.md).
 # responsibility_file = "/private/alerts/responsibility.json"
+# [alerts.session_briefs] # Context this body adds to Claude pool breaker incidents about its sessions (docs/claude-credential-pool.md#pool-breaker).
+# body = "your-body"
+# configuration_directories = ["/private/claude/config"]
 
 # Optional private Bot API meter; no capture or observer activation by default.
 # [traffic]

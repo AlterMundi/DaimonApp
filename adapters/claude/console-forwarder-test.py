@@ -30,8 +30,9 @@ class Gateway:
         self.published = {}
         self.calls = []
 
-    def __call__(self, gateway, config, chat, thread, source, text):
+    def __call__(self, gateway, config, chat, thread, source, text, meta=""):
         self.calls.append(source)
+        self.metas = getattr(self, "metas", []) + [meta]
         outcome = self.plan.pop(0) if self.plan else "ok"
         if outcome in ("ok", "lost_ack"):
             # Gateway deduplicates by source: a repeated source publishes once.
@@ -134,6 +135,182 @@ class Forwarder(unittest.TestCase):
         self.assertEqual((cursor["offset"], cursor["scanned"], cursor["pending"]), (size, size, None))
         self.assertEqual(forwarder.load_cursor(self.state / "forwarder-cursor", self.transcript), size)
 
+
+
+class FakeConsole:
+    """A console that loops on a native goal until it is interrupted and cleared."""
+
+    def __init__(self, transcript):
+        self.transcript = transcript
+        self.busy = True
+        self.keys = []
+
+    def server_alive(self):
+        return True
+
+    def working(self):
+        return self.busy
+
+    def key(self, name):
+        self.keys.append(name)
+        if name == "Escape":
+            self.busy = False
+
+    def command(self, text):
+        self.keys.append(text)
+        if text == "/goal clear" and not self.busy:
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps({"type": "attachment", "uuid": str(uuid.uuid4()),
+                                         "attachment": {"type": "goal_status", "sentinel": True,
+                                                        "met": True, "condition": "roadmap"}}) + "\n")
+
+
+class LoopStop(unittest.TestCase):
+    setUp, tearDown, append, step, saved = (Forwarder.setUp, Forwarder.tearDown, Forwarder.append,
+                                            Forwarder.step, Forwarder.saved)
+
+    def test_the_interrupt_comes_before_the_goal_clear_and_the_transcript_confirms_it(self):
+        console = FakeConsole(self.transcript)
+        phase = forwarder.stop_native_goal(self.state, console=console, sleep=lambda _: None)
+        self.assertEqual(phase, "cleared")
+        self.assertEqual(console.keys, ["Escape", "/goal clear"])
+
+    def test_a_held_writer_lock_or_a_typed_prompt_means_nothing_is_typed(self):
+        import fcntl
+        import os
+        console = FakeConsole(self.transcript)
+        fd = os.open(self.state / "writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(forwarder.stop_native_goal(self.state, console=console), "busy")
+        self.assertEqual(console.keys, [])
+
+        class TypedMeanwhile(FakeConsole):
+            def working(inner):
+                # Someone types while Claude is still working.
+                if not inner.keys:
+                    self.append({"type": "user", "message": {"content": "esperá, sigo yo"}})
+                return inner.busy
+
+        typed = TypedMeanwhile(self.transcript)
+        self.assertEqual(forwarder.stop_native_goal(self.state, console=typed, sleep=lambda _: None), "busy")
+        self.assertEqual(typed.keys, [], "No Escape after a person typed")
+
+    def test_the_writer_lock_is_free_while_waiting(self):
+        import fcntl
+        import os
+        state = self.state
+        seen = []
+
+        class Probe(FakeConsole):
+            def working(inner):
+                fd = os.open(state / "writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "a") as probe:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        seen.append("free")
+                    except BlockingIOError:
+                        seen.append("held")
+                return inner.busy
+
+        console = Probe(self.transcript)
+        self.assertEqual(forwarder.stop_native_goal(self.state, console=console, sleep=lambda _: None), "cleared")
+        self.assertEqual(console.keys, ["Escape", "/goal clear"])
+        self.assertTrue(seen and set(seen) == {"free"}, seen)
+
+    def test_the_reply_time_part_owner_and_typed_prompts_reach_gateway(self):
+        gateway = Gateway()
+        self.append({"type": "user", "message": {"content": "hola"}},
+                    dict(reply("first answer"), timestamp="2026-12-08T14:00:05.000Z"))
+        self.assertTrue(self.step(gateway))
+        self.append(dict(reply("\n".join("y" * 90 for _ in range(60))), timestamp="2026-12-08T14:00:09.000Z"))
+        self.assertTrue(self.step(gateway))
+        first_at = int(forwarder.produced_at({"timestamp": "2026-12-08T14:00:05.000Z"}))
+        self.assertEqual(gateway.metas[0], f"at={first_at},first={gateway.calls[0]},prompt=1")
+        later = gateway.metas[1:]
+        self.assertGreater(len(later), 1)
+        self.assertTrue(all(meta == later[0] and "prompt" not in meta for meta in later), later)
+        self.assertIn(f"first={gateway.calls[1]}", later[0])
+
+    def test_a_gateway_turn_owns_the_console(self):
+        (self.state / "turn-active").write_text("x")
+        console = FakeConsole(self.transcript)
+        self.assertEqual(forwarder.stop_native_goal(self.state, console=console), "busy")
+        self.assertEqual(console.keys, [])
+
+    def test_a_suppressed_repeat_is_accepted_and_stops_the_loop_once_per_episode(self):
+        trip = str(uuid.uuid4())
+        stops, reports = [], []
+        original = (forwarder.stop_native_goal, forwarder.report_stop)
+        forwarder.stop_native_goal = lambda state: stops.append(state) or "cleared"
+        forwarder.report_stop = lambda *args: reports.append(args[-2:])
+        try:
+            calls = []
+
+            def gateway(gateway, config, chat, thread, source, text, meta=""):
+                calls.append(text)
+                if len(calls) < 3:
+                    return True, {"queued": True}
+                return True, {"queued": False, "suppressed": True, "loop_stop": {"trip": trip}}
+
+            for _ in range(5):
+                self.append(reply("Sigo esperando tu mensaje."))
+            self.assertTrue(self.step(gateway))
+        finally:
+            forwarder.stop_native_goal, forwarder.report_stop = original
+        self.assertEqual(len(calls), 5, "Every reply was offered; Gateway retained the repeats")
+        self.assertEqual(len(stops), 1, "One native stop for the episode")
+        self.assertEqual(reports, [(trip, "cleared")])
+        self.assertIsNone(self.saved()["pending"])
+
+    def test_an_unconfirmed_stop_is_retried_a_bounded_number_of_times(self):
+        trip = str(uuid.uuid4())
+        attempts = []
+        for _ in range(forwarder.LOOP_STOP_ATTEMPTS + 2):
+            forwarder.handle_loop_stop(self.state, {"loop_stop": {"trip": trip}}, "100", "7", "gw", "cfg",
+                                       stopper=lambda state: attempts.append(1) or "uncertain",
+                                       reporter=lambda *args: None)
+        self.assertEqual(len(attempts), forwarder.LOOP_STOP_ATTEMPTS)
+        self.assertIsNone(forwarder.handle_loop_stop(self.state, {"queued": True}, "100", "7", "gw", "cfg"))
+
+
+hook_spec = importlib.util.spec_from_file_location("console_hook", Path(__file__).with_name("console-hook.py"))
+hook = importlib.util.module_from_spec(hook_spec)
+hook_spec.loader.exec_module(hook)
+
+
+def timed(kind, second, text="x", **extra):
+    stamp = f"2026-12-08T14:{second // 60:02d}:{second % 60:02d}.000Z"
+    if kind == "human":
+        return {"type": "user", "timestamp": stamp, "message": {"content": text}}
+    if kind == "meta":
+        return {"type": "user", "isMeta": True, "timestamp": stamp, "message": {"content": "Stop hook feedback"}}
+    return dict(reply(text), timestamp=stamp, **extra)
+
+
+class VelocityHook(unittest.TestCase):
+    def test_fast_automatic_continuations_are_refused_after_the_limit(self):
+        rows = [timed("human", 0, "Seguí con el roadmap")]
+        for index in range(hook.VELOCITY_CONTINUATIONS + 1):
+            rows += [timed("reply", 10 + 4 * index, "Sigo esperando tu mensaje."), timed("meta", 11 + 4 * index)]
+        self.assertEqual(hook.fast_continuations(rows), hook.VELOCITY_CONTINUATIONS)
+        rows.append(timed("reply", 40, "Sigo esperando tu mensaje."))
+        self.assertGreater(hook.fast_continuations(rows), hook.VELOCITY_CONTINUATIONS)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "t.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            answer = hook.decide({"hook_event_name": "Stop", "transcript_path": str(path)})
+            self.assertEqual(answer["continue"], False)
+            self.assertIsNone(hook.decide({"hook_event_name": "UserPromptSubmit", "transcript_path": str(path)}))
+
+    def test_slow_work_and_human_prompts_are_never_refused(self):
+        slow = [timed("reply", 30 * index) for index in range(12)]
+        self.assertEqual(hook.fast_continuations(slow), 0)
+        chatty = []
+        for index in range(12):
+            chatty += [timed("human", 4 * index), timed("reply", 4 * index + 2)]
+        self.assertEqual(hook.fast_continuations(chatty), 0)
+        self.assertIsNone(hook.decide({"hook_event_name": "Stop", "transcript_path": "/nonexistent"}))
 
 if __name__ == "__main__":
     unittest.main()

@@ -338,7 +338,9 @@ test('an early SDK move that cannot commit runs the turn on the usable origin; o
         { slot: 'ai002', email: 'b@example.test', configurationDirectory: slots[1] },
       ];
       await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
-        accounts, failover: true, proactiveMoves: true }), { mode: 0o600 });
+        // Every fixture turn is automatic (humanOriginal: false); this test covers move
+        // mechanics, so the pool breaker's bounds (account-pool-test.py) are raised.
+        accounts, failover: true, proactiveMoves: true, breaker: { turns: 1000 } }), { mode: 0o600 });
       await chmod(join(root, 'pool.json'), 0o600);
       const body = { beingRef: 'being-test', embodimentId: 'body-test',
         incarnationId: 'incarnation-test', manifestHash: 'manifest-test' };
@@ -542,7 +544,9 @@ test('a usable slot with an unknown retained scope holds for the owner; listed e
       await rm(join(root, 'pool.json'));
       await writeFile(join(root, 'pool.json'), JSON.stringify({ binary: cli, stateDirectory: join(root, 'state'),
         accounts: [{ slot: 'ai001', email: 'a@example.test', configurationDirectory: slot },
-          { slot: 'ai002', email: 'b@example.test', configurationDirectory: spare }], failover: true }),
+          { slot: 'ai002', email: 'b@example.test', configurationDirectory: spare }], failover: true,
+        // Automatic fixture turns; the pool breaker's bounds are covered in account-pool-test.py.
+        breaker: { turns: 1000 } }),
       { mode: 0o600 });
       const history = join(slot, 'projects', root.replace(/[^A-Za-z0-9-]/g, '-'));
       await mkdir(history, { recursive: true, mode: 0o700 });

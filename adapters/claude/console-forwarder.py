@@ -13,12 +13,20 @@ bounded backoff; Gateway deduplicates by source, so a retry after a lost
 acknowledgement cannot publish twice. A reply longer than one console output
 is sent whole, as ordered parts with their own derived sources.
 
+Repetition guard: when Gateway answers a post with `loop_stop` (the topic
+kept sending the same reply, see docs/repetition-guard.md), the reply is
+retained there but not published, and the forwarder stops this console's
+loop natively: its interrupt key while Claude works, then `/goal clear`. It
+reports what the transcript confirmed through `topics loop-stop`. Nothing
+else is typed and nothing outside this console is touched.
+
 With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
 while no Gateway turn is collecting (a native goal or a queued reply that
 continues after a turn closed).
 """
 import base64
+import fcntl
 import importlib.util
 import json
 import os
@@ -26,6 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 # Gateway's owner control accepts at most this many characters per output.
@@ -51,11 +60,12 @@ def load_state(cursor_file, path):
             return {"path": str(path), "offset": offset,
                     "scanned": max(offset, int(saved.get("scanned", offset))),
                     "pending": pending if isinstance(pending, str) else None,
-                    "done": int(saved.get("done", 0)) if isinstance(pending, str) else 0}
+                    "done": int(saved.get("done", 0)) if isinstance(pending, str) else 0,
+                    "prompt": saved.get("prompt") is True}
     except (FileNotFoundError, ValueError, KeyError, TypeError):
         pass
     end = path.stat().st_size if path and path.exists() else 0
-    return {"path": str(path), "offset": end, "scanned": end, "pending": None, "done": 0}
+    return {"path": str(path), "offset": end, "scanned": end, "pending": None, "done": 0, "prompt": False}
 
 
 def load_cursor(cursor_file, path):
@@ -133,15 +143,167 @@ def part_sources(source, count):
     return [source] + [str(uuid.uuid5(namespace, f"part-{index}")) for index in range(1, count)]
 
 
-def post(gateway, config, chat, thread, source, text):
-    """True only when Gateway's owner control accepted the output."""
+def post(gateway, config, chat, thread, source, text, meta=""):
+    """(accepted, Gateway's reply): accepted only when the owner control took the output.
+
+    `meta` tells the repetition guard when the model produced the reply, which
+    reply a later part belongs to and whether someone typed in the console.
+    """
     body = base64.b64encode(text.encode()).decode()
     try:
         result = subprocess.run([gateway, "--control", config, "topics", "console-output",
-                                 chat, thread, source, body], capture_output=True, timeout=30)
+                                 chat, thread, source, body, *([meta] if meta else [])],
+                                capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
+        return False, {}
+    try:
+        reply = json.loads(result.stdout or b"{}")
+    except ValueError:
+        reply = {}
+    return result.returncode == 0, reply if isinstance(reply, dict) else {}
+
+
+# The native stop of a looping console (repetition guard).
+LOOP_STOP_ATTEMPTS = 3
+INTERRUPT_WAIT_SECONDS = 10
+CLEAR_WAIT_SECONDS = 15
+
+
+COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
+
+
+def typed_prompt(row):
+    """A prompt someone typed into the console itself (not a hook, tool result or command)."""
+    if not isinstance(row, dict) or row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
         return False
-    return result.returncode == 0
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content
+                          if isinstance(item, dict) and item.get("type") == "text")
+    return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
+
+
+def produced_at(row):
+    """UTC seconds the transcript recorded for a row, or None."""
+    try:
+        return int(datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def prompt_after(path, offset):
+    """Whether someone typed a prompt in the console after `offset`."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(4 * 1024 * 1024)
+    except (OSError, TypeError):
+        return False
+    for line in raw.splitlines():
+        try:
+            if typed_prompt(json.loads(line)):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def goal_cleared_after(path, offset):
+    """Whether the transcript recorded a cleared native goal after `offset`."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(4 * 1024 * 1024)
+    except OSError:
+        return False
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        status = row.get("attachment") if isinstance(row, dict) else None
+        if (isinstance(status, dict) and row.get("type") == "attachment" and not row.get("isSidechain")
+                and status.get("type") == "goal_status" and status.get("sentinel") is True
+                and status.get("met") is True and not status.get("failed")):
+            return True
+    return False
+
+
+def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep):
+    """Interrupt this console if it is working, then type /goal clear.
+
+    Each keystroke is typed while holding the console's writer lock, right
+    after checking that no Gateway turn owns the console and nobody typed in
+    it; the waits in between hold no lock. Returns "cleared" when the
+    transcript confirms it, "busy" when a turn or a person has the console
+    (nothing more is typed), else "uncertain".
+    """
+    path = transcript(state)
+    offset = path.stat().st_size if path and path.exists() else 0
+
+    def owned():
+        return (state / "turn-active").exists() or (path is not None and prompt_after(path, offset))
+
+    def press(action):
+        with writer_lease(state) as held:
+            if not held or owned():
+                return False
+            action()
+            return True
+
+    if owned():
+        return "busy"
+    console = console or load_console().Console(state.name)
+    if not console.server_alive():
+        return "uncertain"
+    if console.working():
+        if not press(lambda: console.key("Escape")):
+            return "busy"
+        deadline = clock() + INTERRUPT_WAIT_SECONDS
+        while console.working() and clock() < deadline:
+            sleep(.3)
+    if not press(lambda: console.command("/goal clear")):
+        return "busy"
+    deadline = clock() + CLEAR_WAIT_SECONDS
+    while clock() < deadline:
+        if path and goal_cleared_after(path, offset):
+            return "cleared"
+        sleep(.5)
+    return "uncertain"
+
+
+def report_stop(gateway, config, chat, thread, trip, phase):
+    try:
+        subprocess.run([gateway, "--control", config, "topics", "loop-stop", chat, thread, trip, phase],
+                       capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def handle_loop_stop(state, reply, chat, thread, gateway, config, stopper=None, reporter=None):
+    """Stop the loop Gateway named, at most LOOP_STOP_ATTEMPTS times per episode."""
+    trip = (reply.get("loop_stop") or {}).get("trip") if isinstance(reply.get("loop_stop"), dict) else None
+    if not isinstance(trip, str):
+        return None
+    record = state / "loop-stop"
+    try:
+        done = json.loads(record.read_text())
+    except (FileNotFoundError, ValueError):
+        done = {}
+    if done.get("trip") != trip:
+        done = {"trip": trip, "attempts": 0, "phase": None}
+    if done["phase"] == "cleared" or done["attempts"] >= LOOP_STOP_ATTEMPTS:
+        return done["phase"]
+    done["attempts"] += 1
+    stopper, reporter = stopper or stop_native_goal, reporter or report_stop
+    try:
+        phase = stopper(state)
+    except Exception:  # noqa: BLE001 - the guard never stops forwarding
+        phase = "uncertain"
+    done["phase"] = phase
+    record.write_text(json.dumps(done))
+    reporter(gateway, config, chat, thread, trip, phase)
+    return phase
 
 
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
@@ -180,20 +342,33 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     position = cursor["offset"]
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
+        if typed_prompt(row):
+            cursor["prompt"] = True
         text = reply_text(row) if start >= floor else None
+        notice = False
         if text is None and start >= floor and not active:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
+            notice = text is not None
         if text and (not active or cursor["pending"] == row["uuid"]):
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
+            at = produced_at(row)
+            meta = ",".join([*([f"at={at}"] if at is not None else []), f"first={sources[0]}",
+                             *(["prompt=1"] if cursor.get("prompt") else []),
+                             *(["notice=1"] if notice else [])])
             for index in range(done, len(parts)):
-                if not send(gateway, config, chat, thread, sources[index], parts[index]):
+                result = send(gateway, config, chat, thread, sources[index], parts[index], meta)
+                accepted, reply = result if isinstance(result, tuple) else (result, {})
+                if accepted and reply.get("loop_stop"):
+                    handle_loop_stop(state, reply, chat, thread, gateway, config)
+                if not accepted:
                     # Keep this reply and everything after it for the next pass.
                     cursor.update(offset=start, pending=row["uuid"], done=index)
                     save_state(cursor_file, cursor)
                     return False
+            cursor["prompt"] = False
         cursor.update(offset=position, pending=None, done=0)
     save_state(cursor_file, cursor)
     return True
@@ -229,6 +404,17 @@ def load_console():
 def accepted(result):
     """post() answers a bool or (accepted, Gateway's reply)."""
     return bool(result[0] if isinstance(result, tuple) else result)
+
+
+def own_goal_withdraw(gateway, config, chat, thread):
+    """Ask Gateway to withdraw this topic's session goal sets not yet delivered
+    to the console. True once Gateway answered."""
+    try:
+        result = subprocess.run([gateway, "--control", config, "topics", "own-goal-withdraw", chat, thread],
+                                capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def own_goal_allowed(gateway, config, chat, thread):
@@ -353,7 +539,7 @@ def remove_hold(path, operation):
 
 
 def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=post, console=None,
-                  lock=None, allowed=own_goal_allowed):
+                  lock=None, allowed=own_goal_allowed, withdraw=own_goal_withdraw):
     """Announce the session's own goal change and apply clear or set natively.
 
     Typing happens only outside Gateway turns, after Gateway confirmed no
@@ -386,6 +572,10 @@ def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=po
         return False
 
     local = hold.get("via") != "gateway"
+    if (local and hold.get("action") in ("pause", "clear", "complete") and not hold.get("withdrawn")
+            and withdraw(gateway, config, chat, thread)):
+        # A goal set still queued in Gateway must not start the goal again.
+        hold["withdrawn"] = changed = True
     if local and not hold.get("announced") and hold.get("action") in ("pause", "resume"):
         changed |= announce()
     if hold.get("action") == "resume" and (hold.get("announced") or not local):

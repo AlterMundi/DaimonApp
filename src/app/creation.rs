@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(super) fn schema() -> Value {
-    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","properties":{"harness":{"enum":["codex","claude"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
+    json!({"type":"object","properties":{"input_ref":{"oneOf":[{"type":"integer","minimum":0},{"type":"string","format":"uuid"}]},"name":{"type":"string","description":"Human-selected topic title, including spaces (1-64 UTF-8 bytes, no surrounding whitespace, controls or markup). Multiword titles route through the returned stable tID selector; stable tID titles are reserved"},"reason":{"type":"string","description":"Why this original input is a distinct task; uncertainty or a busy worker is not a reason"},"empty_profile":{"type":"object","description":"An empty topic on one configured harness; capabilities list the selectable ones in create.empty_profile_harnesses","properties":{"harness":{"enum":["codex","claude","antigravity","goose","muse","qwen","minimax"]},"model":{"type":"string"},"effort":{"type":"string"}},"required":["harness"],"additionalProperties":false},"context_selectors":{"type":"array","items":{"type":"string"},"maxItems":5}},"required":["input_ref","name","reason","context_selectors"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,35 +52,36 @@ pub(super) fn managed_workspace_root(
     App::validate_independent_topic_workspace(root)
 }
 
-fn require_isolated_empty_profile(harness: crate::execution::Harness) -> Result<()> {
-    anyhow::ensure!(
-        matches!(
-            harness,
-            crate::execution::Harness::Claude | crate::execution::Harness::Codex
-        ),
-        PreflightRejection(
-            "fixed_topic_workspace_unavailable",
-            "This worker requires a fixed directory. It cannot create a conversation with a separate workspace.",
-        )
-    );
-    Ok(())
+/// Every harness an empty topic may select. Each is admitted only when this
+/// host configures it; see [`empty_profile_harnesses`].
+const EMPTY_PROFILE_HARNESSES: [crate::execution::Harness; 7] = {
+    use crate::execution::Harness::*;
+    [Codex, Claude, Antigravity, Goose, Muse, Qwen, MiniMax]
+};
+
+fn unconfigured_harness() -> PreflightRejection {
+    PreflightRejection(
+        "empty_profile_harness_unconfigured",
+        "This host has no owner-configured direct worker for the selected harness. Select one listed in create.empty_profile_harnesses, or ask the owner to configure it.",
+    )
 }
 
-pub(super) fn empty_workspace(
+/// The owner-configured direct worker of a portable harness and its profile.
+fn configured_worker(
     cfg: &crate::interaction::InteractionConfig,
     selected: &EmptyTopicProfile,
-) -> Result<PathBuf> {
+) -> Result<(ForegroundEngine, Value)> {
     let unavailable = || {
         PreflightRejection(
             "empty_profile_unavailable",
-            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription worker. Claude, Qwen and MiniMax use their configured worker defaults.",
+            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription worker. Claude, Goose, Muse, Qwen and MiniMax use their configured worker defaults.",
         )
     };
     let engine = ForegroundEngine::for_harness(selected.harness).ok_or_else(unavailable)?;
     let config = cfg
         .foreground(engine)
         .filter(|worker| worker.interaction_direct)
-        .ok_or_else(unavailable)?;
+        .ok_or_else(unconfigured_harness)?;
     let path = config
         .worker_command
         .windows(2)
@@ -109,16 +110,116 @@ pub(super) fn empty_workspace(
                     .as_str()
                     .is_some_and(|email| !email.is_empty())
         }
-        ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
-            selected.model.is_none() && selected.effort.is_none()
-        }
-        _ => false,
+        ForegroundEngine::Goose
+        | ForegroundEngine::Muse
+        | ForegroundEngine::Qwen
+        | ForegroundEngine::MiniMax => selected.model.is_none() && selected.effort.is_none(),
     };
     anyhow::ensure!(matches_profile, unavailable());
-    let cwd = Path::new(profile["cwd"].as_str().ok_or_else(unavailable)?);
+    Ok((engine, profile))
+}
+
+/// The configured directory of the selected worker profile (Muse names it
+/// `home`).
+pub(super) fn empty_workspace(
+    cfg: &crate::interaction::InteractionConfig,
+    selected: &EmptyTopicProfile,
+) -> Result<PathBuf> {
+    let (_, profile) = configured_worker(cfg, selected)?;
+    let unavailable = || {
+        PreflightRejection(
+            "empty_profile_unavailable",
+            "The selected worker profile has no valid configured directory.",
+        )
+    };
+    let cwd = Path::new(
+        profile["cwd"]
+            .as_str()
+            .or(profile["home"].as_str())
+            .ok_or_else(unavailable)?,
+    );
     let actual = App::validate_independent_topic_workspace(cwd).map_err(|_| unavailable())?;
     anyhow::ensure!(cwd == actual, unavailable());
     Ok(actual)
+}
+
+/// A created topic starts in its own folder under the permanent root (#1441).
+/// Claude and Muse take the Gateway-selected directory on every turn. The ACP
+/// workers (agy, Goose, Qwen, MiniMax) do when their owner profile names the
+/// same root as `topicWorkspaceRoot`; otherwise they only run in their fixed
+/// directory and cannot hold a separate topic.
+fn per_topic_directory(
+    cfg: &crate::interaction::InteractionConfig,
+    engine: ForegroundEngine,
+    profile: &Value,
+) -> Result<bool> {
+    Ok(match engine {
+        ForegroundEngine::Claude | ForegroundEngine::Muse => true,
+        ForegroundEngine::Antigravity
+        | ForegroundEngine::Goose
+        | ForegroundEngine::Qwen
+        | ForegroundEngine::MiniMax => {
+            let root = managed_workspace_root(cfg)?;
+            let goose_store = engine != ForegroundEngine::Goose
+                || cfg
+                    .foreground(engine)
+                    .is_some_and(|worker| worker.goose_topic_store_id.is_some());
+            goose_store
+                && profile["topicWorkspaceRoot"]
+                    .as_str()
+                    .is_some_and(|declared| Path::new(declared) == root)
+        }
+    })
+}
+
+/// The selected portable worker's configured directory, once it can run the
+/// created topic in the topic's own folder.
+fn creation_workspace(
+    cfg: &crate::interaction::InteractionConfig,
+    selected: &EmptyTopicProfile,
+) -> Result<PathBuf> {
+    let (engine, profile) = configured_worker(cfg, selected)?;
+    anyhow::ensure!(
+        per_topic_directory(cfg, engine, &profile)?,
+        PreflightRejection(
+            "fixed_topic_workspace_unavailable",
+            "The selected worker requires a fixed directory, so it cannot hold a topic in its own folder. The owner enables it by naming interaction.topic_workspace_root as topicWorkspaceRoot in that worker's profile.",
+        )
+    );
+    empty_workspace(cfg, selected)
+}
+
+/// The harnesses an empty topic can select on this host: Codex, and each
+/// configured direct worker that can run a topic in its own folder. Antigravity
+/// carries the exact model and effort its profile requires.
+pub(super) fn empty_profile_harnesses(cfg: &crate::interaction::InteractionConfig) -> Vec<Value> {
+    EMPTY_PROFILE_HARNESSES
+        .into_iter()
+        .filter_map(|harness| {
+            if harness == crate::execution::Harness::Codex {
+                return managed_workspace_root(cfg)
+                    .is_ok()
+                    .then(|| json!({"harness":"codex"}));
+            }
+            let engine = ForegroundEngine::for_harness(harness)?;
+            let worker = cfg.foreground(engine)?;
+            let path = worker
+                .worker_command
+                .windows(2)
+                .find(|args| args[0] == "--profile")
+                .map(|args| &args[1])?;
+            let profile: Value =
+                serde_json::from_slice(&super::execution_status::profile_bytes(path)?).ok()?;
+            let mut selection = json!({"harness":harness.name()});
+            if engine == ForegroundEngine::Antigravity {
+                selection["model"] = profile["model"].clone();
+                selection["effort"] = profile["effort"].clone();
+            }
+            let selected: EmptyTopicProfile = serde_json::from_value(selection.clone()).ok()?;
+            creation_workspace(cfg, &selected).ok()?;
+            Some(selection)
+        })
+        .collect()
 }
 
 async fn validate_empty_codex(
@@ -410,12 +511,11 @@ async fn create_selected(
         context["owner_direct_channel"] = json!(channel);
     }
     if let Some(selection) = &args.empty_profile {
-        require_isolated_empty_profile(selection.harness)?;
         context["empty_profile"] = serde_json::to_value(selection)?;
         if selection.harness == crate::execution::Harness::Codex {
             validate_empty_codex(shared, &cfg, selection).await?;
         } else {
-            context["empty_workspace"] = json!(empty_workspace(&cfg, selection)?);
+            context["empty_workspace"] = json!(creation_workspace(&cfg, selection)?);
         }
     }
     if let Some(retained) =
@@ -518,14 +618,11 @@ async fn execute_claimed(
     };
     let empty: Option<EmptyTopicProfile> =
         serde_json::from_value(intent["context"]["empty_profile"].clone())?;
-    if let Some(selected) = &empty {
-        require_isolated_empty_profile(selected.harness)?;
-    }
     let empty_cwd = empty
         .as_ref()
         .filter(|selection| selection.harness.is_portable())
         .map(|selection| {
-            let cwd = empty_workspace(&super::routing::profile(shared)?, selection)?;
+            let cwd = creation_workspace(&super::routing::profile(shared)?, selection)?;
             anyhow::ensure!(
                 intent["context"]["empty_workspace"] == json!(cwd),
                 "Selected empty topic workspace changed"
@@ -1271,12 +1368,82 @@ mod tests {
             managed_workspace_root(&cfg).unwrap(),
             root.path().canonicalize().unwrap()
         );
-        for harness in [Harness::Antigravity, Harness::Qwen, Harness::MiniMax] {
-            assert!(require_isolated_empty_profile(harness).is_err());
+        let code = |result: Result<PathBuf>| {
+            rejection(&result.unwrap_err()).unwrap()["code"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let selected = |harness: Harness| EmptyTopicProfile {
+            harness,
+            model: None,
+            effort: None,
+        };
+        // A harness this host does not configure is refused clearly.
+        for harness in [
+            Harness::Antigravity,
+            Harness::Goose,
+            Harness::Muse,
+            Harness::Qwen,
+            Harness::MiniMax,
+            Harness::Claude,
+        ] {
+            assert_eq!(
+                code(creation_workspace(&cfg, &selected(harness))),
+                "empty_profile_harness_unconfigured"
+            );
         }
-        for harness in [Harness::Claude, Harness::Codex] {
-            assert!(require_isolated_empty_profile(harness).is_ok());
-        }
+        assert_eq!(
+            empty_profile_harnesses(&cfg),
+            vec![json!({"harness":"codex"})]
+        );
+        // A configured worker that only runs in its fixed directory cannot
+        // hold a topic in its own folder until its profile names the root.
+        let cwd = tempfile::tempdir().unwrap();
+        let profile = root.path().join("qwen-profile.json");
+        let worker = |profile: &Path| -> crate::interaction::ForegroundConfig {
+            serde_json::from_value(json!({
+                "transport":{"command":["/bin/false"],"source":{"kind":"body",
+                    "being_ref":format!("dm:being:v1:{}", "A".repeat(43)),"embodiment_id":"fixture"},
+                    "timeout_seconds":5},
+                "worker_command":["/bin/false","--profile",profile],"interaction_direct":true
+            }))
+            .unwrap()
+        };
+        cfg.qwen_foreground = Some(worker(&profile));
+        let canonical = cwd.path().canonicalize().unwrap();
+        fs::write(&profile, json!({"cwd":canonical}).to_string()).unwrap();
+        assert_eq!(
+            code(creation_workspace(&cfg, &selected(Harness::Qwen))),
+            "fixed_topic_workspace_unavailable"
+        );
+        // The fixed directory itself still serves existing topics.
+        assert_eq!(
+            empty_workspace(&cfg, &selected(Harness::Qwen)).unwrap(),
+            canonical
+        );
+        fs::write(
+            &profile,
+            json!({"cwd":canonical,"topicWorkspaceRoot":root.path().canonicalize().unwrap()})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            creation_workspace(&cfg, &selected(Harness::Qwen)).unwrap(),
+            canonical
+        );
+        assert_eq!(
+            empty_profile_harnesses(&cfg),
+            vec![json!({"harness":"codex"}), json!({"harness":"qwen"})]
+        );
+        // Muse names its directory home and takes the topic folder natively.
+        let muse = root.path().join("muse-profile.json");
+        fs::write(&muse, json!({"home":canonical}).to_string()).unwrap();
+        cfg.muse_foreground = Some(worker(&muse));
+        assert_eq!(
+            creation_workspace(&cfg, &selected(Harness::Muse)).unwrap(),
+            canonical
+        );
     }
 
     #[cfg(unix)]

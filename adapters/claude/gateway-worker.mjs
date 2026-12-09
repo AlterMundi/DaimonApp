@@ -1173,7 +1173,7 @@ async function main() {
       || (standingIdentityFirst && standingIdentity === undefined)
       || (standingIdentity !== undefined && (typeof standingIdentity !== 'string'
         || !standingIdentity.trim() || standingIdentity.includes('\0')
-        || Buffer.byteLength(standingIdentity) > 8 * 1024))
+        || Buffer.byteLength(standingIdentity) > 16 * 1024))
       || (workspace !== undefined && (!fullAccess || typeof workspace !== 'string'
         || !isAbsolute(workspace) || workspace.includes('\0') || Buffer.byteLength(workspace) > 4096))
       || (relocation !== undefined && (workspace === undefined || !closed(relocation, ['sessionId', 'from'])
@@ -1267,6 +1267,8 @@ async function main() {
         allowProactive: true,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
         allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
+        // Gateway's turn marker arms the pool breaker (account-pool.py select_account).
+        humanOriginal: first?.humanOriginal === true,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };

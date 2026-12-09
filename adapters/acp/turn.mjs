@@ -41,7 +41,7 @@ export async function runAcpTurn({
     throw new TypeError('Invalid ACP foreground input');
   }
   if (instructions !== undefined && (typeof instructions !== 'string'
-      || !instructions.trim() || Buffer.byteLength(instructions) > 8 * 1024)) {
+      || !instructions.trim() || Buffer.byteLength(instructions) > 16 * 1024)) {
     throw new TypeError('Invalid ACP receiving guidance');
   }
   const timeout = new AbortController();

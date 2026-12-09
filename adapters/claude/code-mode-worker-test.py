@@ -1894,7 +1894,9 @@ class ConsoleStandingIdentityReadback(unittest.TestCase):
         self.assertFalse(console.standing_identity_stale(None, first, binary))
         self.assertFalse(console.standing_identity_stale(old_first, {}, binary))
 
-    def run_resident(self, launched_identity, working=False):
+    IDLE = "────────────────\n❯ \n────────────────\n  ? for shortcuts\n"
+
+    def run_resident(self, launched_identity, working=False, **fixture):
         harness = r"""import importlib.util, json, sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1904,8 +1906,11 @@ spec = importlib.util.spec_from_file_location("console", sys.argv[1])
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 state, config, workspace = map(Path, sys.argv[2:5])
-native, launched_identity, working = sys.argv[5], sys.argv[6], sys.argv[7] == "1"
+native, launched_identity = sys.argv[5], sys.argv[6]
+fixture = json.loads(sys.argv[7])
+working = fixture.get("working", False)
 binary = "/nonexistent/claude"
+worker.active_subagents = lambda *_: fixture.get("subagents", 0)
 worker.cmw.account_verified = lambda *_: True
 worker.trust_workspace = lambda *_: None
 events = []
@@ -1931,8 +1936,9 @@ def readback():
     return worker.system_options_in(worker.system_prompt_options(
         dict(standingIdentity=launched_identity, standingIdentityFirst=True), binary))
 console = SimpleNamespace(state=state, owned_server=lambda: True,
-                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          running_session=lambda: native, screen=lambda: fixture["screen"], paste=paste,
                           server_alive=lambda: True, working=lambda: working,
+                          attached_clients=lambda: fixture.get("clients", 0),
                           stop=lambda: events.append(["stop"]),
                           start=lambda command, workspace, env: events.append(["start", workspace]),
                           ready=lambda **_: True, launched_system_options=readback,
@@ -1957,7 +1963,8 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
             coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
             child = subprocess.Popen(
                 ["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), str(state), str(config), str(workspace),
-                 native, launched_identity, "1" if working else "0"],
+                 native, launched_identity,
+                 json.dumps(dict({"screen": self.IDLE, "working": working}, **fixture))],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             with child:
@@ -1975,6 +1982,7 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
                 finally:
                     if child.poll() is None:
                         child.kill()
+            self.due_marker = (state / "identity-restart-due").exists()
             return native, str(workspace), json.loads((state / "events.json").read_text())
 
     def test_idle_console_with_a_previous_identity_restarts_on_the_same_transcript(self):
@@ -1986,8 +1994,41 @@ worker.run_turn({"workspace": str(workspace), "binary": binary}, "fixture-scope"
         self.assertEqual(events, [["readback"]])
 
     def test_busy_console_is_not_restarted_for_its_identity(self):
-        _, _, events = self.run_resident("Previous identity.\n", working=True)
-        self.assertEqual(events, [])
+        _, _, events = self.run_resident(
+            "Previous identity.\n", working=True,
+            screen="────────────────\n❯ \n────────────────\n  esc to interrupt\n")
+        self.assertEqual(events, [["readback"]])
+
+    def assert_restart_stays_due(self, **fixture):
+        _, _, events = self.run_resident("Previous identity.\n", **fixture)
+        # Read back, found busy, not stopped: the next idle turn restarts it.
+        self.assertEqual(events, [["readback"]])
+        self.assertTrue(self.due_marker)
+
+    def test_console_with_background_subagents_is_not_restarted(self):
+        self.assert_restart_stays_due(subagents=1)
+
+    def test_console_with_background_shell_in_footer_is_not_restarted(self):
+        self.assert_restart_stays_due(screen="────────────────\n❯ \n────────────────\n  1 shell · ↓ to view\n")
+
+    def test_unreadable_screen_counts_as_busy(self):
+        self.assert_restart_stays_due(screen="")
+
+    def test_console_with_a_human_draft_is_not_restarted(self):
+        self.assert_restart_stays_due(screen="────────────────\n❯ half-typed thought\n────────────────\n  ? for shortcuts\n")
+
+    def test_console_with_an_attached_tmux_client_is_not_restarted(self):
+        self.assert_restart_stays_due(clients=1)
+        self.assert_restart_stays_due(clients=None)
+
+    def test_restart_idle_requires_every_quiet_signal(self):
+        worker = load_console()
+        worker.active_subagents = lambda *_: 0
+        idle = SimpleNamespace(screen=lambda: self.IDLE, attached_clients=lambda: 0)
+        self.assertTrue(worker.restart_idle(idle, {}, "n"))
+        self.assertFalse(worker.restart_idle(SimpleNamespace(screen=lambda: self.IDLE), {}, "n"))
+        worker.active_subagents = lambda *_: 2
+        self.assertFalse(worker.restart_idle(idle, {}, "n"))
 
 
 class ConsoleQuota(unittest.TestCase):
@@ -2551,6 +2592,84 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.screen = lambda: screen.replace("❯", "❯ draft") + countdown
         self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
         self.assertEqual(self.events, [])
+
+    def test_prompt_suggestion_is_not_a_draft_that_blocks_the_seat_transfer(self):
+        # #Refactor, 2026-12-09 05:01-05:03Z: the pinned seat hit its 5-hour
+        # limit at 04:24 and the pool chose another seat, but every move was
+        # refused with console_writer_busy, and four of the paired human's
+        # messages failed. The console was idle on the quota countdown; the
+        # composer held only Claude Code's faint prompt suggestion, which a
+        # plain capture shows as a typed draft. Screen recorded at 05:03:13Z.
+        rule = "─" * 60
+        history = ("● Usage limit reached · continuing automatically at 7:30am · esc to cancel\n\n"
+                   "✻ Waiting for 1 background agent to finish\n\n"
+                   "● Agent \"Release train: review, merge, deploy\" failed: Agent terminated early due to an "
+                   "API error: You've hit your 5-hour limit · resets 7:30am (UTC)\n\n")
+        footer = ("  \x1b[38;5;246m⚠ Usage limit reached · limit resets 7:30am · clau.de/wrap-up\x1b[39m\n"
+                  "    \x1b[38;5;246mContinuing automatically at 7:30am · Esc to cancel\x1b[39m\n\n"
+                  "  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[39m (shift+tab to cycle)\n")
+        composer = "\x1b[39m❯\u00a0\x1b[2mseguí con Emma y los chicos\x1b[0m\n"
+        raw = f"{history}{rule}\n{composer}{rule}\n{footer}"
+        cancelled = f"{history}{rule}\n{composer}{rule}\n  ⚠ Usage limit reached · limit resets 7:30am\n"
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        self.console.working = lambda: self.module.live_working(self.console.screen())
+        # What the deployed reader saw: the suggestion as a typed draft.
+        self.console.screen = lambda: self.module.ANSI_OTHER.sub("", self.module.ANSI_SGR.sub("", raw))
+        member, _, moved = self.select(prior)
+        self.assertEqual((member.get("reason"), moved), ("console_writer_busy", False))
+        self.assertEqual(self.events, [])
+        # The faint suggestion is not a draft: the countdown is cancelled and the session moves.
+        self.console.screen = lambda: self.module.visible_screen(raw)
+        self.console.key = lambda key: (self.events.append(key), setattr(
+            self.console, "screen", lambda: self.module.visible_screen(cancelled)))
+        member, scope, moved = self.select(prior)
+        self.assertTrue(moved)
+        self.assertEqual(member["email"], self.target["email"])
+        self.assertEqual(self.events[:2], ["Escape", "stop"])
+        # Text someone typed is still a draft and still keeps the console.
+        typed = raw.replace("\x1b[2mseguí con Emma y los chicos\x1b[0m", "seguí con Emma")
+        self.console.screen = lambda: self.module.visible_screen(typed)
+        self.events.clear()
+        member, _, moved = self.select(prior)
+        self.assertEqual((member.get("reason"), moved), ("console_writer_busy", False))
+        self.assertEqual(self.events, [])
+
+    def test_visible_screen_drops_only_the_composer_suggestion(self):
+        module = self.module
+        raw = ("\x1b[2m✻ Thinking… (esc to interrupt · 3s)\x1b[0m\n"
+               "\x1b[39m❯\u00a0\x1b[2mavisame cuando esté desplegado\x1b[0m\n"
+               "\x1b[39m❯\u00a0real \x1b[1mbold\x1b[22m text\x1b[0m\n")
+        self.assertEqual(module.visible_screen(raw),
+                         "✻ Thinking… (esc to interrupt · 3s)\n❯\u00a0\n❯\u00a0real bold text\n")
+        self.assertTrue(module.empty_composer(module.visible_screen(
+            f"{'─' * 20}\n\x1b[39m❯\u00a0\x1b[2msuggestion\x1b[0m\n{'─' * 20}\n  footer\n")))
+        with TemporaryDirectory(prefix="claude-console-settings-") as root:
+            settings = module.hooks_settings(Path(root))
+        self.assertIs(settings["promptSuggestionEnabled"], False)
+
+    def test_a_coloured_draft_is_never_read_as_a_faint_suggestion(self):
+        # Review of #1479: a 2 inside a colour (truecolor 38;2;r;g;b, indexed
+        # 38;5;2 or 48;5;2, colon forms) is not faint, so typed text stays.
+        module = self.module
+        drafts = {
+            "truecolor": "\x1b[38;2;200;2;2mtyped draft\x1b[0m",
+            "truecolor-bg": "\x1b[48;2;2;2;2mtyped draft\x1b[0m",
+            "indexed": "\x1b[38;5;2mtyped draft\x1b[39m",
+            "indexed-bg": "\x1b[1;48;5;2mtyped draft\x1b[0m",
+            "underline-colour": "\x1b[58;5;2mtyped draft\x1b[59m",
+            "colon": "\x1b[38:2::200:2:2mtyped draft\x1b[0m",
+        }
+        rule = "─" * 20
+        for name, draft in drafts.items():
+            screen = module.visible_screen(f"{rule}\n\x1b[39m❯\u00a0{draft}\n{rule}\n  footer\n")
+            self.assertIn("❯\u00a0typed draft", screen, name)
+            self.assertFalse(module.empty_composer(screen), name)
+        # Faint combined with a colour, then reset by 22, is still dropped.
+        mixed = "\x1b[39m❯\u00a0\x1b[38;5;246;2msuggestion\x1b[22m typed\x1b[0m\n"
+        self.assertEqual(module.visible_screen(mixed), "❯\u00a0 typed\n")
+        self.assertFalse(module.sgr_faint("38;2;2;2;2", False))
+        self.assertTrue(module.sgr_faint("38;5;246;2", False))
+        self.assertFalse(module.sgr_faint("", True))
 
     def test_transfer_never_stops_a_console_still_in_use(self):
         # Review of #1470: every move reason checks console_in_use before stop().
@@ -3125,6 +3244,10 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.fake.clients = ""
         self.fake.screen_text = "header\n" + "─" * 20 + "\n❯ draft\n" + "─" * 20 + "\nfooter"
         self.assertEqual(self.worker.console_in_use(self.fake, {}, None, str(self.old)), "console_not_idle")
+        # A stopped console is never "in use": its empty capture blocked seat moves.
+        self.fake.server_alive = lambda: False
+        self.fake.screen_text = ""
+        self.assertIsNone(self.worker.console_in_use(self.fake, {}, None, str(self.old)))
 
     def test_crash_after_the_move_finishes_on_retry(self):
         # A crash between the transcript move and the profile rewrite: the

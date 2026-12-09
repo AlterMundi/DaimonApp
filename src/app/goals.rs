@@ -929,10 +929,13 @@ pub(super) async fn inspect_shared(
         .get_session(target)?
         .context("Selected session is unavailable")?;
     if let Some(harness) = portable_goal_unavailable(shared, target) {
-        return Ok(
-            json!({"kind":"goal_inspection","target":target,"harness":harness,
-            "availability":"unsupported","target_binding":binding,"receiver_busy":session.busy,"read_only":true,
-            "detail":"Goal controls are not connected for this session's selected harness."}),
+        return super::portable_goal_controls::inspect(
+            shared,
+            human,
+            target,
+            harness,
+            binding,
+            session.busy,
         );
     }
     let Some(native) = session.codex_thread_id.as_deref() else {
@@ -1196,18 +1199,46 @@ pub(super) fn continue_gateway_goal(
     if outcome["phase"] != "completed" {
         return;
     }
-    let Ok(cfg) = super::routing::profile(&app.shared) else {
-        return;
-    };
-    match app
-        .shared
-        .store
-        .claim_gateway_goal_continuation(&cfg, input.target, &input.id)
-    {
-        Ok(Some(_)) => app.shared.goal_recovery_wakeup.notify_one(),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
-    }
+    // Every completed routed reply is observed by the repetition guard, on a
+    // blocking thread and never before delivery, except the deploy canary's
+    // synthetic probe. The next Gateway goal round is claimed after that
+    // observation, so it sees this reply and a looping topic gets no round.
+    let (app, key, human, id, text) = (
+        app.clone(),
+        input.target,
+        input.human_id,
+        input.id.clone(),
+        outcome["text"].as_str().map(str::to_owned),
+    );
+    tokio::task::spawn_blocking(move || {
+        let shared = &app.shared;
+        let looping = text.is_some_and(|text| {
+            !shared
+                .store
+                .instruction_is_deploy_canary(&id)
+                .unwrap_or(false)
+                && super::repetition_guard::observe(
+                    shared,
+                    key,
+                    human,
+                    &format!("turn:{id}"),
+                    &text,
+                )
+                .open
+                .is_some()
+        });
+        if looping {
+            return;
+        }
+        let Ok(cfg) = super::routing::profile(shared) else {
+            return;
+        };
+        match shared.store.claim_gateway_goal_continuation(&cfg, key, &id) {
+            Ok(Some(_)) => shared.goal_recovery_wakeup.notify_one(),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
+        }
+    });
 }
 
 /// Hand admitted Gateway goal continuations to their writers. Runs in the

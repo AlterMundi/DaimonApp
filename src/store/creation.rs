@@ -955,8 +955,8 @@ impl Store {
             "SELECT s.id FROM sessions s
             WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3
             AND s.codex_thread_id IS NULL AND s.force_fresh_thread=1
-            AND ((NOT ?6 AND s.cwd=?4)
-                OR ((?5 OR ?6) AND s.cwd=s.topic_folder AND s.topic_folder_owner=?3
+            AND ((NOT ?5 AND s.cwd=?4)
+                OR (s.cwd=s.topic_folder AND s.topic_folder_owner=?3
                     AND s.topic_folder_claim IS NOT NULL))
             AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id)
             AND NOT EXISTS(SELECT 1 FROM interaction_instructions i WHERE i.session_id=s.id)",
@@ -965,7 +965,7 @@ impl Store {
                 topic,
                 human,
                 d["context"]["empty_workspace"].as_str(),
-                selected.harness == crate::execution::Harness::Claude,
+                // Every created topic starts in its own claimed folder (#1441).
                 selected.harness == crate::execution::Harness::Codex
             ],
             |row| row.get(0),
@@ -1849,6 +1849,7 @@ mod tests {
             antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
+            repetition_guard: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,
@@ -1953,6 +1954,7 @@ mod tests {
             antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
+            repetition_guard: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,
@@ -2593,6 +2595,7 @@ mod tests {
             antigravity_quota_resume_topics: Default::default(),
             original_delivery: Default::default(),
             supervision: Default::default(),
+            repetition_guard: Default::default(),
             _retired_handoff_acknowledgement_topics: serde::de::IgnoredAny,
             _retired_provider_fallback: serde::de::IgnoredAny,
             goose_foreground: None,

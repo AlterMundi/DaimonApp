@@ -68,8 +68,14 @@ For Codex, Gateway allocates a permanent topic workspace. Omit both model
 fields for the receiving defaults, or supply an exact model and effort from
 the signed-in Codex catalog. The older v3 capability lacks Codex selection.
 For Antigravity, include the exact configured `model` and `effort`. For
-Claude, Qwen and MiniMax, specify only `harness`. Their owner-installed
-profiles select the account and model. Claude requires a direct worker with
+Claude, Goose, Muse, Qwen and MiniMax, specify only `harness`. Their
+owner-installed profiles select the account and model. Any integrating
+conversation can select any harness, whichever harness serves it. The schema
+names every harness Gateway supports. `create.empty_profile_harnesses` in
+the capabilities lists the ones this host can create, with the exact
+Antigravity model and effort. A harness without an owner-configured direct
+worker is refused with `empty_profile_harness_unconfigured` before any
+intent. Claude requires a direct worker with
 a paired subscription profile. The older `owner-selected-worker/v2` does
 not support Claude. Upgrade Gateway and its Claude worker together before
 using the new selection. The older `owner-selected-antigravity/v1`
@@ -1898,9 +1904,11 @@ Set `interaction.topic_workspace_root` to an existing owner-selected
 directory for conversation folders. Managed Telegram `/topic`, `/fork`,
 `/merge --new` and controller creation require that root before creating the destination. Allocate one
 owned child from the confirmed title and stable chat and topic IDs. Its
-initial execution directory is inside that child. A fixed-directory portable
-worker cannot create an empty topic until it supports a directory selected
-per topic. A selected Claude console must match the topic directory supplied
+initial execution directory is inside that child. Codex, Claude and Muse
+take that directory on every turn. The ACP workers (agy, Goose, Qwen and
+MiniMax) take it when their owner profile names the same root as
+`topicWorkspaceRoot`. Without it a worker runs only in its fixed `cwd`, and
+creation is refused with `fixed_topic_workspace_unavailable`. A selected Claude console must match the topic directory supplied
 by Gateway before accepting input. The shared creation journal freezes the
 root before either external operation and reuses its confirmed topic ID on
 recovery. A direct Telegram command is retained by its original update ID. It

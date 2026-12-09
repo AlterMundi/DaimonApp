@@ -584,6 +584,37 @@ class Canary(unittest.TestCase):
         process.stdin.close()
         process.stdout.close()
 
+    def test_the_canary_worker_explains_itself_to_a_person_in_their_language(self):
+        import importlib.util
+        import subprocess
+        spec = importlib.util.spec_from_file_location("canary_worker", dd.HERE / "canary_worker.py")
+        canary = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(canary)
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "gateway.toml"
+            profile.write_text('[telegram]\nhuman_request_language = "es"\n')
+            self.assertEqual(canary.human_language(profile), "es")
+            profile.write_text('[telegram]\nhuman_request_language = "xx"\n')
+            self.assertEqual(canary.human_language(profile), "en")
+            self.assertEqual(canary.human_language(Path(directory) / "missing.toml"), "en")
+        self.assertIn("topic de prueba", canary.EXPLANATION["es"])
+        worker = dd.HERE / "canary_worker.py"
+        packet = {"schema": "s", "inputId": "i", "sessionId": "n", "text": "PARÁ!"}
+        process = subprocess.Popen([sys.executable, "-B", str(worker)], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, text=True)
+        process.stdin.write(json.dumps(packet) + "\n")
+        process.stdin.flush()
+        process.stdout.readline()
+        process.stdin.write(json.dumps({"committed": True}) + "\n")
+        process.stdin.flush()
+        outcome = json.loads(process.stdout.readline())["outcome"]
+        self.assertEqual(outcome["phase"], "completed")
+        self.assertIn(outcome["text"], canary.EXPLANATION.values())
+        self.assertNotIn("canary-", outcome["text"])
+        self.assertEqual(process.wait(timeout=10), 0)
+        process.stdin.close()
+        process.stdout.close()
+
     def test_the_canary_worker_closes_a_declined_submission_with_an_outcome(self):
         import subprocess
         worker = dd.HERE / "canary_worker.py"

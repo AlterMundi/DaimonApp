@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -255,6 +255,29 @@ printf '%s' "$PATH" > "${pathReceipt}"
     const expected = nativeTools === 'unrestricted' ? `/usr/bin:/bin:${join(root, '.local', 'bin')}` : '/usr/bin:/bin';
     assert.equal(path, expected);
   }
+});
+
+test('an Antigravity topic runs in its own claimed folder under the owner root', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agy-topic-folder-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const topics = join(root, 'topics');
+  const folder = join(topics, 'Neon--100-5');
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeFile(join(folder, '.daimon-topic'), 'claim', { mode: 0o600 });
+  const receipt = join(root, 'observed-cwd');
+  const binary = join(root, 'agy-fixture');
+  await writeFile(binary, `#!/bin/sh\npwd > "${receipt}"\n`, { mode: 0o700 });
+  const profile = join(root, 'profile.json');
+  await writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root, topicWorkspaceRoot: topics,
+    model: 'gemini-4-neon', effort: 'medium', body,
+    matrixStatusCommand: await fixtureObservation(root),
+  }), { mode: 0o600 });
+  const result = await runWorker(t, profile, 'Fixture', null, {
+    workspace: folder, resumeNativeSessionId: null,
+  });
+  assert.equal(result.outcome.phase, 'not_submitted');
+  assert.equal((await readFile(receipt, 'utf8')).trim(), folder);
 });
 
 test('an Antigravity topic model mismatch never opens the native worker', async t => {
