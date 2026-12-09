@@ -44,9 +44,68 @@ pub(super) fn usage_limited(error: &serde_json::Value) -> bool {
     info == "usageLimitExceeded" || info.get("usageLimitExceeded").is_some()
 }
 
+/// The reset a Codex usage-limit message states, in Codex's fixed English
+/// wording: "try again at 3:05 PM" (today), "try again at Dec 10th, 2026
+/// 3:05 AM" (local time of the host running Codex) or "try again in 2 days
+/// 3 hours 5 minutes". None when no reset in the future is stated.
+pub(super) fn stated_codex_reset(message: &str, now: DateTime<chrono::Local>) -> Option<i64> {
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+    if let Some((_, rest)) = message.split_once("try again in ") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let mut seconds = 0i64;
+        for pair in words.chunks(2) {
+            let [count, unit] = pair else { break };
+            let Ok(count) = count.parse::<i64>() else {
+                break;
+            };
+            let unit = unit.trim_end_matches(['.', ',']);
+            let scale = match unit.trim_end_matches('s') {
+                "day" => 86400,
+                "hour" => 3600,
+                "minute" => 60,
+                "second" => 1,
+                _ => break,
+            };
+            seconds = seconds.checked_add(count.checked_mul(scale)?)?;
+            if unit.len() != pair[1].len() {
+                break;
+            }
+        }
+        return (seconds > 0).then(|| now.timestamp() + seconds);
+    }
+    let (_, rest) = message.split_once("try again at ")?;
+    let stated = rest.split('.').next()?.trim();
+    let words: Vec<&str> = stated.split_whitespace().collect();
+    let naive = match words.as_slice() {
+        [time, meridiem] => NaiveDateTime::new(
+            now.date_naive(),
+            NaiveTime::parse_from_str(&format!("{time} {meridiem}"), "%I:%M %p").ok()?,
+        ),
+        [month, day, year, time, meridiem] => {
+            let day = day
+                .trim_end_matches(',')
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let date =
+                NaiveDate::parse_from_str(&format!("{month} {day} {year}"), "%b %d %Y").ok()?;
+            NaiveDateTime::new(
+                date,
+                NaiveTime::parse_from_str(&format!("{time} {meridiem}"), "%I:%M %p").ok()?,
+            )
+        }
+        _ => return None,
+    };
+    let reset = chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()?
+        .timestamp();
+    (reset > now.timestamp()).then_some(reset)
+}
+
 /// Codex reported a usage limit: remember until when, so the general's
-/// refused original waits for the reset on Codex (see general_quota).
-pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>) {
+/// refused original waits for the reset on Codex (see general_quota). A
+/// reset the refusal states wins over the rate-limit windows, and
+/// UNKNOWN_RESET_SECONDS applies only when neither states one.
+pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>, error: &serde_json::Value) {
     let window = UNKNOWN_RESET_SECONDS;
     // The refusal is newer than any cached reading: read the windows afresh.
     *shared.limits_cache.lock().await = None;
@@ -63,7 +122,14 @@ pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>) {
                 .max()
         })
         .filter(|reset| *reset > Utc::now().timestamp());
-    let until = snapshot_reset.unwrap_or_else(|| Utc::now().timestamp() + window);
+    let now = chrono::Local::now();
+    let stated = ["message", "additionalDetails"]
+        .into_iter()
+        .filter_map(|field| error[field].as_str())
+        .find_map(|text| stated_codex_reset(text, now));
+    let until = stated
+        .or(snapshot_reset)
+        .unwrap_or_else(|| Utc::now().timestamp() + window);
     if shared
         .store
         .provider_exhaustion_record(Harness::Codex, until, "usageLimitExceeded")
@@ -188,5 +254,69 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
         if value.is_object() {
             assert_eq!(keys(tag), keys("en"), "{tag}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stated_codex_reset_is_parsed_and_an_unstated_one_is_not() {
+        use chrono::{Local, NaiveDate, TimeZone};
+        let at = |y, m, d, h, min| {
+            Local
+                .from_local_datetime(
+                    &NaiveDate::from_ymd_opt(y, m, d)
+                        .unwrap()
+                        .and_hms_opt(h, min, 0)
+                        .unwrap(),
+                )
+                .earliest()
+                .unwrap()
+        };
+        let now = at(2026, 12, 8, 10, 0);
+        let prefix =
+            "You've hit your usage limit. Upgrade to Pro (https://example.invalid/pricing), or";
+        assert_eq!(
+            stated_codex_reset(
+                &format!("{prefix} try again at Dec 10th, 2026 3:05 AM."),
+                now
+            ),
+            Some(at(2026, 12, 10, 3, 5).timestamp())
+        );
+        assert_eq!(
+            stated_codex_reset(
+                &format!("{prefix} try again at Jan 1st, 2027 12:30 PM."),
+                now
+            ),
+            Some(at(2027, 1, 1, 12, 30).timestamp())
+        );
+        // Codex states only the time when the reset is today.
+        assert_eq!(
+            stated_codex_reset(&format!("{prefix} try again at 3:05 PM."), now),
+            Some(at(2026, 12, 8, 15, 5).timestamp())
+        );
+        assert_eq!(
+            stated_codex_reset(
+                &format!("{prefix} try again in 1 day 2 hours 5 minutes."),
+                now
+            ),
+            Some(now.timestamp() + 86400 + 7200 + 300)
+        );
+        // A reset already past, an unstated one or a changed wording yields nothing.
+        assert_eq!(
+            stated_codex_reset(&format!("{prefix} try again at 9:05 AM."), now),
+            None
+        );
+        assert_eq!(
+            stated_codex_reset(&format!("{prefix} try again later."), now),
+            None
+        );
+        assert_eq!(stated_codex_reset("usageLimitExceeded", now), None);
+        assert_eq!(
+            stated_codex_reset(&format!("{prefix} try again at sometime soon."), now),
+            None
+        );
     }
 }

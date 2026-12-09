@@ -3512,6 +3512,10 @@ pub(super) async fn recover_resident_turn(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    if outcome["phase"] == "subscription_limited" {
+        // A quota-failed local session request returns through the hold pass.
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
     if !cancel.is_cancelled()
         && let Some(failure) = super::silence::portable_failure(&outcome)
     {
@@ -4370,6 +4374,10 @@ pub(super) async fn run_routed_portable(
         Some(cfg.entry()),
         artifact_job.as_ref(),
     )?;
+    if outcome["phase"] == "subscription_limited" {
+        // A quota-failed local session request returns through the hold pass.
+        app.shared.goal_recovery_wakeup.notify_one();
+    }
     // The writer of an uncertain original is provably gone: its original
     // stays uncertain and is never replayed, and the next distinct original
     // may resume the same native session instead of waiting for a recovery
