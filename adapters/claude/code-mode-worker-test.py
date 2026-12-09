@@ -2647,6 +2647,30 @@ class ConsolePoolFailover(unittest.TestCase):
             settings = module.hooks_settings(Path(root))
         self.assertIs(settings["promptSuggestionEnabled"], False)
 
+    def test_a_coloured_draft_is_never_read_as_a_faint_suggestion(self):
+        # Review of #1479: a 2 inside a colour (truecolor 38;2;r;g;b, indexed
+        # 38;5;2 or 48;5;2, colon forms) is not faint, so typed text stays.
+        module = self.module
+        drafts = {
+            "truecolor": "\x1b[38;2;200;2;2mtyped draft\x1b[0m",
+            "truecolor-bg": "\x1b[48;2;2;2;2mtyped draft\x1b[0m",
+            "indexed": "\x1b[38;5;2mtyped draft\x1b[39m",
+            "indexed-bg": "\x1b[1;48;5;2mtyped draft\x1b[0m",
+            "underline-colour": "\x1b[58;5;2mtyped draft\x1b[59m",
+            "colon": "\x1b[38:2::200:2:2mtyped draft\x1b[0m",
+        }
+        rule = "─" * 20
+        for name, draft in drafts.items():
+            screen = module.visible_screen(f"{rule}\n\x1b[39m❯\u00a0{draft}\n{rule}\n  footer\n")
+            self.assertIn("❯\u00a0typed draft", screen, name)
+            self.assertFalse(module.empty_composer(screen), name)
+        # Faint combined with a colour, then reset by 22, is still dropped.
+        mixed = "\x1b[39m❯\u00a0\x1b[38;5;246;2msuggestion\x1b[22m typed\x1b[0m\n"
+        self.assertEqual(module.visible_screen(mixed), "❯\u00a0 typed\n")
+        self.assertFalse(module.sgr_faint("38;2;2;2;2", False))
+        self.assertTrue(module.sgr_faint("38;5;246;2", False))
+        self.assertFalse(module.sgr_faint("", True))
+
     def test_transfer_never_stops_a_console_still_in_use(self):
         # Review of #1470: every move reason checks console_in_use before stop().
         console = self.module
