@@ -7,9 +7,9 @@ The console hook never calls the network: each pause or stop of the loop guard
 (human-waiting-hook.py spool_alert) is appended to the console's
 loop-guard-alerts.jsonl. This finite drain, run periodically, opens one
 daimon-alerts incident per console session (later pauses of the same session
-are deduplicated) and resolves it without notice once the session resumes: a
-typed prompt (the tool guard's fresh window) after the pause, or another
-native session. ALERTS_CONFIG is the existing scoped producer configuration
+are revisions of it) and resolves it without notice on a human message to
+that topic (or, for a loop incident, a decider progress verdict); an automatic
+turn never resolves it. ALERTS_CONFIG is the existing scoped producer configuration
 (base_url, token_file, producer_id, receiving_scope, resource_ref), as used by
 scripts/goal_recovery_alerts.py. A publish failure leaves the spool and state
 untouched for the next run.
@@ -26,7 +26,6 @@ import time
 
 SPOOL = "loop-guard-alerts.jsonl"
 STATE = "loop-guard-alerts.state.json"
-TOOL_GUARD = "tool-guard.json"
 CONSOLE_ROOT = Path.home() / ".local/state/dm-claude-console"
 PROBE = ".loop-guard-probe.json"
 PROBE_EVERY = 30 * 60
@@ -77,13 +76,6 @@ def payload(config, incident, revision, console, entry, now, state="open"):
 
 
 STOPS = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity"}
-
-
-def resumed(directory, track):
-    guard = read_json(Path(directory) / TOOL_GUARD) or {}
-    if guard.get("session") not in (None, track["session"]):
-        return True
-    return isinstance(guard.get("started"), (int, float)) and guard["started"] > track["at"]
 
 
 def _incident(directory, kind, entry):
@@ -160,13 +152,17 @@ def drain_console(directory, config, publish, now=None):
                 resolve("decider")
         elif decision == "goal_review":
             raise_or_update("review", "review", entry, entry.get("continuations"))
+        elif decision in ("human_prompt", "decider_progress"):
+            # A human message to this topic closes the session's open loop and
+            # review incidents; a progress verdict closes its loop incident.
+            # An automatic turn never closes either.
+            for name in (("stop", "review") if decision == "human_prompt" else ("stop",)):
+                if name in tracks and tracks[name]["session"] == entry.get("session"):
+                    resolve(name)
         elif decision in STOPS:
             same = tracks.get("stop") and tracks["stop"]["session"] == entry.get("session")
             raise_or_update("stop", "stop", entry, (tracks["stop"]["count"] + 1) if same else 1)
     state["offset"] += end
-    for name in ("stop", "review"):
-        if name in tracks and resumed(directory, tracks[name]):
-            resolve(name)
     write_json(directory / STATE, state)
     return published
 

@@ -128,7 +128,11 @@ def decide(event, events=None, marker=None):
     if events is None and name != "Stop":
         return None  # no console state directory: nothing to count
     if name == "UserPromptSubmit":
-        guard().reset_tool_guard(str(Path(events).parent), event.get("session_id"))
+        module = guard()
+        module.reset_tool_guard(str(Path(events).parent), event.get("session_id"))
+        if module.prompt_is_human(str(Path(events).parent)):
+            # Only a human message closes this session's open loop incident.
+            module.spool_alert(str(Path(events).parent), event.get("session_id"), "human_prompt")
         return None
     if name in TOOL_EVENTS:
         module = guard()
