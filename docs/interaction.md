@@ -3424,9 +3424,23 @@ acceptance through its existing receipt (Codex native input receipts; the
 native acceptance of a direct original for Claude SDK and console, Antigravity,
 Muse and other portable workers), and SQLite triggers on those receipts are
 the single writer of the stage, sent once per message within ten minutes.
-Neither reaction is a reply. The web session view shows the same two stages on
-an unanswered human bubble (✓ received, ✍ model working) from the integrator
-stream's native acceptance statuses. A turn accepts up to
+The reaction then follows the original to its end, recorded once per stage
+by SQLite triggers on the same settle points: 👌 when the answer is finished
+(its turn completed), 💔 when its turn failed, was interrupted or cancelled
+without an answer, and 😴 while it is held unsent for capacity or a usage
+limit (a direct routed original retained unsent, a Claude-served general's
+original refused for a usage window, a retained Codex general refusal, which
+its continuation then answers). Telegram's reaction set has no ✅, ❌ or ⏳,
+so these allowed emoji stand for them. A steered original finishes with the
+turn that answers it. An original the general routes elsewhere finishes with
+the general's own reply to it; the routed worker's result is not awaited. A
+finished answer is final: a late acceptance never replaces 👌, and a held
+original taken up again goes back to ✍. The newest unsent stage replaces an
+older one, so each message gets at most one request per stage, sent in
+order. Neither reaction is a reply. The web session view shows the same
+stages on the human bubble (✓ received, ✍ model working, ✅ answered, ❌
+failed, ⏳ held) from the integrator stream's acceptance, phase and turn
+statuses. A turn accepts up to
 32 live corrections. A typed correction whose closing clause is exactly one stop
 phrase, exclaimed or in capitals ("probemos si anda: PARA!!!"), is a stop order.
 A committed human original that waits more than ten seconds for another

@@ -3879,6 +3879,8 @@ impl App {
                 };
                 *cancel.lock().expect("cancel mutex poisoned") = None;
                 *steer.lock().expect("steer mutex poisoned") = None;
+                // The settled Codex turn's stage on its human originals.
+                acceptance_reactions::wake(&shared);
                 if let Some(id) = registration {
                     let failure_message = result.as_ref().err().map(ToString::to_string);
                     routing::finish_execution(

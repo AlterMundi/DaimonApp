@@ -3312,6 +3312,73 @@ mod tests {
         );
     }
 
+    /// The reaction lifecycle on the real schema of a Codex turn: the
+    /// original's native receipt is the acceptance, the completed turn is
+    /// done for it and its acknowledged steers (also one acknowledged after
+    /// completion), an unacknowledged steer is not settled, each stage is
+    /// claimed once, and a later failure or receipt never replaces done.
+    #[test]
+    fn codex_turn_reaction_lifecycle_is_claimed_once_and_never_downgraded() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "first".to_string(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(session.id, &request).unwrap();
+        store.admit_update(&input(1, 100, "first")).unwrap();
+        store.begin_update(1).unwrap();
+        store.mark_update_queued(1).unwrap();
+        store.link_update_turn(1, turn).unwrap();
+        for id in [2, 3, 4] {
+            store.admit_update(&input(id, 100, "steer")).unwrap();
+            store.begin_update(id).unwrap();
+            store.begin_update_steer(id, turn).unwrap();
+        }
+        store.accept_update_steer(2).unwrap();
+        store.record_turn_native_thread(turn, "thread").unwrap();
+        store.native_input_receipt(turn, None, "native").unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![(100, 1, "accepted".to_owned())]
+        );
+        assert!(store.claim_reaction_lifecycle().unwrap().is_empty());
+        store
+            .record_turn_finished(turn, "completed", Some("answer"))
+            .unwrap();
+        store.accept_update_steer(3).unwrap();
+        store.mark_update_steer_undetermined(4).unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![
+                (100, 1, "done".to_owned()),
+                (100, 2, "done".to_owned()),
+                (100, 3, "done".to_owned())
+            ]
+        );
+        store.record_turn_finished(turn, "failed", None).unwrap();
+        assert!(store.claim_reaction_lifecycle().unwrap().is_empty());
+
+        // A turn that fails without an answer is marked failed once.
+        let failing = store.record_turn_started(session.id, &request).unwrap();
+        store.admit_update(&input(5, 100, "second")).unwrap();
+        store.begin_update(5).unwrap();
+        store.mark_update_queued(5).unwrap();
+        store.link_update_turn(5, failing).unwrap();
+        store.record_turn_finished(failing, "failed", None).unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![(100, 5, "failed".to_owned())]
+        );
+    }
+
     #[test]
     fn acknowledged_steers_share_outcome_even_when_ack_is_recorded_after_completion() {
         for (status, expected) in [("completed", "settled"), ("failed", "undetermined")] {
