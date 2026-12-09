@@ -2997,6 +2997,16 @@ pub(super) enum RunningWork {
     Other,
 }
 
+/// The root input of the topic's current run (being prepared or running).
+pub(super) fn run_root(shared: &AppShared, key: SessionKey) -> Option<String> {
+    shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .get(&key)
+        .map(|run| run.root.clone())
+}
+
 /// The work that holds this topic's writer while 'id' waits, if any: the
 /// routed execution of another original, or a running turn of the session
 /// other than the original's own.

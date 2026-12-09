@@ -140,7 +140,7 @@ def load_profile(path):
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
                 "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers",
-                "separateSeat"}
+                "separateSeat", "humanWaitingDirectory"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     if proxied:
@@ -161,6 +161,9 @@ def load_profile(path):
             raise ValueError("Console profile paths must be absolute")
     if "accountPoolFile" in profile and not os.path.isabs(profile["accountPoolFile"]):
         raise ValueError("Console subscription pool must be absolute")
+    if "humanWaitingDirectory" in profile and not (isinstance(profile["humanWaitingDirectory"], str)
+                                                   and os.path.isabs(profile["humanWaitingDirectory"])):
+        raise ValueError("Console human-waiting directory must be absolute")
     if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
         raise ValueError("Console workspace lease must be true or false")
     if "codeMode" in profile and not isinstance(profile["codeMode"], bool):
@@ -1083,7 +1086,9 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
                     and (row.get("attachment") or {}).get("type") == "prompt_snapshot"
                     and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid")} - {None}):
                 snapshot = row  # Claude can record its prompt snapshot before the Stop summary.
-            if answer and row.get("type") == "system":
+            if answer and summary is None and guard_stop_summary(row):
+                summary = terminal = row  # The guard ended the turn; no continuation follows.
+            elif answer and row.get("type") == "system":
                 if (row.get("subtype") == "stop_hook_summary"
                         and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid"),
                                                       snapshot and snapshot.get("uuid")} - {None}
@@ -1112,6 +1117,21 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
 
 
 
+def guard_stop_summary(row, native=None):
+    """The Stop receipt of a turn a Gateway-installed Stop hook ended with
+    continue:false (the human-waiting guard, the session's own goal hold or
+    the repetition guard's velocity breaker, each with its stopReason): no
+    continuation follows, so it is
+    the turn's terminal. Claude can write goal feedback, a stopped-continuation
+    notice or a paused-goal line around it, in any order."""
+    reason = row.get("stopReason")
+    return (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
+            and not row.get("isSidechain") and row.get("preventedContinuation") is True
+            and isinstance(reason, str) and bool(reason.strip())
+            and (native is None or row.get("sessionId") == native)
+            and bool(cmw.canonical_uuid(row.get("uuid"))))
+
+
 def trust_workspace(config, workspace):
     """Accept the folder-trust dialog in the owner's config before launch."""
     path = Path(config) / ".claude.json"
@@ -1129,10 +1149,32 @@ def trust_workspace(config, workspace):
     os.replace(temp, path)
 
 
-def hooks_settings(state, pool=None):
+HUMAN_WAITING_ROOT = Path.home() / ".local/state/dm-human-waiting"
+
+
+def human_waiting_marker(state, directory=None):
+    """The marker Gateway writes while a paired human original waits for this
+    console; the console is named by its Gateway session (the state name)."""
+    return Path(directory or HUMAN_WAITING_ROOT) / f"{Path(state).name}.json"
+
+
+def human_waiting_pre_hook(state, directory=None):
+    """The guard's PreToolUse hook. Its command starts with a shell test of the
+    marker, so a turn with nobody waiting runs no interpreter at all."""
+    script = str(adapter_link(state) / "human-waiting-hook.py")
+    marker = str(human_waiting_marker(state, directory))
+    run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, "pre", marker, str(state)))
+    command = "/bin/sh -c " + shlex.quote(f"[ -e {shlex.quote(marker)} ] || exit 0; exec {run}")
+    return [{"hooks": [{"type": "command", "command": command}]}]
+
+
+def hooks_settings(state, pool=None, waiting_dir=None):
+    # One Stop hook: the event log plus the human-waiting guard's Stop side.
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
+    stop_hook = hook + [str(human_waiting_marker(state, waiting_dir))]
+    stop = [{"hooks": [{"type": "command", "command": " ".join(shlex.quote(part) for part in stop_hook)}]}]
     # Claude Code hands its status line command the account windows; keep them for /status.
     status = [sys.executable, "-B", str(adapter_link(state) / "console-statusline.py"),
               str(state / "statusline.json")]
@@ -1141,17 +1183,18 @@ def hooks_settings(state, pool=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+    return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
+                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
 
 
-def write_settings(state, plugins=None, pool=None):
+def write_settings(state, plugins=None, pool=None, waiting_dir=None):
     settings = state / "settings.json"
     selected = {"enabledPlugins": plugins} if plugins is not None else {}
-    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool)}))
+    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool, waiting_dir)}))
     settings.chmod(0o600)
     return settings
 
@@ -1161,7 +1204,7 @@ def launch_command(profile, native, resume, state, start, options=None):
     # own settings enable beyond it is switched off, whichever slot serves.
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
-    settings = write_settings(state, plugins, profile.get("accountPoolFile"))
+    settings = write_settings(state, plugins, profile.get("accountPoolFile"), profile.get("humanWaitingDirectory"))
     options = system_prompt_options(start, profile["binary"]) if options is None else list(options)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
@@ -1325,7 +1368,8 @@ def refresh_console_config(console, profile):
     effect when Claude next starts one. A failure here never refuses the turn.
     """
     try:
-        write_settings(console.state, pool=profile.get("accountPoolFile"))
+        write_settings(console.state, pool=profile.get("accountPoolFile"),
+                       waiting_dir=profile.get("humanWaitingDirectory"))
         mcp_config(profile, console.state)
     except (OSError, ValueError) as error:
         print(f"Console MCP config refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)
@@ -2820,6 +2864,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
+    human_marker = console.state / "turn-human"
+    if start.get("humanOriginal") is True and not goal_condition:
+        # The human-waiting guard never refuses every tool of a human-driven turn.
+        human_marker.write_text(start["inputId"])
+    else:
+        human_marker.unlink(missing_ok=True)
     goal_marker = console.state / "turn-goal"
     if goal_condition and not live_replies:
         # Older collectors use the console forwarder while a native goal is open.
@@ -3009,7 +3059,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     continued_goal = {}
                     final_goal_status_id = final_prompt_snapshot_id = None
                     final_summary_id = transcript_finished_at = None
-                if final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
+                if final_answer_id and guard_stop_summary(row, native):
+                    # The guard ended a native goal continuation after this answer:
+                    # the summary closes the turn, whatever rows Claude writes around it.
+                    final_summary_id = row["uuid"]
+                    transcript_finished_at = time.monotonic()
+                elif final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
                     # An ordinary reply while an earlier session goal is active: the
                     # goal's Stop hook continues the work after the reply. The reply
@@ -3153,6 +3208,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             (console.state / "turn-goal").unlink()
         except FileNotFoundError:
             pass
+        (console.state / "turn-human").unlink(missing_ok=True)
         if listener:
             listener.close()
             try:

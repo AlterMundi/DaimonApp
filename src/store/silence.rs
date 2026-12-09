@@ -163,6 +163,19 @@ pub(crate) struct SilentOriginal {
     pub origin_message: Option<i64>,
 }
 
+/// A paired human original waiting for its native session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WaitingOriginal {
+    pub id: String,
+    pub target: SessionKey,
+    /// The Gateway session of the target: the console's topic identifier.
+    pub session: i64,
+    /// UNIX seconds.
+    pub captured_at: i64,
+    /// Already pasted into the running turn, awaiting its native receipt.
+    pub steering: bool,
+}
+
 const CUTOFF_KEY: &str = "silence_supervision:activated_at";
 
 fn incident_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CircuitIncident> {
@@ -443,6 +456,63 @@ impl Store {
             .collect())
     }
 
+    /// Paired human originals still waiting for their native session: not yet
+    /// incorporated and not in a terminal or uncertain phase, captured since
+    /// both `captured_since` and `not_before`. Oldest first, bounded.
+    pub(crate) fn human_waiting(
+        &self,
+        human: i64,
+        captured_since: &str,
+        not_before: &str,
+        limit: usize,
+    ) -> Result<Vec<WaitingOriginal>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT i.id,s.created_at,json_extract(i.doc,'$.target.chat_id'),
+                    json_extract(i.doc,'$.target.thread_id'),s.channel,i.phase,
+                    (SELECT ss.id FROM sessions ss
+                      WHERE ss.chat_id=json_extract(i.doc,'$.target.chat_id')
+                        AND ss.thread_id=COALESCE(json_extract(i.doc,'$.target.thread_id'),0))
+             FROM interaction_sources s JOIN interaction_instructions i ON i.input_id=s.id
+             WHERE s.human_id=?1 AND julianday(s.created_at)>=julianday(?2)
+               AND julianday(s.created_at)>=julianday(?3)
+               AND i.phase IN ('queued','submitting','steering','retained_unsent')
+               AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
+               AND json_type(i.doc,'$.late_context') IS NULL
+             ORDER BY s.created_at,i.rowid LIMIT ?4",
+        )?;
+        let rows = q
+            .query_map(
+                params![human, captured_since, not_before, limit as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| human_channel(&row.4))
+            .filter_map(|(id, captured_at, chat, thread, _, phase, session)| {
+                let at = chrono::DateTime::parse_from_rfc3339(&captured_at).ok()?;
+                Some(WaitingOriginal {
+                    id,
+                    target: SessionKey::new(chat?, thread),
+                    session: session?,
+                    captured_at: at.timestamp(),
+                    steering: phase == "steering",
+                })
+            })
+            .collect())
+    }
+
     /// Durable claim that one original's status is (being) made visible.
     pub(crate) fn original_status_claim(
         &self,
@@ -676,6 +746,123 @@ mod tests {
     }
 
     /// Acceptance (stability plan P0 "Detectar silencio y cortar tormentas"):
+    #[test]
+    fn human_waiting_lists_unincorporated_originals_until_their_turn_settles() -> Result<()> {
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute, SourceInput};
+        use crate::models::TurnRequest;
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let key = SessionKey::new(100, Some(7));
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Game","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        assert!(cfg.supervision.human_waiting && cfg.supervision.human_waiting_dir.is_none());
+        let (_, worker) = cfg.portable_route(key).unwrap();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let session = store.ensure_session(key, 100, &defaults)?;
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+            [json!({"id":123}).to_string()],
+        )?;
+        let cutoff = store.supervision_cutoff()?;
+        let admit = |update: i64| -> Result<crate::interaction::Instruction> {
+            let source = SourceInput {
+                channel: "telegram:123".into(),
+                event_id: update.to_string(),
+                update_id: Some(update),
+                human_id: 100,
+                target_sessions: vec![session.id],
+                origin: ReturnRoute {
+                    chat_id: 100,
+                    thread_id: 7,
+                    message_id: Some(update),
+                },
+                text: format!("Human original {update}"),
+                telegram_files: vec![],
+                telegram_album_members: vec![],
+                tribu_source: None,
+                transcription: None,
+            };
+            let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                [format!("stop_input_epoch:{update}")],
+            )?;
+            conn.execute(
+                "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at) VALUES(?1,?2,'processing',?3,?4)",
+                params![update, raw.to_string(), store.instance_id, now_string()],
+            )?;
+            drop(conn);
+            Ok(store
+                .interaction_admit_portable_topic(
+                    &source,
+                    key,
+                    (ForegroundEngine::Claude, &worker.transport.source, false),
+                    None,
+                )?
+                .0)
+        };
+        let past = "2000-01-01T00:00:00Z";
+        let first = admit(51)?;
+        let second = admit(52)?;
+        let waiting = store.human_waiting(100, &cutoff, past, 16)?;
+        assert_eq!(
+            waiting.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            [first.id.as_str(), second.id.as_str()]
+        );
+        assert!(
+            waiting
+                .iter()
+                .all(|w| w.target == key && w.session == session.id && !w.steering)
+        );
+        // Older than the window: nobody counts as waiting.
+        let future = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        assert!(store.human_waiting(100, &cutoff, &future, 16)?.is_empty());
+        // A refusal before native work keeps the original waiting (retained).
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: first.text.clone(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let (local, _) = store.begin_routed_portable(&first, &request)?.unwrap();
+        store.finish_routed_portable(
+            &first,
+            local,
+            &json!({"phase":"not_submitted","reason":"console_writer_busy"}),
+            None,
+            None,
+        )?;
+        assert_eq!(store.human_waiting(100, &cutoff, past, 16)?.len(), 2);
+        // Marked incorporated by its native session: no longer waiting.
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_input_accepted',1) WHERE id=?1",
+            [&second.id],
+        )?;
+        let left = store.human_waiting(100, &cutoff, past, 16)?;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, first.id);
+        // Delivered in a late packet: it keeps its retained phase but nobody
+        // waits for it any more.
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.late_context',json('{\"state\":\"delivered_as_late_context\"}')) WHERE id=?1",
+            [&first.id],
+        )?;
+        assert!(store.human_waiting(100, &cutoff, past, 16)?.is_empty());
+        Ok(())
+    }
+
     /// 176 failures every two seconds, two human originals and a supervisor
     /// restart. The circuit opens at the third failure, stays open across the
     /// restart, both originals have a status and there is a single incident.

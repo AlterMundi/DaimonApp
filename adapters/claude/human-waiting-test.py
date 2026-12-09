@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Fixture tests of the human-waiting guard and the session's own goal hold.
+
+Run: python3 -B adapters/claude/human-waiting-test.py
+"""
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, HERE / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+hook = load("human_waiting_hook", "human-waiting-hook.py")
+mcp = load("code_mode_mcp", "code-mode-mcp.py")
+forwarder = load("console_forwarder", "console-forwarder.py")
+
+
+def marker(path, *, count=1, age=0, valid=30, human="Ana", now=None, steering=0):
+    now = time.time() if now is None else now
+    path.write_text(json.dumps({"schema": "telecodex.human-waiting/v1", "topic": "444",
+                                "count": count + steering, "oldestCapturedAt": int(now - age),
+                                "queued": count, "queuedOldestCapturedAt": int(now - age) if count else None,
+                                "steering": steering, "steeringOldestCapturedAt": int(now - age) if steering else None,
+                                "observedAt": int(now), "validUntil": int(now + valid), "human": human}))
+
+
+def goal_rows(condition, met=False, sentinel=True, uid=None):
+    return {"type": "attachment", "uuid": uid or str(uuid4()),
+            "attachment": {"type": "goal_status", "condition": condition, "met": met, "sentinel": sentinel}}
+
+
+def run_hook(mode, mark, state, event):
+    out = io.StringIO()
+    hook.main(["hook", mode, str(mark), str(state)], stdin=io.StringIO(json.dumps(event)), stdout=out)
+    return json.loads(out.getvalue()) if out.getvalue() else None
+
+
+class Guard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory(prefix="human-waiting-")
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "444"
+        self.state.mkdir()
+        self.mark = self.root / "444.json"
+        self.transcript = self.root / "native.jsonl"
+        self.transcript.write_text("")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def pre(self, tool, **tool_input):
+        return run_hook("pre", self.mark, self.state, {"tool_name": tool, "tool_input": tool_input})
+
+    def stop(self):
+        # The installed Stop hook is console-hook.py, which runs the guard's Stop side.
+        console_hook = load("console_hook", "console-hook.py")
+        out = io.StringIO()
+        event = {"hook_event_name": "Stop", "transcript_path": str(self.transcript)}
+        console_hook.main(["hook", str(self.state / "events.jsonl"), str(self.mark)],
+                          stdin=io.StringIO(json.dumps(event)), stdout=out)
+        return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def test_nobody_waiting_changes_nothing(self):
+        self.assertIsNone(self.pre("Poll"))
+        self.assertIsNone(self.stop())
+
+    def test_a_young_wait_does_not_refuse(self):
+        marker(self.mark, age=10)
+        self.assertIsNone(self.pre("Poll"))
+
+    def test_after_20_seconds_blocking_tools_are_refused_with_the_human_named(self):
+        marker(self.mark, count=2, age=25)
+        for tool in ("Poll", "REPL", "Bash", "Agent", "Monitor"):
+            reply = self.pre(tool)
+            self.assertEqual(reply["hookSpecificOutput"]["permissionDecision"], "deny", tool)
+        reason = self.pre("Poll")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertTrue(reason.startswith("Ana is waiting (2 msgs, 2"), reason)
+        self.assertIn("reply now, end the turn; continue work in the next turn or in subagents", reason)
+        # Reading files and background launches still work before 60 s.
+        self.assertIsNone(self.pre("Read", file_path="/x"))
+        self.assertIsNone(self.pre("Bash", command="make", run_in_background=True))
+        self.assertIsNone(self.pre("Agent", prompt="x", run_in_background=True))
+        decisions = (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()
+        self.assertTrue(decisions and "Ana" not in decisions[0])
+
+    def test_steering_originals_already_in_the_turn_never_refuse(self):
+        marker(self.mark, count=0, steering=2, age=90)
+        self.assertIsNone(self.pre("Poll"))
+        self.assertIsNone(self.pre("Read", file_path="/x"))
+
+    def test_a_human_driven_turn_keeps_its_ordinary_tools_after_60_seconds(self):
+        marker(self.mark, age=90)
+        (self.state / "turn-human").write_text("x")
+        self.assertIsNone(self.pre("Read", file_path="/x"))
+        self.assertEqual(self.pre("Poll")["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_after_60_seconds_every_main_thread_tool_is_refused_but_subagents_continue(self):
+        marker(self.mark, age=61)
+        for tool in ("Read", "Edit", "Grep", "mcp__gateway__session_goal"):
+            self.assertEqual(self.pre(tool)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(self.pre("Bash", command="x", run_in_background=True)
+                         ["hookSpecificOutput"]["permissionDecision"], "deny")
+        sub = run_hook("pre", self.mark, self.state, {"tool_name": "Bash", "agent_id": "a1", "tool_input": {}})
+        self.assertIsNone(sub)
+
+    def test_a_stale_marker_from_a_stopped_gateway_never_refuses(self):
+        marker(self.mark, age=500, valid=-1)
+        self.assertIsNone(self.pre("Poll"))
+        self.assertIsNone(self.stop())
+
+    def test_stop_without_a_goal_never_changes_the_stop(self):
+        marker(self.mark, age=100)
+        self.assertIsNone(self.stop())
+
+    def test_stop_with_an_active_goal_yields_and_never_continues(self):
+        marker(self.mark, age=3)
+        self.transcript.write_text(json.dumps(goal_rows("ship it")) + "\n")
+        reply = self.stop()
+        self.assertEqual(reply["continue"], False)
+        self.assertNotIn("decision", reply)  # never "block": a block would continue the turn
+        self.assertTrue(reply["stopReason"].startswith(hook.GUARD_PREFIX))
+        # A met goal is no longer active.
+        self.transcript.write_text(json.dumps(goal_rows("ship it")) + "\n"
+                                   + json.dumps(goal_rows("ship it", met=True, sentinel=False)) + "\n")
+        self.assertIsNone(self.stop())
+
+    def test_own_goal_hold_applies_without_anybody_waiting_and_goes_stale_with_a_new_goal(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        size = self.transcript.stat().st_size
+        (self.state / "own-goal.json").write_text(json.dumps({"action": "pause", "condition": "ship it",
+                                                              "goalId": "g1", "offset": size,
+                                                              "operation": "o"}))
+        reply = self.stop()
+        self.assertEqual(reply["continue"], False)
+        self.assertIn("held by the session itself (pause)", reply["stopReason"])
+        # The human types /goal again with the same text: a new goal, the hold no longer applies.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(goal_rows("ship it", uid="g2")) + "\n")
+        self.assertIsNone(self.stop())
+        self.assertFalse((self.state / "own-goal.json").exists())
+
+    def test_the_next_human_prompt_ends_the_hold(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        size = self.transcript.stat().st_size
+        (self.state / "own-goal.json").write_text(json.dumps({"action": "clear", "condition": "ship it",
+                                                              "goalId": "g1", "offset": size,
+                                                              "operation": "o", "via": "gateway"}))
+        self.assertEqual(self.stop()["continue"], False)
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "uuid": "p", "message": {"content": "keep going"}}) + "\n")
+        self.assertIsNone(self.stop())
+
+    def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
+        sys.modules.pop("console_worker", None)
+        try:
+            worker = load("console_worker", "console-worker.py")
+        except Exception as error:  # noqa: BLE001
+            self.skipTest(f"console worker not importable here: {error}")
+        settings = worker.hooks_settings(self.state, None, str(self.root))
+        pre = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        stop = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn(str(self.mark), pre)
+        self.assertIn("console-hook.py", stop)
+        self.assertIn(str(self.mark), stop)
+        event = json.dumps({"tool_name": "Poll", "tool_input": {}})
+        quiet = subprocess.run(pre, shell=True, input=event, capture_output=True, text=True, timeout=10)
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, ""))
+        marker(self.mark, age=30)
+        # The stable adapter link points at this release.
+        refused = subprocess.run(pre, shell=True, input=event, capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        # One Stop hook module: the event log and the guard's Stop side.
+        self.assertEqual(len(settings["hooks"]["Stop"]), 1)
+
+
+class Terminal(unittest.TestCase):
+    def test_a_guard_stop_closes_the_retained_terminal(self):
+        try:
+            worker = load("console_worker_terminal", "console-worker.py")
+        except Exception as error:  # noqa: BLE001
+            self.skipTest(f"console worker not importable here: {error}")
+        with TemporaryDirectory(prefix="claude-guard-terminal-") as root:
+            path = Path(root) / "native.jsonl"
+            native, original, first, answer, feedback, status, summary, paused = [str(uuid4()) for _ in range(8)]
+            rows = [
+                dict(type="user", uuid=first, message={"content": f"[Gateway original {original}]\nWork."}),
+                dict(type="assistant", uuid=answer, parentUuid=first,
+                     message={"content": "Native reply", "stop_reason": "end_turn"}),
+                dict(type="user", uuid=feedback, parentUuid=answer, isMeta=True,
+                     message={"content": "Stop hook feedback: goal not met"}),
+                dict(type="attachment", uuid=status, parentUuid=feedback,
+                     attachment={"type": "goal_status", "met": False, "condition": "c"}),
+                dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=status,
+                     preventedContinuation=True, stopReason="[human-waiting guard] Ana is waiting"),
+                dict(type="system", subtype="informational", uuid=paused, parentUuid=summary,
+                     content="Goal paused"),
+            ]
+            path.write_text("".join(json.dumps(dict(sessionId=native, **row)) + "\n" for row in rows))
+            path.chmod(0o600)
+            result = worker.retained_terminal_receipt(path, native, original)
+            self.assertEqual((result["answerId"], result["terminalId"], result["text"]),
+                             (answer, summary, "Native reply"))
+            self.assertTrue(worker.guard_stop_summary(rows[4] | {"sessionId": native}, native))
+            # Any Gateway Stop hook's continue:false (e.g. the repetition guard) closes the turn.
+            self.assertTrue(worker.guard_stop_summary(dict(rows[4], stopReason="Repetition guard: …")))
+            self.assertFalse(worker.guard_stop_summary(dict(rows[4], preventedContinuation=False)))
+            self.assertFalse(worker.guard_stop_summary({k: v for k, v in rows[4].items() if k != "stopReason"}))
+
+
+class OwnGoal(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory(prefix="own-goal-")
+        self.state = Path(self.tmp.name)
+        self.transcript = self.state / "native.jsonl"
+        self.transcript.write_text(json.dumps(goal_rows("ship it")) + "\n")
+        (self.state / "transcript-path").write_text(str(self.transcript))
+        self.sock = self.state / "controller.sock"  # absent: no Gateway turn
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def call(self, **arguments):
+        result = mcp.call(self.sock, {"name": "session_goal", "arguments": arguments})
+        return json.loads(result["content"][0]["text"])
+
+    def test_without_a_gateway_turn_the_session_pauses_resumes_and_clears_its_own_goal(self):
+        self.assertEqual(self.call(action="status"), {"kind": "own_goal_status", "condition": "ship it",
+                                                      "hold": None})
+        paused = self.call(action="pause")
+        self.assertTrue(paused["applied"])
+        hold = json.loads((self.state / "own-goal.json").read_text())
+        self.assertEqual((hold["action"], hold["condition"], hold["via"]), ("pause", "ship it", "local"))
+        self.assertTrue(hold["goalId"] and hold["offset"] == self.transcript.stat().st_size)
+        self.assertTrue(self.call(action="resume")["applied"])
+        self.assertTrue(self.call(action="clear")["applied"])
+        self.assertEqual(json.loads((self.state / "own-goal.json").read_text())["action"], "clear")
+        self.assertTrue(self.call(action="set", condition="new goal")["applied"])
+
+    def test_nothing_to_pause_is_said_plainly(self):
+        self.transcript.write_text("")
+        self.assertEqual(self.call(action="pause")["reason"], "no_active_native_goal")
+
+    def test_a_gateway_refusal_ends_the_change_without_a_local_fallback(self):
+        import socket
+        import threading
+        self.sock = self.state / "c.sock"
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.sock))
+        server.listen(1)
+
+        def answer():
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(json.dumps({"kind": "goal_rejected", "admitted": False,
+                                               "reason": "Coordinated Stop holds this topic"}).encode() + b"\n")
+
+        worker = threading.Thread(target=answer)
+        worker.start()
+        try:
+            result = mcp.call(self.sock, {"name": "session_goal", "arguments": {"action": "set", "condition": "x"}})
+        finally:
+            worker.join(5)
+            server.close()
+        self.assertIn("Coordinated Stop", json.dumps(result))
+        self.assertFalse((self.state / "own-goal.json").exists())
+
+    def test_another_topic_still_needs_a_gateway_turn(self):
+        with self.assertRaises(mcp.NotSent):
+            mcp.call(self.sock, {"name": "session_goal", "arguments": {"action": "clear", "selector": "t9"}})
+
+
+class FakeConsole:
+    def __init__(self, screen, transcript=None):
+        self.screen_text, self.typed, self.transcript = screen, [], transcript
+
+    def screen(self):
+        return self.screen_text
+
+    def command(self, text):
+        self.typed.append(text)
+
+
+@contextmanager
+def free(_state):
+    yield True
+
+
+@contextmanager
+def busy(_state):
+    yield False
+
+
+def allow(*_):
+    return True, None
+
+
+def fenced(*_):
+    return False, "coordinated_stop"
+
+
+class Forwarder(unittest.TestCase):
+    IDLE = "some output\n────\n❯ \n────\n  ? for shortcuts"
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory(prefix="own-goal-forward-")
+        self.state = Path(self.tmp.name)
+        self.transcript = self.state / "native.jsonl"
+        self.transcript.write_text(json.dumps(goal_rows("ship it", met=True)) + "\n")  # an old sentinel
+        self.sent = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def send(self, gateway, config, chat, thread, source, text, meta=""):
+        self.sent.append((source, text))
+        return True, {}  # #1421's post() answers a tuple
+
+    def hold(self, **fields):
+        (self.state / "own-goal.json").write_text(json.dumps({"operation": "op1", "via": "local", **fields}))
+
+    def held(self):
+        return json.loads((self.state / "own-goal.json").read_text())
+
+    def step(self, console=None, lock=free, allowed=allow):
+        forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=self.send,
+                                console=console, lock=lock, allowed=allowed)
+
+    def append(self, row):
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    def test_clear_is_typed_when_idle_confirmed_only_by_a_later_sentinel_and_announced(self):
+        self.hold(action="clear", condition="ship it")
+        console = FakeConsole("working… (esc to interrupt)")
+        self.step(console=console)
+        self.assertEqual(console.typed, [])  # busy: nothing typed
+        console.screen_text = self.IDLE
+        self.step(console=console, lock=busy)
+        self.assertEqual(console.typed, [])  # a Gateway turn holds the writer lease
+        self.step(console=console)
+        self.assertEqual(console.typed, ["/goal clear"])
+        # The old met sentinel before the keystroke does not confirm it.
+        self.step(console=console)
+        self.assertTrue((self.state / "own-goal.json").exists())
+        self.append(goal_rows("ship it", met=True))
+        self.step(console=console)
+        self.assertFalse((self.state / "own-goal.json").exists())
+        self.assertEqual([text for _, text in self.sent], ["Cleared its own goal."])
+
+    def test_typing_stops_after_three_unconfirmed_attempts(self):
+        self.hold(action="set", newCondition="new goal")
+        console = FakeConsole(self.IDLE)
+        for _ in range(6):
+            self.step(console=console)
+            hold = self.held()
+            if hold.get("typedAt"):
+                hold["typedAt"] -= forwarder.GOAL_TYPE_RETRY_SECONDS
+                (self.state / "own-goal.json").write_text(json.dumps(hold))
+        self.assertEqual(console.typed, ["/goal new goal"] * 3)
+        self.assertEqual(self.sent[-1][1], forwarder.announce_text({}, "unconfirmed"))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_coordinated_stop_refuses_local_typing(self):
+        self.hold(action="set", newCondition="start new work")
+        console = FakeConsole(self.IDLE)
+        self.step(console=console, allowed=fenced)
+        self.assertEqual(console.typed, [])
+        self.assertFalse((self.state / "own-goal.json").exists())
+        self.assertIn("Coordinated Stop", self.sent[-1][1])
+        # A clear keeps holding continuations but is not typed.
+        self.hold(action="clear", operation="op2")
+        self.step(console=console, allowed=fenced)
+        self.assertEqual(console.typed, [])
+        self.assertTrue(self.held()["refused"])
+
+    def test_a_newer_human_goal_or_prompt_drops_the_hold_before_typing(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        size = self.transcript.stat().st_size
+        console = FakeConsole(self.IDLE)
+        # The human set a newer goal after the session's hold: never cleared by it.
+        self.hold(action="clear", condition="ship it", goalId="g1", offset=size)
+        self.append(goal_rows("human goal", uid="g2"))
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+        self.assertFalse((self.state / "own-goal.json").exists())
+        # Same goal, but the human typed a message since: dropped as well.
+        size = self.transcript.stat().st_size
+        self.hold(action="set", newCondition="x", goalId="g2", offset=size, operation="op3")
+        self.append({"type": "user", "uuid": "p", "message": {"content": "wait, do this instead"}})
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+        self.assertFalse((self.state / "own-goal.json").exists())
+        # Unchanged goal and no prompt: typed.
+        size = self.transcript.stat().st_size
+        self.hold(action="clear", goalId="g2", offset=size, operation="op4")
+        self.step(console=console)
+        self.assertEqual(console.typed, ["/goal clear"])
+
+    def test_the_console_is_checked_again_under_the_lease(self):
+        self.hold(action="clear")
+        console = FakeConsole(self.IDLE)
+
+        @contextmanager
+        def taken_meanwhile(_state):
+            (self.state / "turn-active").write_text("x")
+            yield True
+
+        self.step(console=console, lock=taken_meanwhile)
+        self.assertEqual(console.typed, [])
+
+    def test_a_draft_in_the_composer_is_never_overwritten(self):
+        self.hold(action="set", newCondition="new goal")
+        console = FakeConsole("────\n❯ half typed by a human\n────")
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+
+    def test_nothing_is_typed_while_a_gateway_turn_is_active(self):
+        self.hold(action="clear", condition="c")
+        (self.state / "turn-active").write_text("x")
+        console = FakeConsole(self.IDLE)
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+
+    def test_a_change_gateway_took_is_neither_typed_nor_announced_here(self):
+        self.hold(action="clear", condition="c", via="gateway")
+        console = FakeConsole(self.IDLE)
+        self.step(console=console)
+        self.assertEqual((console.typed, self.sent), ([], []))
+
+    def test_a_newer_hold_is_never_overwritten_or_removed(self):
+        self.hold(action="pause", condition="c")
+
+        def send(*args, **kwargs):
+            # The session writes a resume while the announcement is in flight.
+            (self.state / "own-goal.json").write_text(json.dumps({"operation": "op2", "action": "resume",
+                                                                  "via": "local"}))
+            return True, {}
+
+        forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=send,
+                                console=FakeConsole(self.IDLE), lock=free, allowed=allow)
+        self.assertEqual(self.held()["operation"], "op2")
+
+    def test_pause_is_announced_and_resume_removes_the_hold(self):
+        self.hold(action="pause", condition="c")
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertEqual(self.sent[-1][1], "Paused its own goal; continuations are held.")
+        self.hold(action="resume", condition="c", operation="op2")
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertFalse((self.state / "own-goal.json").exists())
+
+    def test_a_failed_announcement_is_retried(self):
+        self.hold(action="pause", condition="c")
+        forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg",
+                                send=lambda *a, **k: (False, {}), console=FakeConsole(self.IDLE),
+                                lock=free, allowed=allow)
+        self.assertFalse(self.held().get("announced"))
+
+    def test_a_guard_stop_outside_a_turn_is_posted_once(self):
+        row = {"type": "system", "subtype": "stop_hook_summary", "uuid": str(uuid4()),
+               "preventedContinuation": True, "stopReason": "[human-waiting guard] Ana is waiting (1 msg, 30s)"}
+        self.assertTrue(forwarder.guard_notice(row).startswith("Goal continuation held. Ana is waiting"))
+        self.assertIsNone(forwarder.guard_notice(dict(row, stopReason="other")))
+
+
+if __name__ == "__main__":
+    unittest.main()

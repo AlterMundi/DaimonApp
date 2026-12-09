@@ -99,6 +99,13 @@ pub struct SupervisionConfig {
     /// Owner-only text-free projection read by an independent observer.
     #[serde(default)]
     pub projection: Option<std::path::PathBuf>,
+    /// Directory of per-topic human-waiting markers read by the console hooks
+    /// (see docs/human-waiting.md). Default ~/.local/state/dm-human-waiting.
+    #[serde(default)]
+    pub human_waiting_dir: Option<std::path::PathBuf>,
+    /// Write the human-waiting markers (default true).
+    #[serde(default = "original_delivery_enabled")]
+    pub human_waiting: bool,
 }
 
 fn supervision_interval() -> u64 {
@@ -125,6 +132,8 @@ impl Default for SupervisionConfig {
             failure_threshold: supervision_threshold(),
             failure_window_seconds: supervision_window(),
             projection: None,
+            human_waiting_dir: None,
+            human_waiting: original_delivery_enabled(),
         }
     }
 }
