@@ -343,6 +343,11 @@ class SeatProxyTest(unittest.TestCase):
             for server in servers:
                 server.shutdown()
                 server.server_close()
+        config["bodies"] = {"a": {"socket": str(remote), "peerUid": os.getuid() + 1, "dailyRequests": 5},
+                            "b": {"socket": str(remote) + "2", "peerUid": os.getuid() + 1, "dailyRequests": 5}}
+        path.write_text(json.dumps(config))
+        with self.assertRaises(ValueError):
+            proxy.load_config(str(path))
         for bad in (os.getuid(), 0, "1000"):
             config["bodies"] = {"x": {"socket": str(remote), "peerUid": bad, "dailyRequests": 5}}
             path.write_text(json.dumps(config))

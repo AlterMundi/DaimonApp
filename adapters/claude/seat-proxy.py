@@ -43,6 +43,7 @@ serves only U: the OS account is the body's identity. The socket's directory
 is created 0711 and owned by the proxy's user, so no other user can take its
 place. Required sshd block for that account (never the pool owner's):
   Match User seat-<body>
+      ChrootDirectory /srv/seat-chroot/<body>
       AllowStreamLocalForwarding local
       AllowTcpForwarding no
       PermitOpen none
@@ -51,7 +52,11 @@ place. Required sshd block for that account (never the pool owner's):
       AllowAgentForwarding no
       PermitListen none
       ForceCommand /bin/false
-Body side: ssh -N -L /run/seat-proxy/claude.sock:<socket> seat-<body>@<pool host>.
+The chroot (root-owned, not writable by the account) holds only the proxy
+socket's directory, bind-mounted read-only, so stream-local forwarding can
+reach no other socket on the host (X displays, D-Bus, journal, ssh). The
+account has no supplementary groups and a nologin shell.
+Body side: ssh -N -L /run/seat-proxy/claude.sock:<socket path inside the chroot> seat-<body>@<pool host>.
 
 `bridge` runs inside a VM guest: Claude Code there uses
 ANTHROPIC_UNIX_SOCKET=UNIX_SOCKET, and each connection is relayed to the host.
@@ -127,7 +132,7 @@ def load_config(path):
     per_slot = config.get("perSlot", 4)
     if type(per_slot) is not int or not 1 <= per_slot <= 32:
         raise ValueError("invalid seat proxy configuration")
-    listeners = set()
+    listeners, peers = set(), set()
     for name, body in bodies.items():
         if (not NAME.fullmatch(name) or not isinstance(body, dict)
                 or set(body) not in ({"socket", "dailyRequests"}, {"socket", "dailyRequests", "peerUid"},
@@ -145,9 +150,11 @@ def load_config(path):
                      and type(vsock["cid"]) is int and 3 <= vsock["cid"] < 2 ** 32 - 1
                      and type(vsock["port"]) is int and 1024 <= vsock["port"] < 2 ** 32 - 1)
             listener = ("vsock", vsock.get("port")) if valid else None
-        if not valid or listener in listeners:
+        if not valid or listener in listeners or body.get("peerUid") in peers:
             raise ValueError("invalid seat proxy body")
         listeners.add(listener)
+        if "peerUid" in body:
+            peers.add(body["peerUid"])
     return config
 
 
@@ -444,6 +451,9 @@ def serve(config_path, ready=None):
         path = Path(body["socket"])
         peer = body.get("peerUid")
         path.parent.mkdir(mode=0o711 if peer else 0o700, parents=True, exist_ok=True)
+        info = path.parent.stat()
+        if info.st_uid != os.getuid() or (not peer and info.st_mode & 0o077):
+            raise ValueError("seat proxy socket directory must be the proxy user's and private")
         if path.is_socket():
             path.unlink()
         previous = os.umask(0o177)
