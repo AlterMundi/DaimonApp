@@ -120,9 +120,39 @@ a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`
 - The mandatory echo of a completed Claude exchange is one pair: the
   attributed input (`You · app`, `Your voice transcript` or `Gateway · <duty>`),
   then the reply. It is published once per source when the turn settles.
-- Telegram `/goal` in a Claude-served general refuses the Codex goal RPC; use
-  the controller's `goal` operation. A Codex general is never served by
-  Claude because Codex is out of quota ([provider-quota.md](provider-quota.md)).
+- Telegram `/goal` in a Claude-served general is Claude's native goal
+  command on the general's Claude route: `/goal`, `/goal <condition>` and
+  `/goal clear` are originals of the paired human, keyed by the Telegram
+  update (a repeated update is never a second turn), and the human is
+  recorded as the goal's author. `/goal pause` and `/goal resume` get a
+  plain notice and change nothing: the general's route does not carry the
+  Gateway-held pause yet. A Codex general keeps the Codex goal RPC; it is
+  never served by Claude because Codex is out of quota
+  ([provider-quota.md](provider-quota.md)).
+- `session_goal` from any of the general's own Claude turns (human
+  originals, goal rounds, heartbeat, returns, Tribu and quota deliveries)
+  sets, clears or reads the general's goal: a daimon controls its own goals
+  freely. Each call becomes one attributed delivery of kind `goal`
+  (`general_deliveries`) carrying the native `/goal` command to the general's
+  native session at its next turn boundary, never as a human original. The
+  same `request_id` under the same anchor is the same delivery. `complete`
+  clears; `pause` and `resume` are not available yet. The controller's
+  `goal` operation with selector `general` takes the same path.
+- Repetition, not capability, is guarded (`general::goal_rearm_guard`):
+  re-setting the goal already active (case and spacing aside) returns its
+  receipt with `deduplicated: true` and queues nothing; more than five goal
+  sets of the general within ten minutes are refused with a structured
+  `goal_rejected` receipt (`guard: repetition`, `rule: velocity`) and one
+  visible notice per window. This is the hook point for the topic repetition
+  breaker; it adds no breaker of its own.
+- A goal delivery queued by a previous Gateway process and never sent is
+  requeued once at startup; one that may have been sent is never replayed.
+- A goal round (a native `/goal <condition>` turn of the Claude-served
+  general) never starves its duties: at each turn boundary, a heartbeat batch,
+  routed or workflow return, Tribu original or quota continuation waiting
+  behind goal rounds is served first, and the heartbeat queues its batch
+  behind a running goal round instead of waiting for an idle general. Nothing
+  is dropped or replayed; a Codex general's order is unchanged.
 - Controller calls from the general's own Claude turns (human originals,
   deliveries, quota continuations) coordinate as the Codex general does:
   `coordination_inputs` lists the instructions accepted in that turn,
@@ -193,9 +223,9 @@ native session. Telegram cannot issue it.
 
 ## Remaining gaps
 
-Telegram `/goal` forwarding. Voice, files and steering are fixture-qualified;
-their live receipt in the served general (a steer into a running console turn
-included) is not yet observed.
+Pause and resume of the general's Claude goal from Gateway. Voice, files and
+steering are fixture-qualified; their live receipt in the served general (a
+steer into a running console turn included) is not yet observed.
 
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

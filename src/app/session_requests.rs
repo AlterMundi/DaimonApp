@@ -427,12 +427,17 @@ pub(super) fn tool_call(
                     return Ok(json!({"kind":"goal_rejected","admitted":false,
                         "reason":"parent_instruction must be an input of this turn; read inputs."}));
                 }
-                // The Claude-served general is not a routed topic and receives no
-                // attributed instruction: refuse its own goal instead of driving
-                // the Codex goal control of a session Codex does not serve.
+                // The Claude-served general is not a routed topic: its goal is
+                // one attributed goal delivery of its native session, as
+                // session_goal plans it (never the Codex goal control).
                 if super::general::claude(&app.shared,target).is_some() {
-                    return Ok(json!({"kind":"goal_rejected","admitted":false,
-                        "reason":"The Claude-served general conversation has no Gateway-controlled native goal yet. Nothing was sent; goal_inspect reads its state."}));
+                    let mut planned=json!({"action":goal.action,"request_id":goal.request_id,"selector":"general"});
+                    if let Some(condition)=condition { planned["condition"]=json!(condition); }
+                    return match super::session_goal::plan(&app,&cfg,key,human,&request.native_turn,Some(goal.parent_instruction.clone()),planned).await? {
+                        super::session_goal::Plan::Done(value) => Ok(value),
+                        super::session_goal::Plan::Claude(..) => Ok(json!({"kind":"goal_rejected","admitted":false,
+                            "reason":"The general conversation's goal is not served by Claude now; nothing was sent."})),
+                    };
                 }
                 let engine=super::routing::portable_topic(&app.shared, target).map(|(engine,_)| engine);
                 // A Claude goal planned by session_goal reaches only a Claude target.

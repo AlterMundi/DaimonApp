@@ -382,7 +382,11 @@ pub(super) async fn tick(app: &App) -> Result<()> {
         .map(|(selection, _)| selection.clone());
     let current = app.shared.store.get_session(cfg.entry())?;
     let mut continuing_goal = None;
-    let allow_attention = if let Some(session) = current.filter(|s| !s.busy) {
+    let allow_attention = if super::general::goal_round_running(&app.shared, cfg.entry()) {
+        // A goal round of the Claude-served general runs long: its batch
+        // queues behind the round and is served before the next one.
+        true
+    } else if let Some(session) = current.filter(|s| !s.busy) {
         let readiness = super::general::idle_readiness(app, &session).await;
         if matches!(readiness, Ok("native_busy"))
             && super::general::claude(&app.shared, session.key).is_none()

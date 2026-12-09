@@ -160,6 +160,17 @@ fn record_session(shared: &AppShared, note: &Note) -> Value {
     value
 }
 
+/// The last attributed change of this topic's goal, if retained.
+pub(super) fn last_change(shared: &AppShared, target: SessionKey) -> Option<Value> {
+    serde_json::from_str(
+        &shared
+            .store
+            .bot_state_value(&attribution_key(target))
+            .ok()??,
+    )
+    .ok()
+}
+
 /// The /status line for the last attributed goal change, if any.
 pub(super) fn status_line(shared: &AppShared, target: SessionKey) -> Option<String> {
     let value: Value = serde_json::from_str(
@@ -401,6 +412,95 @@ pub(super) async fn plan(
                 .await?,
             "codex",
         ),
+        // The Claude-served general takes the command as one attributed
+        // delivery of its own native session. A call from the general's own
+        // turn (a human original, a delivery or a quota continuation: never a
+        // routed instruction) is anchored to that turn's exact controller
+        // execution, already verified by the caller; any other caller needs
+        // its current parent instruction.
+        Some(crate::interaction::ForegroundEngine::Claude) if target == cfg.entry() => {
+            // A daimon sets, clears and reads its own goal from any turn of
+            // the general (human originals, goal rounds and duty deliveries
+            // alike). Only repetition is guarded, below.
+            let anchor = match parent {
+                Some(parent) => parent,
+                None if key == cfg.entry() => native_turn.to_owned(),
+                None => {
+                    return Ok(Plan::Done(rejected(
+                        "This turn has no current Gateway instruction to carry the goal command.",
+                    )));
+                }
+            };
+            let command = match (action.as_str(), condition.as_deref()) {
+                ("set", Some(c)) => format!("/goal {c}"),
+                ("status", None) => "/goal".to_owned(),
+                // Claude has no native completion: a met goal is cleared.
+                ("clear" | "complete", None) => "/goal clear".to_owned(),
+                _ => {
+                    return Ok(Plan::Done(rejected(
+                        "Pause and resume aren't available for the general conversation's Claude goal yet; clear it, or set it again with its condition.",
+                    )));
+                }
+            };
+            if action == "set" && !super::general::goal_set(&command) {
+                return Ok(Plan::Done(rejected(
+                    "That condition reads as a goal control; state the goal condition itself.",
+                )));
+            }
+            let request_id = args.request_id.clone().unwrap_or_else(|| {
+                let seed = format!(
+                    "{native_turn}|{}|{}|{action}|{}",
+                    target.chat_id,
+                    target.thread_id,
+                    condition.as_deref().unwrap_or_default()
+                );
+                format!(
+                    "goal-{}",
+                    Uuid::new_v5(&Uuid::NAMESPACE_OID, seed.as_bytes()).simple()
+                )
+            });
+            if request_id.is_empty()
+                || request_id.len() > 128
+                || !request_id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            {
+                return Ok(Plan::Done(rejected(
+                    "request_id must be 1-128 letters, digits, _ or -.",
+                )));
+            }
+            // The same request of the same anchor is the same delivery.
+            let source = format!("{anchor}:{request_id}");
+            // A re-arm of the goal already active is a no-op, and a run of
+            // re-arms trips the repetition guard: never a second round.
+            if action == "set"
+                && app
+                    .shared
+                    .store
+                    .general_delivery(&crate::store::general_delivery_id(
+                        crate::store::GOAL_KIND,
+                        &source,
+                        1,
+                    ))?
+                    .is_none()
+                && let Some(mut guarded) =
+                    super::general::goal_rearm_guard(app, human, target, &command).await?
+            {
+                guarded["target_label"] = json!(label);
+                guarded["request_id"] = json!(request_id);
+                return Ok(Plan::Done(guarded));
+            }
+            let (record, fresh) =
+                super::general::deliver_goal(app, human, target, &source, &command).await?;
+            let value = json!({"kind":"goal","harness":"claude","target":target,
+                "target_label":label,"action":action,"request_id":request_id,
+                "admitted":true,"new_admission":fresh,"delivery":record.id,"phase":record.phase,
+                "note":"Claude receives the native /goal command at the general conversation's next turn boundary."});
+            if !fresh {
+                return Ok(Plan::Done(value));
+            }
+            (value, "claude")
+        }
         Some(crate::interaction::ForegroundEngine::Claude) => {
             let Some(parent) = parent else {
                 return Ok(Plan::Done(rejected(

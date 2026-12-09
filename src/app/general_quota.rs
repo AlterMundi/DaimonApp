@@ -185,6 +185,7 @@ async fn continue_on_codex(
             tribu_admission: None,
             general_tribu: None,
             general_quota: None,
+            general_goal: None,
             goal: None,
             nexus: None,
             merge: None,

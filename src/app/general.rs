@@ -38,6 +38,296 @@ pub(super) async fn idle_readiness(
     app.shared.codex.bounded_idle_readiness(session).await
 }
 
+/// A goal set command of a Claude-served general: the start of a native goal
+/// loop, which keeps the general's native session busy until it ends. Status,
+/// clear, pause and resume are short controls, not rounds.
+pub(super) fn goal_set(text: &str) -> bool {
+    crate::interaction::native_claude_goal(text)
+        && !crate::interaction::native_claude_goal_control(text)
+        && crate::interaction::ClaudeGoalClear::from_command(text).is_none()
+        && !crate::interaction::claude_goal_resume(text)
+}
+
+/// The general's Claude route takes this conversation input as a native goal
+/// command (as run_portable_turn decides): a paired text original, never a
+/// transcript or an original with files.
+fn native_goal_original(input: &crate::store::ConversationInput) -> bool {
+    input.paired_actor && input.voice.is_none() && input.files.is_empty() && goal_set(&input.text)
+}
+
+/// Whether a queued turn is a goal round of the Claude-served general: a
+/// human or session native goal set command. A goal round yields to every
+/// integrator duty waiting behind it, so heartbeat and returns are served
+/// between rounds instead of starving behind a long native goal.
+pub(super) fn goal_round(shared: &AppShared, turn: &QueuedTurn) -> bool {
+    let key = turn.request.session_key;
+    if claude(shared, key).is_none() {
+        return false;
+    }
+    if let Some(id) = turn.general_goal.as_deref() {
+        return shared
+            .store
+            .general_delivery(id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| goal_set(&record.body));
+    }
+    turn.conversation_input.as_deref().is_some_and(|id| {
+        shared
+            .store
+            .conversation_input_read(turn.request.from_user_id, key, id)
+            .is_ok_and(|input| input.portable.is_some() && native_goal_original(&input))
+    })
+}
+
+/// An integrator duty queued for the general: a reserved return (heartbeat,
+/// workflow, routed, Live), a Tribu original or a quota continuation.
+pub(super) fn duty(turn: &QueuedTurn) -> bool {
+    turn.workflow_return.is_some() || turn.general_tribu.is_some() || turn.general_quota.is_some()
+}
+
+/// Whether the Claude-served general is running a goal round now.
+pub(super) fn goal_round_running(shared: &AppShared, key: SessionKey) -> bool {
+    let Some(cfg) = shared.config.interaction.as_ref() else {
+        return false;
+    };
+    if claude(shared, key).is_none() {
+        return false;
+    }
+    match shared.store.general_running_source(key, cfg.human_id) {
+        Ok(Some(crate::store::GeneralRunningSource::Input(id))) => shared
+            .store
+            .conversation_input_read(cfg.human_id, key, &id)
+            .is_ok_and(|input| native_goal_original(&input)),
+        Ok(Some(crate::store::GeneralRunningSource::Delivery { kind, body })) => {
+            kind == crate::store::GOAL_KIND && goal_set(&body)
+        }
+        _ => false,
+    }
+}
+
+/// A paired human's Telegram `/goal` in a Claude-served general.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TelegramGoal {
+    /// The exact native Claude goal command, taken as an ordinary original of
+    /// the general's Claude route (set, status or clear).
+    Forward(String),
+    /// A form the general's Claude route cannot carry yet (pause, resume or an
+    /// over-long condition). Nothing is submitted.
+    Unsupported,
+}
+
+/// Classify a Telegram `/goal` command for a Claude-served general, as a
+/// routed Claude topic does: the native command reaches Claude unchanged.
+/// `None` leaves the text to the existing handlers: a Codex general keeps
+/// the Codex goal RPC.
+pub(super) fn telegram_goal(
+    shared: &AppShared,
+    key: SessionKey,
+    text: &str,
+) -> Option<TelegramGoal> {
+    claude(shared, key)?;
+    let (command, args) =
+        crate::telegram::normalize_command(text, shared.bot_username().as_deref())?;
+    if command != "/goal" {
+        return None;
+    }
+    let native = if args.is_empty() {
+        "/goal".to_owned()
+    } else {
+        format!("/goal {args}")
+    };
+    // Routed topics turn pause and resume into Gateway-held receipts around a
+    // live clear; the general's route does not carry them, and Claude would
+    // read either word as a new goal condition.
+    let held = crate::interaction::ClaudeGoalClear::from_command(&native)
+        == Some(crate::interaction::ClaudeGoalClear::Pause)
+        || crate::interaction::claude_goal_resume(&native);
+    Some(
+        if held || !crate::interaction::native_claude_goal(&native) {
+            TelegramGoal::Unsupported
+        } else {
+            TelegramGoal::Forward(native)
+        },
+    )
+}
+
+/// Take a paired human's direct Telegram text in a Claude-served general:
+/// ordinary text and `/goal` go to its Claude route, once per update.
+/// `false` leaves the message to the existing handlers.
+pub(super) async fn take_telegram(
+    app: &App,
+    message: &crate::telegram::Message,
+    human: i64,
+    key: SessionKey,
+    update: i64,
+    text: &str,
+) -> Result<bool> {
+    match telegram_goal(&app.shared, key, text) {
+        Some(TelegramGoal::Forward(goal)) => {
+            // The human's own /goal overrides any goal a session set.
+            if let Some(argument) = goal.strip_prefix("/goal ") {
+                super::session_goal::record_human(
+                    &app.shared,
+                    key,
+                    super::session_goal::human_action(argument),
+                );
+            }
+            super::conversation_inputs::submit_general_telegram(app, human, update, &goal).await?;
+        }
+        Some(TelegramGoal::Unsupported) => {
+            app.send_plain_status(
+                message.chat.id,
+                message.message_thread_id,
+                TELEGRAM_GOAL_UNSUPPORTED,
+            )
+            .await?;
+        }
+        None if !text.trim_start().starts_with('/') => {
+            super::conversation_inputs::submit_general_telegram(app, human, update, text).await?;
+        }
+        None => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub(super) const TELEGRAM_GOAL_UNSUPPORTED: &str = "Pause and resume aren't available in this conversation yet, and a goal condition is limited to 4000 characters. Use /goal to see the goal, /goal <condition> to set it, or /goal clear to end it.";
+
+/// Goal sets of the general per window before the repetition guard refuses a
+/// further re-arm (the repetition guard's velocity defaults).
+pub(super) const GOAL_SET_VELOCITY: i64 = 5;
+pub(super) const GOAL_SET_WINDOW_SECONDS: i64 = 600;
+
+/// A goal condition compared for re-arms: case and whitespace ignored.
+pub(super) fn goal_condition_key(command: &str) -> String {
+    command
+        .strip_prefix("/goal")
+        .unwrap_or(command)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The repetition guard of a session's goal set on the Claude-served
+/// general, never a permission gate. `Some` answers the call without a new
+/// round:
+/// - dedupe: the same condition is the goal already active (the last goal
+///   change was this session's set of it, or the running goal round carries
+///   it) and returns that receipt;
+/// - velocity: more than GOAL_SET_VELOCITY session sets in the window trip
+///   the guard with a structured receipt and one visible notice per window.
+///
+/// This is the hook point the topic repetition breaker (open PR #1421) can
+/// feed and consult; it adds no breaker of its own.
+pub(super) async fn goal_rearm_guard(
+    app: &App,
+    human: i64,
+    entry: SessionKey,
+    command: &str,
+) -> Result<Option<serde_json::Value>> {
+    let store = &app.shared.store;
+    let wanted = goal_condition_key(command);
+    if let Ok(Some(crate::store::GeneralRunningSource::Input(id))) =
+        store.general_running_source(entry, human)
+        && let Ok(input) = store.conversation_input_read(human, entry, &id)
+        && native_goal_original(&input)
+        && goal_condition_key(&input.text) == wanted
+    {
+        return Ok(Some(
+            serde_json::json!({"kind":"goal","harness":"claude","target":entry,
+            "action":"set","admitted":true,"new_admission":false,"deduplicated":true,
+            "active_round":id,"note":"This goal is already the running goal round; nothing was queued."}),
+        ));
+    }
+    let last_session_set = super::session_goal::last_change(&app.shared, entry)
+        .is_some_and(|value| value["by"] == "session" && value["action"] == "set");
+    if last_session_set
+        && let Some(record) = store.general_goal_latest(human, entry)?
+        && goal_set(&record.body)
+        && goal_condition_key(&record.body) == wanted
+    {
+        return Ok(Some(
+            serde_json::json!({"kind":"goal","harness":"claude","target":entry,
+            "action":"set","admitted":true,"new_admission":false,"deduplicated":true,
+            "delivery":record.id,"phase":record.phase,
+            "note":"This goal is already set; nothing was queued."}),
+        ));
+    }
+    let since =
+        (chrono::Utc::now() - chrono::Duration::seconds(GOAL_SET_WINDOW_SECONDS)).to_rfc3339();
+    let recent = store.general_goal_sets_since(human, entry, &since)?;
+    if recent < GOAL_SET_VELOCITY {
+        return Ok(None);
+    }
+    let notice_key = format!("goal_rearm_guard:{}:{}", entry.chat_id, entry.thread_id);
+    let noticed = store
+        .bot_state_value(&notice_key)?
+        .is_some_and(|at| at.as_str() >= since.as_str());
+    if !noticed {
+        store.save_bot_state(&notice_key, &chrono::Utc::now().to_rfc3339())?;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.send_plain_status(
+                entry.chat_id,
+                Some(entry.thread_id),
+                "I held back a goal re-arm: the goal was set again too many times in a few minutes with no change. Your messages get through as usual.",
+            ),
+        )
+        .await;
+    }
+    Ok(Some(
+        serde_json::json!({"kind":"goal_rejected","admitted":false,"harness":"claude",
+        "target":entry,"action":"set","guard":"repetition","rule":"velocity",
+        "recent_sets":recent,"limit":GOAL_SET_VELOCITY,"window_seconds":GOAL_SET_WINDOW_SECONDS,
+        "reason":"The goal was re-armed too many times in this window; nothing was queued. Clear it, or set it again later."}),
+    ))
+}
+
+/// A native goal command of a Claude-served general from one of its own
+/// sessions (session_goal): one attributed delivery of the general's native
+/// session, keyed by its anchored request (the same request is the same
+/// delivery, never a second turn). It runs at the general's next turn
+/// boundary as Claude's native goal command, attributed to the session.
+pub(super) async fn deliver_goal(
+    app: &App,
+    human: i64,
+    entry: SessionKey,
+    source: &str,
+    command: &str,
+) -> Result<(crate::store::GeneralDeliveryRecord, bool)> {
+    anyhow::ensure!(
+        claude(&app.shared, entry).is_some() && crate::interaction::native_claude_goal(command),
+        "The general conversation's goal is not served by Claude"
+    );
+    let store = &app.shared.store;
+    let (record, fresh) = store.general_delivery_capture(
+        human,
+        entry,
+        crate::store::GOAL_KIND,
+        source,
+        1,
+        crate::execution::Harness::Claude,
+        command,
+    )?;
+    if fresh {
+        let epoch = store.stop_admission_epoch(entry)?;
+        enqueue(
+            app,
+            &record,
+            entry,
+            human,
+            None,
+            None,
+            None,
+            Some(record.id.clone()),
+            epoch,
+        )
+        .await?;
+    }
+    Ok((record, fresh))
+}
+
 /// Owner diagnostics: the selected harness and the general's retained
 /// Claude deliveries (receipts only, no content).
 pub(super) fn owner_status(app: &App, human: i64) -> Result<serde_json::Value> {
@@ -169,12 +459,15 @@ pub(super) async fn deliver_claude(
     let store = &app.shared.store;
     if selected.attention_generation.is_some() {
         // Heartbeat attention waits for an idle general; it never queues
-        // behind or interrupts the human's work.
+        // behind or interrupts the human's work. A goal round is long native
+        // work, so the heartbeat queues behind it and is served before the
+        // next round (see goal_round).
         let session = store
             .get_session(selected.entry)?
             .context("General conversation session missing")?;
         anyhow::ensure!(
-            idle_readiness(app, &session).await? == "idle",
+            idle_readiness(app, &session).await? == "idle"
+                || goal_round_running(&app.shared, selected.entry),
             "Heartbeat waits for an idle general conversation"
         );
     }
@@ -200,6 +493,7 @@ pub(super) async fn deliver_claude(
         None,
         Some(selected.id),
         None,
+        None,
         selected.epoch,
     )
     .await
@@ -216,6 +510,7 @@ async fn enqueue(
     general_tribu: Option<String>,
     workflow_return: Option<String>,
     general_quota: Option<i64>,
+    general_goal: Option<String>,
     epoch: String,
 ) -> Result<()> {
     let store = &app.shared.store;
@@ -249,6 +544,7 @@ async fn enqueue(
             tribu_admission: None,
             general_tribu,
             general_quota,
+            general_goal,
             goal: None,
             nexus: None,
             merge: None,
@@ -290,6 +586,7 @@ pub(super) async fn deliver_tribu(
         Some(input.id.clone()),
         None,
         None,
+        None,
         epoch,
     )
     .await
@@ -319,12 +616,36 @@ pub(super) async fn recover_tribu(app: &App) -> Result<()> {
             Some(record.source.clone()),
             None,
             None,
+            None,
             epoch,
         )
         .await
         .is_err()
         {
             tracing::warn!("A known-unsent Tribu delivery remains pending");
+        }
+    }
+    // A session's goal command lost before it ran is requeued once.
+    for id in store.general_goal_recoverable(cfg.human_id, cfg.entry())? {
+        let Some(record) = store.general_delivery(&id)? else {
+            continue;
+        };
+        let epoch = store.stop_admission_epoch(cfg.entry())?;
+        if enqueue(
+            app,
+            &record,
+            cfg.entry(),
+            cfg.human_id,
+            None,
+            None,
+            None,
+            Some(record.id.clone()),
+            epoch,
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("A known-unsent goal delivery remains pending");
         }
     }
     Ok(())
@@ -363,6 +684,7 @@ pub(super) async fn deliver_quota(
         None,
         None,
         Some(refusal.local_turn),
+        None,
         epoch,
     )
     .await

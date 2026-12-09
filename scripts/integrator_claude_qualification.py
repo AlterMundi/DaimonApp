@@ -101,11 +101,30 @@ GATEWAY_DUTIES = {
         'tests': ['claude_integrating_execution_reaches_every_controller_operation'],
         'paths': ['src/app/dialogue.rs portable_operation / entry_bound']},
     'goal_controls': {
-        'status': 'gap',
-        'detail': 'The controller goal operation sends Claude /goal; Telegram /goal in the Claude general '
-                  'refuses Codex RPC cleanly but does not yet forward to the Claude route.',
-        'tests': [],
-        'paths': ['src/app/goals.rs command / portable_goal_unavailable']},
+        'status': 'implemented',
+        'detail': 'Telegram /goal set, status and clear in a Claude-served general reach its Claude route as '
+                  'the native goal command, once per update, with the human recorded as author; pause and '
+                  'resume get a plain notice and change nothing. A Codex general keeps the Codex goal RPC. '
+                  'A goal round yields to waiting heartbeat, returns, Tribu '
+                  'and quota deliveries, so they are served between rounds.',
+        'tests': ['claude_general_forwards_telegram_goal_set_status_and_clear_once',
+                  'codex_general_keeps_telegram_goal_on_the_codex_goal_rpc',
+                  'claude_general_goal_rounds_yield_to_waiting_duties_in_order',
+                  'claude_general_goal_rounds_yield_to_heartbeat_and_returns'],
+        'paths': ['src/app/general.rs telegram_goal / take_telegram / goal_round', 'src/app.rs duty_before_goal_round',
+                  'src/app/heartbeat.rs tick']},
+    'session_goal_self': {
+        'status': 'implemented',
+        'detail': 'session_goal from any of the general\'s own Claude turns (human original, goal round, '
+                  'heartbeat, return, Tribu or quota delivery) becomes one attributed goal delivery of the '
+                  'general\'s native session, keyed by its anchor and request_id. Re-setting the active goal is '
+                  'a no-op returning its receipt; more than five sets in ten minutes trip the repetition '
+                  'guard with a structured receipt. Pause and resume are not available yet.',
+        'tests': ['claude_general_session_goal_from_its_own_turns_reaches_its_native_goal_once',
+                  'claude_general_goal_rearms_are_deduplicated_and_guarded_from_any_turn',
+                  'claude_integrating_execution_reaches_every_controller_operation'],
+        'paths': ['src/app/session_goal.rs plan', 'src/app/general.rs deliver_goal',
+                  'src/app/foreground/general_delivery.rs run_general_delivery']},
     'steer_interrupt': {
         'status': 'implemented',
         'detail': 'When the worker negotiates steering, a paired human plain-text original (app or Telegram) and '

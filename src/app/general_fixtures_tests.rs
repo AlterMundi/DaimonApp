@@ -102,6 +102,8 @@ while os.path.exists(os.path.join(state, "hang")):
     time.sleep(0.05)
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
     time.sleep(0.05)
+while first.get("nativeGoalCommand") and os.path.exists(os.path.join(state, "hold-goal")):
+    time.sleep(0.05)
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
                       text="Reviewed: " + first["text"][:60]))), flush=True)
 "#;
@@ -997,16 +999,13 @@ async fn claude_general_human_turn_keeps_its_coordination_powers() {
     assert_eq!(requests[1]["request"]["id"], requests[0]["request"]["id"]);
     assert_eq!(requests[2]["new_admission"], true, "{requests:#?}");
     assert_ne!(requests[2]["request"]["id"], requests[0]["request"]["id"]);
-    // Its own goal is refused with its cause, never through Codex goal control.
+    // Its own goal is admitted as a goal delivery of its native session,
+    // never through Codex goal control.
     let goal = body(reply_named(&replies, "session_goal")[0]);
-    assert_eq!(goal["kind"], "goal_rejected", "{goal}");
-    assert!(
-        goal["reason"]
-            .as_str()
-            .unwrap()
-            .contains("Nothing was sent"),
-        "{goal}"
-    );
+    assert_eq!(goal["kind"], "goal", "{goal}");
+    assert_eq!(goal["harness"], "claude", "{goal}");
+    assert_eq!(goal["admitted"], true, "{goal}");
+    assert!(goal["delivery"].is_string(), "{goal}");
     // A refused call names its actual cause after the generic text.
     let refused = reply_named(&replies, "target_inputs")[0]["text"]
         .as_str()
@@ -1244,6 +1243,505 @@ async fn claude_general_repeated_task_publication_across_turns() {
     assert_eq!(body(&replies[3])["items"].as_array().unwrap().len(), 2);
 }
 
+// --- Goal controls of a Claude-served general ---
+
+fn telegram_update(entry: SessionKey, update: i64, text: &str) -> crate::telegram::Update {
+    serde_json::from_value(
+        json!({"update_id":update,"direct_human_text":true,"message":{
+        "message_id":update,"message_thread_id":entry.thread_id,
+        "chat":{"id":entry.chat_id,"type":"supergroup","is_forum":true},
+        "from":{"id":HUMAN,"is_bot":false,"first_name":"Human"},"text":text}}),
+    )
+    .unwrap()
+}
+
+fn telegram_input(app: &App, update: i64) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("telegram:{}:{update}", app.shared.bot_id).as_bytes(),
+    )
+    .to_string()
+}
+
+async fn telegram(app: &App, entry: SessionKey, update: i64, text: &str) {
+    HUMAN_UPDATE_ID
+        .scope(
+            update,
+            Box::pin(app.process_update(telegram_update(entry, update, text))),
+        )
+        .await
+        .unwrap();
+}
+
+/// A paired human's Telegram /goal in a Claude-served general is Claude's
+/// native goal command on the general's Claude route: set, status and clear
+/// each reach the native session once, a repeated update is the same
+/// original, and pause/resume are answered without submission (a held goal
+/// is never changed by them).
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_forwards_telegram_goal_set_status_and_clear_once() {
+    let fixture = Fixture::new(false, false);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    // The Codex goal RPC stays unavailable for this general.
+    assert!(goals::portable_goal_unavailable(&app.shared, entry).is_some());
+    for text in ["/goal pause", "/goal resume"] {
+        assert_eq!(
+            general::telegram_goal(&app.shared, entry, text),
+            Some(general::TelegramGoal::Unsupported),
+            "{text}"
+        );
+    }
+    assert_eq!(general::telegram_goal(&app.shared, entry, "/status"), None);
+    assert_eq!(general::telegram_goal(&app.shared, entry, "Hola"), None);
+
+    let sent = [
+        (7001, "/goal Ship the release notes"),
+        (7002, "/goal"),
+        (7003, "/goal clear"),
+    ];
+    for (update, text) in sent {
+        telegram(&app, entry, update, text).await;
+        let answer = reply(&app, &telegram_input(&app, update)).await;
+        assert_eq!(answer["text"], format!("Reviewed: {text}"), "{answer}");
+        // A repeated Telegram update is the same original, never a second turn.
+        telegram(&app, entry, update, text).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), sent.len(), "each /goal reaches Claude once");
+    for (start, (update, text)) in starts.iter().zip(sent) {
+        assert_eq!(start["inputId"], telegram_input(&app, update));
+        assert_eq!(start["text"], text);
+        assert_eq!(start["nativeGoalCommand"], true);
+        assert_eq!(start["humanOriginal"], true);
+    }
+    // The human is recorded as the goal's last author, as in routed topics.
+    assert!(
+        session_goal::status_line(&app.shared, entry)
+            .unwrap()
+            .contains("by you")
+    );
+    // Set, status and clear continue the same native session.
+    for later in &starts[1..] {
+        assert_eq!(
+            later["resume"]["sessionId"],
+            starts[0]["freshNativeSessionId"]
+        );
+    }
+}
+
+/// A Codex general keeps Telegram /goal on its Codex goal RPC, and so does a
+/// Codex general that Claude only stands in for: no Claude forwarding.
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_general_keeps_telegram_goal_on_the_codex_goal_rpc() {
+    for harness in [Some(crate::execution::Harness::Codex), None] {
+        let mut fixture = Fixture::new(false, false);
+        fixture.config.interaction.as_mut().unwrap().general_harness = harness;
+        let entry = fixture.entry;
+        let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+        assert!(goals::portable_goal_unavailable(&app.shared, entry).is_none());
+        for text in [
+            "/goal",
+            "/goal Ship it",
+            "/goal clear",
+            "/goal pause",
+            "/goal resume",
+        ] {
+            assert_eq!(
+                general::telegram_goal(&app.shared, entry, text),
+                None,
+                "{text}"
+            );
+        }
+        assert!(!general::goal_round_running(&app.shared, entry));
+    }
+}
+
+/// session_goal from the general's own Claude turn (a human original or an
+/// attributed delivery, never a routed instruction) is anchored to that
+/// turn's exact controller execution: the native /goal command reaches the
+/// general once, at its next turn boundary, attributed to the session (never
+/// a human original). The same call is the same admission; pause and resume
+/// change nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_session_goal_from_its_own_turns_reaches_its_native_goal_once() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!({"when":"Set a goal","calls":[
+        ["session_goal", {"action":"set","condition":"Ship the release notes"}],
+        ["session_goal", {"action":"set","condition":"Ship the release notes"}],
+        ["session_goal", {"action":"pause"}],
+        ["session_goal", {"action":"resume"}]
+    ]}));
+    let id = human_original(&app, entry, "Set a goal for the notes").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 4, "{replies:#?}");
+    let goals: Vec<Value> = replies.iter().map(body).collect();
+    assert_eq!(goals[0]["kind"], "goal", "{goals:#?}");
+    assert_eq!(goals[0]["harness"], "claude");
+    assert_eq!(goals[0]["new_admission"], true);
+    assert!(goals[0]["attribution"].is_object(), "{goals:#?}");
+    // The same call in the same turn returns its retained admission.
+    assert_eq!(goals[1]["new_admission"], false, "{goals:#?}");
+    assert_eq!(goals[1]["delivery"], goals[0]["delivery"]);
+    for paused in &goals[2..] {
+        assert_eq!(paused["kind"], "goal_rejected", "{paused}");
+    }
+    let goal = wait_for("the session's goal command", || {
+        fixture
+            .starts()
+            .into_iter()
+            .find(|start| start["text"] == "/goal Ship the release notes")
+    })
+    .await;
+    assert_eq!(goal["nativeGoalCommand"], true);
+    assert_eq!(goal["humanOriginal"], false, "never a human original");
+    assert_eq!(goal["routedHostAccess"], true);
+    // It continues the general's native session.
+    assert_eq!(
+        goal["resume"]["sessionId"],
+        fixture.starts()[0]["freshNativeSessionId"]
+    );
+    let delivered = wait_for("the delivered goal command", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["kind"] == "goal" && d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(delivered["id"], goals[0]["delivery"]);
+    let status = session_goal::status_line(&app.shared, entry).unwrap();
+    assert!(status.contains("set by Daimon"), "{status}");
+
+    // From an attributed delivery turn (a routed return) as well.
+    let target = SessionKey::new(entry.chat_id, Some(5));
+    app.ensure_session(target, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(target, "worker-native")
+        .unwrap();
+    fixture.script(json!({"when":"[Gateway internal return","calls":[
+        ["session_goal", {"action":"clear"}]
+    ]}));
+    let result = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "first request");
+    workflows::returned(app.clone(), &result, HUMAN).unwrap();
+    let cleared = wait_for("the delivery turn's goal call", || {
+        fixture.replies().get(4).map(body)
+    })
+    .await;
+    assert_eq!(cleared["kind"], "goal", "{cleared}");
+    assert_eq!(cleared["new_admission"], true, "{cleared}");
+    wait_for("the clear command", || {
+        fixture
+            .starts()
+            .into_iter()
+            .find(|start| start["text"] == "/goal clear" && start["nativeGoalCommand"] == true)
+    })
+    .await;
+    assert_eq!(
+        fixture
+            .starts()
+            .iter()
+            .filter(|start| start["nativeGoalCommand"] == true)
+            .count(),
+        2
+    );
+}
+
+/// A daimon re-arms its own goal from any turn of the Claude-served general:
+/// a goal round and a heartbeat turn set a new goal, a re-set of the goal
+/// already active (case and spacing aside) is a no-op returning that receipt
+/// and never a second round, and a run of distinct re-arms in one window
+/// trips the repetition guard with a structured receipt.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_goal_rearms_are_deduplicated_and_guarded_from_any_turn() {
+    let fixture = Fixture::new(true, true);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    configure_mailbox_heartbeat(&app, entry);
+    let goal_starts = |fixture: &Fixture| -> Vec<String> {
+        fixture
+            .starts()
+            .into_iter()
+            .filter(|start| start["nativeGoalCommand"] == true)
+            .map(|start| start["text"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // A human original sets the goal.
+    fixture.script(json!({"when":"Set a goal","calls":[
+        ["session_goal", {"action":"set","condition":"Ship the release notes"}]
+    ]}));
+    flag(&fixture.path("hold"), true);
+    let id = human_original(&app, entry, "Set a goal for the notes").await;
+    let set = wait_for("the human turn's goal set", || {
+        fixture.replies().first().map(body)
+    })
+    .await;
+    assert_eq!(set["kind"], "goal", "{set}");
+    assert_eq!(set["new_admission"], true, "{set}");
+    // Its goal round re-sets the same goal (a no-op) and then a new one.
+    fixture.script(json!({"when":"/goal Ship","calls":[
+        ["session_goal", {"action":"set","condition":"  ship THE release   notes "}],
+        ["session_goal", {"action":"set","condition":"Publish the notes"}]
+    ]}));
+    flag(&fixture.path("hold"), false);
+    reply(&app, &id).await;
+    let replies = wait_for("the goal round's calls", || {
+        let replies = fixture.replies();
+        (replies.len() == 3).then_some(replies)
+    })
+    .await;
+    let same = body(&replies[1]);
+    assert_eq!(same["deduplicated"], true, "{same}");
+    assert_eq!(same["new_admission"], false, "{same}");
+    assert_eq!(same["delivery"], set["delivery"], "{same}");
+    let next = body(&replies[2]);
+    assert_eq!(next["kind"], "goal", "a goal round sets a new goal: {next}");
+    assert_eq!(next["new_admission"], true, "{next}");
+    wait_for("the new goal round", || {
+        (goal_starts(&fixture).len() == 2).then_some(())
+    })
+    .await;
+    assert_eq!(
+        goal_starts(&fixture),
+        ["/goal Ship the release notes", "/goal Publish the notes"],
+        "the same goal is never a second round"
+    );
+
+    // A heartbeat turn sets a goal too.
+    wait_for("an idle general", || {
+        deliveries(&app, entry)
+            .iter()
+            .all(|d| d["kind"] != "goal" || d["phase"] == "delivered")
+            .then_some(())
+    })
+    .await;
+    fixture.script(json!({"when":"heartbeat_attention","calls":[
+        ["session_goal", {"action":"set","condition":"Answer the peer mail"}]
+    ]}));
+    fixture.mail("1");
+    tick_now(&app, entry).await;
+    let from_heartbeat = wait_for("the heartbeat turn's goal set", || {
+        fixture.replies().get(3).map(body)
+    })
+    .await;
+    assert_eq!(from_heartbeat["kind"], "goal", "{from_heartbeat}");
+    assert_eq!(from_heartbeat["new_admission"], true, "{from_heartbeat}");
+    wait_for("the heartbeat's goal round", || {
+        goal_starts(&fixture)
+            .iter()
+            .any(|text| text == "/goal Answer the peer mail")
+            .then_some(())
+    })
+    .await;
+
+    // Distinct re-arms past the window's limit trip the guard, visibly.
+    let cfg = routing::profile(&app.shared).unwrap();
+    let mut outcomes = vec![];
+    for n in 4..=7 {
+        let planned = session_goal::plan(
+            &app,
+            &cfg,
+            entry,
+            HUMAN,
+            &format!("native-turn-{n}"),
+            Some(format!("parent-{n}")),
+            json!({"action":"set","condition":format!("Goal number {n}")}),
+        )
+        .await
+        .unwrap();
+        let session_goal::Plan::Done(value) = planned else {
+            panic!("the general's goal is answered by Gateway");
+        };
+        outcomes.push(value);
+    }
+    assert_eq!(outcomes[0]["kind"], "goal", "{outcomes:#?}");
+    assert_eq!(outcomes[1]["kind"], "goal", "{outcomes:#?}");
+    for tripped in &outcomes[2..] {
+        assert_eq!(tripped["kind"], "goal_rejected", "{tripped}");
+        assert_eq!(tripped["guard"], "repetition", "{tripped}");
+        assert_eq!(tripped["rule"], "velocity", "{tripped}");
+        assert_eq!(tripped["limit"], general::GOAL_SET_VELOCITY, "{tripped}");
+    }
+    let sets = deliveries(&app, entry)
+        .into_iter()
+        .filter(|d| d["kind"] == "goal")
+        .count();
+    assert_eq!(sets, 5, "a tripped re-arm queues nothing");
+    // A status read is never guarded.
+    let planned = session_goal::plan(
+        &app,
+        &cfg,
+        entry,
+        HUMAN,
+        "native-turn-status",
+        Some("parent-status".into()),
+        json!({"action":"status"}),
+    )
+    .await
+    .unwrap();
+    let session_goal::Plan::Done(status) = planned else {
+        panic!("the general's goal is answered by Gateway");
+    };
+    assert_eq!(status["kind"], "goal", "{status}");
+}
+
+/// A goal round yields to the integrator duties waiting behind it and never
+/// jumps ahead of internal returns; nothing is dropped or reordered otherwise.
+#[test]
+fn claude_general_goal_rounds_yield_to_waiting_duties_in_order() {
+    // (name, duty, goal round, human)
+    let pick = |items: Vec<(&'static str, bool, bool, bool)>| {
+        let mut pending: std::collections::VecDeque<_> = items.into();
+        let mut order = vec![];
+        while let Some(next) = duty_before_goal_round(&mut pending, |t| t.1, |t| t.2)
+            .or_else(|| human_first(&mut pending, |t| t.1, |t| t.3 && !t.2))
+        {
+            order.push(next.0);
+        }
+        order
+    };
+    assert_eq!(
+        pick(vec![
+            ("goal", false, true, true),
+            ("heartbeat", true, false, false),
+            ("tribu", true, false, false),
+            ("human", false, false, true),
+        ]),
+        ["heartbeat", "tribu", "goal", "human"]
+    );
+    // A goal round does not jump ahead of returns (arrival order).
+    assert_eq!(
+        pick(vec![
+            ("return", true, false, false),
+            ("goal", false, true, true),
+            ("human", false, false, true),
+        ]),
+        ["return", "goal", "human"]
+    );
+    // Without waiting duties the order is unchanged.
+    assert_eq!(
+        pick(vec![
+            ("goal", false, true, true),
+            ("human", false, false, true)
+        ]),
+        ["goal", "human"]
+    );
+}
+
+/// While a goal round keeps the Claude-served general busy, waiting duties
+/// are still served between rounds: a queued routed return goes before a
+/// queued goal round, and the heartbeat queues its batch behind a running
+/// round instead of waiting for an idle general, then runs before the next
+/// round. Each is sent once.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_goal_rounds_yield_to_heartbeat_and_returns() {
+    let fixture = Fixture::new(true, true);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let target = SessionKey::new(entry.chat_id, Some(5));
+    app.ensure_session(target, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(target, "worker-native")
+        .unwrap();
+    configure_mailbox_heartbeat(&app, entry);
+
+    // A busy general; a goal round and then a routed return queue behind it.
+    // The fixture worker holds a running goal round while `hold-goal` exists.
+    flag(&fixture.path("hold"), true);
+    flag(&fixture.path("hold-goal"), true);
+    let busy = human_original(&app, entry, "Hold the general busy").await;
+    wait_for("a busy Claude general", || {
+        (fixture.starts().len() == 1).then_some(())
+    })
+    .await;
+    telegram(&app, entry, 8001, "/goal Ship the release notes").await;
+    let result = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "review request");
+    workflows::returned(app.clone(), &result, HUMAN).unwrap();
+    wait_for("a queued return", || {
+        deliveries(&app, entry)
+            .iter()
+            .any(|d| d["phase"] == "queued")
+            .then_some(())
+    })
+    .await;
+    flag(&fixture.path("hold"), false);
+    reply(&app, &busy).await;
+    let round = wait_for("the goal round", || {
+        let starts = fixture.starts();
+        (starts.len() == 3).then_some(starts)
+    })
+    .await;
+    assert!(
+        round[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Gateway internal return"),
+        "the waiting return goes first: {round:#?}"
+    );
+    assert_eq!(round[2]["text"], "/goal Ship the release notes");
+    wait_for("a running goal round", || {
+        general::goal_round_running(&app.shared, entry).then_some(())
+    })
+    .await;
+
+    // The heartbeat queues behind the running round, ahead of the next one.
+    let message = fixture.mail("1");
+    tick_now(&app, entry).await;
+    let heartbeat = wait_for("the queued heartbeat batch", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["kind"] == "heartbeat_attention" && d["phase"] == "queued")
+    })
+    .await;
+    telegram(&app, entry, 8002, "/goal Publish the notes").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(fixture.starts().len(), 3, "nothing starts beside the round");
+    flag(&fixture.path("hold-goal"), false);
+    let starts = wait_for("the heartbeat and the next round", || {
+        let starts = fixture.starts();
+        (starts.len() == 5).then_some(starts)
+    })
+    .await;
+    let text = starts[3]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("[Gateway internal return · heartbeat_attention]"),
+        "the heartbeat runs between rounds: {starts:#?}"
+    );
+    assert!(text.contains(&format!("matrix-inbox:{message}")), "{text}");
+    assert_eq!(starts[4]["text"], "/goal Publish the notes");
+    reply(&app, &telegram_input(&app, 8002)).await;
+    for _ in 0..2 {
+        tick_now(&app, entry).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(fixture.starts().len(), 5, "nothing is sent twice");
+    let sent = deliveries(&app, entry)
+        .into_iter()
+        .find(|d| d["id"] == heartbeat["id"])
+        .unwrap();
+    assert_eq!(sent["phase"], "delivered", "{sent}");
+}
+
 /// The integrator's goal controls reach a Claude topic from a Claude-served
 /// general: inspect, prepare, status and execute through session_goal, once,
 /// only under the human original that authorized them. A proposal without
@@ -1459,62 +1957,6 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
     );
 }
 
-// --- Topic creation from a Claude-served general (#1255) ---
-
-impl Fixture {
-    /// A permanent topic workspace root and owner-selected worker profiles
-    /// for Claude and Antigravity (agy), as a host with several harnesses has.
-    fn with_creation_harnesses(mut self) -> Self {
-        let root = self.state.parent().unwrap().to_owned();
-        let topics = root.join("topics");
-        let claude_cwd = root.join("claude-cwd");
-        let agy_cwd = root.join("agy-cwd");
-        for dir in [&topics, &claude_cwd, &agy_cwd] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let claude_profile = root.join("claude-profile.json");
-        std::fs::write(
-            &claude_profile,
-            json!({"subscriptionEmail":"seat@example.invalid","cwd":claude_cwd}).to_string(),
-        )
-        .unwrap();
-        let agy_profile = root.join("agy-profile.json");
-        std::fs::write(
-            &agy_profile,
-            json!({"adapter":"agy","model":"fixture-model","effort":"high","cwd":agy_cwd,
-                "topicWorkspaceRoot":topics})
-            .to_string(),
-        )
-        .unwrap();
-        let interaction = self.config.interaction.as_mut().unwrap();
-        interaction.topic_workspace_root = Some(topics);
-        let claude = interaction.claude_foreground.as_mut().unwrap();
-        let mut command = claude.worker_command.clone();
-        command.splice(
-            3..3,
-            ["--profile".into(), claude_profile.display().to_string()],
-        );
-        claude.worker_command = command;
-        let mut agy = claude.clone();
-        agy.agy_cli = true;
-        agy.worker_command = vec![
-            "/usr/bin/python3".into(),
-            self.state
-                .parent()
-                .unwrap()
-                .join("worker.py")
-                .display()
-                .to_string(),
-            self.state.display().to_string(),
-            "--profile".into(),
-            agy_profile.display().to_string(),
-        ];
-        interaction.antigravity_foreground = Some(agy);
-        interaction.validate().unwrap();
-        self
-    }
-}
-
 /// One human original in the Claude general asks for an empty topic of the
 /// selected harness; the general's Claude turn calls `create` for it.
 async fn create_from_claude_general(
@@ -1647,4 +2089,56 @@ async fn claude_general_creates_topics_of_every_configured_harness() {
         "{qwen:#}"
     );
     assert_eq!(qwen["stage"], "before_intent", "{qwen:#}");
+}
+
+impl Fixture {
+    fn with_creation_harnesses(mut self) -> Self {
+        let root = self.state.parent().unwrap().to_owned();
+        let topics = root.join("topics");
+        let claude_cwd = root.join("claude-cwd");
+        let agy_cwd = root.join("agy-cwd");
+        for dir in [&topics, &claude_cwd, &agy_cwd] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude_profile = root.join("claude-profile.json");
+        std::fs::write(
+            &claude_profile,
+            json!({"subscriptionEmail":"seat@example.invalid","cwd":claude_cwd}).to_string(),
+        )
+        .unwrap();
+        let agy_profile = root.join("agy-profile.json");
+        std::fs::write(
+            &agy_profile,
+            json!({"adapter":"agy","model":"fixture-model","effort":"high","cwd":agy_cwd,
+                "topicWorkspaceRoot":topics})
+            .to_string(),
+        )
+        .unwrap();
+        let interaction = self.config.interaction.as_mut().unwrap();
+        interaction.topic_workspace_root = Some(topics);
+        let claude = interaction.claude_foreground.as_mut().unwrap();
+        let mut command = claude.worker_command.clone();
+        command.splice(
+            3..3,
+            ["--profile".into(), claude_profile.display().to_string()],
+        );
+        claude.worker_command = command;
+        let mut agy = claude.clone();
+        agy.agy_cli = true;
+        agy.worker_command = vec![
+            "/usr/bin/python3".into(),
+            self.state
+                .parent()
+                .unwrap()
+                .join("worker.py")
+                .display()
+                .to_string(),
+            self.state.display().to_string(),
+            "--profile".into(),
+            agy_profile.display().to_string(),
+        ];
+        interaction.antigravity_foreground = Some(agy);
+        interaction.validate().unwrap();
+        self
+    }
 }

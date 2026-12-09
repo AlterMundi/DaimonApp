@@ -66,6 +66,21 @@ pub(super) async fn process_turn(
         )
         .await;
     }
+    // A session's native goal command to a Claude-served general is carried
+    // only by the general delivery journal.
+    if let Some(id) = queued.general_goal.as_deref() {
+        anyhow::ensure!(
+            super::general::claude(&app.shared, queued.request.session_key).is_some(),
+            "A goal command of the Claude general is not resent to another harness"
+        );
+        return super::foreground::run_general_delivery(
+            &app,
+            &queued.request,
+            super::foreground::GeneralSource::Goal { id },
+            cancel_slot,
+        )
+        .await;
+    }
     if let Some(input) = conversation
         .as_ref()
         .filter(|input| input.portable.is_some())

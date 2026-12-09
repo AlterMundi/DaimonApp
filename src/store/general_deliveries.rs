@@ -333,6 +333,19 @@ pub(crate) const GENERAL_ANCHOR_PREFIX: &str = "claude-general:";
 /// The kind of a Tribu original carried to a Claude-served general.
 pub(crate) const TRIBU_KIND: &str = "tribu";
 
+/// The kind of a native goal command a session of the being sends to a
+/// Claude-served general (session_goal).
+pub(crate) const GOAL_KIND: &str = "goal";
+
+/// What the running Claude turn of the general carries.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GeneralRunningSource {
+    /// A portable original of its Claude route (the conversation input id).
+    Input(String),
+    /// A delivery of its journal.
+    Delivery { kind: String, body: String },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_on(
     tx: &Connection,
@@ -487,6 +500,35 @@ impl Store {
         )?;
         tx.commit()?;
         Ok((record, fresh))
+    }
+
+    /// The source of the general's running Claude turn, if one runs now.
+    pub(crate) fn general_running_source(
+        &self,
+        entry: SessionKey,
+        human: i64,
+    ) -> Result<Option<GeneralRunningSource>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT (SELECT c.id FROM conversation_inputs c WHERE c.local_turn=t.id AND c.session_id=s.id),
+                        (SELECT d.kind FROM general_deliveries d WHERE d.local_turn=t.id AND d.session_id=s.id),
+                        (SELECT d.body FROM general_deliveries d WHERE d.local_turn=t.id AND d.session_id=s.id)
+                 FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND t.from_user_id=?3
+                   AND t.execution_harness='claude' AND t.status='running'
+                 ORDER BY t.id DESC LIMIT 1",
+                params![entry.chat_id, entry.thread_id, human],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(input), _, _)) => Some(GeneralRunningSource::Input(input)),
+            Some((None, Some(kind), Some(body))) => {
+                Some(GeneralRunningSource::Delivery { kind, body })
+            }
+            _ => None,
+        })
     }
 
     pub(crate) fn general_delivery(&self, id: &str) -> Result<Option<GeneralDeliveryRecord>> {
@@ -769,16 +811,72 @@ impl Store {
         human: i64,
         entry: SessionKey,
     ) -> Result<Vec<String>> {
+        self.general_recoverable(human, entry, TRIBU_KIND, 3)
+    }
+
+    /// Goal deliveries a previous writer queued and never sent: each is
+    /// requeued once; a second loss leaves it retained_unsent for the owner.
+    pub(crate) fn general_goal_recoverable(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Vec<String>> {
+        self.general_recoverable(human, entry, GOAL_KIND, 1)
+    }
+
+    /// The general's latest goal delivery.
+    pub(crate) fn general_goal_latest(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Option<GeneralDeliveryRecord>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM general_deliveries WHERE human_id=?1 AND session_id=?2 AND kind=?3
+                 ORDER BY rowid DESC LIMIT 1",
+                params![human, session, GOAL_KIND],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map_or(Ok(None), |id| read_on(&conn, &id))
+    }
+
+    /// Goal set deliveries of the general retained since an RFC 3339 instant.
+    pub(crate) fn general_goal_sets_since(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        since: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM general_deliveries WHERE human_id=?1 AND session_id=?2 AND kind=?3
+               AND created_at>=?4 AND lower(trim(body))<>'/goal' AND lower(trim(body))<>'/goal clear'",
+            params![human, session, GOAL_KIND, since],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn general_recoverable(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        kind: &str,
+        requeues: i64,
+    ) -> Result<Vec<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let (session, _) = crate::store::presentation::entry_on(&conn, human, entry)?;
         let mut statement = conn.prepare(
             "SELECT id FROM general_deliveries d WHERE human_id=?1 AND session_id=?2 AND kind=?3
-               AND phase='retained_unsent' AND requeues<3
+               AND phase='retained_unsent' AND requeues<?4
                AND NOT EXISTS(SELECT 1 FROM general_deliveries u WHERE u.session_id=d.session_id AND u.phase='uncertain')
              ORDER BY rowid LIMIT 4",
         )?;
         let ids = statement
-            .query_map(params![human, session, TRIBU_KIND], |r| r.get(0))?
+            .query_map(params![human, session, kind, requeues], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(ids)
     }
