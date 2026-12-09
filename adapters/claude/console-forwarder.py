@@ -26,6 +26,7 @@ while no Gateway turn is collecting (a native goal or a queued reply that
 continues after a turn closed).
 """
 import base64
+import fcntl
 import importlib.util
 import json
 import os
@@ -33,6 +34,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 # Gateway's owner control accepts at most this many characters per output.
@@ -58,11 +60,12 @@ def load_state(cursor_file, path):
             return {"path": str(path), "offset": offset,
                     "scanned": max(offset, int(saved.get("scanned", offset))),
                     "pending": pending if isinstance(pending, str) else None,
-                    "done": int(saved.get("done", 0)) if isinstance(pending, str) else 0}
+                    "done": int(saved.get("done", 0)) if isinstance(pending, str) else 0,
+                    "prompt": saved.get("prompt") is True}
     except (FileNotFoundError, ValueError, KeyError, TypeError):
         pass
     end = path.stat().st_size if path and path.exists() else 0
-    return {"path": str(path), "offset": end, "scanned": end, "pending": None, "done": 0}
+    return {"path": str(path), "offset": end, "scanned": end, "pending": None, "done": 0, "prompt": False}
 
 
 def load_cursor(cursor_file, path):
@@ -140,12 +143,17 @@ def part_sources(source, count):
     return [source] + [str(uuid.uuid5(namespace, f"part-{index}")) for index in range(1, count)]
 
 
-def post(gateway, config, chat, thread, source, text):
-    """(accepted, Gateway's reply): accepted only when the owner control took the output."""
+def post(gateway, config, chat, thread, source, text, meta=""):
+    """(accepted, Gateway's reply): accepted only when the owner control took the output.
+
+    `meta` tells the repetition guard when the model produced the reply, which
+    reply a later part belongs to and whether someone typed in the console.
+    """
     body = base64.b64encode(text.encode()).decode()
     try:
         result = subprocess.run([gateway, "--control", config, "topics", "console-output",
-                                 chat, thread, source, body], capture_output=True, timeout=30)
+                                 chat, thread, source, body, *([meta] if meta else [])],
+                                capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return False, {}
     try:
@@ -166,6 +174,45 @@ def load_console():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
+
+
+def typed_prompt(row):
+    """A prompt someone typed into the console itself (not a hook, tool result or command)."""
+    if not isinstance(row, dict) or row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+        return False
+    content = (row.get("message") or {}).get("content")
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content
+                          if isinstance(item, dict) and item.get("type") == "text")
+    return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
+
+
+def produced_at(row):
+    """UTC seconds the transcript recorded for a row, or None."""
+    try:
+        return int(datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def prompt_after(path, offset):
+    """Whether someone typed a prompt in the console after `offset`."""
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(4 * 1024 * 1024)
+    except (OSError, TypeError):
+        return False
+    for line in raw.splitlines():
+        try:
+            if typed_prompt(json.loads(line)):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def goal_cleared_after(path, offset):
@@ -192,21 +239,45 @@ def goal_cleared_after(path, offset):
 def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep):
     """Interrupt this console if it is working, then type /goal clear.
 
-    Returns "cleared" when the transcript confirms it, "busy" when a Gateway
-    turn owns the console (its own stop path applies), else "uncertain".
+    Holds the console's writer lock (the one every Gateway turn takes), so no
+    turn can start in between, and checks right before each keystroke that no
+    Gateway turn owns the console and nobody typed in it. Returns "cleared"
+    when the transcript confirms it, "busy" when a turn or a person has the
+    console (nothing is typed), else "uncertain".
     """
-    if (state / "turn-active").exists():
+    try:
+        fd = os.open(state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return "uncertain"
+    with os.fdopen(fd, "a") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+        return _stop_locked(state, console, clock, sleep)
+
+
+def _stop_locked(state, console, clock, sleep):
+    path = transcript(state)
+    offset = path.stat().st_size if path and path.exists() else 0
+
+    def owned():
+        return (state / "turn-active").exists() or (path is not None and prompt_after(path, offset))
+
+    if owned():
         return "busy"
     console = console or load_console().Console(state.name)
     if not console.server_alive():
         return "uncertain"
-    path = transcript(state)
-    offset = path.stat().st_size if path and path.exists() else 0
     if console.working():
+        if owned():
+            return "busy"
         console.key("Escape")
         deadline = clock() + INTERRUPT_WAIT_SECONDS
         while console.working() and clock() < deadline:
             sleep(.3)
+    if owned():
+        return "busy"
     console.command("/goal clear")
     deadline = clock() + CLEAR_WAIT_SECONDS
     while clock() < deadline:
@@ -286,6 +357,8 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     position = cursor["offset"]
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
+        if typed_prompt(row):
+            cursor["prompt"] = True
         text = reply_text(row) if start >= floor else None
         if text is None and start >= floor and not active:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
@@ -294,8 +367,11 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
+            at = produced_at(row)
+            meta = ",".join([*([f"at={at}"] if at is not None else []), f"first={sources[0]}",
+                             *(["prompt=1"] if cursor.get("prompt") else [])])
             for index in range(done, len(parts)):
-                result = send(gateway, config, chat, thread, sources[index], parts[index])
+                result = send(gateway, config, chat, thread, sources[index], parts[index], meta)
                 accepted, reply = result if isinstance(result, tuple) else (result, {})
                 if accepted and reply.get("loop_stop"):
                     handle_loop_stop(state, reply, chat, thread, gateway, config)
@@ -304,6 +380,7 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
                     cursor.update(offset=start, pending=row["uuid"], done=index)
                     save_state(cursor_file, cursor)
                     return False
+            cursor["prompt"] = False
         cursor.update(offset=position, pending=None, done=0)
     save_state(cursor_file, cursor)
     return True

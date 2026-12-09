@@ -4,9 +4,10 @@
 //!
 //! Detection runs wherever a reply leaves a topic (`observe`). The stop
 //! actions run here, outside the reply path, from the shared recovery loop:
-//! the Codex native thread goal is cleared, a Gateway goal is cleared, a
-//! running Gateway turn of the topic is interrupted with its harness's own
-//! interrupt. A persistent Claude console that loops outside any Gateway turn
+//! the Codex native thread goal is cleared and a Gateway goal is cleared,
+//! each only while no human message reached the topic since the episode
+//! opened (a running turn is never interrupted: it may be the human's).
+//! A persistent Claude console that loops outside any Gateway turn
 //! is stopped by its own forwarder (interrupt, then native `/goal clear`),
 //! which learns about the episode from the reply it tried to publish.
 //! Never a global Stop, never another topic, never a raw owner-socket write.
@@ -30,22 +31,120 @@ pub(super) fn policy(shared: &AppShared) -> Option<crate::repetition::Policy> {
         .then(|| cfg.repetition_guard.policy())
 }
 
-/// The one short notice of an episode, in the human's language.
-pub(super) fn notice_text(spanish: bool, rule: &str) -> &'static str {
-    match (spanish, rule == "velocity") {
-        (true, false) => {
-            "Frené el objetivo de este topic: estaba repitiendo la misma respuesta. Tus mensajes entran normalmente."
-        }
-        (true, true) => {
-            "Frené el objetivo de este topic: se relanzaba sin parar sin que le escribieras. Tus mensajes entran normalmente."
-        }
-        (false, false) => {
-            "I stopped this topic's goal: it kept repeating the same reply. Your messages get through as usual."
-        }
-        (false, true) => {
-            "I stopped this topic's goal: it kept relaunching itself with nobody writing. Your messages get through as usual."
-        }
+/// What the stop actions did, as the notice may state it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopEffect {
+    /// A goal was confirmed cleared.
+    Stopped,
+    /// The console was asked to stop; its own report follows separately.
+    Asked,
+    /// No goal was found or none could be confirmed cleared.
+    Nothing,
+}
+
+pub(super) fn stop_effect(receipt: &Value) -> StopEffect {
+    if receipt["codex_goal_cleared"] == true || receipt["gateway_goal_cleared"] == true {
+        StopEffect::Stopped
+    } else if receipt["claude_console"] == "requested" {
+        StopEffect::Asked
+    } else {
+        StopEffect::Nothing
     }
+}
+
+/// The one short notice of an episode, in the human's language. It states
+/// only what the stop receipt confirms.
+pub(super) fn notice_text(spanish: bool, rule: &str, effect: StopEffect) -> String {
+    let velocity = rule == "velocity";
+    let why = match (spanish, velocity) {
+        (true, false) => "estaba repitiendo la misma respuesta",
+        (true, true) => "se relanzaba sin parar sin que le escribieras",
+        (false, false) => "it kept repeating the same reply",
+        (false, true) => "it kept relaunching itself with nobody writing",
+    };
+    match (spanish, effect) {
+        (true, StopEffect::Stopped) => {
+            format!("Frené el objetivo de este topic: {why}. Tus mensajes entran normalmente.")
+        }
+        (true, StopEffect::Asked) => format!(
+            "Le pedí a la consola de este topic que frene su objetivo: {why}. Tus mensajes entran normalmente."
+        ),
+        (true, StopEffect::Nothing) => format!(
+            "Este topic {why}; no encontré un objetivo activo que frenar. Tus mensajes entran normalmente."
+        ),
+        (false, StopEffect::Stopped) => {
+            format!("I stopped this topic's goal: {why}. Your messages get through as usual.")
+        }
+        (false, StopEffect::Asked) => format!(
+            "I asked this topic's console to stop its goal: {why}. Your messages get through as usual."
+        ),
+        (false, StopEffect::Nothing) => format!(
+            "This topic looped ({why}); I found no active goal to stop. Your messages get through as usual."
+        ),
+    }
+}
+
+/// What a newer console forwarder says about one posted reply.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct ConsoleMeta {
+    pub at: Option<i64>,
+    pub first: Option<String>,
+    pub prompt: bool,
+}
+
+impl ConsoleMeta {
+    pub(super) fn parse(meta: &str) -> Result<Self> {
+        let mut parsed = Self::default();
+        for field in meta.split(',').filter(|f| !f.is_empty()) {
+            match field.split_once('=') {
+                Some(("at", value)) => parsed.at = Some(value.parse()?),
+                Some(("first", value)) => {
+                    anyhow::ensure!(uuid::Uuid::parse_str(value).is_ok(), "first must be a UUID");
+                    parsed.first = Some(value.to_owned());
+                }
+                Some(("prompt", "1")) => parsed.prompt = true,
+                _ => bail!("Unknown console output field"),
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// Observe one console reply posted outside Gateway turns. A later part of
+/// a long reply is not a reply of its own: it follows its first part.
+pub(super) fn observe_console(
+    shared: &AppShared,
+    key: SessionKey,
+    human: i64,
+    source: &str,
+    text: &str,
+    meta: &ConsoleMeta,
+) -> crate::store::RepetitionObservation {
+    if let Some(first) = meta.first.as_deref().filter(|first| *first != source) {
+        let withheld = shared
+            .store
+            .repetition_withheld(key, &format!("console:{first}"))
+            .ok()
+            .flatten();
+        return crate::store::RepetitionObservation {
+            suppress: withheld.is_some(),
+            opened: None,
+            open: withheld,
+        };
+    }
+    let event = crate::store::ReplyEvent {
+        at: meta.at.unwrap_or_else(|| Utc::now().timestamp()),
+        withhold: true,
+        console_prompt: meta.prompt,
+    };
+    observe_event(
+        shared,
+        key,
+        human,
+        &format!("console:{source}"),
+        text,
+        event,
+    )
 }
 
 /// Observe one outgoing reply of `key`. A new episode wakes the stop actions.
@@ -57,12 +156,28 @@ pub(super) fn observe(
     source: &str,
     text: &str,
 ) -> crate::store::RepetitionObservation {
+    let event = crate::store::ReplyEvent {
+        at: Utc::now().timestamp(),
+        withhold: false,
+        console_prompt: false,
+    };
+    observe_event(shared, key, human, source, text, event)
+}
+
+fn observe_event(
+    shared: &AppShared,
+    key: SessionKey,
+    human: i64,
+    source: &str,
+    text: &str,
+    event: crate::store::ReplyEvent,
+) -> crate::store::RepetitionObservation {
     let Some(policy) = policy(shared) else {
         return Default::default();
     };
     match shared
         .store
-        .repetition_observe(key, human, source, text, &policy, Utc::now().timestamp())
+        .repetition_observe(key, human, source, text, &policy, event)
     {
         Ok(observation) => {
             if observation.opened.is_some() {
@@ -93,11 +208,22 @@ pub(super) async fn run_pending(app: &App) {
     };
     for trip in trips {
         let receipt = stop_loops(app, &trip).await;
+        if receipt["skipped"] == "human_input" {
+            if let Err(error) =
+                app.shared
+                    .store
+                    .repetition_trip_skipped(&trip, &receipt, Utc::now().timestamp())
+            {
+                tracing::warn!(%error, "Repetition guard skip not retained");
+            }
+            continue;
+        }
         let alerts = app.shared.config.goal_recovery.alerts.as_ref();
+        let notice = notice_text(spanish(&app.shared), &trip.rule, stop_effect(&receipt));
         match app.shared.store.repetition_trip_stopped(
             &trip,
             &receipt,
-            notice_text(spanish(&app.shared), &trip.rule),
+            &notice,
             alerts,
             Utc::now().timestamp(),
         ) {
@@ -119,13 +245,30 @@ pub(super) async fn run_pending(app: &App) {
 async fn stop_loops(app: &App, trip: &crate::store::RepetitionTrip) -> Value {
     let key = trip.key;
     let mut receipt = json!({"at":Utc::now().to_rfc3339(),"source":trip.source});
-    // A Gateway turn running in this topic: its harness's own interrupt.
-    receipt["turn_interrupted"] = json!(app.interrupt_session(key).await);
+    // Right before each action: a human who wrote since the episode opened
+    // owns the topic again, and nothing is stopped.
+    let current = |receipt: &mut Value| {
+        let current = app
+            .shared
+            .store
+            .repetition_trip_current(trip)
+            .unwrap_or(false);
+        if !current {
+            receipt["skipped"] = json!("human_input");
+        }
+        current
+    };
+    if !current(&mut receipt) {
+        return receipt;
+    }
     let session = app.shared.store.get_session(key).ok().flatten();
     // Codex: the native thread goal.
     if let Some(session) = session.as_ref()
         && let Some(thread) = session.codex_thread_id.as_deref()
     {
+        if !current(&mut receipt) {
+            return receipt;
+        }
         let live = super::goals::control_live(app, session, crate::codex::GoalControl::Clear)
             .await
             .unwrap_or(false);
@@ -135,6 +278,9 @@ async fn stop_loops(app: &App, trip: &crate::store::RepetitionTrip) -> Value {
     // Other harnesses: the Gateway goal loop.
     match app.shared.store.gateway_goal(key, trip.human) {
         Ok(Some(_)) => {
+            if !current(&mut receipt) {
+                return receipt;
+            }
             let cleared = app
                 .shared
                 .store
@@ -150,7 +296,9 @@ async fn stop_loops(app: &App, trip: &crate::store::RepetitionTrip) -> Value {
     if trip.source == "console" {
         receipt["claude_console"] = json!("requested");
     }
-    super::session_goal::record_guard(&app.shared, key);
+    if stop_effect(&receipt) == StopEffect::Stopped {
+        super::session_goal::record_guard(&app.shared, key);
+    }
     receipt
 }
 
@@ -164,15 +312,16 @@ pub(super) fn status_line(shared: &AppShared, key: SessionKey) -> Option<String>
         .format("%H:%M UTC")
         .to_string();
     let suppressed = trip["suppressed"].as_i64().unwrap_or(0);
+    let held = match (spanish, suppressed) {
+        (_, 0) => String::new(),
+        (true, n) => format!("; {n} respuesta(s) repetida(s) retenidas"),
+        (false, n) => format!("; {n} repeated repl(ies) held back"),
+    };
     Some(match (spanish, open) {
-        (true, true) => format!(
-            "Guardia de repetición: activa desde {at}; {suppressed} respuesta(s) repetida(s) retenidas."
-        ),
-        (true, false) => format!("Guardia de repetición: último corte {at}."),
-        (false, true) => format!(
-            "Repetition guard: active since {at}; {suppressed} repeated repl(ies) held back."
-        ),
-        (false, false) => format!("Repetition guard: last stop {at}."),
+        (true, true) => format!("Guardia de repetición: activa desde {at}{held}."),
+        (true, false) => format!("Guardia de repetición: último episodio {at}{held}."),
+        (false, true) => format!("Repetition guard: active since {at}{held}."),
+        (false, false) => format!("Repetition guard: last episode {at}{held}."),
     })
 }
 
@@ -223,6 +372,217 @@ mod tests {
 
     fn count(db: &tempfile::NamedTempFile, sql: &str) -> i64 {
         raw(db).query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    async fn console_app() -> (App, tempfile::NamedTempFile, SessionKey) {
+        let (mut app, db) = super::super::tests::sample_app();
+        let interaction: crate::interaction::InteractionConfig =
+            serde_json::from_value(json!({"human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":7,"name":"Work"},{"topic_id":8,"name":"Other"}]}))
+            .unwrap();
+        {
+            let shared = Arc::get_mut(&mut app.shared).unwrap();
+            shared.config.interaction = Some(interaction);
+            shared.config.telegram.human_request_language = crate::config::HumanRequestLanguage::Es;
+        }
+        let key = SessionKey::new(100, Some(7));
+        let store = &app.shared.store;
+        let session = store
+            .ensure_session(key, 100, &super::super::tests::sample_defaults())
+            .unwrap();
+        let local = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "Roadmap".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        store
+            .record_turn_native_thread(local, "claude-native")
+            .unwrap();
+        store.topic_projection_register(local, 100, key).unwrap();
+        raw(&db)
+            .execute(
+                "UPDATE turns SET execution_harness='claude',execution_generation=
+                  (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                 WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+        store
+            .gateway_goal_set(key, 100, "Finish the roadmap", "parent")
+            .unwrap();
+        (app, db, key)
+    }
+
+    fn human_writes(db: &tempfile::NamedTempFile, update: i64) {
+        let conn = raw(db);
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(?1,?2,'handled','',?3)",
+            rusqlite::params![
+                update,
+                json!({"update_id":update,"message":{"message_id":5,"chat":{"id":100},
+                    "message_thread_id":7,"from":{"id":100},"text":"¿Qué pasó?"}})
+                .to_string(),
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO original_ingress_order(channel,event_id) VALUES('telegram',?1)",
+            [update.to_string()],
+        )
+        .unwrap();
+    }
+
+    fn post_meta(text: &str, source: &str, meta: &str) -> String {
+        format!(
+            "topics console-output 100 7 {source} {} {meta}",
+            base64::engine::general_purpose::STANDARD.encode(text)
+        )
+    }
+
+    #[tokio::test]
+    async fn human_input_between_the_trip_and_the_stop_skips_every_action() {
+        let (app, db, key) = console_app().await;
+        for _ in 0..3 {
+            super::super::stopping::command(&app, 100, &post("Sigo esperando tu mensaje."), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            app.shared.store.repetition_trips_pending().unwrap().len(),
+            1
+        );
+        // The human writes before the recovery loop runs the stop actions.
+        human_writes(&db, 9100);
+        run_pending(&app).await;
+        assert!(
+            app.shared.store.gateway_goal(key, 100).unwrap().is_some(),
+            "The goal the human may have just set is kept"
+        );
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM topic_publications WHERE kind='repetition_notice'"
+            ),
+            0
+        );
+        let episode = &app.shared.store.repetition_trips(Some(key), 1).unwrap()[0];
+        assert_eq!(episode["stop_state"], "skipped");
+        assert_eq!(episode["resolution"], "human_input");
+        assert!(
+            app.shared
+                .store
+                .repetition_trips_pending()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn long_replies_backlogs_and_console_prompts_are_not_loops_but_fast_relaunches_are() {
+        let (app, db, key) = console_app().await;
+        let base = Utc::now().timestamp() - 3600;
+        let send = |text: String, source: String, meta: String| {
+            let app = app.clone();
+            async move {
+                super::super::stopping::command(&app, 100, &post_meta(&text, &source, &meta), None)
+                    .await
+                    .unwrap()
+            }
+        };
+        // One long reply in eight parts, posted together: one reply.
+        let first = uuid::Uuid::new_v4().to_string();
+        for part in 0..8 {
+            let source = if part == 0 {
+                first.clone()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            };
+            let reply = send(
+                format!("Parte {part} de un informe largo con contenido distinto."),
+                source,
+                format!("at={base},first={first}"),
+            )
+            .await;
+            assert_eq!(reply["queued"], true, "{reply}");
+        }
+        // A backlog flushed at once after an outage: produced a minute apart.
+        for index in 0..8 {
+            let reply = send(
+                format!("Avance {index}: otra parte del trabajo real."),
+                uuid::Uuid::new_v4().to_string(),
+                format!("at={}", base + 60 + 60 * index),
+            )
+            .await;
+            assert_eq!(reply["queued"], true);
+        }
+        // Someone working fast in the console itself.
+        for index in 0..8 {
+            send(
+                format!("Respuesta rápida {index} a lo que escribí en la consola."),
+                uuid::Uuid::new_v4().to_string(),
+                format!("at={},prompt=1", base + 1000 + 2 * index),
+            )
+            .await;
+        }
+        assert!(
+            app.shared
+                .store
+                .repetition_trips(Some(key), 5)
+                .unwrap()
+                .is_empty()
+        );
+        // Relaunching itself every two seconds, in varied words: a velocity
+        // episode. Its replies are published (none is a repeat) and the
+        // console is told to stop; it stays one episode while fast.
+        let mut stops = Vec::new();
+        for index in 0..20 {
+            let reply = send(
+                format!("Variante {index}: {} sigo acá", "x".repeat(index)),
+                uuid::Uuid::new_v4().to_string(),
+                format!("at={}", base + 2000 + 2 * index as i64),
+            )
+            .await;
+            assert_eq!(reply["queued"], true, "{reply}");
+            stops.push(reply["loop_stop"]["trip"].clone());
+        }
+        let trips = app.shared.store.repetition_trips(Some(key), 5).unwrap();
+        assert_eq!(
+            trips.len(),
+            1,
+            "One velocity episode, not one per seven replies"
+        );
+        assert_eq!(trips[0]["rule"], "velocity");
+        assert_eq!(trips[0]["suppressed"], 0);
+        assert!(stops[..6].iter().all(Value::is_null) && stops[19] == trips[0]["id"]);
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM topic_repetition_replies WHERE suppressed_by IS NOT NULL"
+            ),
+            0
+        );
+        // A quiet gap ends it.
+        send(
+            "Terminé por ahora.".into(),
+            uuid::Uuid::new_v4().to_string(),
+            format!("at={}", base + 3000),
+        )
+        .await;
+        assert_eq!(
+            app.shared.store.repetition_trips(Some(key), 1).unwrap()[0]["resolution"],
+            "quiet"
+        );
     }
 
     /// A persistent Claude console with an active native goal whose Stop hook
@@ -427,10 +787,34 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_is_short_and_localized() {
+    fn the_notice_is_short_localized_and_states_only_the_confirmed_effect() {
         for rule in ["consecutive", "velocity"] {
-            assert!(notice_text(true, rule).chars().count() < 140);
-            assert!(notice_text(false, rule).starts_with("I stopped this topic's goal"));
+            for effect in [StopEffect::Stopped, StopEffect::Asked, StopEffect::Nothing] {
+                assert!(notice_text(true, rule, effect).chars().count() < 160);
+            }
+            assert!(
+                notice_text(false, rule, StopEffect::Stopped)
+                    .starts_with("I stopped this topic's goal")
+            );
+            assert!(notice_text(true, rule, StopEffect::Asked).starts_with("Le pedí a la consola"));
+            assert!(
+                notice_text(true, rule, StopEffect::Nothing)
+                    .contains("no encontré un objetivo activo")
+            );
         }
+        assert_eq!(
+            stop_effect(&json!({"codex_goal_cleared":false,"claude_console":"requested"})),
+            StopEffect::Asked
+        );
+        assert_eq!(
+            stop_effect(&json!({"codex_goal_cleared":false})),
+            StopEffect::Nothing
+        );
+        assert_eq!(
+            stop_effect(&json!({"gateway_goal_cleared":true})),
+            StopEffect::Stopped
+        );
+        assert!(ConsoleMeta::parse("at=12,bogus=1").is_err());
+        assert_eq!(ConsoleMeta::parse("").unwrap(), ConsoleMeta::default());
     }
 }

@@ -288,7 +288,7 @@ mod topics;
 mod tribu;
 mod turn_failure_guard;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
-pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip};
+pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
 pub use tribu::TribuAdmission;
 
 use crate::{

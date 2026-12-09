@@ -30,8 +30,9 @@ class Gateway:
         self.published = {}
         self.calls = []
 
-    def __call__(self, gateway, config, chat, thread, source, text):
+    def __call__(self, gateway, config, chat, thread, source, text, meta=""):
         self.calls.append(source)
+        self.metas = getattr(self, "metas", []) + [meta]
         outcome = self.plan.pop(0) if self.plan else "ok"
         if outcome in ("ok", "lost_ack"):
             # Gateway deduplicates by source: a repeated source publishes once.
@@ -174,6 +175,41 @@ class LoopStop(unittest.TestCase):
         self.assertEqual(phase, "cleared")
         self.assertEqual(console.keys, ["Escape", "/goal clear"])
 
+    def test_a_held_writer_lock_or_a_typed_prompt_means_nothing_is_typed(self):
+        import fcntl
+        import os
+        console = FakeConsole(self.transcript)
+        fd = os.open(self.state / "writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(forwarder.stop_native_goal(self.state, console=console), "busy")
+        self.assertEqual(console.keys, [])
+
+        class TypedMeanwhile(FakeConsole):
+            def working(inner):
+                # Someone types while Claude is still working.
+                if not inner.keys:
+                    self.append({"type": "user", "message": {"content": "esperá, sigo yo"}})
+                return inner.busy
+
+        typed = TypedMeanwhile(self.transcript)
+        self.assertEqual(forwarder.stop_native_goal(self.state, console=typed, sleep=lambda _: None), "busy")
+        self.assertEqual(typed.keys, [], "No Escape after a person typed")
+
+    def test_the_reply_time_part_owner_and_typed_prompts_reach_gateway(self):
+        gateway = Gateway()
+        self.append({"type": "user", "message": {"content": "hola"}},
+                    dict(reply("first answer"), timestamp="2026-12-08T14:00:05.000Z"))
+        self.assertTrue(self.step(gateway))
+        self.append(dict(reply("\n".join("y" * 90 for _ in range(60))), timestamp="2026-12-08T14:00:09.000Z"))
+        self.assertTrue(self.step(gateway))
+        first_at = int(forwarder.produced_at({"timestamp": "2026-12-08T14:00:05.000Z"}))
+        self.assertEqual(gateway.metas[0], f"at={first_at},first={gateway.calls[0]},prompt=1")
+        later = gateway.metas[1:]
+        self.assertGreater(len(later), 1)
+        self.assertTrue(all(meta == later[0] and "prompt" not in meta for meta in later), later)
+        self.assertIn(f"first={gateway.calls[1]}", later[0])
+
     def test_a_gateway_turn_owns_the_console(self):
         (self.state / "turn-active").write_text("x")
         console = FakeConsole(self.transcript)
@@ -189,7 +225,7 @@ class LoopStop(unittest.TestCase):
         try:
             calls = []
 
-            def gateway(gateway, config, chat, thread, source, text):
+            def gateway(gateway, config, chat, thread, source, text, meta=""):
                 calls.append(text)
                 if len(calls) < 3:
                     return True, {"queued": True}

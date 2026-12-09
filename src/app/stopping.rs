@@ -274,9 +274,15 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("topics console-output ") {
         use base64::Engine as _;
         let fields: Vec<&str> = selected.split_whitespace().collect();
-        let [chat, thread, source, text] = fields.as_slice() else {
-            bail!("Expected topics console-output CHAT THREAD SOURCE BASE64_TEXT");
+        // An optional fifth field from newer forwarders describes the reply:
+        // at=<UTC seconds it was produced>, first=<source of its first part>
+        // (later parts of one long reply), prompt=1 (someone typed in the console).
+        let (chat, thread, source, text, meta) = match fields.as_slice() {
+            [chat, thread, source, text] => (*chat, *thread, *source, *text, ""),
+            [chat, thread, source, text, meta] => (*chat, *thread, *source, *text, *meta),
+            _ => bail!("Expected topics console-output CHAT THREAD SOURCE BASE64_TEXT [META]"),
         };
+        let meta = super::repetition_guard::ConsoleMeta::parse(meta)?;
         anyhow::ensure!(
             uuid::Uuid::parse_str(source).is_ok(),
             "Console output source must be a UUID"
@@ -289,16 +295,13 @@ pub(super) async fn command(
         let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
         // A console looping outside any Gateway turn: the repeat is retained
         // but not published, and the console's forwarder is told to stop it.
-        let guard = super::repetition_guard::observe(
-            &app.shared,
-            key,
-            human,
-            &format!("console:{source}"),
-            &text,
-        );
+        let guard =
+            super::repetition_guard::observe_console(&app.shared, key, human, source, &text, &meta);
+        let loop_stop = guard.open.map(|trip| serde_json::json!({"trip": trip}));
         if guard.suppress {
-            return Ok(serde_json::json!({"queued": false, "suppressed": true,
-                "loop_stop": guard.open.map(|trip| serde_json::json!({"trip": trip}))}));
+            return Ok(
+                serde_json::json!({"queued": false, "suppressed": true, "loop_stop": loop_stop}),
+            );
         }
         let queued = app
             .shared
@@ -307,7 +310,11 @@ pub(super) async fn command(
         if queued {
             super::topic_publications::wake(app.shared.clone(), key);
         }
-        return Ok(serde_json::json!({"queued": queued}));
+        let mut reply = serde_json::json!({"queued": queued});
+        if let Some(loop_stop) = loop_stop {
+            reply["loop_stop"] = loop_stop;
+        }
+        return Ok(reply);
     }
     if let Some(selected) = args
         .strip_prefix("topics ")

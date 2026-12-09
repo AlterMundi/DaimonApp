@@ -62,23 +62,31 @@ reply). The Stop hook adds about 10 ms after a reply is final.
 
 One episode per topic (`topic_repetition_trips`), and in this order:
 
-1. **Stop the loops of that topic only.** A running Gateway turn of the topic
-   gets its harness's own interrupt. Codex: the native thread goal is cleared.
-   Other harnesses: the Gateway goal is cleared and no next round is admitted.
-   A Claude console looping outside Gateway turns is stopped by its forwarder:
-   the repeat it posts is answered with `loop_stop`, and the forwarder presses
-   the console's interrupt key while Claude works, then types `/goal clear`
-   and reports what the transcript confirmed (`topics loop-stop`; at most three
-   attempts per episode). Never a global Stop, never another topic.
-2. **Hold back the repeats.** A console reply outside Gateway turns that trips
-   the guard, and every later near-duplicate of the episode, is retained in
-   `topic_repetition_replies` (text, time, episode) and is not published to
-   Telegram or the web. A routed or foreground turn's reply is that turn's
-   answer and is still delivered; its loop is stopped instead, so no further
-   round produces another one.
+1. **Stop the loops of that topic only**, and only while the episode still
+   speaks for it: right before each action Gateway checks that the episode is
+   open and that no human message reached the topic since it opened. If one
+   did, the episode closes with nothing done (`stop_state` `skipped`), no
+   notice and no incident. Codex: the native thread goal is cleared. Other
+   harnesses: the Gateway goal is cleared and no next round is admitted. A
+   running turn is never interrupted (it may be the human's). A Claude console
+   looping outside Gateway turns is stopped by its forwarder: its post is
+   answered with `loop_stop`, and the forwarder takes the console's writer
+   lock (the one every Gateway turn takes), checks that no turn owns the
+   console and nobody typed in it, presses the interrupt key if Claude works,
+   checks again, types `/goal clear` and reports what the transcript confirmed
+   (`topics loop-stop`; at most three attempts per episode). Never a global
+   Stop, never another topic, never a change of provider or harness.
+2. **Hold back the repeats.** A console reply outside Gateway turns that
+   repeats an earlier one during an episode is retained in
+   `topic_repetition_replies` (text, time, episode; the newest 2,000 per topic)
+   and is not published. A velocity episode on varied wording withholds
+   nothing. A routed or foreground turn's reply is that turn's answer and is
+   always delivered; its loop is stopped instead.
 3. **One notice** in the topic, in the human's language
-   (`telegram.human_request_language`): "Frené el objetivo de este topic:
-   estaba repitiendo la misma respuesta. Tus mensajes entran normalmente."
+   (`telegram.human_request_language`), stating only what the stop receipt
+   confirms: "Frené el objetivo de este topic: …" when a goal was cleared, "Le
+   pedí a la consola de este topic que frene su objetivo: …" for a console, or
+   that no active goal was found.
 4. **Receipts.** The stop receipt is retained on the episode and in the audit
    log; one Alerts incident (`problem_code` `session_repetition_loop`) goes
    through the existing goal-recovery Alerts outbox; `/status` in the topic
@@ -87,7 +95,14 @@ One episode per topic (`topic_repetition_trips`), and in this order:
    message to the topic ends the episode; the next reply is delivered again and
    a later loop is a new episode.
 
-A reply that is not a repeat also ends the episode.
+A reply that is not a repeat also ends a similarity episode. A velocity
+episode ends on human input or on a reply at least `velocity_seconds` after
+the previous one, so a loop that keeps going stays one episode with one notice.
+
+Timing uses when the model produced a reply: the console forwarder passes the
+transcript time, so a backlog flushed after an outage is not a fast loop, and
+the later parts of one long reply follow their first part instead of counting
+as replies. A prompt typed into the console itself counts as human input.
 
 ## Owner controls
 

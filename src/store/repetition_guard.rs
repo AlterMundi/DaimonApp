@@ -11,6 +11,22 @@ use serde_json::{Value, json};
 /// Replies kept per topic: enough for the comparison history and the rate
 /// window, bounded so a storm cannot grow the table.
 const KEEP_PER_TOPIC: i64 = 64;
+/// Withheld replies are kept apart from that history, up to this many per
+/// topic (newest first), so their text survives a long storm.
+const KEEP_WITHHELD_PER_TOPIC: i64 = 2000;
+
+/// How one reply reached the guard.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ReplyEvent {
+    /// When the model produced the reply (UTC seconds), not when it was delivered.
+    pub at: i64,
+    /// The reply has not been published yet and can be withheld (console
+    /// output outside turns). A turn's answer is already delivered.
+    pub withhold: bool,
+    /// Someone typed in the console itself since the previous reply: that is
+    /// human input too.
+    pub console_prompt: bool,
+}
 /// A topic seen for the first time scans only this many recent ingress rows;
 /// later observations scan only the rows after the previous reply's mark,
 /// so the check stays a few milliseconds even on a busy journal.
@@ -38,6 +54,8 @@ pub(crate) struct RepetitionTrip {
     pub similarity: f64,
     pub source: String,
     pub opened_at: i64,
+    /// The topic's newest human original when the episode opened.
+    pub human_mark: i64,
 }
 
 /// The newest human original admitted for this topic (Telegram message in
@@ -127,8 +145,9 @@ impl Store {
         source: &str,
         text: &str,
         policy: &Policy,
-        now: i64,
+        event: ReplyEvent,
     ) -> Result<RepetitionObservation> {
+        let now = event.at;
         let normalized = crate::repetition::normalize(text);
         if normalized.is_empty() {
             return Ok(RepetitionObservation::default());
@@ -136,47 +155,77 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mark = human_mark_on(&tx, key, human)?;
-        let mut open: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT id,human_mark FROM topic_repetition_trips
-                 WHERE chat_id=?1 AND thread_id=?2 AND resolved_at IS NULL",
-                params![key.chat_id, key.thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, trip_mark)) = &open
-            && mark > *trip_mark
-        {
+        let resolve = |id: &str, why: &str| {
             tx.execute(
-                "UPDATE topic_repetition_trips SET resolved_at=?2,resolution='human_input',
+                "UPDATE topic_repetition_trips SET resolved_at=?2,resolution=?5,
                    resolved_reply=(SELECT MAX(id) FROM topic_repetition_replies WHERE chat_id=?3 AND thread_id=?4)
                  WHERE id=?1",
-                params![id, now, key.chat_id, key.thread_id],
+                params![id, now, key.chat_id, key.thread_id, why],
+            )
+        };
+        let mut open: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT id,human_mark,rule FROM topic_repetition_trips
+                 WHERE chat_id=?1 AND thread_id=?2 AND resolved_at IS NULL",
+                params![key.chat_id, key.thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, trip_mark, _)) = &open
+            && (mark > *trip_mark || event.console_prompt)
+        {
+            resolve(
+                id,
+                if event.console_prompt {
+                    "console_prompt"
+                } else {
+                    "human_input"
+                },
             )?;
             open = None;
         }
-        let history = recent_on(&tx, key, KEEP_PER_TOPIC)?;
+        // Someone typed in the console: earlier replies no longer form a run.
+        let history = if event.console_prompt {
+            Vec::new()
+        } else {
+            recent_on(&tx, key, KEEP_PER_TOPIC)?
+        };
         let mut observation = RepetitionObservation::default();
-        if let Some((id, _)) = &open {
-            let start = history.len().saturating_sub(policy.history.max(1));
-            let earlier: Vec<&Reply> = history[start..].iter().collect();
-            if crate::repetition::near(&normalized, &earlier) >= policy.threshold {
-                observation.suppress = true;
+        let start = history.len().saturating_sub(policy.history.max(1));
+        let earlier: Vec<&Reply> = history[start..].iter().collect();
+        let repeats = crate::repetition::near(&normalized, &earlier) >= policy.threshold;
+        if let Some((id, _, rule)) = &open {
+            let quiet = history
+                .last()
+                .is_none_or(|last| now - last.at >= policy.velocity_seconds);
+            if repeats {
                 observation.open = Some(id.clone());
-                tx.execute(
-                    "UPDATE topic_repetition_trips SET suppressed=suppressed+1 WHERE id=?1",
-                    [id],
-                )?;
+                if event.withhold {
+                    observation.suppress = true;
+                    tx.execute(
+                        "UPDATE topic_repetition_trips SET suppressed=suppressed+1 WHERE id=?1",
+                        [id],
+                    )?;
+                }
+            } else if rule == "velocity" && !quiet {
+                // Varied wording at loop speed: still the same episode, and
+                // a new reply is published (it is not a repeat).
+                observation.open = Some(id.clone());
             } else {
-                tx.execute(
-                    "UPDATE topic_repetition_trips SET resolved_at=?2,resolution='distinct_reply',
-                       resolved_reply=(SELECT MAX(id) FROM topic_repetition_replies WHERE chat_id=?3 AND thread_id=?4)
-                     WHERE id=?1",
-                    params![id, now, key.chat_id, key.thread_id],
+                resolve(
+                    id,
+                    if rule == "velocity" {
+                        "quiet"
+                    } else {
+                        "distinct_reply"
+                    },
                 )?;
             }
         }
-        let suppressed_by = observation.open.clone();
+        let suppressed_by = observation
+            .suppress
+            .then(|| observation.open.clone())
+            .flatten();
         tx.execute(
             "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -193,28 +242,57 @@ impl Store {
             });
             if let Some(verdict) = crate::repetition::evaluate(&replies, policy) {
                 let id = Uuid::now_v7().to_string();
+                // Only a reply not yet published, and only a real repeat: a
+                // velocity trip on varied wording publishes its reply.
+                let withhold = event.withhold
+                    && (verdict.rule != crate::repetition::Rule::Velocity || repeats);
                 tx.execute(
                     "INSERT INTO topic_repetition_trips(id,chat_id,thread_id,human_id,rule,replies,similarity,source,human_mark,opened_at,suppressed)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1)",
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![id, key.chat_id, key.thread_id, human, verdict.rule.as_str(),
-                            verdict.replies as i64, verdict.similarity, source_class(source), mark, now],
+                            verdict.replies as i64, verdict.similarity, source_class(source), mark, now,
+                            withhold as i64],
                 )?;
-                tx.execute(
-                    "UPDATE topic_repetition_replies SET suppressed_by=?2,body=?3 WHERE id=?1",
-                    params![row, id, text],
-                )?;
-                observation.suppress = true;
+                if withhold {
+                    tx.execute(
+                        "UPDATE topic_repetition_replies SET suppressed_by=?2,body=?3 WHERE id=?1",
+                        params![row, id, text],
+                    )?;
+                }
+                observation.suppress = withhold;
                 observation.opened = Some(id.clone());
                 observation.open = Some(id);
             }
         }
-        tx.execute(
-            "DELETE FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2 AND id<=
-               (SELECT id FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2 ORDER BY id DESC LIMIT 1 OFFSET ?3)",
-            params![key.chat_id, key.thread_id, KEEP_PER_TOPIC],
-        )?;
+        for (withheld, keep) in [(false, KEEP_PER_TOPIC), (true, KEEP_WITHHELD_PER_TOPIC)] {
+            tx.execute(
+                "DELETE FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2
+                   AND (suppressed_by IS NOT NULL)=?4 AND id<=
+                   (SELECT id FROM topic_repetition_replies WHERE chat_id=?1 AND thread_id=?2
+                      AND (suppressed_by IS NOT NULL)=?4 ORDER BY id DESC LIMIT 1 OFFSET ?3)",
+                params![key.chat_id, key.thread_id, keep, withheld],
+            )?;
+        }
         tx.commit()?;
         Ok(observation)
+    }
+
+    /// Whether the first part of a long console reply was withheld, and the
+    /// episode that withheld it: its later parts follow it.
+    pub(crate) fn repetition_withheld(
+        &self,
+        key: SessionKey,
+        source: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT suppressed_by FROM topic_repetition_replies
+                 WHERE chat_id=?1 AND thread_id=?2 AND source=?3 AND suppressed_by IS NOT NULL",
+                params![key.chat_id, key.thread_id, source],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Whether this routed instruction was the deploy canary's synthetic probe.
@@ -234,7 +312,7 @@ impl Store {
     pub(crate) fn repetition_trips_pending(&self) -> Result<Vec<RepetitionTrip>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut q = conn.prepare(
-            "SELECT id,chat_id,thread_id,human_id,rule,replies,similarity,source,opened_at
+            "SELECT id,chat_id,thread_id,human_id,rule,replies,similarity,source,opened_at,human_mark
              FROM topic_repetition_trips WHERE stop_state='pending' ORDER BY opened_at LIMIT 32",
         )?;
         Ok(q.query_map([], |r| {
@@ -250,9 +328,40 @@ impl Store {
                 similarity: r.get(6)?,
                 source: r.get(7)?,
                 opened_at: r.get(8)?,
+                human_mark: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether an episode still speaks for its topic: open, and no human
+    /// message reached the topic since it opened. Checked right before each
+    /// stop action, so a human who just wrote is never interrupted.
+    pub(crate) fn repetition_trip_current(&self, trip: &RepetitionTrip) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let open: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topic_repetition_trips WHERE id=?1 AND resolved_at IS NULL)",
+            [&trip.id],
+            |r| r.get(0),
+        )?;
+        Ok(open && human_mark_on(&conn, trip.key, trip.human)? <= trip.human_mark)
+    }
+
+    /// Close an episode whose stop actions were overtaken by human input:
+    /// no further action, no notice, no incident.
+    pub(crate) fn repetition_trip_skipped(
+        &self,
+        trip: &RepetitionTrip,
+        receipt: &Value,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "UPDATE topic_repetition_trips SET stop_state='skipped',stop_receipt=?2,
+               resolved_at=COALESCE(resolved_at,?3),resolution=COALESCE(resolution,'human_input')
+             WHERE id=?1 AND stop_state='pending'",
+            params![trip.id, receipt.to_string(), now],
+        )?;
+        Ok(())
     }
 
     /// Retain what the stop did, post the one notice in the topic and queue
@@ -290,7 +399,7 @@ impl Store {
                 "incident_id":format!("repetition-{}", trip.id),"operation_id":format!("repetition-{}", trip.id),
                 "revision":1,"receiving_scope":settings.receiving_scope,"phase":"topic_repetition",
                 "resource_ref":settings.resource_ref,"severity":"warning","problem_code":"session_repetition_loop",
-                "summary":format!("A Gateway topic kept sending the same reply ({} replies, rule {}). Its loops were stopped and further repeats are held back; the paired human was told in that topic.", trip.replies, trip.rule),
+                "summary":format!("A Gateway topic looped ({} replies, rule {}). Stop receipt: {}. The paired human was told in that topic.", trip.replies, trip.rule, receipt).chars().take(480).collect::<String>(),
                 "action":"Inspect the topic's goal and recent replies. Human messages to the topic are admitted; nothing was replayed.",
                 "source_at":trip.opened_at,"updated_at":now,"processing_state":"open","work_preserved":true});
             tx.execute(
