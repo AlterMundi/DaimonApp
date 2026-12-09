@@ -192,11 +192,31 @@ struct CheckpointScope<'a> {
     human: i64,
     invocation: &'a crate::execution::ToolInvocation,
     closed: &'a tokio_util::sync::CancellationToken,
+    /// The read-only workspace claim, the only command a Claude-served
+    /// general authorizes through its own controller execution.
+    workspace_read: bool,
 }
 
 impl CheckpointScope<'_> {
     fn authorize(&self, conn: &Connection, instance: &str) -> Result<()> {
         anyhow::ensure!(!self.closed.is_cancelled(), "Checkpoint invocation closed");
+        if self.invocation.harness.is_portable() && self.key == self.entry && self.workspace_read {
+            // A Claude-served general's own turn has no routed original: its
+            // read-only workspace claim is bound to its exact running local
+            // turn. Writes keep the routed path, which refuses the general.
+            let binding = execution::controller_execution_on(
+                conn,
+                self.invocation.local_turn,
+                self.key,
+                self.human,
+                instance,
+            )?;
+            anyhow::ensure!(
+                binding.harness == self.invocation.harness,
+                "Checkpoint execution changed"
+            );
+            return Ok(());
+        }
         if self.invocation.harness.is_portable() {
             let parent =
                 interaction::instruction_on(conn, &self.invocation.native_turn, self.human)?
@@ -573,6 +593,7 @@ impl Store {
             human,
             invocation,
             closed,
+            workspace_read: matches!(command, ProjectShadowCommand::Workspace),
         };
         match command {
             ProjectShadowCommand::Workspace => {
@@ -1138,6 +1159,7 @@ mod tests {
             human: 100,
             invocation: &invocation,
             closed: &closed,
+            workspace_read: false,
         };
         let marker = workspace.path().join(".daimon-topic");
         let work = vec![ProjectWorkItem {
@@ -1273,6 +1295,7 @@ mod tests {
             human: 100,
             invocation: &invocation,
             closed: &closed,
+            workspace_read: false,
         };
         let moved = workspace.path().join("subdir/moved");
         std::fs::create_dir(moved.parent().unwrap()).unwrap();

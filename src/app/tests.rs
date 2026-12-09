@@ -4990,8 +4990,14 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         "heartbeat_control",
         "workflow_status",
     ] {
+        // A catalog larger than one Claude reply is paged; every page names
+        // every operation.
         assert!(
-            capabilities["operations"].get(operation).is_some() || operation == "workflow_status",
+            capabilities["operations"].get(operation).is_some()
+                || capabilities["operation_names"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name == operation))
+                || operation == "workflow_status",
             "{operation}"
         );
     }

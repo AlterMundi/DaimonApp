@@ -65,6 +65,8 @@ if script is not None:
     for call, (operation, arguments) in enumerate(script, 1):
         text = json.dumps(arguments)
         for k, v in memo.items():
+            if k == "CATALOG_NEXT":
+                text = text.replace('"$' + k + '"', v)
             text = text.replace("$" + k, v)
         print(json.dumps(dict(ids, type="controller_call", nativeSessionId=native, callId=call,
                               operation=operation, arguments=json.loads(text))), flush=True)
@@ -81,6 +83,12 @@ if script is not None:
                 memo["PARENT"] = first_input["instruction"]
             if "input_ref" in first_input:
                 memo["INPUT"] = str(first_input["input_ref"])
+        if isinstance(body, dict) and isinstance(body.get("ids"), list) and body["ids"]:
+            memo["TASK_ID"] = body["ids"][0]
+        if operation == "human_task" and isinstance(body, dict) and "revision" in body:
+            memo["REV_TASK"] = body["revision"]
+        if operation == "capabilities" and isinstance(body, dict) and body.get("next_cursor") is not None:
+            memo["CATALOG_NEXT"] = str(body["next_cursor"])
 while os.path.exists(os.path.join(state, "hang")):
     time.sleep(0.05)
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
@@ -1014,4 +1022,202 @@ async fn claude_general_reviews_its_heartbeat_batch() {
         fixture.starts()[1]["text"]
     );
     assert_eq!(body(&replies[0])["reviewed"], true, "{replies:#?}");
+}
+
+// --- Topic workspace and human tasks from a Claude-served general ---
+
+/// topic_workspace status and the live task operations (publish_tasks,
+/// human_tasks, human_task, withdraw_task) from a direct human turn of a
+/// Claude-served general, bound to that turn's exact controller execution.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_reads_its_workspace_and_manages_human_tasks() {
+    let fixture = Fixture::new(false, false).with_work_topic();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!([
+        ["topic_workspace", {"action":"status"}],
+        ["publish_tasks", {"schema":"telecodex.human-requests/v1","requests":[
+            {"id":"phone-test","title":"Test playback","action":"Open the app and report playback.","links":[]}]}],
+        ["human_tasks", {}],
+        ["human_task", {"id":"$TASK_ID"}],
+        ["withdraw_task", {"id":"$TASK_ID","revision":"$REV_TASK","reason":"The fixture no longer needs it"}],
+        ["human_tasks", {}],
+        ["capabilities", {}],
+        ["capabilities", {"cursor":"$CATALOG_NEXT"}],
+        ["candidates", {"mode":"inventory","selectors":[]}],
+        ["conversation", {}]
+    ]));
+    let id = human_original(&app, entry, "Plan the playback test").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 10, "{replies:#?}");
+    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
+    // Every reply to the Claude execution fits its tool output bound.
+    for reply in &replies {
+        let text = reply["text"].as_str().unwrap();
+        assert!(
+            text.chars().count() <= foreground::CONTROLLER_REPLY_CHARS,
+            "{} {}",
+            reply["operation"],
+            text.chars().count()
+        );
+    }
+    // The controller catalog is larger than one reply: it pages by operation,
+    // and its pages together name the operations this fixture used.
+    let catalog: Vec<Value> = reply_named(&replies, "capabilities")
+        .into_iter()
+        .map(body)
+        .collect();
+    assert!(catalog[0]["next_cursor"].is_u64(), "{}", catalog[0]);
+    let named: Vec<String> = catalog
+        .iter()
+        .flat_map(|page| page["operations"].as_object().unwrap().keys().cloned())
+        .collect();
+    for operation in [
+        "topic_workspace",
+        "publish_tasks",
+        "human_tasks",
+        "withdraw_task",
+        "candidates",
+    ] {
+        assert!(
+            named.iter().any(|name| name == operation),
+            "{operation} {named:?}"
+        );
+    }
+    let workspace = body(reply_named(&replies, "topic_workspace")[0]);
+    assert!(
+        workspace
+            .get("cwd_change_requires_profile_transition")
+            .is_some(),
+        "{workspace}"
+    );
+    let published = body(reply_named(&replies, "publish_tasks")[0]);
+    assert_eq!(published["kind"], "task_publication", "{published}");
+    let task = published["ids"][0].as_str().unwrap().to_owned();
+    let listed = reply_named(&replies, "human_tasks");
+    let pending = body(listed[0]);
+    assert_eq!(pending["items"][0]["id"], json!(task), "{pending}");
+    assert_eq!(pending["items"][0]["state"], "pending", "{pending}");
+    let selected = body(reply_named(&replies, "human_task")[0]);
+    assert_eq!(
+        selected["action"], "Open the app and report playback.",
+        "{selected}"
+    );
+    let withdrawn = body(reply_named(&replies, "withdraw_task")[0]);
+    assert_eq!(withdrawn["kind"], "task_withdrawal", "{withdrawn}");
+    assert_eq!(withdrawn["state"], "withdrawn", "{withdrawn}");
+    assert_eq!(body(listed[1])["items"], json!([]), "{:?}", listed[1]);
+}
+
+/// The Claude general reads its workspace but cannot move it mid-turn: set_cwd
+/// and adopt bypass the busy and relocation fences, and checkpoint writes
+/// belong to the topic that owns the checkout.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_cannot_move_its_workspace_or_write_checkpoints_mid_turn() {
+    let fixture = Fixture::new(false, false);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fixture.script(json!([
+        ["topic_workspace", {"action":"set_cwd","path":elsewhere.path()}],
+        ["topic_workspace", {"action":"adopt"}],
+        ["project_checkpoint_shadow", {"action":"select_recovery","workspace":"w","projects":[],"effects":[]}],
+        ["project_checkpoint_shadow", {"action":"apply","checkout":".","delta":{}}],
+        ["topic_workspace", {"action":"status"}],
+        ["project_checkpoint_shadow", {"action":"workspace"}]
+    ]));
+    // (set_cwd, adopt, select_recovery, apply, status, workspace)
+    let id = human_original(&app, entry, "Move the general elsewhere").await;
+    let before = app.shared.store.get_session(entry).unwrap().unwrap().cwd;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 6, "{replies:#?}");
+    for reply in &replies[..2] {
+        assert_eq!(body(reply)["kind"], "topic_workspace_refused", "{reply}");
+    }
+    // Checkpoint operations are not a general controller operation: refused
+    // before the store for every action.
+    for reply in &replies[2..4] {
+        assert_eq!(reply["success"], false, "{reply}");
+    }
+    assert_eq!(replies[4]["success"], true, "{:?}", replies[4]);
+    assert_eq!(replies[5]["success"], false, "{:?}", replies[5]);
+    assert_eq!(
+        app.shared.store.get_session(entry).unwrap().unwrap().cwd,
+        before
+    );
+}
+
+/// A Claude general turn carrying a routed session result keeps the
+/// attributed-return restriction of a routed Claude topic.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_return_turn_reads_its_workspace_status_only() {
+    let fixture = Fixture::new(false, true);
+    let entry = fixture.entry;
+    let target = SessionKey::new(entry.chat_id, Some(5));
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    app.ensure_session(target, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(target, "worker-native")
+        .unwrap();
+    fixture.script(json!({"when":"conversation_attention","calls":[
+        ["topic_workspace", {"action":"status"}],
+        ["project_checkpoint_shadow", {"action":"workspace"}],
+        ["topic_workspace", {"action":"set_cwd","path":"/"}]
+    ]}));
+    let result = app
+        .shared
+        .store
+        .test_routed_result(entry, target, "first request");
+    workflows::returned(app.clone(), &result, HUMAN).unwrap();
+    let replies = wait_for("the return turn's controller calls", || {
+        let replies = fixture.replies();
+        (replies.len() == 3).then_some(replies)
+    })
+    .await;
+    assert_eq!(replies[0]["success"], true, "{replies:#?}");
+    assert_eq!(replies[1]["success"], false, "{replies:#?}");
+    assert_eq!(
+        body(&replies[2])["kind"],
+        "topic_workspace_refused",
+        "{replies:#?}"
+    );
+}
+
+/// publish_tasks with an ID already published: within one turn the original
+/// receipt returns. Deduplication is keyed by the logical (local) turn, as on
+/// Codex, so a later turn's declaration of the same ID is a new task.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_repeated_task_publication_across_turns() {
+    let fixture = Fixture::new(false, false);
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let publish = json!(["publish_tasks", {"schema":"telecodex.human-requests/v1","requests":[
+        {"id":"phone-test","title":"Test playback","action":"Open the app and report playback.","links":[]}]}]);
+    fixture.script(json!([publish.clone(), publish.clone()]));
+    let first = human_original(&app, entry, "Plan the playback test").await;
+    reply(&app, &first).await;
+    fixture.script(json!([publish.clone(), ["human_tasks", {}]]));
+    let second = human_original(&app, entry, "Plan it again").await;
+    reply(&app, &second).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 4, "{replies:#?}");
+    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
+    let ids: Vec<Value> = replies[..3]
+        .iter()
+        .map(|r| body(r)["ids"][0].clone())
+        .collect();
+    assert_eq!(ids[0], ids[1], "{replies:#?}");
+    assert_ne!(ids[0], ids[2], "{replies:#?}");
+    assert_eq!(body(&replies[3])["items"].as_array().unwrap().len(), 2);
 }

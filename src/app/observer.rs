@@ -370,31 +370,38 @@ mod diagnostic_tests {
                 "evidence":{"semantic":"x".repeat(8 * 1024)}})
         };
         let cards: Vec<_> = (0..40).map(card).collect();
-        let mut cursor = 0;
-        let mut seen = vec![];
-        loop {
-            let page = super::inventory_page(cards.clone(), cursor).unwrap();
-            assert!(
-                serde_json::to_vec(&page).unwrap().len() < 100 * 1024,
-                "{cursor}"
-            );
-            assert_eq!(page["total"], 40);
-            for item in page["candidates"].as_array().unwrap() {
-                seen.push(item["selector"].as_str().unwrap().to_owned());
+        // A Codex page fits the worker frame; a portable (Claude) page fits
+        // the controller reply bound.
+        for (budget, limit) in [
+            (super::INVENTORY_PAGE_BYTES, 100 * 1024),
+            (
+                super::PORTABLE_INVENTORY_PAGE_BYTES,
+                super::super::foreground::CONTROLLER_REPLY_CHARS,
+            ),
+        ] {
+            let mut cursor = 0;
+            let mut seen = vec![];
+            loop {
+                let page = super::inventory_page(cards.clone(), cursor, budget).unwrap();
+                assert!(page.to_string().chars().count() < limit, "{cursor}");
+                assert_eq!(page["total"], 40);
+                for item in page["candidates"].as_array().unwrap() {
+                    seen.push(item["selector"].as_str().unwrap().to_owned());
+                }
+                match page["next_cursor"].as_u64() {
+                    Some(next) => cursor = next as usize,
+                    None => break,
+                }
             }
-            match page["next_cursor"].as_u64() {
-                Some(next) => cursor = next as usize,
-                None => break,
-            }
+            assert_eq!(seen, (0..40).map(|n| format!("t{n}")).collect::<Vec<_>>());
         }
-        assert_eq!(seen, (0..40).map(|n| format!("t{n}")).collect::<Vec<_>>());
         // A single card larger than one page keeps its identity.
         let huge = vec![
             serde_json::json!({"selector":"t1","label":"big",
             "evidence":{"semantic":"x".repeat(200 * 1024)}}),
             card(2),
         ];
-        let page = super::inventory_page(huge, 0).unwrap();
+        let page = super::inventory_page(huge, 0, super::INVENTORY_PAGE_BYTES).unwrap();
         assert_eq!(page["candidates"][0]["selector"], "t1");
         assert!(page["candidates"][0]["evidence"].is_null());
         assert_eq!(page["next_cursor"], 1);
@@ -406,7 +413,9 @@ mod diagnostic_tests {
     fn portfolio_budget_reports_omitted_unicode_evidence_without_partial_records() {
         let first = serde_json::json!({"selector":"t7","evidence":"🦉".repeat(15_000)});
         let second = serde_json::json!({"selector":"t8","evidence":"🦉".repeat(15_000)});
-        let output = super::portfolio_response(vec![first.clone(), second]).unwrap();
+        let output =
+            super::portfolio_response(vec![first.clone(), second], super::INVENTORY_PAGE_BYTES)
+                .unwrap();
         assert_eq!(output["candidates"], serde_json::json!([first]));
         assert_eq!(output["omitted_selectors"], serde_json::json!(["t8"]));
         assert_eq!(output["selected_count"], 2);
@@ -631,7 +640,10 @@ async fn portfolio_inspection(
     Ok(result)
 }
 
-fn portfolio_response(items: Vec<serde_json::Value>) -> Result<serde_json::Value> {
+fn portfolio_response(
+    items: Vec<serde_json::Value>,
+    page_bytes: usize,
+) -> Result<serde_json::Value> {
     // The owner socket has a 256KiB reply limit. Leave ample envelope headroom
     // and report omissions instead of silently truncating selected evidence.
     let selected_count = items.len();
@@ -639,7 +651,7 @@ fn portfolio_response(items: Vec<serde_json::Value>) -> Result<serde_json::Value
     let mut omitted = Vec::new();
     for item in items {
         candidates.push(item);
-        if serde_json::to_vec(&candidates)?.len() > 90 * 1024 {
+        if serde_json::to_vec(&candidates)?.len() > page_bytes {
             if let Some(row) = candidates.pop() {
                 omitted.push(row["selector"].clone());
             }
@@ -673,16 +685,22 @@ struct CandidateToolArgs {
 /// One inventory page fits the Claude worker frame (128 KiB) with room for the
 /// reply envelope; the rest is read with next_cursor.
 const INVENTORY_PAGE_BYTES: usize = 90 * 1024;
+/// A portable (Claude) execution's inventory page, within its reply bound.
+const PORTABLE_INVENTORY_PAGE_BYTES: usize = 20 * 1000;
 
 /// Page retained inventory cards from `cursor`. Every page carries at least one
 /// card; a card larger than a page keeps its identity without its evidence.
-fn inventory_page(cards: Vec<serde_json::Value>, cursor: usize) -> Result<serde_json::Value> {
+fn inventory_page(
+    cards: Vec<serde_json::Value>,
+    cursor: usize,
+    page_bytes: usize,
+) -> Result<serde_json::Value> {
     let total = cards.len();
     let mut page = Vec::new();
     let mut next = None;
     for (index, mut card) in cards.into_iter().enumerate().skip(cursor) {
         page.push(card.clone());
-        if serde_json::to_vec(&page)?.len() > INVENTORY_PAGE_BYTES {
+        if serde_json::to_vec(&page)?.len() > page_bytes {
             page.pop();
             if page.is_empty() {
                 card["evidence"] = serde_json::Value::Null;
@@ -757,6 +775,12 @@ pub(super) fn tool_call(
                 if matches.len()!=1 || selected.contains(&matches[0]) {bail!("Select distinct unambiguous enrolled topics");}
                 selected.push(matches[0]);
             }
+            // A portable (Claude) execution gets pages within its reply bound.
+            let page_bytes = if request.harness == crate::execution::Harness::Codex {
+                INVENTORY_PAGE_BYTES
+            } else {
+                PORTABLE_INVENTORY_PAGE_BYTES
+            };
             let text = match args.mode.as_str() {
                 "inventory" => {
                     let mut inventory = vec![];
@@ -767,7 +791,7 @@ pub(super) fn tool_call(
                         let card=observed.map(|o|portfolio_evidence(o,false));
                         inventory.push(serde_json::json!({"selector":format!("t{}",t.topic_id),"label":t.name,"evidence":card}));
                     }
-                    inventory_page(inventory, args.cursor.unwrap_or(0))?.to_string()
+                    inventory_page(inventory, args.cursor.unwrap_or(0), page_bytes)?.to_string()
                 },
                 _ if args.cursor.is_some() => bail!("cursor pages inventory only"),
                 "inspect" if !selected.is_empty() => {
@@ -780,7 +804,7 @@ pub(super) fn tool_call(
                             Ok::<_,anyhow::Error>(serde_json::json!({"selector":format!("t{}",target.thread_id),"label":name,"evidence":evidence}))
                         }
                     })).buffered(2).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>>>()?;
-                    portfolio_response(items)?.to_string()
+                    portfolio_response(items, page_bytes)?.to_string()
                 },
                 "support" if selected.len()==1 => {
                     let target=selected[0];
