@@ -252,6 +252,25 @@ pub(super) async fn command(
             json!({"topic":request.topic,"predecessor":request.predecessor,"renewed":renewed}),
         );
     }
+    if let Some(selected) = args.strip_prefix("topics own-goal-allowed ") {
+        // A console types a session's own /goal outside Gateway turns only
+        // when no Coordinated Stop holds the topic and it is no arbiter topic.
+        let fields: Vec<&str> = selected.split_whitespace().collect();
+        let [chat, thread] = fields.as_slice() else {
+            bail!("Expected topics own-goal-allowed CHAT THREAD");
+        };
+        let cfg = routing::profile(&app.shared)?;
+        let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
+        let reason = if cfg.arbiter(key).is_some() {
+            Some("arbiter_topic")
+        } else if app.shared.store.stop_fenced(key)? {
+            Some("coordinated_stop")
+        } else {
+            None
+        };
+        return Ok(json!({"allowed": reason.is_none(), "reason": reason}));
+    }
     if let Some(selected) = args.strip_prefix("topics console-output ") {
         use base64::Engine as _;
         let fields: Vec<&str> = selected.split_whitespace().collect();
@@ -549,7 +568,10 @@ pub(super) async fn command(
         return super::foreground::recover_claude_console(app, human, &id, receipt).await;
     }
     if let Some(selected) = args.strip_prefix("input ") {
-        return conversation_inputs::command(app, human, selected).await;
+        // Boxed: the input command's future is large, and callers that await
+        // this dispatcher inline (tests' block_on, owner routes) keep it off
+        // their stack.
+        return Box::pin(conversation_inputs::command(app, human, selected)).await;
     }
     if let Some(selected) = args.strip_prefix("attach-active ") {
         return goals::attach_active(app, human, selected).await;

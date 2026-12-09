@@ -31,7 +31,7 @@ now dispatches on the selected harness (`src/app/general.rs`):
 | | Codex (default) | Claude |
 |---|---|---|
 | Idle general | native tool output of a new turn | attributed next-turn input |
-| Busy general | steer of the running turn (not heartbeat) | queued behind the running turn (heartbeat waits for idle) |
+| Busy general | steer of the running turn (not heartbeat) | steer of the running turn when the worker negotiated steering, else queued behind it (heartbeat waits for idle) |
 | Readiness | `bounded_idle_readiness` | session busy or a running portable/delivery turn |
 | Receipt | `workflow_native_outcome_attempt` | same, plus `general_deliveries` |
 
@@ -58,9 +58,39 @@ A restart turns another writer's queued deliveries into `retained_unsent` and
 its sending ones into `uncertain`, failing their local turns. Owner
 diagnostics: `general deliveries` on the owner socket (receipts, no content).
 
+### Steering a busy Claude general
+
+Once a general turn's worker reports `steer_ready`, the turn is offered
+(`AppShared::general_steer`) to later inputs until it ends:
+
+- a paired human's plain-text original (app or Telegram) enters it as a steer
+  with the human's priority, unless an earlier original still waits for its
+  own turn. While an earlier steer is unresolved, a later original is held
+  (`general_steer_held`) and released after it in ingress order, so a steer
+  the worker refuses never runs after a later original;
+- an attributed non-heartbeat return (workflow, routed, Live) enters it with
+  its reservation linked to that turn.
+
+Each steer is journaled (`conversation_inputs` / `general_deliveries`
+phases `steering` → `accepted` on the worker's receipt) and settled with
+the turn: replied/delivered and echoed with it, in ingress order, or
+unconfirmed. A steer the worker proves unsent (rejected, or a turn that
+requires a fresh execution) returns to the queue (an original) or to the
+reservation's bounded retry (a return); anything that may have reached the
+native session is never resent. An original that cannot be queued again
+finishes known unsent (`retained_unsent`), a visible outcome. Without a steering offer, inputs queue as
+before. The Codex general keeps its own session-worker steer path.
+
 Human originals to a Claude-served general take the existing Claude route
 (`capture_portable_turn` → `run_portable_turn`) without an explicit target,
 and name the general's topic and workspace as above.
+
+Like a routed Claude topic, such a turn negotiates native input acceptance
+for the paired human's original (status `native_acceptance: observed`) and,
+when the general is projected to a private Telegram chat with drafts, live
+progress. A Telegram original remembers its update
+(`general_telegram_originals`), so its native acceptance, or the receipt of
+a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`).
 
 ## Fresh general and echo
 
@@ -101,6 +131,21 @@ and name the general's topic and workspace as above.
   A heartbeat batch is reviewed inside the delivery turn that carries it.
   `candidates` `inventory` is paged (`cursor`, `next_cursor`) to fit one
   worker frame.
+- `topic_workspace` `status` and the live task operations (`publish_tasks`,
+  `human_tasks`, `human_task`, `withdraw_task`) bind to the Claude turn's
+  exact running controller execution, as the steer slot does on Codex.
+  `adopt` and `set_cwd` are refused in every Claude general turn: they would
+  bypass the busy and relocation fences; the owner workspace migration
+  (prepare, commit, settle) moves the folder while the general is idle.
+  `publish_tasks` deduplicates an ID within one logical turn, as on Codex.
+- Every controller reply to a Claude execution is at most 24,000 characters.
+  `capabilities` (then `{"cursor": next_cursor}`), `candidates` and
+  `conversation` page to fit; any other larger reply is withheld whole as a
+  `controller_reply_too_large` error naming the paging to use, never cut.
+  Exceptions: a provisional `response_draft` is cut at 1,600 characters
+  (`text_bounded`, `text_characters`); one conversation item or catalog
+  operation larger than a page is replaced by a marker (read the item with
+  `conversation_part`) and paging advances past it.
 
 Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
 [daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:
@@ -148,9 +193,9 @@ native session. Telegram cannot issue it.
 
 ## Remaining gaps
 
-Steer of a running Claude turn and Telegram `/goal` forwarding. Voice and
-files are fixture-qualified; their live receipt in the served general is not
-yet observed.
+Telegram `/goal` forwarding. Voice, files and steering are fixture-qualified;
+their live receipt in the served general (a steer into a running console turn
+included) is not yet observed.
 
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
 (`--rust` runs them).

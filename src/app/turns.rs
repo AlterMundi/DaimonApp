@@ -1742,6 +1742,7 @@ pub(super) async fn process_turn(
                 shared.store.set_session_busy(session.key, false)?;
                 let sink_for_success = sink.clone();
                 let sink_for_failure = sink.clone();
+                let answers = &shared.store;
                 let result = finalize_foreground_turn(
                     ForegroundTurnSuccess {
                         spanish: matches!(
@@ -1761,7 +1762,16 @@ pub(super) async fn process_turn(
                         }
                         send_generated_artifacts(&shared, &session, turn_id, &turn_workspace.out_dir, &summary.assistant_text).await
                     },
-                    || async move { sink_for_success.lock().await.finish(None).await },
+                    || async move {
+                        let mut sink = sink_for_success.lock().await;
+                        sink.finish(None).await?;
+                        // The human's original shows done only for an answer
+                        // Telegram accepted.
+                        if sink.answer_sent() {
+                            answers.record_turn_answer_sent(turn_id)?;
+                        }
+                        Ok(())
+                    },
                     |message| async move { sink_for_failure.lock().await.finish(Some(message)).await },
                 )
                 .await;
@@ -2381,6 +2391,15 @@ impl LiveTurnSink {
             self.flush(false).await?;
         }
         Ok(())
+    }
+
+    /// Telegram accepted this turn's whole answer as a direct message (a
+    /// projected topic publishes it instead, with its own receipt).
+    fn answer_sent(&self) -> bool {
+        self.shared.config.telegram.enabled
+            && !self.topic_projection
+            && self.message_committed
+            && !self.last_flushed_text.trim().is_empty()
     }
 
     async fn finish(&mut self, final_error: Option<String>) -> Result<()> {

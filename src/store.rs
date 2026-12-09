@@ -14,7 +14,7 @@ mod artifacts;
 pub(crate) use artifacts::ArtifactRecord;
 mod conversation_entry;
 mod conversation_inputs;
-pub(crate) use conversation_inputs::PrivateMatrixOrigin;
+pub(crate) use conversation_inputs::{PortableSteerBegin, PrivateMatrixOrigin};
 mod conversation_routing;
 pub use conversation_routing::{
     ConversationFocus, ConversationReply, ConversationRouteAction, ConversationRouting,
@@ -65,8 +65,8 @@ mod late_originals;
 mod silence;
 pub(crate) use gateway_goals::GOAL_CHANNEL;
 pub(crate) use silence::{
-    CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, cause_words,
-    human_channel,
+    CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, WaitingOriginal,
+    cause_words, human_channel,
 };
 mod live_context;
 mod live_tasks;
@@ -1266,14 +1266,17 @@ impl Store {
     }
 
     /// Whether the harness confirmed a native interruption of a local turn:
-    /// a cancelled turn, or a routed instruction whose native interrupt was
-    /// confirmed. Ending only Gateway's collector is not a native stop.
+    /// a cancelled turn, or a routed instruction or Claude-served general
+    /// original whose native interrupt was confirmed. Ending only Gateway's
+    /// collector is not a native stop.
     pub fn stop_order_native_confirmed(&self, turn: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND status='cancelled')
                  OR EXISTS(SELECT 1 FROM interaction_instructions
                      WHERE json_extract(doc,'$.local_turn')=?1
+                       AND json_extract(doc,'$.native_interrupt_confirmed')=1)
+                 OR EXISTS(SELECT 1 FROM conversation_inputs WHERE local_turn=?1
                        AND json_extract(doc,'$.native_interrupt_confirmed')=1)",
             [turn],
             |row| row.get(0),
@@ -3306,6 +3309,75 @@ mod tests {
                 .uncertain_update_ids(100, SessionKey::new(100, Some(7)))
                 .unwrap(),
             vec![1]
+        );
+    }
+
+    /// The reaction lifecycle on the real schema of a Codex turn: the
+    /// original's native receipt is the acceptance, the completed turn is
+    /// done for it and its acknowledged steers (also one acknowledged after
+    /// completion), an unacknowledged steer is not settled, each stage is
+    /// claimed once, and a later failure or receipt never replaces done.
+    #[test]
+    fn codex_turn_reaction_lifecycle_is_claimed_once_and_never_downgraded() {
+        let tmp = NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "first".to_string(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(session.id, &request).unwrap();
+        store.admit_update(&input(1, 100, "first")).unwrap();
+        store.begin_update(1).unwrap();
+        store.mark_update_queued(1).unwrap();
+        store.link_update_turn(1, turn).unwrap();
+        for id in [2, 3, 4] {
+            store.admit_update(&input(id, 100, "steer")).unwrap();
+            store.begin_update(id).unwrap();
+            store.begin_update_steer(id, turn).unwrap();
+        }
+        store.accept_update_steer(2).unwrap();
+        store.record_turn_native_thread(turn, "thread").unwrap();
+        store.native_input_receipt(turn, None, "native").unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![(100, 1, "accepted".to_owned())]
+        );
+        assert!(store.claim_reaction_lifecycle().unwrap().is_empty());
+        // Telegram accepted the answer: the completed turn is done for it.
+        store.record_turn_answer_sent(turn).unwrap();
+        store
+            .record_turn_finished(turn, "completed", Some("answer"))
+            .unwrap();
+        store.accept_update_steer(3).unwrap();
+        store.mark_update_steer_undetermined(4).unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![
+                (100, 1, "done".to_owned()),
+                (100, 2, "done".to_owned()),
+                (100, 3, "done".to_owned())
+            ]
+        );
+        store.record_turn_finished(turn, "failed", None).unwrap();
+        assert!(store.claim_reaction_lifecycle().unwrap().is_empty());
+
+        // A turn that fails without an answer is marked failed once.
+        let failing = store.record_turn_started(session.id, &request).unwrap();
+        store.admit_update(&input(5, 100, "second")).unwrap();
+        store.begin_update(5).unwrap();
+        store.mark_update_queued(5).unwrap();
+        store.link_update_turn(5, failing).unwrap();
+        store.record_turn_finished(failing, "failed", None).unwrap();
+        assert_eq!(
+            store.claim_reaction_lifecycle().unwrap(),
+            vec![(100, 5, "failed".to_owned())]
         );
     }
 

@@ -263,8 +263,8 @@ paired human, allowlist, accounts and resource grants are unchanged.
 Use the exact retained native-profile preimage from that update. Compare its
 normalized `receiving_authority` to the actual current profile as the service
 user. A Matrix-only transition must differ only in the intended
-`interaction.matrix_transport`, `matrix_inbox_channel` and `matrix_targets`
-fields. Unexpected authority differences stay explicit; do not reset credentials
+`interaction.matrix_transport` and `matrix_inbox_channel` fields (the retired
+`matrix_targets` key is ignored; destinations come from live tribe membership). Unexpected authority differences stay explicit; do not reset credentials
 or silently accept a broader scope.
 
 Reuse the receiver's existing same-scope companion requalification and voice

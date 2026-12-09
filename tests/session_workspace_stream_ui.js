@@ -165,8 +165,8 @@ if(require.main===module)(async()=>{
   assert(older.reads.some(route=>route.startsWith('interaction/sessions/b?')),'History fallback');
   assert.deepEqual(rendered(older).map(row=>row[1]),['Retained answer']);
 
-  // The receipt of an unanswered human original: received by the Gateway,
-  // then natively accepted by any harness (model working), none once answered.
+  // The lifecycle of a human original: received by the Gateway, natively
+  // accepted by any harness (model working), then done once answered.
   const r=journal();
   const receipts=()=>Object.fromEntries(IntegratorStream.thread(r.events).filter(item=>item.role==='user').map(item=>[item.text,item.receipt]));
   r.original('b','rc-1','Portable question',{update:41});r.instruction('b','rc-1','submitting',21);
@@ -179,9 +179,42 @@ if(require.main===module)(async()=>{
   r.add('b','status','native_input_receipts','42:native_accepted',null,{update_id:42,native_accepted:true,local_turn:22});
   assert.equal(receipts()['Codex question'],'working');
   r.reply('b',21,'Portable answer');
-  assert.deepEqual(receipts(),{'Portable question':undefined,'Codex question':'working'});
+  assert.deepEqual(receipts(),{'Portable question':'done','Codex question':'working'});
   r.reply('b',22,'Codex answer');
-  assert.deepEqual(receipts(),{'Portable question':undefined,'Codex question':undefined});
+  assert.deepEqual(receipts(),{'Portable question':'done','Codex question':'done'});
+  // A turn that ended without an answer is failed; an original retained
+  // unsent for capacity is held, and accepted again once taken up.
+  r.original('b','rc-3','Failing question',{update:43});r.instruction('b','rc-3','accepted',23);
+  assert.equal(receipts()['Failing question'],'received');
+  r.turn('b',23,'running');r.turn('b',23,'failed');
+  assert.equal(receipts()['Failing question'],'failed');
+  // A turn the human stopped is not a failure: the working label goes away.
+  r.original('b','rc-5','Stopped question',{update:45});r.instruction('b','rc-5','accepted',25);
+  r.turn('b',25,'running');
+  assert.equal(receipts()['Stopped question'],'working');
+  r.turn('b',25,'interrupted');
+  assert.equal(receipts()['Stopped question'],undefined);
+  r.original('b','rc-4','Held question',{update:44});r.instruction('b','rc-4','retained_unsent');
+  assert.equal(receipts()['Held question'],'held');
+  r.instruction('b','rc-4','accepted',24);r.turn('b',24,'running');
+  assert.equal(receipts()['Held question'],'working');
+  r.reply('b',24,'Held answer');
+  assert.equal(receipts()['Held question'],'done');
+  // A Claude-served general's original refused at its usage limit and
+  // retained for its single continuation is held, then answered.
+  r.original('entry','gq-1','General question',{channel:'conversation'});
+  r.add('entry','status','conversation_inputs','gq-1:sending',null,{input_id:'gq-1',phase:'sending',local_turn:31});
+  r.turn('entry',31,'failed');
+  r.add('entry','status','conversation_inputs','gq-1:claude_rejected',null,{input_id:'gq-1',phase:'claude_rejected',local_turn:31});
+  const general=()=>IntegratorStream.thread(r.events.filter(event=>event.topic==='entry')).find(item=>item.text==='General question').receipt;
+  assert.equal(general(),'failed');
+  r.add('entry','status','conversation_inputs','gq-1:retained',null,{input_id:'gq-1',phase:'retained',local_turn:null});
+  assert.equal(general(),'held');
+  r.add('entry','status','conversation_inputs','gq-1:sending:2',null,{input_id:'gq-1',phase:'sending',local_turn:32});
+  r.turn('entry',32,'running');
+  assert.equal(general(),'received');
+  r.reply('entry',32,'General answer');
+  assert.equal(general(),'done');
   const marked=boot({portableDeliveryText:label,streamPages:server(r.events.slice(0,4))});
   await marked.control.refresh('binding');await settle();
   marked.byText('Busy work').click();await settle();

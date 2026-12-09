@@ -2222,6 +2222,57 @@ class ConsoleQuota(unittest.TestCase):
         self.assertTrue(console.live_working(spinner))
         footer = f"{history}{rule}\n❯ \n{rule}\n  esc to interrupt\n"
         self.assertTrue(console.live_working(footer))
+        # A notice wrapped onto an indented continuation line is history too.
+        wrapped = ("● Usage limit reached · continuing automatically at 4am\n  · esc to cancel\n"
+                   "● Automatic continue cancelled\n")
+        self.assertFalse(console.live_working(f"{wrapped}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"))
+        # A tool still running in the last notice block is live; a finished one is not.
+        self.assertTrue(console.live_working(f"{history}● Bash(sleep 600)\n  ⎿  Running…\n{rule}\n❯ \n{rule}\n  x\n"))
+        self.assertFalse(console.live_working(f"● Bash(sleep 600)\n  ⎿  Running…\n{history}{rule}\n❯ \n{rule}\n  x\n"))
+
+    def test_console_working_and_siblings_read_only_the_live_region(self):
+        # Refactor, 2026-12-09 02:04-02:39Z: a scrollback "esc to cancel" made an
+        # idle console look busy, refused every seat transfer (console_writer_busy)
+        # and held its workspace siblings in await_workspace for 35 minutes.
+        console = load_console()
+        rule = "─" * 40
+        stale = ("● Usage limit reached · continuing automatically at 4am · esc to cancel\n\n"
+                 "● Automatic continue cancelled · /rate-limit-options to re-arm\n")
+        screens = {
+            "stale": f"{stale}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on\n",
+            # 2026-12-08 18:06-18:20Z: passively paused on a live quota countdown.
+            "quota": (f"✻ Worked for 3m\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                      "    Continuing automatically at 7pm · Esc to cancel\n"),
+            "quota-shells": (f"✻ Worked for 3m\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                             "    Continuing automatically at 7pm · Esc to cancel · 2 shells\n"),
+            "spinner": f"{stale}✻ Thinking… (esc to interrupt · 12s)\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n",
+            # A long task list pushes the spinner far above the composer.
+            "todo": (f"{stale}✻ Refactoring… (esc to interrupt · 4m 2s · ↓ 9.1k tokens)\n"
+                     + "".join(f"  ⎿  ☐ Step {n} of the plan\n" for n in range(1, 13))
+                     + f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"),
+            # Queued human messages under a spinner whose hint was cut off.
+            "queued": (f"{stale}✶ Compiling…\n"
+                       + "".join(f"> queued message {n}\n  with a second line\n" for n in range(1, 6))
+                       + f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"),
+            "quota-spinner": (f"✻ Thinking…\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                              "    Continuing automatically at 7pm · Esc to cancel\n"),
+        }
+        with TemporaryDirectory(prefix="claude-console-siblings-") as root:
+            console.STATE_ROOT = Path(root) / "state"
+            for name in screens:
+                expected = name != "stale"
+                with patch.object(console.Console, "screen", return_value=screens[name]):
+                    self.assertIs(console.Console("63").working(), expected, name)
+                    self.assertIs(console.idle_now(console.Console("63")), not expected, name)
+            workspace = Path(root) / "shared checkout"
+            workspace.mkdir()
+            mine = console.Console("71")
+            (console.Console("63").state / "workspace").write_text(str(workspace))
+            for name, holder in (("stale", None), ("quota", None), ("quota-shells", "63"), ("spinner", "63"),
+                             ("todo", "63"), ("queued", "63"), ("quota-spinner", "63")):
+                with (patch.object(console.Console, "server_alive", return_value=True),
+                      patch.object(console.Console, "screen", return_value=screens[name])):
+                    self.assertEqual(console.sibling_working(mine, str(workspace)), holder, name)
 
     def test_continuation_carries_the_quota_context_when_still_paused(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
@@ -2419,7 +2470,8 @@ class ConsolePoolFailover(unittest.TestCase):
                        "binary": "/fixture/claude", "slot": "ai002"}
         self.native = str(uuid4())
         self.events = []
-        self.console = SimpleNamespace(working=lambda: False, screen=lambda: "",
+        self.idle = "────────────────\n❯ \n────────────────\n  ⏵⏵ bypass permissions on\n"
+        self.console = SimpleNamespace(working=lambda: False, screen=lambda: self.idle,
                                        stop=lambda: self.events.append("stop"),
                                        owned_server=lambda: True, running_session=lambda: self.native)
 
@@ -2478,7 +2530,7 @@ class ConsolePoolFailover(unittest.TestCase):
         self.assertEqual(scope, self.module.account_scope("base-scope", self.target))
 
     def test_quota_history_does_not_prevent_handoff_after_countdown_is_cancelled(self):
-        self.console.working = lambda: True
+        self.console.working = lambda: self.module.live_working(self.console.screen())
         screen = ("● Usage limit reached · continuing automatically · esc to cancel\n"
                   "────────────────\n❯\n────────────────\n"
                   "⚠ Usage limit reached · limit resets 2:50am")
@@ -2499,6 +2551,35 @@ class ConsolePoolFailover(unittest.TestCase):
         self.console.screen = lambda: screen.replace("❯", "❯ draft") + countdown
         self.assertEqual(self.select(prior)[0]["reason"], "console_writer_busy")
         self.assertEqual(self.events, [])
+
+    def test_transfer_never_stops_a_console_still_in_use(self):
+        # Review of #1470: every move reason checks console_in_use before stop().
+        console = self.module
+        self.console.working = lambda: console.live_working(self.console.screen())
+        prior = {"sessionId": self.native, "scope": self.module.account_scope("base-scope", self.origin)}
+        rule = "────────────────"
+        busy = {
+            "draft": f"{rule}\n❯\u00a0half typed draft\n{rule}\n  ⏵⏵ bypass\n",
+            "background": f"{rule}\n❯ \n{rule}\n  ⏵⏵ bypass · 2 background tasks\n",
+            "tool": f"● Bash(sleep 600)\n  ⎿  Running…\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n",
+        }
+        early = {"reason": "claude_pool_headroom_handoff",
+                 "handoff": {"from": self.origin, "to": self.target, "reason": "headroom"}}
+        for name, screen in busy.items():
+            self.console.screen = lambda screen=screen: screen
+            member, _, moved = self.select(prior)
+            self.assertIn(member.get("reason"), ("console_not_idle", "console_writer_busy"), name)
+            self.assertFalse(moved, name)
+            member, _, moved = self.select(prior, select=lambda *_, **__: early)
+            self.assertEqual((member, moved), (self.origin, False), name)
+            self.assertEqual(self.events, [], name)
+        self.console.screen = lambda: self.idle
+        with patch.object(self.module, "active_subagents", return_value=2):
+            member, _, moved = self.select(prior)
+        self.assertEqual((member.get("reason"), moved), ("console_subagents_active", False))
+        self.assertEqual(self.events, [])
+        self.assertTrue(self.select(prior)[2])
+        self.assertEqual(self.events[0], "stop")
 
     def test_pinned_slot_reattests_scope_when_handoff_committed_but_start_failed(self):
         prior = {"sessionId": self.native, "scope": "retained-origin"}
@@ -3302,6 +3383,25 @@ worker.main(profile)
             self.assertEqual(json.loads(result.stdout.splitlines()[-1])["outcome"]["reason"],
                              "console_workspace_mismatch")
             self.assertEqual(json.loads(profile.read_text())["workspace"], str(base / "old"))
+
+
+class ConsoleEntrypointTest(unittest.TestCase):
+    def test_workspace_settle_is_a_reachable_entry_point(self):
+        """Gateway runs console-worker.py --workspace-settle PROFILE; the argv guard must accept it."""
+        import subprocess
+        import sys
+        import tempfile
+        worker = Path(__file__).with_name("console-worker.py")
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", str(worker), "--workspace-settle",
+                                     str(Path(directory) / "missing.json")], input="{}\n",
+                                    capture_output=True, text=True, timeout=30)
+        # The request names no workspace, so the settle itself refuses with its own
+        # receipt: the guard let the flag through (before the fix it exited 1, silent).
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["schema"], "daimon-gateway.claude-workspace-settle/v1")
+        self.assertFalse(receipt["settled"])
 
 if __name__ == "__main__":
     unittest.main()

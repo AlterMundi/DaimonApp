@@ -76,6 +76,19 @@ impl ConversationInput {
         let (Some(target), Some(local)) = (&self.portable, self.local_turn) else {
             return Ok(None);
         };
+        // A steer the worker answered separately keeps its own reply.
+        let separate: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(doc,'$.general_steer_reply') FROM conversation_inputs
+                 WHERE id=?1 AND human_id=?2 AND local_turn=?3",
+                params![self.id, self.human, local],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if separate.is_some() {
+            return Ok(separate);
+        }
         Ok(conn
             .query_row(
                 "SELECT assistant_text FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3
@@ -99,6 +112,30 @@ impl ConversationInput {
             .as_ref()
             .map(|reply| json!({"text":reply.text,"message_id":reply.event_id})))
     }
+}
+
+/// How a fresh original of the Claude-served general met its running turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortableSteerBegin {
+    /// Entered the running turn as a steer.
+    Begun,
+    /// Held behind an earlier unresolved steer; released after it.
+    Held,
+    /// Takes its own turn through the queue.
+    Declined,
+}
+
+/// Whether a steer of the general in `session` is still unresolved, or an
+/// original already waits held behind one.
+fn unresolved_steer_on(conn: &Connection, session: i64, except: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND id<>?2
+           AND retired=0 AND json_type(doc,'$.portable')='object'
+           AND (phase='steering'
+             OR (phase='retained' AND json_extract(doc,'$.general_steer_held')=1)))",
+        params![session, except],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn current_on(conn: &Connection, input: &ConversationInput) -> Result<bool> {
@@ -257,7 +294,41 @@ impl Store {
         files: Vec<crate::files::FileReference>,
         voice: Option<ConversationVoice>,
     ) -> Result<(ConversationInput, bool)> {
+        self.capture_portable_turn_with_context(
+            human, entry, binding, id, text, body, visual, files, voice, None, None,
+        )
+    }
+
+    /// A portable original with the device-reported context (a context-only
+    /// reply reference or playback progress) the app captured with it. The
+    /// context is retained on the original and rendered for the worker at
+    /// turn start; it never selects a destination by itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_portable_turn_with_context(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        binding: &str,
+        id: &str,
+        text: &str,
+        body: &MatrixDestination,
+        visual: Option<crate::visual::VisualSelection>,
+        files: Vec<crate::files::FileReference>,
+        voice: Option<ConversationVoice>,
+        reply: Option<super::ConversationReply>,
+        playback: Option<ConversationPlayback>,
+    ) -> Result<(ConversationInput, bool)> {
         body.validate()?;
+        if let Some(reply) = &reply {
+            anyhow::ensure!(
+                !reply.routes_by_gateway(),
+                "A routing selection is not context of a portable original"
+            );
+            reply.validate_context()?;
+        }
+        if let Some(playback) = &playback {
+            playback.validate()?;
+        }
         anyhow::ensure!(
             matches!(body, MatrixDestination::Body { .. }) && text.len() <= 16384,
             "Invalid selected portable destination"
@@ -280,9 +351,9 @@ impl Store {
             text,
             voice,
             true,
-            None,
+            reply,
             visual,
-            None,
+            playback,
             None,
             files,
             None,
@@ -428,7 +499,7 @@ impl Store {
                 doc=json_remove(json_set(doc,'$.quota_continuation',
                     json_object('refused_turn',local_turn,'resets_at',?4,'at',?5,
                         'failover',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END))),
-                    '$.queue_start_claimed')
+                    '$.queue_start_claimed','$.general_steer_held')
              WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND retired=0
                AND phase='claude_rejected'
                AND json_extract(doc,'$.subscription_limit.resets_at')=?4
@@ -457,13 +528,197 @@ impl Store {
             && admitted_on(&tx, &current, &self.instance_id)?
             && pending < 4;
         let phase = if ready { "queued" } else { "retained_unsent" };
+        // Admitted or declined, the original no longer waits behind a steer:
+        // a stale hold would otherwise hold every later original of the
+        // session once this one is retained again (a quota continuation).
         let changed = tx.execute(
-            "UPDATE conversation_inputs SET phase=?1
+            "UPDATE conversation_inputs SET phase=?1,doc=json_remove(doc,'$.general_steer_held')
             WHERE id=?2 AND instance_id=?3 AND phase='retained'",
             params![phase, input.id, self.instance_id],
         )?;
         tx.commit()?;
         Ok(ready && changed == 1)
+    }
+
+    /// Enter a fresh portable original of the Claude-served general into its
+    /// running turn `local`. Declined when an earlier original is still
+    /// waiting for its own turn, so ingress order is kept. Held when an
+    /// earlier steer is unresolved (or an original is already held behind
+    /// it): the worker may still refuse that steer and requeue it, so this
+    /// original waits and is released after it, never ahead of it.
+    pub(crate) fn portable_steer_begin(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<PortableSteerBegin> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_on(&tx, &input.id, input.human)?;
+        if current.phase != "retained"
+            || current.local_turn.is_some()
+            || current.portable.is_none()
+            || !admitted_on(&tx, &current, &self.instance_id)?
+        {
+            return Ok(PortableSteerBegin::Declined);
+        }
+        if unresolved_steer_on(&tx, current.session, &current.id)? {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.general_steer_held',json('true'))
+                 WHERE id=?1 AND phase='retained' AND instance_id=?2",
+                params![current.id, self.instance_id],
+            )?;
+            tx.commit()?;
+            return Ok(PortableSteerBegin::Held);
+        }
+        let waiting: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1 AND id<>?2
+               AND phase IN ('retained','queued') AND retired=0
+               AND json_type(doc,'$.portable')='object')",
+            params![current.session, current.id],
+            |r| r.get(0),
+        )?;
+        if waiting
+            || !crate::store::general_deliveries::general_turn_running_on(
+                &tx,
+                current.session,
+                current.human,
+                local,
+            )?
+        {
+            return Ok(PortableSteerBegin::Declined);
+        }
+        tx.execute(
+            "UPDATE conversation_inputs SET phase='steering',local_turn=?1,
+               doc=json_set(doc,'$.general_steer',json('true'))
+             WHERE id=?2 AND phase='retained' AND instance_id=?3",
+            params![local, current.id, self.instance_id],
+        )?;
+        tx.commit()?;
+        Ok(PortableSteerBegin::Begun)
+    }
+
+    /// Once no steer of the general is unresolved, take the originals held
+    /// behind it (and a steer the worker proved unsent) back for admission,
+    /// in ingress order. Nothing is taken while another steer is unresolved;
+    /// that steer's own resolution releases them.
+    pub(crate) fn portable_steer_release(
+        &self,
+        input: &ConversationInput,
+    ) -> Result<Vec<ConversationInput>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let steering: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_inputs WHERE session_id=?1
+               AND phase='steering' AND retired=0 AND json_type(doc,'$.portable')='object')",
+            [input.session],
+            |r| r.get(0),
+        )?;
+        if steering {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<(String, i64)> = {
+            let mut statement = tx.prepare(
+                "SELECT id,human_id FROM conversation_inputs WHERE session_id=?1 AND instance_id=?2
+                   AND phase='retained' AND local_turn IS NULL
+                   AND json_extract(doc,'$.general_steer_held')=1 ORDER BY rowid",
+            )?;
+            statement
+                .query_map(params![input.session, self.instance_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut released = Vec::with_capacity(ids.len());
+        for (id, human) in ids {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_remove(doc,'$.general_steer_held') WHERE id=?1",
+                [&id],
+            )?;
+            released.push(read_on(&tx, &id, human)?);
+        }
+        tx.commit()?;
+        Ok(released)
+    }
+
+    /// Admission of a general steer at the moment the worker would take it.
+    pub(crate) fn portable_steer_validate(&self, human: i64, id: &str, local: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let current = read_on(&conn, id, human)?;
+        anyhow::ensure!(
+            current.phase == "steering"
+                && current.local_turn == Some(local)
+                && admitted_on(&conn, &current, &self.instance_id)?
+                && crate::store::general_deliveries::general_turn_running_on(
+                    &conn,
+                    current.session,
+                    human,
+                    local,
+                )?,
+            "General steering admission changed"
+        );
+        Ok(())
+    }
+
+    /// The worker proved the steer never reached the native session: the
+    /// original is retained again for its own turn.
+    pub(crate) fn portable_steer_known_unsent(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        // Released with the originals held behind it, in ingress order.
+        Ok(conn.execute(
+            "UPDATE conversation_inputs SET phase='retained',local_turn=NULL,
+               doc=json_set(json_remove(doc,'$.general_steer'),'$.general_steer_held',json('true'))
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='steering' AND local_turn=?4",
+            params![input.id, input.human, self.instance_id, local],
+        )? == 1)
+    }
+
+    /// The steer may have reached the native session; it is never resent.
+    pub(crate) fn portable_steer_unconfirmed(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='claude_unconfirmed'
+             WHERE id=?1 AND human_id=?2 AND phase='steering' AND local_turn=?3",
+            params![input.id, input.human, local],
+        )?;
+        Ok(())
+    }
+
+    /// A typed stop order that interrupted the general's running turn is
+    /// consumed as a control: it never takes a turn of its own.
+    pub(crate) fn portable_input_interruption(&self, input: &ConversationInput) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE conversation_inputs SET phase='interruption'
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='retained'",
+            params![input.id, input.human, self.instance_id],
+        )?;
+        Ok(())
+    }
+
+    /// The worker's native receipt for the original of a running general
+    /// turn. Observation only: the reply and its echo settle with the turn.
+    pub(crate) fn record_portable_input_acceptance(
+        &self,
+        input: &ConversationInput,
+        local: i64,
+        native: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+             WHERE id=?1 AND human_id=?2 AND instance_id=?3 AND phase='sending' AND local_turn=?4
+               AND coalesce(json_extract(doc,'$.native_input_accepted'),0)=0
+               AND EXISTS(SELECT 1 FROM turns WHERE id=?4 AND status='running' AND native_thread_id=?5)",
+            params![input.id, input.human, self.instance_id, local, native],
+        )? == 1)
     }
 
     pub(crate) fn begin_portable_turn(
@@ -699,6 +954,16 @@ impl Store {
             "UPDATE conversation_inputs SET phase=?1 WHERE id=?2",
             params![phase, input.id],
         )?;
+        // The worker confirmed a native interruption of this exact session
+        // (a stop order or /interrupt): the evidence a stop confirmation reads.
+        if current.phase == "sending" && outcome["phase"] == "interrupted" {
+            tx.execute(
+                "UPDATE conversation_inputs SET doc=json_set(doc,'$.native_interrupt_confirmed',json('true'))
+                 WHERE id=?1 AND EXISTS(SELECT 1 FROM turns WHERE id=?2 AND native_thread_id IS NOT NULL
+                   AND native_thread_id=?3)",
+                params![input.id, local, outcome["sessionId"].as_str()],
+            )?;
+        }
         if let Some(failure) = outcome.get(crate::interaction::delivery_failure::OUTCOME_KEY) {
             let exposure = if current.phase == "sending" {
                 crate::interaction::TransportPhase::Submitting
@@ -722,6 +987,14 @@ impl Store {
                 params![input.id, record.to_string()],
             )?;
         }
+        let steered = crate::store::general_deliveries::settle_general_steers_on(
+            &tx,
+            current.session,
+            current.human,
+            local,
+            outcome,
+            phase == "claude_replied",
+        )?;
         if phase == "claude_replied"
             && !crate::client_surface::ClientSurface::is_deploy_canary(current.client)
         {
@@ -739,6 +1012,7 @@ impl Store {
                 &current.id,
                 author,
                 &current.text,
+                &steered,
             )?;
         }
         if let Some(limit) = limit {

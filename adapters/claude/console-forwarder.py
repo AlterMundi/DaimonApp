@@ -181,6 +181,9 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
         text = reply_text(row) if start >= floor else None
+        if text is None and start >= floor and not active:
+            # A goal continuation the human-waiting guard ended outside a Gateway turn.
+            text = guard_notice(row)
         if text and (not active or cursor["pending"] == row["uuid"]):
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
@@ -194,6 +197,259 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
         cursor.update(offset=position, pending=None, done=0)
     save_state(cursor_file, cursor)
     return True
+
+
+OWN_GOAL = "own-goal.json"
+GUARD_PREFIX = "[human-waiting guard]"
+WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+GOAL_TYPE_RETRY_SECONDS = 20
+GOAL_TYPE_ATTEMPTS = 3
+
+
+def guard_notice(row):
+    """A short topic line for a native goal continuation the guard ended."""
+    if not (isinstance(row, dict) and row.get("type") == "system"
+            and row.get("subtype") == "stop_hook_summary" and not row.get("isSidechain")
+            and row.get("preventedContinuation") is True and row.get("uuid")):
+        return None
+    reason = row.get("stopReason")
+    if not (isinstance(reason, str) and reason.startswith(GUARD_PREFIX)):
+        return None
+    return "Goal continuation held. " + reason[len(GUARD_PREFIX):].strip()
+
+
+def load_console():
+    """The console worker's own Console: one keystroke helper for every writer."""
+    spec = importlib.util.spec_from_file_location("claude_console_worker", Path(__file__).with_name("console-worker.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def accepted(result):
+    """post() answers a bool or (accepted, Gateway's reply)."""
+    return bool(result[0] if isinstance(result, tuple) else result)
+
+
+def own_goal_allowed(gateway, config, chat, thread):
+    """(allowed, reason): Gateway refuses while a Coordinated Stop holds the
+    topic or for an arbiter topic. Unreachable means not allowed now."""
+    try:
+        result = subprocess.run([gateway, "--control", config, "topics", "own-goal-allowed", chat, thread],
+                                capture_output=True, timeout=30)
+        reply = json.loads(result.stdout or b"{}") if result.returncode == 0 else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, None
+    if not isinstance(reply, dict):
+        return False, None
+    return reply.get("allowed") is True, reply.get("reason")
+
+
+def idle_with_empty_composer(screen):
+    """Claude is not working and its composer holds no draft."""
+    if not screen or any(marker in screen.lower() for marker in WORKING_MARKERS):
+        return False
+    if "❯" not in screen:
+        return False
+    draft = screen.rsplit("❯", 1)[-1].split("\n", 1)[0]
+    return not draft.strip()
+
+
+def goal_command(hold):
+    if hold.get("action") in ("clear", "complete"):
+        return "/goal clear"
+    condition = hold.get("newCondition")
+    if hold.get("action") == "set" and isinstance(condition, str) and condition.strip():
+        return "/goal " + " ".join(part.strip() for part in condition.splitlines() if part.strip())
+    return None
+
+
+def rows_after(path, offset, limit=4 * 1024 * 1024):
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(offset)
+            raw = stream.read(limit)
+    except (OSError, TypeError):
+        return []
+    rows = []
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def goal_applied(hold, rows):
+    """Whether a native goal sentinel written after the typed command confirms it."""
+    for row in rows:
+        status = row.get("attachment")
+        if (row.get("type") != "attachment" or row.get("isSidechain") or not isinstance(status, dict)
+                or status.get("type") != "goal_status" or status.get("sentinel") is not True):
+            continue
+        if hold["action"] in ("clear", "complete") and status.get("met") is True:
+            return True
+        if hold["action"] == "set" and status.get("met") is False and not status.get("failed"):
+            return True  # Claude may normalise the condition text; a new goal set after typing confirms.
+    return False
+
+
+def announce_text(hold, outcome=None):
+    if outcome == "refused":
+        return "Own goal change not applied: a Coordinated Stop or arbiter rule holds this topic."
+    if outcome == "unconfirmed":
+        return "Own goal change typed 3 times without native confirmation; continuations stay held."
+    action = hold.get("action")
+    return {"pause": "Paused its own goal; continuations are held.",
+            "resume": "Resumed its own goal.",
+            "clear": "Cleared its own goal.",
+            "complete": "Marked its own goal complete and cleared it.",
+            "set": f"Set its own goal: {hold.get('newCondition', '')}"[:PART_CHARS]}.get(action)
+
+
+def _guard():
+    spec = importlib.util.spec_from_file_location(
+        "human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def hold_still_current(hold, transcript_path):
+    """The hold still speaks for the console's goal: the native goal is the one
+    the session held (none, for a set made without a goal) and nobody typed a
+    prompt since (a human's newer /goal or message overrides the hold)."""
+    guard = _guard()
+    goal = guard.goal_state(transcript_path) if transcript_path else None
+    if (goal["id"] if goal else None) != hold.get("goalId"):
+        return False
+    offset = hold.get("offset")
+    return not (isinstance(offset, int) and guard.prompt_since(transcript_path, offset))
+
+
+def save_hold(path, operation, hold):
+    """Write the hold back only while it is still the one that was read."""
+    try:
+        current = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(current, dict) or current.get("operation") != operation:
+        return False
+    temporary = path.with_name(f"{path.name}.fw{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(hold))
+    os.replace(temporary, path)
+    return True
+
+
+def remove_hold(path, operation):
+    try:
+        current = json.loads(path.read_text())
+        if isinstance(current, dict) and current.get("operation") == operation:
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=post, console=None,
+                  lock=None, allowed=own_goal_allowed):
+    """Announce the session's own goal change and apply clear or set natively.
+
+    Typing happens only outside Gateway turns, after Gateway confirmed no
+    Coordinated Stop holds the topic, with the writer lease free (never waited
+    for) and, under that lease, no Gateway turn, Claude idle and its composer
+    empty. At most GOAL_TYPE_ATTEMPTS attempts; only a native goal sentinel
+    written after the keystroke confirms it. Gateway applies and announces a
+    change that a Gateway turn took (via "gateway"); here it is only removed
+    once confirmed."""
+    state = Path(state)
+    path = state / OWN_GOAL
+    try:
+        hold = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(hold, dict) or not isinstance(hold.get("operation"), str):
+        return
+    operation = hold["operation"]
+    changed = False
+
+    def announce(outcome=None):
+        key = "announced" if outcome is None else f"announced-{outcome}"
+        if hold.get(key):
+            return True
+        text = announce_text(hold, outcome)
+        source = str(uuid.uuid5(uuid.NAMESPACE_URL, f"own-goal/{operation}/{outcome or 'change'}"))
+        if text and accepted(send(gateway, config, chat, thread, source, text)):
+            hold[key] = True
+            return True
+        return False
+
+    local = hold.get("via") != "gateway"
+    if local and not hold.get("announced") and hold.get("action") in ("pause", "resume"):
+        changed |= announce()
+    if hold.get("action") == "resume" and (hold.get("announced") or not local):
+        remove_hold(path, operation)
+        return
+    command = goal_command(hold)
+    if command and isinstance(hold.get("typedOffset"), int) and transcript_path:
+        if goal_applied(hold, rows_after(transcript_path, hold["typedOffset"])):
+            if local:
+                announce()
+            remove_hold(path, operation)
+            return
+    attempts = int(hold.get("attempts", 0))
+    due = not hold.get("typedAt") or time.time() - hold["typedAt"] >= GOAL_TYPE_RETRY_SECONDS
+    if local and command and due and not hold.get("refused") and attempts >= GOAL_TYPE_ATTEMPTS:
+        changed |= announce("unconfirmed")
+    elif local and command and due and not hold.get("refused") and not (state / "turn-active").exists():
+        console = console or load_console().Console(state.name)
+        if idle_with_empty_composer(console.screen()):
+            ok, _reason = allowed(gateway, config, chat, thread)
+            if not ok and _reason is not None:
+                hold["refused"] = True
+                announce("refused")
+                if hold.get("action") == "set":
+                    remove_hold(path, operation)  # Nothing started; clear and complete keep holding.
+                    return
+                changed = True
+            elif ok:
+                with (lock or writer_lease)(state) as held:
+                    # Check again under the lease: a Gateway turn or a person may
+                    # have taken the console meanwhile, or set a newer goal.
+                    if held and not hold_still_current(hold, transcript_path):
+                        remove_hold(path, operation)
+                        return
+                    if (held and not (state / "turn-active").exists()
+                            and idle_with_empty_composer(console.screen())):
+                        size = Path(transcript_path).stat().st_size if transcript_path and Path(transcript_path).exists() else 0
+                        console.command(command)
+                        hold.update(typedAt=int(time.time()), typedOffset=size, attempts=attempts + 1)
+                        changed = True
+    if changed:
+        save_hold(path, operation, hold)
+
+
+class writer_lease:
+    """The console's writer lease, taken only when free (never waited for)."""
+
+    def __init__(self, state):
+        self.path = Path(state) / "writer.lock"
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        return False
 
 
 def main(state, chat, thread, gateway, config, pool_file=None):
@@ -210,6 +466,10 @@ def main(state, chat, thread, gateway, config, pool_file=None):
         if not path or not path.exists():
             continue
         delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path)
+        try:
+            own_goal_step(state, path, chat, thread, gateway, config)
+        except Exception:  # noqa: BLE001 - the own-goal step never stops forwarding
+            pass
         delay = FIRST_RETRY_SECONDS if delivered else min(delay * 2, MAX_RETRY_SECONDS)
 
 

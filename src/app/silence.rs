@@ -371,12 +371,184 @@ pub(super) async fn pass(app: &App, human: i64, cutoff: &str) -> Result<usize> {
         routing::notice_original(app.shared.clone(), instruction.origin, text);
         shown += 1;
     }
+    if let Err(error) = human_waiting_pass(app, human, cutoff, &settings, now) {
+        tracing::warn!(%error, "Human-waiting markers not updated; the next pass retries");
+    }
     if let Some(path) = settings.projection.as_deref() {
         let silent_before = (now - chrono::Duration::seconds(after)).to_rfc3339();
         let value = store.supervision_projection(human, cutoff, &silent_before, now.timestamp())?;
         write_projection(path, &value)?;
     }
     Ok(shown)
+}
+
+/// Human originals older than this no longer hold a console: a message stuck
+/// that long is a delivery failure the supervisor and Alerts report, not a
+/// reason to refuse a session's tools.
+const HUMAN_WAITING_WINDOW_SECONDS: i64 = 2 * 3600;
+
+fn human_waiting_dir(
+    settings: &crate::interaction::SupervisionConfig,
+) -> Option<std::path::PathBuf> {
+    if !settings.human_waiting {
+        return None;
+    }
+    settings.human_waiting_dir.clone().or_else(|| {
+        std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".local/state/dm-human-waiting"))
+    })
+}
+
+/// One console's waiting human originals: those queued behind other work and
+/// those already pasted into its running turn (steering), each with its count
+/// and oldest capture (UNIX seconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Waiting {
+    pub queued: usize,
+    pub queued_oldest: Option<i64>,
+    pub steering: usize,
+    pub steering_oldest: Option<i64>,
+}
+
+/// Per-console human-waiting markers, keyed by the Gateway session that names
+/// the console. The topic's own current root is not waiting. Read by the
+/// console hooks (docs/human-waiting.md).
+pub(super) fn waiting_markers(
+    waiting: &[crate::store::WaitingOriginal],
+    own_root: impl Fn(SessionKey) -> Option<String>,
+) -> std::collections::BTreeMap<i64, Waiting> {
+    let mut topics = std::collections::BTreeMap::<i64, Waiting>::new();
+    let mut roots = std::collections::HashMap::<SessionKey, Option<String>>::new();
+    for original in waiting {
+        let root = roots
+            .entry(original.target)
+            .or_insert_with(|| own_root(original.target));
+        if root.as_deref() == Some(original.id.as_str()) {
+            continue;
+        }
+        let entry = topics.entry(original.session).or_default();
+        let (count, oldest) = if original.steering {
+            (&mut entry.steering, &mut entry.steering_oldest)
+        } else {
+            (&mut entry.queued, &mut entry.queued_oldest)
+        };
+        *count += 1;
+        *oldest = Some(oldest.map_or(original.captured_at, |at| at.min(original.captured_at)));
+    }
+    topics
+}
+
+static WRITTEN_MARKERS: std::sync::Mutex<Option<std::collections::BTreeSet<i64>>> =
+    std::sync::Mutex::new(None);
+
+fn sync_waiting_markers(
+    dir: &std::path::Path,
+    topics: &std::collections::BTreeMap<i64, Waiting>,
+    human: Option<&str>,
+    now: i64,
+    valid_for: i64,
+) -> Result<()> {
+    let mut written = WRITTEN_MARKERS.lock().expect("marker mutex poisoned");
+    sync_markers_in(&mut written, dir, topics, human, now, valid_for)
+}
+
+/// Write or refresh each waiting console's marker and remove the markers of
+/// consoles nobody waits on any more. `written` is None before the first pass.
+/// A marker is valid until `now + valid_for`: a Gateway that stops writing
+/// never keeps a console refused.
+pub(super) fn sync_markers_in(
+    written: &mut Option<std::collections::BTreeSet<i64>>,
+    dir: &std::path::Path,
+    topics: &std::collections::BTreeMap<i64, Waiting>,
+    human: Option<&str>,
+    now: i64,
+    valid_for: i64,
+) -> Result<()> {
+    let previous = match written.take() {
+        Some(previous) => previous,
+        // First pass after a start: markers of an earlier Gateway are stale.
+        None => std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()?
+                            .strip_suffix(".json")?
+                            .parse::<i64>()
+                            .ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    if topics.is_empty() && previous.is_empty() {
+        *written = Some(previous);
+        return Ok(());
+    }
+    if !topics.is_empty() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    for (session, waiting) in topics {
+        let oldest = [waiting.queued_oldest, waiting.steering_oldest]
+            .into_iter()
+            .flatten()
+            .min();
+        let value = serde_json::json!({
+            "schema": "telecodex.human-waiting/v1",
+            "topic": session.to_string(),
+            "count": waiting.queued + waiting.steering,
+            "oldestCapturedAt": oldest,
+            "queued": waiting.queued,
+            "queuedOldestCapturedAt": waiting.queued_oldest,
+            "steering": waiting.steering,
+            "steeringOldestCapturedAt": waiting.steering_oldest,
+            "observedAt": now,
+            "validUntil": now + valid_for,
+            "human": human,
+        });
+        write_projection(&dir.join(format!("{session}.json")), &value)?;
+    }
+    for session in previous.difference(&topics.keys().copied().collect()) {
+        match std::fs::remove_file(dir.join(format!("{session}.json"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    *written = Some(topics.keys().copied().collect());
+    Ok(())
+}
+
+fn human_waiting_pass(
+    app: &App,
+    human: i64,
+    cutoff: &str,
+    settings: &crate::interaction::SupervisionConfig,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let Some(dir) = human_waiting_dir(settings) else {
+        return Ok(());
+    };
+    let not_before = (now - chrono::Duration::seconds(HUMAN_WAITING_WINDOW_SECONDS)).to_rfc3339();
+    let waiting = app
+        .shared
+        .store
+        .human_waiting(human, cutoff, &not_before, 256)?;
+    let topics = waiting_markers(&waiting, |key| routing::run_root(&app.shared, key));
+    let name = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|cfg| cfg.original_delivery.human_name.clone());
+    let valid_for = 3 * settings.interval_seconds.clamp(1, 30) as i64 + 2;
+    sync_waiting_markers(&dir, &topics, name.as_deref(), now.timestamp(), valid_for)
 }
 
 fn write_projection(path: &std::path::Path, value: &Value) -> Result<()> {
@@ -559,6 +731,84 @@ mod tests {
             assert!(text.chars().count() <= 120, "{text}");
             assert!(!text.contains('_') && !text.contains("Gateway"), "{text}");
         }
+    }
+
+    fn waiting(id: &str, thread: i64, at: i64, steering: bool) -> crate::store::WaitingOriginal {
+        crate::store::WaitingOriginal {
+            id: id.into(),
+            target: SessionKey {
+                chat_id: 5,
+                thread_id: thread,
+            },
+            session: thread + 1000,
+            captured_at: at,
+            steering,
+        }
+    }
+
+    #[test]
+    fn a_waiting_marker_counts_others_than_the_running_root() {
+        let rows = [
+            waiting("root", 7, 100, false),
+            waiting("a", 7, 120, false),
+            waiting("b", 7, 110, false),
+            waiting("s", 7, 140, true),
+            waiting("c", 9, 130, false),
+        ];
+        let topics = waiting_markers(&rows, |key| (key.thread_id == 7).then(|| "root".to_owned()));
+        assert_eq!(
+            topics.get(&1007),
+            Some(&Waiting {
+                queued: 2,
+                queued_oldest: Some(110),
+                steering: 1,
+                steering_oldest: Some(140)
+            })
+        );
+        assert_eq!(
+            topics.get(&1009).map(|w| (w.queued, w.steering)),
+            Some((1, 0))
+        );
+        // The running root alone is nobody waiting.
+        let only = waiting_markers(&rows[..1], |_| Some("root".to_owned()));
+        assert!(only.is_empty());
+    }
+
+    #[test]
+    fn waiting_markers_are_written_refreshed_and_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("markers");
+        std::fs::create_dir(&path)?;
+        // A marker left by an earlier Gateway is removed on the first pass.
+        std::fs::write(path.join("3.json"), "{}")?;
+        let mut written = None;
+        let mut topics = std::collections::BTreeMap::new();
+        sync_markers_in(&mut written, &path, &topics, None, 10, 8)?;
+        assert!(!path.join("3.json").exists());
+        // Nobody waiting and nothing written: no file system work at all.
+        assert_eq!(written, Some(Default::default()));
+        topics.insert(
+            7,
+            Waiting {
+                queued: 1,
+                queued_oldest: Some(100),
+                steering: 1,
+                steering_oldest: Some(90),
+            },
+        );
+        sync_markers_in(&mut written, &path, &topics, Some("Ana"), 130, 8)?;
+        let value: Value = serde_json::from_slice(&std::fs::read(path.join("7.json"))?)?;
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["oldestCapturedAt"], 90);
+        assert_eq!(value["queuedOldestCapturedAt"], 100);
+        assert_eq!(value["observedAt"], 130);
+        assert_eq!(value["validUntil"], 138);
+        assert_eq!(value["topic"], "7");
+        assert_eq!(value["human"], "Ana");
+        topics.clear();
+        sync_markers_in(&mut written, &path, &topics, None, 132, 8)?;
+        assert!(!path.join("7.json").exists());
+        Ok(())
     }
 
     #[test]

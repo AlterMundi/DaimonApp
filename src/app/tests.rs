@@ -542,6 +542,7 @@ pub(super) fn sample_app() -> (App, NamedTempFile) {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
@@ -3524,6 +3525,7 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
@@ -3713,6 +3715,7 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
         routing_runs: StdMutex::new(HashMap::new()),
+        general_steer: StdMutex::new(None),
         matrix_foreground_runs: StdMutex::new(HashMap::new()),
         worker_budget: attention::WorkerBudget::new(2),
         pending_task_text: Mutex::new(HashMap::new()),
@@ -4987,8 +4990,14 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
         "heartbeat_control",
         "workflow_status",
     ] {
+        // A catalog larger than one Claude reply is paged; every page names
+        // every operation.
         assert!(
-            capabilities["operations"].get(operation).is_some() || operation == "workflow_status",
+            capabilities["operations"].get(operation).is_some()
+                || capabilities["operation_names"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|name| name == operation))
+                || operation == "workflow_status",
             "{operation}"
         );
     }

@@ -91,6 +91,17 @@ jobs:
       - run: python -B tests/matrix_execution.py -v
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
+      # The --members reader replays adopted records through the SDK's own
+      # tribe membership registry, which the pinned SDK above predates.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: AlterMundi/daimon-matrix
+          ref: ac6551ad564ea81619916bd54648e2c54fb73602
+          path: .matrix-sdk-membership
+      - name: Qualify the adopted tribe membership reader
+        run: python -B tests/matrix_execution.py AdoptedMembersTests -v
+        env:
+          PYTHONPATH: .matrix-sdk-membership/src:.matrix-sdk-membership
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-matrix
@@ -224,6 +235,7 @@ jobs:
           python3 -B adapters/claude/account-pool-test.py
           python3 -B adapters/claude/account-switch-rehearsal-test.py
           python3 -B adapters/claude/console-forwarder-test.py
+          python3 -B adapters/claude/human-waiting-test.py
           python3 -B adapters/claude/pool-call-test.py
           python3 -B adapters/claude/seat-proxy-test.py
           python3 -B adapters/claude/steer_intent_test.py

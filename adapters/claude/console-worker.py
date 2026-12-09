@@ -40,6 +40,13 @@ account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
 WORKING_MARKERS = ("esc to interrupt", "esc to cancel")
+# Claude's active spinner: a glyph, a verb and an ellipsis ("✻ Thinking…").
+# A finished turn reads "✻ Worked for 3m", without the ellipsis.
+SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
+# A tool call still in progress under its notice ("⎿  Running…").
+RUNNING_TOOL = re.compile(r"⎿\s+running…")
+# Footer counts of work that outlives a turn ("2 background tasks", "1 shell").
+BACKGROUND_WORK = re.compile(r"\b\d+\s+(?:background\s+)?(?:tasks?|shells?|agents?)\b")
 STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 # The refusal names a clock time, and a weekly reset more than a day away
@@ -133,7 +140,7 @@ def load_profile(path):
     optional = {"configurationDirectory", "accountPoolFile", "sharedDmk", "effort", "codeMode", "forward",
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
                 "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers",
-                "separateSeat"}
+                "separateSeat", "humanWaitingDirectory"}
     if required - profile.keys() or profile.keys() - required - optional:
         raise ValueError("Invalid console profile")
     if proxied:
@@ -154,6 +161,9 @@ def load_profile(path):
             raise ValueError("Console profile paths must be absolute")
     if "accountPoolFile" in profile and not os.path.isabs(profile["accountPoolFile"]):
         raise ValueError("Console subscription pool must be absolute")
+    if "humanWaitingDirectory" in profile and not (isinstance(profile["humanWaitingDirectory"], str)
+                                                   and os.path.isabs(profile["humanWaitingDirectory"])):
+        raise ValueError("Console human-waiting directory must be absolute")
     if "workspaceLease" in profile and not isinstance(profile["workspaceLease"], bool):
         raise ValueError("Console workspace lease must be true or false")
     if "codeMode" in profile and not isinstance(profile["codeMode"], bool):
@@ -286,8 +296,9 @@ class Console:
         return out.stdout if out.returncode == 0 else ""
 
     def working(self):
-        text = self.screen().lower()
-        return any(marker in text for marker in WORKING_MARKERS)
+        # Only the live region counts: scrollback keeps old "esc to cancel"
+        # notices after a countdown was cancelled (2026-12-09).
+        return live_working(self.screen())
 
     def session_file(self):
         return self.state / "native-session"
@@ -1075,7 +1086,9 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
                     and (row.get("attachment") or {}).get("type") == "prompt_snapshot"
                     and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid")} - {None}):
                 snapshot = row  # Claude can record its prompt snapshot before the Stop summary.
-            if answer and row.get("type") == "system":
+            if answer and summary is None and guard_stop_summary(row):
+                summary = terminal = row  # The guard ended the turn; no continuation follows.
+            elif answer and row.get("type") == "system":
                 if (row.get("subtype") == "stop_hook_summary"
                         and row.get("parentUuid") in {answer.get("uuid"), met and met.get("uuid"),
                                                       snapshot and snapshot.get("uuid")} - {None}
@@ -1104,6 +1117,21 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
 
 
 
+def guard_stop_summary(row, native=None):
+    """The Stop receipt of a turn a Gateway-installed Stop hook ended with
+    continue:false (the human-waiting guard, the session's own goal hold or
+    the repetition guard's velocity breaker, each with its stopReason): no
+    continuation follows, so it is
+    the turn's terminal. Claude can write goal feedback, a stopped-continuation
+    notice or a paused-goal line around it, in any order."""
+    reason = row.get("stopReason")
+    return (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
+            and not row.get("isSidechain") and row.get("preventedContinuation") is True
+            and isinstance(reason, str) and bool(reason.strip())
+            and (native is None or row.get("sessionId") == native)
+            and bool(cmw.canonical_uuid(row.get("uuid"))))
+
+
 def trust_workspace(config, workspace):
     """Accept the folder-trust dialog in the owner's config before launch."""
     path = Path(config) / ".claude.json"
@@ -1121,10 +1149,32 @@ def trust_workspace(config, workspace):
     os.replace(temp, path)
 
 
-def hooks_settings(state, pool=None):
+HUMAN_WAITING_ROOT = Path.home() / ".local/state/dm-human-waiting"
+
+
+def human_waiting_marker(state, directory=None):
+    """The marker Gateway writes while a paired human original waits for this
+    console; the console is named by its Gateway session (the state name)."""
+    return Path(directory or HUMAN_WAITING_ROOT) / f"{Path(state).name}.json"
+
+
+def human_waiting_pre_hook(state, directory=None):
+    """The guard's PreToolUse hook. Its command starts with a shell test of the
+    marker, so a turn with nobody waiting runs no interpreter at all."""
+    script = str(adapter_link(state) / "human-waiting-hook.py")
+    marker = str(human_waiting_marker(state, directory))
+    run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, "pre", marker, str(state)))
+    command = "/bin/sh -c " + shlex.quote(f"[ -e {shlex.quote(marker)} ] || exit 0; exec {run}")
+    return [{"hooks": [{"type": "command", "command": command}]}]
+
+
+def hooks_settings(state, pool=None, waiting_dir=None):
+    # One Stop hook: the event log plus the human-waiting guard's Stop side.
     hook = [sys.executable, "-B", str(adapter_link(state) / "console-hook.py"), str(state / "events.jsonl")]
     command = " ".join(shlex.quote(part) for part in hook)
     entry = [{"hooks": [{"type": "command", "command": command}]}]
+    stop_hook = hook + [str(human_waiting_marker(state, waiting_dir))]
+    stop = [{"hooks": [{"type": "command", "command": " ".join(shlex.quote(part) for part in stop_hook)}]}]
     # Claude Code hands its status line command the account windows; keep them for /status.
     status = [sys.executable, "-B", str(adapter_link(state) / "console-statusline.py"),
               str(state / "statusline.json")]
@@ -1133,17 +1183,18 @@ def hooks_settings(state, pool=None):
         status.append(str(pool))
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
-    return {"hooks": {"Stop": entry, "UserPromptSubmit": entry},
+    return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
+                      "PreToolUse": human_waiting_pre_hook(state, waiting_dir)},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             "statusLine": {"type": "command", "command": " ".join(shlex.quote(part) for part in status)},
             "skipDangerousModePermissionPrompt": True}
 
 
 
-def write_settings(state, plugins=None, pool=None):
+def write_settings(state, plugins=None, pool=None, waiting_dir=None):
     settings = state / "settings.json"
     selected = {"enabledPlugins": plugins} if plugins is not None else {}
-    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool)}))
+    settings.write_text(json.dumps({**selected, **hooks_settings(state, pool, waiting_dir)}))
     settings.chmod(0o600)
     return settings
 
@@ -1153,7 +1204,7 @@ def launch_command(profile, native, resume, state, start, options=None):
     # own settings enable beyond it is switched off, whichever slot serves.
     plugins = (account_pool.session_plugins(profile["accountPoolFile"], profile.get("configurationDirectory"))
                if profile.get("accountPoolFile") else None)
-    settings = write_settings(state, plugins, profile.get("accountPoolFile"))
+    settings = write_settings(state, plugins, profile.get("accountPoolFile"), profile.get("humanWaitingDirectory"))
     options = system_prompt_options(start, profile["binary"]) if options is None else list(options)
     skills = profile.get("sharedSkillsDirectory")
     if skills:
@@ -1317,7 +1368,8 @@ def refresh_console_config(console, profile):
     effect when Claude next starts one. A failure here never refuses the turn.
     """
     try:
-        write_settings(console.state, pool=profile.get("accountPoolFile"))
+        write_settings(console.state, pool=profile.get("accountPoolFile"),
+                       waiting_dir=profile.get("humanWaitingDirectory"))
         mcp_config(profile, console.state)
     except (OSError, ValueError) as error:
         print(f"Console MCP config refresh failed: {type(error).__name__}", file=sys.stderr, flush=True)
@@ -1380,9 +1432,21 @@ def sibling_working(console, workspace):
             other = Console(state.name)
         except ValueError:
             continue
-        if other.server_alive() and other.working():
+        if other.server_alive() and other.working() and not passive_quota_wait(other.screen()):
             return state.name
     return None
+
+
+def passive_quota_wait(screen):
+    """A console only waiting on Claude's quota countdown: no turn, no spinner,
+    no background shells or agents. It writes nothing in the workspace, so it
+    must not hold siblings back (2026-12-08 18:06-18:20Z)."""
+    footer = idle_quota_footer(screen)
+    if not footer or re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer):
+        return False
+    live = live_region(screen) or []
+    return not any(SPINNER_LINE.match(line) or any(marker in line for marker in WORKING_MARKERS)
+                   for line in live)
 
 
 # Set by main() when a workspace lease must be awaited after the
@@ -1521,20 +1585,56 @@ def quota_waiting(console):
                     for line in footer.splitlines()))
 
 
-def live_working(screen):
-    """Whether the console is working now, read only from its live region.
+def live_split(screen):
+    """(live lines, lines of the last notice block) above the composer, or
+    None without a composer.
 
     Conversation history keeps old notices such as "Usage limit reached ·
     continuing automatically at … · esc to cancel" after the countdown was
-    cancelled. Only the footer below the composer and the spinner lines just
-    above it are live; notice lines ("●") are history.
+    cancelled. The live region is every line above the composer after the
+    last notice ("●") block: the spinner, its task list and queued messages,
+    however long. A notice wrapped onto indented continuation lines stays
+    history.
     """
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
+        return None
+    live, block, notice = [], [], False
+    for line in sections[-3].splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            notice = line.startswith("●")
+            if notice:
+                live, block = [], []  # Everything above a notice is history.
+        (block if notice else live).append(line.strip())
+    return live, block
+
+
+def live_region(screen):
+    split = live_split(screen)
+    return None if split is None else split[0]
+
+
+def live_working(screen):
+    """Whether the console is working now, read only from its live region
+    and the footer below the composer. A spinner line ("✻ Thinking…") counts
+    even when its "esc to interrupt" hint is cut off, and so does a tool call
+    still running in the last notice block ("● Bash(…)" / "⎿  Running…")."""
+    split = live_split(screen)
+    if split is None:
         return any(marker in screen.lower() for marker in WORKING_MARKERS)
-    above = [line.strip() for line in sections[-3].splitlines() if line.strip()][-6:]
-    live = [line for line in above if not line.startswith("●")] + [sections[-1]]
-    return any(marker in part for part in live for marker in WORKING_MARKERS)
+    live, block = split
+    if any(SPINNER_LINE.match(line) for line in live) or any(RUNNING_TOOL.match(line) for line in block):
+        return True
+    footer = re.split(r"(?m)^─{16,}\s*$", screen.lower())[-1]
+    return any(marker in part for part in live + [footer] for marker in WORKING_MARKERS)
+
+
+def background_work(screen):
+    """The footer reports background shells, tasks or agents still running."""
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None
 
 
 def idle_quota_footer(screen):
@@ -1542,9 +1642,11 @@ def idle_quota_footer(screen):
     if len(sections) < 3:
         return ""
     composer, footer = sections[-2:]
+    live = live_region(screen) or []
     if (not re.fullmatch(r"\s*❯\s*", composer)
             or "usage limit reached · limit resets" not in footer
-            or "esc to interrupt" in screen.lower()):
+            or "esc to interrupt" in footer
+            or any(SPINNER_LINE.match(line) or "esc to interrupt" in line for line in live)):
         return ""
     return footer
 
@@ -2034,11 +2136,16 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, "console_writer_busy")
             return kept({"reason": "console_writer_busy"}, "console_writer_busy")
+        # Whatever the reason for the move, never stop a console someone or
+        # something still uses: a typed draft, a running tool, background
+        # work, an attached client or active subagents.
+        busy = console_in_use(console, profile, native, profile["workspace"])
+        if busy:
+            if member["handoff"].get("reason") == "headroom":
+                return kept(origin, busy)
+            return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
-            # Count again right before the writer stops: an early move never cuts a working subagent.
             agents = active_subagents(profile, native)
-            if agents:
-                return kept(origin, "console_subagents_active")
         console.stop()
         if transfer is not None:
             account_pool.transfer_step(pool, transfer, "writer_retired")
@@ -2340,7 +2447,8 @@ def console_in_use(console, profile, native, source):
     attached client or recently active subagents all mean someone or
     something still uses it."""
     screen = console.screen()
-    if console.working() or blocking_dialog(screen) or not empty_composer(screen):
+    if (console.working() or blocking_dialog(screen) or not empty_composer(screen)
+            or background_work(screen)):
         return "console_not_idle"
     tmux = getattr(console, "tmux", None)
     if tmux is not None and tmux("list-clients", check=False, capture=True).stdout.strip():
@@ -2756,6 +2864,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
+    human_marker = console.state / "turn-human"
+    if start.get("humanOriginal") is True and not goal_condition:
+        # The human-waiting guard never refuses every tool of a human-driven turn.
+        human_marker.write_text(start["inputId"])
+    else:
+        human_marker.unlink(missing_ok=True)
     goal_marker = console.state / "turn-goal"
     if goal_condition and not live_replies:
         # Older collectors use the console forwarder while a native goal is open.
@@ -2945,7 +3059,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     continued_goal = {}
                     final_goal_status_id = final_prompt_snapshot_id = None
                     final_summary_id = transcript_finished_at = None
-                if final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
+                if final_answer_id and guard_stop_summary(row, native):
+                    # The guard ended a native goal continuation after this answer:
+                    # the summary closes the turn, whatever rows Claude writes around it.
+                    final_summary_id = row["uuid"]
+                    transcript_finished_at = time.monotonic()
+                elif final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
                     # An ordinary reply while an earlier session goal is active: the
                     # goal's Stop hook continues the work after the reply. The reply
@@ -3089,6 +3208,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             (console.state / "turn-goal").unlink()
         except FileNotFoundError:
             pass
+        (console.state / "turn-human").unlink(missing_ok=True)
         if listener:
             listener.close()
             try:
@@ -3100,7 +3220,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt", "--workspace-settle"}:
             raise ValueError("Select an owner console profile")
         if sys.argv[1] in {"--terminal-receipt", "--correction-receipt"}:
             profile, _ = load_profile(sys.argv[2])

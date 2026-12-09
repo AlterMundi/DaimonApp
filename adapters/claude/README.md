@@ -405,6 +405,13 @@ to the permission mode or native tool selection start a fresh Claude session.
 Tool effects use the process owner's existing OS permissions. Bash uses Claude
 Code's subprocess credential-environment scrub.
 
+Every console also carries the human-waiting guard
+(`human-waiting-hook.py`): while a paired human original waits, blocking tools
+are refused after 20 seconds, every main-conversation tool after 60 seconds,
+and a native goal continuation ends at its next Stop. A session can pause,
+resume, clear or set its own goal through `session_goal` also without a Gateway
+turn. See [Human waiting](../../docs/human-waiting.md).
+
 A work turn carries a Bash guard for blocking waits (`wait-guard.mjs`): a
 shell loop or watch that waits on a service or run gets a 120-second Bash
 timeout, and once such a wait was cut, the identical wait is refused for the

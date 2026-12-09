@@ -320,12 +320,10 @@ async fn create_selected(
         )
         .into());
     }
+    // Matrix members are selected live, through matrix_request only; a bare
+    // label shared with a local topic is refused there in favour of its address.
     if cfg.targets.len() >= crate::interaction::MAX_LOCAL_TARGETS
         || !cfg.resolve(&args.name).is_empty()
-        || cfg
-            .matrix_targets
-            .iter()
-            .any(|target| target.name.eq_ignore_ascii_case(&args.name))
     {
         return Err(PreflightRejection("destination_unavailable", "The title already selects a destination or destination capacity is full. Inspect candidates; do not create a duplicate.").into());
     }

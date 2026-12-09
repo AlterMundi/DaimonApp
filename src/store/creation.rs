@@ -35,15 +35,17 @@ pub(super) fn empty_topic_profile_on(
         .transpose()
 }
 
-fn topic_selector(config: &InteractionConfig, topic: i64, title: Option<String>) -> String {
+fn topic_selector(topic: i64, title: Option<String>) -> String {
     title
-        .filter(|name| selectable_title(config, name))
+        .filter(|name| selectable_title(name))
         .unwrap_or_else(|| format!("t{topic}"))
 }
 
 /// A title can select its topic when it is one token that cannot impersonate a
-/// stable tID selector, the owner-only entry alias or a Matrix target.
-fn selectable_title(config: &InteractionConfig, name: &str) -> bool {
+/// stable tID selector or the owner-only entry alias. Matrix members are
+/// selected live through matrix_request, which refuses a bare label shared
+/// with a local topic.
+fn selectable_title(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.eq_ignore_ascii_case("general")
@@ -54,10 +56,6 @@ fn selectable_title(config: &InteractionConfig, name: &str) -> bool {
             .strip_prefix('t')
             .or_else(|| name.strip_prefix('T'))
             .is_none_or(|value| value.parse::<i64>().is_err())
-        && !config
-            .matrix_targets
-            .iter()
-            .any(|target| target.name.eq_ignore_ascii_case(name))
 }
 
 pub(super) fn creation_scope_for_update(
@@ -177,7 +175,7 @@ impl Store {
                 if cfg.targets.iter().any(|t| t.topic_id == topic_id) {
                     continue;
                 }
-                let name = topic_selector(&cfg, topic_id, title);
+                let name = topic_selector(topic_id, title);
                 cfg.targets.push(Target {
                     topic_id,
                     name,
@@ -200,7 +198,7 @@ impl Store {
         })?;
         for row in renamed {
             let (topic_id, title) = row?;
-            if !selectable_title(&cfg, &title) {
+            if !selectable_title(&title) {
                 continue;
             }
             if let Some(target) = cfg
@@ -1843,7 +1841,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
-            matrix_targets: vec![],
+            matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
@@ -1947,7 +1945,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
-            matrix_targets: vec![],
+            matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
@@ -2587,7 +2585,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
-            matrix_targets: vec![],
+            matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
