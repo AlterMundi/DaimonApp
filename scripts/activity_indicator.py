@@ -460,6 +460,19 @@ def activity_topics(database, portable_supported):
         """).fetchall()
 
 
+def routed_portable(database, chat, topic):
+    """Whether the topic's latest turn ran outside Codex. Gateway's own /status
+    answers for those from the serving seat; a Codex supplement here would read
+    another account's quota (a retained Codex thread on a Claude topic)."""
+    try:
+        row = database.execute('''SELECT t.execution_harness FROM sessions s
+            JOIN turns t ON t.session_id=s.id WHERE s.chat_id=? AND s.thread_id=?
+            ORDER BY t.id DESC LIMIT 1''', (chat, topic)).fetchone()
+    except sqlite3.OperationalError:
+        return False  # Older bridge schema: Codex only.
+    return row is not None and row[0] not in (None, 'codex')
+
+
 def portable_activity(database, chat, topic, human, now):
     """Read active portable work from Gateway's existing ownership journal."""
     row = database.execute('''SELECT t.id,t.execution_harness,t.started_at,t.native_thread_id,
@@ -1026,6 +1039,8 @@ class StatusRequests:
                     continue
             if key not in reports:
                 continue  # Requires an authorized, current native topic binding.
+            if routed_portable(self.database, row['chat'], row['topic']):
+                continue  # Gateway answers with one reply from the serving seat.
             if bindings is not None:
                 current = self.database.execute('''SELECT s.codex_thread_id FROM sessions s
                     JOIN users u ON u.tg_user_id=s.creator_user_id
