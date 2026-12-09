@@ -3244,6 +3244,10 @@ class ConsoleWorkspaceSettle(unittest.TestCase):
         self.fake.clients = ""
         self.fake.screen_text = "header\n" + "─" * 20 + "\n❯ draft\n" + "─" * 20 + "\nfooter"
         self.assertEqual(self.worker.console_in_use(self.fake, {}, None, str(self.old)), "console_not_idle")
+        # A stopped console is never "in use": its empty capture blocked seat moves.
+        self.fake.server_alive = lambda: False
+        self.fake.screen_text = ""
+        self.assertIsNone(self.worker.console_in_use(self.fake, {}, None, str(self.old)))
 
     def test_crash_after_the_move_finishes_on_retry(self):
         # A crash between the transcript move and the profile rewrite: the

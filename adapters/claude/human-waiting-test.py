@@ -101,9 +101,11 @@ class Guard(unittest.TestCase):
 
     def test_after_20_seconds_blocking_tools_are_refused_with_the_human_named(self):
         marker(self.mark, count=2, age=25)
-        for tool in ("Poll", "REPL", "Bash", "Agent", "Monitor"):
+        for tool in ("Poll", "Bash", "Agent", "Monitor"):
             reply = self.pre(tool)
             self.assertEqual(reply["hookSpecificOutput"]["permissionDecision"], "deny", tool)
+        # Code Mode answers and works through REPL: refusing it froze the console.
+        self.assertIsNone(self.pre("REPL", code="1"))
         reason = self.pre("Poll")["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertTrue(reason.startswith("Ana is waiting (2 msgs, 2"), reason)
         self.assertIn("reply now, end the turn; continue work in the next turn or in subagents", reason)

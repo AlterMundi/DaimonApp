@@ -37,7 +37,9 @@ from pathlib import Path
 BLOCK_AFTER = 20
 BOUNDARY_AFTER = 60
 # Tools that wait or keep the turn open; a background launch is allowed.
-BLOCKING = {"Poll", "REPL", "Bash", "Agent", "Task", "Monitor", "Workflow", "TaskOutput", "Sleep"}
+# REPL is not one: in Code Mode every action, answering included, runs through
+# it, so refusing it froze the console with the human waiting (2026-12-09).
+BLOCKING = {"Poll", "Bash", "Agent", "Task", "Monitor", "Workflow", "TaskOutput", "Sleep"}
 BACKGROUND = {"Bash", "Agent", "Task"}
 GUARD_PREFIX = "[human-waiting guard]"
 OWN_GOAL = "own-goal.json"
