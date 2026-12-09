@@ -63,6 +63,19 @@ and a workspace suitable for the approved provider. The configured status comman
 read the same authenticated body before submission and for each status tool
 call. The MCP server returns only the verified binding fields.
 
+### A topic in its own folder
+
+The agy, Goose, Qwen and MiniMax profiles accept the optional
+`topicWorkspaceRoot`, an absolute canonical path equal to Gateway's
+`interaction.topic_workspace_root`. With it, the worker runs a topic in the
+folder Gateway selected for it. That is the profile's `cwd` or one
+owner-only folder directly under the root that holds Gateway's
+`.daimon-topic` claim. Any other directory is refused before the native
+session opens. Qwen also checks the selected folder for provider settings.
+Without the field, the worker keeps its fixed `cwd`, and Gateway refuses to
+create an empty topic for it. See "Creating a distinct work session" in
+[docs/interaction.md](../../docs/interaction.md).
+
 For an owner-managed local OpenAI-compatible endpoint, set `providerPort` in
 the private profile. Goose uses only `127.0.0.1` on that port. After confirming
 the effective catalog and body, the worker checks the listener before asking
@@ -337,7 +350,8 @@ profile contains `body`, `binary`, `cwd`, `stateRoot`, `model`,
 status reader must match the signed body, incarnation and manifest before
 the worker opens Qwen or reads its provider key. The owner-private guidance
 file supplies a separate ACP content block before the retained original.
-Select the same workspace in the topic and the profile.
+Select the same workspace in the topic and the profile, or name the topic
+workspace root (see "A topic in its own folder").
 Use an owner-private persistent state directory and the trusted pilot workspace.
 The worker uses the Singapore Token Plan endpoint and a dedicated Qwen home.
 Keep the key in the existing credential binding. The pilot refuses user or
