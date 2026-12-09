@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import tempfile
+import sys
 import threading
 import time
 import unittest
@@ -315,6 +316,51 @@ class SeatProxyTest(unittest.TestCase):
             path.write_text(json.dumps({**profile, **extra}))
             with self.assertRaises(ValueError):
                 console.load_profile(str(path))
+
+    def fake_claude(self, auth):
+        path = self.root / "fake-claude"
+        path.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps(auth) + "'\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def test_console_verifies_a_seat_proxied_login_by_its_proxy_route(self):
+        cmw = console.cmw
+        oauth = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
+        claude_ai = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                     "email": "seat@example.test"}
+        profile = {"binary": self.fake_claude(oauth), "workspace": str(self.root), "home": str(self.root),
+                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
+        env = console.seat_proxy_environment(profile)
+        self.assertTrue(cmw.account_verified(profile, env))
+        for broken in ({**env, "ANTHROPIC_UNIX_SOCKET": "/elsewhere.sock"},
+                       {k: v for k, v in env.items() if k != "ANTHROPIC_UNIX_SOCKET"},
+                       {**env, "ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
+                       {**env, "CLAUDE_CODE_OAUTH_TOKEN": "some-real-token"}):
+            self.assertFalse(cmw.account_verified(profile, broken))
+        self.assertFalse(cmw.account_verified({**profile, "binary": self.fake_claude({**oauth, "apiKeySource": "x"})}, env))
+        self.assertFalse(cmw.account_verified({**profile, "binary": self.fake_claude(claude_ai)}, env))
+        # An ordinary profile never accepts a token login.
+        ordinary = {"binary": self.fake_claude(oauth), "workspace": str(self.root), "subscriptionEmail": "seat@example.test"}
+        self.assertFalse(cmw.account_verified(ordinary, env))
+        self.assertTrue(cmw.account_verified({**ordinary, "binary": self.fake_claude(claude_ai)}, {}))
+
+    def test_console_check_profile_passes_the_proxy_route(self):
+        import subprocess
+        oauth = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
+        body = self.root / "body"
+        body.mkdir(mode=0o700)
+        profile = {"binary": self.fake_claude(oauth), "home": str(self.root), "workspace": str(self.root), "topicId": "7",
+                   "model": "opus", "body": {"beingRef": "b"}, "configurationDirectory": str(body),
+                   "seatProxy": {"socket": str(self.socket), "subscriptionType": "team"}}
+        path = self.root / "console.json"
+        worker = Path(console.__file__)
+        for auth, expected in ((oauth, 0), ({**oauth, "authMethod": "claude.ai"}, 1)):
+            profile["binary"] = self.fake_claude(auth)
+            path.write_text(json.dumps(profile))
+            os.chmod(path, 0o600)
+            result = subprocess.run([sys.executable, "-B", str(worker), "--check-profile", str(path)],
+                                    capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+            self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_observations_parse_unified_headers(self):
         parsed = proxy.observations([("anthropic-ratelimit-unified-5h-status", "allowed"),

@@ -349,6 +349,9 @@ class Transcript:
         return None
 
 
+SEAT_PROXY_PLACEHOLDER = "seat-proxy-placeholder-not-a-credential"
+
+
 def account_verified(profile, env):
     actual = subprocess.run([profile["binary"], "auth", "status"], env=env, cwd=profile["workspace"],
                             capture_output=True, timeout=5, check=True)
@@ -358,7 +361,9 @@ def account_verified(profile, env):
         # shared pool's seat proxy, which names no account to the body.
         return (auth.get("loggedIn") is True and auth.get("authMethod") == "oauth_token"
                 and auth.get("apiProvider") == "firstParty" and auth.get("apiKeySource") is None
-                and env.get("ANTHROPIC_UNIX_SOCKET") == profile["seatProxy"]["socket"])
+                and env.get("ANTHROPIC_UNIX_SOCKET") == profile["seatProxy"]["socket"]
+                and env.get("ANTHROPIC_BASE_URL") == "http://localhost"
+                and env.get("CLAUDE_CODE_OAUTH_TOKEN") == SEAT_PROXY_PLACEHOLDER)
     return (auth.get("loggedIn") is True and auth.get("authMethod") == "claude.ai"
             and auth.get("apiProvider") == "firstParty" and auth.get("apiKeySource") is None
             and auth.get("email") == profile["subscriptionEmail"])
