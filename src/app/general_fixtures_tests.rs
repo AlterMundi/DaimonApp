@@ -65,6 +65,8 @@ if script is not None:
     for call, (operation, arguments) in enumerate(script, 1):
         text = json.dumps(arguments)
         for k, v in memo.items():
+            if k == "CATALOG_NEXT":
+                text = text.replace('"$' + k + '"', v)
             text = text.replace("$" + k, v)
         print(json.dumps(dict(ids, type="controller_call", nativeSessionId=native, callId=call,
                               operation=operation, arguments=json.loads(text))), flush=True)
@@ -81,6 +83,12 @@ if script is not None:
                 memo["PARENT"] = first_input["instruction"]
             if "input_ref" in first_input:
                 memo["INPUT"] = str(first_input["input_ref"])
+        if isinstance(body, dict) and isinstance(body.get("ids"), list) and body["ids"]:
+            memo["TASK_ID"] = body["ids"][0]
+        if operation == "human_task" and isinstance(body, dict) and "revision" in body:
+            memo["REV_TASK"] = body["revision"]
+        if operation == "capabilities" and isinstance(body, dict) and body.get("next_cursor") is not None:
+            memo["CATALOG_NEXT"] = str(body["next_cursor"])
 while os.path.exists(os.path.join(state, "hang")):
     time.sleep(0.05)
 while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
@@ -966,4 +974,91 @@ async fn claude_general_reviews_its_heartbeat_batch() {
         fixture.starts()[1]["text"]
     );
     assert_eq!(body(&replies[0])["reviewed"], true, "{replies:#?}");
+}
+
+// --- Topic workspace and human tasks from a Claude-served general ---
+
+/// topic_workspace status and the live task operations (publish_tasks,
+/// human_tasks, human_task, withdraw_task) from a direct human turn of a
+/// Claude-served general, bound to that turn's exact controller execution.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_reads_its_workspace_and_manages_human_tasks() {
+    let fixture = Fixture::new(false, false).with_work_topic();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    fixture.script(json!([
+        ["topic_workspace", {"action":"status"}],
+        ["publish_tasks", {"schema":"telecodex.human-requests/v1","requests":[
+            {"id":"phone-test","title":"Test playback","action":"Open the app and report playback.","links":[]}]}],
+        ["human_tasks", {}],
+        ["human_task", {"id":"$TASK_ID"}],
+        ["withdraw_task", {"id":"$TASK_ID","revision":"$REV_TASK","reason":"The fixture no longer needs it"}],
+        ["human_tasks", {}],
+        ["capabilities", {}],
+        ["capabilities", {"cursor":"$CATALOG_NEXT"}],
+        ["candidates", {"mode":"inventory","selectors":[]}],
+        ["conversation", {}]
+    ]));
+    let id = human_original(&app, entry, "Plan the playback test").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 10, "{replies:#?}");
+    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
+    // Every reply to the Claude execution fits its tool output bound.
+    for reply in &replies {
+        let text = reply["text"].as_str().unwrap();
+        assert!(
+            text.chars().count() <= foreground::CONTROLLER_REPLY_CHARS,
+            "{} {}",
+            reply["operation"],
+            text.chars().count()
+        );
+    }
+    // The controller catalog is larger than one reply: it pages by operation,
+    // and its pages together name the operations this fixture used.
+    let catalog: Vec<Value> = reply_named(&replies, "capabilities")
+        .into_iter()
+        .map(body)
+        .collect();
+    assert!(catalog[0]["next_cursor"].is_u64(), "{}", catalog[0]);
+    let named: Vec<String> = catalog
+        .iter()
+        .flat_map(|page| page["operations"].as_object().unwrap().keys().cloned())
+        .collect();
+    for operation in [
+        "topic_workspace",
+        "publish_tasks",
+        "human_tasks",
+        "withdraw_task",
+        "candidates",
+    ] {
+        assert!(
+            named.iter().any(|name| name == operation),
+            "{operation} {named:?}"
+        );
+    }
+    let workspace = body(reply_named(&replies, "topic_workspace")[0]);
+    assert!(
+        workspace
+            .get("cwd_change_requires_profile_transition")
+            .is_some(),
+        "{workspace}"
+    );
+    let published = body(reply_named(&replies, "publish_tasks")[0]);
+    assert_eq!(published["kind"], "task_publication", "{published}");
+    let task = published["ids"][0].as_str().unwrap().to_owned();
+    let listed = reply_named(&replies, "human_tasks");
+    let pending = body(listed[0]);
+    assert_eq!(pending["items"][0]["id"], json!(task), "{pending}");
+    assert_eq!(pending["items"][0]["state"], "pending", "{pending}");
+    let selected = body(reply_named(&replies, "human_task")[0]);
+    assert_eq!(
+        selected["action"], "Open the app and report playback.",
+        "{selected}"
+    );
+    let withdrawn = body(reply_named(&replies, "withdraw_task")[0]);
+    assert_eq!(withdrawn["kind"], "task_withdrawal", "{withdrawn}");
+    assert_eq!(withdrawn["state"], "withdrawn", "{withdrawn}");
+    assert_eq!(body(listed[1])["items"], json!([]), "{:?}", listed[1]);
 }

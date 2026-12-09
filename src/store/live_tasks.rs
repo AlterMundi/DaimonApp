@@ -24,11 +24,12 @@ pub(super) fn actor_on(
     }
     let session:Option<i64>=conn.query_row("SELECT s.id FROM sessions s JOIN turns t ON t.session_id=s.id JOIN users u ON u.tg_user_id=s.creator_user_id
       WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1 AND s.force_fresh_thread=0
-      AND s.codex_thread_id=?4 AND t.id=?5 AND t.from_user_id=?3 AND t.native_thread_id=?4
+      AND s.codex_thread_id=?4 AND t.id=?5 AND t.from_user_id=?3
+      AND (t.native_thread_id=?4 OR (?7=1 AND t.execution_harness<>'codex'))
       AND t.status='running' AND t.completed_at IS NULL
       AND NOT EXISTS(SELECT 1 FROM interaction_native_messages m WHERE m.native_thread=?4 AND m.native_turn=?6 AND (m.phase='final_answer' OR m.phase IS NULL))
       AND NOT EXISTS(SELECT 1 FROM interaction_results r WHERE r.native_thread=?4 AND r.native_turn=?6)",
-      params![actor.key.chat_id,actor.key.thread_id,actor.human,actor.native,actor.local,actor.physical],|r|r.get(0)).optional()?;
+      params![actor.key.chat_id,actor.key.thread_id,actor.human,actor.native,actor.local,actor.physical,actor.integrator],|r|r.get(0)).optional()?;
     session.context("Task controller has no current owned execution")
 }
 fn scoped_query(selection: &str) -> String {
@@ -40,11 +41,14 @@ fn scoped_query_for(selection: &str, internal: bool) -> String {
     } else {
         "AND (s.id=?6 OR (?5=1 AND EXISTS(SELECT 1 FROM interaction_instructions i JOIN interaction_sources x ON x.id=i.input_id WHERE i.session_id=s.id AND x.human_id=?2 AND x.origin_chat=?3 AND x.origin_thread=?4 AND json_extract(i.doc,'$.local_turn')=h.local_turn)))"
     };
+    // A task turn is bound to its session's current binding identity. A
+    // Claude-served general's turn records its own native session, not that
+    // identity, so its harness rather than its thread ties it to the binding.
     format!("SELECT h.payload_json,h.state,s.id,s.chat_id,s.thread_id FROM human_interactions h
       JOIN sessions s ON s.id=h.session_id JOIN turns t ON t.id=h.local_turn JOIN users u ON u.tg_user_id=h.requester
       WHERE {selection} AND h.kind='task' AND h.requester=?2 AND s.creator_user_id=?2 AND u.allowed=1
       AND h.native_thread=s.codex_thread_id AND s.force_fresh_thread=0 AND t.session_id=s.id
-      AND t.from_user_id=?2 AND t.native_thread_id=h.native_thread
+      AND t.from_user_id=?2 AND (t.native_thread_id=h.native_thread OR t.execution_harness<>'codex')
       {scope}")
 }
 fn revision(actor: &LiveTaskActor<'_>, item: &HumanInteraction, key: SessionKey) -> String {

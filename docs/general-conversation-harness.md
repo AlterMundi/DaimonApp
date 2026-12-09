@@ -101,6 +101,13 @@ and name the general's topic and workspace as above.
   A heartbeat batch is reviewed inside the delivery turn that carries it.
   `candidates` `inventory` is paged (`cursor`, `next_cursor`) to fit one
   worker frame.
+- `topic_workspace` and the live task operations (`publish_tasks`,
+  `human_tasks`, `human_task`, `withdraw_task`) bind to the Claude turn's
+  exact running controller execution, as the steer slot does on Codex.
+- Every controller reply to a Claude execution is at most 24,000 characters.
+  `capabilities` (then `{"cursor": next_cursor}`), `candidates` and
+  `conversation` page to fit; any other larger reply is withheld whole as a
+  `controller_reply_too_large` error naming the paging to use, never cut.
 
 Role contract: [integrator-role-contract.md](integrator-role-contract.md). Boot:
 [daimon-boot-checklist.md](daimon-boot-checklist.md). Cut-over and rollback:

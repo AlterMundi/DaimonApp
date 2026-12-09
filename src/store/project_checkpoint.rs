@@ -197,6 +197,23 @@ struct CheckpointScope<'a> {
 impl CheckpointScope<'_> {
     fn authorize(&self, conn: &Connection, instance: &str) -> Result<()> {
         anyhow::ensure!(!self.closed.is_cancelled(), "Checkpoint invocation closed");
+        if self.invocation.harness.is_portable() && self.key == self.entry {
+            // A Claude-served general's own turn has no routed original: it
+            // holds the same controller execution as a Codex general turn,
+            // bound to its exact running local turn.
+            let binding = execution::controller_execution_on(
+                conn,
+                self.invocation.local_turn,
+                self.key,
+                self.human,
+                instance,
+            )?;
+            anyhow::ensure!(
+                binding.harness == self.invocation.harness,
+                "Checkpoint execution changed"
+            );
+            return Ok(());
+        }
         if self.invocation.harness.is_portable() {
             let parent =
                 interaction::instruction_on(conn, &self.invocation.native_turn, self.human)?

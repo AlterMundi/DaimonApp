@@ -533,8 +533,42 @@ fn controller_frame_matches(frame: &Value, native: &str, call: u64) -> bool {
         && frame["arguments"].to_string().len() <= 15600
 }
 
+/// The longest controller reply text a portable worker receives. Claude
+/// refuses longer tool output, so a larger reply is withheld whole with a
+/// structured paging error, never cut into invalid JSON.
+pub(super) const CONTROLLER_REPLY_CHARS: usize = 24_000;
+
+#[cfg(unix)]
+fn oversized_reply(operation: &Value, succeeded: bool, characters: usize) -> String {
+    let paging = match operation.as_str() {
+        Some("candidates") => {
+            "inventory: call again with cursor set to next_cursor; inspect or support: select one topic"
+        }
+        Some("conversation") => {
+            "follow the returned cursors; read one source with conversation_part and next_offset"
+        }
+        Some("session_requests") => "pass request_id to read one request",
+        _ => {
+            "use the operation's paging (cursor/next_cursor, offset/next_offset or before) or a narrower selection"
+        }
+    };
+    json!({"kind":"controller_reply_too_large","operation":operation,"characters":characters,
+        "limit":CONTROLLER_REPLY_CHARS,"operation_succeeded":succeeded,"reply_withheld":true,
+        "paging":paging,"retry":"Do not repeat an operation that changed state; read its retained outcome through a paged or narrower read."})
+    .to_string()
+}
+
 #[cfg(unix)]
 fn controller_response(frame: &Value, success: bool, text: String) -> Result<Value> {
+    let characters = text.chars().count();
+    let (success, text) = if characters > CONTROLLER_REPLY_CHARS {
+        (
+            false,
+            oversized_reply(&frame["operation"], success, characters),
+        )
+    } else {
+        (success, text)
+    };
     let mut response = json!({"schema":frame["schema"],"type":"controller_reply",
         "inputId":frame["inputId"],"sessionId":frame["sessionId"],"callId":frame["callId"],
         "success":success,"text":text});
@@ -544,6 +578,41 @@ fn controller_response(frame: &Value, success: bool, text: String) -> Result<Val
             json!("Controller result exceeds the worker frame. Inspect a smaller selection.");
     }
     Ok(response)
+}
+
+#[cfg(all(test, unix))]
+mod controller_reply_bound_tests {
+    use super::*;
+
+    fn frame() -> Value {
+        json!({"schema":"daimon-gateway.claude-turn/v2","inputId":"i","sessionId":"s","callId":3,
+            "operation":"candidates"})
+    }
+
+    #[test]
+    fn a_reply_within_the_bound_passes_unchanged() {
+        let text = json!({"items":"x".repeat(CONTROLLER_REPLY_CHARS - 20)}).to_string();
+        assert!(text.chars().count() <= CONTROLLER_REPLY_CHARS);
+        let response = controller_response(&frame(), true, text.clone()).unwrap();
+        assert_eq!(response["success"], true);
+        assert_eq!(response["text"], json!(text));
+    }
+
+    #[test]
+    fn an_oversized_reply_is_withheld_whole_with_a_paging_error() {
+        // Characters, not bytes: a multibyte reply is measured as Claude sees it.
+        let text = json!({"items":"🦉".repeat(CONTROLLER_REPLY_CHARS)}).to_string();
+        let response = controller_response(&frame(), true, text).unwrap();
+        assert_eq!(response["success"], false);
+        let reply = response["text"].as_str().unwrap();
+        assert!(reply.chars().count() < 1_000, "{reply}");
+        let error: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(error["kind"], "controller_reply_too_large");
+        assert_eq!(error["operation"], "candidates");
+        assert_eq!(error["operation_succeeded"], true);
+        assert_eq!(error["limit"], CONTROLLER_REPLY_CHARS);
+        assert!(error["paging"].as_str().unwrap().contains("next_cursor"));
+    }
 }
 
 #[cfg(unix)]

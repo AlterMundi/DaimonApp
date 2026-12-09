@@ -525,19 +525,32 @@ pub(super) async fn live_task_tool(
     {
         bail!("Task controller caller is not enrolled");
     }
-    let local = app
-        .workers
-        .lock()
-        .await
-        .get(&key)
-        .and_then(|w| {
-            w.steer
-                .lock()
-                .expect("steer mutex poisoned")
-                .as_ref()
-                .map(|s| s.turn_id)
-        })
-        .context("No current task controller execution")?;
+    let local = if integrator && request.harness.is_portable() {
+        // A Claude-served general has no Codex steer slot: its current
+        // execution is this invocation's own running controller turn.
+        let execution = app
+            .shared
+            .store
+            .controller_execution(request.local_turn, key, human)?;
+        anyhow::ensure!(
+            execution.harness == request.harness,
+            "Task controller execution changed"
+        );
+        request.local_turn
+    } else {
+        app.workers
+            .lock()
+            .await
+            .get(&key)
+            .and_then(|w| {
+                w.steer
+                    .lock()
+                    .expect("steer mutex poisoned")
+                    .as_ref()
+                    .map(|s| s.turn_id)
+            })
+            .context("No current task controller execution")?
+    };
     let actor = crate::store::LiveTaskActor {
         key,
         human,
