@@ -749,5 +749,192 @@ class ConsoleStatusLineTest(unittest.TestCase):
         self.assertNotIn("context", recorder.merge(later, {"session_id": str(uuid4())}, 300))
 
 
+def transcript_rows(*rows):
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+
+def user_text(text, meta=False):
+    return {"type": "user", "isMeta": meta, "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+
+def answer(ident, tokens=1000):
+    return {"type": "assistant", "message": {"id": ident, "role": "assistant",
+                                             "usage": {"input_tokens": tokens, "output_tokens": 10}}}
+
+
+class PoolBreakerTest(unittest.TestCase):
+    """The pool breaker: no seat failover for runaway sessions, alerts, holds and their release."""
+
+    KEY = "body-a:11111111-2222-3333-4444-555555555555"
+
+    def test_turn_text_is_classified_from_claude_code_and_gateway_markers(self):
+        reminder = "<system-reminder>context</system-reminder>"
+        cases = {"Please fix the test": "human", reminder + "\nhello": "human",
+                 "Stop hook feedback:\n[goal] keep going": "continuation",
+                 "Stop hook blocking error from command \"x\": not done": "continuation",
+                 "[Gateway goal, round 4] A goal set in the paired human's chain": "continuation",
+                 "<task-notification>done</task-notification>": "automatic", reminder: "automatic",
+                 "<command-name>/clear</command-name>": "command"}
+        for text, kind in cases.items():
+            self.assertEqual(pooler.classify_text(text), kind, text)
+        self.assertEqual(pooler.message_kind({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "ok"}, {"type": "text", "text": "hi"}]}), "tool")
+
+    def test_a_runaway_proxied_session_is_held_instead_of_failed_over_and_a_human_releases_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            observe = lambda kind, fp=None, at=now: pooler.breaker_observe(
+                slots.pool, key=self.KEY, kind=kind, fingerprint=fp, now=at)
+            self.assertEqual(observe("human", "h1"), {"held": False})
+            first = pooler.lease(slots.pool, key=self.KEY, now=now, guard=True)
+            # Two continuations and their tool loops: still allowed to fail over.
+            for index in range(2):
+                observe("continuation", f"c{index}")
+                observe("tool")
+            self.assertEqual(observe("continuation", "c1"), {"held": False})  # a retry is not a new turn
+            self.assertEqual(pooler.lease(slots.pool, key=self.KEY, now=now, exclude=[first["slot"]], guard=True,
+                                          )["moved"], True)
+            # The third consecutive continuation makes the session a runaway.
+            self.assertEqual(observe("continuation", "c2"), {"held": False, "runaway": "continuations"})
+            second = pooler.lease(slots.pool, key=self.KEY, now=now, guard=True)
+            held = pooler.lease(slots.pool, key=self.KEY, now=now, exclude=[second["slot"]], guard=True)
+            self.assertEqual(held["reason"], pooler.BREAKER_HELD)
+            self.assertEqual(held["held"], "failover_continuations")
+            # The pin did not move and every further request is refused, also tool work.
+            self.assertEqual(observe("tool")["reason"], pooler.BREAKER_HELD)
+            self.assertEqual(observe("continuation", "c3")["reason"], pooler.BREAKER_HELD)
+            report = pooler.report(slots.pool, now=now)
+            self.assertEqual([h["key"] for h in report["heldSessions"]], [self.KEY])
+            # A request repeating the last turn start (a retry) is not fresh; a new human prompt releases.
+            self.assertEqual(observe("human", "c3")["reason"], pooler.BREAKER_HELD)
+            self.assertEqual(observe("human", "h2"), {"held": False})
+            self.assertEqual(pooler.lease(slots.pool, key=self.KEY, now=now, guard=True)["slot"], second["slot"])
+            self.assertEqual(pooler.report(slots.pool, now=now)["heldSessions"], [])
+            records = pooler.breaker_alerts(slots.pool, producer_id="pool-breaker", receiving_scope="scope-a",
+                                            resource_ref="claude-pool")
+            holds = [r for r in records if r["tier"] == "hold"]
+            self.assertEqual([(r["state"], r["reason"]) for r in holds],
+                             [("open", "failover_continuations"), ("resolved", "human")])
+            self.assertEqual(holds[0]["incident"]["incident_id"], holds[1]["incident"]["incident_id"])
+            self.assertEqual([r["incident"]["revision"] for r in holds], [1, 2])
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from dashboard.alerts_contract import validate
+            for record in records:
+                validate(record["incident"], "IncidentInput")
+                self.assertNotIn("example.invalid", json.dumps(record))
+
+    def test_rate_and_spend_inside_one_turn_hold_the_session_until_the_owner_releases_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"perMinute": 5, "requests": 50, "tokens": 10_000,
+                                     "alertRequests": 1000, "alertTokens": 10 ** 9}
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
+            # A loop inside one human-started turn: no Stop event ever fires.
+            results = [pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now) for _ in range(5)]
+            self.assertEqual(results[-1]["reason"], pooler.BREAKER_HELD)
+            self.assertEqual(results[-1]["held"], "velocity")
+            self.assertEqual(pooler.release(slots.pool, self.KEY, now=now), {"key": self.KEY, "released": True})
+            self.assertEqual(pooler.release(slots.pool, self.KEY, now=now)["released"], False)
+            later = now + 120
+            self.assertEqual(pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=later), {"held": False})
+            self.assertFalse(pooler.breaker_spend(slots.pool, key=self.KEY, tokens=9_000, slot="ai001", now=later))
+            self.assertTrue(pooler.breaker_spend(slots.pool, key=self.KEY, tokens=2_000, now=later))
+            refused = pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=later)
+            self.assertEqual(refused["held"], "tokens")
+            opened = [r for r in pooler.breaker_alerts(slots.pool) if r["state"] == "open"][-1]
+            self.assertEqual(opened["detail"]["slot"], "ai001")
+            with self.assertRaises(ValueError):
+                pooler.release(slots.pool, "not a key")
+
+    def test_high_spend_alerts_once_per_window_and_resolves_when_the_window_falls_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"alertRequests": 4, "alertTokens": 50_000, "alertWindow": 600,
+                                     "requests": 1000, "tokens": 10 ** 9, "perMinute": 1000}
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 30,
+                                   context={"harness": "claude-code", "repeatedToolError": 3})
+            for index in range(6):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
+                pooler.breaker_spend(slots.pool, key=self.KEY, tokens=1000, slot="ai002", now=now + index)
+            spend = [r for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "spend"]
+            self.assertEqual(len(spend), 1)  # one incident per session and window
+            self.assertEqual(spend[0]["state"], "open")
+            detail = spend[0]["detail"]
+            self.assertEqual((detail["windowRequests"], detail["slot"], detail["repeatedToolError"],
+                              detail["harness"]), (4, "ai002", 3, "claude-code"))
+            self.assertEqual(detail["minutesSinceHuman"], 0)
+            self.assertEqual(pooler.report(slots.pool, now=now)["highSpendSessions"][0]["key"], self.KEY)
+            pooler.breaker_sweep(slots.pool, now=now + 700)
+            records = pooler.breaker_alerts(slots.pool, producer_id="pool-breaker", receiving_scope="scope-a",
+                                            resource_ref="claude-pool")
+            spend = [r for r in records if r["tier"] == "spend"]
+            self.assertEqual([(r["state"], r["reason"]) for r in spend], [("open", "spend"), ("resolved", "fell_back")])
+            self.assertEqual(spend[0]["incident"]["severity"], "warning")
+            self.assertEqual(spend[1]["incident"]["processing_state"], "resolved")
+            # A new window may raise a new incident.
+            for index in range(5):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 800 + index)
+            self.assertEqual(len([r for r in pooler.breaker_alerts(slots.pool, after=spend[1]["id"])
+                                  if r["tier"] == "spend"]), 1)
+
+    def test_broker_holds_an_automatic_session_instead_of_failing_it_over(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native, humanOriginal=True)
+            _, path, _ = slots.transcript(0, native)
+            rows = [user_text("Please fix the test"), answer("m1")]
+            for index in range(3):
+                rows += [user_text("Stop hook feedback:\nkeep going", meta=True), answer(f"m{index + 2}")]
+            private_write(path, transcript_rows(*rows))
+            self.assertEqual(pooler.transcript_activity(path),
+                             {"continuations": 3, "requests": 4, "tokens": 4040})
+            pooler.record_limit(slots.pool, native, int(time.time()) + 600)
+            # A human original is never held and still fails over.
+            offered = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=True)
+            self.assertIn("handoff", offered)
+            # A Gateway turn without a human (goal round, quota continuation) is held, not moved.
+            held = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertEqual((held["reason"], held["held"]), (pooler.BREAKER_HELD, "failover_continuations"))
+            self.assertNotIn("handoff", held)
+            again = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertEqual(again["reason"], pooler.BREAKER_HELD)
+            target = offered["handoff"]["to"]["email"]
+            refused = pooler.hand_off(slots.pool, home=slots.home, workspace=slots.workspace, native=native,
+                                      origin=first["email"], target=target, authenticate=slots.authenticate)
+            self.assertEqual(refused["reason"], pooler.BREAKER_HELD)
+            capacity = pooler.capacity_status(slots.pool, native=native, home=slots.home, workspace=slots.workspace,
+                                              original={"email": first["email"], "configurationDirectory": None,
+                                                        "binary": "/claude"}, authenticate=slots.authenticate)
+            self.assertEqual(capacity["held"]["reason"], "failover_continuations")
+            # The owner's release ends the hold; the transcript still shows the
+            # same automatic run, so the next automatic turn is held again.
+            subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("account-pool.py")), "release",
+                            str(self.pool_file(slots)), native], check=True, capture_output=True)
+            self.assertEqual(slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)["reason"],
+                             pooler.BREAKER_HELD)
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64, humanOriginal=True))
+            # Callers that do not pass the marker keep today's behaviour.
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64))
+
+    def pool_file(self, slots):
+        path = Path(slots.root) / "pool.json"
+        private_write(path, json.dumps(slots.pool).encode())
+        return path
+
+    def test_pool_file_breaker_bounds_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            for bad in ({"turns": 0}, {"unknown": 1}, {"tokens": "many"}, []):
+                slots.pool["breaker"] = bad
+                with self.assertRaises(ValueError):
+                    pooler.load_pool(str(self.pool_file(slots)))
+            slots.pool["breaker"] = {"turns": 4}
+            self.assertEqual(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["turns"], 4)
+
+
 if __name__ == "__main__":
     unittest.main()

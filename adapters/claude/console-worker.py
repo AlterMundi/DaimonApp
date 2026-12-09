@@ -2080,7 +2080,7 @@ def active_subagents(profile, native, now=None):
         return 0
 
 
-def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True):
+def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
     With failover on, a resumed session whose pinned slot is limited, expired
@@ -2097,6 +2097,9 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         original={"email": profile["subscriptionEmail"],
                   "binary": profile["binary"], "configurationDirectory": profile.get("configurationDirectory")},
         allowHandoff=allow_handoff, activeAgents=agents,
+        # Gateway's turn marker arms the pool breaker: a human original clears it,
+        # an automatic turn of a runaway session is held instead of moved.
+        humanOriginal=human_original,
         # An arbiter console starts on a slot no other session is using (no move on resume: it would restart).
         separate=profile.get("separateSeat") is True,
     )
@@ -2249,7 +2252,8 @@ def main(path):
             # A workspace relocation moves history inside one slot; it never
             # combines with a slot move, as in the SDK worker.
             member, scope, moved = pooled_account(pool, profile, scope, prior, native, console,
-                                                  allow_handoff=not acknowledgement and "relocation" not in start)
+                                                  allow_handoff=not acknowledgement and "relocation" not in start,
+                                                  human_original=start.get("humanOriginal") is True)
             if "reason" in member:
                 refused = {"phase": "not_submitted", "reason": member["reason"]}
                 if "resetsAt" in member:

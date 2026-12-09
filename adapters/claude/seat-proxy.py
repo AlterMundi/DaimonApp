@@ -32,6 +32,13 @@ Anthropic API. The response streams back unchanged.
   remote sessions, connectors) that other bodies on the same seat created.
 - Never logged: credentials, request or response bodies. Logged: body, slot,
   method, path, status and whether the request was retried.
+- Pool breaker (docs/claude-credential-pool.md#pool-breaker): each request of
+  a native session is classified in memory (a fresh human prompt, an automatic
+  continuation, or work inside the running turn) and counted with the tokens
+  its answer used. High spend without a human message raises one alert; past
+  the hard bound, or when a session whose recent turns are automatic would
+  move to another slot, the session is held and gets a 403 that says so.
+  Only counts, flags and hashes reach the broker, never content.
 
   seat-proxy.py serve CONFIG
   seat-proxy.py bridge --listen UNIX_SOCKET --vsock-port PORT [--cid 2]
@@ -70,6 +77,7 @@ CONFIG (private, 0600):
 from contextlib import closing
 from datetime import datetime, timezone
 import argparse
+import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -106,6 +114,90 @@ LENGTH = re.compile(r"[0-9]{1,10}")
 ALLOWED = {("POST", "/v1/messages"), ("POST", "/v1/messages/count_tokens")}
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = {"host": "api.anthropic.com", "port": 443, "tls": True}
+# Claude Code marks requests that are not the main conversation's own turns.
+AUXILIARY_CLASSES = {"compaction", "auxiliary"}
+USAGE_LIMIT = 8 * 1024 * 1024
+
+
+def classify_request(headers, payload):
+    """(kind, fingerprint, context) of one /v1/messages request for the pool breaker.
+
+    Heuristic over what Claude Code sends (see account-pool.py classify_text):
+    a subagent's request (x-claude-code-agent-id) continues its parent's turn;
+    compaction and auxiliary requests (titles, memory passes) are not counted;
+    otherwise the last message decides. The fingerprint (message count and
+    text, hashed) makes a retried request the same turn and a human repeating
+    the same words a new one. The context has counts and flags only.
+    """
+    lowered = {key.lower(): value for key, value in headers.items()}
+    if (lowered.get("x-claude-code-auxiliary-type") or lowered.get("x-claude-code-compaction")
+            or lowered.get("x-claude-code-request-class", "").lower() in AUXILIARY_CLASSES):
+        return "auxiliary", None, None
+    try:
+        body = json.loads(payload or b"{}")
+    except ValueError:
+        return "unknown", None, None
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list) or not messages or not isinstance(messages[-1], dict):
+        return "unknown", None, None
+    errors, kinds = {}, []
+    for message in messages[-40:]:
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+                digest = hashlib.sha256(json.dumps(block.get("content"), sort_keys=True).encode()).hexdigest()
+                errors[digest] = errors.get(digest, 0) + 1
+        if isinstance(message, dict) and message.get("role") == "user":
+            kinds.append(pooler.message_kind(message))
+    context = {"harness": "claude-code", "toolErrors": sum(errors.values()),
+               "repeatedToolError": max(errors.values(), default=0),
+               "continuationTurns": kinds.count("continuation")}
+    if lowered.get("x-claude-code-agent-id"):
+        return "tool", None, context
+    last = messages[-1]
+    if last.get("role") != "user":
+        return "unknown", None, context
+    kind = pooler.message_kind(last)
+    if kind not in ("human", "continuation", "automatic"):
+        return ("tool" if kind == "tool" else "unknown"), None, context
+    text = json.dumps(last.get("content"), sort_keys=True)
+    return kind, hashlib.sha256(f"{len(messages)}:{text}".encode()).hexdigest(), context
+
+
+class UsageMeter:
+    """Weighted tokens of one answer, read from its usage fields as it streams; nothing else is kept."""
+
+    def __init__(self, content_type):
+        self.stream = "text/event-stream" in (content_type or "")
+        self.pending, self.body, self.usage = b"", b"", {}
+
+    def feed(self, chunk):
+        if not self.stream:
+            if len(self.body) + len(chunk) <= USAGE_LIMIT:
+                self.body += chunk
+            return
+        lines = (self.pending + chunk).split(b"\n")
+        self.pending = lines.pop()
+        if len(self.pending) > USAGE_LIMIT:
+            self.pending = b""
+        for line in lines:
+            if line.startswith(b"data:") and b'"usage"' in line:
+                try:
+                    event = json.loads(line[5:])
+                except ValueError:
+                    continue
+                usage = (event.get("message") or {}).get("usage") if event.get("type") == "message_start" \
+                    else event.get("usage")
+                if isinstance(usage, dict):
+                    self.usage.update({k: v for k, v in usage.items() if type(v) is int})
+
+    def tokens(self):
+        if not self.stream:
+            try:
+                self.usage = json.loads(self.body).get("usage") or {}
+            except (ValueError, AttributeError):
+                return 0
+        return pooler.weighted_tokens(self.usage)
 
 
 def private_state(path):
@@ -313,6 +405,13 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     except OSError:
                         pass
 
+        def held(self, refusal):
+            log({"body": body_name, "event": "breaker_held", "reason": refusal.get("held"), "status": 403})
+            return self.refuse(403, f"{pooler.BREAKER_HELD}: {refusal.get('held')}. This session ran without "
+                               "a human message past the Claude pool breaker's bound and is held, not moved "
+                               "to another seat. A human message in this session, or the owner's release, "
+                               "resumes it.")
+
         def relay(self, payload):
             session = self.headers.get("x-claude-code-session-id") or "none"
             if not SESSION.fullmatch(session):
@@ -322,9 +421,19 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
             headers["Accept-Encoding"] = "identity"
             tried, skipped, limited = [], [], False
             pool = pooler.load_pool(pool_path)
+            # The breaker guards native sessions' inference; token counting is free work.
+            guard = session != "none" and self.path.split("?")[0] == "/v1/messages"
+            if guard:
+                kind, fingerprint, context = classify_request(self.headers, payload)
+                observed = pooler.breaker_observe(pool, key=key, kind=kind, fingerprint=fingerprint,
+                                                  context=context and {**context, "body": body_name})
+                if observed.get("reason") == pooler.BREAKER_HELD:
+                    return self.held(observed)
             while True:
                 lease = pooler.lease(pool, key=key, exclude=tried, skip=skipped + backoff.active(),
-                                     per_slot=per_slot)
+                                     per_slot=per_slot, guard=guard)
+                if lease.get("reason") == pooler.BREAKER_HELD:
+                    return self.held(lease)
                 if "slot" not in lease:
                     if limited or not (tried or skipped):
                         return self.refuse(429, "claude_subscription_pool_unavailable", lease.get("resetsAt"))
@@ -375,14 +484,22 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                             self.send_header(name, value)
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    while True:
-                        chunk = response.read1(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                    meter = UsageMeter(response.getheader("content-type")) if guard else None
+                    try:
+                        while True:
+                            chunk = response.read1(65536)
+                            if not chunk:
+                                break
+                            if meter:
+                                meter.feed(chunk)
+                            self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
+                    finally:
+                        if meter:
+                            # Spend counts also when the body went away mid-answer.
+                            pooler.breaker_spend(pool, key=key, tokens=meter.tokens(), slot=lease["slot"])
                     return
                 finally:
                     connection.close()

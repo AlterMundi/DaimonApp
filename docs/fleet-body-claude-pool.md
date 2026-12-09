@@ -65,7 +65,10 @@ each request the proxy:
    with a per-seat concurrency cap);
 2. replaces the bearer with that seat's credential and forwards the request;
 3. records the rate-limit headers for the seat centrally;
-4. enforces the body's daily cap, and can cut one body off at once.
+4. enforces the body's daily cap, and can cut one body off at once;
+5. applies the [pool breaker](claude-credential-pool.md#pool-breaker): high
+   spend without a human message raises an alert, and a runaway session is
+   held, never failed over to another seat.
 
 Failover moves the pin at a turn boundary. The transcript is already local, so
 nothing is copied.

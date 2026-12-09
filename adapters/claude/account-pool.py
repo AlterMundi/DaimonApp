@@ -66,6 +66,40 @@ VERDICTS = ("viable", "unverified", "invalid_login", "limited", "expired")
 # The transcript copy and the pin move are one host transaction (`committed`).
 TRANSFER_STEPS = ("decided", "writer_retired", "committed", "resumed")
 TRANSFER_ENDS = ("refused", "interrupted")
+# Pool breaker (docs/claude-credential-pool.md#pool-breaker). A session whose
+# recent work runs without a human message is never failed over to another
+# seat, and is held when its request rate or spend since the last human
+# message passes a bound. Every bound is per session and owner-configurable
+# in the pool file's "breaker" object.
+BREAKER_DEFAULTS = {
+    # Consecutive automatic continuations (Stop-hook feedback, native /goal or
+    # Gateway goal rounds) after which a session is no longer failed over.
+    "continuations": 3,
+    # Turns started without a human message after which it is no longer failed over.
+    "turns": 8,
+    # Model requests per minute; above it the session is held.
+    "perMinute": 60,
+    # Model requests since the last human message; at it the session is held.
+    "requests": 300,
+    # Weighted tokens since the last human message (input, cache writes and
+    # output in full, cache reads at one tenth); at it the session is held.
+    "tokens": 25_000_000,
+    # Earlier tier: requests or weighted tokens within the alert window (and
+    # since the last human message) that raise one high-spend incident for the
+    # session. It resolves by itself once the window falls below half of both.
+    "alertRequests": 60,
+    "alertTokens": 5_000_000,
+    "alertWindow": 600,
+}
+BREAKER_HELD = "claude_pool_session_held"
+BREAKER_ALERT_SCHEMA = "claude-pool-breaker-alert/v1"
+# Text that starts a turn without a human: Claude Code's Stop-hook feedback
+# (which also carries native /goal continuations) and Gateway goal rounds.
+CONTINUATION_PREFIXES = ("Stop hook feedback", "Stop hook blocking error", "[Gateway goal, round")
+# Other turns Claude Code starts by itself (a finished background task).
+AUTOMATIC_PREFIXES = ("<task-notification>",)
+# Console commands and interruptions are neither a human message nor a continuation.
+COMMAND_PREFIXES = ("<command-", "<local-command", "[Request interrupted")
 
 
 def private_directory(value):
@@ -94,13 +128,18 @@ def load_pool(path):
     pool = json.loads(private_file(path))
     required = {"binary", "stateDirectory", "accounts"}
     if (not isinstance(pool, dict) or not required <= pool.keys()
-            or not pool.keys() <= required | {"continuations", "failover", "profileDirectory", "proactiveMoves"}
+            or not pool.keys() <= required | {"breaker", "continuations", "failover", "profileDirectory",
+                                              "proactiveMoves"}
             or pool.get("proactiveMoves", False) not in (True, False)
             or not Path(pool["binary"]).is_absolute()
             or not Path(pool.get("profileDirectory", "/")).is_absolute()
             or not 1 <= len(pool["accounts"]) <= 32
             or pool.get("failover", False) not in (True, False)):
         raise ValueError("Invalid Claude account pool")
+    breaker = pool.get("breaker", {})
+    if (not isinstance(breaker, dict) or not breaker.keys() <= BREAKER_DEFAULTS.keys()
+            or any(type(value) is not int or value < 1 for value in breaker.values())):
+        raise ValueError("Invalid Claude pool breaker")
     pool["stateDirectory"] = private_directory(pool["stateDirectory"])
     seen_emails, seen_dirs, seen_slots = set(), set(), set()
     for index, account in enumerate(pool["accounts"]):
@@ -194,6 +233,16 @@ def database(pool):
             CREATE TABLE IF NOT EXISTS transfers(id INTEGER PRIMARY KEY, native TEXT NOT NULL,
                 decision INTEGER, origin TEXT NOT NULL, target TEXT NOT NULL, step TEXT NOT NULL,
                 detail TEXT, transition INTEGER, started INTEGER NOT NULL, updated INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS breaker(key TEXT PRIMARY KEY, streak INTEGER NOT NULL DEFAULT 0,
+                turns INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0, fingerprint TEXT, human_at INTEGER,
+                held_at INTEGER, held_reason TEXT, spend_alert_at INTEGER, slot TEXT, context TEXT,
+                updated INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS breaker_requests(key TEXT NOT NULL, at INTEGER NOT NULL,
+                requests INTEGER NOT NULL, tokens INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS breaker_alerts(id INTEGER PRIMARY KEY, key TEXT NOT NULL,
+                tier TEXT NOT NULL, hold INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
+                detail TEXT NOT NULL, at INTEGER NOT NULL);
         """)
     except Exception:
         db.close()
@@ -586,13 +635,19 @@ def transfer_history(pool, native=None, limit=20):
 
 def select_account(pool, *, home, workspace, native, resumed, original, scope=None, now=None,
                    authenticate=verified, allowHandoff=True, allowProactive=True, sdk=False, activeAgents=0,
-                   separate=False):
+                   separate=False, humanOriginal=None):
     """Select or keep the session's slot.
 
     `separate` (arbiter sessions): never share a slot with another session active
     in the last five hours when a free slot exists. A fresh session takes the
     least used free slot; a resumed SDK session whose slot gained another active
     session is offered a move (`separate`), which needs no console restart.
+
+    `humanOriginal` (Gateway's turn marker) arms the pool breaker: True clears
+    the session's counters and any hold; False counts an automatic turn, refuses
+    a held session, holds one over its spend bound and holds, instead of
+    moving, a runaway session whose slot cannot serve it. None (a caller that
+    does not know) leaves the breaker out of this selection.
     """
     if str(UUID(native)) != native:
         raise ValueError("Invalid Claude session identity")
@@ -603,6 +658,29 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
         if pin is None and resumed:
             # The legacy session already chose this identity before pooling.
             pin = original["email"], original["configurationDirectory"], original["binary"]
+        automatic = None
+        if humanOriginal is True:
+            reset_on(db, native, now, "human")
+        elif humanOriginal is False:
+            settings = breaker_settings(pool)
+            breaker_row(db, native, now)
+            db.execute("UPDATE breaker SET turns=turns+1, updated=? WHERE key=?", (now, native))
+            row = breaker_row(db, native, now)
+            if row["held_at"] is not None:
+                return held_refusal(row)
+            if pin is not None and resumed:
+                # Work since the last human prompt, also inside one native turn
+                # (tool loops, Stop-hook and /goal continuations).
+                seen = transcript_activity(transcript_paths(config_root(pin[1], home), workspace, native)[1])
+                merged = {**row, "streak": max(row["streak"], seen["continuations"]),
+                          "requests": max(row["requests"], seen["requests"]),
+                          "tokens": max(row["tokens"], seen["tokens"])}
+                db.execute("UPDATE breaker SET streak=?, requests=?, tokens=? WHERE key=?",
+                           (merged["streak"], merged["requests"], merged["tokens"], native))
+                reason = over_budget(merged, settings)
+                if reason:
+                    return held_refusal(hold_on(db, native, reason, now))
+                automatic = runaway(merged, settings)
         limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
         # Owner-selected moves are exact native bindings. The active writer
         # must have retired and its local transcript must already be staged
@@ -645,7 +723,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                 # An early (headroom) move restarts the console, so it is off unless the
                 # owner enables it, and never happens while subagents of the session work.
                 if (pool.get("failover") and pool.get("proactiveMoves", False) and allowHandoff
-                        and allowProactive and resumed and not activeAgents
+                        and allowProactive and resumed and not activeAgents and not automatic
                         and room <= proactive_threshold(db, email, now, activeAgents)
                         and not recently_moved_early(db, native, now)):
                     for target in ranked(db, pool, now, exclude={email})[0]:
@@ -654,7 +732,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                             return {"reason": "claude_pool_headroom_handoff", "handoff": {
                                 "from": current, "to": account_result(target, pool["binary"]),
                                 "reason": "headroom"}}
-                if (separate and sdk and pool.get("failover") and allowHandoff and resumed
+                if (separate and sdk and pool.get("failover") and allowHandoff and resumed and not automatic
                         and others(db, email, native, now)
                         and not recently_moved(db, native, now, "separate")):
                     for target in ranked(db, pool, now, exclude={email})[0]:
@@ -668,6 +746,9 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             result = {"reason": "claude_pinned_subscription_unavailable"}
             if email in limits:
                 result["resetsAt"] = limits[email]
+            if pool.get("failover") and allowHandoff and resumed and automatic:
+                # Rule of the pool breaker: a runaway session is held, never failed over.
+                return held_refusal(hold_on(db, native, "failover_" + automatic, now))
             if pool.get("failover") and allowHandoff and resumed:
                 # A legacy binding becomes an explicit pin so its handoff can commit.
                 db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,?,?)", (native, *pin))
@@ -735,8 +816,339 @@ def select_call(pool, *, now=None, exclude=()):
 
 LEASE_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,31}:[A-Za-z0-9_-]{1,64}")
 
+def breaker_settings(pool):
+    return {**BREAKER_DEFAULTS, **pool.get("breaker", {})}
 
-def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4):
+
+def weighted_tokens(usage):
+    """Spend of one answered request: cache reads count one tenth, the rest in full."""
+    if not isinstance(usage, dict):
+        return 0
+
+    def count(name):
+        value = usage.get(name)
+        return value if type(value) is int and value > 0 else 0
+    return (count("input_tokens") + count("cache_creation_input_tokens") + count("output_tokens")
+            + count("cache_read_input_tokens") // 10)
+
+
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def classify_text(text):
+    """Who started a turn with this text: 'continuation', 'automatic', 'command' or 'human'.
+
+    A heuristic over what Claude Code sends: system reminders are ignored;
+    Stop-hook feedback and Gateway goal rounds are continuations; a finished
+    background task or an empty prompt is automatic; any other typed text is
+    taken as human (it was typed or pasted into the session).
+    """
+    text = REMINDER.sub("", text if isinstance(text, str) else "").lstrip()
+    if not text:
+        return "automatic"
+    if text.startswith(CONTINUATION_PREFIXES):
+        return "continuation"
+    if text.startswith(AUTOMATIC_PREFIXES):
+        return "automatic"
+    if text.startswith(COMMAND_PREFIXES):
+        return "command"
+    return "human"
+
+
+def message_kind(message):
+    """Classify the last message of a model request: a tool result continues the running turn ('tool')."""
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return classify_text(content)
+    if not isinstance(content, list):
+        return "unknown"
+    if any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
+        return "tool"
+    return classify_text("".join(block["text"] for block in content if isinstance(block, dict)
+                                 and block.get("type") == "text" and isinstance(block.get("text"), str)))
+
+
+def transcript_activity(path, limit=4 * 1024 * 1024):
+    """Main-thread work since the last human prompt in a native transcript tail.
+
+    {continuations, requests, tokens}; zeros when the transcript is unreadable.
+    Content is classified in memory and never returned.
+    """
+    result = {"continuations": 0, "requests": 0, "tokens": 0}
+    try:
+        with open(path, "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            raw = stream.read()
+    except (OSError, TypeError):
+        return result
+    seen = set()
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("isSidechain"):
+            continue
+        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+        if row.get("type") == "user":
+            kind = message_kind(message)
+            if kind == "human" and not row.get("isMeta"):
+                result, seen = {"continuations": 0, "requests": 0, "tokens": 0}, set()
+            elif kind == "continuation":
+                result["continuations"] += 1
+        elif row.get("type") == "assistant" and isinstance(message.get("usage"), dict):
+            ident = message.get("id") or row.get("requestId") or row.get("uuid")
+            if ident in seen:
+                continue
+            seen.add(ident)
+            result["requests"] += 1
+            result["tokens"] += weighted_tokens(message["usage"])
+    return result
+
+
+BREAKER_FIELDS = ("streak", "turns", "requests", "tokens", "fingerprint", "human_at", "held_at", "held_reason",
+                  "spend_alert_at", "slot", "context")
+
+
+def breaker_row(db, key, now):
+    db.execute("INSERT OR IGNORE INTO breaker(key, updated) VALUES(?,?)", (key, now))
+    return dict(zip(BREAKER_FIELDS, db.execute(f"SELECT {','.join(BREAKER_FIELDS)} FROM breaker WHERE key=?",
+                                               (key,)).fetchone()))
+
+
+def runaway(row, settings):
+    """Why a session's recent work is too automatic to change seats; None when it is not."""
+    if row["streak"] >= settings["continuations"]:
+        return "continuations"
+    if row["turns"] >= settings["turns"]:
+        return "turns"
+    return None
+
+
+def over_budget(row, settings):
+    if row["requests"] >= settings["requests"]:
+        return "requests"
+    if row["tokens"] >= settings["tokens"]:
+        return "tokens"
+    return None
+
+
+def held_refusal(row):
+    return {"reason": BREAKER_HELD, "held": row["held_reason"], "heldAt": row["held_at"]}
+
+
+def hold_on(db, key, reason, now, counts=None):
+    """Hold a session and record one open alert for the hold; an existing hold is kept."""
+    row = breaker_row(db, key, now)
+    if row["held_at"] is not None:
+        return row
+    detail = counts or {name: row[name] for name in ("streak", "turns", "requests", "tokens")}
+    db.execute("UPDATE breaker SET held_at=?, held_reason=?, updated=? WHERE key=?", (now, reason, now, key))
+    db.execute("INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at) VALUES(?,'hold',?,'open',?,?,?)",
+               (key, now, reason, json.dumps({**alert_context(row), **detail}, sort_keys=True), now))
+    return {**row, "held_at": now, "held_reason": reason}
+
+
+def alert_context(row):
+    """Metadata an alert carries about its session; never conversation content."""
+    context = json.loads(row["context"]) if row.get("context") else {}
+    if row.get("slot"):
+        context["slot"] = row["slot"]
+    return context
+
+
+def window_spend(db, key, row, settings, now):
+    """(requests, weighted tokens) in the alert window, counted from the last human message only."""
+    since = max(now - settings["alertWindow"], row["human_at"] or 0)
+    found = db.execute("SELECT COALESCE(SUM(requests),0), COALESCE(SUM(tokens),0) FROM breaker_requests "
+                       "WHERE key=? AND at>?", (key, since)).fetchone()
+    return found[0], found[1]
+
+
+def spend_alert_on(db, key, settings, now):
+    """The high-spend tier: one incident per session and window, resolved when the window falls back."""
+    row = breaker_row(db, key, now)
+    requests, tokens = window_spend(db, key, row, settings, now)
+    if row["spend_alert_at"] is None:
+        if requests < settings["alertRequests"] and tokens < settings["alertTokens"]:
+            return
+        detail = {**alert_context(row), "windowRequests": requests, "windowTokens": tokens,
+                  "windowSeconds": settings["alertWindow"], "requests": row["requests"], "tokens": row["tokens"],
+                  "streak": row["streak"], "turns": row["turns"]}
+        if row["human_at"] is not None:
+            detail["minutesSinceHuman"] = (now - row["human_at"]) // 60
+        db.execute("UPDATE breaker SET spend_alert_at=? WHERE key=?", (now, key))
+        db.execute("INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at) "
+                   "VALUES(?,'spend',?,'open','spend',?,?)", (key, now, json.dumps(detail, sort_keys=True), now))
+    elif requests * 2 < settings["alertRequests"] and tokens * 2 < settings["alertTokens"]:
+        resolve_spend_on(db, key, row["spend_alert_at"], "fell_back", now)
+
+
+def resolve_spend_on(db, key, opened, by, now):
+    db.execute("UPDATE breaker SET spend_alert_at=NULL WHERE key=?", (key,))
+    db.execute("INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at) "
+               "VALUES(?,'spend',?,'resolved',?,'{}',?)", (key, opened, by, now))
+
+
+def breaker_sweep(pool, now=None):
+    """Resolve high-spend alerts whose window fell back while their session sent nothing."""
+    now = int(time.time()) if now is None else now
+    settings = breaker_settings(pool)
+    with Transaction(pool) as db:
+        keys = [key for (key,) in db.execute("SELECT key FROM breaker WHERE spend_alert_at IS NOT NULL")]
+        for key in keys:
+            spend_alert_on(db, key, settings, now)
+        db.execute("DELETE FROM breaker_requests WHERE at<=?", (now - max(60, settings["alertWindow"]),))
+        # Idle sessions are forgotten after 30 days; a hold stays until it is released.
+        db.execute("DELETE FROM breaker WHERE updated<? AND held_at IS NULL AND spend_alert_at IS NULL",
+                   (now - 30 * 86400,))
+
+
+def reset_on(db, key, now, by, fingerprint=None):
+    """Clear a session's counters; a hold is released and its alert resolved."""
+    row = breaker_row(db, key, now)
+    if row["held_at"] is not None:
+        db.execute("INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at) "
+                   "VALUES(?,'hold',?,'resolved',?,'{}',?)", (key, row["held_at"], by, now))
+    if row["spend_alert_at"] is not None:
+        resolve_spend_on(db, key, row["spend_alert_at"], by, now)
+    db.execute("""UPDATE breaker SET streak=0, turns=0, requests=0, tokens=0, held_at=NULL, held_reason=NULL,
+                  human_at=CASE WHEN ?='human' THEN ? ELSE human_at END,
+                  fingerprint=coalesce(?, fingerprint), updated=? WHERE key=?""",
+               (by, now, fingerprint, now, key))
+    db.execute("DELETE FROM breaker_requests WHERE key=?", (key,))
+    return row["held_at"] is not None
+
+
+def breaker_key(key):
+    if isinstance(key, str) and (LEASE_KEY.fullmatch(key) or (len(key) == 36 and str(UUID(key)) == key)):
+        return key
+    raise ValueError("Invalid breaker session key")
+
+
+def breaker_observe(pool, *, key, kind, fingerprint=None, context=None, now=None):
+    """Count one model request of a proxied session and hold the session when it runs away.
+
+    kind: 'human' (a fresh human prompt: clears the counters and any hold),
+    'continuation', 'automatic' (a turn started without a human), 'tool',
+    'unknown' (the running turn continues) or 'auxiliary' (not counted).
+    A turn-starting kind counts once per distinct fingerprint, so a retried
+    request is not a new turn. `context` is alert metadata about the session
+    (counts and flags only, never content). Returns {held: False[, runaway]}
+    or the refusal.
+    """
+    breaker_key(key)
+    now = int(time.time()) if now is None else now
+    settings = breaker_settings(pool)
+    with Transaction(pool) as db:
+        row = breaker_row(db, key, now)
+        fresh = fingerprint is not None and fingerprint != row["fingerprint"]
+        if kind == "human" and fresh:
+            reset_on(db, key, now, "human", fingerprint)
+        elif kind in ("continuation", "automatic") and fresh:
+            db.execute("UPDATE breaker SET streak=streak+?, turns=turns+1, fingerprint=? WHERE key=?",
+                       (1 if kind == "continuation" else 0, fingerprint, key))
+        if isinstance(context, dict):
+            db.execute("UPDATE breaker SET context=? WHERE key=?", (json.dumps(context, sort_keys=True), key))
+        if kind != "auxiliary":
+            db.execute("UPDATE breaker SET requests=requests+1, updated=? WHERE key=?", (now, key))
+            db.execute("INSERT INTO breaker_requests VALUES(?,?,1,0)", (key, now))
+            db.execute("DELETE FROM breaker_requests WHERE at<=?", (now - max(60, settings["alertWindow"]),))
+            spend_alert_on(db, key, settings, now)
+        row = breaker_row(db, key, now)
+        if row["held_at"] is None and kind != "auxiliary":
+            rate = db.execute("SELECT COALESCE(SUM(requests),0) FROM breaker_requests WHERE key=? AND at>?",
+                              (key, now - 60)).fetchone()[0]
+            reason = "velocity" if rate > settings["perMinute"] else over_budget(row, settings)
+            if reason:
+                row = hold_on(db, key, reason, now, {"perMinute": rate, **{
+                    name: row[name] for name in ("streak", "turns", "requests", "tokens")}})
+        if row["held_at"] is not None:
+            return held_refusal(row)
+        reason = runaway(row, settings)
+        return {"held": False, **({"runaway": reason} if reason else {})}
+
+
+def breaker_spend(pool, *, key, tokens, slot=None, now=None):
+    """Add an answered request's weighted tokens; a session at its spend bound is held."""
+    breaker_key(key)
+    now = int(time.time()) if now is None else now
+    if type(tokens) is not int or tokens < 0:
+        return False
+    settings = breaker_settings(pool)
+    with Transaction(pool) as db:
+        breaker_row(db, key, now)
+        db.execute("UPDATE breaker SET tokens=tokens+?, slot=coalesce(?, slot), updated=? WHERE key=?",
+                   (tokens, slot, now, key))
+        if tokens:
+            db.execute("INSERT INTO breaker_requests VALUES(?,?,0,?)", (key, now, tokens))
+            spend_alert_on(db, key, settings, now)
+        row = breaker_row(db, key, now)
+        if row["held_at"] is None and over_budget(row, settings):
+            row = hold_on(db, key, over_budget(row, settings), now)
+        return row["held_at"] is not None
+
+
+def release(pool, key, now=None):
+    """Owner release of a held session: the hold ends and its counters restart."""
+    breaker_key(key)
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        return {"key": key, "released": reset_on(db, key, now, "owner")}
+
+
+def held_sessions(db):
+    return [{"key": key, "reason": reason, "heldAt": at, "streak": streak, "turns": turns,
+             "requests": requests, "tokens": tokens}
+            for key, reason, at, streak, turns, requests, tokens in db.execute(
+                """SELECT key, held_reason, held_at, streak, turns, requests, tokens FROM breaker
+                   WHERE held_at IS NOT NULL ORDER BY held_at""")]
+
+
+def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, resource_ref=None):
+    """Durable breaker alert records after id `after`, oldest first.
+
+    With producer_id, receiving_scope and resource_ref each record is also
+    projected as a daimon-alerts/v1 IncidentInput (`incident`): one incident per
+    hold, revision 1 open and revision 2 resolved, ready for the existing
+    incident upsert client (scripts/goal_recovery_alerts.py).
+    """
+    breaker_sweep(pool)
+    with closing(database(pool)) as db:
+        rows = db.execute("""SELECT id,key,tier,hold,state,reason,detail,at FROM breaker_alerts WHERE id>?
+                             ORDER BY id""", (int(after),)).fetchall()
+    records = []
+    for ident, key, tier, hold, state, reason, detail, at in rows:
+        record = {"schema": BREAKER_ALERT_SCHEMA, "id": ident, "key": key, "tier": tier, "openedAt": hold,
+                  "state": state, "reason": reason, "detail": json.loads(detail), "at": at}
+        if producer_id is not None:
+            incident = f"claude-pool-{tier}-" + hashlib.sha256(f"{key}/{hold}".encode()).hexdigest()[:32]
+            counts = ", ".join(f"{name} {value}" for name, value in sorted(record["detail"].items()))
+            if tier == "hold":
+                summary = (f"Claude pool breaker held session {key} ({reason}; {counts}); no seat failover."
+                           if state == "open" else f"Claude pool breaker hold on {key} released ({reason}).")
+                action = ("Inspect the session's recent work. A human message in it, or the owner's "
+                          f"account-pool.py release POOL {key}, resumes it.")
+            else:
+                summary = (f"High Claude spend without a human message in session {key} ({counts})."
+                           if state == "open" else f"Claude spend of session {key} fell back ({reason}).")
+                action = ("For the being's integrating conversation: judge whether this session's automatic "
+                          "work is useful; the pool holds it at the hard bound.")
+            record["incident"] = {
+                "schema": "daimon-alerts/v1", "producer_id": producer_id, "incident_id": incident,
+                "operation_id": f"claude-pool-{tier}", "revision": 1 if state == "open" else 2,
+                "receiving_scope": receiving_scope, "phase": f"claude-pool-{tier}", "resource_ref": resource_ref,
+                "severity": "error" if tier == "hold" else "warning", "problem_code": "rate_limited",
+                "summary": summary[:280], "action": action[:500],
+                "source_at": hold, "updated_at": at,
+                "processing_state": "open" if state == "open" else "resolved", "work_preserved": True}
+        records.append(record)
+    return records
+
+
+
+def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False):
     """The slot that serves one proxied session (seat proxy), pinned while usable.
 
     `key` is `<body>:<native session>`. A pinned slot keeps the session while it
@@ -747,6 +1159,10 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4):
     request only (a token about to be refreshed, a login backoff): the request
     goes elsewhere and the session's pin stays. The result names the slot and its configuration directory;
     the proxy reads that slot's credential in place and never returns it.
+
+    With `guard` (the pool breaker), a held session is refused, and a session
+    whose recent work is automatic (see `runaway`) is held instead of being
+    moved to another slot.
     """
     if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
         raise ValueError("Invalid lease key")
@@ -768,6 +1184,14 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4):
         candidates = [a for a in candidates if a["email"] not in passing]
         account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
         moved = pinned is not None and account is None
+        if guard:
+            row = breaker_row(db, key, now)
+            if row["held_at"] is not None:
+                return held_refusal(row)
+            reason = runaway(row, breaker_settings(pool)) if moved else None
+            if reason:
+                # Never fail a runaway session over: that is how it would burn the next seat.
+                return held_refusal(hold_on(db, key, "failover_" + reason, now))
         if account is None:
             light = [a for a in candidates if load(db, a["email"], now) < per_slot]
             account = (light or candidates or [None])[0]
@@ -837,6 +1261,10 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
                 db.execute("""UPDATE transfers SET step='refused', detail=?, updated=? WHERE id=? AND native=?
                               AND step IN ('decided','writer_retired')""", (value["reason"], now, transfer, native))
             return value
+        held = db.execute("SELECT held_at, held_reason FROM breaker WHERE key=? AND held_at IS NOT NULL",
+                          (native,)).fetchone()
+        if held is not None:
+            return refused({"reason": BREAKER_HELD, "held": held[1], "heldAt": held[0]})
         pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
         if pin is None or pin[0] != origin:
             # Only an exact still-current binding may move; a race already moved it.
@@ -1201,9 +1629,13 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
         transfers = [dict(zip(("origin", "target", "decision", "step", "detail", "started", "updated"), row))
                      for row in db.execute("""SELECT origin,target,decision,step,detail,started,updated
                                               FROM transfers ORDER BY id DESC LIMIT 20""")]
+        held = held_sessions(db)
+        spending = [{"key": key, "since": at} for key, at in db.execute(
+            "SELECT key, spend_alert_at FROM breaker WHERE spend_alert_at IS NOT NULL ORDER BY spend_alert_at")]
     result = {"observedAt": now, "failover": pool.get("failover", False), "slots": slots,
               "recentTransitions": transitions, "recentTransfers": transfers,
-              "decisionSchema": DECISION_SCHEMA}
+              "decisionSchema": DECISION_SCHEMA, "breaker": breaker_settings(pool),
+              "heldSessions": held, "highSpendSessions": spending}
     if profile is not None:
         result["profileConsistent"] = all(s.get("profile") != "drift" for s in slots)
     return result
@@ -1249,6 +1681,10 @@ def capacity_status(pool, *, native, home, workspace, original, now=None, authen
         account = accounts.get(email)
         result = {"pinned": {"email": email, "configurationDirectory": config, "binary": binary,
                              "slot": account["slot"] if account else None}}
+        held = db.execute("SELECT held_at, held_reason FROM breaker WHERE key=? AND held_at IS NOT NULL",
+                          (native,)).fetchone()
+        if held is not None:
+            result["held"] = {"reason": held[1], "heldAt": held[0]}
         limited = db.execute("SELECT 1 FROM limits WHERE email=? AND resets>?", (email, now)).fetchone()
         expired = account is None or account.get("expiresAt", float("inf")) <= now
         if pool.get("failover") and (limited or expired):
@@ -1557,8 +1993,27 @@ def session_plugins(pool_path, directory):
 
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
-                                       "refresh-idle"}:
+                                       "refresh-idle", "release", "breaker-alerts"}:
         operation, path = argv[1], argv[2]
+        if operation == "release":
+            # Owner command: end a breaker hold on one session (native UUID or body:session).
+            print(json.dumps(release(load_pool(path), argv[3])))
+            return
+        if operation == "breaker-alerts":
+            import argparse
+            parser = argparse.ArgumentParser(prog="account-pool.py breaker-alerts POOL")
+            parser.add_argument("--after", type=int, default=0)
+            parser.add_argument("--producer-id")
+            parser.add_argument("--receiving-scope")
+            parser.add_argument("--resource-ref")
+            parsed = parser.parse_args(argv[3:])
+            binding = (parsed.producer_id, parsed.receiving_scope, parsed.resource_ref)
+            if any(binding) and not all(binding):
+                parser.error("--producer-id, --receiving-scope and --resource-ref go together")
+            for record in breaker_alerts(load_pool(path), after=parsed.after, producer_id=parsed.producer_id,
+                                         receiving_scope=parsed.receiving_scope, resource_ref=parsed.resource_ref):
+                print(json.dumps(record, separators=(",", ":")))
+            return
         if operation == "refresh-idle":
             result = refresh_idle(load_pool(path))
             print(json.dumps(result, indent=1))

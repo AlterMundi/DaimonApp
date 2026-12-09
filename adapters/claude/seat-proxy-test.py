@@ -53,7 +53,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_header("anthropic-ratelimit-unified-5h-status", "rejected")
             self.send_header("anthropic-ratelimit-unified-5h-reset", str(int(time.time()) + 3600))
         else:
-            payload = b'{"type":"message","content":[{"type":"text","text":"ok"}]}'
+            payload = (b'{"type":"message","content":[{"type":"text","text":"ok"}],'
+                       b'"usage":{"input_tokens":100,"output_tokens":5}}')
             self.send_response(200)
             self.send_header("anthropic-ratelimit-unified-7d-status", "allowed")
             self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.25")
@@ -168,6 +169,75 @@ class SeatProxyTest(unittest.TestCase):
         self.assertIn(("seven_day", 0.25, "allowed"), self.usage(other))
         self.send()
         self.assertEqual(Provider.seen[-1]["auth"], Provider.seen[-2]["auth"])
+
+    def breaker(self, **bounds):
+        pool = json.loads(self.pool.read_text())
+        pool["breaker"] = bounds
+        self.pool.write_text(json.dumps(pool))
+
+    @staticmethod
+    def turn(count, text, tool=False):
+        messages = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(count - 1)]
+        last = ([{"type": "tool_result", "tool_use_id": "t", "content": text}] if tool
+                else [{"type": "text", "text": "<system-reminder>r</system-reminder>"}, {"type": "text", "text": text}])
+        return json.dumps({"model": "x", "messages": messages + [{"role": "user", "content": last}]}).encode()
+
+    def test_requests_are_classified_without_keeping_content(self):
+        human = proxy.classify_request({}, self.turn(3, "please fix it"))
+        self.assertEqual(human[0], "human")
+        self.assertEqual(proxy.classify_request({}, self.turn(3, "please fix it"))[1], human[1])
+        self.assertNotEqual(proxy.classify_request({}, self.turn(5, "please fix it"))[1], human[1])
+        self.assertEqual(proxy.classify_request({}, self.turn(5, "Stop hook feedback:\ngo on"))[0], "continuation")
+        self.assertEqual(proxy.classify_request({}, self.turn(5, "boom", tool=True))[0], "tool")
+        self.assertEqual(proxy.classify_request({"X-Claude-Code-Agent-Id": "a1"}, self.turn(1, "subtask"))[0], "tool")
+        self.assertEqual(proxy.classify_request({"x-claude-code-auxiliary-type": "generate_session_title"},
+                                                self.turn(1, "title"))[0], "auxiliary")
+        self.assertEqual(proxy.classify_request({}, b'{"model":"x"}')[0], "unknown")
+        errors = {"model": "x", "messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": str(i), "is_error": True, "content": "same failure"}]}
+            for i in range(3)]}
+        context = proxy.classify_request({}, json.dumps(errors).encode())[2]
+        self.assertEqual((context["toolErrors"], context["repeatedToolError"]), (3, 3))
+        self.assertNotIn("same failure", json.dumps(context))
+        meter = proxy.UsageMeter("text/event-stream")
+        for part in (b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,',
+                     b'"cache_read_input_tokens":1000,"output_tokens":1}}}\n\nevent: content_block_delta\n',
+                     b'data: {"type":"content_block_delta","delta":{"text":"usage"}}\n\n',
+                     b'data: {"type":"message_delta","usage":{"output_tokens":40}}\n\n'):
+            meter.feed(part)
+        self.assertEqual(meter.tokens(), 10 + 100 + 40)
+
+    def test_a_runaway_session_is_held_not_moved_and_a_human_message_resumes_it(self):
+        self.breaker(continuations=2)
+        session = "22222222-2222-3333-4444-555555555555"
+        self.assertEqual(self.send(session, body=self.turn(1, "please work on it"))[0], 200)
+        pinned = Provider.seen[-1]["auth"]
+        for count in (3, 5):
+            self.assertEqual(self.send(session, body=self.turn(count, "Stop hook feedback:\ngo on"))[0], 200)
+        Provider.limited.add(pinned)
+        seen = len(Provider.seen)
+        status, body = self.send(session, body=self.turn(7, "result", tool=True))
+        self.assertEqual(status, 403)
+        self.assertIn(b"claude_pool_session_held", body)
+        self.assertIn(b"failover_continuations", body)
+        # The refused slot answered once; the session never reached another seat.
+        self.assertEqual([s["auth"] for s in Provider.seen[seen:]], [pinned])
+        status, _ = self.send(session, body=self.turn(9, "what happened? continue please"))
+        self.assertEqual(status, 200)
+        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+
+    def test_spend_since_the_last_human_message_holds_the_session(self):
+        self.breaker(tokens=150)
+        session = "33333333-2222-3333-4444-555555555555"
+        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(1, "go"))[0], 200)
+        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(3, "x", tool=True))[0], 200)
+        seen = len(Provider.seen)
+        status, body = self.send(session, socket_path=self.other, body=self.turn(5, "y", tool=True))
+        self.assertEqual((status, len(Provider.seen)), (403, seen))
+        self.assertIn(b"tokens", body)
+        pool = pooler.load_pool(str(self.pool))
+        self.assertEqual(pooler.release(pool, "body-b:" + session)["released"], True)
+        self.assertEqual(self.send(session, socket_path=self.other, body=self.turn(7, "z", tool=True))[0], 200)
 
     def test_expiring_slot_token_is_skipped(self):
         self.credential(self.root / "slot-a" / "config", "token-a", 60)
