@@ -14,6 +14,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
@@ -53,6 +54,10 @@ def run_hook(mode, mark, state, event):
 
 class Guard(unittest.TestCase):
     def setUp(self):
+        # No seat for the decider: any decider call fails, and the guard pauses.
+        self.env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""})
+        self.env.start()
+        self.addCleanup(self.env.stop)
         self.tmp = TemporaryDirectory(prefix="human-waiting-")
         self.root = Path(self.tmp.name)
         self.state = self.root / "444"
@@ -67,13 +72,15 @@ class Guard(unittest.TestCase):
     def pre(self, tool, **tool_input):
         return run_hook("pre", self.mark, self.state, {"tool_name": tool, "tool_input": tool_input})
 
-    def stop(self):
+    def stop(self, *, legacy=False):
         # The installed Stop hook is console-hook.py, which runs the guard's Stop side.
         console_hook = load("console_hook", "console-hook.py")
+        console_hook.DEFAULT_MARKER_ROOT = self.root
         out = io.StringIO()
         event = {"hook_event_name": "Stop", "transcript_path": str(self.transcript)}
-        console_hook.main(["hook", str(self.state / "events.jsonl"), str(self.mark)],
-                          stdin=io.StringIO(json.dumps(event)), stdout=out)
+        # legacy: settings written before the guard pass only the event log.
+        argv = ["hook", str(self.state / "events.jsonl")] + ([] if legacy else [str(self.mark)])
+        console_hook.main(argv, stdin=io.StringIO(json.dumps(event)), stdout=out)
         return json.loads(out.getvalue()) if out.getvalue() else None
 
     def test_nobody_waiting_changes_nothing(self):
@@ -178,6 +185,278 @@ class Guard(unittest.TestCase):
         for number in range(1, 8):
             self.reply(str(number))
         self.assertIsNone(self.stop())
+
+    def test_a_console_started_before_the_guard_still_pauses_a_repeating_goal(self):
+        # A running console keeps the settings it started with: its Stop hook
+        # names only the event log, and the guard must still end the loop.
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n"
+                                   + json.dumps({"type": "user", "uuid": "p", "message": {"content": "go"}}) + "\n")
+        text = "The goal is not met yet; waiting for the next step before continuing."
+        self.reply(text)
+        for _ in range(2):
+            self.reply(text)
+            self.assertIsNone(self.stop(legacy=True))
+        self.reply(text)
+        reply = self.stop(legacy=True)
+        self.assertEqual(reply["continue"], False)
+        self.assertIn("near-identical reply 3 times", reply["stopReason"])
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([event["hook_event_name"] for event in events], ["Stop"] * 3)
+        # The default marker is honoured too: a waiting human ends the continuation.
+        self.transcript.write_text(json.dumps(goal_rows("other", uid="g2")) + "\n")
+        self.assertIsNone(self.stop(legacy=True))
+        marker(self.mark, age=5)
+        self.assertEqual(self.stop(legacy=True)["continue"], False)
+
+    def continue_goal(self):
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "isMeta": True, "uuid": str(uuid4()),
+                                     "message": {"content": "Stop hook feedback:\n[finish] not met yet"}}) + "\n")
+
+    def test_three_automatic_continuations_pause_the_goal_whatever_the_replies(self):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n"
+                                   + json.dumps({"type": "user", "uuid": "p", "message": {"content": "go"}}) + "\n")
+        # The human-driven turn and two continuations, each paraphrased, stop normally.
+        self.reply("First I checked the Gateway and there is no open turn for the notice.")
+        self.assertIsNone(self.stop(legacy=True))
+        for text in ("The notice to Perillas still has no receipt; nothing else is pending.",
+                     "I looked again: without a Gateway turn here the message cannot go out."):
+            self.continue_goal()
+            self.reply(text)
+            self.assertIsNone(self.stop(legacy=True))
+        self.continue_goal()
+        self.reply("Checked once more and the console still lacks an open turn, so it waits.")
+        reply = self.stop(legacy=True)
+        self.assertEqual(reply["continue"], False)
+        self.assertIn("Goal paused by loop guard: 3 automatic continuations without human input",
+                      reply["stopReason"])
+        decisions = (self.state / "human-waiting-decisions.jsonl").read_text()
+        self.assertIn('"goal_loop"', decisions)
+        # A typed prompt (the human's next message) starts a fresh count.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "uuid": "p2", "message": {"content": "sigue"}}) + "\n")
+        self.reply("Resuming as asked.")
+        self.assertIsNone(self.stop(legacy=True))
+        self.continue_goal()
+        self.reply("One more step done.")
+        self.assertIsNone(self.stop(legacy=True))
+
+    STEPS = ["Wrote coupons/tine_comb.scad and committed a1f3 (tine comb geometry).",
+             "Meshed the hub pair; FEM run 1 gives 40.6 Hz fundamental, saved results/hub.json.",
+             "Added the PLA material card and committed b7e2; Q estimate 180.",
+             "Tuned tine 4 length to 61.2 mm; beam FE now 161.6 Hz, committed c913.",
+             "Exported flower_v1.step and the mode audit table, commit d044.",
+             "Strike-point bracket drawn in strike.scad; piezo mount clearance 0.4 mm.",
+             "3D FEM verification of tines 1-6 written to results/fem_v1.csv.",
+             "Same-harmonic pair with Q 120 and 240 placed on the hub, commit e5aa.",
+             "JSON design record flower_v1.json generated and validated against the schema.",
+             "Calibration print settings for the coupons added to print/coupons.ini.",
+             "Mode audit classes summarized in docs/audit.md, commit f00d.",
+             "Final review notes for Perillas drafted in docs/handoff.md."]
+
+    def looping_goal(self, continuations):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n"
+                                   + json.dumps({"type": "user", "uuid": "p", "message": {"content": "go"}}) + "\n")
+        self.reply("Starting the tine flower: reading the SolidCraft command list first.")
+        for number in range(continuations):
+            self.continue_goal()
+            self.reply(self.STEPS[number % len(self.STEPS)])
+
+    def decided(self, verdicts):
+        calls = []
+
+        def fake(evidence, state_dir):
+            calls.append(evidence)
+            verdict = verdicts[min(len(calls), len(verdicts)) - 1]
+            if isinstance(verdict, Exception):
+                raise verdict
+            return verdict, f"judged {verdict}", "slot-2"
+        return mock.patch.object(hook, "ask_decider", fake), calls
+
+    def stop_direct(self):
+        return hook.stop_decision({"hook_event_name": "Stop", "transcript_path": str(self.transcript)},
+                                  {"marker": str(self.mark), "dir": str(self.state)})
+
+    def test_the_decider_lets_a_progressing_goal_continue_and_is_asked_every_three(self):
+        patch, calls = self.decided(["progress"])
+        with patch:
+            for count in range(1, 12):
+                self.looping_goal(count)
+                self.assertIsNone(self.stop_direct(), count)
+            self.assertEqual(len(calls), 3)  # at 3, 6 and 9 continuations
+            self.assertIn("finish", calls[0]["goal"])
+            self.assertLessEqual(len(calls[0]["last_replies"]), 4)
+            self.assertTrue(all(len(text) <= 600 for text in calls[0]["last_replies"]))
+            self.looping_goal(12)
+            paused = self.stop_direct()
+        self.assertEqual(paused["verdict"], "hard_cap")
+        self.assertIn("12 automatic continuations", paused["reason"])
+        log = (self.state / "human-waiting-decisions.jsonl").read_text()
+        self.assertIn('"verdict": "progress"', log)
+
+    def test_a_fresh_goal_after_a_pause_starts_its_own_count(self):
+        self.looping_goal(3)
+        paused = self.stop_direct()  # no seat: the decider fails and the guard pauses
+        self.assertEqual(paused["decision"], "goal_loop")
+        self.assertIn("Send any message to continue the goal.", paused["reason"])
+        # The human types a new /goal (a slash command, not a typed prompt): the
+        # goal_status row that sets it resets the count.
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "uuid": str(uuid4()), "message": {
+                "content": "<command-name>/goal</command-name><command-args>finish</command-args>"}}) + "\n")
+            stream.write(json.dumps(goal_rows("finish", uid="g-new")) + "\n")
+        self.reply("Starting again on the fresh goal.")
+        self.assertIsNone(self.stop_direct())
+        self.continue_goal()
+        self.reply("Wrote the first new artifact.")
+        self.assertIsNone(self.stop_direct())
+
+    def test_a_loop_verdict_a_timeout_or_an_unparsable_answer_pauses(self):
+        for verdict in ("loop", subprocess.TimeoutExpired("claude", 15), ValueError("unparsable")):
+            patch, _ = self.decided([verdict])
+            with patch:
+                self.looping_goal(3)
+                paused = self.stop_direct()
+            self.assertEqual(paused["decision"], "goal_loop")
+            self.assertIn("Goal paused by loop guard: 3 automatic continuations without human input",
+                          paused["reason"])
+
+    def tool(self, name, response, *, session="s1", failure=False):
+        console_hook = load("console_hook", "console-hook.py")
+        out = io.StringIO()
+        event = {"hook_event_name": "PostToolUseFailure" if failure else "PostToolUse", "session_id": session,
+                 "tool_name": name, "tool_input": {}, "tool_response": response,
+                 "transcript_path": str(self.transcript)}
+        if failure:
+            event["error"] = response
+        console_hook.guard = lambda: hook  # the test's module, so a patched decider applies
+        console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(event)),
+                          stdout=out)
+        return json.loads(out.getvalue()) if out.getvalue() else None
+
+    def prompt(self, session="s1"):
+        console_hook = load("console_hook", "console-hook.py")
+        console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(
+            {"hook_event_name": "UserPromptSubmit", "session_id": session})), stdout=io.StringIO())
+
+    def test_repeated_controller_refusals_get_feedback_then_stop_the_turn(self):
+        refusal = {"isError": True, "content": [{"type": "text", "text": mcp.NO_TURN}]}
+        self.prompt()
+        answers = [self.tool("mcp__gateway__interaction_controller", refusal) for _ in range(6)]
+        self.assertEqual(answers[:2], [None, None])
+        self.assertEqual(answers[2]["decision"], "block")
+        self.assertIn("Stop retrying", answers[2]["reason"])
+        self.assertEqual(answers[5]["continue"], False)
+        self.assertIn("same tool result came back 6 times", answers[5]["stopReason"])
+        # The event log keeps Stop and UserPromptSubmit only.
+        names = {json.loads(line)["hook_event_name"]
+                 for line in (self.state / "events.jsonl").read_text().splitlines()}
+        self.assertEqual(names, {"UserPromptSubmit"})
+        # The human's next prompt starts a fresh window.
+        self.prompt()
+        self.assertIsNone(self.tool("mcp__gateway__interaction_controller", refusal))
+
+    def test_different_commands_or_empty_outputs_never_count_as_repeats(self):
+        self.prompt()
+        empty = {"stdout": "", "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False}
+        console_hook = load("console_hook", "console-hook.py")
+        for command in ("gh pr close 1", "git push", "git fetch", "true", "mkdir -p x", "rm -f y", "touch z"):
+            out = io.StringIO()
+            console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(
+                {"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash",
+                 "tool_input": {"command": command}, "tool_response": empty})), stdout=out)
+            self.assertEqual(out.getvalue(), "", command)
+        same = {"stdout": "Everything up-to-date, nothing to push here", "stderr": ""}
+        for command in ("git push origin a", "git push origin b", "git push origin c", "git push origin d"):
+            out = io.StringIO()
+            console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(
+                {"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash",
+                 "tool_input": {"command": command}, "tool_response": same})), stdout=out)
+            self.assertEqual(out.getvalue(), "", command)
+
+    def test_velocity_and_the_legacy_default_marker_meet(self):
+        # A pre-guard console (no marker argument) relaunching itself fast: the
+        # velocity breaker answers first and the event log is tagged; slower,
+        # the default marker still reaches the human-waiting Stop side.
+        console_hook = load("console_hook", "console-hook.py")
+        console_hook.DEFAULT_MARKER_ROOT = self.root
+        start = time.time() - 600
+        rows = [goal_rows("finish", uid="g1"), {"type": "user", "uuid": "p", "message": {"content": "go"}}]
+        for number in range(console_hook.VELOCITY_CONTINUATIONS + 3):
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(start + 5 * number)) + ".000Z"
+            rows.append({"type": "assistant", "uuid": str(uuid4()), "timestamp": stamp, "message": {
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": self.STEPS[number % 12]}]}})
+        self.transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        out = io.StringIO()
+        event = {"hook_event_name": "Stop", "transcript_path": str(self.transcript), "session_id": "s1"}
+        console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(event)),
+                          stdout=out)
+        self.assertEqual(json.loads(out.getvalue())["stopReason"], console_hook.REFUSAL)
+        logged = json.loads((self.state / "events.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(logged["repetition_guard"], "velocity")
+        # Slow replies: no velocity answer; a waiting human at the default marker yields.
+        for row in rows[2:]:
+            row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(start + 60 * rows.index(row))) + ".000Z"
+        self.transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        marker(self.mark, age=5)
+        out = io.StringIO()
+        console_hook.main(["hook", str(self.state / "events.jsonl")], stdin=io.StringIO(json.dumps(event)),
+                          stdout=out)
+        answer = json.loads(out.getvalue())
+        self.assertEqual(answer["continue"], False)
+        self.assertNotEqual(answer["stopReason"], console_hook.REFUSAL)
+        self.assertNotIn("repetition_guard",
+                         json.loads((self.state / "events.jsonl").read_text().splitlines()[-1]))
+
+    def test_a_repl_eval_error_repeated_is_seen_through_poll(self):
+        self.prompt()
+        answers = []
+        for number in range(3):
+            answers.append(self.tool("Poll", f'<event kind="repl-eval" eval="{40 + number}"><error>Error: '
+                                     f'controller refused: no Gateway turn</error></event>'))
+        self.assertEqual(answers[2]["decision"], "block")
+        # Ordinary waits never count.
+        self.prompt()
+        for _ in range(10):
+            self.assertIsNone(self.tool("Poll", '<event kind="repl-status">script 7 still running</event>'))
+
+    def test_a_long_build_with_varied_results_continues_when_the_decider_sees_progress(self):
+        patch, calls = self.decided(["progress"])
+        self.prompt()
+        with patch:
+            for number in range(85):
+                self.assertIsNone(self.tool("Bash", f"Compiling crate-{number} v0.{number}.0 "
+                                                    f"(src/module_{number}.rs) and writing target/{number}.o"))
+        self.assertEqual(len(calls), 2)  # at 40 and 80 calls
+        self.assertEqual(calls[0]["tool_calls_without_human"], 40)
+
+    def test_a_long_turn_judged_a_loop_or_undecidable_is_stopped(self):
+        for verdict in ("loop", ValueError("no seat")):
+            patch, _ = self.decided([verdict])
+            self.prompt()
+            with patch:
+                answers = [self.tool("Bash", f"Varied output number {n} from a different command") for n in range(40)]
+            self.assertEqual(answers[-1]["continue"], False)
+            self.assertIn("after 40 tool calls", answers[-1]["stopReason"])
+
+    def test_seat_settings_dispatch_reaches_a_console_started_without_tool_hooks(self):
+        console_hook = load("console_hook", "console-hook.py")
+        (self.state / "native-session").write_text("native-1\n")
+        (self.state / "settings.json").write_text(json.dumps({"hooks": {"Stop": [], "UserPromptSubmit": []}}))
+        (self.state / "adapter").symlink_to(HERE)
+        refusal = {"isError": True, "content": [{"type": "text", "text": mcp.NO_TURN}]}
+
+        def send(session, event_name="PostToolUse"):
+            out = io.StringIO()
+            console_hook.main(["hook", "--dispatch", str(self.root)], stdin=io.StringIO(json.dumps(
+                {"hook_event_name": event_name, "session_id": session, "tool_name": "mcp__gateway__x",
+                 "tool_response": refusal})), stdout=out)
+            return json.loads(out.getvalue()) if out.getvalue() else None
+        self.assertEqual([send("native-1") for _ in range(3)][-1]["decision"], "block")
+        self.assertIsNone(send("another-session"))
+        # A console whose own settings carry the tool hooks is left to them.
+        (self.state / "settings.json").write_text(json.dumps({"hooks": {"PostToolUse": []}}))
+        self.assertIsNone(send("native-1"))
 
     def test_an_operation_refused_outside_a_turn_pauses_the_goal_until_the_next_prompt(self):
         self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
