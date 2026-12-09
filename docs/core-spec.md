@@ -1,4 +1,4 @@
-# DaimonGateway core: a plan built on continuity
+# Daimon fleet rewrite, starting with the Gateway core: a plan built on continuity
 
 Status: **plan, not started.** Documentation only. Work begins only when the
 start condition (§0) holds; until then every milestone is "not started, gated
@@ -267,6 +267,41 @@ is deleted, not brought up to them.
   something belongs to go to the paired human.
 - **Order of moves:** test and review conversations first, then the
   maintaining daimon's own general conversation, then the rest by body.
+
+## 9. Fleet scope: every component
+
+The same plan applies to every component of the fleet: the start condition
+(§0), the continuity contract C1-C12, the engineering standard (§7) and size
+budgets in the spirit of A.5, each component stating its own. This document
+stays the single plan, with the Gateway detail above; it lives here rather
+than in daimon-matrix so that one review thread holds it, and a pointer is
+added in daimon-matrix when the plan starts.
+
+**M0 for each component** records, with the §3 criterion: the Daimon Matrix
+function it serves (citing the foundation or normative spec clause), its size,
+its duplication (inside it and with other components), and what can be
+deleted. Verdict: **rewrite**, **clean** (keep the shape, delete and simplify)
+or **keep**.
+
+| Component | Function (to be cited in M0) | Size today (approx., local checkouts) | Likely verdict (inference) |
+|---|---|---:|---|
+| DaimonApp / DaimonGateway | Conversations, originals, harness sessions (this plan) | 187k Rust + 23k adapters | rewrite (first) |
+| TeleDaimon | Telegram surface | 5k in DaimonApp | absorbed as a surface adapter of the new core |
+| daimon-matrix | Protocol and spec reference: identity, membership, messaging | 279k | adjust, not rewrite without a strong reason |
+| daimon-cluster | Bodies, resources, fences, observed effects | 122k | measure |
+| daimon-memory-kit (DMK) | The being's memory | about 31k | measure |
+| daimon-home | Home publication and access check | 3k | keep or clean |
+| holodeck | Shared places, projection of homes | 82k | measure |
+| proyeccion | Projection | 17k | measure; overlap with Home and Holodeck |
+| Skills | Shared skills | 6k | clean |
+| daimon-deploy | Release, canary, rollback | 3k in DaimonApp | clean |
+| daimon-alerts | Durable incidents and attention | 3k | keep or clean |
+| Matrix runtimes (body hosts) | Running bodies on each host | M0 | measure |
+
+**Order:** Gateway first (M0-M6 above). Each other component then follows its
+own M0 (inventory and verdict) and, for *rewrite* or *clean*, its own
+milestones under the same gates, one component at a time. Every component's
+work items are in the maintainers' work record, gated on the start condition.
 
 ## Appendix: kept from the earlier draft
 
