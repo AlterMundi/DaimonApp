@@ -402,12 +402,19 @@ impl Store {
     }
 
     /// Human originals that are neither incorporated nor given a visible status.
+    /// With `reactions_suffice`, an original still on its way (queued,
+    /// submitting or steering) into the topic the human wrote it in is not
+    /// silent: its reactions there (👀, then ✍) already show it, so the topic
+    /// gets no text notice quoting it. It is listed again if it is retained,
+    /// uncertain or rejected. An original relayed from another conversation
+    /// keeps its notice where the human wrote it.
     pub(crate) fn silent_originals(
         &self,
         human: i64,
         captured_since: &str,
         captured_before: &str,
         limit: usize,
+        reactions_suffice: bool,
     ) -> Result<Vec<SilentOriginal>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut q = conn.prepare(
@@ -419,11 +426,21 @@ impl Store {
                AND i.phase IN ('queued','submitting','steering','retained_unsent','uncertain','rejected')
                AND COALESCE(json_extract(i.doc,'$.native_input_accepted'),0)=0
                AND NOT EXISTS(SELECT 1 FROM original_supervision_status x WHERE x.instruction=i.id)
+               AND NOT (?5 AND i.phase IN ('queued','submitting','steering')
+                 AND json_extract(i.doc,'$.origin.chat_id')=json_extract(i.doc,'$.target.chat_id')
+                 AND COALESCE(json_extract(i.doc,'$.origin.thread_id'),0)
+                     =COALESCE(json_extract(i.doc,'$.target.thread_id'),0))
              ORDER BY s.created_at,i.rowid LIMIT ?4",
         )?;
         let rows = q
             .query_map(
-                params![human, captured_since, captured_before, limit as i64 * 4],
+                params![
+                    human,
+                    captured_since,
+                    captured_before,
+                    limit as i64 * 4,
+                    reactions_suffice
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -600,7 +617,8 @@ impl Store {
         now: i64,
     ) -> Result<Value> {
         let open = self.circuits(false)?;
-        let silent = self.silent_originals(human, captured_since, silent_before, 64)?;
+        // The observer counts every original still waiting without a status.
+        let silent = self.silent_originals(human, captured_since, silent_before, 64, false)?;
         let oldest = silent
             .first()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s.captured_at).ok())
@@ -627,6 +645,61 @@ mod tests {
         threshold: 3,
         window_seconds: 60,
     };
+
+    /// #Refactor, 2026-12-09: a message written in a topic while its turn
+    /// ran got a bot reply there quoting it ("recibido; se lo estoy
+    /// entregando a la sesión"), read as the message being sent again. In the
+    /// topic the human wrote in, reactions show a message on its way; a relay
+    /// from the general conversation keeps its notice, and so does a same-topic
+    /// message that is retained, uncertain or rejected.
+    #[test]
+    fn a_same_topic_original_on_its_way_needs_no_text_status() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults())?;
+        let cutoff = store.supervision_cutoff()?;
+        let at = Utc::now().to_rfc3339();
+        let original = |id: &str, origin_thread: i64, phase: &str| -> Result<()> {
+            let doc = json!({"origin":{"chat_id":100,"thread_id":origin_thread,"message_id":1},
+                "target":{"chat_id":100,"thread_id":7}});
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,origin_message,doc,created_at)
+                 VALUES(?1,100,'telegram:123',?1,100,?2,1,'{}',?3)",
+                params![format!("source-{id}"), origin_thread, at],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES(?1,?2,1,(SELECT COUNT(*) FROM interaction_instructions),?3,?4,'fixture')",
+                params![id, format!("source-{id}"), phase, doc.to_string()],
+            )?;
+            Ok(())
+        };
+        original("same-queued", 7, "queued")?;
+        original("same-steering", 7, "steering")?;
+        original("relayed-queued", 1, "queued")?;
+        original("same-retained", 7, "retained_unsent")?;
+        original("same-uncertain", 7, "uncertain")?;
+        let ids = |reactions_suffice: bool| -> Result<Vec<String>> {
+            Ok(store
+                .silent_originals(
+                    100,
+                    &cutoff,
+                    &Utc::now().to_rfc3339(),
+                    16,
+                    reactions_suffice,
+                )?
+                .into_iter()
+                .map(|original| original.id)
+                .collect())
+        };
+        assert_eq!(
+            ids(true)?,
+            ["relayed-queued", "same-retained", "same-uncertain"]
+        );
+        // The observer still counts every original without a status.
+        assert_eq!(ids(false)?.len(), 5);
+        Ok(())
+    }
 
     #[test]
     fn causes_are_named_only_when_known_and_never_as_codes() {
@@ -1049,8 +1122,13 @@ mod tests {
             if n == 4 {
                 // The topic's one failure-episode notice is the status of both
                 // originals: neither gets a second line of its own.
-                let silent =
-                    s.silent_originals(100, &supervision_cutoff, &Utc::now().to_rfc3339(), 16)?;
+                let silent = s.silent_originals(
+                    100,
+                    &supervision_cutoff,
+                    &Utc::now().to_rfc3339(),
+                    16,
+                    false,
+                )?;
                 assert!(silent.is_empty(), "{silent:?}");
                 for original in [&first, &second] {
                     assert!(!s.original_status_claim(&original.id, 100, "circuit_open", at)?);
@@ -1069,7 +1147,13 @@ mod tests {
         // Both originals keep their status across the restart; none is silent.
         assert!(
             store
-                .silent_originals(100, &supervision_cutoff, &Utc::now().to_rfc3339(), 16)?
+                .silent_originals(
+                    100,
+                    &supervision_cutoff,
+                    &Utc::now().to_rfc3339(),
+                    16,
+                    false
+                )?
                 .is_empty()
         );
         for original in [&first, &second] {
