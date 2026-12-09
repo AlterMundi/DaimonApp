@@ -1196,33 +1196,26 @@ pub(super) fn continue_gateway_goal(
     if outcome["phase"] != "completed" {
         return;
     }
-    // Every completed routed reply is observed by the repetition guard, except
-    // the deploy canary's synthetic probe. In a topic with an active Gateway
-    // goal (automatic work) it is observed first, so the next round sees it
-    // and a looping topic gets no next round. Otherwise it is observed after
-    // delivery, off this path.
-    if let Some(text) = outcome["text"].as_str() {
-        let goal_active = app
-            .shared
-            .store
-            .gateway_goal(input.target, input.human_id)
-            .ok()
-            .flatten()
-            .is_some_and(|goal| goal["status"] == "active");
-        let (shared, key, human, id, text) = (
-            app.shared.clone(),
-            input.target,
-            input.human_id,
-            input.id.clone(),
-            text.to_owned(),
-        );
-        let observe = move || {
+    // Every completed routed reply is observed by the repetition guard, on a
+    // blocking thread and never before delivery, except the deploy canary's
+    // synthetic probe. The next Gateway goal round is claimed after that
+    // observation, so it sees this reply and a looping topic gets no round.
+    let (app, key, human, id, text) = (
+        app.clone(),
+        input.target,
+        input.human_id,
+        input.id.clone(),
+        outcome["text"].as_str().map(str::to_owned),
+    );
+    tokio::task::spawn_blocking(move || {
+        let shared = &app.shared;
+        let looping = text.is_some_and(|text| {
             !shared
                 .store
                 .instruction_is_deploy_canary(&id)
                 .unwrap_or(false)
                 && super::repetition_guard::observe(
-                    &shared,
+                    shared,
                     key,
                     human,
                     &format!("turn:{id}"),
@@ -1230,25 +1223,19 @@ pub(super) fn continue_gateway_goal(
                 )
                 .open
                 .is_some()
-        };
-        if !goal_active {
-            tokio::task::spawn_blocking(observe);
-        } else if observe() {
+        });
+        if looping {
             return;
         }
-    }
-    let Ok(cfg) = super::routing::profile(&app.shared) else {
-        return;
-    };
-    match app
-        .shared
-        .store
-        .claim_gateway_goal_continuation(&cfg, input.target, &input.id)
-    {
-        Ok(Some(_)) => app.shared.goal_recovery_wakeup.notify_one(),
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
-    }
+        let Ok(cfg) = super::routing::profile(shared) else {
+            return;
+        };
+        match shared.store.claim_gateway_goal_continuation(&cfg, key, &id) {
+            Ok(Some(_)) => shared.goal_recovery_wakeup.notify_one(),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "Gateway goal continuation not admitted"),
+        }
+    });
 }
 
 /// Hand admitted Gateway goal continuations to their writers. Runs in the
