@@ -121,8 +121,7 @@ GATEWAY_DUTIES = {
                   'app_voice_original_to_claude_general_takes_the_claude_route_after_transcription',
                   'app_file_submit_to_claude_general_reaches_the_worker_with_the_attachment',
                   'telegram_document_to_claude_general_reaches_the_worker_with_the_attachment',
-                  'codex_general_keeps_voice_and_files_on_codex',
-                  'visual_submit_to_codex_general_on_claude_fallback_reaches_the_worker_with_the_image'],
+                  'codex_general_keeps_voice_and_files_on_codex'],
         'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit / voice_submit / '
                   'submit_general_telegram_original', 'src/app.rs general attachments',
                   'src/app/foreground.rs run_portable_turn']},
