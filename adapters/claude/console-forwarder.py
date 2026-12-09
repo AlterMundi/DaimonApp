@@ -309,6 +309,26 @@ def announce_text(hold, outcome=None):
             "set": f"Set its own goal: {hold.get('newCondition', '')}"[:PART_CHARS]}.get(action)
 
 
+def _guard():
+    spec = importlib.util.spec_from_file_location(
+        "human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def hold_still_current(hold, transcript_path):
+    """The hold still speaks for the console's goal: the native goal is the one
+    the session held (none, for a set made without a goal) and nobody typed a
+    prompt since (a human's newer /goal or message overrides the hold)."""
+    guard = _guard()
+    goal = guard.goal_state(transcript_path) if transcript_path else None
+    if (goal["id"] if goal else None) != hold.get("goalId"):
+        return False
+    offset = hold.get("offset")
+    return not (isinstance(offset, int) and guard.prompt_since(transcript_path, offset))
+
+
 def save_hold(path, operation, hold):
     """Write the hold back only while it is still the one that was read."""
     try:
@@ -396,7 +416,10 @@ def own_goal_step(state, transcript_path, chat, thread, gateway, config, send=po
             elif ok:
                 with (lock or writer_lease)(state) as held:
                     # Check again under the lease: a Gateway turn or a person may
-                    # have taken the console meanwhile.
+                    # have taken the console meanwhile, or set a newer goal.
+                    if held and not hold_still_current(hold, transcript_path):
+                        remove_hold(path, operation)
+                        return
                     if (held and not (state / "turn-active").exists()
                             and idle_with_empty_composer(console.screen())):
                         size = Path(transcript_path).stat().st_size if transcript_path and Path(transcript_path).exists() else 0

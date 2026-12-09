@@ -390,6 +390,29 @@ class Forwarder(unittest.TestCase):
         self.assertEqual(console.typed, [])
         self.assertTrue(self.held()["refused"])
 
+    def test_a_newer_human_goal_or_prompt_drops_the_hold_before_typing(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        size = self.transcript.stat().st_size
+        console = FakeConsole(self.IDLE)
+        # The human set a newer goal after the session's hold: never cleared by it.
+        self.hold(action="clear", condition="ship it", goalId="g1", offset=size)
+        self.append(goal_rows("human goal", uid="g2"))
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+        self.assertFalse((self.state / "own-goal.json").exists())
+        # Same goal, but the human typed a message since: dropped as well.
+        size = self.transcript.stat().st_size
+        self.hold(action="set", newCondition="x", goalId="g2", offset=size, operation="op3")
+        self.append({"type": "user", "uuid": "p", "message": {"content": "wait, do this instead"}})
+        self.step(console=console)
+        self.assertEqual(console.typed, [])
+        self.assertFalse((self.state / "own-goal.json").exists())
+        # Unchanged goal and no prompt: typed.
+        size = self.transcript.stat().st_size
+        self.hold(action="clear", goalId="g2", offset=size, operation="op4")
+        self.step(console=console)
+        self.assertEqual(console.typed, ["/goal clear"])
+
     def test_the_console_is_checked_again_under_the_lease(self):
         self.hold(action="clear")
         console = FakeConsole(self.IDLE)

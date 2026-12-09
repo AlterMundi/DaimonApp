@@ -746,9 +746,6 @@ mod tests {
     }
 
     /// Acceptance (stability plan P0 "Detectar silencio y cortar tormentas"):
-    /// 176 failures every two seconds, two human originals and a supervisor
-    /// restart. The circuit opens at the third failure, stays open across the
-    /// restart, both originals have a status and there is a single incident.
     #[test]
     fn human_waiting_lists_unincorporated_originals_until_their_turn_settles() -> Result<()> {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute, SourceInput};
@@ -866,6 +863,9 @@ mod tests {
         Ok(())
     }
 
+    /// 176 failures every two seconds, two human originals and a supervisor
+    /// restart. The circuit opens at the third failure, stays open across the
+    /// restart, both originals have a status and there is a single incident.
     #[test]
     fn storm_of_176_failures_opens_one_durable_circuit_and_both_originals_get_status() -> Result<()>
     {
