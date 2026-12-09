@@ -3315,11 +3315,12 @@ class ConsoleEntrypointTest(unittest.TestCase):
             result = subprocess.run([sys.executable, "-B", str(worker), "--workspace-settle",
                                      str(Path(directory) / "missing.json")], input="{}\n",
                                     capture_output=True, text=True, timeout=30)
-        # The profile is missing, so the settle itself refuses; the guard did not reject the flag.
-        source = worker.read_text()
-        guard = source.split('if len(sys.argv) != 3 or sys.argv[1] not in {', 1)[1].split('}', 1)[0]
-        self.assertIn('"--workspace-settle"', guard)
-        self.assertNotEqual(result.returncode, 0)
+        # The request names no workspace, so the settle itself refuses with its own
+        # receipt: the guard let the flag through (before the fix it exited 1, silent).
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["schema"], "daimon-gateway.claude-workspace-settle/v1")
+        self.assertFalse(receipt["settled"])
 
 if __name__ == "__main__":
     unittest.main()
