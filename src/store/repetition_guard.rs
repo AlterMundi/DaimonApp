@@ -613,10 +613,32 @@ mod tests {
         };
         let long = "Sigo esperando tu mensaje y no hay nada corriendo. ".repeat(10);
         store
-            .repetition_observe(key, 100, "turn:1", &long, &policy, 1_000)
+            .repetition_observe(
+                key,
+                100,
+                "turn:1",
+                &long,
+                &policy,
+                ReplyEvent {
+                    at: 1_000,
+                    withhold: false,
+                    console_prompt: false,
+                },
+            )
             .unwrap();
         store
-            .repetition_observe(key, 100, "turn:2", &long, &policy, 1_004)
+            .repetition_observe(
+                key,
+                100,
+                "turn:2",
+                &long,
+                &policy,
+                ReplyEvent {
+                    at: 1_004,
+                    withhold: false,
+                    console_prompt: false,
+                },
+            )
             .unwrap();
         assert!(
             context(&store).is_none(),
@@ -624,7 +646,18 @@ mod tests {
         );
         for at in 0..6 {
             store
-                .repetition_observe(key, 100, "turn:n", &long, &policy, 1_008 + at)
+                .repetition_observe(
+                    key,
+                    100,
+                    "turn:n",
+                    &long,
+                    &policy,
+                    ReplyEvent {
+                        at: 1_008 + at,
+                        withhold: false,
+                        console_prompt: false,
+                    },
+                )
                 .unwrap();
         }
         let block = context(&store).unwrap();
