@@ -241,7 +241,7 @@ def _env_int(name, default, low, high):
 
 # DM_LOOP_GUARD_CONTINUATIONS overrides the check interval (2..12).
 AUTO_CONTINUATIONS = _env_int("DM_LOOP_GUARD_CONTINUATIONS", 3, 2, 12)
-HARD_CAP = 12
+REVIEW_EVERY = 12
 RESUME_HINT = " Send any message to continue the goal."
 CONTINUATION_PREFIX = "Stop hook feedback"
 DECIDER_MODEL = "haiku"
@@ -380,6 +380,52 @@ def other_seat(state_dir, exclude=()):
     raise ValueError("no other seat")
 
 
+SECRET_KEY = re.compile(r"(token|secret|passw|api[_-]?key|auth|bearer|credential|cookie|session[_-]?key)", re.I)
+SECRET_SHAPE = re.compile(r"^(sk-|ghp_|gho_|github_pat_|xox[abprs]-|AKIA|glpat-|eyJ)[A-Za-z0-9_.\-]{8,}|^[A-Za-z0-9_+/=\-]{32,}$")
+HOST_LABEL = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+def redacted_word(word):
+    """The marker for one word that names a URL, an identifier, a path, a host,
+    a token or a secret (the Gateway's redacted_line rules plus secrets), or None."""
+    core = word.strip("\"'`()[]{}<>,;.")
+    key, _, value = core.rpartition("=") if "=" in core else ("", "", core)
+    if key and SECRET_KEY.search(key):
+        return f"{key}=[secret]"
+    if "://" in core:
+        return "[url]"
+    if "@" in core or (value[:1] in "!#$+" and ":" in value and value[:1]):
+        return "[id]"
+    if "/" in core or "\\" in core:
+        return "[path]"
+    if SECRET_SHAPE.search(value):
+        return "[token]"
+    host, _, port = value.rpartition(":")
+    if host and port.isdigit() and all(HOST_LABEL.match(label) for label in host.split(".")):
+        return "[host]"
+    labels = value.split(".")
+    dotted = len(labels) >= 3 and all(HOST_LABEL.match(label) for label in labels)
+    named = labels[-1].isalpha() and len(labels[-1]) >= 2
+    address = len(labels) == 4 and all(label.isdigit() for label in labels)
+    return "[host]" if dotted and (named or address) else None
+
+
+def redacted(text):
+    if not isinstance(text, str):
+        return text
+    return " ".join(redacted_word(word) or word for word in text.split())
+
+
+def redact_evidence(evidence):
+    """The decider's payload with paths, hosts, URLs, identifiers, tokens and
+    secrets replaced in every text: goal, replies, tool inputs and results."""
+    if isinstance(evidence, dict):
+        return {key: redact_evidence(value) for key, value in evidence.items()}
+    if isinstance(evidence, list):
+        return [redact_evidence(item) for item in evidence]
+    return redacted(evidence)
+
+
 class DeciderError(Exception):
     """A decider call that failed; cause is seat_refused, proxy_error,
     provider_error, timeout or unparsable."""
@@ -437,7 +483,7 @@ def decider_failed(state_dir, error):
     alert at once; the alert stays open until a call succeeds again."""
     record(state_dir, {"decision": "decider_failure", "cause": error.cause, "detail": error.detail,
                        "slot": error.slot})
-    spool_alert(state_dir, None, "decider_failure", f"{error.cause} on {error.slot or 'no seat'}: {error.detail}")
+    spool_alert(state_dir, None, "decider_failure", {"cause": error.cause})
     try:
         (Path(state_dir) / DECIDER_FAILING).write_text(error.cause)
     except OSError:
@@ -447,7 +493,7 @@ def decider_failed(state_dir, error):
 def decider_recovered(state_dir):
     flag = Path(state_dir) / DECIDER_FAILING
     if flag.exists():
-        spool_alert(state_dir, None, "decider_ok", "the decider answers again")
+        spool_alert(state_dir, None, "decider_ok")
         flag.unlink(missing_ok=True)
 
 
@@ -456,17 +502,20 @@ def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT, call=None):
     failure is logged and alerted; the last one is raised (DeciderError), or
     Unavailable when there is no seat at all."""
     call = call or call_decider
+    evidence = redact_evidence(evidence)
     tried, last = [], None
     for _ in range(2):
         try:
             seat = decider_seat(state_dir, exclude=tried)
         except Unavailable:
-            if last is None:
+            if last is None and not tried:
                 error = DeciderError("seat_refused", "no usable seat: no pool, config directory or seat proxy")
                 decider_failed(state_dir, error)
                 raise
             break
         except Exception as failure:  # noqa: BLE001 - the pool refused every seat
+            if last is not None:
+                break  # no other seat for the retry; the first failure is already logged
             last = DeciderError("seat_refused", f"{type(failure).__name__}: {failure}"[:200])
             decider_failed(state_dir, last)
             break
@@ -484,13 +533,15 @@ def ask_decider(evidence, state_dir, timeout=DECIDER_TIMEOUT, call=None):
     raise last
 
 
-def loop_check(goal, transcript, state_dir, count, decide=None):
-    """None to let the goal continue, else the pause decision. Fail-closed: a
-    loop verdict, a timeout, an error or an unparsable answer pauses."""
-    if count >= HARD_CAP:
-        return {"decision": "goal_loop", "continuations": count, "verdict": "hard_cap",
-                "reason": f"{GUARD_PREFIX} Goal paused by loop guard: {count} automatic continuations "
-                          f"without human input (hard cap).{RESUME_HINT}"}
+def loop_check(goal, transcript, state_dir, count, decide=None, session=None):
+    """None to let the goal continue, else the pause decision. Haiku decides;
+    there is no fixed cap: every REVIEW_EVERY continuations without human input
+    an alert asks the general conversation to review, without pausing (the
+    velocity and pool breakers stay the hard backstops). Fail-closed on these
+    automatic continuations: a loop verdict, or a failed call, pauses."""
+    if count >= REVIEW_EVERY and count % REVIEW_EVERY == 0:
+        record(state_dir, {"decision": "goal_review", "continuations": count})
+        spool_alert(state_dir, session, "goal_review", {"continuations": count})
     if count < AUTO_CONTINUATIONS or count % AUTO_CONTINUATIONS:
         return None
     try:
@@ -501,8 +552,8 @@ def loop_check(goal, transcript, state_dir, count, decide=None):
         verdict, why, slot = "error", str(error)[:240] or type(error).__name__, getattr(error, "slot", None)
     entry = {"decision": "goal_loop_check", "continuations": count, "verdict": verdict, "why": why,
              "slot": slot}
-    # No usable seat is a configuration fact: the hard cap and the repetition
-    # checks still bound the goal. A failed call pauses (fail-closed).
+    # No usable seat is a configuration fact, already alerted: the repetition
+    # checks, the review alerts and the velocity breaker still bound the goal.
     if verdict in ("progress", "unavailable"):
         record(state_dir, entry)
         return None
@@ -521,7 +572,6 @@ FINGERPRINT_MIN = 20
 # they carry (a REPL eval's <error>) are fingerprinted.
 QUIET_TOOLS = {"Read", "Glob", "Grep", "TodoWrite", "TaskOutput", "Monitor", "Poll", "REPL", "Sleep"}
 ERROR_BLOCK = re.compile(r"<error>([\s\S]*?)</error>")
-
 
 def _text(value):
     if isinstance(value, str):
@@ -631,12 +681,16 @@ def tool_decision(event, state, now=None, decide=None):
             guard = json.loads(path.read_text())
         guard["calls"] += 1
         worst = (0, "", False)
-        for print_, snippet, failed in fingerprints(event):
-            # Repeats count in a row: a different counted result starts over;
-            # uncounted results (reads, waits, empty output) leave the run as is.
+        found = fingerprints(event)
+        if found:
+            # One fingerprint per result (a REPL result with several <error>
+            # blocks counts as one). Repeats count in a row: a different counted
+            # result starts over; uncounted results (reads, waits, empty
+            # output) leave the run as is.
+            print_ = hashlib.sha256("|".join(sorted(p for p, _, _ in found)).encode()).hexdigest()[:16]
             count = guard["fingerprints"].get(print_, 0) + 1
             guard["fingerprints"] = {print_: count}
-            worst = max(worst, (count, snippet, failed))
+            worst = (count, found[0][1], any(failed for _, _, failed in found))
         name = event.get("tool_name") or ""
         guard["results"] = (guard["results"] + [f"{name}: {_text(event.get('tool_response'))[:160]}"])[-16:]
         check = guard["calls"] >= guard["nextCalls"] or now >= guard["nextAt"]
@@ -721,7 +775,8 @@ def stop_decision(event, state, now=None):
     # Paraphrased replies escape the repetition check: every AUTO_CONTINUATIONS
     # automatic continuations without a typed prompt, a decider judges progress.
     paused = loop_check(goal, event.get("transcript_path"), state["dir"],
-                        continuations_since_prompt(event.get("transcript_path"), goal.get("id")))
+                        continuations_since_prompt(event.get("transcript_path"), goal.get("id")),
+                        session=event.get("session_id"))
     if paused:
         return paused
     hold = own_hold(state["dir"], goal, event.get("transcript_path"))
@@ -737,19 +792,28 @@ def stop_decision(event, state, now=None):
 
 
 ALERT_SPOOL = "loop-guard-alerts.jsonl"
-ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity", "decider_failure", "decider_ok"}
+ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity", "decider_failure", "decider_ok",
+           "goal_review"}
 
 
-def spool_alert(state_dir, session, decision, reason):
-    """Queue a pause or stop for CompAII's alerts; loop-guard-alerts.py raises
-    the incident later. No network here."""
+ALERT_FACTS = {"cause": str, "verdict": str, "repeats": int, "calls": int, "continuations": int}
+
+
+def spool_alert(state_dir, session, decision, facts=None):
+    """Queue a pause, stop or decider failure for CompAII's alerts;
+    loop-guard-alerts.py raises the incident later. No network here, and no
+    transcript text: only the decision label, counts and cause (the detail
+    stays in the local decisions log)."""
     if decision not in ALERTED:
         return
+    safe = {key: value for key, value in (facts or {}).items()
+            if key in ALERT_FACTS and type(value) is ALERT_FACTS[key]
+            and (not isinstance(value, str) or re.fullmatch(r"[a-z_]{1,32}", value))}
     try:
         fd = os.open(Path(state_dir) / ALERT_SPOOL, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as spool:
             spool.write(json.dumps({"at": int(time.time()), "session": session, "decision": decision,
-                                    "reason": (reason or "")[:240]}) + "\n")
+                                    **safe}) + "\n")
     except OSError:
         pass
 

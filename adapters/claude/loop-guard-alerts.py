@@ -31,7 +31,8 @@ CONSOLE_ROOT = Path.home() / ".local/state/dm-claude-console"
 PROBE = ".loop-guard-probe.json"
 PROBE_EVERY = 30 * 60
 DECIDER_EVENTS = {"decider_failure", "decider_ok"}
-LABELS = {"decider_failure": "the loop-guard decider (Haiku) failed; goals and turns fall back to the fail rule",
+LABELS = {"goal_review": "a native goal keeps running without human input; review whether it should",
+          "decider_failure": "the loop-guard decider (Haiku) failed; goals and turns fall back to the fail rule",
           "goal_loop": "a native goal was paused after automatic continuations judged a loop or past the cap",
           "goal_repeating": "a native goal was paused after near-identical replies",
           "tool_loop_stop": "a turn was stopped after repeated identical tool results or a loop verdict",
@@ -59,7 +60,10 @@ def write_json(path, value):
 
 def payload(config, incident, revision, console, entry, now, state="open"):
     label = LABELS.get(entry.get("decision"), "the loop guard stopped a session")
-    summary = clean(f"Loop guard, Claude console {console}: {label}. {entry.get('reason', '')}", 280)
+    facts = ", ".join(f"{key} {entry[key]}" for key in ("cause", "verdict", "continuations", "repeats", "calls")
+                      if isinstance(entry.get(key), (int, str)) and not isinstance(entry.get(key), bool))
+    # Label, counts and cause only; transcript text stays in the local decisions log.
+    summary = clean(f"Loop guard, Claude console {console}: {label}." + (f" ({facts})" if facts else ""), 280)
     return {"schema": "daimon-alerts/v1", "producer_id": config["producer_id"], "incident_id": incident,
             "operation_id": incident, "revision": revision, "receiving_scope": config["receiving_scope"],
             "phase": "loop_guard", "resource_ref": config["resource_ref"],
@@ -159,8 +163,16 @@ def probe(root, release, now=None, every=PROBE_EVERY, guard=None):
             "human_waiting_hook", Path(release) / "adapters" / "claude" / "human-waiting-hook.py")
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
+    def routable(directory):
+        # The probe runs in the drain's environment: only consoles whose pool
+        # it can reach (a seat-proxied console's route is not ours to use).
+        try:
+            guard.pool_path(directory)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
     consoles = [d for d in sorted(Path(root).iterdir())
-                if d.is_dir() and (d / "settings.json").exists() and active_goal(d, guard)]
+                if d.is_dir() and (d / "settings.json").exists() and active_goal(d, guard) and routable(d)]
     if not consoles:
         return None
     evidence = {"goal": "Health probe: answer progress.", "last_replies": ["Probe step 1 wrote a.txt.",

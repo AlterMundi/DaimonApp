@@ -295,12 +295,15 @@ class Guard(unittest.TestCase):
             self.assertIn("finish", calls[0]["goal"])
             self.assertLessEqual(len(calls[0]["last_replies"]), 4)
             self.assertTrue(all(len(text) <= 600 for text in calls[0]["last_replies"]))
-            self.looping_goal(12)
-            paused = self.stop_direct()
-        self.assertEqual(paused["verdict"], "hard_cap")
-        self.assertIn("12 automatic continuations", paused["reason"])
+            # No fixed cap: at 12 and 24 a review alert, never a pause.
+            for count in range(12, 25):
+                self.looping_goal(count)
+                self.assertIsNone(self.stop_direct(), count)
         log = (self.state / "human-waiting-decisions.jsonl").read_text()
         self.assertIn('"verdict": "progress"', log)
+        spooled = [json.loads(line) for line in (self.state / "loop-guard-alerts.jsonl").read_text().splitlines()]
+        self.assertEqual([row["decision"] for row in spooled], ["goal_review", "goal_review"])
+        self.assertEqual([row["continuations"] for row in spooled], [12, 24])
 
     def test_a_fresh_goal_after_a_pause_starts_its_own_count(self):
         self.looping_goal(3)
@@ -457,15 +460,63 @@ class Guard(unittest.TestCase):
                  "tool_input": {}, "tool_response": refusal})), stdout=out)
             self.assertEqual(out.getvalue(), "")
 
-    def test_no_usable_seat_lets_the_goal_continue_until_the_cap(self):
+    def test_no_usable_seat_lets_the_goal_continue_with_review_alerts(self):
         def none(evidence, state_dir):
             raise hook.Unavailable("no usable seat")
         with mock.patch.object(hook, "ask_decider", none):
             self.looping_goal(3)
             self.assertIsNone(self.stop_direct())
             self.looping_goal(12)
-            self.assertEqual(self.stop_direct()["verdict"], "hard_cap")
+            self.assertIsNone(self.stop_direct())
+        self.assertIn("goal_review", (self.state / "loop-guard-alerts.jsonl").read_text())
         self.assertIn('"verdict": "unavailable"', (self.state / "human-waiting-decisions.jsonl").read_text())
+
+    def test_the_decider_payload_is_redacted_before_it_leaves(self):
+        self.down.stop()
+        sent = []
+
+        def capture(seat, evidence, timeout):
+            sent.append(json.dumps(evidence))
+            return "progress", "ok", seat["slot"]
+        evidence = {"goal": "Deploy to https://internal.example.org/x from /home/someone/project",
+                    "last_replies": ["Pushed to box-1.lan.example.net:8443 as ops@example.org"],
+                    "recent_actions": ["Bash: curl -H 'Authorization: Bearer abc' API_TOKEN=hunter2secret "
+                                       "ghp_ABCDEFGHIJKLMNOPQRSTUVWX123456 10.0.0.12.1 !room:example.org"],
+                    "repeated_tool_errors": ["password=letmein failed at /srv/data/app.db"],
+                    "recent_tool_results": ["Bash: wrote 3 files, tests pass"]}
+        seat = {"slot": "slot-2", "configurationDirectory": "/c2", "binary": "claude"}
+        with mock.patch.object(hook, "decider_seat", lambda state_dir, exclude=(): seat):
+            hook.ask_decider(evidence, str(self.state), call=capture)
+        payload = sent[0]
+        for secret in ("internal.example.org", "/home/someone", "box-1.lan.example.net", "ops@example.org",
+                       "hunter2secret", "ghp_ABCDEF", "letmein", "/srv/data", "!room:example.org", "8443"):
+            self.assertNotIn(secret, payload)
+        for marker in ("[url]", "[path]", "[host]", "[id]", "[token]", "API_TOKEN=[secret]", "password=[secret]"):
+            self.assertIn(marker, payload)
+        self.assertIn("tests pass", payload)  # ordinary words stay
+
+    def test_a_repeated_result_with_several_repl_errors_counts(self):
+        self.prompt()
+        result = ('<event eval="7"><error>Error: first failure of the script here</error></event>'
+                  '<event eval="8"><error>Error: second failure of another script</error></event>')
+        answers = [self.tool("Poll", result) for _ in range(6)]
+        self.assertEqual(answers[2]["decision"], "block")
+        self.assertEqual(answers[5]["continue"], False)
+
+    def test_the_own_seat_retry_logs_one_failure(self):
+        self.down.stop()
+
+        def seat(state_dir, exclude=()):
+            if exclude:
+                raise hook.Unavailable("no other seat")
+            return {"slot": "caller", "configurationDirectory": None, "binary": "claude", "env": {"X": "1"}}
+
+        def fails(seat, evidence, timeout):
+            raise hook.DeciderError("proxy_error", "exit 1: refused", seat["slot"])
+        with mock.patch.object(hook, "decider_seat", seat), self.assertRaises(hook.DeciderError):
+            hook.ask_decider({}, str(self.state), call=fails)
+        log = (self.state / "human-waiting-decisions.jsonl").read_text()
+        self.assertEqual(log.count("decider_failure"), 1)
 
     def test_a_repl_eval_error_repeated_is_seen_through_poll(self):
         self.prompt()
@@ -521,11 +572,14 @@ class Guard(unittest.TestCase):
         hook.reset_tool_guard(str(self.state), "s1", now=1000)
         for at in (1100, 1200):
             with mock.patch.object(hook.time, "time", return_value=at):
-                hook.spool_alert(str(self.state), "s1", "tool_loop_stop", "same refusal 6 times")
-        hook.spool_alert(str(self.state), "s1", "goal_yield", "not a loop")  # not alerted
+                hook.spool_alert(str(self.state), "s1", "tool_loop_stop",
+                                 {"repeats": 6, "calls": 9, "reason": "transcript text never spooled"})
+        hook.spool_alert(str(self.state), "s1", "goal_yield")  # not alerted
+        self.assertNotIn("transcript text", (self.state / "loop-guard-alerts.jsonl").read_text())
         self.assertEqual(drain.drain_console(self.state, config, publish, now=1300), 1)
         self.assertEqual(sent[0]["processing_state"], "open")
         self.assertEqual(sent[0]["problem_code"], "worker_stalled")
+        self.assertIn("(repeats 6, calls 9)", sent[0]["summary"])
         self.assertLessEqual(len(sent[0]["summary"]), 280)
         # Nothing new, not resumed: nothing published.
         self.assertEqual(drain.drain_console(self.state, config, publish, now=1400), 0)
@@ -565,7 +619,9 @@ class Guard(unittest.TestCase):
         self.assertEqual(asked, [(), ("slot-2",)])
         spooled = [json.loads(line) for line in (self.state / "loop-guard-alerts.jsonl").read_text().splitlines()]
         self.assertEqual([row["decision"] for row in spooled], ["decider_failure", "decider_ok"])
-        self.assertIn("timeout on slot-2", spooled[0]["reason"])
+        self.assertEqual(spooled[0]["cause"], "timeout")
+        self.assertNotIn("no answer", json.dumps(spooled))  # the detail stays in the decisions log
+        self.assertIn("no answer within 15 s", (self.state / "human-waiting-decisions.jsonl").read_text())
         log = (self.state / "human-waiting-decisions.jsonl").read_text()
         self.assertIn('"cause": "timeout"', log)
         # Both seats fail: both alerted (deduplicated by the drain), the last error raised.
@@ -593,6 +649,7 @@ class Guard(unittest.TestCase):
         fake = mock.Mock()
         fake.goal_state = hook.goal_state
         fake.ask_decider = lambda evidence, state_dir: calls.append(state_dir) or ("progress", "", "slot-2")
+        fake.pool_path = lambda directory: "/pool.json"
         (self.state / "transcript-path").write_text(str(self.transcript))
         self.assertIsNone(drain.probe(self.root, "/unused", now=10_000, guard=fake))  # no active goal
         self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
@@ -602,6 +659,11 @@ class Guard(unittest.TestCase):
         failed = drain.probe(self.root, "/unused", now=10_000 + 1800, guard=fake)
         self.assertEqual(failed, {"at": 11_800, "ok": False, "cause": "proxy_error"})
         self.assertEqual(calls, [str(self.state)])
+        # A console the drain cannot route for (seat-proxied) is skipped, not alerted.
+        fake.pool_path = mock.Mock(side_effect=ValueError("console has no subscription pool"))
+        fake.ask_decider = mock.Mock()
+        self.assertIsNone(drain.probe(self.root, "/unused", now=20_000, guard=fake))
+        fake.ask_decider.assert_not_called()
 
     def test_a_heartbeat_or_goal_round_is_fail_closed(self):
         # A Gateway turn without the human mark (heartbeat, goal round).
