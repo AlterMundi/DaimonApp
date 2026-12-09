@@ -212,9 +212,10 @@ fn current_original(shared: &AppShared, key: SessionKey, human: i64, local: i64)
         .map(|source| json!(source.event_id))
 }
 
-/// The retained outcome of one submission. A refused controller call is a
-/// definite refusal before any effect: known unsent, so the same frozen intent
-/// may be executed again. Only a lost reply is uncertain.
+/// The retained outcome of one submission. A controller call refused before
+/// session_goal planned any effect is known unsent, so the same frozen intent
+/// may be executed again. An error raised after that point (the goal may be
+/// saved before a later step fails) and a lost reply are uncertain.
 fn outcome(
     reply: std::result::Result<crate::execution::ToolReply, oneshot::error::RecvError>,
 ) -> (&'static str, Value) {
@@ -226,11 +227,13 @@ fn outcome(
                 body["kind"].as_str(),
                 Some("goal_rejected" | "session_request_rejected" | "clarification_required")
             ) || body["admitted"] == false;
-            if !reply.success {
+            if !reply.success && body["goal_effect_started"] == false {
                 (
                     "known_unsent",
                     json!({"refusal":body,"submitted":false,"automatic_retry":false}),
                 )
+            } else if !reply.success {
+                ("uncertain", json!({"refusal":body,"automatic_retry":false}))
             } else if refused {
                 ("rejected", body)
             } else {
@@ -505,15 +508,22 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_refused_call_is_known_unsent_and_only_a_lost_reply_is_uncertain() {
+    async fn only_a_refusal_before_the_goal_effect_is_known_unsent() {
         let reply =
             |success, text: Value| Ok(crate::execution::ToolReply::new(success, text.to_string()));
         let refused = outcome(reply(
             false,
-            json!({"kind":"local_session_operation_refused","replayed":false}),
+            json!({"kind":"local_session_operation_refused","replayed":false,"goal_effect_started":false}),
         ));
         assert_eq!(refused.0, "known_unsent");
         assert_eq!(refused.1["submitted"], false);
+        // An error after the goal effect may have started stays uncertain.
+        let after = outcome(reply(
+            false,
+            json!({"kind":"local_session_operation_refused","replayed":false}),
+        ));
+        assert_eq!(after.0, "uncertain");
+        assert_eq!(after.1["automatic_retry"], false);
         assert_eq!(
             outcome(reply(
                 true,
