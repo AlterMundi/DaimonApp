@@ -285,7 +285,8 @@ const PORTABLE_CATALOG_CHARS: usize = 20_000;
 
 /// Page a controller catalog's operations when the whole catalog exceeds the
 /// budget. Every page repeats the other catalog fields; an operation is never
-/// split, and a page always carries at least one operation.
+/// split. An operation larger than a page alone is listed as omitted so that
+/// paging always advances.
 fn page_catalog(mut catalog: Value, cursor: usize, budget: usize) -> Value {
     if cursor == 0 && catalog.to_string().chars().count() <= budget {
         return catalog;
@@ -304,9 +305,18 @@ fn page_catalog(mut catalog: Value, cursor: usize, budget: usize) -> Value {
         let mut candidate = page.clone();
         candidate.insert(name, operation);
         catalog["operations"] = Value::Object(candidate.clone());
-        if !page.is_empty() && catalog.to_string().chars().count() > budget {
-            next = Some(index);
-            break;
+        if catalog.to_string().chars().count() > budget {
+            if !page.is_empty() {
+                next = Some(index);
+                break;
+            }
+            let (name, operation) = candidate.into_iter().next().expect("one operation");
+            candidate = serde_json::Map::new();
+            candidate.insert(
+                name,
+                json!({"omitted":true,"characters":operation.to_string().chars().count(),
+                    "reason":"This entry alone exceeds one reply; use operation_names and the controller schema."}),
+            );
         }
         page = candidate;
     }
@@ -323,7 +333,10 @@ fn page_catalog(mut catalog: Value, cursor: usize, budget: usize) -> Value {
 /// Keep a portable execution's conversation page within its reply bound.
 /// Items leave from the tail of the cursored streams (delivery, native,
 /// matrix) and that stream's cursor stops at its last kept item, so the next
-/// page reads the rest. Nothing is cut inside an item.
+/// page reads the rest. A stream keeps at least one item: when one item alone
+/// is too large it becomes a marker naming its source and revision for
+/// conversation_part, and the cursor advances past it. Nothing is cut inside
+/// an item; only a provisional draft is shortened.
 fn bound_conversation_page(page: &mut Value, args: &ConversationReadArgs) {
     if let Some(draft) = page.get_mut("response_draft")
         && let Some(text) = draft["text"].as_str()
@@ -350,23 +363,52 @@ fn bound_conversation_page(page: &mut Value, args: &ConversationReadArgs) {
             .find(|(prefix, _, _)| id.starts_with(prefix))
             .copied()
     };
+    let in_stream =
+        |item: &Value, prefix: &str| item["id"].as_str().is_some_and(|id| id.starts_with(prefix));
     while page.to_string().chars().count() > PORTABLE_CONVERSATION_CHARS {
         let Some(items) = page["items"].as_array() else {
             return;
         };
-        let Some(index) = items.iter().rposition(|item| stream_of(item).is_some()) else {
-            return;
-        };
-        let (prefix, name, after) = stream_of(&items[index]).expect("cursored item");
-        let items = page["items"].as_array_mut().expect("items array");
-        items.remove(index);
-        let kept = items
-            .iter()
-            .rev()
-            .find(|item| item["id"].as_str().is_some_and(|id| id.starts_with(prefix)))
-            .and_then(|item| item["sequence"].as_i64())
-            .unwrap_or(after);
-        page["cursor"][name] = json!(kept);
+        let shared = items.iter().rposition(|item| {
+            stream_of(item).is_some_and(|(prefix, _, _)| {
+                items
+                    .iter()
+                    .filter(|other| in_stream(other, prefix))
+                    .count()
+                    > 1
+            })
+        });
+        if let Some(index) = shared {
+            let (prefix, name, after) = stream_of(&items[index]).expect("cursored item");
+            let items = page["items"].as_array_mut().expect("items array");
+            items.remove(index);
+            let kept = items
+                .iter()
+                .rev()
+                .find(|item| in_stream(item, prefix))
+                .and_then(|item| item["sequence"].as_i64())
+                .unwrap_or(after);
+            page["cursor"][name] = json!(kept);
+        } else {
+            // Every stream is down to one item: the largest becomes a marker.
+            let Some(index) = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| stream_of(item).is_some() && item["item_bounded"].is_null())
+                .max_by_key(|(_, item)| item.to_string().chars().count())
+                .map(|(index, _)| index)
+            else {
+                return;
+            };
+            let (_, name, _) = stream_of(&items[index]).expect("cursored item");
+            let item = &items[index];
+            let marker = json!({"id":item["id"],"sequence":item["sequence"],"kind":item["kind"],
+                "revision":item["revision"],"text_characters":item["text_characters"],
+                "item_bounded":true,"characters":item.to_string().chars().count(),
+                "read":"This item alone exceeds one page. Read its text with conversation_part (source = id, this revision) and next_offset."});
+            page["cursor"][name] = marker["sequence"].clone();
+            page["items"][index] = marker;
+        }
         page["more"] = json!(true);
         page["page_bounded"] = json!(true);
     }
@@ -910,6 +952,61 @@ mod foreground_tests {
             page_catalog(small.clone(), 0, PORTABLE_CATALOG_CHARS),
             small
         );
+    }
+
+    #[test]
+    fn one_operation_over_the_bound_is_omitted_and_paging_continues() {
+        let mut operations = serde_json::Map::new();
+        operations.insert("a_small".into(), json!({"description":"small"}));
+        operations.insert("b_huge".into(), json!({"description":"h".repeat(30_000)}));
+        for n in 0..20 {
+            operations.insert(format!("c{n:02}"), json!({"description":"d".repeat(1_500)}));
+        }
+        let catalog = json!({"operations":operations});
+        let mut cursor = 0;
+        let mut seen = vec![];
+        loop {
+            let page = page_catalog(catalog.clone(), cursor, PORTABLE_CATALOG_CHARS);
+            assert!(page.to_string().chars().count() <= PORTABLE_CATALOG_CHARS + 400);
+            for (name, operation) in page["operations"].as_object().unwrap() {
+                if name == "b_huge" {
+                    assert_eq!(operation["omitted"], true, "{operation}");
+                }
+                seen.push(name.clone());
+            }
+            match page["next_cursor"].as_u64() {
+                Some(next) => {
+                    assert!(next as usize > cursor);
+                    cursor = next as usize
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 22, "{seen:?}");
+    }
+
+    #[test]
+    fn one_conversation_item_over_the_bound_becomes_a_marker_and_the_cursor_advances() {
+        // A backward read from the newest item (cursor 0) whose only item is
+        // larger than a page: the cursor must move past it, not back to 0.
+        let args = ConversationReadArgs {
+            delivery: 0,
+            native: 0,
+            matrix: 0,
+            before: true,
+        };
+        let revision = "r".repeat(64);
+        let mut page = json!({"items":[{"id":"native:42","sequence":42,"kind":"integrator_answer",
+            "revision":revision,"text_characters":90_000,"artifacts":"a".repeat(30_000)}],
+            "cursor":{"delivery":0,"native":42,"matrix":0},"more":false});
+        bound_conversation_page(&mut page, &args);
+        assert!(page.to_string().chars().count() <= PORTABLE_CONVERSATION_CHARS);
+        let item = &page["items"][0];
+        assert_eq!(item["item_bounded"], true, "{item}");
+        assert_eq!(item["id"], "native:42");
+        assert_eq!(item["revision"], json!(revision));
+        assert_eq!(page["cursor"]["native"], 42);
+        assert_eq!(page["more"], true);
     }
 
     #[test]

@@ -43,12 +43,13 @@ fn scoped_query_for(selection: &str, internal: bool) -> String {
     };
     // A task turn is bound to its session's current binding identity. A
     // Claude-served general's turn records its own native session, not that
-    // identity, so its harness rather than its thread ties it to the binding.
+    // identity, so for the integrator (?5) its harness rather than its thread
+    // ties it to the binding.
     format!("SELECT h.payload_json,h.state,s.id,s.chat_id,s.thread_id FROM human_interactions h
       JOIN sessions s ON s.id=h.session_id JOIN turns t ON t.id=h.local_turn JOIN users u ON u.tg_user_id=h.requester
       WHERE {selection} AND h.kind='task' AND h.requester=?2 AND s.creator_user_id=?2 AND u.allowed=1
       AND h.native_thread=s.codex_thread_id AND s.force_fresh_thread=0 AND t.session_id=s.id
-      AND t.from_user_id=?2 AND (t.native_thread_id=h.native_thread OR t.execution_harness<>'codex')
+      AND t.from_user_id=?2 AND (t.native_thread_id=h.native_thread OR (?5=1 AND t.execution_harness<>'codex'))
       {scope}")
 }
 fn revision(actor: &LiveTaskActor<'_>, item: &HumanInteraction, key: SessionKey) -> String {
