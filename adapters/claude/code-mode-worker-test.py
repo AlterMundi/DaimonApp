@@ -2222,6 +2222,42 @@ class ConsoleQuota(unittest.TestCase):
         self.assertTrue(console.live_working(spinner))
         footer = f"{history}{rule}\n❯ \n{rule}\n  esc to interrupt\n"
         self.assertTrue(console.live_working(footer))
+        # A notice wrapped onto an indented continuation line is history too.
+        wrapped = ("● Usage limit reached · continuing automatically at 4am\n  · esc to cancel\n"
+                   "● Automatic continue cancelled\n")
+        self.assertFalse(console.live_working(f"{wrapped}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n"))
+
+    def test_console_working_and_siblings_read_only_the_live_region(self):
+        # Refactor, 2026-12-09 02:04-02:39Z: a scrollback "esc to cancel" made an
+        # idle console look busy, refused every seat transfer (console_writer_busy)
+        # and held its workspace siblings in await_workspace for 35 minutes.
+        console = load_console()
+        rule = "─" * 40
+        stale = ("● Usage limit reached · continuing automatically at 4am · esc to cancel\n\n"
+                 "● Automatic continue cancelled · /rate-limit-options to re-arm\n")
+        screens = {
+            "stale": f"{stale}{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on\n",
+            # 2026-12-08 18:06-18:20Z: passively paused on a live quota countdown.
+            "quota": (f"✻ Worked for 3m\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                      "    Continuing automatically at 7pm · Esc to cancel\n"),
+            "quota-shells": (f"✻ Worked for 3m\n{rule}\n❯ \n{rule}\n  ⚠ Usage limit reached · limit resets 7pm\n"
+                             "    Continuing automatically at 7pm · Esc to cancel · 2 shells\n"),
+            "spinner": f"{stale}✻ Thinking… (esc to interrupt · 12s)\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass\n",
+        }
+        with TemporaryDirectory(prefix="claude-console-siblings-") as root:
+            console.STATE_ROOT = Path(root) / "state"
+            for name, expected in (("stale", False), ("quota", True), ("quota-shells", True), ("spinner", True)):
+                with patch.object(console.Console, "screen", return_value=screens[name]):
+                    self.assertIs(console.Console("63").working(), expected, name)
+                    self.assertIs(console.idle_now(console.Console("63")), not expected, name)
+            workspace = Path(root) / "shared checkout"
+            workspace.mkdir()
+            mine = console.Console("71")
+            (console.Console("63").state / "workspace").write_text(str(workspace))
+            for name, holder in (("stale", None), ("quota", None), ("quota-shells", "63"), ("spinner", "63")):
+                with (patch.object(console.Console, "server_alive", return_value=True),
+                      patch.object(console.Console, "screen", return_value=screens[name])):
+                    self.assertEqual(console.sibling_working(mine, str(workspace)), holder, name)
 
     def test_continuation_carries_the_quota_context_when_still_paused(self):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:

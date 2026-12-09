@@ -286,8 +286,9 @@ class Console:
         return out.stdout if out.returncode == 0 else ""
 
     def working(self):
-        text = self.screen().lower()
-        return any(marker in text for marker in WORKING_MARKERS)
+        # Only the live region counts: scrollback keeps old "esc to cancel"
+        # notices after a countdown was cancelled (2026-12-09).
+        return live_working(self.screen())
 
     def session_file(self):
         return self.state / "native-session"
@@ -1380,9 +1381,17 @@ def sibling_working(console, workspace):
             other = Console(state.name)
         except ValueError:
             continue
-        if other.server_alive() and other.working():
+        if other.server_alive() and other.working() and not passive_quota_wait(other.screen()):
             return state.name
     return None
+
+
+def passive_quota_wait(screen):
+    """A console only waiting on Claude's quota countdown: no turn, no spinner,
+    no background shells or agents. It writes nothing in the workspace, so it
+    must not hold siblings back (2026-12-08 18:06-18:20Z)."""
+    footer = idle_quota_footer(screen)
+    return bool(footer) and re.search(r"\b(?:background tasks?|shells?|agents?)\b", footer) is None
 
 
 # Set by main() when a workspace lease must be awaited after the
@@ -1532,8 +1541,15 @@ def live_working(screen):
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     if len(sections) < 3:
         return any(marker in screen.lower() for marker in WORKING_MARKERS)
-    above = [line.strip() for line in sections[-3].splitlines() if line.strip()][-6:]
-    live = [line for line in above if not line.startswith("●")] + [sections[-1]]
+    # A notice wrapped onto indented continuation lines stays history too.
+    above, notice = [], False
+    for line in sections[-3].splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            notice = line.startswith("●")
+        above.append((notice, line.strip()))
+    live = [line for notice, line in above[-6:] if not notice] + [sections[-1]]
     return any(marker in part for part in live for marker in WORKING_MARKERS)
 
 
