@@ -12,7 +12,8 @@ import uuid
 LIMIT = 128 * 1024
 NO_TURN = ("No Gateway turn holds this console's controller right now, so nothing was sent. "
            "The controller is available while a Gateway turn that grants it is open in this "
-           "console; native work that continues after that turn has none.")
+           "console; native work that continues after that turn has none. A native goal that "
+           "needs this step pauses at its next stop; say what is pending and end the turn.")
 
 
 class NotSent(Exception):
@@ -132,6 +133,23 @@ def own_goal(state, arguments, via_gateway=False):
                   "effect": effect, "announced": "in this topic by the console"})
 
 
+def record_out_of_turn(path, params):
+    """Note an operation refused for lack of a Gateway turn, so the Stop hook
+    pauses a native goal that cannot progress instead of continuing it."""
+    try:
+        state = Path(path).parent
+        transcript = Path((state / "transcript-path").read_text().strip())
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        operation = arguments.get("operation") if params.get("name") == "interaction_controller" else params.get("name")
+        operation = operation if isinstance(operation, str) and len(operation) <= 64 else "controller"
+        value = {"operation": operation, "offset": transcript.stat().st_size, "at": int(time.time())}
+        temporary = state / f"out-of-turn-blocked.json.{os.getpid()}.tmp"
+        temporary.write_text(json.dumps(value))
+        os.replace(temporary, state / "out-of-turn-blocked.json")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def own_topic(arguments):
     return arguments.get("selector") in (None, "self", "this")
 
@@ -210,6 +228,7 @@ def serve(path):
             else:
                 reply["error"] = {"code": -32601, "message": "Method unavailable"}
         except NotSent:
+            record_out_of_turn(path, params)
             reply["result"] = {"isError": True, "content": [{"type": "text", "text": NO_TURN}]}
         except (OSError, ValueError):
             reply["result"] = {"isError": True, "content": [{"type": "text",

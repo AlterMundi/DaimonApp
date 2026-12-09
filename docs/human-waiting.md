@@ -61,6 +61,19 @@ originals still **queued** count; one already pasted into the running turn
   delivers the message. The goal stays set; Claude shows it paused until the
   next message. Without an active goal the Stop is unchanged.
 
+The same Stop side also pauses a native goal that cannot progress, with nobody
+waiting:
+
+- **Refused outside a turn.** When the console's `gateway` MCP refuses an
+  operation because no Gateway turn holds the controller (for example a
+  `session_request` a goal's last step needs), it records it
+  (`out-of-turn-blocked.json`). The next Stop ends the continuation ("the
+  goal's next step (session_request) needs a Gateway turn…"). The next typed
+  prompt clears it.
+- **Repetition.** More than three automatic continuations in a row whose
+  replies are near-identical to the one before (normalised text, similarity
+  at least 0.9; short replies must match exactly) end the continuation.
+
 The worker treats any Stop receipt with `preventedContinuation: true` after
 the answer as the turn's terminal (also in retained recovery), whichever
 Gateway hook ended it, whatever goal feedback or notice rows Claude writes
