@@ -3147,7 +3147,8 @@ if __name__ == "__main__":
         elif sys.argv[1] == "--check-profile":
             profile, _ = load_profile(sys.argv[2])
             cfg = profile.get("configurationDirectory")
-            env = dict(cmw.launcher.environment(False, cfg), HOME=profile["home"])
+            env = dict(cmw.launcher.environment(False, cfg), HOME=profile["home"],
+                       **seat_proxy_environment(profile))
             if not cmw.account_verified(profile, env):
                 raise ValueError("Console subscription unverified")
         else:
