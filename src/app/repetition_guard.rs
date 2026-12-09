@@ -275,20 +275,14 @@ async fn stop_loops(app: &App, trip: &crate::store::RepetitionTrip) -> Value {
         let cleared = live || app.shared.codex.clear_goal(thread).await.unwrap_or(false);
         receipt["codex_goal_cleared"] = json!(cleared);
     }
-    // Other harnesses: the Gateway goal loop.
-    match app.shared.store.gateway_goal(key, trip.human) {
-        Ok(Some(_)) => {
-            if !current(&mut receipt) {
-                return receipt;
-            }
-            let cleared = app
-                .shared
-                .store
-                .gateway_goal_status(key, trip.human, "cleared", None)
-                .is_ok();
-            receipt["gateway_goal_cleared"] = json!(cleared);
+    // Other harnesses: the Gateway goal loop, checked and cleared atomically.
+    match app.shared.store.repetition_clear_gateway_goal(trip) {
+        Ok(None) => {
+            receipt["skipped"] = json!("human_input");
+            return receipt;
         }
-        Ok(None) => {}
+        Ok(Some(true)) => receipt["gateway_goal_cleared"] = json!(true),
+        Ok(Some(false)) => {}
         Err(error) => tracing::warn!(%error, "Gateway goal of a looping topic unavailable"),
     }
     // A persistent Claude console: its forwarder interrupts and clears the
@@ -783,6 +777,49 @@ mod tests {
                 "SELECT COUNT(*) FROM topic_publications WHERE kind='repetition_notice'"
             ),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_typed_in_the_console_is_a_lasting_boundary() {
+        let (app, _db, key) = console_app().await;
+        let send = |meta: &'static str| {
+            let app = app.clone();
+            async move {
+                super::super::stopping::command(
+                    &app,
+                    100,
+                    &post_meta(
+                        "Sigo con lo mismo de antes.",
+                        &uuid::Uuid::new_v4().to_string(),
+                        meta,
+                    ),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        send("").await;
+        send("").await;
+        // Someone typed in the console: the replies before do not count again.
+        send("prompt=1").await;
+        send("").await;
+        assert!(
+            app.shared
+                .store
+                .repetition_trips(Some(key), 5)
+                .unwrap()
+                .is_empty()
+        );
+        send("").await;
+        assert_eq!(
+            app.shared
+                .store
+                .repetition_trips(Some(key), 5)
+                .unwrap()
+                .len(),
+            1
         );
     }
 

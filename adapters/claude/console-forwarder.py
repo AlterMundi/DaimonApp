@@ -236,33 +236,50 @@ def goal_cleared_after(path, offset):
     return False
 
 
+class _Writer:
+    """The console's writer lock (the one every Gateway turn takes), held only
+    around a keystroke so a Gateway turn waits at most that long."""
+
+    def __init__(self, state):
+        self.path = state / "writer.lock"
+
+    def __enter__(self):
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.lease = os.fdopen(fd, "a")
+        try:
+            fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.lease.close()
+            return False
+        return True
+
+    def __exit__(self, *exc):
+        if not self.lease.closed:
+            self.lease.close()
+        return False
+
+
 def stop_native_goal(state, console=None, clock=time.monotonic, sleep=time.sleep):
     """Interrupt this console if it is working, then type /goal clear.
 
-    Holds the console's writer lock (the one every Gateway turn takes), so no
-    turn can start in between, and checks right before each keystroke that no
-    Gateway turn owns the console and nobody typed in it. Returns "cleared"
-    when the transcript confirms it, "busy" when a turn or a person has the
-    console (nothing is typed), else "uncertain".
+    Each keystroke is typed while holding the console's writer lock, right
+    after checking that no Gateway turn owns the console and nobody typed in
+    it; the waits in between hold no lock. Returns "cleared" when the
+    transcript confirms it, "busy" when a turn or a person has the console
+    (nothing more is typed), else "uncertain".
     """
-    try:
-        fd = os.open(state / "writer.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    except OSError:
-        return "uncertain"
-    with os.fdopen(fd, "a") as lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "busy"
-        return _stop_locked(state, console, clock, sleep)
-
-
-def _stop_locked(state, console, clock, sleep):
     path = transcript(state)
     offset = path.stat().st_size if path and path.exists() else 0
 
     def owned():
         return (state / "turn-active").exists() or (path is not None and prompt_after(path, offset))
+
+    def press(action):
+        with _Writer(state) as held:
+            if not held or owned():
+                return False
+            action()
+            return True
 
     if owned():
         return "busy"
@@ -270,15 +287,13 @@ def _stop_locked(state, console, clock, sleep):
     if not console.server_alive():
         return "uncertain"
     if console.working():
-        if owned():
+        if not press(lambda: console.key("Escape")):
             return "busy"
-        console.key("Escape")
         deadline = clock() + INTERRUPT_WAIT_SECONDS
         while console.working() and clock() < deadline:
             sleep(.3)
-    if owned():
+    if not press(lambda: console.command("/goal clear")):
         return "busy"
-    console.command("/goal clear")
     deadline = clock() + CLEAR_WAIT_SECONDS
     while clock() < deadline:
         if path and goal_cleared_after(path, offset):

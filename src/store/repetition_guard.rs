@@ -93,6 +93,8 @@ fn recent_on(conn: &Connection, key: SessionKey, limit: i64) -> Result<Vec<Reply
          WHERE chat_id=?1 AND thread_id=?2
            AND id>(SELECT COALESCE(MAX(resolved_reply),0) FROM topic_repetition_trips
                    WHERE chat_id=?1 AND thread_id=?2)
+           AND id>=(SELECT COALESCE(MAX(id),0) FROM topic_repetition_replies
+                   WHERE chat_id=?1 AND thread_id=?2 AND after_prompt=1)
          ORDER BY id DESC LIMIT ?3",
     )?;
     let mut rows: Vec<Reply> = q
@@ -110,14 +112,12 @@ fn recent_on(conn: &Connection, key: SessionKey, limit: i64) -> Result<Vec<Reply
 
 impl Store {
     pub(super) fn init_repetition_guard(&self) -> Result<()> {
-        self.conn
-            .lock()
-            .expect("store mutex poisoned")
-            .execute_batch(
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS topic_repetition_replies(
                    id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,
                    at INTEGER NOT NULL,source TEXT NOT NULL,normalized TEXT NOT NULL,human_mark INTEGER NOT NULL,
-                   suppressed_by TEXT,body TEXT);
+                   suppressed_by TEXT,body TEXT,after_prompt INTEGER NOT NULL DEFAULT 0);
                  CREATE INDEX IF NOT EXISTS topic_repetition_replies_topic
                    ON topic_repetition_replies(chat_id,thread_id,id);
                  CREATE TABLE IF NOT EXISTS topic_repetition_trips(
@@ -130,6 +130,12 @@ impl Store {
                  CREATE UNIQUE INDEX IF NOT EXISTS topic_repetition_trips_open
                    ON topic_repetition_trips(chat_id,thread_id) WHERE resolved_at IS NULL;",
             )?;
+        super::add_column_if_missing(
+            &conn,
+            "topic_repetition_replies",
+            "after_prompt",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Ok(())
     }
 
@@ -227,10 +233,10 @@ impl Store {
             .then(|| observation.open.clone())
             .flatten();
         tx.execute(
-            "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO topic_repetition_replies(chat_id,thread_id,at,source,normalized,human_mark,suppressed_by,body,after_prompt)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![key.chat_id, key.thread_id, now, source, normalized, mark,
-                    suppressed_by, suppressed_by.as_ref().map(|_| text)],
+                    suppressed_by, suppressed_by.as_ref().map(|_| text), event.console_prompt as i64],
         )?;
         let row = tx.last_insert_rowid();
         if observation.open.is_none() {
@@ -345,6 +351,30 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(open && human_mark_on(&conn, trip.key, trip.human)? <= trip.human_mark)
+    }
+
+    /// Clear the topic's Gateway goal in the same transaction that checks the
+    /// episode still speaks for the topic. Some(cleared) when it does.
+    pub(crate) fn repetition_clear_gateway_goal(
+        &self,
+        trip: &RepetitionTrip,
+    ) -> Result<Option<bool>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let open: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topic_repetition_trips WHERE id=?1 AND resolved_at IS NULL)",
+            [&trip.id],
+            |r| r.get(0),
+        )?;
+        if !open || human_mark_on(&tx, trip.key, trip.human)? > trip.human_mark {
+            return Ok(None);
+        }
+        let cleared = tx.execute(
+            "DELETE FROM gateway_goals WHERE chat_id=?1 AND thread_id=?2 AND human_id=?3",
+            params![trip.key.chat_id, trip.key.thread_id, trip.human],
+        )? > 0;
+        tx.commit()?;
+        Ok(Some(cleared))
     }
 
     /// Close an episode whose stop actions were overtaken by human input:

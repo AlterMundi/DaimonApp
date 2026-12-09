@@ -196,6 +196,28 @@ class LoopStop(unittest.TestCase):
         self.assertEqual(forwarder.stop_native_goal(self.state, console=typed, sleep=lambda _: None), "busy")
         self.assertEqual(typed.keys, [], "No Escape after a person typed")
 
+    def test_the_writer_lock_is_free_while_waiting(self):
+        import fcntl
+        import os
+        state = self.state
+        seen = []
+
+        class Probe(FakeConsole):
+            def working(inner):
+                fd = os.open(state / "writer.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                with os.fdopen(fd, "a") as probe:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        seen.append("free")
+                    except BlockingIOError:
+                        seen.append("held")
+                return inner.busy
+
+        console = Probe(self.transcript)
+        self.assertEqual(forwarder.stop_native_goal(self.state, console=console, sleep=lambda _: None), "cleared")
+        self.assertEqual(console.keys, ["Escape", "/goal clear"])
+        self.assertTrue(seen and set(seen) == {"free"}, seen)
+
     def test_the_reply_time_part_owner_and_typed_prompts_reach_gateway(self):
         gateway = Gateway()
         self.append({"type": "user", "message": {"content": "hola"}},

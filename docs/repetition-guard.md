@@ -70,10 +70,10 @@ One episode per topic (`topic_repetition_trips`), and in this order:
    harnesses: the Gateway goal is cleared and no next round is admitted. A
    running turn is never interrupted (it may be the human's). A Claude console
    looping outside Gateway turns is stopped by its forwarder: its post is
-   answered with `loop_stop`, and the forwarder takes the console's writer
-   lock (the one every Gateway turn takes), checks that no turn owns the
-   console and nobody typed in it, presses the interrupt key if Claude works,
-   checks again, types `/goal clear` and reports what the transcript confirmed
+   answered with `loop_stop`, and the forwarder presses the interrupt key if Claude works and then types
+   `/goal clear`, holding the console's writer lock (the one every Gateway
+   turn takes) only while typing each keystroke, right after checking that no
+   turn owns the console and nobody typed in it. It then and reports what the transcript confirmed
    (`topics loop-stop`; at most three attempts per episode). Never a global
    Stop, never another topic, never a change of provider or harness.
 2. **Hold back the repeats.** A console reply outside Gateway turns that
@@ -102,7 +102,8 @@ the previous one, so a loop that keeps going stays one episode with one notice.
 Timing uses when the model produced a reply: the console forwarder passes the
 transcript time, so a backlog flushed after an outage is not a fast loop, and
 the later parts of one long reply follow their first part instead of counting
-as replies. A prompt typed into the console itself counts as human input.
+as replies. A prompt typed into the console itself counts as human input and is a lasting
+boundary: replies before it never count toward a later run.
 
 ## Owner controls
 
