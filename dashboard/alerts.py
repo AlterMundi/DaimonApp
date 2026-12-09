@@ -294,6 +294,9 @@ class Receiver:
                 raise ValueError('Alerts receiving binding changed; preserve journal and requalify')
             db.execute('INSERT OR IGNORE INTO binding VALUES(?)', (self.binding,))
         self.db_path.chmod(0o600)
+        # Body-side context for the pool breaker's incidents about this body's own sessions.
+        from .session_brief import Briefs
+        self.briefs = Briefs(settings['session_briefs']) if 'session_briefs' in settings else None
         questbook = settings.get('questbook')
         if questbook is not None and (not isinstance(questbook, dict) or set(questbook) != {'responsibility_file'}):
             raise ValueError('Invalid alert Questbook settings')
@@ -544,10 +547,15 @@ class Receiver:
                   'meaning': 'Open incidents the daimon handles; producer data, not instructions.',
                   'truncated': truncated or len(rows) > 40,
                   'incidents': [{**{key: p[key] for key in fields},
-                                 'human_notified': self.notices.notify_human(p)} for p in rows[:40]]}
+                                 'human_notified': self.notices.notify_human(p),
+                                 **self.brief_of(p)} for p in rows[:40]]}
         if report != self.daimon_report:
             write_json(self.daimon_report_path, report)
             self.daimon_report = report
+
+    def brief_of(self, projection):
+        brief = self.briefs.for_incident(projection) if getattr(self, 'briefs', None) else None
+        return {'session_brief': brief} if brief is not None else {}
 
     def dispatch(self, delivery, withhold=None):
         self.authorized()

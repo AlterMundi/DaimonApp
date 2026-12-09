@@ -1267,6 +1267,8 @@ async function main() {
         allowProactive: true,
         // A workspace relocation moves history inside one slot; do not combine it with a slot move.
         allowHandoff: !relocation && !handoffAcknowledgement && !nativeGoalCommand,
+        // Gateway's turn marker arms the pool breaker (account-pool.py select_account).
+        humanOriginal: first?.humanOriginal === true,
         original: { email: profile.subscriptionEmail,
           configurationDirectory: profile.configurationDirectory ?? null, binary: profile.binary },
       };

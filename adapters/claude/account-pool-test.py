@@ -773,5 +773,246 @@ class ConsoleStatusLineTest(unittest.TestCase):
         self.assertNotIn("context", recorder.merge(later, {"session_id": str(uuid4())}, 300))
 
 
+def transcript_rows(*rows):
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+
+def stamp(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))
+
+
+def user_text(text, meta=False, at=None):
+    return {"type": "user", "isMeta": meta, "timestamp": stamp(at or time.time() - 60),
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+
+def answer(ident, tokens=1000, at=None):
+    return {"type": "assistant", "timestamp": stamp(at or time.time() - 60),
+            "message": {"id": ident, "role": "assistant", "usage": {"input_tokens": tokens, "output_tokens": 10}}}
+
+
+def contract():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from dashboard.alerts_contract import validate
+    return validate
+
+
+class PoolBreakerTest(unittest.TestCase):
+    """The pool breaker: no seat move for automatic work, alerts, the velocity hold and releases."""
+
+    KEY = "body-a:11111111-2222-3333-4444-555555555555"
+    BINDING = {"producer_id": "pool-breaker", "receiving_scope": "scope-a", "resource_ref": "claude-pool"}
+
+    def test_turn_text_is_classified_from_claude_code_and_gateway_markers(self):
+        reminder = "<system-reminder>context</system-reminder>"
+        cases = {"Please fix the test": "human", reminder + "\nhello": "human",
+                 "Stop hook feedback:\n[goal] keep going": "continuation",
+                 "Stop hook blocking error from command \"x\": not done": "continuation",
+                 "[Gateway goal, round 4] A goal set in the paired human's chain": "continuation",
+                 "<task-notification>done</task-notification>": "automatic", reminder: "automatic",
+                 "<command-name>/clear</command-name>": "command"}
+        for text, kind in cases.items():
+            self.assertEqual(pooler.classify_text(text), kind, text)
+        self.assertEqual(pooler.message_kind({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "ok"}, {"type": "text", "text": "hi"}]}), "tool")
+        self.assertEqual(pooler.turn_digest(reminder + "  hello \n"), pooler.turn_digest("hello"))
+        for key in (self.KEY, "11111111-2222-3333-4444-555555555555", "a-b:x_y-z"):
+            self.assertEqual(pooler.operation_key(pooler.alert_operation(key)), key)
+
+    def test_an_automatic_session_keeps_its_seat_but_is_never_moved_until_a_human_or_the_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            observe = lambda kind, fp=None: pooler.breaker_observe(
+                slots.pool, key=self.KEY, kind=kind, fingerprint=fp, now=now)
+            lease = lambda **extra: pooler.lease(slots.pool, key=self.KEY, now=now, guard=True, **extra)
+            self.assertEqual(observe("human", "h1"), {"held": False})
+            first = lease()
+            # Two continuations and their tool loops: a move is still allowed.
+            for index in range(2):
+                observe("continuation", f"c{index}")
+                observe("tool")
+            self.assertEqual(observe("continuation", "c1"), {"held": False})  # a retry is not a new turn
+            second = lease(exclude=[first["slot"]])
+            self.assertTrue(second["moved"])
+            # The third consecutive continuation makes the session automatic.
+            self.assertEqual(observe("continuation", "c2"), {"held": False, "runaway": "continuations"})
+            # Its current seat keeps serving it: requests are never refused for this.
+            for _ in range(3):
+                self.assertEqual(observe("tool")["held"], False)
+                self.assertEqual(lease()["slot"], second["slot"])
+            # Once that seat runs out, the move is refused and alerted once.
+            for _ in range(2):
+                refused = lease(exclude=[second["slot"]])
+                self.assertEqual((refused["reason"], refused["refused"]),
+                                 (pooler.FAILOVER_REFUSED, "continuations"))
+            self.assertEqual(lease()["slot"], second["slot"])  # the pin never moved
+            self.assertEqual(pooler.report(slots.pool, now=now)["openBreakerAlerts"],
+                             [{"key": self.KEY, "tier": "failover", "since": now}])
+            # A human message allows the move again and resolves the alert.
+            self.assertEqual(observe("human", "h2"), {"held": False})
+            self.assertTrue(lease(exclude=[second["slot"]])["moved"])
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            self.assertEqual([(r["tier"], r["state"], r["reason"]) for r in records],
+                             [("failover", "open", "failover_continuations"), ("failover", "resolved", "human")])
+            self.assertEqual(records[0]["incident"]["incident_id"], records[1]["incident"]["incident_id"])
+            self.assertEqual([r["incident"]["revision"] for r in records], [1, 2])
+            self.assertEqual(pooler.operation_key(records[0]["incident"]["operation_id"]), self.KEY)
+            validate = contract()
+            for record in records:
+                validate(record["incident"], "IncidentInput")
+                self.assertNotEqual(record["incident"]["severity"], "critical")
+                self.assertNotIn("example.invalid", json.dumps(record))
+
+    def test_only_sustained_velocity_holds_and_volume_only_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"perMinute": 5, "requests": 8, "tokens": 10_000,
+                                     "alertRequests": 1000, "alertTokens": 10 ** 9}
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now)
+            # A loop inside one human-started turn: no Stop event ever fires.
+            results = [pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now) for _ in range(5)]
+            self.assertEqual((results[-1]["reason"], results[-1]["held"]), (pooler.BREAKER_HELD, "velocity"))
+            self.assertEqual(pooler.release(slots.pool, self.KEY, now=now), {"key": self.KEY, "released": True})
+            self.assertEqual(pooler.release(slots.pool, self.KEY, now=now)["released"], False)
+            # Volume (requests and tokens since the human) never stops the session: it alerts once.
+            for minute in range(1, 11):
+                self.assertEqual(pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool",
+                                                        now=now + 60 * minute)["held"], False)
+                pooler.breaker_spend(slots.pool, key=self.KEY, tokens=5_000, slot="ai001", now=now + 60 * minute)
+            volume = [r for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "volume"]
+            self.assertEqual([(r["state"], r["reason"]) for r in volume], [("open", "tokens")])
+            self.assertEqual(volume[0]["detail"]["slot"], "ai001")
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h2", now=now + 700)
+            self.assertEqual([r["state"] for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "volume"],
+                             ["open", "resolved"])
+            with self.assertRaises(ValueError):
+                pooler.release(slots.pool, "not a key")
+
+    def test_high_spend_alerts_once_per_window_and_resolves_when_the_window_falls_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"alertRequests": 4, "alertTokens": 50_000, "alertWindow": 600,
+                                     "requests": 1000, "tokens": 10 ** 9, "perMinute": 1000}
+            now = int(time.time())
+            pooler.breaker_observe(slots.pool, key=self.KEY, kind="human", fingerprint="h", now=now - 30,
+                                   context={"harness": "claude-code", "repeatedToolError": 3})
+            for index in range(6):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + index)
+                pooler.breaker_spend(slots.pool, key=self.KEY, tokens=1000, slot="ai002", now=now + index)
+            spend = [r for r in pooler.breaker_alerts(slots.pool) if r["tier"] == "spend"]
+            self.assertEqual(len(spend), 1)  # one incident per session and window
+            detail = spend[0]["detail"]
+            self.assertEqual((detail["windowRequests"], detail["slot"], detail["repeatedToolError"],
+                              detail["harness"], detail["minutesSinceHuman"]), (4, "ai002", 3, "claude-code", 0))
+            self.assertEqual(pooler.report(slots.pool, now=now)["openBreakerAlerts"][0]["tier"], "spend")
+            pooler.breaker_sweep(slots.pool, now=now + 700)
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            spend = [r for r in records if r["tier"] == "spend"]
+            self.assertEqual([(r["state"], r["reason"]) for r in spend], [("open", "spend"), ("resolved", "fell_back")])
+            self.assertEqual(spend[0]["incident"]["severity"], "warning")
+            self.assertEqual(spend[1]["incident"]["processing_state"], "resolved")
+            for index in range(5):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now + 800 + index)
+            self.assertEqual(len([r for r in pooler.breaker_alerts(slots.pool, after=spend[1]["id"])
+                                  if r["tier"] == "spend"]), 1)
+
+    def test_broker_refuses_the_move_of_an_automatic_session_but_never_its_turns_on_its_seat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"tokens": 3_000}
+            native = str(uuid4())
+            # The human's turn starts before its transcript rows (written a minute ago).
+            first = slots.select(native, humanOriginal=True, now=int(time.time()) - 100)
+            _, path, _ = slots.transcript(0, native)
+            rows = [user_text("Please fix the test"), answer("m1")]
+            for index in range(3):
+                rows += [user_text("Stop hook feedback:\nkeep going", meta=True), answer(f"m{index + 2}")]
+            private_write(path, transcript_rows(*rows))
+            self.assertEqual(pooler.transcript_activity(path), {"continuations": 3, "requests": 4, "tokens": 4040})
+            self.assertEqual(pooler.transcript_activity(path, since=int(time.time())),
+                             {"continuations": 0, "requests": 0, "tokens": 0})
+            # Its seat is usable: the automatic turn runs there; the volume only alerts.
+            kept = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertEqual(kept["email"], first["email"])
+            self.assertEqual([r["tier"] for r in pooler.breaker_alerts(slots.pool)], ["volume"])
+            reset = int(time.time()) + 600
+            pooler.record_limit(slots.pool, native, reset)
+            # The seat ran out: the automatic turn waits for it, it is not moved.
+            waiting = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertEqual(waiting, {"reason": "claude_pinned_subscription_unavailable", "resetsAt": reset,
+                                       "failoverRefused": "continuations"})
+            capacity = pooler.capacity_status(slots.pool, native=native, home=slots.home, workspace=slots.workspace,
+                                              original={"email": first["email"], "configurationDirectory": None,
+                                                        "binary": "/claude"}, authenticate=slots.authenticate)
+            self.assertNotIn("held", capacity)
+            # The owner's release allows the move; the transcript before it no longer counts.
+            subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("account-pool.py")), "release",
+                            str(self.pool_file(slots)), native], check=True, capture_output=True)
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False))
+            # A human original always moves; a caller without the marker keeps today's behaviour.
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64, humanOriginal=True))
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64))
+            self.assertEqual([(r["tier"], r["state"]) for r in pooler.breaker_alerts(slots.pool)],
+                             [("volume", "open"), ("failover", "open"), ("volume", "resolved"),
+                              ("failover", "resolved")])
+
+    def test_declared_turn_origins_are_hashes_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            digest = pooler.turn_digest("a peer message")
+            pooler.declare_origin(slots.pool, key=self.KEY, digest=digest, origin="automatic")
+            self.assertEqual(pooler.declared_origin(slots.pool, key=self.KEY, digest=digest), "automatic")
+            self.assertIsNone(pooler.declared_origin(slots.pool, key="body-b:x", digest=digest))
+            for bad in ({"digest": "x" * 64, "origin": "human"}, {"digest": digest, "origin": "peer"}):
+                with self.assertRaises(ValueError):
+                    pooler.declare_origin(slots.pool, key=self.KEY, **bad)
+
+    def test_drain_forwards_each_incident_once_and_retries_after_a_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            config = Path(directory) / "alerts.json"
+            private_write(config, json.dumps(self.BINDING).encode())
+            self.assertEqual(pooler.breaker_drain(slots.pool), {"state": "not_configured"})
+            slots.pool["breakerAlerts"] = str(config)
+            now = int(time.time())
+            slots.pool["breaker"] = {"perMinute": 1}
+            for _ in range(2):
+                pooler.breaker_observe(slots.pool, key=self.KEY, kind="tool", now=now)
+            pooler.release(slots.pool, self.KEY, now=now)
+            sent, failing = [], [True]
+            def publish(cfg, incident):
+                contract()(incident, "IncidentInput")
+                if failing[0]:
+                    failing[0] = False
+                    raise OSError("down")
+                sent.append((incident["incident_id"], incident["revision"]))
+            self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish)["state"], "unavailable")
+            self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish),
+                             {"state": "delivered", "delivered": 2, "pending": 0})
+            self.assertEqual(pooler.breaker_drain(slots.pool, publish=publish)["delivered"], 0)
+            self.assertEqual([revision for _, revision in sent], [1, 2])
+            self.assertEqual(len({incident for incident, _ in sent}), 1)
+
+    def pool_file(self, slots):
+        path = Path(slots.root) / "pool.json"
+        private_write(path, json.dumps(slots.pool).encode())
+        return path
+
+    def test_pool_file_breaker_bounds_are_validated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            for bad in ({"turns": 0}, {"unknown": 1}, {"tokens": "many"}, []):
+                slots.pool["breaker"] = bad
+                with self.assertRaises(ValueError):
+                    pooler.load_pool(str(self.pool_file(slots)))
+            slots.pool["breaker"] = {"turns": 4}
+            slots.pool["breakerAlerts"] = "relative.json"
+            with self.assertRaises(ValueError):
+                pooler.load_pool(str(self.pool_file(slots)))
+            del slots.pool["breakerAlerts"]
+            self.assertEqual(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["turns"], 4)
+
 if __name__ == "__main__":
     unittest.main()
