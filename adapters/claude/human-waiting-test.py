@@ -378,7 +378,28 @@ class Forwarder(unittest.TestCase):
 
     def step(self, console=None, lock=free, allowed=allow):
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=self.send,
-                                console=console, lock=lock, allowed=allowed)
+                                console=console, lock=lock, allowed=allowed, withdraw=self.withdraw)
+
+    withdrawals = None
+
+    def withdraw(self, *args):
+        self.withdrawals = (self.withdrawals or 0) + 1
+        return True
+
+    def test_a_local_pause_or_clear_withdraws_queued_goal_sets_once(self):
+        self.hold(action="pause", condition="c")
+        self.step(console=FakeConsole(self.IDLE))
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertEqual(self.withdrawals, 1)
+        self.assertTrue(self.held()["withdrawn"])
+        self.withdrawals = None
+        self.hold(action="clear", condition="c", operation="op2")
+        self.step(console=FakeConsole("busy (esc to interrupt)"))
+        self.assertEqual(self.withdrawals, 1)  # also while the console works
+        self.withdrawals = None
+        self.hold(action="clear", condition="c", operation="op3", via="gateway")
+        self.step(console=FakeConsole(self.IDLE))
+        self.assertIsNone(self.withdrawals)  # Gateway already withdrew it on admission
 
     def append(self, row):
         with self.transcript.open("a") as stream:
@@ -492,7 +513,8 @@ class Forwarder(unittest.TestCase):
             return True, {}
 
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg", send=send,
-                                console=FakeConsole(self.IDLE), lock=free, allowed=allow)
+                                console=FakeConsole(self.IDLE), lock=free, allowed=allow,
+                                withdraw=lambda *a: True)
         self.assertEqual(self.held()["operation"], "op2")
 
     def test_pause_is_announced_and_resume_removes_the_hold(self):
@@ -507,7 +529,7 @@ class Forwarder(unittest.TestCase):
         self.hold(action="pause", condition="c")
         forwarder.own_goal_step(self.state, self.transcript, "1", "2", "gw", "cfg",
                                 send=lambda *a, **k: (False, {}), console=FakeConsole(self.IDLE),
-                                lock=free, allowed=allow)
+                                lock=free, allowed=allow, withdraw=lambda *a: False)
         self.assertFalse(self.held().get("announced"))
 
     def test_a_guard_stop_outside_a_turn_is_posted_once(self):

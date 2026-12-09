@@ -121,7 +121,12 @@ input, delivered at the next turn boundary. A later `clear`, `pause` or
 `complete` from a session, or the human's own `/goal`, withdraws every such
 set for that topic that has not crossed the native submission fence, so a goal
 that is already over is never started afterwards (Harmonic Flow incident,
-2026-12-09). Human text and goal controls are never withdrawn.
+2026-12-09). Human text and goal controls (clear, pause, resume, status) are
+never withdrawn. The withdrawal runs before the clear or pause itself is
+admitted, so it never withdraws the change that caused it. A pause, clear or
+complete a session applies in its console without a Gateway turn reaches the
+same withdrawal through the console forwarder (owner control
+`topics own-goal-withdraw CHAT THREAD`), once per change.
 
 A session blocked on a step it cannot do from its turn calls `session_goal`
 `pause`: it works inside native goal continuations and ends the loop at the

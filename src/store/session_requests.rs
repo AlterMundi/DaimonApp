@@ -332,7 +332,7 @@ impl Store {
                 let text = instruction.text.trim();
                 let sets_goal = crate::interaction::native_claude_goal(text)
                     && !crate::interaction::native_claude_goal_control(text)
-                    && !["/goal pause", "/goal resume"]
+                    && !["/goal pause", "/goal resume", "/goal status"]
                         .iter()
                         .any(|c| text.eq_ignore_ascii_case(c));
                 if sets_goal

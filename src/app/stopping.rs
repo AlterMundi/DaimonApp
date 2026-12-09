@@ -271,6 +271,22 @@ pub(super) async fn command(
         };
         return Ok(json!({"allowed": reason.is_none(), "reason": reason}));
     }
+    if let Some(selected) = args.strip_prefix("topics own-goal-withdraw ") {
+        // A session paused, cleared or completed its own goal in its console
+        // without a Gateway turn: withdraw its goal sets still on their way.
+        let fields: Vec<&str> = selected.split_whitespace().collect();
+        let [chat, thread] = fields.as_slice() else {
+            bail!("Expected topics own-goal-withdraw CHAT THREAD");
+        };
+        let cfg = routing::profile(&app.shared)?;
+        anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
+        let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+        let withdrawn = app
+            .shared
+            .store
+            .cancel_pending_claude_goal_sets(key, human)?;
+        return Ok(json!({"withdrawn": withdrawn.len()}));
+    }
     if let Some(selected) = args.strip_prefix("topics console-output ") {
         use base64::Engine as _;
         let fields: Vec<&str> = selected.split_whitespace().collect();
