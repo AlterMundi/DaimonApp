@@ -190,8 +190,11 @@ pub struct InteractionConfig {
     /// Explicit inert per-being vocabulary; omitted keeps the legacy portrait.
     pub expression_pack: Option<crate::ascii::ExpressionPack>,
     pub observer_reasoning_effort: Option<String>,
+    /// Retired static Matrix destination list. Still accepted so existing
+    /// configurations load, but ignored: destinations are the being's live
+    /// signed tribe membership, read from `matrix_transport` at send time.
     #[serde(default)]
-    pub matrix_targets: Vec<MatrixTarget>,
+    pub matrix_targets: Option<serde::de::IgnoredAny>,
     pub matrix_transport: Option<MatrixTransportConfig>,
     pub claude_foreground: Option<ForegroundConfig>,
     /// Direct owned topics eligible for one continuation from a verified
@@ -599,14 +602,6 @@ impl NativeHostRestrictions {
     }
 }
 
-/// Explicit receiving configuration; labels never establish social authority.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MatrixTarget {
-    pub name: String,
-    pub destination: MatrixDestination,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatrixDestination {
@@ -965,7 +960,6 @@ impl InteractionConfig {
             }
             transport.source.validate()?;
             if !matches!(transport.source, MatrixDestination::Body { .. })
-                || (self.matrix_targets.is_empty() && self.matrix_inbox_channel.is_none())
                 || !valid_owner_command(&transport.command)
                 || !(1..=60).contains(&transport.timeout_seconds)
                 || transport
@@ -1008,28 +1002,6 @@ impl InteractionConfig {
                     .is_none()
             {
                 bail!("The routed harness requires its configured direct worker");
-            }
-        }
-        if self.matrix_targets.len() > 16 {
-            bail!("Too many explicitly selected Matrix targets");
-        }
-        let mut matrix_names = std::collections::HashSet::new();
-        for target in &self.matrix_targets {
-            target.destination.validate()?;
-            if target.name.is_empty()
-                || target.name.len() > 128
-                || target.name.chars().any(|c| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '#' | '`' | '"' | '\'' | '<' | '>')
-                })
-                || !matrix_names.insert(target.name.to_lowercase())
-                || self
-                    .targets
-                    .iter()
-                    .any(|local| local.name.eq_ignore_ascii_case(&target.name))
-            {
-                bail!("Matrix target labels require distinct explicitly configured names");
             }
         }
         // Duplicate human labels remain resolvable through #t<topic_id>.
@@ -1937,7 +1909,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
-            matrix_targets: vec![],
+            matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,
             claude_quota_resume_topics: Default::default(),
@@ -2036,7 +2008,8 @@ mod tests {
         assert!(!unselected.mailbox_observation());
         incoming.matrix_mailbox_observation = None;
         incoming.matrix_inbox_channel = None;
-        assert!(incoming.validate().is_err());
+        // A transport alone selects live tribe members; no inbox is required.
+        incoming.validate().unwrap();
         incoming.matrix_inbox_channel = Some("not a channel".into());
         assert!(incoming.validate().is_err());
         cfg.targets[0].name = "t3".into();
@@ -2152,6 +2125,31 @@ mod native_host_restrictions_tests {
         )
         .unwrap();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn retired_static_matrix_targets_are_accepted_and_ignored() {
+        // More than the old cap of sixteen, with labels it used to refuse:
+        // the list is not read, so it cannot select or limit a destination.
+        let listed = (0..20)
+            .map(|n| {
+                format!(r#"{{name="Old {n}",destination={{kind="being",being_ref="stale"}}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!(
+            "human_id = 100\nchat_id = 100\ntopic_id = 1\nmatrix_targets = [{listed}]\nmatrix_transport = {{ command = [\"/bin/true\"], source = {{ kind = \"body\", being_ref = \"dm:being:v1:{}\", embodiment_id = \"embodiment:synthetic\" }}, timeout_seconds = 1 }}\n",
+            "A".repeat(43)
+        );
+        let config: InteractionConfig = toml::from_str(&raw).unwrap();
+        assert!(config.matrix_targets.is_some());
+        config.validate().unwrap();
+        // A transport alone selects live destinations; no static list or
+        // inbox is required.
+        let live: InteractionConfig =
+            toml::from_str(&raw.replace(&format!("matrix_targets = [{listed}]\n"), "")).unwrap();
+        assert!(live.matrix_targets.is_none());
+        live.validate().unwrap();
     }
 
     #[test]

@@ -381,6 +381,14 @@ impl Config {
         }
         if let Some(interaction) = &self.interaction {
             interaction.validate()?;
+            if interaction.matrix_targets.is_some() {
+                static IGNORED: std::sync::Once = std::sync::Once::new();
+                IGNORED.call_once(|| {
+                    tracing::warn!(
+                        "interaction.matrix_targets is ignored: Matrix destinations are the being's live signed tribe membership and mailbox bindings, resolved at send time"
+                    )
+                });
+            }
             if !self.codex.shared_app_server {
                 bail!("Interaction requires the selected shared native App Server");
             }
