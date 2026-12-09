@@ -917,24 +917,72 @@ async fn claude_general_human_turn_keeps_its_coordination_powers() {
         ["coordination_inputs", {}],
         ["session_request", {"parent_instruction":"$PARENT","request_id":"review-1",
             "selector":"t5","text":"Please review the plan"}],
+        // The same request without parent_instruction anchors on this turn's
+        // own original: the same admission, not a second request.
+        ["session_request", {"request_id":"review-1","selector":"t5","text":"Please review the plan"}],
+        ["session_request", {"request_id":"derive-1","selector":"t5","text":"Derive the checklist"}],
+        ["session_goal", {"action":"status"}],
+        ["target_inputs", {}],
         ["goal_inspect", {"selector":"general"}],
         ["candidates", {"mode":"inventory","selectors":[]}]
     ]));
     let id = human_original(&app, entry, "Coordinate the plan with the work topic").await;
     reply(&app, &id).await;
     let replies = fixture.replies();
-    assert_eq!(replies.len(), 4, "{replies:#?}");
-    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
-    // As on Codex: a direct original has no routed instruction in this turn,
-    // so coordination_inputs is empty and session_request names dispatch.
+    assert_eq!(replies.len(), 8, "{replies:#?}");
+    for reply in &replies {
+        if reply["operation"] == "target_inputs" {
+            assert_eq!(reply["success"], false, "{reply}");
+        } else {
+            assert_eq!(reply["success"], true, "{reply}");
+        }
+    }
+    // As on Codex: the direct human original of this turn is its accepted
+    // coordination parent, with the human's authorship and budget.
     let inputs = body(reply_named(&replies, "coordination_inputs")[0]);
-    assert_eq!(inputs["inputs"], json!([]), "{inputs}");
-    let request = body(reply_named(&replies, "session_request")[0]);
-    assert_eq!(request["kind"], "session_request_rejected", "{request}");
-    assert!(
-        request["general"].as_str().unwrap().contains("dispatch"),
-        "{request}"
+    let parent = inputs["inputs"][0]["instruction"].clone();
+    assert_eq!(inputs["inputs"].as_array().unwrap().len(), 1, "{inputs}");
+    assert_eq!(inputs["inputs"][0]["source_event"], json!(id), "{inputs}");
+    assert_eq!(
+        inputs["inputs"][0]["eligible_human_parent"], true,
+        "{inputs}"
     );
+    assert_eq!(
+        inputs["inputs"][0]["eligible_coordination_parent"], true,
+        "{inputs}"
+    );
+    let requests: Vec<Value> = reply_named(&replies, "session_request")
+        .into_iter()
+        .map(body)
+        .collect();
+    for request in &requests {
+        assert_eq!(request["kind"], "local_session_request", "{requests:#?}");
+        assert_eq!(
+            request["request"]["parent_instruction"], parent,
+            "{requests:#?}"
+        );
+    }
+    assert_eq!(requests[0]["new_admission"], true, "{requests:#?}");
+    assert_eq!(requests[1]["new_admission"], false, "{requests:#?}");
+    assert_eq!(requests[1]["request"]["id"], requests[0]["request"]["id"]);
+    assert_eq!(requests[2]["new_admission"], true, "{requests:#?}");
+    assert_ne!(requests[2]["request"]["id"], requests[0]["request"]["id"]);
+    // Its own goal is refused with its cause, never through Codex goal control.
+    let goal = body(reply_named(&replies, "session_goal")[0]);
+    assert_eq!(goal["kind"], "goal_rejected", "{goal}");
+    assert!(
+        goal["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing was sent"),
+        "{goal}"
+    );
+    // A refused call names its actual cause after the generic text.
+    let refused = reply_named(&replies, "target_inputs")[0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(refused.contains("Cause: "), "{refused}");
+    assert!(refused.contains("selector"), "{refused}");
     // The goal selector "general" resolves to the integrating entry.
     let inspected = body(reply_named(&replies, "goal_inspect")[0]);
     assert_eq!(inspected["kind"], "goal_inspection", "{inspected}");
