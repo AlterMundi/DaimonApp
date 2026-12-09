@@ -864,11 +864,58 @@ pub(super) fn notice_provider_quota(
     {
         return;
     }
-    let text = super::provider_fallback::quota_wait_text(
+    let text = super::provider_quota::quota_wait_text(
         shared.config.telegram.human_request_language,
         harness,
         limit.resets_at,
         resumes,
+    );
+    notice(shared, input.origin.clone(), text);
+}
+
+/// Tell the human once per topic and reset that the topic's own provider
+/// refused before native submission because it has no room (every Claude
+/// pool slot limited, or an adapter's provider quota). A Claude original is
+/// delivered to Claude by the ordinary schedule once a pool account has
+/// room; another adapter's original stays saved for the human to send again
+/// (or for that adapter's own selected quota continuation).
+pub(super) fn notice_provider_exhausted(
+    shared: Arc<AppShared>,
+    input: &Instruction,
+    harness: crate::execution::Harness,
+    resets_at: Option<i64>,
+) {
+    // Without a named reset, one notice per hour at most: an unknown reset
+    // never silences later exhaustions of the same topic for good.
+    let window = resets_at.map_or_else(
+        || format!("unknown-{}", Utc::now().timestamp() / 3600),
+        |reset| reset.to_string(),
+    );
+    let key = format!(
+        "provider_quota_notice:{}:{}:exhausted:{window}",
+        harness.name(),
+        input.target_session,
+    );
+    if !shared
+        .store
+        .claim_bot_state(&key, "\"noticed\"")
+        .unwrap_or(false)
+    {
+        return;
+    }
+    // A Claude original stays retained and is delivered to Claude by the
+    // ordinary schedule once an account has room (live, or as late context
+    // after a long wait); it is not continued at a promised instant.
+    let follow = if harness == crate::execution::Harness::Claude {
+        "queued"
+    } else {
+        "saved"
+    };
+    let text = super::provider_quota::quota_wait_text_with(
+        shared.config.telegram.human_request_language,
+        harness,
+        resets_at,
+        follow,
     );
     notice(shared, input.origin.clone(), text);
 }
@@ -2120,18 +2167,6 @@ pub(super) fn dispatch_allowed(shared: &Arc<AppShared>, i: &Instruction) -> Resu
     dispatch_admission_allowed(shared, i, false)
 }
 
-/// While Claude stands in for an exhausted Codex on the general, an input
-/// bound to the general's Codex execution must wait instead of reaching Codex.
-fn general_codex_held(
-    cfg: &crate::interaction::InteractionConfig,
-    target: SessionKey,
-    harness: Option<crate::execution::Harness>,
-) -> bool {
-    cfg.general_harness() == crate::execution::Harness::Codex
-        && cfg.general_claude(target).is_some()
-        && harness == Some(crate::execution::Harness::Codex)
-}
-
 pub(super) fn dispatch_admission_allowed(
     shared: &Arc<AppShared>,
     i: &Instruction,
@@ -2139,24 +2174,14 @@ pub(super) fn dispatch_admission_allowed(
 ) -> Result<bool> {
     let current = shared.store.stop_admission_epoch(i.target)?;
     let cfg = profile(shared)?;
-    if general_codex_held(
-        &cfg,
-        i.target,
-        i.target_execution.as_ref().map(|b| b.harness),
-    ) {
-        // Kept queued, never sent to the exhausted Codex: the ordinary queue
-        // recovery dispatches it once Codex serves the general again.
-        tracing::info!(instruction = %i.id, "Codex input of the general waits while Claude stands in");
-        return Ok(false);
-    }
-    let configured = cfg
+    let route = cfg
         .portable_route(i.target)
         .map(|(engine, route)| (engine.harness(), &route.transport.source));
     let selected = i
         .target_execution
         .as_ref()
         .and_then(|binding| binding.body.as_ref().map(|body| (binding.harness, body)));
-    if configured != selected
+    if route != selected
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
         || !shared
             .store
@@ -3759,38 +3784,6 @@ mod heartbeat_routing_tests {
         assert!(runs[&target].active.is_none());
         assert!(runs[&target].native_turn.is_none());
         assert!(runs[&target].pending.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod general_codex_hold_tests {
-    use super::*;
-    use crate::execution::Harness;
-
-    /// A routed input bound to the general's Codex execution is not sent to
-    /// Codex while Claude stands in for it; it waits for the return.
-    #[test]
-    fn a_codex_input_of_the_general_waits_while_claude_stands_in() {
-        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(serde_json::json!({
-            "human_id":100,"chat_id":100,"topic_id":1,
-            "targets":[{"topic_id":7,"name":"Design"}],
-            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
-                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
-                    "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
-                        "embodiment_id":"embodiment:fixture"}}}
-        }))
-        .unwrap();
-        let entry = cfg.entry();
-        let topic = SessionKey::new(100, Some(7));
-        assert!(!general_codex_held(&cfg, entry, Some(Harness::Codex)));
-        cfg.fallback_routes.replace([(1, Harness::Claude)]);
-        assert!(general_codex_held(&cfg, entry, Some(Harness::Codex)));
-        // Without a bound execution the general's own Claude delivery decides.
-        assert!(!general_codex_held(&cfg, entry, None));
-        assert!(!general_codex_held(&cfg, entry, Some(Harness::Claude)));
-        assert!(!general_codex_held(&cfg, topic, Some(Harness::Codex)));
-        cfg.fallback_routes.replace([]);
-        assert!(!general_codex_held(&cfg, entry, Some(Harness::Codex)));
     }
 }
 

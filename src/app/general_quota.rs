@@ -1,21 +1,12 @@
-//! The general conversation never stays stopped by a Codex usage limit.
+//! A Codex-served general refused by the Codex usage limit waits for Codex.
 //!
 //! A Codex turn of the general that fails with `usageLimitExceeded` before
-//! any native work is retained once (`general_quota_refusals`). Each
-//! original-delivery pass, and right after the refusal, continues it exactly
-//! once:
-//!
-//! - while Codex is still exhausted and Claude has room, the general answers
-//!   through Claude (a provider fallback of the entry, with its continuity
-//!   block and one notice) and the refused original goes there as one
-//!   attributed delivery;
-//! - once Codex has room again and serves the general, the original is
-//!   continued on the same Codex thread.
-//!
-//! With no provider available it stays retained and the human is told once
-//! that it resumes automatically. A refusal with observed native work, an
-//! uncertain effect, a Stop fence, a maintenance hold or an open circuit is
-//! never continued. See docs/provider-fallback.md#the-general-conversation.
+//! any native work is retained once (`general_quota_refusals`). The human is
+//! told once that it is saved, with the reset. Gateway never answers it
+//! through another provider (docs/provider-quota.md); once Codex has room
+//! again the original is continued exactly once on the same Codex thread.
+//! A refusal with observed native work, an uncertain effect, a Stop fence, a
+//! maintenance hold or an open circuit is never continued.
 use super::*;
 use crate::execution::Harness;
 
@@ -31,11 +22,7 @@ pub(super) fn refused(
     let Some(cfg) = app.shared.config.interaction.as_ref() else {
         return;
     };
-    if key != cfg.entry()
-        || cfg.human_id != human
-        || cfg.general_harness() != Harness::Codex
-        || cfg.general_claude(key).is_some()
-    {
+    if key != cfg.entry() || cfg.human_id != human || cfg.general_harness() != Harness::Codex {
         return;
     }
     let store = &app.shared.store;
@@ -44,12 +31,7 @@ pub(super) fn refused(
         .provider_exhausted_until(Harness::Codex)
         .ok()
         .flatten()
-        .unwrap_or(
-            now + cfg
-                .provider_fallback
-                .unknown_reset_seconds
-                .clamp(60, 7 * 86400) as i64,
-        );
+        .unwrap_or(now + super::provider_quota::UNKNOWN_RESET_SECONDS);
     match store.general_quota_refusal_record(local, human, native_thread, native_turn, resets) {
         Ok(true) => {}
         Ok(false) => return,
@@ -91,21 +73,29 @@ fn origin(
     }
 }
 
-/// One pass: continue the general's newest retained refusal where a
-/// provider has room. True when nothing is left waiting for this pass.
+/// One pass: continue the general's newest retained refusal once Codex has
+/// room again. True when nothing is left waiting for this pass.
 pub(super) async fn run(app: &App) -> Result<bool> {
     let cfg = routing::profile(&app.shared)?;
-    if cfg.general_harness() != Harness::Codex || app.shared.shutdown.is_cancelled() {
+    if app.shared.shutdown.is_cancelled() {
         return Ok(true);
     }
     let entry = cfg.entry();
     let store = &app.shared.store;
-    // A Claude delivery that its worker could not take is queued again.
+    // Continuations the retired provider fallback queued on Claude and that
+    // are still known unsent: a Claude-served general delivers them there
+    // (at most three requeues); a Codex-served general continues them on its
+    // own Codex thread instead. An uncertain one is never resent.
     if cfg.general_claude(entry).is_some() {
         for refusal in store.general_quota_refusal_on_claude(entry, cfg.human_id)? {
             super::general::deliver_quota(app, &refusal, entry).await?;
         }
+        return Ok(true);
     }
+    if cfg.general_harness() != Harness::Codex {
+        return Ok(true);
+    }
+    store.general_quota_refusal_reopen_on_codex(entry, cfg.human_id)?;
     let Some(refusal) = store.general_quota_refusal_due(entry, cfg.human_id)? else {
         return Ok(true);
     };
@@ -121,45 +111,30 @@ pub(super) async fn run(app: &App) -> Result<bool> {
     {
         return Ok(false);
     }
-    if cfg.general_claude(entry).is_none() {
-        if super::provider_fallback::codex_exhausted_until(&app.shared)
-            .await
-            .is_none()
-        {
-            // Codex has room again and serves the general: continue there.
-            if !store.general_quota_refusal_claim(refusal.local_turn, "codex")? {
-                return Ok(true);
-            }
-            if let Err(error) = continue_on_codex(app, &refusal, entry).await {
-                store.general_quota_refusal_release(refusal.local_turn)?;
-                return Err(error);
-            }
-            tracing::info!(
-                local_turn = refusal.local_turn,
-                "General original continues on Codex after its usage-limit reset"
-            );
-            return Ok(true);
-        }
-        if !super::provider_fallback::general(app, &cfg, origin(entry, &refusal)).await? {
-            notice_waiting(app, &cfg, &refusal);
-            return Ok(false);
-        }
-    }
-    if cfg.general_claude(entry).is_none()
-        || !store.general_quota_refusal_claim(refusal.local_turn, "claude")?
+    if super::provider_quota::codex_exhausted_until(&app.shared)
+        .await
+        .is_some()
     {
+        notice_waiting(app, &cfg, &refusal);
         return Ok(false);
+    }
+    // Codex has room again: continue on the same Codex thread.
+    if !store.general_quota_refusal_claim(refusal.local_turn, "codex")? {
+        return Ok(true);
+    }
+    if let Err(error) = continue_on_codex(app, &refusal, entry).await {
+        store.general_quota_refusal_release(refusal.local_turn)?;
+        return Err(error);
     }
     tracing::info!(
         local_turn = refusal.local_turn,
-        "General original refused by Codex's usage limit continues on Claude"
+        "General original continues on Codex after its usage-limit reset"
     );
-    super::general::deliver_quota(app, &refusal, entry).await?;
     Ok(true)
 }
 
-/// With no provider available, tell the human once that the original is
-/// saved and resumes automatically at the reset.
+/// Tell the human once that the original is saved and resumes
+/// automatically at the reset.
 fn notice_waiting(
     app: &App,
     cfg: &crate::interaction::InteractionConfig,
@@ -173,7 +148,7 @@ fn notice_waiting(
     {
         return;
     }
-    let text = super::provider_fallback::quota_wait_text(
+    let text = super::provider_quota::quota_wait_text(
         app.shared.config.telegram.human_request_language,
         Harness::Codex,
         Some(refusal.resets_at),

@@ -5013,11 +5013,12 @@ impl Store {
                 )?;
             }
             // The provider refused before native submission because it is
-            // exhausted. Keep the evidence for the provider fallback.
+            // exhausted. Keep the evidence for the quota notice; the original
+            // stays with this provider (docs/provider-quota.md).
             if outcome["phase"] == "not_submitted"
                 && let Some(reason) = outcome["reason"]
                     .as_str()
-                    .filter(|reason| super::provider_fallback::exhaustion_reason(reason))
+                    .filter(|reason| super::provider_quota::exhaustion_reason(reason))
                 && let Some(harness) = current.target_execution.as_ref().map(|b| b.harness)
             {
                 // Workers report the next account reset in milliseconds.
