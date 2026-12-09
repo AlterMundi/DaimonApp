@@ -183,6 +183,31 @@ class ActivityIO(unittest.TestCase):
         self.assertIsNone(activity.background_card(work, None, now + 9, 10)[0])
         self.assertIsNotNone(activity.background_card(work, None, now + 10, 10)[0])
 
+    def test_card_labels_follow_the_selected_human_language(self):
+        now = int(time.time())
+        work = self.background(2, now)
+        self.assertIs(activity.card_labels({}), activity.CARD_LABELS['en'])
+        self.assertIs(activity.card_labels({'telegram': {'human_request_language': 'xx'}}), activity.CARD_LABELS['en'])
+        spanish = activity.card_labels({'telegram': {'human_request_language': 'es'}})
+        self.assertEqual(activity.background_text(work, now, labels=spanish).splitlines(), [
+            '⚙ 2 tarea(s) trabajando en segundo plano · 2m', '• agente · Task 0 · 2m', '• comando · Task 1 · 1m'])
+        self.assertEqual(activity.background_text(work, now, during_turn=True, labels=spanish),
+                         '⚙ 2 tarea(s) en segundo plano')
+        self.assertEqual(set(activity.CARD_LABELS['es']), set(activity.CARD_LABELS['en']))
+        with closing(self.pending_database()) as database:
+            database.executescript("""
+                CREATE TABLE turns(id INTEGER,session_id INTEGER,from_user_id INTEGER,
+                    execution_harness TEXT,status TEXT,started_at TEXT,native_thread_id TEXT);
+                CREATE TABLE interaction_instructions(session_id INTEGER,instance_id TEXT,phase TEXT,doc TEXT);
+                INSERT INTO turns VALUES(10,1,100,'claude','running','2026-11-26T08:00:00Z',NULL);
+                INSERT INTO interaction_instructions VALUES
+                    (1,'bridge','queued','{"local_turn":10,"target_execution":{"harness":"claude"}}'),
+                    (1,'bridge','queued','{"target_execution":{"harness":"claude"}}');
+            """)
+            started = activity.timestamp('2026-11-26T08:00:00Z')
+            card = activity.portable_activity(database, 100, 7, 100, started + 61, labels=spanish)
+            self.assertIn('Claude Code · iniciando · 1m · 1 en espera', card['text'])
+
     def test_background_card_is_edited_at_most_every_few_minutes_and_retired_when_work_ends(self):
         now = int(time.time())
         work = self.background(2, now)

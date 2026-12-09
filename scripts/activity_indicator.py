@@ -405,12 +405,25 @@ QUIET_RANGE = range(5, 301)
 # An idle topic's background card is edited at most this often.
 BACKGROUND_INTERVAL = 300
 BACKGROUND_LINES = 5
-# Card text for background work; another language is one more table.
-BACKGROUND_LABELS = {
-    'heading': '⚙ {count} background task(s) working · {age}',
-    'during_turn': '⚙ {count} background task(s)',
-    'agent': 'agent', 'shell': 'command', 'more': '+{count} more',
+# Card text for portable and background work, by the language Gateway selects
+# for human-facing Telegram text (telegram.human_request_language). Another
+# language is one more table; an unknown selection uses English.
+CARD_LABELS = {
+    'en': {'heading': '⚙ {count} background task(s) working · {age}',
+           'during_turn': '⚙ {count} background task(s)',
+           'agent': 'agent', 'shell': 'command', 'more': '+{count} more',
+           'working': 'working', 'starting': 'starting', 'waiting': '{count} waiting'},
+    'es': {'heading': '⚙ {count} tarea(s) trabajando en segundo plano · {age}',
+           'during_turn': '⚙ {count} tarea(s) en segundo plano',
+           'agent': 'agente', 'shell': 'comando', 'more': '+{count} más',
+           'working': 'trabajando', 'starting': 'iniciando', 'waiting': '{count} en espera'},
 }
+BACKGROUND_LABELS = CARD_LABELS['en']
+
+
+def card_labels(config):
+    language = (config.get('telegram') or {}).get('human_request_language', 'en')
+    return CARD_LABELS.get(language, CARD_LABELS['en'])
 
 
 def idle_status_card_seconds(config):
@@ -464,11 +477,10 @@ def background_view(observed):
                       for item in items]}
 
 
-def background_text(background, now, *, during_turn=False):
+def background_text(background, now, *, during_turn=False, labels=BACKGROUND_LABELS):
     """One compact card: the count and oldest age, then the first items."""
     if not background:
         return None
-    labels = BACKGROUND_LABELS
     if during_turn:
         return labels['during_turn'].format(count=background['count'])
     started = [item['started_at'] for item in background['items'] if item['started_at'] is not None]
@@ -485,7 +497,7 @@ def background_text(background, now, *, during_turn=False):
     return '\n'.join(lines)
 
 
-def background_card(background, latest, now, quiet):
+def background_card(background, latest, now, quiet, labels=BACKGROUND_LABELS):
     """An idle topic's background card after the quiet that follows the latest
     human input or console reply, and the exchange it is positioned after."""
     last_reply = background['last_reply_at'] if type(background['last_reply_at']) is int else None
@@ -494,7 +506,7 @@ def background_card(background, latest, now, quiet):
     exchanged = max([value for value in (heard, last_reply) if value is not None], default=None)
     if exchanged is not None and now - exchanged < quiet:
         return None, position
-    return background_text(background, now), position
+    return background_text(background, now, labels=labels), position
 
 
 def status_line(status, rollout, children, now, *, automatic=False, quiet=DEFAULT_QUIET_SECONDS):
@@ -582,7 +594,7 @@ def has_table(database, name):
     return database.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def portable_activity(database, chat, topic, human, now, quiet=DEFAULT_QUIET_SECONDS):
+def portable_activity(database, chat, topic, human, now, quiet=DEFAULT_QUIET_SECONDS, labels=BACKGROUND_LABELS):
     """Read active portable work from Gateway's existing ownership journal.
 
     A routed topic's turn is owned through its interaction instruction; a
@@ -617,10 +629,10 @@ def portable_activity(database, chat, topic, human, now, quiet=DEFAULT_QUIET_SEC
     started = timestamp(row['started_at'])
     elapsed = max(0, int(now-started)) if started is not None else 0
     duration = f'{elapsed // 60}m' if elapsed >= 60 else f'{elapsed}s'
-    phase = 'working' if row['native_thread_id'] else 'starting'
+    phase = labels['working'] if row['native_thread_id'] else labels['starting']
     text = f'⏳ {engine} · {phase} · {duration}'
     if row['waiting']:
-        text += f" · {row['waiting']} waiting"
+        text += ' · ' + labels['waiting'].format(count=row['waiting'])
     return {'turn': f"portable:{row['id']}", 'started': started, 'text': text,
             'native': row['native_thread_id'], 'visible': elapsed >= quiet}
 
@@ -1483,6 +1495,7 @@ def run(args):
     portable_supported = any(column['name'] == 'execution_harness'
                              for column in bridge.execute("PRAGMA table_info(turns)"))
     quiet = idle_status_card_seconds(config)
+    labels = card_labels(config)
     background_reader = load_console_background() if portable_supported else None
     console_root = pathlib.Path(getattr(args, 'claude_console_state', None) or pathlib.Path.home() / '.local/state/dm-claude-console')
     background_cache = {}
@@ -1534,7 +1547,7 @@ def run(args):
                     known.add(key)
                     now = time.time()
                     portable = (portable_activity(bridge, topic['chat_id'], topic['thread_id'],
-                                                  topic['creator_user_id'], now, quiet)
+                                                  topic['creator_user_id'], now, quiet, labels)
                                 if portable_supported else None)
                     background = None
                     if background_reader and topic['session_id'] in consoles:
@@ -1554,7 +1567,7 @@ def run(args):
                         if portable['visible'] and not recent:
                             text = portable['text']
                             if background:
-                                text += '\n' + background_text(background, now, during_turn=True)
+                                text += '\n' + background_text(background, now, during_turn=True, labels=labels)
                             text = with_pending(with_merge(text, merge), pending)
                         # The Gateway answers explicit /status for routed portable topics.
                         observations.append({'status': 'active', 'visible': bool(text), 'working': True, 'command': False})
@@ -1571,7 +1584,7 @@ def run(args):
                         # No turn runs, but the topic's resident console still works:
                         # one card after the same quiet, edited at most every few minutes.
                         latest = latest_input(bridge, topic['chat_id'], topic['thread_id'])
-                        text, position = background_card(background, latest, now, quiet)
+                        text, position = background_card(background, latest, now, quiet, labels)
                         pending = pending_requests(bridge, topic['chat_id'], topic['thread_id'], topic['creator_user_id'])
                         text = with_pending(text, pending) if text else None
                         started = [item['started_at'] for item in background['items'] if item['started_at'] is not None]

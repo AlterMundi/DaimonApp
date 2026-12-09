@@ -34,16 +34,21 @@ def reply(at):
                                                               "content": [{"type": "text", "text": "Done."}]}}
 
 
+def agent(ident, at, text):
+    return [use(ident, "Agent", at, description=text, run_in_background=True),
+            result(ident, at, {"status": "async_launched", "agentId": "agent-" + ident})]
+
+
 def transcript():
     """Two agents and two commands launched; one of each ends; one launch fails."""
-    rows = [
+    return [
         use("t1", "Agent", "2026-12-09T10:00:00Z", description="Review the parser", run_in_background=True),
         result("t1", "2026-12-09T10:00:01Z", {"isAsync": True, "status": "async_launched",
                                               "agentId": "a111", "description": "Review the parser"}),
         use("t2", "Bash", "2026-12-09T10:01:00Z", command="cargo build", description="Build the\nworkspace",
             run_in_background=True),
         result("t2", "2026-12-09T10:01:02Z", {"stdout": "", "backgroundTaskId": "b222"}),
-        use("t3", "Agent", "2026-12-09T10:02:00Z", description="Write the docs " + "x" * 120,
+        use("t3", "Agent", "2026-12-09T10:02:00Z", description="Write the docs " + "x " * 60,
             run_in_background=True),
         result("t3", "2026-12-09T10:02:01Z", {"status": "async_launched", "agentId": "a333"}),
         use("t4", "Bash", "2026-12-09T10:03:00Z", command="sleep 900", run_in_background=True),
@@ -58,7 +63,11 @@ def transcript():
         dict(result("t9", "2026-12-09T10:22:00Z", {"status": "async_launched", "agentId": "a999"}),
              isSidechain=True),
     ]
-    return rows
+
+
+def compact(rows):
+    """As Claude Code writes it."""
+    return "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
 
 
 class BackgroundWork(unittest.TestCase):
@@ -78,58 +87,113 @@ class BackgroundWork(unittest.TestCase):
         items, _ = background.background_items([*transcript(), notice("b222", "failed", "2026-12-09T10:30:00Z")])
         self.assertEqual([item["kind"] for item in items], ["agent"])
 
+    def test_descriptions_never_carry_paths_addresses_or_secrets(self):
+        cases = {
+            "Build /srv/work/app and ~/notes": "Build [path] and [path]",
+            "Copy logs to ~ then ./out/x": "Copy logs to [path] then [path]",
+            "Ask someone@example.org about it": "Ask [address] about it",
+            "Probe 10.1.2.3:8080 and fe80::1": "Probe [address] and [address]",
+            "Deploy to build.example.internal": "Deploy to [address]",
+            "Check gateway.local health": "Check [address] health",
+            "Fetch https://example.test/a?b=c now": "Fetch [link] now",
+            "Rotate token Zq9xV2mK7pL4nR8tW3yB6cH1dF5g": "Rotate token [id]",
+            "Inspect 627b6f7e-50a1-46ad-90d2-684c5faf97c3": "Inspect [id]",
+            "Message chat 1234567890": "Message chat [id]",
+            "Review src/app.rs and README.md": "Review src/app.rs and README.md",
+        }
+        for raw, shown in cases.items():
+            self.assertEqual(background.description(raw, "agent"), shown, raw)
+        for raw in ("/srv/work/app", "~/x 10.0.0.1", "a1b2c3d4e5f6a7b8c9d0", "", "   "):
+            self.assertEqual(background.description(raw, "command"), "command", raw)
+
+    def test_work_launched_before_a_resume_restart_is_not_running(self):
+        tracker = background.Tracker()
+        tracker.feed(agent("old", "2026-12-09T10:00:00Z", "Earlier process work"))
+        restarted = background.seconds("2026-12-09T11:00:00Z")
+        tracker.feed(agent("new", "2026-12-09T11:05:00Z", "Current process work"))
+        self.assertEqual(len(tracker.items()), 2)
+        self.assertEqual([item["description"] for item in tracker.items(since=restarted)], ["Current process work"])
+        # A launch the new process records right at its start is its own.
+        tracker.feed(agent("edge", "2026-12-09T10:59:59Z", "At start"))
+        self.assertIn("At start", [item["description"] for item in tracker.items(since=restarted)])
+
     def write_console(self, root, rows):
         state = root / "28"
         state.mkdir()
         path = root / "projects" / (NATIVE + ".jsonl")
         path.parent.mkdir()
-        # Compact, as Claude Code writes it; the last line is still being written.
-        path.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows) + '{"partial":')
+        path.write_text(compact(rows) + '{"partial":')
         (state / "native-session").write_text(NATIVE + "\n")
         (state / "transcript-path").write_text(str(path))
-        return state
+        return state, path
 
     def test_observe_bounds_the_list_and_counts_the_rest(self):
         rows = []
         for index in range(13):
-            rows.append(use(f"u{index}", "Agent", "2026-12-09T09:00:00Z", description=f"Task {index}"))
-            rows.append(result(f"u{index}", f"2026-12-09T09:{index:02d}:00Z",
-                               {"status": "async_launched", "agentId": f"agent{index}"}))
+            rows.extend(agent(f"u{index}", f"2026-12-09T09:{index:02d}:00Z", f"Task {index}"))
         with tempfile.TemporaryDirectory() as temporary:
-            state = self.write_console(Path(temporary), rows)
+            state, _ = self.write_console(Path(temporary), rows)
             seen = []
-            value = background.observe(state, alive=lambda topic: seen.append(topic) or True)
-            self.assertEqual(seen, ["28"])
+            value = background.observe(state, process=lambda topic, native: seen.append((topic, native)) or 0)
+            self.assertEqual(seen, [("28", NATIVE)])
             self.assertEqual(value["schema"], "dm.claude.background/v1")
             self.assertTrue(value["resident"])
             self.assertEqual(value["sessionId"], NATIVE)
             self.assertEqual(len(value["items"]), 10)
             self.assertEqual(value["overflow"], 3)
             self.assertEqual(value["items"][0]["description"], "Task 0")
-            self.assertNotIn("agent0", json.dumps(value))
-            # An unchanged transcript is read once by a long-lived reader.
-            cache = {}
-            first = background.observe(state, alive=lambda topic: True, cache=cache)
-            path = Path((state / "transcript-path").read_text())
-            original = background.read_rows
-            background.read_rows = lambda _: self.fail("an unchanged transcript was read again")
+            self.assertNotIn("agent-u0", json.dumps(value))
+
+    def test_a_long_lived_reader_reads_only_what_was_appended(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state, path = self.write_console(Path(temporary), agent("a", "2026-12-09T09:00:00Z", "First task"))
+            cache, started = {}, lambda topic, native: 0
+            first = background.observe(state, process=started, cache=cache)
+            self.assertEqual([item["description"] for item in first["items"]], ["First task"])
+            reader = cache[str(state)]
+            consumed = reader.offset
+            self.assertEqual(consumed, path.stat().st_size - len('{"partial":'))
+            parsed = []
+            original = background.parse
+            background.parse = lambda raw: parsed.append(len(raw)) or original(raw)
             try:
-                self.assertEqual(background.observe(state, alive=lambda topic: True, cache=cache), first)
+                self.assertEqual(background.observe(state, process=started, cache=cache), first)
+                self.assertEqual(parsed, [])  # Nothing complete was appended.
+                with path.open("a") as stream:
+                    stream.write('"x"}\n' + compact([notice("agent-a", "completed", "2026-12-09T09:30:00Z"),
+                                                     *agent("b", "2026-12-09T09:31:00Z", "Second task")]))
+                later = background.observe(state, process=started, cache=cache)
             finally:
-                background.read_rows = original
-            with path.open("a") as stream:
-                stream.write("\n")
-            self.assertEqual(background.observe(state, alive=lambda topic: True, cache=cache), first)
+                background.parse = original
+            self.assertEqual([item["description"] for item in later["items"]], ["Second task"])
+            self.assertEqual(len(parsed), 1)
+            self.assertEqual(parsed[0], path.stat().st_size - consumed)
+            # A rewritten (shorter) transcript is read again from its start.
+            path.write_text(compact(agent("c", "2026-12-09T09:40:00Z", "Third task")))
+            self.assertEqual([item["description"] for item in
+                              background.observe(state, process=started, cache=cache)["items"]], ["Third task"])
+
+    def test_the_first_reading_takes_only_the_tail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            rows = [*agent("a", "2026-12-09T09:00:00Z", "Too old to read"), *agent("b", "2026-12-09T09:01:00Z", "Recent")]
+            state, path = self.write_console(Path(temporary), rows)
+            original = background.READ_BYTES
+            background.READ_BYTES = len(compact(agent("b", "2026-12-09T09:01:00Z", "Recent"))) + 20
+            try:
+                value = background.observe(state, process=lambda topic, native: 0)
+            finally:
+                background.READ_BYTES = original
+            self.assertEqual([item["description"] for item in value["items"]], ["Recent"])
 
     def test_a_stopped_or_mismatched_console_reports_nothing(self):
         with tempfile.TemporaryDirectory() as temporary:
-            state = self.write_console(Path(temporary), transcript())
-            self.assertEqual(background.observe(state, alive=lambda topic: False)["items"], [])
-            self.assertFalse(background.observe(state, alive=lambda topic: False)["resident"])
+            state, _ = self.write_console(Path(temporary), transcript())
+            self.assertEqual(background.observe(state, process=lambda topic, native: None)["items"], [])
+            self.assertFalse(background.observe(state, process=lambda topic, native: None)["resident"])
             (state / "native-session").write_text("1f0e6a52-3c38-4f57-9d0a-7b8a1c2d3e4f")
-            self.assertEqual(background.observe(state, alive=lambda topic: True)["items"], [])
+            self.assertEqual(background.observe(state, process=lambda topic, native: 0)["items"], [])
             (state / "native-session").unlink()
-            self.assertEqual(background.observe(state, alive=lambda topic: True)["items"], [])
+            self.assertEqual(background.observe(state, process=lambda topic, native: 0)["items"], [])
 
 
 if __name__ == "__main__":

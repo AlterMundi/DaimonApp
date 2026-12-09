@@ -223,10 +223,18 @@ launched in the background (`async_launched` with its agent id) or a
 command moved to the background (`backgroundTaskId`) runs until a
 `<task-notification>` reports its final status or a successful
 TaskStop/KillShell names it. Work is reported only while the console's tmux
-server answers and still runs the recorded native session; at most ten
-items with an overflow count, each with its kind, a one-line description of
-at most eighty characters and its start time. Agent ids, prompts, commands
-and paths are not reported.
+pane runs a Claude Code process for the recorded native session, and only
+work launched after that process started: background work does not outlive
+its process, so work launched before a `--resume` restart is not reported.
+The list holds at most ten items with an overflow count, each with its kind,
+a one-line description of at most eighty characters and its start time.
+Agent ids, prompts and commands are not reported. Descriptions are written
+by the model, so links, paths, email and network addresses, host names and
+long id- or secret-like runs are replaced with `[link]`, `[path]`,
+`[address]` or `[id]` before truncation; a description with nothing
+meaningful left shows only `agent` or `command`. The first reading takes
+the transcript's last 32 MiB; a long-lived reader (the observer) then reads
+only the complete lines appended since its previous reading.
 
 The same reading feeds three views:
 
@@ -243,8 +251,10 @@ The same reading feeds three views:
 
 The card names the console's native session. Gateway accepts it only while
 that session is the topic's latest observed Claude native session for its
-allowed creator. No model call, wake-up, input or reply is made. Card text is
-one label table in the observer, so another language is one more table.
+allowed creator. No model call, wake-up, input or reply is made. Portable and
+background card text, like Claude `/status`, follows
+`telegram.human_request_language` (`en` or `es`); another language is one
+more label table.
 `--claude-console-state` selects another console state root for fixtures.
 
 ## Bridge command activity

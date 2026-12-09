@@ -98,6 +98,15 @@ pub const LIMIT_LABELS_EN: LimitLabels = LimitLabels {
     weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
 };
 
+pub const LIMIT_LABELS_ES: LimitLabels = LimitLabels {
+    left: "disponible",
+    resets: "se renueva",
+    within: "en {duration}",
+    times_in: "Horarios en {zone}",
+    unknown: "renovación desconocida",
+    weekdays: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
+};
+
 /// The host's current time, in its own timezone.
 pub fn host_now() -> DateTime<FixedOffset> {
     Local::now().fixed_offset()

@@ -89,6 +89,50 @@ pub(super) const STATUS_EN: StatusLabels = StatusLabels {
     limits: &crate::limits::LIMIT_LABELS_EN,
 };
 
+pub(super) const STATUS_ES: StatusLabels = StatusLabels {
+    heading: "Sesión de Telegram actual",
+    harness: "entorno",
+    state: "estado",
+    waiting: "mensajes en espera",
+    cwd: "directorio",
+    session: "sesión de claude",
+    model: "modelo",
+    reasoning: "razonamiento",
+    next_turn: "próximo turno",
+    selected: "elegido en este tema",
+    version: "claude code",
+    slot: "cuenta del pool",
+    context: "contexto",
+    tokens: "tokens",
+    busy: "ocupado",
+    idle: "libre",
+    fresh: "nueva",
+    default: "predeterminado",
+    product: "Claude Code",
+    sdk: "Agent SDK",
+    console: "consola persistente",
+    code_mode: "Code Mode",
+    five_hour: "5h",
+    weekly: "7d",
+    seen_ago: "visto hace {age}",
+    background: "trabajo en segundo plano",
+    background_running: "{count} en curso",
+    background_agent: "agente",
+    background_shell: "comando",
+    background_more: "+{count} más",
+    limits: &crate::limits::LIMIT_LABELS_ES,
+};
+
+/// The status labels in the language selected for human-facing Telegram text.
+pub(super) fn status_labels(
+    language: crate::config::HumanRequestLanguage,
+) -> &'static StatusLabels {
+    match language {
+        crate::config::HumanRequestLanguage::En => &STATUS_EN,
+        crate::config::HumanRequestLanguage::Es => &STATUS_ES,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct UsageWindow {
     pub used_percent: f64,
@@ -589,7 +633,7 @@ impl super::App {
                 now,
                 timezone: *crate::limits::host_now().offset(),
             },
-            &STATUS_EN,
+            status_labels(shared.config.telegram.human_request_language),
         ))
     }
 }
@@ -800,6 +844,60 @@ mod tests {
             assert!(observation.background.is_empty(), "{items}");
             assert_eq!(observation.model.as_deref(), Some("claude-opus-5-5"));
         }
+    }
+
+    #[test]
+    fn status_and_background_work_follow_the_selected_language() {
+        let mut value = fixture("code_mode");
+        value["background"] = json!({"overflow": 1, "items": [
+            {"kind":"shell","description":"Compilar el proyecto","startedAt":NOW - 125}]});
+        let observation = ClaudeObservation::parse(&value, NOW).unwrap();
+        let (five_hour, weekly) = usage_windows(&observation, &runtime(), NOW);
+        let view = ClaudeStatusView {
+            title: "Trabajo".into(),
+            observation: &observation,
+            busy_seconds: None,
+            waiting: 0,
+            cwd: std::path::Path::new("/srv/work"),
+            native_session: Some(NATIVE),
+            replied_model: None,
+            next_model: None,
+            next_effort: None,
+            next_selected: false,
+            five_hour,
+            weekly,
+            now: NOW,
+            timezone: chrono::FixedOffset::west_opt(3 * 3600).unwrap(),
+        };
+        let spanish = format_claude_status(
+            &view,
+            status_labels(crate::config::HumanRequestLanguage::Es),
+        );
+        assert!(
+            spanish.starts_with("**Sesión de Telegram actual:** Trabajo"),
+            "{spanish}"
+        );
+        assert!(spanish.contains("- estado: `libre`"), "{spanish}");
+        assert!(
+            spanish.contains("- trabajo en segundo plano: `2 en curso`\n  - ⚙ comando · Compilar el proyecto · 2m\n  - +1 más"),
+            "{spanish}"
+        );
+        assert!(
+            spanish.contains("disponible") && spanish.contains("Horarios en"),
+            "{spanish}"
+        );
+        assert!(
+            !spanish.contains("background") && !spanish.contains(" left"),
+            "{spanish}"
+        );
+        let english = format_claude_status(
+            &view,
+            status_labels(crate::config::HumanRequestLanguage::En),
+        );
+        assert!(
+            english.contains("- background work: `2 running`"),
+            "{english}"
+        );
     }
 
     #[test]
