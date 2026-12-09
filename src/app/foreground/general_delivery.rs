@@ -60,6 +60,8 @@ pub(in crate::app) enum GeneralSource<'a> {
     Tribu { input: &'a str },
     /// A Codex usage-limit refusal, keyed by its refused local turn.
     Quota { local: i64 },
+    /// A session's native goal command to the general (the delivery id).
+    Goal { id: &'a str },
 }
 
 pub(in crate::app) async fn run_general_delivery(
@@ -98,13 +100,23 @@ pub(in crate::app) async fn run_general_delivery(
             None,
             crate::store::general_delivery_id(crate::store::QUOTA_KIND, &local.to_string(), 1),
         ),
+        GeneralSource::Goal { id } => (None, id.to_owned()),
     };
+    // A session's goal command is Claude's native goal command, which needs
+    // the general's full access (as a routed session goal does).
+    let goal = matches!(source, GeneralSource::Goal { .. });
     // The human's own original keeps the general's host access; a Tribu
     // original does not.
-    let host_access = selected.is_some() || matches!(source, GeneralSource::Quota { .. });
+    let host_access = selected.is_some() || goal || matches!(source, GeneralSource::Quota { .. });
     let record = store
         .general_delivery(&id)?
         .context("General delivery was not retained")?;
+    anyhow::ensure!(
+        !goal
+            || (record.kind == crate::store::GOAL_KIND
+                && crate::interaction::native_claude_goal(&record.body)),
+        "A general goal delivery carries only a native goal command"
+    );
     let MatrixDestination::Body {
         being_ref,
         embodiment_id,
@@ -192,7 +204,7 @@ pub(in crate::app) async fn run_general_delivery(
         let topic = general_topic(config, &session);
         // While Claude stands in for an exhausted Codex, work turns carry the
         // fallback's continuity block until one that carried it completes.
-        let continuity = if host_access {
+        let continuity = if host_access && !goal {
             store.pending_continuity_seed(request.session_key, session.id)?
         } else {
             None
@@ -212,7 +224,7 @@ pub(in crate::app) async fn run_general_delivery(
                 // Attributed Gateway context, never a human original. Returns
                 // keep the general's host access; a Tribu original does not.
                 human_original: false,
-                native_goal_command: false,
+                native_goal_command: goal,
                 routed_human: true,
                 routed_host_access: host_access,
                 session_instructions: None,

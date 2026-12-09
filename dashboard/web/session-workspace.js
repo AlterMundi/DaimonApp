@@ -6,7 +6,15 @@
   const replyIcon='<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v12H9l-5 5Z"/><path d="M8 8h8M8 12h5"/></svg>';
   const muteIcon=muted=>'<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4Z"/>'+
     (muted?'<path d="m16 9 5 6m0-6-5 6"/>':'<path d="M15 8a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/>')+'</svg>';
-  const active=row=>row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.execution==='queued'||row.tools_running===true||row.goal_state==='active');
+  const active=row=>row.background?.count>0||row.fresh===true&&(row.execution==='working'||row.execution==='running'||row.execution==='queued'||row.tools_running===true||row.goal_state==='active');
+  // A resident console's running background work: a count, then the first items with their age.
+  const ages=seconds=>{seconds=Math.max(0,Math.floor(seconds));return seconds<60?`${seconds}s`:seconds<3600?`${Math.floor(seconds/60)}m`:`${Math.floor(seconds/3600)}h ${Math.floor(seconds%3600/60)}m`;};
+  function backgroundLine(work,now){
+    if(!(work?.count>0)||!Array.isArray(work.items))return '';
+    const shown=work.items.slice(0,3).map(item=>[item.kind==='shell'?'command':'agent',item.description,...(Number.isFinite(item.started_at)?[ages(now-item.started_at)]:[])].join(' · '));
+    const hidden=work.count-shown.length;
+    return `⚙ ${work.count} in background: ${shown.join('; ')}${hidden>0?` (+${hidden} more)`:''}`;
+  }
   const copy=value=>value&&JSON.parse(JSON.stringify(value));
   const el=(tag,text,cls)=>{const item=document.createElement(tag);if(text!==undefined)item.textContent=text;if(cls)item.className=cls;return item;};
   const button=(text,label,click)=>{const item=el('button',text);item.type='button';item.title=label;item.setAttribute('aria-label',label);item.addEventListener('click',click);return item;};
@@ -271,15 +279,17 @@
           row={data,box:el('article',undefined,'session-row')};
           row.name=button('',data.title,()=>open(row.data));row.name.className='session-name';
           row.state=el('p','','session-row-state');
+          row.work=el('p','','session-row-background');
           row.reply=button('▱','Reply to the latest message',()=>{const ref=row.data.latest_reply;if(ref){showRail(false);onReply(copy(ref),row.data.title);}});
           row.pin=button('⌖','Pin as the input destination',()=>setPin(row.data));
           row.pin.innerHTML=pinIcon;row.reply.innerHTML=replyIcon;
           row.mute=button('','Mute this session',()=>onAudio('mute',row.data));
           row.solo=button('S','Solo this session',()=>onAudio('solo',row.data));
           const actions=el('div',undefined,'session-row-actions');actions.append(row.reply,row.pin,row.mute,row.solo);
-          row.box.append(row.name,row.state,actions);rows.set(data.id,row);
+          row.box.append(row.name,row.state,actions,row.work);rows.set(data.id,row);
         }
         row.data=data;row.name.textContent=data.title;row.name.title=data.title;row.state.textContent=annotate(data);
+        row.work.textContent=backgroundLine(data.background,observedAt);row.work.hidden=!row.work.textContent;
         row.box.dataset.attention=String(!!data.human_action_pending||!!data.error||data.goal_state==='blocked');
         row.box.dataset.fresh=String(!!data.fresh);row.reply.disabled=!data.latest_reply;row.pin.disabled=!data.is_entry&&!data.destination;
         list.append(row.box); // Existing nodes retain focus while activity reorders.

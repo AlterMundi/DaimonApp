@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -228,6 +229,69 @@ test('pooled Code Mode console status names the slot its native session is pinne
         context: { tokens: 10 },
       });
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+test('resident console status lists its running background work from the transcript',
+  { timeout: 30_000, skip: !existsSync('/usr/bin/tmux') && 'tmux is not installed' }, async () => {
+    const { root, cli, profile, base } = await fixture();
+    // A disposable tmux server on the topic console's socket runs a process with
+    // the console's native session arguments, as console-worker.py starts Claude Code.
+    const topic = String(900_000_000 + process.pid);
+    const sockets = `/tmp/tmux-${process.getuid()}`;
+    await mkdir(sockets, { recursive: true, mode: 0o700 });
+    const socket = join(sockets, `dm-claude-console-${topic}`);
+    const tmux = (...args) => run('/usr/bin/tmux', ['-f', '/dev/null', '-S', socket, ...args], undefined,
+      { PATH: '/usr/bin:/bin' });
+    const before = new Date(Date.now() - 60_000).toISOString();
+    await tmux('new-session', '-d', '-s', 'main', '/usr/bin/python3', '-c', 'import time; time.sleep(120)',
+      '--resume', native);
+    try {
+      await privateJson(profile, base);
+      const workspace = join(root, 'console-work');
+      const config = join(root, 'console-config');
+      await mkdir(workspace);
+      await privateDirectory(config);
+      const consoleProfile = join(root, 'console.json');
+      await privateJson(consoleProfile, { binary: cli, home: root, workspace, topicId: topic, model: 'claude-opus-5-5',
+        effort: 'xhigh', subscriptionEmail: 'home@example.test', configurationDirectory: config, codeMode: false, body });
+      await privateDirectory(join(root, '.config', 'dm-claude-console'));
+      await privateJson(join(root, '.config', 'dm-claude-console', 'topics.json'), { [topic]: consoleProfile });
+      const at = new Date(Date.now() + 5_000).toISOString();
+      const launch = (id, agentId, description, when) => [
+        { type: 'assistant', timestamp: when, message: { content: [{ type: 'tool_use', id, name: 'Agent',
+          input: { description, run_in_background: true } }] } },
+        { type: 'user', timestamp: when, toolUseResult: { status: 'async_launched', agentId },
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'launched' }] } }];
+      await transcript(config, workspace, [
+        reply({ input_tokens: 4, output_tokens: 96 }),
+        // Launched by an earlier process, before this one resumed the session.
+        ...launch('t0', 'a0', 'Earlier process work', before),
+        ...launch('t1', 'a1', 'Review /srv/private/parser', at),
+        ...launch('t2', 'a2', 'Finished', at),
+        { type: 'user', timestamp: at, message: { content:
+          '<task-notification><task-id>a2</task-id><status>completed</status></task-notification>' } },
+      ]);
+      const state = join(root, '.local', 'state', 'dm-claude-console', topic);
+      await privateDirectory(state);
+      await writeFile(join(state, 'native-session'), native + '\n');
+      await writeFile(join(state, 'transcript-path'),
+        join(config, 'projects', slug(workspace), native + '.jsonl'));
+      const observed = await status(root, profile, { topicId: topic, sessionId: native, workspace: root });
+      assert.deepEqual(observed.background, { overflow: 0, items: [
+        { kind: 'agent', description: 'Review [path]', startedAt: Math.floor(Date.parse(at) / 1000) }] });
+      // Another native session in the console is not this topic's work.
+      const other = await status(root, profile, { topicId: topic,
+        sessionId: '1f0e6a52-3c38-4f57-9d0a-7b8a1c2d3e4f', workspace: root });
+      assert.equal(other.background, undefined);
+      // A console that no longer runs has no background work.
+      await tmux('kill-server');
+      assert.equal((await status(root, profile, { topicId: topic, sessionId: native, workspace: root })).background,
+        undefined);
+    } finally {
+      await tmux('kill-server').catch(() => {});
+      await rm(socket, { force: true });
       await rm(root, { recursive: true, force: true });
     }
   });

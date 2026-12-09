@@ -9,10 +9,13 @@ remains the only Telegram update consumer.
 A single silent message is maintained per topic and edited in place while
 there are no new exchanges. If a human message, slash command or assistant
 response follows the card, the observer removes its old card. After the next
-thirty seconds of silence it posts the current status at the bottom of the
+quiet period it posts the current status at the bottom of the
 conversation. Subsequent updates edit that new card until another exchange.
-The message appears when native work is active and
-thirty seconds have passed since the last human/assistant exchange. It updates at most every thirty seconds
+The message appears when native work is active and the quiet period has
+passed since the last human/assistant exchange. The quiet period is ten
+seconds for every harness; a daimon selects another value with
+`[interaction] idle_status_card_seconds` (5–300) in the Gateway-shaped
+configuration the observer reads. Gateway validates the same key. It updates at most every thirty seconds
 and summarizes elapsed time, outstanding native tool calls, active child agents
 and native approval/input waits. Silent ordinary work also shows `Working`:
 native activity does not guarantee Telegram typing, and the Bot API does not
@@ -22,7 +25,11 @@ silence grace. Completed final answers still retire the indicator unless actual
 pending work remains.
 
 For a topic routed to Claude Code, Antigravity or Goose, the observer reads
-the active owned turn and queue from the Gateway journal. The same card shows
+the active owned turn and queue from the Gateway journal. A routed topic's
+turn is owned through its interaction instruction; a human original of the
+general conversation served by Claude through its conversation input. Before
+this, the observer joined only interaction instructions, which the general
+conversation's Claude turns do not have, so it never showed their card. The same card shows
 the harness, whether work is starting or underway, elapsed time and messages
 waiting. The card retires after the turn ends. Portable turns currently
 provide no tool-level activity to this observer. Gateway answers explicit
@@ -206,6 +213,49 @@ workers show uncertainty, never fabricated progress. This deadline is a maximum
 wait, not a scheduled wakeup. Native activity and external update work are shown
 as separate lines. No receipt means no inferred external task. Existing quiet
 grace, card relocation and completion cleanup still apply.
+
+## Background work of a Claude console
+
+A resident Claude console can keep background agents and commands running
+after its turn ends. `adapters/claude/console-background.py` reads them,
+read-only, from the console's current native transcript: an Agent call
+launched in the background (`async_launched` with its agent id) or a
+command moved to the background (`backgroundTaskId`) runs until a
+`<task-notification>` reports its final status or a successful
+TaskStop/KillShell names it. Work is reported only while the console's tmux
+pane runs a Claude Code process for the recorded native session, and only
+work launched after that process started: background work does not outlive
+its process, so work launched before a `--resume` restart is not reported.
+The list holds at most ten items with an overflow count, each with its kind,
+a one-line description of at most eighty characters and its start time.
+Agent ids, prompts and commands are not reported. Descriptions are written
+by the model, so links, paths, email and network addresses, host names and
+long id- or secret-like runs are replaced with `[link]`, `[path]`,
+`[address]` or `[id]` before truncation; a description with nothing
+meaningful left shows only `agent` or `command`. The first reading takes
+the transcript's last 32 MiB; a long-lived reader (the observer) then reads
+only the complete lines appended since its previous reading.
+
+The same reading feeds three views:
+
+- Explicit `/status` on a console topic adds a background work section
+  through the selected worker's `--observe-status`.
+- The observer adds it to `topics.json`; the DaimonApp session list shows a
+  compact line with the count and the first items.
+- When no turn runs, the observer keeps one silent card per topic, such as
+  `⚙ 5 background task(s) working · 12m` with the first five items, after
+  the same quiet period that follows the latest human input or console reply.
+  It is edited at most every five minutes and removed when the work ends or
+  the next exchange relocates it. While a turn runs, the turn card adds one
+  `⚙ N background task(s)` line instead of a second message.
+
+The card names the console's native session. Gateway accepts it only while
+that session is the topic's latest observed Claude native session for its
+allowed creator. No model call, wake-up, input or reply is made. Portable and
+background card text, like Claude `/status`, follows
+`telegram.human_request_language` (`en` or `es`); another language is one
+more label table.
+`--claude-console-state` selects another console state root for fixtures.
 
 ## Bridge command activity
 
