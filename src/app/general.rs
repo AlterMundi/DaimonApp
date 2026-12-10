@@ -459,6 +459,30 @@ pub(super) fn delivery_steer_phase(
     }
 }
 
+/// The attributed packet of one return. A heartbeat return also carries the
+/// configured owner-action hints, compacted or left out when the bounded
+/// delivery would not hold them.
+fn heartbeat_packet(
+    selected: &crate::store::ReturnDispatch,
+    config: &crate::interaction::InteractionConfig,
+) -> String {
+    let mut body = super::foreground::attributed_packet(selected);
+    if !selected.id.starts_with("heartbeat:") {
+        return body;
+    }
+    let limit = crate::store::MAX_GENERAL_DELIVERY_BYTES;
+    for hints in [
+        super::private_projection::heartbeat_hints(config),
+        super::private_projection::compact_heartbeat_hints(config),
+    ] {
+        if body.len() + hints.len() <= limit {
+            body.push_str(&hints);
+            break;
+        }
+    }
+    body
+}
+
 /// Deliver one reserved return to a Claude-served general as an attributed
 /// next-turn input. Errors leave the reservation known unsent for the caller.
 pub(super) async fn deliver_claude(
@@ -480,7 +504,17 @@ pub(super) async fn deliver_claude(
             "Heartbeat waits for an idle general conversation"
         );
     }
-    let body = super::foreground::attributed_packet(&selected);
+    // A retained delivery keeps its exact content; a new one carries the same
+    // fixed owner-action hints a Codex-served general gets for a heartbeat.
+    let retained = store.general_delivery(&crate::store::general_delivery_id(
+        selected.name,
+        &selected.id,
+        selected.attempts,
+    ))?;
+    let body = match retained {
+        Some(record) => record.body,
+        None => heartbeat_packet(&selected, &super::routing::profile(&app.shared)?),
+    };
     let (record, _) = store.general_delivery_capture(
         selected.human,
         selected.entry,
@@ -759,4 +793,81 @@ pub(super) fn settle(app: &App, human: i64, args: &str) -> Result<serde_json::Va
     app.shared
         .store
         .general_delivery_settle(human, cfg.entry(), id, evidence)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod heartbeat_packet_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> crate::interaction::InteractionConfig {
+        serde_json::from_value(json!({"human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"name":"Configured","topic_id":9}],
+            "private_projection":{"task_id":"bitacora-intake","command":["/bin/true"],
+                "working_directory":"/desk","snapshot":"/reports/source-snapshot.json",
+                "reconciliation":"/reports/cursor.json",
+                "reconciliation_return_pointer":"/latest_check/heartbeat_return",
+                "reconciliation_partial_pointer":"/latest_check/partial","timeout_seconds":20}}))
+        .unwrap()
+    }
+
+    fn dispatch(id: &str, output: String) -> crate::store::ReturnDispatch {
+        crate::store::ReturnDispatch {
+            name: "heartbeat_attention",
+            id: id.into(),
+            attempts: 1,
+            human: 100,
+            entry: SessionKey::new(100, Some(1)),
+            native: "native".into(),
+            epoch: "epoch".into(),
+            output,
+            attention_generation: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_claude_heartbeat_carries_the_configured_projection_route_and_files() {
+        let config = config();
+        let packet = heartbeat_packet(&dispatch("heartbeat:100:1:batch", "{}".into()), &config);
+        assert!(
+            packet.starts_with(&super::super::foreground::attributed_packet(&dispatch(
+                "heartbeat:100:1:batch",
+                "{}".into()
+            )))
+        );
+        assert!(packet.ends_with(&super::super::private_projection::heartbeat_hints(&config)));
+        for expected in [
+            "bitacora-intake",
+            "interaction_controller/private_projection",
+            "/reports/source-snapshot.json",
+            "/reports/cursor.json",
+        ] {
+            assert!(packet.contains(expected), "{expected}");
+        }
+
+        // Other returns are unchanged.
+        let routed = dispatch("workflow:100:1:step", "{}".into());
+        assert_eq!(
+            heartbeat_packet(&routed, &config),
+            super::super::foreground::attributed_packet(&routed)
+        );
+
+        // A large batch keeps the bounded delivery valid: compact hints still
+        // name the task and its files; with no room, none are added.
+        let large = dispatch(
+            "heartbeat:100:1:large",
+            "x".repeat(crate::store::MAX_GENERAL_DELIVERY_BYTES - 1200),
+        );
+        let packet = heartbeat_packet(&large, &config);
+        assert!(packet.len() <= crate::store::MAX_GENERAL_DELIVERY_BYTES);
+        assert!(packet.contains("/reports/cursor.json"));
+        let full = dispatch(
+            "heartbeat:100:1:full",
+            "x".repeat(crate::store::MAX_GENERAL_DELIVERY_BYTES - 400),
+        );
+        assert_eq!(
+            heartbeat_packet(&full, &config),
+            super::super::foreground::attributed_packet(&full)
+        );
+    }
 }
