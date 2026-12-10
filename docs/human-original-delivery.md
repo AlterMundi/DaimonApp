@@ -171,7 +171,10 @@ their original UTC capture time.
   the ordinary local-session path to a portable topic. Stop fences and
   maintenance holds skip the topic; a busy session takes it at the next
   boundary through the existing queue or steer rules. Its answer is a reply in
-  the same topic to the latest carried Telegram message.
+  the same topic to the latest carried Telegram message. A packet that carries
+  only web originals is answered in the web conversation the latest of them
+  came from, like any web original: the web presentation shows it and the
+  Telegram entry projection publishes it.
 - **Receipts.** Each carried original keeps its phase (`retained_unsent`) and
   gains `$.late_context` (packet, packet instruction, admission time, state
   `delivered_as_late_context`). `input delivery ORIGINAL` shows it with the
