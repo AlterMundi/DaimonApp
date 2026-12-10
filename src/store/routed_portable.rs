@@ -3499,6 +3499,7 @@ impl Store {
             "Invalid workspace directory"
         );
         let conn = self.conn.lock().expect("store mutex poisoned");
+        ensure_cwd_unshared_on(&conn, key, cwd)?;
         anyhow::ensure!(conn.execute(
             "UPDATE sessions SET cwd=?1,updated_at=?2 WHERE chat_id=?3 AND thread_id=?4
              AND creator_user_id=?5 AND EXISTS(SELECT 1 FROM users WHERE tg_user_id=?5 AND allowed=1)",
