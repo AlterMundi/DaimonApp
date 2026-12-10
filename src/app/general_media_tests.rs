@@ -220,6 +220,94 @@ async fn telegram_voice_to_claude_general_takes_the_claude_route_with_transcript
     assert_eq!(echo, "Your voice transcript\n\n/goal revisá el informe");
 }
 
+/// A committed Telegram voice clip of a Claude-served general also hands its
+/// retained original clip to the Claude turn as an authorized attachment
+/// (path, name, media type), beside the machine-transcription packet.
+#[cfg(unix)]
+#[tokio::test]
+async fn telegram_voice_to_claude_general_carries_its_original_clip() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let bytes: &[u8] = b"OggS synthetic seed idea";
+    let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let download = f._root.path().join("voice.ogg");
+    std::fs::write(&download, bytes).unwrap();
+    let clip = crate::voice::retain_telegram_clip(
+        &f.database,
+        &crate::models::LocalAttachment {
+            path: download.clone(),
+            file_name: "voice.ogg".into(),
+            mime_type: Some("audio/ogg".into()),
+            kind: crate::models::AttachmentKind::Voice,
+            transcript: None,
+        },
+        5103,
+        &digest,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &download,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    crate::voice::retire_transcribed_clip(&download, &digest).unwrap();
+    let mut proof = proof(true, None);
+    proof.audio_sha256 = digest.clone();
+    let voice = crate::store::ConversationVoice {
+        transcription_profile: None,
+        avatar_interrupt: None,
+        preserve_original: None,
+        audio_sha256: digest.clone(),
+        mime: "audio/ogg".into(),
+        capture_stop: None,
+        transcription: Some(proof),
+    };
+    // Only the clip the transcript names may ride with it.
+    let other = f.retained("other.ogg", "audio/ogg", b"OggS another clip");
+    assert!(
+        conversation_inputs::submit_general_telegram_original(
+            &f.app,
+            100,
+            5102,
+            "guardalo como idea semilla",
+            vec![other],
+            Some(voice.clone()),
+        )
+        .await
+        .is_err()
+    );
+    let first = conversation_inputs::submit_general_telegram_original(
+        &f.app,
+        100,
+        5103,
+        "guardalo como idea semilla",
+        vec![clip],
+        Some(voice),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["target"], "claude");
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    let start = &starts[0];
+    let text = start["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("[Machine transcription of the human's clip]")
+            && text.contains(&digest)
+            && text.ends_with("guardalo como idea semilla"),
+        "{text}"
+    );
+    let attachments = start["attachments"].as_array().expect("attachments");
+    assert_eq!(attachments.len(), 1, "{attachments:?}");
+    assert_eq!(attachments[0]["name"], "telegram-voice-5103.ogg");
+    assert_eq!(attachments[0]["mime"], "audio/ogg");
+    assert_eq!(
+        std::fs::read(attachments[0]["path"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+}
+
 /// An app voice original of a Claude-served general is captured on the
 /// Claude route, prepared as usual, and its committed transcript reaches the
 /// Claude worker with attribution.

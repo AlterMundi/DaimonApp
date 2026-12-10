@@ -424,12 +424,18 @@ impl Store {
         );
         if let Some(voice) = &voice {
             voice.validate()?;
+            // A committed Telegram clip may also carry its own retained
+            // original bytes, the exact audio its transcript proof names.
             anyhow::ensure!(
-                voice.transcription.is_some()
+                voice
+                    .transcription
+                    .as_ref()
+                    .is_some_and(|proof| files.is_empty()
+                        || (proof.telegram_file_id.is_some()
+                            && crate::voice::original_clip_matches(&files, &voice.audio_sha256)))
                     && !text.trim().is_empty()
-                    && visual.is_none()
-                    && files.is_empty(),
-                "A portable voice original carries only its committed transcript"
+                    && visual.is_none(),
+                "A portable voice original carries only its committed transcript and clip"
             );
         }
         self.capture_original_mode(

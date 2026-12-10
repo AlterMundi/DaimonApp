@@ -112,7 +112,8 @@ a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`
     ordinary speech, never a native goal command, and the echo reads
     `Your voice transcript`. A committed Telegram voice transcript sent while
     a Claude turn of the general runs steers into that turn with the same
-    header, as text does;
+    header, as text does. The original clip is retained and reaches the turn
+    as an attachment (or, in a steer, a retained file reference);
   - app `files` and a `visual` selection, and direct Telegram documents and
     photos (caption as text), reach the worker as attachments. A repeated
     Telegram update is recognized before its media is downloaded again.
