@@ -3240,11 +3240,28 @@ impl App {
         }
         self.shared.telegram.send_message(crate::telegram::SendMessage::html(message.chat.id,message.message_thread_id,"Preparing a focused handoff from the quoted point: recent text plus a topic-relevant summary. The source conversation will remain unchanged.".to_string())).await?;
         activity.phase("synthesizing_handoff")?;
-        let (summary, selected) = self
-            .shared
-            .codex
-            .summarize_handoff(&source, &title, &context)
-            .await?;
+        // The owner-selected pool summarizer has no native fallback.
+        let (summary, selected) = match crate::interaction::pool_summarizer(
+            self.shared.config.interaction.as_ref(),
+            crate::interaction::SummaryUse::Handoff,
+        ) {
+            Some(pool) => {
+                crate::pool_call::summarize(
+                    &pool.socket,
+                    &pool.model,
+                    crate::codex::HANDOFF_POLICY,
+                    &title,
+                    &context,
+                )
+                .await?
+            }
+            None => {
+                self.shared
+                    .codex
+                    .summarize_handoff(&source, &title, &context)
+                    .await?
+            }
+        };
         let recent = selected
             .into_iter()
             .map(|index| context[index].as_str())

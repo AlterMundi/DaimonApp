@@ -235,6 +235,70 @@ impl Default for OriginalDeliveryConfig {
     }
 }
 
+/// Derived summaries through the host's Claude pool-call service. The service
+/// selects a pool slot (no pinned seat) and never another provider; a failure is
+/// recorded, never answered by the native Codex summarizer.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummarizerConfig {
+    /// Only "claude-pool".
+    pub provider: String,
+    /// The caller's own pool-call socket.
+    pub socket: std::path::PathBuf,
+    pub model: String,
+    /// Observer cards use this summarizer; required so the choice is explicit.
+    pub observer: bool,
+    /// `/fork` handoff summaries use this summarizer; absent keeps the native one.
+    #[serde(default)]
+    pub handoff: bool,
+    /// `/merge` context packets use this summarizer; absent keeps the native one.
+    #[serde(default)]
+    pub merge: bool,
+}
+
+/// Which derived summary asks for the pool summarizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryUse {
+    Observer,
+    Handoff,
+    Merge,
+}
+
+/// The owner-selected pool summarizer for one use, if any. Without one the
+/// caller keeps its native summarizer; with one there is no native fallback.
+pub fn pool_summarizer(
+    interaction: Option<&InteractionConfig>,
+    usage: SummaryUse,
+) -> Option<&SummarizerConfig> {
+    interaction
+        .and_then(|cfg| cfg.summarizer.as_ref())
+        .filter(|pool| pool.serves(usage))
+}
+
+impl SummarizerConfig {
+    pub fn serves(&self, usage: SummaryUse) -> bool {
+        match usage {
+            SummaryUse::Observer => self.observer,
+            SummaryUse::Handoff => self.handoff,
+            SummaryUse::Merge => self.merge,
+        }
+    }
+
+    fn validate(&self, observer_model: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.provider == "claude-pool"
+                && self.socket.is_absolute()
+                && crate::pool_call::MODELS.contains(&self.model.as_str()),
+            "Summarizer must be claude-pool with an absolute socket and a supported model"
+        );
+        anyhow::ensure!(
+            !(self.observer && observer_model),
+            "observer_model and observer_reasoning_effort select the native summarizer; remove them when the observer uses the pool summarizer"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InteractionConfig {
@@ -275,6 +339,8 @@ pub struct InteractionConfig {
     /// Explicit inert per-being vocabulary; omitted keeps the legacy portrait.
     pub expression_pack: Option<crate::ascii::ExpressionPack>,
     pub observer_reasoning_effort: Option<String>,
+    /// Owner-selected Claude pool summarizer; absent keeps the native Codex summarizer.
+    pub summarizer: Option<SummarizerConfig>,
     /// Retired static Matrix destination list. Still accepted so existing
     /// configurations load, but ignored: destinations are the being's live
     /// signed tribe membership, read from `matrix_transport` at send time.
@@ -937,6 +1003,11 @@ impl InteractionConfig {
             )
         }) {
             bail!("Invalid explicit observer model or reasoning effort");
+        }
+        if let Some(summarizer) = &self.summarizer {
+            summarizer.validate(
+                self.observer_model.is_some() || self.observer_reasoning_effort.is_some(),
+            )?;
         }
         let mut ids = std::collections::HashSet::new();
         for target in &self.targets {
@@ -2011,6 +2082,61 @@ mod tests {
     }
 
     #[test]
+    fn pool_summarizer_validates_and_excludes_native_observer_selection() {
+        let ok: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+        )
+        .unwrap();
+        ok.validate(false).unwrap();
+        assert!(ok.validate(true).is_err());
+        let mut off = ok.clone();
+        off.observer = false;
+        off.validate(true).unwrap();
+        for raw in [
+            "provider=\"openai\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+            "provider=\"claude-pool\"\nsocket=\"relative.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"gpt-6.2-sol\"\nobserver=true",
+        ] {
+            let cfg: SummarizerConfig = toml::from_str(raw).unwrap();
+            assert!(cfg.validate(false).is_err());
+        }
+        assert!(
+            toml::from_str::<SummarizerConfig>(
+                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true\nfallback=\"codex\""
+            )
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<SummarizerConfig>(
+                "provider=\"claude-pool\"\nsocket=\"/x\"\nmodel=\"claude-sonnet-5-5\""
+            )
+            .is_err(),
+            "observer must be stated explicitly"
+        );
+    }
+
+    #[test]
+    fn pool_summarizer_is_selected_per_use_and_defaults_to_native() {
+        assert!(pool_summarizer(None, SummaryUse::Handoff).is_none());
+        let observer_only: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+        )
+        .unwrap();
+        assert!(observer_only.serves(SummaryUse::Observer));
+        assert!(!observer_only.serves(SummaryUse::Handoff));
+        assert!(!observer_only.serves(SummaryUse::Merge));
+        let sessions: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=false\nhandoff=true\nmerge=true",
+        )
+        .unwrap();
+        // Handoff and merge alone leave the native observer selection valid.
+        sessions.validate(true).unwrap();
+        assert!(!sessions.serves(SummaryUse::Observer));
+        assert!(sessions.serves(SummaryUse::Handoff));
+        assert!(sessions.serves(SummaryUse::Merge));
+    }
+
+    #[test]
     fn duplicate_names_require_stable_selection() {
         let mut cfg = InteractionConfig {
             human_id: 100,
@@ -2036,6 +2162,7 @@ mod tests {
             topic_workspace_root: None,
             expression_pack: None,
             observer_reasoning_effort: None,
+            summarizer: None,
             matrix_targets: None,
             matrix_transport: None,
             claude_foreground: None,

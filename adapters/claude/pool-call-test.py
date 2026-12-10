@@ -17,12 +17,15 @@ pooler = caller.pooler
 FAKE = r'''#!/usr/bin/env python3
 import json, os, sys, time
 args = sys.argv
-names = json.loads(args[args.index("--json-schema") + 1])["properties"]["answers"]["items"]["properties"]["name"]["enum"]
+schema = json.loads(args[args.index("--json-schema") + 1])
+is_summary = "summary" in schema["properties"]
+names = [] if is_summary else schema["properties"]["answers"]["items"]["properties"]["name"]["enum"]
 mode = open(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "mode")).read().strip()
 prompt = sys.stdin.read()
 with open(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "calls"), "a") as log:
     log.write(json.dumps({"model": args[args.index("--model") + 1], "tools": args[args.index("--tools") + 1],
-                          "evidence": "Evidence (JSON" in prompt, "home": os.environ["HOME"]}) + "\n")
+                          "evidence": "Evidence (JSON" in prompt, "home": os.environ["HOME"],
+                          "system": args[args.index("--system-prompt") + 1]}) + "\n")
 def emit(event): print(json.dumps(event), flush=True)
 emit({"type": "system", "subtype": "init"})
 if mode == "nologin":
@@ -34,6 +37,15 @@ elif mode == "limited":
 elif mode == "broken":
     emit({"type": "result", "subtype": "success", "is_error": False, "structured_output": {"answers": []},
           "modelUsage": {"claude-haiku-5-5": {"inputTokens": 3}}})
+elif is_summary and mode == "ok":
+    entries = json.loads(prompt)["source_entries"]
+    emit({"type": "result", "subtype": "success", "is_error": False,
+          "structured_output": {"summary": "summary of " + str(len(entries)), "recent_indices": [0, len(entries) - 1]},
+          "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 40, "outputTokens": 9}}})
+elif is_summary and mode == "outside":
+    emit({"type": "result", "subtype": "success", "is_error": False,
+          "structured_output": {"summary": "x", "recent_indices": [99]},
+          "modelUsage": {"claude-sonnet-5-5": {"inputTokens": 40}}})
 elif mode == "error":
     emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "API Error: 500"})
 else:
@@ -50,6 +62,11 @@ else:
 def request(*names):
     return {"schema": caller.SCHEMA, "model": "claude-haiku-5-5", "data": {"items": [{"item": 0, "text": "hi"}]},
             "questions": [{"name": n, "instructions": f"Does item 0 satisfy {n}?"} for n in names]}
+
+
+def summary_request(entries=("first", "second", "third")):
+    return {"schema": caller.SUMMARY_SCHEMA, "model": "claude-sonnet-5-5", "instructions": "Summarize for a card.",
+            "title": "Observer #t1", "entries": list(entries)}
 
 
 class PoolCallTest(unittest.TestCase):
@@ -236,6 +253,126 @@ class PoolCallTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+
+class SummaryCallTest(unittest.TestCase):
+    setUp = PoolCallTest.setUp
+    tearDown = PoolCallTest.tearDown
+
+    def test_summary_call_returns_bounded_supports_on_the_requested_model(self):
+        result = caller.call(self.pool, summary_request(), work=self.work)
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(result["summary"], "summary of 3")
+        self.assertEqual(result["recent_indices"], [0, 2])
+        self.assertEqual(result["model"], "claude-sonnet-5-5")
+        self.assertNotIn("answers", result)
+        calls = [json.loads(line) for line in (self.slots["a"] / "calls").read_text().splitlines()]
+        self.assertEqual(calls[0]["model"], "claude-sonnet-5-5")
+        self.assertEqual(calls[0]["tools"], "")
+        self.assertTrue(calls[0]["system"].startswith(caller.SUMMARY_SYSTEM))
+        self.assertTrue(calls[0]["system"].endswith("Summarize for a card."))
+
+    def test_summary_supports_outside_the_source_fail_without_a_second_call(self):
+        for slot in self.slots.values():
+            (slot / "mode").write_text("outside")
+        result = caller.call(self.pool, summary_request(), work=self.work)
+        self.assertEqual((result["state"], result["code"]), ("failed", "provider_error"))
+        calls = sum(len((s / "calls").read_text().splitlines()) for s in self.slots.values() if (s / "calls").exists())
+        self.assertEqual(calls, 1)
+
+    def test_summary_rate_limit_moves_to_another_pool_slot_only(self):
+        (self.slots["a"] / "mode").write_text("limited")
+        (self.slots["b"] / "mode").write_text("ok")
+        result = caller.call(self.pool, summary_request(), work=self.work)
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(result["slot"], "slot-b")
+
+    def test_summary_shapes_outside_bounds_are_rejected_before_any_call(self):
+        bad = [dict(summary_request(), model="claude-opus-5-5"), dict(summary_request(), entries=[]),
+               dict(summary_request(), entries=["x"] * (caller.MAX_ENTRIES + 1)), dict(summary_request(), entries=[1]),
+               dict(summary_request(), instructions=""), dict(summary_request(), extra=1),
+               dict(summary_request(), title="t" * (caller.MAX_TITLE + 1))]
+        for value in bad:
+            with self.assertRaises(caller.Rejected):
+                caller.call(self.pool, value, work=self.work)
+        self.assertFalse((self.slots["a"] / "calls").exists())
+
+    def test_callers_send_only_their_configured_schemas(self):
+        allowance = caller.Allowance(self.root / "state")
+        lock = threading.Lock()
+        pool_path = self.root / "pool.json"
+        pool_path.write_text(json.dumps(self.pool))
+        os.chmod(pool_path, 0o600)
+        line = json.dumps(summary_request()).encode()
+        refused = caller.handle(line, "dmk", 5, pool_path=pool_path, allowance=allowance, work=self.work, lock=lock)
+        self.assertEqual(refused, {"state": "rejected", "code": "invalid_request"})
+        served = caller.handle(line, "gw", 5, pool_path=pool_path, allowance=allowance, work=self.work, lock=lock,
+                               schemas=(caller.SUMMARY_SCHEMA,))
+        self.assertEqual(served["state"], "complete")
+        predicates = caller.handle(json.dumps(request("memory_0")).encode(), "gw", 5, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, schemas=(caller.SUMMARY_SCHEMA,))
+        self.assertEqual(predicates, {"state": "rejected", "code": "invalid_request"})
+
+    def test_summary_bound_counts_bytes_not_characters(self):
+        with self.assertRaises(ValueError):
+            caller.summary(2, {"summary": "ñ" * 9000, "recent_indices": []})
+        self.assertEqual(caller.summary(2, {"summary": "ñ" * 8000, "recent_indices": [1]})[1], [1])
+
+    def test_summary_waits_a_bounded_time_for_the_lock_and_is_not_counted_when_busy(self):
+        allowance = caller.Allowance(self.root / "state")
+        lock = threading.Lock()
+        pool_path = self.root / "pool.json"
+        pool_path.write_text(json.dumps(self.pool))
+        os.chmod(pool_path, 0o600)
+        original, caller.SUMMARY_LOCK_WAIT = caller.SUMMARY_LOCK_WAIT, 0.05
+        try:
+            with lock:
+                busy = caller.handle(json.dumps(summary_request()).encode(), "gw", 1, pool_path=pool_path,
+                                     allowance=allowance, work=self.work, lock=lock, schemas=(caller.SUMMARY_SCHEMA,))
+            self.assertEqual(busy, {"state": "rejected", "code": "busy"})
+            served = caller.handle(json.dumps(summary_request()).encode(), "gw", 1, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, schemas=(caller.SUMMARY_SCHEMA,))
+            self.assertEqual(served["state"], "complete")
+        finally:
+            caller.SUMMARY_LOCK_WAIT = original
+
+    def test_duplicate_supports_are_deduplicated_and_non_string_models_rejected(self):
+        self.assertEqual(caller.summary(3, {"summary": "x", "recent_indices": [2, 0, 2]})[1], [0, 2])
+        for value in (dict(summary_request(), model=["claude-sonnet-5-5"]), dict(request("memory_0"), model=["x"])):
+            with self.assertRaises(caller.Rejected):
+                caller.validate(value)
+
+    def test_predicates_never_wait_behind_a_summary_and_exhausted_caps_refuse_before_waiting(self):
+        allowance = caller.Allowance(self.root / "state")
+        lock, summary_lock = threading.Lock(), threading.Lock()
+        pool_path = self.root / "pool.json"
+        pool_path.write_text(json.dumps(self.pool))
+        os.chmod(pool_path, 0o600)
+        with summary_lock:  # a summary in flight
+            served = caller.handle(json.dumps(request("memory_0")).encode(), "dmk", 5, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, summary_lock=summary_lock)
+            self.assertEqual(served["state"], "complete")
+            self.assertTrue(allowance.admit("gw", 1))
+            started = time.monotonic()
+            capped = caller.handle(json.dumps(summary_request()).encode(), "gw", 1, pool_path=pool_path,
+                                   allowance=allowance, work=self.work, lock=lock, summary_lock=summary_lock,
+                                   schemas=(caller.SUMMARY_SCHEMA,))
+            self.assertEqual(capped, {"state": "rejected", "code": "daily_cap"})
+            self.assertLess(time.monotonic() - started, 5)
+        self.assertFalse(caller.Allowance(self.root / "state").exhausted("dmk", 5))
+
+    def test_caller_schema_lists_are_validated(self):
+        base = {"pool": "/p", "state": "/s"}
+        def config(extra):
+            path = self.root / "config.json"
+            path.write_text(json.dumps(dict(base, callers={"gw": dict({"socket": "/run/x.sock", "dailyCap": 5}, **extra)})))
+            return path
+        caller.load_config(config({"schemas": [caller.SUMMARY_SCHEMA]}))
+        caller.load_config(config({}))
+        for bad in ([], ["other/v1"], [caller.SCHEMA, caller.SCHEMA], "x"):
+            with self.assertRaises(ValueError):
+                caller.load_config(config({"schemas": bad}))
 
 
 if __name__ == "__main__":
