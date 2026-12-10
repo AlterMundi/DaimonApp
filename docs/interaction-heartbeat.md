@@ -751,6 +751,15 @@ existing worker makes the next bounded admission attempt. A mismatched,
 physically admitted or uncertain execution remains ineligible. Do not edit the
 live database or manufacture a new message to get past a pending batch.
 
+The same explicit pause and resume settle a return that is only labeled
+`uncertain` when its own execution receipt proves terminal `not_submitted`
+with no physical turn, and its local turn holds no native receipt: no native
+session or execution body, not running, and no general delivery sending,
+delivered or uncertain. It becomes `retained_unsent` with the same source and
+attempts, and the existing worker makes the next bounded attempt. A known
+unsent attempt also keeps that receipt when a later generic worker settlement
+reports `uncertain` for the same attempt.
+
 ### Missed physical terminal callbacks
 
 The existing serial maintenance pass observes at most one exact retained owned,
