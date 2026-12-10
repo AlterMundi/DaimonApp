@@ -82,6 +82,14 @@ mod private_projection {
     ) -> Result<serde_json::Value> {
         bail!("Fixed owner action requires the configured Linux owner")
     }
+    pub(super) fn heartbeat_hints(_config: &crate::interaction::InteractionConfig) -> String {
+        String::new()
+    }
+    pub(super) fn compact_heartbeat_hints(
+        _config: &crate::interaction::InteractionConfig,
+    ) -> String {
+        String::new()
+    }
 }
 mod questions;
 mod rename;

@@ -19,6 +19,40 @@ pub(super) fn runtime_hint(config: &crate::interaction::PrivateProjectionConfig)
     )
 }
 
+/// The fixed owner-action hints of one heartbeat return, the same for every
+/// harness that serves the integrating conversation. Each hint authorizes
+/// nothing unless the return offers its configured task.
+pub(super) fn heartbeat_hints(config: &crate::interaction::InteractionConfig) -> String {
+    let mut hints = String::new();
+    if let Some(projection) = config.private_projection.as_ref() {
+        hints.push_str(&runtime_hint(projection));
+    }
+    if let Some(repair) = config.alerts_repair.as_ref() {
+        hints.push_str(&repair_runtime_hint(repair));
+    }
+    hints
+}
+
+/// A bounded packet keeps the full hints when they fit; otherwise it names
+/// only the configured tasks and input files, whose rules the controller's
+/// private_projection and alerts_repair capabilities describe.
+pub(super) fn compact_heartbeat_hints(config: &crate::interaction::InteractionConfig) -> String {
+    let mut hints = String::new();
+    for (operation, owner) in [
+        ("private_projection", config.private_projection.as_ref()),
+        ("alerts_repair", config.alerts_repair.as_ref()),
+    ] {
+        if let Some(owner) = owner {
+            hints.push_str(&format!(
+                "\n\nOnly when this accepted Reports return offers task {}, use interaction_controller/{operation} as its configured host route (see its capability description) with these configured input files: {}. With no matching offered task, this hint authorizes no action.",
+                owner.task_id,
+                serde_json::json!({"snapshot":owner.snapshot,"reconciliation":owner.reconciliation})
+            ));
+        }
+    }
+    hints
+}
+
 pub(super) fn repair_runtime_hint(config: &crate::interaction::PrivateProjectionConfig) -> String {
     format!(
         "\n\nOnly when this accepted Reports return offers task {}, use interaction_controller/alerts_repair for the separately configured, already authorized Alerts owner repair. Reconcile the exact incident and completed report first using {}. Run with the offered return/task revisions and exact input digests. The host command selects the supported repair, never the model. Preserve current pauses and unknown effects. On an unresolved invocation inspect it once through its original adapter; do not rerun it or equate acknowledgment with resolution. No matching task means no repair authority.",
