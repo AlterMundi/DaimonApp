@@ -760,6 +760,24 @@ class Receiving(unittest.TestCase):
         with self.assertRaises(AlertsUnavailable):
             self.receiver.acknowledge('fixture', 'loop-1', 'a' * 32)
 
+    def test_read_only_receiver_without_a_bot_carries_the_daimon_report(self):
+        # A body whose human chose no Telegram bot: no bot_id, no bot token, nothing to send with.
+        self.provider.receiver = {'telegram': {'enabled': False}}
+        config = {**self.config, 'state_dir': str(self.root / 'no-bot'),
+                  'alerts': {**self.config['alerts'], 'deliver': False, 'daimon_scopes': ['daimon']}}
+        del config['bot_id']
+        receiver = Receiver(config, self.provider, client=self.client)
+        self.assertIsNone(receiver.sender)
+        self.publish(self.attention_incident('loop-2', receiving_scope='daimon'))
+        receiver.tick()
+        [item] = json.loads(receiver.daimon_report_path.read_text())['incidents']
+        self.assertEqual((item['incident_id'], item['receiving_scope'], item['human_notified']),
+                         ('loop-2', 'daimon', False))
+        self.assertEqual(self.deliveries_of('loop-2'), [])
+        for alerts in ({'deliver': True}, {'menu_attention': True}):
+            with self.assertRaises(ValueError):
+                Receiver({**config, 'alerts': {**config['alerts'], **alerts}}, self.provider, client=self.client)
+
     def test_daimon_scopes_are_bounded_and_exclude_the_receiving_scope(self):
         for scopes in ('daimon', ['human'], ['daimon', 'daimon'], ['bad scope']):
             self.config['alerts']['daimon_scopes'] = scopes

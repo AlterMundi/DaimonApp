@@ -150,6 +150,11 @@ a read-only receiver can carry the daimon's report beside another one that
 delivers to the human. Adding a daimon scope does not change the delivery
 journal binding.
 
+A body whose human chose no Telegram bot can still run this read-only
+receiver: with `deliver = false` and no bot in the receiving configuration it
+has no sender, so it carries only the daimon report and the Sessions view.
+Delivery and `menu_attention` refuse to start there instead of guessing a bot.
+
 ## Delivery and uncertainty
 
 The owner-only `state_dir/alerts/delivery.sqlite3` journal binds credentials,
