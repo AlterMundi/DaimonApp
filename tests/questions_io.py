@@ -259,7 +259,7 @@ import_desktop_history=false
     def stop(self):
         if self.process:
             self.process.send_signal(signal.SIGINT)
-            _, error = self.process.communicate(timeout=8)
+            _, error = self.process.communicate(timeout=8 * WAIT_SCALE)
             assert 'synthetic-question-token' not in error
             self.process = None
 
@@ -295,7 +295,8 @@ import_desktop_history=false
         # on a four-CPU hosted runner, where the same boundaries can take several
         # times longer than locally (bounded waits of 5-15 s failed at different
         # boundaries across runs). CI scales every budget with
-        # TELECODEX_TEST_WAIT_SCALE instead of raising them one by one.
+        # TELECODEX_TEST_WAIT_SCALE instead of raising them one by one; the
+        # shutdown and SQLITE_SCHEMA retry budgets below scale with it too.
         deadline = time.monotonic() + seconds * WAIT_SCALE
         while time.monotonic() < deadline:
             assert not self.errors, self.errors
@@ -322,7 +323,7 @@ import_desktop_history=false
         # Startup migrations may invalidate a concurrently prepared read. Only
         # retry the same SELECT for SQLITE_SCHEMA; never replay fixture mutations
         # or hide another database error behind the readiness poll.
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + 2 * WAIT_SCALE
         while True:
             try:
                 with sqlite3.connect(self.root / 'state.sqlite') as db:

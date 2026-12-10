@@ -50,7 +50,9 @@ jobs:
           current = open('.github/workflows/ci.yml').read()
           previous = subprocess.check_output(['git','show',base+':.github/workflows/ci.yml'], text=True) if base and set(base) != {'0'} else ''
           header_changed = current.split('jobs:',1)[0] != previous.split('jobs:',1)[0]
-          text_ci_changed = header_changed or workflow_job(current,'text') != workflow_job(previous,'text')
+          def text_jobs(source):
+              return {name for name in re.findall(r'^  ([a-zA-Z0-9_-]+):\n', source.split('jobs:',1)[-1], re.M) if name == 'text' or name.startswith('text-')}
+          text_ci_changed = header_changed or any(workflow_job(current,name) != workflow_job(previous,name) for name in text_jobs(current) | text_jobs(previous))
           text = common or text_ci_changed or any(p in {'scripts/matrix_execution.py','scripts/matrix_operator.py'} or p.startswith('src/') or p.startswith('tests/') and p not in native_handoff and p not in model_migration and p not in avatar_model_tests and not p.startswith(('tests/activity','tests/dashboard','tests/conversation_ui.js','tests/codex_conversation_ui.js','tests/session_workspace_browser.js','tests/side_rail_layout_browser.js','tests/session_workspace_ui.js','tests/session_workspace_stream_ui.js','tests/session_workspace_stream_browser.js','tests/session_workspace_scroll_browser.js','tests/topic_scroll_monotonic_browser.js','tests/conversation_header_ui.js','tests/live_speech_ui.js','tests/timing_ui.js','tests/markdown_ui.js','tests/companion_ui.js','tests/conversation_requests_ui.js','tests/microphone_ui.js','tests/voice_stream_ui.js','tests/visual_ui.js','tests/routing_graph_ui.js','tests/bot_traffic_io.py','tests/routing_eval.py','tests/speech_render.py','tests/openai_speech.py','tests/openai_live_speech.py','tests/interaction_asr.py','tests/turn_end.py','tests/capture_turn.py','tests/voice_mode_ui.js','tests/voice_session_ui.js','tests/native_conversation_ui.js','tests/presentation_io.py','tests/matrix_execution.py','tests/ci_matrix_host_scope.py','tests/fixtures/routing-eval-')) for p in files)
           def matrix_host_only(paths):
               owned = {'scripts/matrix_execution.py', 'scripts/matrix_operator.py',
@@ -122,15 +124,16 @@ jobs:
         with:
           toolchain: 1.95.0
       # This profile admits no Rust/dependency/workflow changes. Reuse the
-      # normal qualified text cache, then compile the unchanged native consumer.
+      # qualified text release cache, then compile the unchanged native consumer.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('src/**/*.rs', 'build.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-text-release-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('src/**/*.rs', 'build.rs') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-text-release-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
             ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
       - run: cargo build --locked --release --no-default-features
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -195,37 +198,57 @@ jobs:
       - run: python3 -B tests/fleet_body_check_io.py -v
       - run: python3 -B tests/integrator_claude_qualification_io.py -v
       - run: python3 -B tests/daimon_boot_qualification_io.py -v
-  text:
+  # The text qualification is split into parallel jobs. text-build compiles
+  # the release executable once; every journey job verifies and runs exactly
+  # those bytes. Lint, Rust tests and the harness worker contracts do not need
+  # the release executable and run beside the build. The text job below is the
+  # single aggregate result of all of them.
+  text-check:
     needs: scope
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    # Compilation, the integration suites and the parity soak smoke take
-    # 41-45 minutes on a hosted runner; keep headroom above that.
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
-      # Four Gateway journeys run at once on a four-CPU runner: scale the bounded
-      # boundary waits of tests/questions_io.py (they return as soon as the
-      # condition holds, so this only lengthens a real failure).
-      TELECODEX_TEST_WAIT_SCALE: "4"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
           toolchain: 1.95.0
           components: rustfmt, clippy
-      - name: Restore text Rust build cache
-        id: text-rust-cache
+      - name: Restore text check Rust build cache
+        id: rust-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('src/**/*.rs', 'build.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-text-check-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('src/**/*.rs', 'build.rs') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-text-check-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
             ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked --no-default-features
+      # Retain successful compilation even if a later step fails.
+      # Cached artifacts never skip the compile commands above.
+      - name: Save qualified text check Rust build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  text-workers:
+    needs: scope
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Qualify foreground harness worker contracts
         run: |
           node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
@@ -242,7 +265,28 @@ jobs:
           python3 -B tests/session_brief_io.py
           python3 -B adapters/claude/steer_intent_test.py
           python3 -B tests/resident_worker_io.py
-      - run: cargo test --locked --no-default-features
+  text-build:
+    needs: scope
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+      - name: Restore text release Rust build cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-text-release-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('src/**/*.rs', 'build.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-text-release-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
+            ${{ runner.os }}-${{ runner.arch }}-text-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}-
       - run: cargo build --locked --release --no-default-features
       - name: Qualify served standing identity parity with main
         run: python3 -B tests/standing_identity_parity_io.py target/release/telecodex
@@ -263,17 +307,42 @@ jobs:
             target/release/telecodex
             target/release/telecodex-source.txt
             target/release/telecodex.sha256
-      # Retain successful compilation even if a later process fixture fails.
-      # Cached artifacts never skip fmt, clippy, Rust tests or the build command.
-      - name: Save qualified text Rust build cache
-        if: steps.text-rust-cache.outputs.cache-hit != 'true'
+      # Retain successful compilation even if a later step fails.
+      # Cached artifacts never skip the compile commands above.
+      - name: Save qualified text release Rust build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ steps.text-rust-cache.outputs.cache-primary-key }}
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  text-io-native-returns:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
       - name: Qualify isolated native returns and goal-control journeys
         run: |
           python3 - <<'PYTHON'
@@ -295,8 +364,32 @@ jobs:
                   failed |= result.returncode != 0
           sys.exit(1 if failed else 0)
           PYTHON
-      # Native-question HTTP journeys also decode voice; provision after goals,
-      # before the first voice-capable compatibility group.
+  text-io-questions:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      # Native-question HTTP journeys also decode voice.
       - name: Select voice dependency cache
         id: voice-image
         run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
@@ -312,6 +405,7 @@ jobs:
       - name: Save voice dependency packages
         if: steps.voice-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
         with:
           path: ~/.cache/telecodex-ffmpeg-apt
           key: ${{ steps.voice-cache.outputs.cache-primary-key }}
@@ -334,10 +428,57 @@ jobs:
                   failed |= result.returncode != 0
           sys.exit(1 if failed else 0)
           PYTHON
+  text-io-conversation:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
       - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-context
       - run: python3 -B tests/live_context_voice_io.py target/release/telecodex --public-window
@@ -366,12 +507,66 @@ jobs:
       - run: python3 -B tests/native_voice_first_entry_io.py target/release/telecodex
       - run: python3 -B tests/session_workspace_http_io.py target/release/telecodex
       - run: python3 -B tests/integrator_stream_topic_io.py target/release/telecodex
+      - run: python3 -B tests/conversation_voice_http_io.py target/release/telecodex
+      - run: python3 -B tests/single_live_voice_http_io.py target/release/telecodex
+      - run: python3 -B tests/late_originals_io.py target/release/telecodex
+      - run: python3 -B tests/provider_quota_io.py target/release/telecodex
+  text-io-matrix:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
+      - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: AlterMundi/daimon-matrix
           ref: dac3bca9098d82ea7d7e00d128552c515e3e49eb
           path: .matrix-sdk
-      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python3 -B tests/matrix_publication_http_io.py target/release/telecodex
         env:
           PYTHONPATH: .matrix-sdk/src:.matrix-sdk
@@ -400,8 +595,57 @@ jobs:
       - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
       - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex
       - run: python3 -B tests/worker_release_selection_io.py
-      - run: python3 -B tests/conversation_voice_http_io.py target/release/telecodex
-      - run: python3 -B tests/single_live_voice_http_io.py target/release/telecodex
+  text-io-artifacts:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
+      - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python3 -B tests/artifacts_io.py target/release/telecodex
       - run: python3 -B tests/artifact_access_http.py
       - run: python3 -B tests/artifact_return_io.py target/release/telecodex
@@ -409,35 +653,64 @@ jobs:
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --external
       - run: python3 -B tests/original_delivery_io.py target/release/telecodex
+      - run: python3 -B tests/workspace_settle_io.py target/release/telecodex
+      - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
+      - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external
+  text-io-soak-lifecycle:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
+      - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - name: Smoke the bounded parity soak, its faults and the deploy canary (isolated, fixtures only)
         run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --report parity-soak-smoke.json
       - name: Run the deploy canary twice through a storeless Goose slot (isolated, fixtures only)
         run: timeout 300s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --faults= --canary-slot goose --report parity-soak-goose-canary.json
-      - run: python3 -B tests/late_originals_io.py target/release/telecodex
-      - run: python3 -B tests/provider_quota_io.py target/release/telecodex
-      - run: python3 -B tests/workspace_settle_io.py target/release/telecodex
-      - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
-      - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external
-      - name: Qualify isolated interaction journeys
-        run: |
-          python3 - <<'PYTHON'
-          import concurrent.futures, subprocess, sys
-          def qualify(suite):
-              result = subprocess.run([sys.executable, '-B', 'tests/'+suite, 'target/release/telecodex'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-              return suite, result
-          failed = False
-          # Each suite owns its temporary database, native/HTTP peers and ports.
-          # Bound the existing isolated fixture concurrency at four; retain every
-          # case, log and nonzero exit result.
-          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
-              for job in concurrent.futures.as_completed(jobs):
-                  suite, result = job.result()
-                  print(f'{suite}: exit {result.returncode}', flush=True)
-                  print(result.stdout, end='', flush=True)
-                  failed |= result.returncode != 0
-          sys.exit(1 if failed else 0)
-          PYTHON
       - name: Qualify independent lifecycle and presentation journeys
         run: |
           python3 - <<'PYTHON'
@@ -460,6 +733,94 @@ jobs:
                   failed |= result.returncode != 0
           sys.exit(1 if failed else 0)
           PYTHON
+  text-io-interaction:
+    needs: [scope, text-build]
+    if: needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Journeys run up to four Gateways at once on a four-CPU runner. Every
+      # bounded boundary wait of tests/questions_io.py scales by this factor;
+      # a wait returns as soon as its condition holds, so this only lengthens
+      # a real failure.
+      TELECODEX_TEST_WAIT_SCALE: "6"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Fetch the qualified receiving executable
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: telecodex-text-linux
+          path: target/release
+      # The artifact store drops the executable bit; check that these are the
+      # exact bytes text-build compiled from this commit before any journey.
+      - name: Verify the qualified receiving executable
+        run: |
+          chmod +x target/release/telecodex
+          (cd target/release && sha256sum --check --strict telecodex.sha256)
+          test "$(cat target/release/telecodex-source.txt)" = "$(git rev-parse HEAD)"
+      - name: Select voice dependency cache
+        id: voice-image
+        run: echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - name: Restore voice dependency packages
+        id: voice-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.voice-image.outputs.image }}-ffmpeg-apt-v1
+      - name: Ensure voice decoding prerequisite
+        timeout-minutes: 5
+        run: timeout 270s bash scripts/ci_media_tools.sh "$HOME/.cache/telecodex-ffmpeg-apt"
+      - name: Save voice dependency packages
+        if: steps.voice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        continue-on-error: true
+        with:
+          path: ~/.cache/telecodex-ffmpeg-apt
+          key: ${{ steps.voice-cache.outputs.cache-primary-key }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: dashboard/requirements.lock
+      - run: python3 -m pip install -r dashboard/requirements.lock
+      - run: python3 -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
+      - name: Qualify isolated interaction journeys
+        run: |
+          python3 - <<'PYTHON'
+          import concurrent.futures, subprocess, sys
+          def qualify(suite):
+              result = subprocess.run([sys.executable, '-B', 'tests/'+suite, 'target/release/telecodex'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              return suite, result
+          failed = False
+          # Each suite owns its temporary database, native/HTTP peers and ports.
+          # Bound the existing isolated fixture concurrency at four; retain every
+          # case, log and nonzero exit result.
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
+              for job in concurrent.futures.as_completed(jobs):
+                  suite, result = job.result()
+                  print(f'{suite}: exit {result.returncode}', flush=True)
+                  print(result.stdout, end='', flush=True)
+                  failed |= result.returncode != 0
+          sys.exit(1 if failed else 0)
+          PYTHON
+  text:
+    needs: [scope, text-check, text-workers, text-build, text-io-native-returns, text-io-questions, text-io-conversation, text-io-matrix, text-io-artifacts, text-io-soak-lifecycle, text-io-interaction]
+    if: always() && needs.scope.outputs.text == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every text qualification job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = {name: job['result'] for name, job in json.loads(os.environ['NEEDS']).items()}
+          for name, result in sorted(results.items()):
+              print(f'{name}: {result}')
+          sys.exit(0 if all(result == 'success' for result in results.values()) else 1)
+          PY
   audio:
     needs: scope
     if: needs.scope.outputs.audio == 'true'
