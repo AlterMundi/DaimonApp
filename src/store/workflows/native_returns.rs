@@ -894,6 +894,9 @@ impl Store {
             // A superseded return was retired before any native write; a later
             // known-unsent or uncertain callback must not revive it for retry.
             || (r.phase == "retired_unsent" && !phase.starts_with("accepted"))
+            // The owning path already proved this attempt never reached the
+            // native boundary; a later generic "unknown" cannot refute it.
+            || (r.phase == "retained_unsent" && phase == "uncertain")
         {
             return Ok(());
         }

@@ -3439,6 +3439,39 @@ mod tests {
         );
     }
     #[test]
+    fn a_later_generic_uncertain_keeps_the_known_unsent_receipt_of_the_same_attempt() {
+        let (_f, s, e, plan) = setup();
+        let v = declare(&s, &e, plan);
+        let workflow = v["id"].as_str().unwrap();
+        let first = advance(&s, &e, &v).unwrap();
+        let worker = accept(&s, &first);
+        answer(
+            &s,
+            &first,
+            worker,
+            "source",
+            vec![first.id.clone()],
+            "Ready",
+        );
+        let r = s.workflow_native_reserve(100, e.key).unwrap().remove(0);
+        let local = turn(&s, &e, "");
+        s.workflow_native_link(&r.id, local).unwrap();
+        s.workflow_native_submitting(&r.id).unwrap();
+        // The owning delivery path proved the attempt never reached the native
+        // boundary; the generic worker settlement then reports "uncertain".
+        s.workflow_native_outcome_attempt(&r.id, 1, "retained_unsent", None)
+            .unwrap();
+        s.workflow_native_outcome_attempt(&r.id, 1, "uncertain", None)
+            .unwrap();
+        make_return_due(&s, &e, workflow);
+        let retry = s
+            .workflow_native_recover_unsent(100, e.key)
+            .unwrap()
+            .remove(0);
+        assert_eq!(retry.id, r.id);
+        assert_eq!(retry.attempts, 2);
+    }
+    #[test]
     fn return_recovery_excludes_uncertain_rejected_accepted_and_changed_sources() {
         for outcome in ["uncertain", "rejected", "accepted", "changed"] {
             let (_f, s, e, plan) = setup();

@@ -757,6 +757,19 @@ fn unsubmitted_on(conn: &Connection, r: &WorkflowReturn) -> Result<bool> {
     };
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='heartbeat_execution:'||?1 AND json_extract(value,'$.source')=?2 AND json_extract(value,'$.physical') IS NULL AND json_extract(value,'$.terminal_status')='not_submitted')",params![local,r.id],|row|row.get::<_,bool>(0))?)
 }
+/// The local turn holds no native receipt: no native session was recorded on
+/// it, it is not running, and no general delivery of it reached the native
+/// session or is waiting for its outcome.
+fn never_exposed_on(conn: &Connection, local: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM turns WHERE id=?1
+             AND (native_thread_id IS NOT NULL OR execution_body IS NOT NULL OR status='running'))
+           AND NOT EXISTS(SELECT 1 FROM general_deliveries WHERE local_turn=?1
+             AND phase IN ('sending','delivered','uncertain'))",
+        [local],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
 fn pending(p: &Parent) -> bool {
     p.native_returns.iter().any(|r| {
         r.reported_revision.is_none()
@@ -892,10 +905,12 @@ pub(super) fn resume_on(
     };
     if bound(conn, &p)? {
         for r in &mut p.native_returns {
-            // Explicit owner resume may recover a refusal before native input.
-            // Keep the same source, attempts and reservation; a physical or
-            // uncertain execution is never eligible for this transition.
-            if r.phase == "rejected"
+            // Explicit owner resume may recover a refusal before native input,
+            // or a return only labeled uncertain although its own execution
+            // proves it never reached the native boundary. Keep the same
+            // source, attempts and reservation; a physical or uncertain
+            // execution is never eligible for this transition.
+            if matches!(r.phase.as_str(), "rejected" | "uncertain")
                 && r.reported_revision.is_none()
                 && r.native_turn.is_none()
                 && r.collection_local.is_none()
@@ -907,7 +922,8 @@ pub(super) fn resume_on(
                             && e["phase"] == "terminal"
                             && e["physical"].is_null()
                             && e["terminal_status"] == "not_submitted"
-                    }) {
+                    }) && (r.phase == "rejected" || never_exposed_on(conn, local)?)
+                    {
                         r.phase = "retained_unsent".into();
                     }
                 }
@@ -2123,6 +2139,99 @@ mod inbox_tests {
             drop(conn);
             let recovered = store.heartbeat_returns_recover_unsent(100, entry).unwrap();
             assert_eq!(recovered.len(), usize::from(invalid.is_none()));
+            if let Some(recovered) = recovered.first() {
+                assert_eq!(recovered.id, dispatch.id);
+                assert_eq!(recovered.attempts, 2);
+            }
+        }
+    }
+    #[test]
+    fn owner_resume_settles_an_uncertain_label_only_with_no_native_receipt() {
+        for invalid in [
+            None,
+            Some("physical"),
+            Some("native_thread"),
+            Some("running"),
+            Some("sending"),
+            Some("unknown"),
+        ] {
+            let (_file, store, entry, source) = setup();
+            let check = store.heartbeat_begin_check(100, entry).unwrap().unwrap();
+            let selected = selection(&store, entry, &source);
+            let dispatch = store
+                .heartbeat_finish_check(
+                    &check,
+                    Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+                )
+                .unwrap()
+                .unwrap();
+            let session = store.get_session(entry).unwrap().unwrap().id;
+            {
+                let conn = store.conn.lock().unwrap();
+                let local: i64 = conn
+                    .query_row(
+                        "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id)
+                         VALUES (?1,100,'heartbeat',?2,'2026-12-10',?3) RETURNING id",
+                        params![
+                            session,
+                            if invalid == Some("running") { "running" } else { "failed" },
+                            (invalid == Some("native_thread")).then_some("native-session"),
+                        ],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO general_deliveries(id,input_id,human_id,session_id,generation,kind,source,
+                       attempt,harness,body,phase,local_turn,instance_id,created_at,updated_at)
+                     VALUES ('delivery','input',100,?1,'g','heartbeat_attention',?2,1,'claude','packet',?3,?4,
+                       'instance','2026-12-10','2026-12-10')",
+                    params![
+                        session,
+                        dispatch.id,
+                        if invalid == Some("sending") { "sending" } else { "retained_unsent" },
+                        local
+                    ],
+                )
+                .unwrap();
+                let mut parent = load(&conn, 100, session).unwrap().unwrap();
+                parent.native_returns[0].phase = "uncertain".into();
+                parent.native_returns[0].local = Some(local);
+                let mut proof = json!({"phase":"terminal","physical":null,
+                    "source":dispatch.id,"native":parent.native,"terminal_status":"not_submitted"});
+                match invalid {
+                    Some("physical") => proof["physical"] = json!("accepted-turn"),
+                    Some("unknown") => proof["terminal_status"] = json!("unknown"),
+                    _ => {}
+                }
+                save(&conn, &parent).unwrap();
+                super::super::executions::save(&conn, local, &proof).unwrap();
+            }
+            let paused = store.heartbeat_control(100, entry, H::Pause).unwrap();
+            let generation = paused["generation"].as_u64().unwrap();
+            store
+                .heartbeat_control(100, entry, H::Resume { generation })
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            let parent = load(&conn, 100, session).unwrap().unwrap();
+            let returned = &parent.native_returns[0];
+            assert_eq!(
+                returned.phase,
+                if invalid.is_none() {
+                    "retained_unsent"
+                } else {
+                    "uncertain"
+                },
+                "{invalid:?}"
+            );
+            assert_eq!(returned.attempts, 1);
+            assert!(returned.reported_revision.is_none());
+            drop(conn);
+            let recovered = store.heartbeat_returns_recover_unsent(100, entry).unwrap();
+            assert_eq!(
+                recovered.len(),
+                usize::from(invalid.is_none()),
+                "{invalid:?}"
+            );
             if let Some(recovered) = recovered.first() {
                 assert_eq!(recovered.id, dispatch.id);
                 assert_eq!(recovered.attempts, 2);
