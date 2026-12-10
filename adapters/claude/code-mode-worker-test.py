@@ -2498,6 +2498,76 @@ class GoalContinuationReply(unittest.TestCase):
             self.assertFalse(any(self.module.goal_continues_after_reply(state, row, answer) for row in rows))
 
 
+class CompleteRepliesInsideATurn(unittest.TestCase):
+    """Refactor, 2026-12-09: a /goal turn stayed open 18:08-19:55 UTC. Its
+    complete replies (19:15, 19:27, 19:45 and "Eko is ready" at 19:55) were
+    only drafts; the turn published its last reply alone."""
+
+    def setUp(self):
+        self.module = load_console()
+        self.native = str(uuid4())
+
+    def reply(self, text, stop="end_turn", **extra):
+        return dict({"type": "assistant", "uuid": str(uuid4()), "sessionId": self.native,
+                     "message": {"stop_reason": stop, "content": [{"type": "text", "text": text}]}}, **extra)
+
+    def test_a_reply_that_later_text_follows_is_handed_over_and_the_last_is_kept(self):
+        replies = self.module.CompleteReplies()
+        ready, narration, last = self.reply("Eko is ready"), self.reply("Checking", "tool_use"), self.reply("Done")
+        tool = {"type": "assistant", "uuid": str(uuid4()), "sessionId": self.native,
+                "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "t"}]}}
+        seen = [replies.observe(row, self.native) for row in (ready, tool, narration, last)]
+        self.assertEqual(seen, [None, None, (ready["uuid"], "Eko is ready"), None])
+        # The last complete reply is the turn's answer: nothing hands it over.
+        self.assertEqual(replies.candidate, (last["uuid"], "Done"))
+
+    def test_side_threads_refusals_and_synthetic_rows_are_never_handed_over(self):
+        replies = self.module.CompleteReplies()
+        answer = self.reply("Answer")
+        replies.observe(answer, self.native)
+        for row in (self.reply("side", isSidechain=True),
+                    self.reply("You've hit your limit", error="rate_limit",
+                               message={"model": "<synthetic>", "stop_reason": "end_turn",
+                                        "content": [{"type": "text", "text": "You've hit your limit"}]})):
+            self.assertIsNone(replies.observe(row, self.native))
+        synthetic = self.reply("API Error", message={"model": "<synthetic>", "stop_reason": "end_turn",
+                                                     "content": [{"type": "text", "text": "API Error"}]})
+        # A synthetic error supersedes the reply but is not a reply of its own.
+        self.assertEqual(replies.observe(synthetic, self.native), (answer["uuid"], "Answer"))
+        self.assertIsNone(replies.candidate)
+
+    def test_handed_over_replies_are_recorded_bounded_and_published_corrections_are_passed(self):
+        with TemporaryDirectory() as root:
+            state = Path(root)
+            first, correction = str(uuid4()), str(uuid4())
+            self.module.record_interim_reply(state, (first, "Eko is ready"))
+            self.module.record_interim_reply(state, (correction, f"[Gateway reply {correction}]\nSí."),
+                                             {correction})
+            self.assertEqual(self.module.interim_replies(state), {first: True, correction: False})
+            for _ in range(2 * self.module.INTERIM_REPLIES_KEPT):
+                self.module.record_interim_reply(state, (str(uuid4()), "x"))
+            lines = (state / self.module.INTERIM_REPLIES).read_text().splitlines()
+            self.assertLessEqual(len(lines), 2 * self.module.INTERIM_REPLIES_KEPT)
+            self.assertNotIn(first, self.module.interim_replies(state))
+
+    def test_a_reply_the_forwarder_publishes_is_not_also_a_recovered_answer(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "native.jsonl"
+            original, first, answer, summary, terminal = [str(uuid4()) for _ in range(5)]
+            rows = [
+                dict(type="user", uuid=first, message={"content": f"[Gateway original {original}]\nWork."}),
+                dict(type="assistant", uuid=answer, parentUuid=first,
+                     message={"content": "Native reply", "stop_reason": "end_turn"}),
+                dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer,
+                     preventedContinuation=False),
+                dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary),
+            ]
+            path.write_text("".join(json.dumps(dict(sessionId=self.native, **row)) + "\n" for row in rows))
+            self.assertEqual(self.module.retained_terminal_receipt(path, self.native, original)["answerId"], answer)
+            with self.assertRaisesRegex(ValueError, "published as its own message"):
+                self.module.retained_terminal_receipt(path, self.native, original, published={answer})
+
+
 class ConsolePoolFailover(unittest.TestCase):
     """A limited pinned slot moves a resumed console session with failover on."""
 
