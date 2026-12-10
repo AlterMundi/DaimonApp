@@ -108,6 +108,21 @@ Gateway deduplicates by source, so a retry after a lost acknowledgement
 publishes once. A reply longer than one console output goes whole, as ordered
 parts with stable derived sources, instead of being cut at 4000 characters.
 
+**Complete replies inside a long Gateway turn.** A turn publishes only its
+last reply. Every other complete reply (end_turn, main thread) that the session
+writes while the turn is open, for example during native `/goal`
+continuations or after a background notification, is its own message: once
+later text supersedes it, the worker lists it in the console's
+`interim-replies` and the forwarder posts it through the same
+`topics console-output` path, with the native message uuid as source, while
+the turn keeps running. The forwarder's cursor waits at a reply the worker has
+not settled; after the turn closes, an unlisted reply before `forward-from`
+was the turn's answer and is skipped. A correction reply the worker already
+published as `steer_reply` is listed as settled and not posted again, and a
+listed reply is never also recovered as a turn's answer from its terminal
+receipt. Each complete reply therefore reaches the topic once, as the
+session's own output.
+
 **Publication.** A reply part that Telegram definitely refused with 429
 `retry_after` was not sent. Gateway returns the reply to `reserved` and
 projects it again after the advertised wait. A lost response after a possible
@@ -237,5 +252,6 @@ on the local socket, before any automatic path delivers it:
   - `interaction::delivery_failure`: cause classes, certainty and the human
     notice text;
 - `adapters/claude/console-forwarder-test.py`: refused post, lost
-  acknowledgement, pending reply across a turn and a restart, multipart reply.
+  acknowledgement, pending reply across a turn and a restart, multipart reply,
+  complete replies inside a long turn published once each.
   - `terminated_writer_proof_requires_its_own_frames_and_acceptance`.

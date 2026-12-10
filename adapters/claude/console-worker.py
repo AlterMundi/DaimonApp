@@ -1172,8 +1172,12 @@ def quota_continuation_packet(packet, transcript):
     return f"{packet}\n\n[Gateway resume context]\n{context}"
 
 
-def retained_terminal_receipt(path, native, input_id, *, correction=False):
-    """Read a finished original from the pinned console's native transcript."""
+def retained_terminal_receipt(path, native, input_id, *, correction=False, published=()):
+    """Read a finished original from the pinned console's native transcript.
+
+    `published` holds the replies the console forwarder publishes as their
+    own messages; such a reply is never also recovered as a turn's answer.
+    """
     marker = f"[Gateway original {input_id}]"
     root = answer = summary = terminal = met = snapshot = None
     parents = {}
@@ -1224,6 +1228,8 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False):
                 raise ValueError("Native answer is not descended from this correction")
         else:
             raise ValueError("Native answer is not descended from this correction")
+    if answer["uuid"] in published:
+        raise ValueError("Native answer was published as its own message")
     text = text_of(answer).strip()
     if len(text.encode()) > 65000:
         raise ValueError("Native answer exceeds the retained result bound")
@@ -1836,6 +1842,78 @@ def steer_reply_instructions(sid, goal):
         "an answer in assistant text rather than in a tool call or private reasoning. "
         f"After the reply, {resume} unless the human asked you to stop or change it."
     )
+
+
+INTERIM_REPLIES = "interim-replies"
+INTERIM_REPLIES_KEPT = 256
+
+
+class CompleteReplies:
+    """Complete main-thread replies of one Gateway turn that are not its answer.
+
+    The turn publishes only its last reply. A complete reply (end_turn, with
+    text) that any later main-thread text follows can no longer be that answer:
+    a goal continuation, a background notification or a queued prompt kept the
+    console working after it. `observe` returns such a superseded reply as
+    (uuid, text) so the forwarder publishes it as its own message.
+    """
+
+    def __init__(self):
+        self.candidate = None
+
+    def observe(self, row, native):
+        if (row.get("type") != "assistant" or row.get("isSidechain")
+                or subscription_limit(row, native) is not None):
+            return None
+        text = text_of(row).strip()
+        if not text:
+            return None
+        superseded, message = self.candidate, row.get("message") or {}
+        complete = (row.get("sessionId") == native and message.get("stop_reason") == "end_turn"
+                    and message.get("model") != "<synthetic>" and not row.get("error")
+                    and cmw.canonical_uuid(row.get("uuid")))
+        self.candidate = (row["uuid"], text) if complete else None
+        return superseded
+
+
+def record_interim_reply(state, reply, published_steers=()):
+    """Hand a complete reply that is not the turn's answer to the forwarder.
+
+    `publish` is false for a correction reply the worker already published
+    (steer_reply): the forwarder then passes it without posting it again.
+    """
+    source, text = reply
+    publish = not any(text.startswith(f"[Gateway reply {sid}]") for sid in published_steers)
+    path = Path(state) / INTERIM_REPLIES
+    line = json.dumps({"source": source, "publish": publish}) + "\n"
+    try:
+        kept = path.read_text().splitlines(keepends=True)
+    except FileNotFoundError:
+        kept = []
+    if len(kept) >= 2 * INTERIM_REPLIES_KEPT:
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text("".join(kept[-INTERIM_REPLIES_KEPT:]) + line)
+        os.replace(temporary, path)
+    else:
+        with path.open("a") as stream:
+            stream.write(line)
+
+
+def interim_replies(state):
+    """source -> publish, for the replies recorded by record_interim_reply."""
+    found = {}
+    try:
+        lines = (Path(state) / INTERIM_REPLIES).read_text().splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("source"), str):
+            found[item["source"]] = item.get("publish") is True
+    return found
 
 
 def goal_reply_body(text, correction):
@@ -2773,8 +2851,15 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     correction_reply = GoalCorrectionReply()
     answered_steers = []
     turn_rows = []
+    replies = CompleteReplies()
+    final_answer_id = None
 
     def outcome(value):
+        if replies.candidate and value["phase"] == "completed" and replies.candidate[0] != final_answer_id:
+            # A turn answered with something else (a local command's output):
+            # its last complete reply is not the answer either. Other outcomes
+            # keep it for Gateway's terminal-receipt recovery.
+            record_interim_reply(console.state, replies.candidate, published_steers)
         if submitted_control is not None:
             cmw.send(coordinates, "goal_control_result", operationId=submitted_control[0],
                      phase="uncertain")
@@ -3145,6 +3230,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
             for row in journal.poll():
                 if decider is not None:
                     decider.observe(row, native)
+                superseded = replies.observe(row, native)
+                if superseded:
+                    record_interim_reply(console.state, superseded, published_steers)
                 if (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
                         and row.get("sessionId") == native and not row.get("isSidechain")):
                     boundary_at = time.monotonic()
@@ -3222,7 +3310,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             answered_steers = [sid for sid in submitted_steers
                                                if sid in accepted_steers and sid not in published_steers]
                         # Interim assistant text is not streamed as a draft: the final
-                        # answer replaces it, so readers saw text vanish mid-read.
+                        # answer replaces it, so readers saw text vanish mid-read. A
+                        # complete reply this text supersedes was handed to the
+                        # forwarder above (CompleteReplies) and is published whole.
                     stop_seen_at = None
                     final_answer_id = None
                     message = row.get("message") or {}
@@ -3403,8 +3493,11 @@ if __name__ == "__main__":
                 raise ValueError("Terminal receipt does not match the selected console")
             cfg = selected_config(profile, request["sessionId"])
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
+            published = {source for source, publish in interim_replies(STATE_ROOT / str(profile["topicId"])).items()
+                         if publish}
             print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
-                                                       correction=sys.argv[1] == "--correction-receipt")))
+                                                       correction=sys.argv[1] == "--correction-receipt",
+                                                       published=published)))
         elif sys.argv[1] == "--unanswered-receipt":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)

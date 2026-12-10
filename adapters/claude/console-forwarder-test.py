@@ -118,14 +118,71 @@ class Forwarder(unittest.TestCase):
         # The first part was not posted again after the refusal of the second.
         self.assertEqual(gateway.calls.count(long["uuid"]), 1)
 
+    def close_turn(self):
+        # The worker writes forward-from before it removes turn-active.
+        (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))
+        (self.state / "turn-active").unlink()
+
+    def interim(self, row, publish=True):
+        with (self.state / forwarder.INTERIM_REPLIES).open("a") as stream:
+            stream.write(json.dumps({"source": row["uuid"], "publish": publish}) + "\n")
+
     def test_replies_collected_by_a_gateway_turn_and_side_threads_are_not_forwarded(self):
         (self.state / "turn-active").write_text("")
         self.append(reply("collected"), reply("side", isSidechain=True))
         gateway = Gateway()
         self.assertTrue(self.step(gateway))
-        (self.state / "turn-active").unlink()
+        self.close_turn()
         self.assertTrue(self.step(gateway))
         self.assertEqual(gateway.published, {})
+
+    def test_complete_replies_inside_a_long_turn_are_published_once_each(self):
+        # Refactor, 2026-12-09: "Eko is ready" (19:55) was replaced by the
+        # turn's last reply and never reached the human.
+        (self.state / "turn-active").write_text("")
+        started, ready, answer = reply("started"), reply("Eko is ready"), reply("answer")
+        self.append(started, ready)
+        gateway = Gateway()
+        # Not yet settled by the worker: the cursor waits at the reply.
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(gateway.published, {})
+        self.assertEqual(self.saved()["offset"], 0)
+        self.interim(started)
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(gateway.published, {started["uuid"]: "started"})
+        self.append(answer)
+        self.interim(ready)
+        self.assertTrue(self.step(gateway))
+        self.close_turn()
+        self.assertTrue(self.step(gateway))
+        self.assertTrue(self.step(gateway))
+        # The turn publishes its own answer; each other reply goes once.
+        self.assertEqual(gateway.published, {started["uuid"]: "started", ready["uuid"]: "Eko is ready"})
+        self.assertEqual(gateway.calls, [started["uuid"], ready["uuid"]])
+
+    def test_a_reply_listed_after_its_turn_closed_and_a_published_correction(self):
+        (self.state / "turn-active").write_text("")
+        first, correction, answer = reply("first"), reply("[Gateway reply x]\nSí."), reply("answer")
+        self.append(first, correction, answer)
+        self.interim(first)
+        self.interim(correction, publish=False)
+        self.close_turn()
+        later = reply("goal continuation after the turn")
+        self.append(later)
+        gateway = Gateway()
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(list(gateway.published.values()), ["first", "goal continuation after the turn"])
+
+    def test_a_refused_interim_reply_is_retried_while_the_turn_runs(self):
+        (self.state / "turn-active").write_text("")
+        ready = reply("Eko is ready")
+        self.append(ready, reply("answer"))
+        self.interim(ready)
+        gateway = Gateway(["refused"])
+        self.assertFalse(self.step(gateway))
+        self.assertEqual(self.saved()["pending"], ready["uuid"])
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(gateway.published, {ready["uuid"]: "Eko is ready"})
 
     def test_an_old_cursor_file_is_read_and_upgraded(self):
         self.append(reply("old"))

@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Forward a persistent console's replies made outside Gateway turns.
+"""Forward a persistent console's complete replies that no Gateway turn answers.
 
-Runs beside the console (same systemd unit). While a Gateway turn is active
-(`turn-active` exists) the worker owns delivery; otherwise each finished
-assistant reply (end_turn, main thread) is posted to the topic through
-Gateway's owner control, with the message uuid as dedup source.
+Runs beside the console (same systemd unit). Outside a Gateway turn each
+finished assistant reply (end_turn, main thread) is posted to the topic through
+Gateway's owner control, with the message uuid as dedup source. While a turn is
+active (`turn-active` exists) the worker owns only the turn's answer: every
+complete reply that later text superseded (a native goal continuation, a
+background notification or a queued prompt kept working after it) is listed by
+the worker in `interim-replies` and posted here as its own message. The
+cursor waits at a reply the worker has not settled yet; once the turn closed,
+an unlisted reply before `forward-from` was the turn's answer and is skipped.
 
 Delivery accounting: the cursor advances past a reply only after Gateway
 accepted every part of it. A refused or unreachable post keeps the reply
@@ -306,13 +311,38 @@ def handle_loop_stop(state, reply, chat, thread, gateway, config, stopper=None, 
     return phase
 
 
+INTERIM_REPLIES = "interim-replies"
+
+
+def interim_replies(state):
+    """source -> publish: the worker's verdict on complete replies inside a turn."""
+    found = {}
+    try:
+        lines = (state / INTERIM_REPLIES).read_text().splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue  # A line the worker is still writing is read next pass.
+        if isinstance(item, dict) and isinstance(item.get("source"), str):
+            found[item["source"]] = item.get("publish") is True
+    return found
+
+
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
     """One pass over new transcript rows. Returns True when nothing is left pending."""
     cursor_file = state / "forwarder-cursor"
+    # Read the turn marker first: the worker writes its interim replies and
+    # forward-from before it removes turn-active, so a closed turn's floor and
+    # verdicts are complete when this pass sees no turn.
+    active = (state / "turn-active").exists()
     try:
         floor = int((state / "forward-from").read_text())
     except (FileNotFoundError, ValueError):
         floor = 0
+    interim = interim_replies(state)
     size = path.stat().st_size
     # The cursor reads every row once for refusals; the forward floor only
     # skips delivery of replies a Gateway turn already collected.
@@ -338,19 +368,30 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
         position += len(line)
     record_limits(pool_file, path, fresh)
     cursor["scanned"] = max(cursor["scanned"], cursor["offset"] + end)
-    active = (state / "turn-active").exists()
     position = cursor["offset"]
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
         if typed_prompt(row):
             cursor["prompt"] = True
-        text = reply_text(row) if start >= floor else None
+        text = reply_text(row)
+        if text is not None and cursor["pending"] != row["uuid"]:
+            verdict = interim.get(row["uuid"])
+            if verdict is False:
+                text = None  # The worker already published it (a correction reply).
+            elif verdict is None and active:
+                # Possibly this turn's answer: wait until the worker supersedes
+                # it or the turn closes.
+                cursor.update(offset=start, pending=None, done=0)
+                save_state(cursor_file, cursor)
+                return True
+            elif verdict is None and start < floor:
+                text = None  # A closed turn's answer, delivered by the turn.
         notice = False
         if text is None and start >= floor and not active:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
             notice = text is not None
-        if text and (not active or cursor["pending"] == row["uuid"]):
+        if text:
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
