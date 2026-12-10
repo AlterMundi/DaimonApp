@@ -80,6 +80,10 @@ Gateway hook ended it, whatever goal feedback or notice rows Claude writes
 around it. Outside a Gateway turn the console forwarder posts "Goal
 continuation held." to the topic, so a held goal is visible.
 
+A paired human's attachment original steers a running Claude turn like text
+(docs/conversation-files.md), so once steered it counts as steering and never
+refuses a tool.
+
 Steering is unchanged. The guard covers what steering cannot: turns that did
 not negotiate steering, native work that continues after its Gateway turn
 closed, and single tool calls that wait for minutes.

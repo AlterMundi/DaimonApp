@@ -4302,6 +4302,8 @@ fn format_stale_history_page(
 }
 
 #[cfg(test)]
+mod attachment_steer_tests;
+#[cfg(test)]
 mod general_fixtures_tests;
 #[cfg(test)]
 mod general_media_tests;

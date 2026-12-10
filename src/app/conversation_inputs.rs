@@ -1246,6 +1246,16 @@ fn general_plain_text(app: &App, input: &ConversationInput) -> bool {
         && input.voice.is_none()
 }
 
+/// A paired human's original of a Claude-served general that may steer its
+/// running turn: plain text, or text with attached files. Visual and voice
+/// originals keep their own turn.
+fn general_steerable(app: &App, input: &ConversationInput) -> bool {
+    super::general::claude(&app.shared, input.entry).is_some()
+        && input.paired_actor
+        && input.visual.is_none()
+        && input.voice.is_none()
+}
+
 /// A typed stop order or `/interrupt` in a Claude-served general while one of
 /// its turns runs is the same scoped interruption as in Telegram: the worker's
 /// native interrupt when it negotiated one, confirmed only when the harness
@@ -1283,9 +1293,25 @@ pub(super) fn steer_proven_unsent(error: &CodexSteerError) -> bool {
 /// the native session stays unconfirmed and is never resent.
 fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
     // A command keeps its own turn.
-    if !general_plain_text(app, input) || input.text.trim_start().starts_with('/') {
+    if !general_steerable(app, input) || input.text.trim_start().starts_with('/') {
         return Ok(false);
     }
+    // Attached files reach the running turn as references to the retained
+    // originals, as a fresh turn receives them; files that no longer verify,
+    // or a steer over the native byte limit, keep the original's own turn.
+    let text = if input.files.is_empty() {
+        input.text.clone()
+    } else {
+        let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)
+        else {
+            tracing::warn!(input = %input.id, "Retained files did not verify; the original keeps its own turn");
+            return Ok(false);
+        };
+        if input.text.len() + references.len() + 1024 > 16 * 1024 {
+            return Ok(false);
+        }
+        format!("{}{references}", input.text)
+    };
     let Some(active) = app
         .shared
         .general_steer
@@ -1316,7 +1342,7 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
             super::foreground::GENERAL_HUMAN_STEER,
             input.id
         )),
-        text: input.text.clone(),
+        text,
         goal: None,
         response: send,
     };
@@ -1449,7 +1475,8 @@ pub(super) async fn submit_general_telegram_original(
         files,
         voice,
     )?;
-    if fresh {
+    // An attachment joins a running turn that offered steering, as text does.
+    if fresh && !steer_general(app, &input)? {
         admit_portable(app, &input).await?;
     }
     response(

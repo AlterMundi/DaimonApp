@@ -951,3 +951,73 @@ async fn claude_general_admission_clears_a_requeued_steer_hold() {
     std::fs::write(log.with_extension("jsonl.release"), "").unwrap();
     general_reply(&app, &first).await;
 }
+
+/// A paired human's Telegram photo sent while the Claude general's turn runs
+/// enters that turn as a steer, as text does: the caption and a reference to
+/// the retained original, no fresh turn, both answered by the running turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_takes_a_telegram_photo_into_its_running_turn() {
+    let (app, root, log, binding, entry) = claude_general_steer_fixture("steer").await;
+    let first = submit_general_text(&app, &binding, "Hold: review the dashboard").await;
+    let local = wait_for_general_steer(&app, &log).await;
+    let download = root.path().join("chart.png");
+    std::fs::write(&download, b"synthetic chart bytes").unwrap();
+    let files = crate::files::retain_downloads(
+        &app.shared.config.db_path,
+        &[crate::models::LocalAttachment {
+            path: download,
+            file_name: "chart.png".into(),
+            mime_type: Some("image/png".into()),
+            kind: crate::models::AttachmentKind::Image,
+            transcript: None,
+        }],
+    )
+    .unwrap();
+    let update: crate::telegram::Update = serde_json::from_value(serde_json::json!({
+        "update_id":7501,"direct_human_attachment":true,"message":{"message_id":7501,
+        "message_thread_id":entry.thread_id,
+        "from":{"id":100,"is_bot":false,"first_name":"Fixture"},
+        "chat":{"id":entry.chat_id,"type":"private"},"caption":"See this chart",
+        "photo":[{"file_id":"chart","file_unique_id":"chart","width":2,"height":2}]}}))
+    .unwrap();
+    assert!(app.shared.store.admit_update(&update).unwrap());
+    let submitted = conversation_inputs::submit_general_telegram_original(
+        &app,
+        100,
+        7501,
+        "See this chart",
+        files,
+        None,
+    )
+    .await
+    .unwrap();
+    let photo = submitted["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        general_reply(&app, &first).await["claude_reply"]["text"],
+        "Answered both"
+    );
+    assert_eq!(
+        general_reply(&app, &photo).await["claude_reply"]["text"],
+        "Answered both"
+    );
+    let frames = worker_frames(&log);
+    assert_eq!(frames.len(), 2, "{frames:#?}");
+    assert_eq!(frames[1]["type"], "steer");
+    assert_eq!(frames[1]["id"], photo.as_str());
+    let text = frames[1]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("See this chart\n[Retained original file attachments]\n"),
+        "{text}"
+    );
+    let references: serde_json::Value = serde_json::from_str(text.lines().nth(2).unwrap()).unwrap();
+    let path = references[0]["local_path"].as_str().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"synthetic chart bytes");
+    let input = app
+        .shared
+        .store
+        .conversation_input_read(100, entry, &photo)
+        .unwrap();
+    assert_eq!(input.phase, "claude_replied");
+    assert_eq!(input.local_turn, Some(local));
+}

@@ -54,3 +54,25 @@ retained originals through its normal tools. Telegram albums are processed as
 their individual messages. The existing forward restriction applies to files
 as well as text. A caption is ordinary turn content, including when it begins
 with a slash.
+
+## Attachments during a running Claude turn
+
+Nicolás decided (2026-12-10) that the running turn receives attachments. A
+paired human's own file, photo or document original that arrives while a
+Claude turn of its topic or of the Claude-served general is running reaches
+that turn as a steer, exactly as text does. Gateway retains the bytes first, in
+the same bounded owner-private store, and the steer carries the caption
+followed by the `[Retained original file attachments]` block: each file's
+retained path, name, declared type, size and SHA-256, never its contents. The
+same admission, once-only and attribution rules as a text steer apply: the
+steer is journaled `steering` and then `accepted`, a definite rejection
+returns it to the queue for the next turn, and an unconfirmed one is retained
+without replay. The accepted reaction is set when the turn takes it, and the
+human-waiting guard counts it as steering, not queued.
+
+The original keeps its own fresh turn as before when it is forwarded, a voice
+note (transcription), a visual capture, a Tribu source, a `/goal` command, a
+reply quote the turn must preserve, a caption that starts with `/` in the
+general, when its retained files no longer verify, or when the steer would
+exceed the native 16 KiB input bound. Size limits and download handling are
+unchanged.

@@ -2118,6 +2118,17 @@ pub(super) fn handoff_wait_reason(shared: &AppShared, i: &Instruction) -> Option
     })
 }
 
+/// The local turn currently offering steering in a topic, if any.
+#[cfg(test)]
+pub(super) fn active_turn(shared: &AppShared, key: SessionKey) -> Option<i64> {
+    shared
+        .routing_runs
+        .lock()
+        .expect("routing mutex poisoned")
+        .get(&key)
+        .and_then(|run| run.active.as_ref().map(|active| active.turn_id))
+}
+
 /// The active same-harness turn this input would steer into, if any. Steering
 /// joins an existing turn; anything else starts or waits for a new turn.
 fn steer_target<'a>(run: Option<&'a Run>, i: &Instruction) -> Option<&'a ActiveTurnSteerHandle> {
@@ -2532,6 +2543,47 @@ fn a_late_packet_joins_a_running_claude_turn_instead_of_queueing() {
     assert!(!claude_steerable_attributed("local-quota-recovery"));
 }
 
+/// The file references a paired human's direct attachment original carries
+/// into a running Claude turn: the retained originals' paths and metadata, as
+/// a fresh turn receives them. None keeps the original on its own fresh turn:
+/// no files, a visual or voice original, a goal command, a quote the turn
+/// must preserve, files that no longer verify, or a steer over the native
+/// byte limit. File contents are never read into the text or logged.
+fn claude_steer_file_references(
+    shared: &AppShared,
+    i: &Instruction,
+    source: &SourceInput,
+) -> Result<Option<String>> {
+    let files = shared.store.interaction_files(&i.id, i.human_id)?;
+    if files.is_empty()
+        || source.tribu_source.is_some()
+        || source.transcription.is_some()
+        || native_claude_goal(&i.text)
+        || shared
+            .store
+            .interaction_visual(&i.id, i.human_id)?
+            .is_some()
+        || shared
+            .store
+            .routed_claude_preserves_quote(source, i.target)?
+        || !shared
+            .store
+            .interaction_paired_original(&i.id, i.human_id)?
+    {
+        return Ok(None);
+    }
+    let rendered = if source.telegram_album_members.is_empty() {
+        crate::files::rendered(&shared.config.db_path, &files)
+    } else {
+        crate::files::rendered_telegram_album(&shared.config.db_path, &files)
+    };
+    let Ok(references) = rendered else {
+        tracing::warn!(instruction = %i.id, "Retained files did not verify; the original keeps its own turn");
+        return Ok(None);
+    };
+    Ok((i.text.len() + references.len() + 1024 <= 16 * 1024).then_some(references))
+}
+
 fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> {
     if !dispatch_allowed(&app.shared, &i)? {
         return Ok(());
@@ -2586,9 +2638,18 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
             .shared
             .store
             .interaction_paired_original(&i.id, i.human_id)?;
+    // A paired human's own attachment original joins a running Claude turn
+    // as text does: its retained files reach the turn as file references.
+    // A direct Telegram original carries them after its text; any other
+    // paired original's packet already renders its retained files.
+    let steered_files = if claude && !attributed && !forwarded && !live_claude_goal_clear {
+        claude_steer_file_references(&app.shared, &i, &source)?
+    } else {
+        None
+    };
     let needs_fresh_worker_turn = portable_steer
         && (source.tribu_source.is_some()
-            || !source.telegram_files.is_empty()
+            || (!source.telegram_files.is_empty() && steered_files.is_none())
             || (native_claude_goal(&i.text) && !live_claude_goal_clear)
             || app
                 .shared
@@ -2603,11 +2664,12 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .store
                 .interaction_visual(&i.id, i.human_id)?
                 .is_some()
-            || !app
-                .shared
-                .store
-                .interaction_files(&i.id, i.human_id)?
-                .is_empty());
+            || (steered_files.is_none()
+                && !app
+                    .shared
+                    .store
+                    .interaction_files(&i.id, i.human_id)?
+                    .is_empty()));
     // Inputs that need separate context preparation use the existing run queue.
     // A released hold owns a separate turn and result, even if its destination
     // is still closing the turn that satisfied the start condition.
@@ -2656,12 +2718,16 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         && source.update_id.is_some()
         && !relayed(&i)
     {
-        crate::client_surface::prefixed(
+        let text = crate::client_surface::prefixed(
             app.shared
                 .store
                 .interaction_client_surface(&i.id, i.human_id)?,
             &i.text,
-        )
+        );
+        match &steered_files {
+            Some(references) => format!("{text}{references}"),
+            None => text,
+        }
     } else {
         match super::nexus::input_prompt(
             &app.shared,
