@@ -128,7 +128,7 @@ text formats.
    conversation (F9); J6 settles a heartbeat return `retained_unsent`, then
    lets a generic settlement and an owner resume run (F10); J9 stalls the
    Matrix host's body-status call during turn starts (F11); J4 sends a late
-   packet of web-only originals (F14). A journey that passes at baseline
+   packet of web-only originals (F14(b)). A journey that passes at baseline
    without exercising its class proves nothing about it.
 6. **Unconditional.** The gate runs every journey on every pull request to
    the core, an adapter or a module, not only when CI's path filter selects
@@ -163,7 +163,7 @@ wired into production.
 | Step | Gate |
 |---|---|
 | **M0** | Baseline: J1-J15 run against the old engine at the M0 commit, and the result of each is recorded (*passes* or *known failure, class*). This is the parity reference, so nothing can fail here. |
-| **M1** | Every journey is ported to engine-neutral assertions (rule 3) and still passes on the old engine. At the end of every journey run, `gateway continuity export` of its state verifies clean against the same engine (a round trip). The journeys' stores become the first export/verify fixtures. |
+| **M1** | J1-J4 and J7 are ported to engine-neutral assertions (rule 3) with the class cases of rule 5, and every journey still passes on the old engine. At the end of every journey run, `gateway continuity export` of its state verifies clean against the same engine (a round trip). The journeys' stores become the first export/verify fixtures. |
 | **M2** | The conformance suite (A.4) passes on the reference adapter under every profile. The core property tests pass. One core-level regression exists per class F1-F16. J1, J2 (`worker_crash`, `gateway_restart`, `quota_refusal` and a new soak fault, `lost_outcome`, added in M2), J3, J4, J5 and J7 pass against the new core through the test entry with the fixture backend. |
 | **M3** | Per adapter: the suite passes for its declared profile, and J10 and J15 pass for it. The parity soak passes on the new engine with that adapter's route (`claude-sdk`, `claude-console`, `acp-qwen`, `codex`, Goose canary): zero invariant violations, every fault held, and added first-text p95 no higher than the old engine's baseline plus the soak's 250 ms budget. |
 | **M4** | Every journey that depends on the engine (all except J10's static check and J15) runs twice on the same build: once with the engine flag set to old, once set to new. A **flip journey** also passes. In it, a conversation with a queued original, an active goal and a retained return flips old → new → old, export/verify is clean both ways, and a human stop during the flip aborts it and leaves the conversation where it was (R2, R3). |
@@ -211,7 +211,7 @@ First reading, to be confirmed by M0 (inference, not measurement):
 | Global Stop by admission epoch | drop; per-conversation stop is C8 | Fenced every conversation for most of an hour and left the heartbeat dead for hours |
 | Static target lists | drop | Reachability comes from signed membership (C6) |
 | Codex-versus-portable duplicate paths | drop the duplicate | Two copies of most features |
-| Per-turn Matrix body-status check | rebuild: last verified binding, asynchronous recheck | C1, but checked on every turn it stopped turns when the host was slow (F11) |
+| Per-turn Matrix body-status check | rebuild: last verified binding, asynchronous recheck; fail closed with none | C1, but checked on every turn it stopped turns when the host was slow (F11) |
 | Steer eligibility per input kind, harness and mode | drop; one queue rule | C4; three separate rules failed the same day (F13) |
 | Answer target and visibility from turn declarations | rebuild on the original | C4; answers lost or misaddressed on three paths (F14) |
 | Activity status cards on the shared bot | rebuild as a bounded projection | Serves visibility; its edits blocked replies for nine hours (F15) |
@@ -252,10 +252,10 @@ condition (§0)**; its work items live in the maintainers' work record.
 | Milestone | Work | Exit criterion |
 |---|---|---|
 | **M0 Inventory** | Fill §3 from every body's store and logs through snapshots or read-only transactions (no owner-socket or store writes; counts only) | Keep / rebuild / drop list with a spec clause per verdict, reviewed adversarially; parity baseline J1-J15 recorded (§2.1) |
-| **M1 Continuity export and verify** | `gateway continuity export` / `verify` against today's Gateway (§2); bundles within the build-storage floor; journeys ported to engine-neutral assertions (§2.1) | Export and verify clean for every conversation of one body and after every journey run; runbook R1 written |
+| **M1 Continuity export and verify** | `gateway continuity export` / `verify` against today's Gateway (§2); bundles within the build-storage floor; J1-J4 and J7 ported to engine-neutral assertions (§2.1) | Export and verify clean for every conversation of one body and after every journey run; runbook R1 written |
 | **M2 Core, reference adapter, conformance suite** | Core (A.3) beside the old code, not wired into production; fixture backend; suite (A.4); the test entry for journeys (§2.1); engineering standard (§7) in CI | Reference passes the suite; M2 gate of §2.1 green; budgets (A.5) met; runbook R4 written |
 | **M3 Adapters in use** | Claude (one adapter with modes), Codex behind the contract, the ACP family the inventory names | Each passes the suite, the M3 gate of §2.1 (parity soak on its route) and holds its budget |
-| **M4 Engine flag** | Every entry point (Telegram, web, Matrix and mailbox, A2A, session requests, controller, heartbeat and alert producers, owner socket) resolves the owning engine from one per-conversation flag; per-conversation stop in the new engine | J1-J15 green with the flag on each engine and the flip journey green (§2.1); runbooks R2, R3 written |
+| **M4 Engine flag** | Every entry point (Telegram, web, Matrix and mailbox, A2A, session requests, controller, heartbeat and alert producers, owner socket) resolves the owning engine from one per-conversation flag; per-conversation stop in the new engine | Every engine-dependent journey green with the flag on each engine and the flip journey green (§2.1); runbooks R2, R3 written |
 | **M5 Move conversations** | Order: test, then review topics, then the maintaining daimon's own general, then the rest by body | Every conversation on the new engine, each with a clean verify and a live exchange; C9-C12 checked live |
 | **M6 Delete** | Old engine deleted after seven days with no conversation on it; its tables one release later; *drop* mechanisms never ported | Code within budgets (A.5); no `Harness::` branch outside adapters |
 
@@ -472,7 +472,7 @@ inferred; the class is our reading.
 |---|---|---|---|
 | F9 | A workspace migration of the integrating (general) conversation, served by Claude, planned `codex`: the plan took its harness from the topic's portable route and fell back to `codex`. It moved only the Codex thread. The Claude console then refused every turn of that conversation with `console_workspace_mismatch` for about 30 hours (DaimonApp #1503: refuse before any change) | Harness taken from a default | The harness is a field of the session record, changed only by `select_harness`. There is no default harness. `relocate` is a required adapter operation, settled only when the adapter confirms (A.3). Test: relocation of a session whose adapter has not confirmed is never settled. Journey J8 |
 | F10 | A first heartbeat return failed before any native write and was settled `retained_unsent`. A later generic settlement relabeled it `uncertain`. Nothing could settle it after that, and one pending return blocked every new attention batch of that conversation (DaimonApp #1510: keep the known unsent receipt; owner resume settles a mislabeled one) | Settlement overwritten by a weaker label | An outcome is written once, by the single terminal `outcome` event. A proven fact (`refused_before_work`, `retained_unsent`) is never replaced by `uncertain`, and `uncertain` means only a missing outcome after exposure (A.3). Test: property test over settlement order. Journey J6 |
-| F11 | Every turn start asked the Matrix host for the body's status. When the host missed its deadline, a heartbeat turn failed after 30 s without being submitted (DaimonApp #1509: proceed with the body last authenticated for the exact being and embodiment; a refusal by the host still stops the turn). Probably (inferred, not tied to this turn in either pull request) the host was slow because of F12(a) | A module as a synchronous precondition of a turn | No module sits on a turn's critical path. `open` uses the last verified signed binding for the exact being and embodiment, and a fresh Matrix check runs asynchronously. A typed *refused* result fences the session; *unavailable* only degrades the module's tools and is shown (§7.3). The harness's standing-identity readback is a separate `open` precondition, once per session revision. Test: a turn starts and completes with every module stalled; a refusal fences. Journey J9 |
+| F11 | Every turn start asked the Matrix host for the body's status. When the host missed its deadline, a heartbeat turn failed after 30 s without being submitted (DaimonApp #1509: proceed with the body last authenticated for the exact being and embodiment; a refusal by the host still stops the turn). Probably (inferred, not tied to this turn in either pull request) the host was slow because of F12(a) | A module as a synchronous precondition of a turn | No module sits on a turn's critical path. `open` uses the last verified signed binding for the exact being and embodiment, and a fresh Matrix check runs asynchronously. With no verified binding yet, `open` waits for the first check and fails closed if it gets no answer. A typed *refused* result fences the session; *unavailable* only degrades the module's tools and is shown (§7.3). The harness's standing-identity readback is a separate `open` precondition, once per session revision. Test: a turn starts and completes with every module stalled; a refusal fences. Journey J9 |
 | F12 | (a) The Matrix ledger kept every completed signed response of observation calls (`runtime.status`, `messaging.inbox`) forever, about 100 MB per day per body, until status calls ran past every client deadline (daimon-matrix #624: bounded pruning of completed observation rows). (b) The ASR cache charged every unconfirmed transcription job a full 32 MiB reservation forever; two uncertain provider calls and one legacy-helper job filled the budget, and every later voice clip failed in about a second (DaimonApp #1518) | Retention without a bound | Every retained record has a size or age bound, completed records included. Contractual history (originals and their receipts, signed events, native archives) is counted against a stated storage budget (§6.7). A reservation charges only retained bytes and is released at any terminal phase, `uncertain` included. Test: a run with many records, settled and unsettled, stays within its budgets. Journey J14 (and J9 for the Matrix side) |
 | F13 | (a) After a goal turn published a live reply, later human messages were refused as steers and stayed queued for about eight minutes. Because they were kept out of the turn, its final answer quoted a steer from four hours earlier (DaimonApp #1513). (b) A voice clip steered into a Claude topic only under one negotiated voice mode, and never into the Claude-served general conversation (DaimonApp #1518) | Steer eligibility decided per input kind, harness and mode | One steer rule in the queue: a human original for a session with a running turn is offered through `steer` if the adapter declares it. `declined` leaves it queued. Input kind and surface do not matter once the original has text. Only the turn's own final outcome closes it (A.3). Test: conformance case per input kind. Journey J3 |
 | F14 | (a) An answer returned through a handoff continuation covered only the return and was classified internal, so the human never got the promised answer (DaimonApp #1517). (b) A late packet of web originals kept the topic as its origin with no message, and neither surface showed it; four answers stayed unsent between 2026-12-06 and 2026-12-08 (DaimonApp #1519) | Answer target recomputed per path | Each original carries its return address (surface, conversation, message) and its answer obligation from reception. A continuation or a handoff inherits the obligation. A result's target and visibility derive from the originals it covers, never from a turn-local declaration (A.3). Test: every covered original gets exactly one answer on its own surface. Journey J4 |
@@ -498,7 +498,8 @@ immutable input with author, surface, text, attachments, its return address
 incorporation, publication). Its answer obligation is set at reception and
 is inherited by any continuation or handoff that carries it; a result is
 addressed and classified from the originals it covers (F14). *Queue*: per
-conversation, human originals first; phases `queued → submitting → accepted → answered`,
+conversation, human originals first; phases
+`queued → submitting → accepted → answered`,
 `retained_unsent` (retried by the core delivery loop) or `uncertain` (fences
 that session, shown to the human with a resolve action). *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
@@ -527,15 +528,16 @@ turns),
 `native_goal: {set, clear, pause?}`,
 `attachments` (kinds), `acceptance_receipt`, `work_receipt`,
 `identity_readback`, `quota_probe`, `controller_tools`. Gateway routes on
-capabilities, never on the harness name. Everything the adapter needs to reach its own
-services (routes, placeholders, identity) comes from the core or the
-adapter's configuration, never from the harness's ambient environment (F16).
+capabilities, never on the harness name. Everything the adapter needs to
+reach its own services (routes, placeholders, identity) comes from the core
+or the adapter's configuration, never from the harness's ambient environment
+(F16).
 
 **Operations, Gateway → adapter:**
 
 | Operation | Required | Meaning |
 |---|---|---|
-| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; a module (Matrix) is never a precondition (F11); return `native_session` |
+| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
 | `submit(turn, originals[])` | yes | Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(original)` | if `steer` | Deliver into the running turn; answer `accepted` or `declined` (then it stays queued) |
 | `interrupt(turn)` | if `interrupt` | Stop that turn at the next safe boundary; never affects other sessions |
@@ -597,8 +599,8 @@ What we take from it is the contract's minimality, not necessarily the program:
    a turn that completes with every module stalled, `relocate` never
    settled without the adapter's confirmation, and a fixture harness that
    strips the environment of the processes it launches, with a version change
-   that triggers `probe` and the profile run. Each test runs under the capability profiles
-   that declare what it needs; the fixture backend runs under several
+   that triggers `probe` and the profile run. Each test runs under the
+   capability profiles that declare what it needs; the fixture backend runs under several
    (minimal; plus a `steer` that declines; plus `controller_tools`; plus
    `external_writer`). **Every adapter must pass it** before it serves a
    conversation through the core: reference first, then Claude (each mode),
