@@ -902,6 +902,34 @@ class OwedReplies(unittest.TestCase):
         self.assertEqual([entry["decision"] for entry in log], ["owed_reply", "owed_reply"])
         self.assertNotIn("reason", log[0])
 
+    def test_a_progress_update_before_the_reply_does_not_hide_it(self):
+        # The worker strips closed update blocks before it reads the reply in a
+        # message that calls a tool; the hook reads the same answer.
+        self.owe()
+        self.steer()
+        self.says({"type": "text", "text": "[Gateway update]\nTests pass.\n[Gateway end update]\n\n" + self.reply()})
+        self.assertIsNone(self.pre())
+
+    def test_a_refused_message_once_recorded_is_not_retried_unchanged(self):
+        # First refusal: the calling message may not be recorded yet, so the
+        # model may retry unchanged. Once that message is recorded and holds no
+        # answer that counts, the next refusal says so instead of inviting
+        # another identical retry.
+        self.owe()
+        self.steer()
+        first = self.pre(tool_use_id="toolu_first")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("call the tool again unchanged", first)
+        self.says({"type": "text", "text": f"[Gateway reply {self.sid}] Va bien."},
+                  {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}})
+        second = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertNotIn("call the tool again unchanged", second)
+        self.assertIn("do not repeat the call unchanged", second)
+        log = [json.loads(line) for line in (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([(entry["call"], entry["retried"]) for entry in log],
+                         [("toolu_first", False), ("toolu_second", True)])
+        self.says({"type": "text", "text": self.reply()})
+        self.assertIsNone(self.pre(tool_use_id="toolu_third"))
+
     def test_the_human_is_named_from_gateway_s_marker(self):
         marker(self.mark, count=0, human="Nicolás")
         self.owe()

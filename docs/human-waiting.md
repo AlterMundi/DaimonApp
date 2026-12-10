@@ -108,7 +108,8 @@ answer before the main conversation runs another tool.
   `[Gateway original <id>]`. It allows the tool once a main-thread assistant
   row has visible text that opens with a closed
   `[Gateway reply <id>] … [Gateway end reply <id>]` block (with live
-  replies; it may follow other closed marked blocks), or any visible text
+  replies; it may follow other closed marked blocks or closed
+  `[Gateway update]` blocks, as the worker reads it), or any visible text
   without live replies. Thinking never counts, nor a subagent's text, nor an
   unclosed block. Otherwise it refuses with "<Human> wrote [Gateway original
   <id>] while you worked and has no visible answer yet: answer <Human> in
@@ -124,7 +125,11 @@ answer before the main conversation runs another tool.
   hook that waited five seconds; `claude -p` records it within about 0.1 s,
   and the hook waits up to 0.3 s for that). A reply written in the same message
   as the tool call is therefore seen at the next call: at most one extra
-  refusal, whose reason says to call the tool again unchanged.
+  refusal, whose reason says to call the tool again unchanged. Refusals log
+  the refused call's `tool_use_id`; once that call's message is in the
+  transcript and still holds no answer that counts, the next refusal says so
+  and asks for the answer instead of another unchanged retry, so a malformed
+  reply cannot loop on the same call.
 - **Publish at once (worker).** A closed marked reply to a human steer in a
   message that calls a tool is sent as `steer_reply` as soon as the worker
   reads it, without waiting for the tool result, and is marked published. It

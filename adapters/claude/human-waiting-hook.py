@@ -140,6 +140,11 @@ def visible_text(row):
 
 
 MARKED_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]\n")
+# Closed progress updates, as console-forwarder.py posts them; the console
+# worker removes them before it reads a marked reply in a message that calls a
+# tool, so an update written before the reply never hides the answer.
+UPDATE_BLOCK = re.compile(r"^[ \t]*\[Gateway update\][ \t]*\n(.*?)^[ \t]*\[Gateway end update\][ \t]*(?:\n|\Z)",
+                          re.M | re.S)
 
 
 def closed_marked_reply(text, sid):
@@ -175,22 +180,55 @@ def steer_answered(rows, sid, live):
         return None
     for _, row in rows[start + 1:]:
         text = visible_text(row)
+        if text and live and "[Gateway update]" in text:
+            text = UPDATE_BLOCK.sub("", text).strip()
         if text and (closed_marked_reply(text, sid) if live else True):
             return True
     return False
 
 
-def owed_reason(sid, live, human):
+def refused_call_recorded(state_dir, sid, rows):
+    """Whether a tool call this hook already refused for `sid` is now in the
+    transcript: the message that held it, and any answer it carried, has been
+    read and did not count, so calling the tool again unchanged cannot help."""
+    try:
+        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            raw = stream.read()
+    except OSError:
+        return False
+    calls = set()
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
+                and isinstance(entry.get("call"), str) and entry["call"]):
+            calls.add(entry["call"])
+    return bool(calls) and any(
+        isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
+        for _, row in rows if row.get("type") == "assistant" and not row.get("isSidechain")
+        for part in ((row.get("message") or {}).get("content") or []))
+
+
+def owed_reason(sid, live, human, retried=False):
     who = human or "the human"
     if live:
         how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
                "(the reply line opens your text, the end line closes the answer)")
     else:
         how = f"answer {who} in visible text first"
-    return (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
-            f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible. If this "
-            "same message already holds that answer, call the tool again unchanged: it is recorded once "
-            "this call returns.")
+    reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
+              f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
+    if retried:
+        # The refused message is recorded now and held no answer that counts:
+        # repeating the same call would only be refused again.
+        return (reason + " Your earlier refused call's message has been read and does not hold that answer "
+                "in this form, so do not repeat the call unchanged: write the answer now.")
+    return (reason + " If this same message already holds that answer, call the tool again unchanged: it is "
+            "recorded once this call returns.")
 
 
 def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
@@ -216,8 +254,10 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             break
         time.sleep(0.05)
     sid, live = unanswered[0]
+    retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
-            "owed": len(unanswered), "reason": owed_reason(sid, live, human_name(state["marker"]))}
+            "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
+            "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
 
 
 def pre_decision(event, state, now=None):
