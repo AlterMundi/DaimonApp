@@ -150,8 +150,7 @@ impl Store {
             );
             let task: super::review::HeartbeatReviewTask =
                 serde_json::from_value(offer.evidence["task"].clone())?;
-            let (original, _) =
-                producer::purpose_source(&conn, human, entry, native, &task.purpose)?;
+            let (original, _) = producer::purpose_selected(&conn, &parent, &task.purpose)?;
             let text = serde_json::to_string(
                 &json!({"task":task,"occurrence_utc":offer.evidence["occurrence_utc"],"original_human_purpose":original,"new_human_input":false,"publication_grant":false}),
             )?;
