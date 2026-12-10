@@ -2298,6 +2298,12 @@ The backend freezes an internal audience per canonical delivery. Such records
 remain available for dependency return/inspection, but are excluded from ordinary
 presentation reads, direct source reads and final transport reservation. Returning
 context does not publish a helper answer or request an unsolicited caller narration.
+The exception is a promised result: when the caller yielded with a saved
+continuation for a direct human original, the final return comes back to that
+original, the original counts as covered, and the caller's covered answer is a
+public reply to it. Any direct human message the answering execution covers
+also gets its public reply even when the declaration omits its request. A
+console or collector notice never publishes the raw coverage declaration.
 In a Codex turn rooted in an authenticated local session request or return, the
 paired owner can steer the active topic until it has emitted a final answer.
 Gateway freezes the existing internal
