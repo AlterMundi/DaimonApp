@@ -117,8 +117,8 @@ class BrokerTest(unittest.TestCase):
             def observe(utilization, at):
                 pooler.record_usage(slots.pool, native, [{"window": "five_hour", "status": "allowed",
                                                           "utilization": utilization, "resetsAt": reset}], now=at)
-            # One observation at 80% leaves 20% headroom: above the fixed floor, no early move.
-            observe(.80, now)
+            # One observation at 79% leaves 21% headroom: above the fixed floor, no early move.
+            observe(.79, now)
             def offered(agents=0, at=now):
                 result = slots.select(native, resumed=True, scope="a" * 64, now=at, activeAgents=agents)
                 return result.get("handoff", {}).get("reason")
@@ -1013,6 +1013,167 @@ class PoolBreakerTest(unittest.TestCase):
                 pooler.load_pool(str(self.pool_file(slots)))
             del slots.pool["breakerAlerts"]
             self.assertEqual(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["turns"], 4)
+
+
+class FloatingFloorTest(unittest.TestCase):
+    """Every slot floats above FLOAT_FLOOR; the reserve below it is spent only when no slot is above it."""
+    BINDING = {"producer_id": "claude-pool", "receiving_scope": "scope:body", "resource_ref": "pool:host"}
+
+    @staticmethod
+    def level(slots, index, percent_used, at, window="five_hour", resets=None):
+        config = slots.pool["accounts"][index]["configurationDirectory"]
+        pooler.record_usage(slots.pool, None, [{"window": window, "status": "allowed",
+                                                "utilization": percent_used / 100,
+                                                "resetsAt": resets or at + 3 * 3600}], now=at, directory=config)
+
+    def test_sessions_spread_above_the_floor_then_spend_the_reserve_most_headroom_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            lease = lambda key, at, **extra: pooler.lease(slots.pool, key=key, now=at, **extra)
+            # Headroom 50%, 30% and 15%: a new session takes the most headroom.
+            for index, used in enumerate((50, 70, 85)):
+                self.level(slots, index, used, now)
+            self.assertEqual(lease("body:new", now)["slot"], "ai001")
+            # A session pinned above the floor stays: no move for headroom alone.
+            with pooler.Transaction(slots.pool) as db:
+                db.execute("INSERT INTO leases VALUES('body:s2','1@example.invalid',?)", (now,))
+                db.execute("INSERT INTO leases VALUES('body:s3','2@example.invalid',?)", (now,))
+            self.assertEqual(lease("body:s2", now), {"slot": "ai002", "configurationDirectory":
+                             slots.pool["accounts"][1]["configurationDirectory"], "moved": False})
+            # A session on a slot below the floor moves at its next request to a slot above it.
+            moved = lease("body:s3", now)
+            self.assertEqual((moved["slot"], moved["moved"], moved["move"]), ("ai001", True, "floor"))
+            # ai002 drops to 19%: its session floats to the slot above the floor.
+            self.level(slots, 1, 81, now + 120)
+            moved = lease("body:s2", now + 120)
+            self.assertEqual((moved["slot"], moved["move"]), ("ai001", "floor"))
+            report = pooler.report(slots.pool, now=now + 120)
+            self.assertEqual(report["floor"], {"percent": 20, "reserve": False, "aboveFloor": ["ai001"]})
+            # Every slot at or below the floor: the reserve. One alert, journaled once.
+            self.level(slots, 0, 82, now + 240)
+            self.level(slots, 2, 84, now + 240)
+            self.level(slots, 1, 90, now + 240)
+            with pooler.Transaction(slots.pool) as db:
+                db.execute("UPDATE leases SET email='1@example.invalid' WHERE key='body:s2'")
+            # 10% on ai002 against 18% on ai001: at least RESERVE_STEP more, so it moves.
+            moved = lease("body:s2", now + 240)
+            self.assertEqual((moved["slot"], moved["move"]), ("ai001", "reserve"))
+            # 16% on ai003 against 18%: less than RESERVE_STEP, it stays (no flapping).
+            with pooler.Transaction(slots.pool) as db:
+                db.execute("UPDATE leases SET email='2@example.invalid' WHERE key='body:s3'")
+            self.assertFalse(lease("body:s3", now + 240)["moved"])
+            report = pooler.report(slots.pool, now=now + 240)
+            self.assertEqual((report["floor"]["reserve"], report["floor"]["aboveFloor"]), (True, []))
+            self.assertIn({"key": "pool", "tier": "reserve", "since": now + 240}, report["openBreakerAlerts"])
+            # A window reset lifts ai003 above the floor: the reserve ends and the alert resolves.
+            self.level(slots, 2, 10, now + 360)
+            kinds = [e["kind"] for e in pooler.report(slots.pool, now=now + 360)["recentJournal"]]
+            self.assertEqual(kinds, ["floor", "floor", "reserve_entered", "reserve", "reserve_left"])
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            reserve = [r for r in records if r["tier"] == "reserve"]
+            self.assertEqual([(r["state"], r["reason"]) for r in reserve],
+                             [("open", "all_slots_at_floor"), ("resolved", "slot_above_floor")])
+            incident = reserve[0]["incident"]
+            self.assertEqual((incident["severity"], incident["problem_code"], incident["phase"]),
+                             ("error", "rate_limited", "claude-pool-reserve"))
+            self.assertIn("ai001 18.0", incident["summary"])
+            self.assertEqual(pooler.operation_key(incident["operation_id"]), "pool")
+            journal = pooler.report(slots.pool, now=now + 360)["recentJournal"]
+            self.assertEqual(journal[0]["origin"], "ai003")
+            self.assertEqual((journal[0]["target"], journal[0]["originHeadroom"]), ("ai001", 15.0))
+            self.assertNotIn("example.invalid", json.dumps(journal))
+
+    def test_the_burn_projection_counts_the_running_subagents_of_the_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            reset = now + 3 * 3600
+            # ai001 burns 1.5 points a minute and has 30% left; ai002 is barely used.
+            self.level(slots, 1, 10, now - 600, resets=reset)
+            for minutes, used in ((-10, 55), (-5, 62.5), (0, 70)):
+                self.level(slots, 0, used, now + minutes * 60, resets=reset)
+            # The proxy observes every request; samples within a minute do not crowd out the rate.
+            for second in range(1, 30):
+                self.level(slots, 0, 70, now + second, resets=reset)
+            with pooler.closing(pooler.database(slots.pool)) as db:
+                self.assertAlmostEqual(pooler.burn(db, "0@example.invalid", now + 30), .015)
+                # 30 - 1.5 * 5 minutes = 22.5 without subagents; ten subagents double the projection.
+                self.assertAlmostEqual(pooler.projected(db, "0@example.invalid", now + 30, 5), 22.5)
+                self.assertAlmostEqual(pooler.projected(db, "0@example.invalid", now + 30, 5, agents=10), 15)
+            with pooler.Transaction(slots.pool) as db:
+                db.execute("INSERT INTO leases VALUES('body:s1','0@example.invalid',?)", (now,))
+            lease = lambda agents: pooler.lease(slots.pool, key="body:s1", now=now + 30, agents=agents)
+            self.assertEqual(lease(0)["slot"], "ai001")
+            moved = lease(10)
+            self.assertEqual((moved["slot"], moved["move"]), ("ai002", "floor"))
+            entry = pooler.report(slots.pool, now=now + 30)["recentJournal"][-1]
+            self.assertEqual((entry["agents"], entry["originHeadroom"]), (10, 15.0))
+
+    def test_an_automatic_session_rides_its_own_seat_below_the_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            key = "body:runaway"
+            pooler.breaker_observe(slots.pool, key=key, kind="human", fingerprint="h", now=now)
+            first = pooler.lease(slots.pool, key=key, now=now, guard=True)
+            for index in range(3):
+                pooler.breaker_observe(slots.pool, key=key, kind="continuation", fingerprint=f"c{index}", now=now)
+            index = 0 if first["slot"] == "ai001" else 1
+            self.level(slots, index, 95, now)
+            # Below the floor, but automatic: the breaker keeps it on its seat, with no refusal.
+            kept = pooler.lease(slots.pool, key=key, now=now, guard=True)
+            self.assertEqual((kept["slot"], kept["moved"]), (first["slot"], False))
+            # A human message lets it float again.
+            pooler.breaker_observe(slots.pool, key=key, kind="human", fingerprint="h2", now=now)
+            self.assertEqual(pooler.lease(slots.pool, key=key, now=now, guard=True)["move"], "floor")
+
+    def test_fresh_console_sessions_skip_a_slot_at_the_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            self.level(slots, 0, 81, now)
+            self.level(slots, 1, 60, now)
+            self.assertEqual(slots.select(str(uuid4()), now=now)["slot"], "ai002")
+            with pooler.closing(pooler.database(slots.pool)) as db:
+                self.assertEqual(pooler.proactive_threshold(db, "0@example.invalid", now), pooler.FLOAT_FLOOR)
+
+    def test_a_pinned_console_session_is_adopted_by_a_seat_proxied_body_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            native = str(uuid4())
+            first = slots.select(native)
+            index = 0 if first["slot"] == "ai001" else 1
+            _, transcript, session_dir = slots.transcript(index, native)
+            private_write(transcript, b'{"turn":1}\n')
+            private_write(session_dir / "subagents" / "agent-a.jsonl", b'{"agent":1}\n')
+            body = Path(directory) / "body" / "config"
+            body.mkdir(parents=True, mode=0o700)
+            os.chmod(body.parent, 0o700)
+            adopt = lambda: pooler.adopt_proxy(slots.pool, body_config=str(body), workspace=slots.workspace,
+                                               native=native)
+            adopted = adopt()
+            self.assertEqual((adopted["adopted"], adopted["slot"]), (True, first["slot"]))
+            _, copied, copied_dir = pooler.transcript_paths(body, slots.workspace, native)
+            self.assertEqual(copied.read_bytes(), b'{"turn":1}\n')
+            self.assertTrue((copied_dir / "subagents" / "agent-a.jsonl").is_file())
+            self.assertTrue(transcript.is_file())  # the slot keeps its copy
+            # The session grew in the slot: adopting again extends the body's prefix.
+            private_write(transcript, b'{"turn":1}\n{"turn":2}\n')
+            self.assertTrue(adopt()["adopted"])
+            # A diverged body copy is never overwritten.
+            private_write(copied, b'{"turn":"other"}\n{"turn":2}\n{"turn":3}\n')
+            self.assertEqual(adopt()["reason"], "history_conflict")
+            # A slot directory or one holding a login is not a body directory.
+            with self.assertRaises(ValueError):
+                pooler.adopt_proxy(slots.pool, body_config=slots.pool["accounts"][1]["configurationDirectory"],
+                                   workspace=slots.workspace, native=native)
+            private_write(body / ".credentials.json", b"{}")
+            with self.assertRaises(ValueError):
+                adopt()
+            kinds = [e["kind"] for e in pooler.report(slots.pool)["recentJournal"]]
+            self.assertEqual(kinds, ["adopted_by_proxy", "adopted_by_proxy"])
+
 
 if __name__ == "__main__":
     unittest.main()

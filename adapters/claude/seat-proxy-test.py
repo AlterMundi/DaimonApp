@@ -29,6 +29,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
     limited = set()
     unauthorized = set()
     transient = set()
+    # Five-hour utilization the provider reports per token (default: unreported).
+    five_hour = {}
 
     def log_message(self, *args):
         pass
@@ -59,6 +61,10 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_header("anthropic-ratelimit-unified-7d-status", "allowed")
             self.send_header("anthropic-ratelimit-unified-7d-utilization", "0.25")
             self.send_header("anthropic-ratelimit-unified-7d-reset", str(int(time.time()) + 86400))
+            if token in Provider.five_hour:
+                self.send_header("anthropic-ratelimit-unified-5h-status", "allowed")
+                self.send_header("anthropic-ratelimit-unified-5h-utilization", str(Provider.five_hour[token]))
+                self.send_header("anthropic-ratelimit-unified-5h-reset", str(int(time.time()) + 3600))
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -82,6 +88,7 @@ class SeatProxyTest(unittest.TestCase):
         os.chmod(root, 0o700)
         Provider.seen.clear()
         Provider.limited.clear()
+        Provider.five_hour.clear()
         self.provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=self.provider.serve_forever, daemon=True).start()
         accounts = []
@@ -253,6 +260,99 @@ class SeatProxyTest(unittest.TestCase):
         status, _ = self.send(session, body=self.turn(9, "what happened? continue please"))
         self.assertEqual(status, 200)
         self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+
+    def test_a_running_turn_and_its_subagents_float_to_another_seat_between_requests(self):
+        session = "33333333-2222-3333-4444-555555555555"
+        def send(body, agent=None):
+            connection = UnixHTTPConnection(str(self.socket))
+            headers = {"Authorization": "Bearer placeholder-not-a-secret", "x-claude-code-session-id": session,
+                       "Content-Type": "application/json"}
+            if agent:
+                headers["x-claude-code-agent-id"] = agent
+            connection.request("POST", "/v1/messages", body=body, headers=headers)
+            response = connection.getresponse()
+            result = response.status, response.read()
+            connection.close()
+            return result
+        # A human turn starts on one seat; the main loop and two subagents work on it.
+        self.assertEqual(send(self.turn(1, "please build it"))[0], 200)
+        pinned = Provider.seen[-1]["auth"]
+        other = "Bearer token-b" if pinned == "Bearer token-a" else "Bearer token-a"
+        Provider.five_hour.update({pinned: 0.5, other: 0.1})
+        self.assertEqual(send(self.turn(3, "tool output", tool=True), "agent-1")[0], 200)
+        # Mid-turn, the seat falls to 15% headroom (below the 20% floor): the
+        # next request of the same turn goes to the other seat. Nothing restarts,
+        # each request is answered once, and the subagents follow the session.
+        # (body-a's daily cap is five requests.)
+        Provider.five_hour[pinned] = 0.85
+        self.assertEqual(send(self.turn(5, "tool output", tool=True), "agent-2")[0], 200)  # reports 85%
+        self.assertEqual({s["auth"] for s in Provider.seen}, {pinned})
+        served = len(Provider.seen)
+        for agent in (None, "agent-1"):
+            self.assertEqual(send(self.turn(7, "tool output", tool=True), agent)[0], 200)
+        self.assertEqual([s["auth"] for s in Provider.seen[served:]], [other] * 2)
+        self.assertEqual({s["session"] for s in Provider.seen}, {session})
+        journal = pooler.report(pooler.load_pool(str(self.pool)))["recentJournal"]
+        moves = [e for e in journal if e["kind"] == "floor"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual((moves[0]["key"], moves[0]["agents"], moves[0]["originHeadroom"]),
+                         ("body-a:" + session, 2, 15.0))
+
+    def test_a_pool_host_console_moves_onto_the_proxy_once_and_only_when_idle(self):
+        native = "44444444-2222-3333-4444-555555555555"
+        workspace = str(self.root / "workspace")
+        slot = self.root / "slot-a" / "config"
+        body = self.root / "body" / "config"
+        body.mkdir(parents=True, mode=0o700)
+        os.chmod(body.parent, 0o700)
+        old = Path(console.cmw.workspace_transcript(str(slot), workspace, native))
+        old.parent.mkdir(parents=True, mode=0o700)
+        old.write_bytes(b'{"turn":1}\n')
+        os.chmod(old, 0o600)
+        state = self.root / "console-state"
+        state.mkdir(mode=0o700)
+        (state / "transcript-path").write_text(str(old))
+        (state / "forwarder-cursor").write_text(json.dumps({"path": str(old), "offset": 11}))
+
+        class FakeConsole:
+            def __init__(self, alive, working):
+                self.state, self.alive, self.busy, self.stopped = state, alive, working, False
+            def server_alive(self):
+                return self.alive
+            def running_session(self):
+                return native if self.alive else None
+            def screen(self):
+                return "working" if self.busy else "> "
+            def working(self):
+                return self.busy
+            def stop(self):
+                self.stopped, self.alive = True, False
+
+        profile = {"seatProxy": {"socket": str(self.socket), "subscriptionType": "team"},
+                   "configurationDirectory": str(body), "workspace": workspace}
+        # Busy (a turn or subagents running): this turn keeps the former route; nothing stops.
+        busy = FakeConsole(alive=True, working=True)
+        route = dict(profile)
+        self.assertIsNone(console.adopt_proxy_route(busy, route, native))
+        self.assertEqual((busy.stopped, route["configurationDirectory"]), (False, str(slot)))
+        self.assertFalse(Path(console.cmw.workspace_transcript(str(body), workspace, native)).exists())
+        # Idle: stopped once, history adopted, the forwarder continues at its offset in the copy.
+        old.write_bytes(b'{"turn":1}\n{"turn":2}\n')
+        idle = FakeConsole(alive=False, working=False)
+        route = dict(profile)
+        self.assertIsNone(console.adopt_proxy_route(idle, route, native))
+        adopted = Path(console.cmw.workspace_transcript(str(body), workspace, native))
+        self.assertEqual(adopted.read_bytes(), old.read_bytes())
+        self.assertEqual(route["configurationDirectory"], str(body))
+        self.assertEqual(json.loads((state / "forwarder-cursor").read_text()), {"path": str(adopted), "offset": 11})
+        self.assertEqual((state / "transcript-path").read_text(), str(adopted))
+        # Adopted: later turns find nothing to move.
+        self.assertIsNone(console.proxy_route_origin(idle, profile, native))
+        # A diverged body copy is never overwritten; the input stays not submitted.
+        (state / "transcript-path").write_text(str(old))
+        adopted.write_bytes(b'{"turn":"other"}\n{"turn":2}\n{"turn":3}\n')
+        self.assertEqual(console.adopt_proxy_route(idle, dict(profile), native),
+                         "claude_continuation_history_unverified")
 
     def test_only_a_declared_human_turn_counts_as_human_for_a_declaring_body(self):
         self.breaker(turns=2)

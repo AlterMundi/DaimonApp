@@ -38,10 +38,31 @@ PROFILE_EXTRAS = ("CLAUDE.md", "agents", "commands", "hooks", "output-styles", "
 PROVIDER_SKILLS = {"synced", ".trash"}
 # Sessions touched within the short window count as live load on their slot.
 ACTIVE_SECONDS = 5 * 3600
+# Floating floor (docs/claude-credential-pool.md#floating-above-the-floor).
+# Every slot should keep more than this headroom (percent of its tightest
+# window). Sessions spread to slots above it; only when no slot is above it
+# does the pool spend the reserve below it, still most headroom first.
+FLOAT_FLOOR = 20
+# In the reserve (no slot above the floor), and when leaving a slot at the
+# floor, a session moves only to a slot with at least this many more points of
+# projected headroom, so two slots near the floor never trade a session back
+# and forth.
+RESERVE_STEP = 5
+# A proxied session can change seats at its next request, so its projection
+# looks only this far ahead (minutes). A console moves at turn boundaries and
+# looks BOUNDARY_MINUTES ahead.
+PROXY_HORIZON_MINUTES = 5
+# Consecutive burn observations closer than this are not stored: the proxy
+# observes every request, and eight samples a second apart give no rate.
+BURN_SAMPLE_SECONDS = 60
+BURN_SAMPLES = 16
+# The key of pool-wide records (the reserve alert); never a session key.
+POOL_KEY = "pool"
+JOURNAL_SCHEMA = "claude-pool-journal/v1"
 # Early (headroom) moves. A session moves before its slot is exhausted when its
 # headroom is at most the larger of the floor and the usage the slot is
 # expected to burn before the session's next turn boundary.
-PROACTIVE_FLOOR = 15
+PROACTIVE_FLOOR = FLOAT_FLOOR
 PROACTIVE_CEILING = 90
 # Expected minutes until a session's next turn boundary, where it can move again.
 BOUNDARY_MINUTES = 20
@@ -251,6 +272,8 @@ def database(pool):
             CREATE TABLE IF NOT EXISTS breaker_alerts(id INTEGER PRIMARY KEY, key TEXT NOT NULL,
                 tier TEXT NOT NULL, hold INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
                 detail TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
+                key TEXT, origin TEXT, target TEXT, detail TEXT NOT NULL);
         """)
     except Exception:
         db.close()
@@ -310,6 +333,78 @@ def burn(db, email, now):
             continue  # A reset or too close a pair says nothing about the rate.
         fastest = max(fastest, (later - earlier) / ((at - before) / 60))
     return fastest
+
+
+def projected(db, email, now, minutes, agents=0):
+    """Headroom percent this slot is expected to keep `minutes` ahead.
+
+    The slot's observed burn (every session on it, subagents included) is
+    scaled up by the running subagents of the session being placed: each adds
+    SUBAGENT_SCALE of that burn, since its requests land on the same slot.
+    """
+    scale = 1 + SUBAGENT_SCALE * max(0, int(agents))
+    return 100 * (headroom(db, email, now) - burn(db, email, now) * minutes * scale)
+
+
+def journal(db, kind, now, *, key=None, origin=None, target=None, **detail):
+    """One pool journal entry: slot names, session keys and numbers only."""
+    db.execute("INSERT INTO journal(at,kind,key,origin,target,detail) VALUES(?,?,?,?,?,?)",
+               (now, kind, key, origin, target, json.dumps(detail, sort_keys=True)))
+    db.execute("DELETE FROM journal WHERE at<?", (now - 30 * 86400,))
+
+
+def float_move(db, pinned, candidates, now, *, minutes, agents=0, per_slot=None):
+    """(target account, kind, detail) when a session should leave its slot, else None.
+
+    `floor`: the pinned slot's projected headroom is at or below FLOAT_FLOOR and
+    another slot stays above it. `reserve`: no slot stays above the floor and
+    another slot keeps RESERVE_STEP more points than the pinned one. Above the
+    floor a session never moves for headroom alone.
+    """
+    mine = projected(db, pinned, now, minutes, agents)
+    if mine > FLOAT_FLOOR:
+        return None
+    options = []
+    for account in candidates:
+        if account["email"] == pinned:
+            continue
+        theirs = projected(db, account["email"], now, minutes, agents)
+        if theirs - mine >= RESERVE_STEP:
+            crowded = per_slot is not None and load(db, account["email"], now) >= per_slot
+            options.append((theirs <= FLOAT_FLOOR, crowded, -theirs, account, theirs))
+    if not options:
+        return None
+    reserve, _, _, account, theirs = min(options, key=lambda item: item[:3])
+    return account, "reserve" if reserve else "floor", {"originHeadroom": round(mine, 1),
+                                                         "targetHeadroom": round(theirs, 1),
+                                                         "agents": int(agents), "floor": FLOAT_FLOOR}
+
+
+def floor_watch(db, pool, now):
+    """Open the pool's reserve alert when every usable slot is at or below the floor; resolve it after.
+
+    Reads current headroom (not a projection), so the alert means the pool is
+    really below the floor. The change is journaled once each way.
+    """
+    levels = {}
+    for account in named(pool)["accounts"]:
+        if eligible(account, now, fresh=False):
+            levels[account["slot"]] = round(100 * headroom(db, account["email"], now), 1)
+    if not levels:
+        return None
+    reserve = all(value <= FLOAT_FLOOR for value in levels.values())
+    opened = db.execute("SELECT opened FROM breaker_open WHERE key=? AND tier='reserve'", (POOL_KEY,)).fetchone()
+    if reserve and opened is None:
+        db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (POOL_KEY, "reserve", now))
+        detail = {"floor": FLOAT_FLOOR, **levels}
+        db.execute("""INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at)
+                      VALUES(?,'reserve',?,'open','all_slots_at_floor',?,?)""",
+                   (POOL_KEY, now, json.dumps(detail, sort_keys=True), now))
+        journal(db, "reserve_entered", now, **detail)
+    elif not reserve and opened is not None:
+        resolve_alert(db, POOL_KEY, "reserve", "slot_above_floor", now)
+        journal(db, "reserve_left", now, floor=FLOAT_FLOOR, **levels)
+    return reserve
 
 
 def proactive_threshold(db, email, now, agents=0):
@@ -456,6 +551,40 @@ def export_session(source_root, target_root, workspace, native):
             elif path.is_file():
                 copy_private(path, destination)
     return digest(target)
+
+
+def adopt_proxy(pool, *, body_config, workspace, native, now=None):
+    """Copy one pinned session's local history into a seat-proxied body's own directory.
+
+    Migration of a pool-host console to the seat proxy: the console then runs
+    in `body_config` (no credential; the proxy picks the seat per request) and
+    resumes the same native session there. The source slot keeps its copy and
+    the pin is left as it is. A diverged copy in the body is refused. Prints
+    slot names and a digest only.
+    """
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    target = Path(private_directory(body_config))
+    if (target / ".credentials.json").exists():
+        raise ValueError("A seat-proxied body directory holds no seat login")
+    accounts = {a["email"]: a for a in named(pool)["accounts"]}
+    if any(a.get("configurationDirectory") and Path(a["configurationDirectory"]) == target
+           for a in accounts.values()):
+        raise ValueError("A seat-proxied body directory is not a pool slot")
+    with closing(database(pool)) as db:
+        pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
+    if pin is None or pin[1] is None:
+        return {"native": native, "adopted": False, "reason": "no_pinned_history"}
+    slot = accounts[pin[0]]["slot"] if pin[0] in accounts else "retired"
+    try:
+        copied = export_session(Path(private_directory(pin[1])), target, workspace, native)
+    except (OSError, ValueError, HistoryConflict) as error:
+        return {"native": native, "adopted": False, "slot": slot,
+                "reason": "history_conflict" if isinstance(error, HistoryConflict) else "history_unreadable"}
+    with Transaction(pool) as db:
+        journal(db, "adopted_by_proxy", now, key=native, origin=slot, target="body", sha256=copied)
+    return {"native": native, "adopted": True, "slot": slot, "sha256": copied}
 
 
 def named(pool):
@@ -780,6 +909,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                     result["resetsAt"] = decided["resetsAt"]
             return result
 
+        floor_watch(db, pool, now)
         candidates, resets = ranked(db, pool, now)
         if separate:
             # Free slots first, then the least used; ranking order breaks ties.
@@ -927,7 +1057,7 @@ def transcript_activity(path, limit=4 * 1024 * 1024, since=None):
 BREAKER_FIELDS = ("streak", "turns", "requests", "tokens", "fingerprint", "human_at", "held_at", "held_reason",
                   "slot", "context", "reset_at")
 # Alert tiers: severity and whether the tier resolves by itself.
-ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error"}
+ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error", "reserve": "error"}
 
 
 def breaker_row(db, key, now):
@@ -1198,6 +1328,15 @@ def breaker_drain(pool, *, publish=None, now=None):
     return {"state": "delivered", "delivered": delivered, "pending": 0}
 
 
+def journal_entries(db, *, after=0, limit=None):
+    """Pool journal entries after id `after`, newest last (with `limit`, the latest ones)."""
+    query = "SELECT id,at,kind,key,origin,target,detail FROM journal WHERE id>? ORDER BY id DESC"
+    rows = db.execute(query + (" LIMIT ?" if limit else ""), (int(after), limit) if limit else (int(after),))
+    return [{"schema": JOURNAL_SCHEMA, "id": ident, "at": at, "kind": kind, "key": key, "origin": origin,
+             "target": target, **json.loads(detail)} for ident, at, kind, key, origin, target, detail in
+            reversed(rows.fetchall())]
+
+
 def held_sessions(db):
     return [{"key": key, "reason": reason, "heldAt": at, "streak": streak, "turns": turns,
              "requests": requests, "tokens": tokens}
@@ -1236,6 +1375,10 @@ ALERT_TEXT = {
     "spend": ("High Claude spend rate without a human message in session {key} ({counts}).",
               "Judge whether this session's automatic work is useful; the pool holds it only on sustained "
               "request velocity."),
+    "reserve": ("Every Claude pool seat is at or below its headroom floor ({counts}); sessions now spend the "
+                "reserve, most headroom first.",
+                "Judge which automatic work can wait for a window reset, or ask the owner for another seat. "
+                "Sessions keep running until each seat's own limit."),
 }
 
 
@@ -1276,7 +1419,7 @@ def breaker_alerts(pool, *, after=0, producer_id=None, receiving_scope=None, res
 
 
 
-def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False):
+def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, agents=0):
     """The slot that serves one proxied session (seat proxy), pinned while usable.
 
     `key` is `<body>:<native session>`. A pinned slot keeps the session while it
@@ -1291,6 +1434,14 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False):
     With `guard` (the pool breaker), a held session is refused, and a session
     whose recent work is automatic (see `runaway`) is held instead of being
     moved to another slot.
+
+    Floating floor: a usable pinned slot whose projected headroom (the next
+    PROXY_HORIZON_MINUTES, scaled by the session's running `agents`) is at or
+    below FLOAT_FLOOR gives the session to a slot above the floor; with none
+    above it, to one with RESERVE_STEP more points. The move happens at this
+    request: nothing restarts and nothing is copied, and the request in
+    flight, the turn and its subagents continue on the new seat. An automatic
+    session (the breaker) keeps its seat. Every move is journaled.
     """
     if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
         raise ValueError("Invalid lease key")
@@ -1312,20 +1463,34 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False):
         candidates = [a for a in candidates if a["email"] not in passing]
         account = next((a for a in candidates if pinned and a["email"] == pinned[0]), None)
         moved = pinned is not None and account is None
+        automatic = None
         if guard:
             row = breaker_row(db, key, now)
             if row["held_at"] is not None:
                 return held_refusal(row)
-            reason = runaway(row, breaker_settings(pool)) if moved else None
+            automatic = runaway(row, breaker_settings(pool))
+            reason = automatic if moved else None
             if reason:
                 # Never move an automatic session: that is how it would burn the next seat.
                 # The pin stays; the request waits for its own seat's reset.
                 return refuse_move(db, key, reason, now, breaker_settings(pool),
                                    dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
                                    .get(pinned[0]))
+        kind, detail = ("limit", {}) if moved else (None, {})
+        if account is not None and not automatic:
+            floating = float_move(db, account["email"], candidates, now, minutes=PROXY_HORIZON_MINUTES,
+                                  agents=agents, per_slot=per_slot)
+            if floating is not None:
+                account, kind, detail = floating
+                moved = True
         if account is None:
-            light = [a for a in candidates if load(db, a["email"], now) < per_slot]
-            account = (light or candidates or [None])[0]
+            # A new or displaced session: above the floor first, then a slot under
+            # its session cap, then the ranking (most headroom).
+            order = {a["email"]: i for i, a in enumerate(candidates)}
+            account = min(candidates, default=None, key=lambda a: (
+                projected(db, a["email"], now, PROXY_HORIZON_MINUTES, agents) <= FLOAT_FLOOR,
+                load(db, a["email"], now) >= per_slot, order[a["email"]]))
+        floor_watch(db, pool, now)
         if account is None:
             result = {"reason": "claude_subscription_pool_unavailable"}
             if resets:
@@ -1345,9 +1510,12 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False):
         if moved:
             origin = next((a["slot"] for a in pool["accounts"] if a["email"] == pinned[0]), "unknown")
             db.execute("INSERT INTO transitions(native,origin,target,reason,at) VALUES(?,?,?,?,?)",
-                       ("lease:" + key, origin, account["slot"], "lease", now))
+                       ("lease:" + key, origin, account["slot"], "lease" if kind == "limit" else kind, now))
+            journal(db, kind, now, key=key, origin=origin, target=account["slot"], **detail)
+            return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
+                    "moved": True, "move": kind}
         return {"slot": account["slot"], "configurationDirectory": account["configurationDirectory"],
-                "moved": moved}
+                "moved": False}
 
 
 def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
@@ -1499,15 +1667,27 @@ def record_usage(pool, native, observations, now=None, directory=None):
             db.execute("""INSERT INTO usage VALUES(?,?,?,?,?,?) ON CONFLICT(email, window) DO UPDATE SET
                           utilization=excluded.utilization, resets=excluded.resets, status=excluded.status,
                           observed=excluded.observed""", (pin[0], window, utilization, resets, status, now))
-            if utilization is not None:
+            # One burn sample a minute at most: the seat proxy observes every
+            # request, and samples seconds apart would crowd out the rate. A
+            # reading within the minute updates that sample's value (a rate
+            # read from it errs high, never low).
+            recent = None if utilization is None else db.execute(
+                """SELECT rowid FROM usage_history WHERE email=? AND window=? AND observed>? AND observed<=?
+                   AND resets IS ? ORDER BY observed DESC LIMIT 1""",
+                (pin[0], window, now - BURN_SAMPLE_SECONDS, now, resets)).fetchone()
+            if recent is not None:
+                db.execute("UPDATE usage_history SET utilization=max(utilization, ?) WHERE rowid=?",
+                           (utilization, recent[0]))
+            elif utilization is not None:
                 db.execute("INSERT INTO usage_history VALUES(?,?,?,?,?)", (pin[0], window, utilization, resets, now))
                 db.execute("""DELETE FROM usage_history WHERE email=? AND window=? AND observed NOT IN
                               (SELECT observed FROM usage_history WHERE email=? AND window=?
-                               ORDER BY observed DESC LIMIT 8)""", (pin[0], window, pin[0], window))
+                               ORDER BY observed DESC LIMIT ?)""", (pin[0], window, pin[0], window, BURN_SAMPLES))
             if status == "rejected" and resets is not None and resets > now:
                 db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
                               DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (pin[0], resets))
                 note_hit(db, pin[0], window, resets, now)
+        floor_watch(db, pool, now)
     return True
 
 
@@ -1763,7 +1943,16 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
         held = held_sessions(db)
         alerting = [{"key": key, "tier": tier, "since": at} for key, tier, at in db.execute(
             "SELECT key, tier, opened FROM breaker_open ORDER BY opened")]
+        entries = journal_entries(db, limit=20)
+        reserve = db.execute("SELECT opened FROM breaker_open WHERE key=? AND tier='reserve'",
+                             (POOL_KEY,)).fetchone()
+    floor = {"percent": FLOAT_FLOOR, "reserve": reserve is not None,
+             "aboveFloor": [s["slot"] for s in slots if s["headroom"] * 100 > FLOAT_FLOOR
+                            and s["state"] in ("available", "login_required")]}
+    if reserve is not None:
+        floor["reserveSince"] = reserve[0]
     result = {"observedAt": now, "failover": pool.get("failover", False), "slots": slots,
+              "floor": floor, "recentJournal": entries,
               "recentTransitions": transitions, "recentTransfers": transfers,
               "decisionSchema": DECISION_SCHEMA, "breaker": breaker_settings(pool),
               "heldSessions": held, "openBreakerAlerts": alerting}
@@ -2124,8 +2313,27 @@ def session_plugins(pool_path, directory):
 
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
-                                       "refresh-idle", "release", "breaker-alerts", "breaker-drain"}:
+                                       "refresh-idle", "release", "breaker-alerts", "breaker-drain", "journal",
+                                       "adopt-proxy"}:
         operation, path = argv[1], argv[2]
+        if operation == "journal":
+            # Floor moves, reserve changes and limit moves, oldest first.
+            after = int(argv[argv.index("--after") + 1]) if "--after" in argv[3:] else 0
+            with closing(database(load_pool(path))) as db:
+                for entry in journal_entries(db, after=after):
+                    print(json.dumps(entry, separators=(",", ":")))
+            return
+        if operation == "adopt-proxy":
+            # Owner migration step: copy one pinned session's history into a seat-proxied body directory.
+            import argparse
+            parser = argparse.ArgumentParser(prog="account-pool.py adopt-proxy POOL")
+            parser.add_argument("--body-config", required=True)
+            parser.add_argument("--workspace", required=True)
+            parser.add_argument("--native", required=True)
+            parsed = parser.parse_args(argv[3:])
+            print(json.dumps(adopt_proxy(load_pool(path), body_config=parsed.body_config,
+                                         workspace=parsed.workspace, native=parsed.native)))
+            return
         if operation == "release":
             # Owner command: end a breaker hold on one session (native UUID or body:session).
             print(json.dumps(release(load_pool(path), argv[3])))
@@ -2151,6 +2359,9 @@ def main(argv):
         if operation == "refresh-idle":
             pool = load_pool(path)
             result = refresh_idle(pool)
+            # A window reset ends the reserve even when no session sends anything.
+            with Transaction(pool) as db:
+                result["reserve"] = floor_watch(db, pool, int(time.time()))
             # The same pool-host timer forwards the breaker's alerts, when configured.
             try:
                 result["breakerAlerts"] = breaker_drain(pool)
@@ -2205,7 +2416,7 @@ def main(argv):
         print(json.dumps({k: v for k, v in selected.items() if k != "email"}))
     elif operation == "lease":
         print(json.dumps(lease(pool, key=request["key"], exclude=request.get("exclude", ()),
-                               skip=request.get("skip", ()))))
+                               skip=request.get("skip", ()), agents=request.get("agents", 0))))
     elif operation == "capacity":
         print(json.dumps(capacity_status(pool, **request)))
     elif operation == "config":
