@@ -560,6 +560,48 @@ class Guard(unittest.TestCase):
                 self.assertRaises(hook.Unavailable):
             hook.decider_seat(str(self.state))
 
+    def test_a_stripped_hook_environment_still_reaches_the_seat_proxy(self):
+        # Claude Code 2.1.332 strips the OAuth and subscription variables from
+        # hook processes: the hook sees the route alone and supplies the
+        # placeholder itself, or the decider answers "Not logged in".
+        route = {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock", "ANTHROPIC_BASE_URL": "http://localhost"}
+        stripped = {**route, "CLAUDE_CODE_OAUTH_TOKEN": "", "CLAUDE_CODE_SUBSCRIPTION_TYPE": ""}
+        with mock.patch.dict(os.environ, stripped), mock.patch.object(hook, "other_seat",
+                                                                      side_effect=ValueError("no pool")), \
+                mock.patch.object(hook.shutil, "which", return_value=sys.executable):
+            seat = hook.decider_seat(str(self.state))
+        self.assertEqual(seat["env"], {**route, "CLAUDE_CODE_OAUTH_TOKEN": hook.SEAT_PROXY_PLACEHOLDER})
+        ran = {}
+
+        def run(argv, **kwargs):
+            ran.update(kwargs["env"])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(
+                {"structured_output": {"verdict": "progress", "reason": "ok"}}).encode(), b"")
+        with mock.patch.object(hook.subprocess, "run", run):
+            self.assertEqual(hook.call_decider(seat, {}, 15)[0], "progress")
+        self.assertEqual(ran["CLAUDE_CODE_OAUTH_TOKEN"], hook.SEAT_PROXY_PLACEHOLDER)
+        self.assertEqual(ran["ANTHROPIC_UNIX_SOCKET"], "/run/proxy.sock")
+        # A surviving subscription type still travels with it.
+        self.assertEqual(hook.seat_proxy_env({**route, "CLAUDE_CODE_SUBSCRIPTION_TYPE": "team"}),
+                         {**route, "CLAUDE_CODE_OAUTH_TOKEN": hook.SEAT_PROXY_PLACEHOLDER,
+                          "CLAUDE_CODE_SUBSCRIPTION_TYPE": "team"})
+        # Only the console worker's seat-proxy route earns the placeholder: a
+        # base URL alone, another base URL or a socket alone is no seat proxy.
+        for other in ({"ANTHROPIC_BASE_URL": "http://localhost"},
+                      {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock", "ANTHROPIC_BASE_URL": "https://gateway.example"},
+                      {"ANTHROPIC_UNIX_SOCKET": "/run/proxy.sock"}):
+            self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", hook.seat_proxy_env(other))
+        # A real token is still never copied nor replaced.
+        self.assertEqual(hook.seat_proxy_env({**route, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-realtoken"}), route)
+
+    def test_the_placeholder_is_the_console_workers(self):
+        # The hook cannot import the console worker cheaply; the copies must agree.
+        for filename in ("console-worker.py", "code-mode-worker.py"):
+            source = (HERE / filename).read_text()
+            self.assertIn(f'SEAT_PROXY_PLACEHOLDER = "{hook.SEAT_PROXY_PLACEHOLDER}"', source, filename)
+        worker = (HERE / "console-worker.py").read_text()
+        self.assertIn(f'"ANTHROPIC_BASE_URL": "{hook.SEAT_PROXY_BASE_URL}"', worker)
+
     def test_the_human_started_turn_is_marked_for_the_decider(self):
         patch, calls = self.decided(["progress"])
         self.prompt()

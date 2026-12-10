@@ -546,13 +546,30 @@ PROXY_ENV = PROXY_ROUTE + PROXY_CREDENTIALS
 SEAT_PROXY_PLACEHOLDER = "seat-proxy-placeholder-not-a-credential"
 
 
+# console-worker.py seat_proxy_environment: the route a seat-proxied console runs with.
+SEAT_PROXY_BASE_URL = "http://localhost"
+
+
 def seat_proxy_env(environ):
-    """The seat-proxy route of this console. The two credential variables are
-    forwarded only with a route variable present and the token being the
-    proxy placeholder; any other token in the environment is never copied."""
+    """The seat-proxy route of this console. The credential variables go with
+    a route variable present and the token being the proxy placeholder; any
+    other token in the environment is never copied.
+
+    Claude Code (2.1.332 observed) strips its OAuth and subscription variables
+    from hook processes, so a seat-proxied console's hook sees the route
+    without the placeholder. The route that console-worker.py sets (its socket
+    and the localhost base URL) is itself the proof of a seat-proxied console,
+    so the hook supplies the placeholder, which names no account and which
+    the proxy replaces."""
     route = {key: environ[key] for key in PROXY_ROUTE if environ.get(key)}
-    if route and environ.get("CLAUDE_CODE_OAUTH_TOKEN") == SEAT_PROXY_PLACEHOLDER:
+    token = environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+    if route and token == SEAT_PROXY_PLACEHOLDER:
         route.update({key: environ[key] for key in PROXY_CREDENTIALS if environ.get(key)})
+    elif (not token and route.get("ANTHROPIC_UNIX_SOCKET")
+          and route.get("ANTHROPIC_BASE_URL") == SEAT_PROXY_BASE_URL):
+        route["CLAUDE_CODE_OAUTH_TOKEN"] = SEAT_PROXY_PLACEHOLDER
+        if environ.get("CLAUDE_CODE_SUBSCRIPTION_TYPE"):
+            route["CLAUDE_CODE_SUBSCRIPTION_TYPE"] = environ["CLAUDE_CODE_SUBSCRIPTION_TYPE"]
     return route
 
 
