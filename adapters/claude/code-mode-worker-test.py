@@ -2577,6 +2577,44 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
             "[Interaction controller]\nSession-authored context for the selected owned conversation."))
         self.assertFalse(self.module.session_authored_steer("From: Telegram\nWhy this duplicate ?"))
         self.assertFalse(self.module.session_authored_steer(None))
+        # A human message with priority="human" is never treated as session-authored,
+        # even if the human quotes "[Interaction controller]".
+        self.assertEqual(self.module.steer_author_kind({
+            "priority": "human",
+            "text": "[Interaction controller]\nQuoted text from logs",
+        }), "human")
+        self.assertEqual(self.module.steer_author_kind({
+            "text": "From: Telegram\nWhy this duplicate ?",
+        }), "human")
+        # Cross-topic session_request (non-goal) keeps live steer_reply (routed
+        # internally to the caller) with its own accurate delivery instructions.
+        req_text = (
+            "[Interaction controller]\n"
+            "Session-authored context for the selected owned conversation.\n"
+            'Transport provenance: {"kind":"session_request","session":{"chat_id":1,"thread_id":2}}\n'
+            "Current attributed input:\nCheck status."
+        )
+        self.assertEqual(self.module.steer_author_kind({"text": req_text}), "session_request")
+        # session_result and claude_goal controller packets are session_context:
+        # never given reply markers and never eligible for steer_reply.
+        res_text = (
+            "[Interaction controller]\n"
+            "Session-authored context for the selected owned conversation.\n"
+            'Transport provenance: {"kind":"session_result","session":{"chat_id":1,"thread_id":2}}\n'
+            "Current attributed input:\nSelected local session dependency returned."
+        )
+        self.assertEqual(self.module.steer_author_kind({"text": res_text}), "session_context")
+        goal_text = (
+            "[Interaction controller]\n"
+            "Session-authored context for the selected owned conversation.\n"
+            'Transport provenance: {"kind":"session_request","claude_goal":true}\n'
+            "Current attributed input:\n/goal keep going"
+        )
+        self.assertEqual(self.module.steer_author_kind({"text": goal_text}), "session_context")
+        # Session request instructions never claim the paired human wrote it.
+        inst = self.module.session_request_reply_instructions("abc", True)
+        self.assertIn("[Gateway reply abc]", inst)
+        self.assertNotIn("paired human wrote", inst)
 
     def test_text_after_a_marked_reply_is_kept_for_the_human(self):
         # Refactor, 2026-12-10 (turn 13609): the turn wrote a marked reply and
@@ -2613,6 +2651,62 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
             self.module.record_interim_reply(state, (row, text), {human}, rest)
             item = json.loads((state / self.module.INTERIM_REPLIES).read_text())
             self.assertEqual(item, {"source": row, "publish": True, "text": rest})
+
+    def test_session_only_and_multi_marked_blocks_never_leak_to_human(self):
+        human, req, ctx, row = [str(uuid4()) for _ in range(4)]
+        with patch.object(self.module.cmw, "send") as send:
+            # Session context block with NO trailing text: neither steer_reply
+            # nor turn text for the human.
+            ctx_only = f"[Gateway reply {ctx}]\nNoted relayed result.\n[Gateway end reply {ctx}]"
+            published = set()
+            self.assertEqual(
+                self.module.consume_marked_replies({}, (row, ctx_only), {ctx}, {ctx}, {ctx}, published),
+                (True, ""),
+            )
+            send.assert_not_called()
+            self.assertEqual(published, set())
+            # Cross-topic session_request block with NO trailing text: sends
+            # internal steer_reply to caller, but returns "" so last_text is
+            # never overwritten for the human.
+            req_only = (f"[Gateway reply {req}]\nHelper answer.\n"
+                        f"<daimon-result>{{}}</daimon-result>\n[Gateway end reply {req}]")
+            self.assertEqual(
+                self.module.consume_marked_replies({}, (row, req_only), {req}, {req}, set(), published),
+                (True, ""),
+            )
+            send.assert_called_once_with(
+                {}, "steer_reply", id=req, replyId=row,
+                text="Helper answer.\n<daimon-result>{}</daimon-result>",
+            )
+            self.assertEqual(published, {req})
+            # Consecutive marked blocks (session_context + human + trailing text):
+            # skips ctx, publishes human steer_reply, and preserves trailing text.
+            send.reset_mock()
+            published = set()
+            multi = (f"[Gateway reply {ctx}]\nIgnoring.\n[Gateway end reply {ctx}]\n\n"
+                     f"[Gateway reply {human}]\nGoal is active.\n[Gateway end reply {human}]\n\n"
+                     "Full explanation.")
+            self.assertEqual(
+                self.module.consume_marked_replies({}, (row, multi), {ctx, human}, {ctx}, {ctx}, published),
+                (True, "Full explanation."),
+            )
+            send.assert_called_once_with({}, "steer_reply", id=human, replyId=row, text="Goal is active.")
+            self.assertEqual(published, {human})
+            # Superseded single human marked block with no trailing text:
+            # publishes via steer_reply so the forwarder never leaks raw markers.
+            send.reset_mock()
+            published = set()
+            human_only = f"[Gateway reply {human}]\nGoal is active.\n[Gateway end reply {human}]"
+            self.assertEqual(
+                self.module.consume_marked_replies({}, (row, human_only), {human}, set(), set(),
+                                                   published, publish_single_human=True),
+                (True, ""),
+            )
+            send.assert_called_once_with({}, "steer_reply", id=human, replyId=row, text="Goal is active.")
+        with TemporaryDirectory() as root:
+            state = Path(root)
+            self.module.record_interim_reply(state, (row, ctx_only), {ctx}, publish=False)
+            self.assertEqual(self.module.interim_replies(state), {row: False})
 
     def test_a_reply_the_forwarder_publishes_is_not_also_a_recovered_answer(self):
         with TemporaryDirectory() as root:

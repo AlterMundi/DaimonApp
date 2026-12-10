@@ -111,13 +111,16 @@ topic (its own `/goal` set through the controller) is a round of its goal,
 never "una consulta que le delegó otra sesión". A receipt replayed after a
 Gateway restart shows nothing twice.
 
-Only the paired human's own messages are asked for a marked answer
-(`[Gateway reply ID]` … `[Gateway end reply ID]`). A session-authored input
-steered into the turn (another session's request or result) carries no reply
-markers, and a marked block addressed to one is never published as the
-human's answer. When text follows the end marker, the marked block is
-published as the answer to its own message and the rest as the turn's text,
-each once.
+Only the paired human's messages and non-goal cross-topic `session_request`
+handoffs carry marked reply instructions (`[Gateway reply ID]` …
+`[Gateway end reply ID]`), each naming its actual sender; a `session_request`
+live reply returns internally to the calling session, never as the human's
+answer. Attributed session context steered into a turn (`session_result`,
+`claude_goal`, etc.) carries no reply markers and never emits `steer_reply`. A
+marked block addressed to any session-authored input is never promoted to the
+turn's human answer or forwarded to Telegram. When text follows one or more
+closed marked blocks, each eligible block is published once to its own message
+and the trailing text becomes the turn's text (or interim reply).
 
 A request a session makes to its own topic (only a Claude goal control may)
 runs in the same native conversation and its answer is published there. Its
