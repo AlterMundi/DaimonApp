@@ -18,6 +18,11 @@ Read it there and do not copy it from an older record:
 - the Gateway release (`daimon-deploy status`: tag, commit, binary SHA-256);
 - the Claude Code version (`cliVersion` in the reference owner profile);
 - the Claude Agent SDK runtime named by `sdk`;
+- the Conversation app (the release's `dashboard/` package), from the same
+  release as the body's Gateway. An older app can send commands that a newer
+  Gateway refuses: with the general conversation on Claude, the Gateway
+  accepts a human's typed message only as `input submit-human` and refuses
+  the older `input submit`, so nothing the human sends from the app arrives;
 - the Matrix SDK and Cluster code each body runs, from the private operations
   record. Signed authority and wire-contract changes follow the Matrix
   receiver-compatible rollout runbook, not this one.
@@ -204,6 +209,19 @@ the old one, so confirm how to revoke a token before minting any.
      carried as the continuity seed. The fleet does not use the fresh-topic
      variant of the cutover document.
    - Settle uncertain deliveries by evidence only.
+7. **Deploy the Conversation app from the same release.**
+   - Copy the release's `dashboard/` and `scripts/` into a new directory
+     and select it with the app unit's drop-in (`WorkingDirectory` and
+     `PYTHONPATH`). Keep the previous directory, drop-in and unit file for
+     rollback.
+   - Before the restart, check that the app's Python environment satisfies
+     the release's `dashboard/requirements.lock`, and that `create_app()`
+     builds with the body's configuration as the service user.
+   - Restart only the app unit, while no Gateway turn runs.
+   - Read back: the unit is active, the running process uses the new
+     directory, its provider sends `input submit-human`, and `/health`
+     answers. Do not send a test message; the human's next message is the
+     live test.
 
 Allowed owner-control verbs during the pass:
 
@@ -255,6 +273,8 @@ uncertain inputs as information, and it exits 0 when every check passes.
 Then confirm on the real path:
 
 - `--observe-status` of a topic names Code Mode and a pool slot;
+- the Conversation app runs the release's `dashboard/`. The check script
+  does not cover the app yet, so read it back as in cutover step 7;
 - the being answers the next real message from its human on Claude;
 - the identity readback matches the being.
 
@@ -274,6 +294,9 @@ If the old binary refuses the migrated journal, restore the pre-cutover
 `backup()`. First list from the new journal what arrived in between and report
 it. Never replay it. TeleDaimon has already advanced the Telegram offset, so
 those updates do not come back.
+
+To roll back the Conversation app alone, restore its previous drop-in,
+reload systemd and restart only the app unit.
 
 Before verification, `topic_harness_migration.py revert` withdraws a topic's
 seed and console selection. Once a Claude turn has consumed the seed, recover
