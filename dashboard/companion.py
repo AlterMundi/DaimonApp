@@ -10,8 +10,17 @@ import time
 import tomllib
 import uuid
 
+from .alerts import has_bot
 from .private_state import private_directory, read_json, write_json
 from scripts.speech_render import directory, sync_directory, lock, RenderError
+
+
+def read_only_alerts(config, provider):
+    """Alerts on a web-only application: only the read-only receiver that
+    carries the daimon report (no delivery, no menu attention, no bot)."""
+    alerts = config.get('alerts', {})
+    return (alerts.get('deliver', False) is False and alerts.get('menu_attention', False) is False
+            and not has_bot(provider))
 
 
 def application_identity(config, provider):
@@ -24,7 +33,7 @@ def application_identity(config, provider):
             or not isinstance(human_ref, str) or not re.fullmatch(r'human:[A-Za-z0-9:._/-]{1,240}', human_ref)
             or any(key in config for key in ('bot_id', 'bot_username', 'miniapp_short_name'))
             or getattr(provider, 'receiver', {}).get('telegram', {}).get('enabled') is not False
-            or config.get('alerts', {}).get('enabled') is True
+            or (config.get('alerts', {}).get('enabled') is True and not read_only_alerts(config, provider))
             or config.get('traffic', {}).get('enabled') is True):
         raise ValueError('Web-only application requires disabled Telegram and no bot adapters')
     return {'application_id': ident, 'human_ref': human_ref}
