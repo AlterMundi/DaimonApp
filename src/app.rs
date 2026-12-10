@@ -2926,7 +2926,9 @@ impl App {
     /// controller creation do. A folder that cannot be allocated leaves the
     /// topic in the receiving defaults; the topic still works.
     fn prepare_new_topic(&self, key: SessionKey, user: i64, title: Option<&str>) {
-        if !self.shared.store.new_topic_policy_applies(key, user) {
+        if !self.shared.store.new_topic_policy_applies(key, user)
+            && !self.own_folder_applies(key, user)
+        {
             return;
         }
         let prepared = (|| -> Result<()> {
@@ -2952,6 +2954,21 @@ impl App {
             tracing::warn!(chat = key.chat_id, topic = key.thread_id, %error,
                 "New topic keeps the receiving defaults directory");
         }
+    }
+
+    /// Every owned topic other than the integrating entry starts in its own
+    /// folder when a topic workspace root is configured, whichever harness
+    /// serves it, so no topic is first seen in the shared default directory.
+    /// A worker whose directory is fixed by its own profile keeps it.
+    fn own_folder_applies(&self, key: SessionKey, user: i64) -> bool {
+        self.shared.config.interaction.as_ref().is_some_and(|cfg| {
+            cfg.chat_id == key.chat_id
+                && cfg.human_id == user
+                && key.thread_id > 0
+                && key.thread_id != cfg.topic_id
+                && cfg.topic_workspace_root.is_some()
+                && !creation::topic_workspace_fixed_worker(cfg, key)
+        })
     }
 
     fn managed_topic_workspace_root(&self, chat: i64, human: i64) -> Result<Option<PathBuf>> {

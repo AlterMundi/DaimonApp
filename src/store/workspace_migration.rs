@@ -403,6 +403,7 @@ impl Store {
             topic_native_session_on(&tx, session, &migration.harness)? == migration.native_session,
             "Topic native session changed after preparation"
         );
+        super::ensure_cwd_unshared_on(&tx, key, &migration.target_cwd)?;
         let changed = tx.execute(
             "UPDATE sessions SET cwd=?2,updated_at=?4 WHERE id=?1 AND cwd=?3 AND busy=0",
             params![

@@ -332,6 +332,44 @@ fn maintenance_writer_held_on(conn: &Connection, key: SessionKey) -> Result<bool
     )?)
 }
 
+/// Refuse to bind `key` to a directory another live conversation already
+/// uses: the same working directory, or one inside (or containing) a folder
+/// another conversation has claimed. Every topic keeps its own folder; a
+/// retired topic holds none. See docs/topic-workspace-migration.md.
+pub(crate) fn ensure_cwd_unshared_on(conn: &Connection, key: SessionKey, cwd: &Path) -> Result<()> {
+    let canonical = cwd.canonicalize().ok();
+    let candidates: Vec<&Path> = std::iter::once(cwd).chain(canonical.as_deref()).collect();
+    let mut statement = conn.prepare(
+        "SELECT thread_id, cwd, topic_folder FROM sessions s
+         WHERE NOT (chat_id=?1 AND thread_id=?2)
+           AND NOT EXISTS(SELECT 1 FROM bot_state b
+             WHERE b.key='native_writer_hold:'||s.chat_id||':'||s.thread_id
+               AND b.value LIKE 'retired-topic:%')",
+    )?;
+    let rows = statement.query_map(params![key.chat_id, key.thread_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (thread, other, folder) = row?;
+        let shared = candidates.iter().any(|path| {
+            *path == Path::new(&other)
+                || folder
+                    .as_deref()
+                    .map(Path::new)
+                    .is_some_and(|folder| path.starts_with(folder) || folder.starts_with(path))
+        });
+        anyhow::ensure!(
+            !shared,
+            "Another conversation (topic {thread}) already uses this directory; each topic keeps its own folder"
+        );
+    }
+    Ok(())
+}
+
 fn validate_workspace_adoption_on(
     conn: &Connection,
     key: SessionKey,
@@ -1646,6 +1684,7 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         validate_workspace_adoption_on(&tx, key, human, session)?;
+        ensure_cwd_unshared_on(&tx, key, Path::new(cwd))?;
         anyhow::ensure!(
             tx.execute(
                 "UPDATE sessions SET cwd=?2, updated_at=?3 WHERE id=?1",
@@ -1658,8 +1697,9 @@ impl Store {
     }
 
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
-        self.update_session_field(
-            key,
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        ensure_cwd_unshared_on(&conn, key, cwd)?;
+        let changed = conn.execute(
             "UPDATE sessions SET cwd = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![
                 key.chat_id,
@@ -1667,7 +1707,14 @@ impl Store {
                 cwd.display().to_string(),
                 now_string()
             ],
-        )
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "session not found for chat_id={} thread_id={}",
+            key.chat_id,
+            key.thread_id
+        );
+        Ok(())
     }
 
     pub fn set_session_model(&self, key: SessionKey, model: Option<&str>) -> Result<()> {
@@ -3525,6 +3572,49 @@ mod tests {
             tx.commit().unwrap();
         }
         other.execute(write, []).unwrap();
+    }
+
+    #[test]
+    fn a_topic_cannot_bind_a_directory_another_conversation_uses() {
+        let db = NamedTempFile::new().unwrap();
+        let dirs = tempfile::tempdir().unwrap();
+        let store = Store::open(db.path(), &[100], &defaults()).unwrap();
+        let first = SessionKey::new(100, Some(10));
+        let second = SessionKey::new(100, Some(11));
+        let retired = SessionKey::new(100, Some(12));
+        for key in [first, second, retired] {
+            store.ensure_session(key, 100, &defaults()).unwrap();
+        }
+        let folder = dirs.path().join("First--100-10");
+        std::fs::create_dir(&folder).unwrap();
+        store
+            .reserve_topic_folder(first, 100, &folder, None)
+            .unwrap();
+        store.set_session_cwd(first, &folder).unwrap();
+        // The same directory, a checkout inside it, or a parent holding it.
+        for taken in [
+            folder.clone(),
+            folder.join("checkout"),
+            dirs.path().to_path_buf(),
+        ] {
+            let refused = store.set_session_cwd(second, &taken).unwrap_err();
+            assert!(refused.to_string().contains("topic 10"), "{refused:#}");
+        }
+        let elsewhere = dirs.path().join("Second--100-11");
+        std::fs::create_dir(&elsewhere).unwrap();
+        store.set_session_cwd(second, &elsewhere).unwrap();
+        // The topic itself may select a checkout inside its own folder.
+        store
+            .set_session_cwd(first, &folder.join("checkout"))
+            .unwrap();
+        // A retired topic holds no directory.
+        let old = dirs.path().join("Old--100-12");
+        store.set_session_cwd(retired, &old).unwrap();
+        assert!(store.set_session_cwd(second, &old).is_err());
+        store
+            .save_bot_state("native_writer_hold:100:12", "retired-topic:fixture")
+            .unwrap();
+        store.set_session_cwd(second, &old).unwrap();
     }
 
     pub(super) fn defaults() -> SessionDefaults {

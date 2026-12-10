@@ -158,12 +158,12 @@ impl Store {
         )? == 1)
     }
 
-    /// A defaulted topic that has not started any work and does not run in its
-    /// own conversation folder yet.
+    /// An owned topic that has not started any work and does not run in its
+    /// own conversation folder yet, whatever harness it was first seen with.
     pub(crate) fn new_topic_folder_pending(&self, key: SessionKey, human: i64) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions s JOIN new_topic_harness n ON n.session_id=s.id
+            "SELECT EXISTS(SELECT 1 FROM sessions s
                JOIN users u ON u.tg_user_id=s.creator_user_id
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1
                AND s.busy=0 AND s.codex_thread_id IS NULL
@@ -175,7 +175,7 @@ impl Store {
         )?)
     }
 
-    /// Start a pristine defaulted topic in the folder reserved for it.
+    /// Start a pristine topic in the folder reserved for it.
     pub(crate) fn adopt_new_topic_folder(
         &self,
         key: SessionKey,
@@ -190,13 +190,13 @@ impl Store {
         let folder = folder.to_str().context("Topic folder is not UTF-8")?;
         let cwd = cwd.to_str().context("Topic directory is not UTF-8")?;
         let conn = self.conn.lock().expect("store mutex poisoned");
+        ensure_cwd_unshared_on(&conn, key, Path::new(cwd))?;
         let changed = conn.execute(
             "UPDATE sessions SET cwd=?5,updated_at=?6
              WHERE chat_id=?1 AND thread_id=?2 AND creator_user_id=?3
                AND topic_folder=?4 AND topic_folder_owner=?3
                AND busy=0 AND codex_thread_id IS NULL
-               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id)
-               AND EXISTS(SELECT 1 FROM new_topic_harness n WHERE n.session_id=sessions.id)",
+               AND NOT EXISTS(SELECT 1 FROM turns t WHERE t.session_id=sessions.id)",
             params![key.chat_id, key.thread_id, human, folder, cwd, now_string()],
         )?;
         anyhow::ensure!(changed == 1, "The new topic started work or changed owner");
@@ -398,5 +398,24 @@ mod tests {
         store.ensure_session(worked, 100, &defaults).unwrap();
         store.set_session_codex_thread(worked, "native-21").unwrap();
         assert!(!store.new_topic_folder_pending(worked, 100).unwrap());
+    }
+
+    #[test]
+    fn a_pristine_topic_without_the_policy_also_moves_into_its_own_folder() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(30));
+        store.ensure_session(key, 100, &defaults).unwrap();
+        assert!(store.new_topic_harness(key, 100).unwrap().is_none());
+        assert!(store.new_topic_folder_pending(key, 100).unwrap());
+        let path = folder.path().join("Plain--100-30");
+        store.reserve_topic_folder(key, 100, &path, None).unwrap();
+        store
+            .adopt_new_topic_folder(key, 100, &path, &path)
+            .unwrap();
+        assert_eq!(store.get_session(key).unwrap().unwrap().cwd, path);
+        assert!(!store.new_topic_folder_pending(key, 100).unwrap());
     }
 }

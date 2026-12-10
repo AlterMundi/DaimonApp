@@ -6500,6 +6500,21 @@ async fn new_forum_topics_take_the_owner_selected_harness_in_their_own_folder() 
     assert!(routing::portable_topic(&app.shared, key).is_some());
     app.prepare_new_topic(SessionKey::new(100, Some(90)), 100, None);
     assert!(routing::portable_topic(&app.shared, SessionKey::new(100, Some(90))).is_none());
+    // Without a new-topic harness a new topic still starts in its own
+    // folder, never in the shared default directory.
+    assert_eq!(
+        app.shared
+            .store
+            .get_session(SessionKey::new(100, Some(90)))
+            .unwrap()
+            .unwrap()
+            .cwd,
+        topics.join("Topic--100-90")
+    );
+    // The integrating entry keeps its configured directory.
+    let entry = SessionKey::new(100, Some(config.interaction.as_ref().unwrap().topic_id));
+    app.prepare_new_topic(entry, 100, None);
+    assert!(app.shared.store.topic_folder(entry, 100).unwrap().is_none());
     drop(app);
     config.interaction.as_mut().unwrap().claude_foreground = None;
     let refused = App::bootstrap(config).await.err().unwrap();

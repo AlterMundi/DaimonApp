@@ -13,6 +13,23 @@ It also reports the exact execution binding and retained output identity
 available to Gateway and whether a writer is active or fenced.
 It does not allocate a folder, clone, write checkpoints, or switch cwd.
 
+## One folder per topic
+
+With `interaction.topic_workspace_root` configured, every owned topic other
+than the integrating entry starts in its own folder the first time Gateway
+sees it (its creation event or its first message), whichever harness serves
+it, instead of the shared `codex.default_cwd`. Workers whose directory is fixed
+by their own profile (Qwen, MiniMax, Antigravity CLI, Goose stores) keep it.
+Topics seen before this rule that already started work keep their directory
+until the owner migrates them as described here.
+
+Gateway refuses to bind a conversation to a directory another live
+conversation uses: the same working directory, or one inside or containing a
+folder another conversation has claimed. The check covers `/cwd`, the session
+workspace control, `topics workspace set-cwd`, a migration `commit` and the
+first-sight folder adoption. A retired topic holds no directory. A body
+without a topic workspace root keeps creating topics in its default directory.
+
 ## Prepare, commit and abort
 
 The local operator runs these through the same control route. The migration ID
