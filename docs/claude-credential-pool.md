@@ -483,6 +483,12 @@ CLAUDE_CODE_OAUTH_TOKEN=seat-proxy-placeholder-not-a-credential CLAUDE_CODE_SUBS
 `ANTHROPIC_BASE_URL=http://localhost` is required with the socket. Without
 it, Claude Code 2.1.325 refuses every request as a connection error.
 
+Claude Code 2.1.332 strips the OAuth and subscription variables from hook
+processes but keeps the route. The loop guard's decider
+(`human-waiting-hook.py`) therefore supplies the placeholder itself when it
+sees exactly this route (the socket and `http://localhost`) with no token;
+it never copies or replaces any other token.
+
 For each request, the proxy:
 
 1. asks the broker for a lease (`account-pool.py lease`, key
