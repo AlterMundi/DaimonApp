@@ -49,7 +49,22 @@ for path in files:
         if updated != original:
             path.write_text(updated)
 PY
-  if (( media_attempt > 0 )); then
+  # Some runner images ship no Ubuntu archive entry at all (an apt update there
+  # only reaches third-party repositories and ffmpeg is "unable to locate");
+  # an unreferenced apt-mirrors.txt does not count as a source.
+  # Add the signed Ubuntu archive for this mirror, with the system keyring.
+  added_source=0
+  echo "APT archive entries:"; grep -rhsE '^(URIs:|Components:|deb )' /etc/apt/sources.list /etc/apt/sources.list.d || true
+  if ! grep -rqsE '(archive|ports)\.ubuntu\.com/ubuntu|mirrors\.edge\.kernel\.org/ubuntu' \
+      /etc/apt/sources.list /etc/apt/sources.list.d; then
+    keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+    [[ -f "$keyring" ]] || { echo "Ubuntu archive keyring missing" >&2; exit 1; }
+    printf 'Types: deb\nURIs: %s\nSuites: %s %s-updates %s-security\nComponents: main universe\nSigned-By: %s\n' \
+      "$mirror" "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" "$keyring" \
+      | sudo tee /etc/apt/sources.list.d/ci-ubuntu-archive.sources >/dev/null
+    added_source=1
+  fi
+  if (( media_attempt > 0 || added_source )); then
     run_apt 35 update || continue
   fi
   media_attempt=$((media_attempt + 1))
