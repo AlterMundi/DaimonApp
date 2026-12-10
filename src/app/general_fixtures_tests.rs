@@ -2142,3 +2142,104 @@ impl Fixture {
         self
     }
 }
+
+/// A topic whose console cannot start is told to the Claude-served general
+/// once, with its redacted last screen, and resolved once; the human gets no
+/// alert of it and nothing is started in the failing topic.
+#[tokio::test]
+async fn claude_general_is_told_once_when_a_topic_console_cannot_start() {
+    let fixture = Fixture::new(false, false);
+    let entry = fixture.entry;
+    let topic = SessionKey::new(entry.chat_id, Some(5));
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    app.ensure_session(topic, HUMAN).unwrap();
+    let session = app.shared.store.get_session(topic).unwrap().unwrap().id;
+    let consoles = fixture.path("consoles");
+    std::fs::create_dir_all(consoles.join(session.to_string())).unwrap();
+    std::fs::write(
+        consoles.join(session.to_string()).join("last-screen.txt"),
+        "it can't be resumed\n  claude --resume 0f0e0d0c-0b0a-4909-8807-060504030201\nCLAUDE_EXITED=1\n",
+    )
+    .unwrap();
+    let store = &app.shared.store;
+    let fail = || {
+        store
+            .settled_turn_for_test(topic, HUMAN, "failed", Some("console_unit_start_failed"))
+            .unwrap()
+    };
+    fail();
+    topic_failure_alerts::run_in(&app, HUMAN, Some(&consoles))
+        .await
+        .unwrap();
+    assert!(
+        deliveries(&app, entry).is_empty(),
+        "One failed start is not an episode"
+    );
+    fail();
+    topic_failure_alerts::run_in(&app, HUMAN, Some(&consoles))
+        .await
+        .unwrap();
+    let opened = wait_for("the alert delivery", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(opened["kind"], "topic_failure_alert");
+    assert!(opened["source"].as_str().unwrap().ends_with(":open"));
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 1, "{starts:#?}");
+    assert_eq!(starts[0]["humanOriginal"], false);
+    assert_eq!(starts[0]["routedHostAccess"], true);
+    let text = starts[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("[Gateway topic alert"), "{text}");
+    assert!(text.contains("console_unit_start_failed"), "{text}");
+    assert!(text.contains("CLAUDE_EXITED=1"), "{text}");
+    assert!(text.contains("--resume <id>"), "{text}");
+    assert!(!text.contains("0f0e0d0c"), "{text}");
+
+    // Later failures of the episode and later passes tell nothing new.
+    for _ in 0..3 {
+        fail();
+        topic_failure_alerts::run_in(&app, HUMAN, Some(&consoles))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(deliveries(&app, entry).len(), 1);
+    assert_eq!(fixture.starts().len(), 1);
+
+    // A completed turn resolves it once.
+    store
+        .settled_turn_for_test(topic, HUMAN, "completed", None)
+        .unwrap();
+    topic_failure_alerts::run_in(&app, HUMAN, Some(&consoles))
+        .await
+        .unwrap();
+    wait_for("the resolution delivery", || {
+        (deliveries(&app, entry)
+            .iter()
+            .filter(|d| d["phase"] == "delivered")
+            .count()
+            == 2)
+            .then_some(())
+    })
+    .await;
+    for _ in 0..2 {
+        topic_failure_alerts::run_in(&app, HUMAN, Some(&consoles))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 2, "{starts:#?}");
+    let resolved = starts[1]["text"].as_str().unwrap();
+    assert!(resolved.contains("completed a turn again"), "{resolved}");
+    assert!(!resolved.contains("CLAUDE_EXITED"), "{resolved}");
+    // The alert is only part of the general conversation's own exchange.
+    for (kind, preview) in echoes(&app) {
+        if preview.contains("topic_failure_alert") || preview.contains("Gateway topic alert") {
+            assert!(kind.starts_with("portable_general"), "{kind}: {preview}");
+        }
+    }
+}
