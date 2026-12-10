@@ -45,6 +45,7 @@ Development = "/your-development-mount"
 # deliver = false # Enable after qualifying this bot/destination and service grants.
 # language = "es" # Human notice language from dashboard/alert_lexicon.json; default: telegram.human_request_language.
 # human_grace_seconds = 180 # Incidents resolved within this grace never notify the human (0-3600).
+# daimon_scopes = ["your-daimon-scope"] # Route-less scopes read only into the daimon report (docs/alerts.md).
 # [alerts.questbook] # One card per human-actionable incident in the responsible human's Questbook (docs/alerts.md).
 # responsibility_file = "/private/alerts/responsibility.json"
 # [alerts.session_briefs] # Context this body adds to Claude pool breaker incidents about its sessions (docs/claude-credential-pool.md#pool-breaker).
