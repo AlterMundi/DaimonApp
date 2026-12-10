@@ -25,6 +25,11 @@ loop natively: its interrupt key while Claude works, then `/goal clear`. It
 reports what the transcript confirmed through `topics loop-stop`. Nothing
 else is typed and nothing outside this console is touched.
 
+Explicit progress updates: a closed "[Gateway update] … [Gateway end update]"
+block in a main-thread message that calls a tool is posted once as its own
+message, its source derived from the native message uuid and the block index.
+Other text beside a tool call is never posted.
+
 With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
 while no Gateway turn is collecting (a native goal or a queued reply that
@@ -35,6 +40,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -312,6 +318,44 @@ def handle_loop_stop(state, reply, chat, thread, gateway, config, stopper=None, 
 
 
 INTERIM_REPLIES = "interim-replies"
+UPDATE_OPEN = "[Gateway update]"
+UPDATE_CLOSE = "[Gateway end update]"
+UPDATE_BLOCK = re.compile(r"^[ \t]*\[Gateway update\][ \t]*\n(.*?)^[ \t]*\[Gateway end update\][ \t]*(?:\n|\Z)",
+                          re.M | re.S)
+
+
+def update_blocks(text):
+    """(updates, rest): the closed [Gateway update] blocks of `text` in order and
+    the text around them. An unclosed block stays in `rest`."""
+    if not isinstance(text, str) or UPDATE_OPEN not in text:
+        return [], text or ""
+    updates = [found.strip() for found in UPDATE_BLOCK.findall(text)]
+    rest = re.sub(r"\n{3,}", "\n\n", UPDATE_BLOCK.sub("", text)).strip()
+    return [update for update in updates if update], rest
+
+
+def progress_updates(row):
+    """The explicit progress updates a main-thread message that calls a tool
+    wrote for the human, or []. Other text beside a tool call (narration) is
+    never published; a finished reply (end_turn) is published whole."""
+    if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain") or not row.get("uuid"):
+        return []
+    message = row.get("message") or {}
+    if message.get("stop_reason") != "tool_use" or not isinstance(message.get("content"), list):
+        return []
+    text = "".join(item.get("text", "") for item in message["content"]
+                   if isinstance(item, dict) and item.get("type") == "text")
+    return update_blocks(text)[0]
+
+
+def update_sources(source, count):
+    """One stable source per update block of a native message: Gateway
+    deduplicates by it, so an update is published once however often it is read."""
+    try:
+        namespace = uuid.UUID(source)
+    except ValueError:
+        namespace = uuid.uuid5(uuid.NAMESPACE_URL, source)
+    return [str(uuid.uuid5(namespace, f"update-{index}")) for index in range(count)]
 
 
 def interim_replies(state):
@@ -399,16 +443,30 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
             notice = text is not None
-        if text:
+        updates = progress_updates(row) if text is None else []
+        if updates:
+            # Explicit progress updates inside or outside a turn: each block is
+            # its own message, once (its source derives from the native message).
+            parts, sources, firsts = [], [], []
+            for update, source in zip(updates, update_sources(row["uuid"], len(updates))):
+                pieces = split_reply(update)
+                parts += pieces
+                sources += part_sources(source, len(pieces))
+                firsts += [source] * len(pieces)
+        elif text:
             parts = split_reply(text)
             sources = part_sources(row["uuid"], len(parts))
+            firsts = [sources[0]] * len(parts)
+        if text or updates:
             done = cursor["done"] if cursor["pending"] == row["uuid"] else 0
             at = produced_at(row)
-            meta = ",".join([*([f"at={at}"] if at is not None else []), f"first={sources[0]}",
-                             *(["prompt=1"] if cursor.get("prompt") else []),
-                             *(["notice=1"] if notice else [])])
+
+            def meta_of(index):
+                return ",".join([*([f"at={at}"] if at is not None else []), f"first={firsts[index]}",
+                                 *(["prompt=1"] if cursor.get("prompt") else []),
+                                 *(["notice=1"] if notice else [])])
             for index in range(done, len(parts)):
-                result = send(gateway, config, chat, thread, sources[index], parts[index], meta)
+                result = send(gateway, config, chat, thread, sources[index], parts[index], meta_of(index))
                 accepted, reply = result if isinstance(result, tuple) else (result, {})
                 if accepted and reply.get("loop_stop"):
                     handle_loop_stop(state, reply, chat, thread, gateway, config)

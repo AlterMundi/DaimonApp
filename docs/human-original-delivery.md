@@ -123,6 +123,18 @@ listed reply is never also recovered as a turn's answer from its terminal
 receipt. Each complete reply therefore reaches the topic once, as the
 session's own output.
 
+**Answers to messages steered into a running turn.** A paired human's message
+pasted into the running turn owes a visible answer before the console runs
+another main-thread tool (`docs/human-waiting.md`, "A steered human message
+owes a visible answer"). With live replies the closed
+`[Gateway reply <id>] … [Gateway end reply <id>]` block is published as that
+message's `steer_reply` as soon as the message that calls the next tool
+records it, once; the turn's final answer does not repeat it. Progress the
+session means for the human while it keeps working goes in
+`[Gateway update] … [Gateway end update]` blocks, which the forwarder posts
+once each as their own messages; other text beside tool calls is not
+published.
+
 **Publication.** A reply part that Telegram definitely refused with 429
 `retry_after` was not sent. Gateway returns the reply to `reserved` and
 projects it again after the advertised wait. A lost response after a possible

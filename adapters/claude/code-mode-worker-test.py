@@ -720,6 +720,133 @@ row(type="system", subtype="turn_duration")
             effect = (base / "effect.txt").read_text() if (base / "effect.txt").exists() else None
             return frames, exit_, decisions, effect, steer, native
 
+    def test_a_human_steer_owes_a_reply_published_beside_its_tool_call_once(self):
+        """Nicolás, 2026-12-10: the answer to a mid-turn message is published as
+        soon as the message that calls the next tool records it, once, and the
+        turn's answer at its end does not repeat it."""
+        harness = r"""import importlib.util, json, subprocess, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, native = Path(sys.argv[2]), sys.argv[3]
+transcript = state / "transcript.jsonl"
+transcript.touch()
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+fake = subprocess.Popen([sys.executable, "-B", sys.argv[4], str(state), native])
+pastes = []
+
+def paste(packet):
+    pastes.append(packet)
+    name = "original" if len(pastes) == 1 else "steer"
+    (state / (name + ".tmp")).write_text(packet)
+    (state / (name + ".tmp")).rename(state / name)
+
+console = SimpleNamespace(state=state, owned_server=lambda: True, running_session=lambda: native,
+                          screen=lambda: "", paste=paste, server_alive=lambda: True,
+                          native_pid=lambda: fake.pid, key=lambda name: None, working=lambda: False)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+try:
+    worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coordinates,
+                    lambda value: worker.cmw.send(coordinates, "outcome", outcome=value),
+                    console, False, None)
+finally:
+    fake.wait(timeout=60)
+"""
+        native_fixture = r"""import json, sys, time
+from pathlib import Path
+from uuid import uuid4
+
+state, native = Path(sys.argv[1]), sys.argv[2]
+transcript = state / "transcript.jsonl"
+parent = None
+def row(**fields):
+    global parent
+    fields.setdefault("uuid", str(uuid4()))
+    value = dict(sessionId=native, parentUuid=parent, **fields)
+    parent = fields["uuid"]
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(value) + "\n")
+    return value
+def wait_for(name, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not (state / name).exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("missing " + name)
+        time.sleep(.05)
+    return (state / name).read_text()
+
+row(type="user", message={"content": wait_for("original")})
+row(type="assistant", requestId="req_1", message={"content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash",
+                                                              "input": {}}], "stop_reason": "tool_use"})
+(state / "tool-running").touch()
+steer = wait_for("steer")
+sid = steer.split("]", 1)[0].rsplit(" ", 1)[1]
+row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]})
+row(type="attachment", attachment={"type": "queued_command", "prompt": steer})
+(state / "owed-at-steer").write_text((state / "steers-owed.json").read_text())
+reply = "[Gateway reply %s]\nVa bien, sigo con el PR.\n[Gateway end reply %s]\nNow the tests." % (sid, sid)
+row(type="assistant", requestId="req_2", message={"content": [{"type": "text", "text": reply}],
+                                                  "stop_reason": "tool_use"})
+row(type="assistant", requestId="req_2", message={"content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash",
+                                                              "input": {}}], "stop_reason": "tool_use"})
+# The tool result waits for the published reply: nothing here depends on it.
+wait_for("release")
+(state / "owed-after-reply").write_text(str((state / "steers-owed.json").exists()))
+row(type="user", message={"content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "ok"}]})
+row(type="assistant", requestId="req_3", message={"content": [{"type": "text", "text": "Done: PR open."}],
+                                                  "stop_reason": "end_turn"})
+row(type="system", subtype="stop_hook_summary", preventedContinuation=False)
+row(type="system", subtype="turn_duration")
+"""
+        with TemporaryDirectory(prefix="claude-console-owed-") as root:
+            base = Path(root)
+            fixture = base / "native-fixture.py"
+            fixture.write_text(native_fixture)
+            native = str(uuid4())
+            coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+            steer = str(uuid4())
+            child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", harness, str(CONSOLE), root, native,
+                                      str(fixture)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            frames = []
+            with child:
+                try:
+                    send(child, dict(**coords, type="start", freshNativeSessionId=native,
+                                     text="Fixture original", humanOriginal=True))
+                    read(child)
+                    send(child, dict(**coords, type="submission_decision", committed=True, steering=True,
+                                     liveCorrectionReplies=True, observeAcceptance=True))
+                    deadline = time.monotonic() + 20
+                    while not (base / "tool-running").exists():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.05)
+                    send(child, dict(**coords, type="steer", id=steer, text="¿Cómo va?", priority="human"))
+                    while True:
+                        frame = read(child)
+                        frames.append(frame)
+                        if frame["type"] == "steer_reply":
+                            (base / "release").touch()
+                        if frame["type"] == "outcome":
+                            break
+                    self.assertEqual(child.wait(timeout=60), 0)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            owed = json.loads((base / "owed-at-steer").read_text())
+            self.assertEqual([item["id"] for item in owed["steers"]], [steer])
+            self.assertEqual((base / "owed-after-reply").read_text(), "False")
+            self.assertFalse((base / "steers-owed.json").exists())
+        replies = [frame for frame in frames if frame["type"] == "steer_reply"]
+        self.assertEqual([(frame["id"], frame["text"]) for frame in replies], [(steer, "Va bien, sigo con el PR.")])
+        outcome = frames[-1]["outcome"]
+        self.assertEqual(outcome["phase"], "completed")
+        self.assertEqual(outcome["text"], "Done: PR open.")
+        self.assertNotIn("Gateway reply", json.dumps(frames))
+
     def test_human_steer_cuts_a_cancellable_wait_and_continues_the_same_turn(self):
         frames, exit_, decisions, _, steer, native = self.run_aggressive_steer("sleep 45")
         kinds = [frame["type"] for frame in frames]
@@ -2707,6 +2834,93 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
             state = Path(root)
             self.module.record_interim_reply(state, (row, ctx_only), {ctx}, publish=False)
             self.assertEqual(self.module.interim_replies(state), {row: False})
+
+    def test_a_marked_reply_beside_a_tool_call_is_published_at_once_and_once(self):
+        # Nicolás, 2026-12-10: answers to his mid-turn messages are never lost
+        # and never wait for the next tool result or the turn's end.
+        human, row = str(uuid4()), self.reply("", "tool_use")
+        marked = f"[Gateway reply {human}]\nVa bien, sigo.\n[Gateway end reply {human}]"
+        row["message"]["content"][0]["text"] = marked
+        published = set()
+        with patch.object(self.module.cmw, "send") as send:
+            text = self.module.marked_turn_text({}, row, marked, True, {human}, set(), set(), published)
+            # Published now, and never the turn's text (no second publication at its end).
+            self.assertEqual(text, ("", False))
+            send.assert_called_once_with({}, "steer_reply", id=human, replyId=row["uuid"], text="Va bien, sigo.")
+            self.assertEqual(published, {human})
+            # The same block read again (a repeated poll or a later restatement) is not sent again.
+            again = self.reply(marked, "tool_use")
+            self.assertEqual(self.module.marked_turn_text({}, again, marked, True, {human}, set(), set(),
+                                                          published), ("", False))
+            self.assertEqual(send.call_count, 1)
+            # The final reply is the turn's answer, without the published block.
+            self.assertEqual(self.module.marked_turn_text({}, self.reply("Listo: PR abierto."),
+                                                          "Listo: PR abierto.", True, {human}, set(), set(),
+                                                          published), ("Listo: PR abierto.", True))
+            self.assertEqual(send.call_count, 1)
+            # In a finished reply the single block stays the turn's answer, as before.
+            other = str(uuid4())
+            final = f"[Gateway reply {other}]\nSí.\n[Gateway end reply {other}]"
+            self.assertEqual(self.module.marked_turn_text({}, self.reply(final), final, True, {other}, set(), set(),
+                                                          published), ("Sí.", True))
+            self.assertEqual(send.call_count, 1)
+            # A session-only block beside a tool call is neither sent nor text for the human.
+            ctx = str(uuid4())
+            block = f"[Gateway reply {ctx}]\nNoted.\n[Gateway end reply {ctx}]"
+            self.assertEqual(self.module.marked_turn_text({}, self.reply(block, "tool_use"), block, True, {ctx},
+                                                          {ctx}, {ctx}, published), ("", False))
+            self.assertEqual(send.call_count, 1)
+
+    def test_progress_updates_belong_to_the_forwarder_and_narration_stays_text(self):
+        update = "Checking the tests.\n[Gateway update]\nTests pass; opening the PR.\n[Gateway end update]"
+        row = self.reply(update, "tool_use")
+        with patch.object(self.module.cmw, "send") as send:
+            self.assertEqual(self.module.marked_turn_text({}, row, update, True, set(), set(), set(), set()),
+                             ("Checking the tests.", True))
+            only = "[Gateway update]\nHalfway.\n[Gateway end update]"
+            self.assertEqual(self.module.marked_turn_text({}, self.reply(only, "tool_use"), only, True, set(),
+                                                          set(), set(), set()), ("", False))
+            send.assert_not_called()
+        instructions = self.module.steer_reply_instructions(str(uuid4()), goal=False)
+        self.assertIn("[Gateway update]", instructions)
+        self.assertIn("[Gateway end update]", instructions)
+        self.assertIn("tool calls are refused", instructions)
+
+    def test_only_human_steers_owe_a_visible_answer(self):
+        turn = str(uuid4())
+        request = ("[Interaction controller]\nSession-authored context for the selected owned conversation.\n"
+                   'Transport provenance: {"kind":"session_request","session":{"chat_id":1,"thread_id":2}}\n'
+                   "Current attributed input:\nCheck status.")
+        result = request.replace("session_request", "session_result")
+        with TemporaryDirectory() as root:
+            state = Path(root)
+            owed = state / self.module.STEERS_OWED
+            for text in (request, result):
+                kind, packet = self.module.prepare_steer(state, turn, {"id": str(uuid4()), "text": text}, True, False)
+                self.assertIn(kind, ("session_request", "session_context"))
+                self.assertFalse(owed.exists())
+            self.assertNotIn("[Gateway reply", self.module.prepare_steer(
+                state, turn, {"id": str(uuid4()), "text": result}, True, False)[1])
+            human, late = str(uuid4()), str(uuid4())
+            kind, packet = self.module.prepare_steer(state, turn, {"id": human, "text": "¿Cómo va?",
+                                                                   "priority": "human"}, True, False)
+            self.assertEqual(kind, "human")
+            self.assertTrue(packet.startswith(f"[Gateway original {human}]\n¿Cómo va?"))
+            self.assertIn(f"[Gateway reply {human}]", packet)
+            self.module.prepare_steer(state, turn, {"id": late, "text": "Y el README?"}, False, False)
+            value = json.loads(owed.read_text())
+            self.assertEqual(value["schema"], self.module.STEERS_OWED_SCHEMA)
+            self.assertEqual(value["turn"], turn)
+            self.assertEqual([(item["id"], item["live"]) for item in value["steers"]], [(human, True), (late, False)])
+            self.assertGreater(value["validUntil"], time.time() + 60)
+            self.assertEqual(owed.stat().st_mode & 0o777, 0o600)
+            self.module.release_steer_replies(state, {human})
+            self.assertEqual([item["id"] for item in json.loads(owed.read_text())["steers"]], [late])
+            # Another turn's record is replaced, never extended.
+            self.module.owe_steer_reply(state, str(uuid4()), human, True)
+            self.assertEqual([item["id"] for item in json.loads(owed.read_text())["steers"]], [human])
+            self.module.release_steer_replies(state, {human})
+            self.assertFalse(owed.exists())
 
     def test_a_reply_the_forwarder_publishes_is_not_also_a_recovered_answer(self):
         with TemporaryDirectory() as root:

@@ -118,6 +118,40 @@ class Forwarder(unittest.TestCase):
         # The first part was not posted again after the refusal of the second.
         self.assertEqual(gateway.calls.count(long["uuid"]), 1)
 
+    def calls_tool(self, text, ident=None):
+        return {"type": "assistant", "uuid": ident or str(uuid.uuid4()), "isSidechain": False,
+                "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": text}]}}
+
+    def test_explicit_updates_are_published_once_each_and_narration_never(self):
+        # Nicolás, 2026-12-10: progress the model means for the human while it
+        # keeps working is posted as its own message; tool narration is not.
+        (self.state / "turn-active").write_text("")
+        narration = self.calls_tool("Let me check the tests.")
+        updates = self.calls_tool("Checking.\n[Gateway update]\nTests pass.\n[Gateway end update]\n"
+                                  "[Gateway update]\nOpening the PR.\n[Gateway end update]")
+        unclosed = self.calls_tool("[Gateway update]\nNever closed.")
+        side = dict(self.calls_tool("[Gateway update]\nSubagent.\n[Gateway end update]"), isSidechain=True)
+        self.append(narration, updates, unclosed, side)
+        gateway = Gateway(["ok", "refused"])
+        self.assertFalse(self.step(gateway))
+        self.assertEqual(self.saved()["pending"], updates["uuid"])
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(list(gateway.published.values()), ["Tests pass.", "Opening the PR."])
+        sources = forwarder.update_sources(updates["uuid"], 2)
+        self.assertEqual(list(gateway.published), sources)
+        self.assertEqual(gateway.calls, [sources[0], sources[1], sources[1]])
+        self.assertTrue(all(f"first={source}" in meta for source, meta in zip(gateway.calls, gateway.metas)))
+        # Read again from the start (a restart without a cursor): Gateway's
+        # dedup by the derived source keeps each update published once.
+        self.cursor = {"path": str(self.transcript), "offset": 0, "scanned": 0, "pending": None,
+                       "done": 0, "prompt": False}
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(list(gateway.published.values()), ["Tests pass.", "Opening the PR."])
+        # A finished reply is still published whole, update markers included.
+        self.assertEqual(forwarder.update_blocks("a\n[Gateway update]\nb\n[Gateway end update]\nc"),
+                         (["b"], "a\nc"))
+        self.assertEqual(forwarder.progress_updates(reply("[Gateway update]\nx\n[Gateway end update]")), [])
+
     def close_turn(self):
         # The worker writes forward-from before it removes turn-active.
         (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))

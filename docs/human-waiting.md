@@ -38,7 +38,9 @@ ignored, so a stopped Gateway never keeps a console refused. Set
 
 The console worker installs the guard in every console's settings. Only
 originals still **queued** count; one already pasted into the running turn
-(steering) is taken at its next tool boundary and never refuses a tool.
+(steering) is taken at its next tool boundary and does not count here. It owes
+its own visible answer instead (see "A steered human message owes a visible
+answer" below).
 
 - **PreToolUse** (`adapters/claude/human-waiting-hook.py`). Its command starts
   with a shell test of the marker, so a turn with nobody waiting runs no
@@ -83,6 +85,63 @@ continuation held." to the topic, so a held goal is visible.
 Steering is unchanged. The guard covers what steering cannot: turns that did
 not negotiate steering, native work that continues after its Gateway turn
 closed, and single tool calls that wait for minutes.
+
+## A steered human message owes a visible answer
+
+Nicolás, 2026-12-10: the answer to a message he writes while a turn runs must
+never be lost, and this is enforced by mechanism, not by the model remembering
+it. A human message steered into the running turn therefore owes a visible
+answer before the main conversation runs another tool.
+
+- **Record (console worker).** When it pastes a steer whose author kind is
+  `human` (`steer_author_kind`), the worker adds its input id to
+  `steers-owed.json` in the console state (0600,
+  `{"schema":"telecodex.steers-owed/v1","turn":…,"steers":[{"id":…,"live":true,"since":…}],"validUntil":…}`).
+  `live` says whether the steer asked for a marked reply. Session requests
+  and session context (a relayed result, a session's own goal) never owe one.
+  The record is removed at the start and in the `finally` of every turn, an
+  id is dropped once its answer was published (`steer_reply`), and a record
+  past `validUntil` (one hour) is ignored, so a worker that died leaves no
+  lasting refusal.
+- **Enforce (PreToolUse).** The hook's shell test also passes when the record
+  exists. For each owed id the hook reads the transcript tail after
+  `[Gateway original <id>]`. It allows the tool once a main-thread assistant
+  row has visible text that opens with a closed
+  `[Gateway reply <id>] … [Gateway end reply <id>]` block (with live
+  replies; it may follow other closed marked blocks), or any visible text
+  without live replies. Thinking never counts, nor a subagent's text, nor an
+  unclosed block. Otherwise it refuses with "<Human> wrote [Gateway original
+  <id>] while you worked and has no visible answer yet: answer <Human> in
+  visible text first, using [Gateway reply <id>] … [Gateway end reply <id>],
+  then call the tool again." The name comes from Gateway's waiting marker
+  when one exists, else "the human". An original not yet in the transcript
+  owes nothing yet. Subagents' tool calls are never refused, and Stop is never
+  held: the model can always answer or end the turn. The decision does not
+  depend on the answer being published, so nothing waits on Gateway.
+  Refusals are logged as `owed_reply` in `human-waiting-decisions.jsonl`.
+- **Same message, one retry.** Interactive Claude Code 2.1.332 records the
+  message that calls a tool only after PreToolUse returns (observed with a
+  hook that waited five seconds; `claude -p` records it within about 0.1 s,
+  and the hook waits up to 0.3 s for that). A reply written in the same message
+  as the tool call is therefore seen at the next call: at most one extra
+  refusal, whose reason says to call the tool again unchanged.
+- **Publish at once (worker).** A closed marked reply to a human steer in a
+  message that calls a tool is sent as `steer_reply` as soon as the worker
+  reads it, without waiting for the tool result, and is marked published. It
+  is never the turn's text, so the answer at the turn's end does not repeat it,
+  and a later restatement of the same block is not sent again. A marked reply
+  in a finished reply (`end_turn`) remains the turn's answer as before.
+- **Progress updates.** Later progress the model means for the human while it
+  keeps working goes between a `[Gateway update]` line and a
+  `[Gateway end update]` line in a message that calls a tool. The console
+  forwarder posts each closed block once as its own message (source derived
+  from the native message uuid and the block index, so Gateway deduplicates
+  it), inside or outside a Gateway turn. Other text beside tool calls
+  (narration) is not published, and update blocks are never the turn's text.
+  The steer's delivery instructions name both markers.
+- **Rollout.** A console reads its hook command when it starts; a console
+  started before this release gets the owed-reply shell test at its next
+  start, and until then runs the hook only while a waiting marker exists.
 
 ## The session's own goal, in any circumstance
 
@@ -143,6 +202,8 @@ next stop.
   (`wait-guard.mjs`).
 - A single long non-wait foreground tool (a build) runs until it returns; the
   next boundary is then refused.
+- A model that never writes the closed marked reply keeps its tools refused
+  until it answers or ends the turn; the record expires with the turn.
 - That `continue: false` ends a native goal continuation was read from the
   Claude Code 2.1.332 bundle and is covered by fixtures; qualify it on a live
   console before relying on it.
@@ -151,5 +212,7 @@ next stop.
 
 `cargo test human_waiting waiting_marker` (store query, marker write, refresh,
 removal) and `python3 -B adapters/claude/human-waiting-test.py` (hook
-decisions, installed shell fast path, guard Stop terminal, own goal without a
-Gateway turn, forwarder typing rules).
+decisions, owed replies, installed shell fast path, guard Stop terminal, own
+goal without a Gateway turn, forwarder typing rules). Owed-reply publication
+and progress updates: `code-mode-worker-test.py` (`CompleteRepliesInsideATurn`
+and the owed-reply turn fixture) and `console-forwarder-test.py`.
