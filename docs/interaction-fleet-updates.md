@@ -145,6 +145,46 @@ any retained difference, preserve actor data and restore only the selected sourc
 do not replay an earlier selection to correct a preparation/verifier error.
 
 
+## Release retention after a verified roll
+
+Each Gateway roll stages a new release directory on the body
+(`/opt/daimon-gateway/releases/gateway-TAG`) and its Conversation app
+directory (`/var/lib/daimon-app/gateway-TAG-conversation`), about 70 MB
+together. Nothing removed the superseded ones, so frequent rolls filled a
+small body's root disk. The last step of every body roll, after the preflight,
+the gated restart, the canary and `fleet_body_check.py` have passed, retires
+them with `scripts/fleet_release_prune.py` from the new release, as root:
+
+```sh
+python3 -B "$release/scripts/fleet_release_prune.py" \
+  --live "$tag" --rollback "$previous_tag" \
+  --fleet-check fleet-body-check.json --config "$gateway_toml" --dry-run
+# read the plan, then run the same command without --dry-run
+```
+
+`--fleet-check` is the saved JSON report of
+`fleet_body_check.py --expect-tag "$tag" --unit ...` for this roll; the script
+refuses to run unless its `gateway_release` check names the live tag and its
+`running_gateway` check passed. It keeps the live release, the one rollback
+release, any target of a symlink in either root, and every release something
+still depends on: a running process (exe, cwd, argv, environment, memory maps,
+open fds, mount table and the small config files its argv or environment
+names), any systemd unit file or drop-in on disk, system or user, enabled or not
+(including `*.previous` and backup copies) and the small files those name, and
+the Gateway TOML with every sibling starting with its name
+(`gateway.toml.phase*`, candidates, `*.before*`). A kept tag keeps both its
+directories. This is the release GC rule of `deploy/daimon-deploy`, except that
+the scan fails closed: if any source cannot be read completely, nothing is
+removed and the exit status is 3.
+
+Removal touches only directories named `gateway-YYYY.MM.DD.N` or
+`gateway-YYYY.MM.DD.N-conversation` directly under those two roots. It never
+follows a symlink, skips a tree that crosses into another filesystem, retires at
+most six tags per run (`--max-remove`, oldest first, the rest reported as
+deferred) and logs each removed directory with its size in bytes. Record its
+JSON summary in the roll's checkpoint. Run it after the roll is verified, never
+before: a failed roll keeps both releases for rollback.
+
 ## Voice admission during web maintenance
 
 The current web reader uses one persistent empty owner-only lock at
