@@ -245,4 +245,5 @@ steering are fixture-qualified; their live receipt in the served general (a
 steer into a running console turn included) is not yet observed.
 
 `scripts/integrator_claude_qualification.py` lists every duty with its fixtures
-(`--rust` runs them).
+(`--rust` runs them; `--config` checks a receiving Gateway TOML read-only). The
+fleet checklist is [integradora-qualification.md](integradora-qualification.md).
