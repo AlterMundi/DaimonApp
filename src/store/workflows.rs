@@ -5056,6 +5056,395 @@ mod tests {
         assert_eq!(status["resources"]["reserved_provider_attempts"], 0);
     }
 
+    fn release_stop_for(s: &Store, nonce: &str) -> String {
+        let (op, _) = s.stop_begin(100, nonce).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE stop_operations SET phase='released' WHERE id=?1",
+                [&op.id],
+            )
+            .unwrap();
+        op.id
+    }
+
+    fn producer_with_purpose(s: &Store, e: &SessionRecord, plan: &WorkflowPlan) {
+        producer_with(
+            s,
+            e,
+            crate::store::HeartbeatPurpose {
+                input_ref: plan.input_ref.clone(),
+                channel: "conversation".into(),
+            },
+        );
+    }
+
+    fn producer_with(s: &Store, e: &SessionRecord, purpose: crate::store::HeartbeatPurpose) {
+        use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract};
+        s.heartbeat_control(100, e.key, H::Pause).unwrap();
+        let resources = crate::store::heartbeat::test_contract();
+        let expiry = resources.expires_at_unix_ms;
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::ConfigureResources {
+                generation: 1,
+                contract: resources,
+            },
+        )
+        .unwrap();
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::ConfigureProducer {
+                generation: 1,
+                contract: HeartbeatProducerContract {
+                    purpose: Some(purpose),
+                    interval_seconds: 30,
+                    max_checks: 4,
+                    expires_at_unix_ms: expiry,
+                    matrix_replies: false,
+                    matrix_inbox: None,
+                    workflows: true,
+                    session_progress: false,
+                    reports: vec![],
+                },
+            },
+        )
+        .unwrap();
+        s.heartbeat_control(100, e.key, H::Resume { generation: 1 })
+            .unwrap();
+    }
+
+    /// A Telegram original retained for this entry and native thread, captured
+    /// in the admission epoch current when it arrived.
+    fn telegram_original(
+        s: &Store,
+        e: &SessionRecord,
+        update_id: i64,
+        text: &str,
+    ) -> InputReference {
+        let update: crate::telegram::Update = serde_json::from_value(json!({"update_id":update_id,"message":{"message_id":update_id,"date":1,"message_thread_id":e.key.thread_id,"from":{"id":100,"is_bot":false,"first_name":"Human"},"chat":{"id":e.key.chat_id,"type":"private"},"text":text}})).unwrap();
+        s.admit_update(&update).unwrap();
+        s.begin_update(update_id).unwrap();
+        s.mark_update_queued(update_id).unwrap();
+        let local = turn(s, e, text);
+        s.link_update_turn(update_id, local).unwrap();
+        InputReference::Telegram(update_id)
+    }
+
+    #[test]
+    fn a_released_stop_carries_a_selected_telegram_purpose_only_from_its_own_epoch() {
+        use crate::store::{HeartbeatCommand as H, HeartbeatPurpose};
+        let (_file, s, e, _) = setup();
+        let input_ref = telegram_original(&s, &e, 900, "Keep the selected intake reconciled.");
+        producer_with(
+            &s,
+            &e,
+            HeartbeatPurpose {
+                input_ref,
+                channel: "telegram:123".into(),
+            },
+        );
+        let producer =
+            |s: &Store| s.heartbeat_control(100, e.key, H::Status).unwrap()["producer"].clone();
+        assert_eq!(producer(&s)["state"], "configured");
+        let first = release_stop_for(&s, "telegram-first");
+        assert_ne!(producer(&s)["state"], "configured");
+        // The first check after release re-arms; the Telegram purpose follows
+        // through the stop_input_epoch join with the exact carried epoch.
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let rearmed = producer(&s);
+        assert_eq!(rearmed["rearmed_after_stop"]["to_epoch"], first);
+        assert_eq!(rearmed["state"], "configured", "{rearmed}");
+        assert!(rearmed["purpose_error"].is_null(), "{rearmed}");
+        // Only the carried epoch is accepted: an original captured in any
+        // other epoch is never revived.
+        s.save_bot_state("stop_input_epoch:900", "unrelated-epoch")
+            .unwrap();
+        let unrelated = producer(&s);
+        assert_eq!(unrelated["state"], "purpose_retired");
+        assert!(unrelated["purpose_error"].is_string());
+        s.save_bot_state("stop_input_epoch:900", "initial").unwrap();
+        assert_eq!(producer(&s)["state"], "configured");
+        // A legacy parent (audit only) carries the same epoch.
+        producer_edit(&s, &e, |v| {
+            v.as_object_mut().unwrap().remove("carried_epochs");
+        });
+        assert_eq!(producer(&s)["state"], "configured");
+        // A newer Stop that still holds carries nothing.
+        s.stop_begin(100, "telegram-second").unwrap();
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let held = producer(&s);
+        assert_ne!(held["state"], "configured");
+        assert!(held["purpose_error"].is_string(), "{held}");
+        assert_eq!(held["checks"], 0);
+    }
+
+    #[test]
+    fn a_released_stop_rearms_a_purposed_producer_and_its_next_check_runs() {
+        use crate::store::HeartbeatCommand as H;
+        let (_file, s, e, plan) = setup();
+        producer_with_purpose(&s, &e, &plan);
+        let status = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(status["producer"]["state"], "configured");
+        // While the Stop holds, the producer and its purpose stay retired and
+        // the skipped check is recorded instead of being silent.
+        let (op, _) = s.stop_begin(100, "purposed-rearm").unwrap();
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let held = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(held["producer"]["state"], "binding_retired");
+        assert_eq!(held["producer"]["inactive"]["reason"], "binding_retired");
+        assert!(held["producer"]["purpose_error"].is_string());
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE stop_operations SET phase='released' WHERE id=?1",
+                [&op.id],
+            )
+            .unwrap();
+        // The first check after release re-arms; the selected purpose follows.
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let rearmed = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(rearmed["producer"]["rearmed_after_stop"]["to_epoch"], op.id);
+        assert_eq!(rearmed["producer"]["state"], "configured");
+        assert!(rearmed["producer"]["purpose_error"].is_null());
+        assert!(rearmed["producer"]["inactive"].is_null());
+        // A parent re-armed before carried epochs were recorded (only its
+        // rearmed_after_stop audit) carries that audit's from_epoch.
+        producer_edit(&s, &e, |v| {
+            v.as_object_mut().unwrap().remove("carried_epochs");
+        });
+        let legacy = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(legacy["producer"]["carried_epochs"], 0);
+        assert_eq!(legacy["producer"]["state"], "configured");
+        // End to end: new work selected after the release is observed at the
+        // next check and offered under the same, pre-Stop operating purpose.
+        let mut later = plan.clone();
+        later.request_id = "selected-after-release".into();
+        later.input_ref = original(&s, &e, "Later work after the released Stop.");
+        producer_work(&s, &e, later);
+        let r = s.heartbeat_produce(100, e.key).unwrap().unwrap();
+        let output: Value = serde_json::from_str(&r.output).unwrap();
+        let purpose = &output["evidence"]["operating_purpose"];
+        assert_eq!(
+            purpose["input_ref"],
+            serde_json::to_value(&plan.input_ref).unwrap()
+        );
+        let revision = purpose["revision"].as_str().unwrap();
+        let exact = s
+            .heartbeat_source(100, e.key, "native-1", &r.id, "purpose:human", revision, 0)
+            .unwrap();
+        assert!(
+            exact["text"]
+                .as_str()
+                .unwrap()
+                .contains("A produces a checkpoint")
+        );
+        let after = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(after["producer"]["checks"], 1);
+        // The carried epoch is the producer's own: a fresh selection of the
+        // same pre-Stop original is still refused as a new admission.
+        let paused = s.heartbeat_control(100, e.key, H::Pause).unwrap();
+        let generation = paused["generation"].as_u64().unwrap();
+        assert!(
+            s.heartbeat_select_review_task(
+                100,
+                e.key,
+                generation,
+                crate::store::HeartbeatReviewTask {
+                    cadence: None,
+                    change_source: None,
+                    id: "new-after-stop".into(),
+                    purpose: crate::store::HeartbeatPurpose {
+                        input_ref: plan.input_ref.clone(),
+                        channel: "conversation".into(),
+                    },
+                    purpose_revision: String::new(),
+                    instructions: "New work selected after the Stop".into(),
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_released_stop_never_carries_a_purpose_it_should_not() {
+        use crate::store::HeartbeatCommand as H;
+        for case in ["held", "rebound", "newer_original", "second_stop_held"] {
+            let (_file, s, e, plan) = setup();
+            producer_work(&s, &e, plan.clone());
+            producer_with_purpose(&s, &e, &plan);
+            match case {
+                "held" => {
+                    s.stop_begin(100, "held-stop").unwrap();
+                }
+                "rebound" => {
+                    release_stop_for(&s, "rebound-stop");
+                    s.set_session_codex_thread(e.key, "replacement-native")
+                        .unwrap();
+                }
+                "newer_original" => {
+                    release_stop_for(&s, "newer-stop");
+                    assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+                    // A newer original in the current epoch is not the
+                    // selected purpose: the pinned revision rejects it.
+                    let newer = original(&s, &e, "Unrelated newer request");
+                    producer_edit(&s, &e, |v| {
+                        v["contract"]["purpose"]["input_ref"] =
+                            serde_json::to_value(&newer).unwrap()
+                    });
+                }
+                _ => {
+                    release_stop_for(&s, "first-stop");
+                    assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+                    assert_eq!(
+                        s.heartbeat_control(100, e.key, H::Status).unwrap()["producer"]["state"],
+                        "configured"
+                    );
+                    s.stop_begin(100, "second-stop").unwrap();
+                }
+            }
+            assert!(
+                s.heartbeat_begin_check(100, e.key).unwrap().is_none(),
+                "{case}"
+            );
+            assert!(
+                s.heartbeat_begin_check(100, e.key).unwrap().is_none(),
+                "{case}"
+            );
+            let status = s.heartbeat_control(100, e.key, H::Status).unwrap();
+            assert_ne!(status["producer"]["state"], "configured", "{case}");
+            assert!(status["producer"]["purpose_error"].is_string(), "{case}");
+            assert!(
+                status["producer"]["inactive"]["reason"].is_string(),
+                "{case}"
+            );
+            assert_eq!(status["producer"]["checks"], 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_released_stop_resumes_the_review_and_periodic_task_purposes() {
+        use crate::store::{
+            HeartbeatCommand as H, HeartbeatPurpose, HeartbeatReviewContract, HeartbeatReviewTask,
+        };
+        let (_file, s, e, plan) = setup();
+        producer_configure(&s, &e, 4);
+        let paused = s.heartbeat_control(100, e.key, H::Pause).unwrap();
+        let generation = paused["generation"].as_u64().unwrap();
+        s.heartbeat_enable_continuous(100, e.key, generation, 576)
+            .unwrap();
+        s.heartbeat_production_defaults(100, e.key, generation, "existing owner direction")
+            .unwrap();
+        let report = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(report.path(), b"{\"state\":\"pending\"}").unwrap();
+        let purpose = HeartbeatPurpose {
+            input_ref: plan.input_ref,
+            channel: "conversation".into(),
+        };
+        s.heartbeat_select_review(
+            100,
+            e.key,
+            generation,
+            HeartbeatReviewContract {
+                purpose: purpose.clone(),
+                reports: vec![crate::store::HeartbeatReportSource {
+                    id: "work".into(),
+                    path: report.path().into(),
+                    pointers: vec!["/state".into()],
+                }],
+                interval_seconds: 900,
+                max_checks: None,
+                expires_at_unix_ms: None,
+                production: true,
+            },
+        )
+        .unwrap();
+        s.heartbeat_select_review_task(
+            100,
+            e.key,
+            generation,
+            HeartbeatReviewTask {
+                cadence: None,
+                change_source: None,
+                id: "intake".into(),
+                purpose,
+                purpose_revision: String::new(),
+                instructions: "Reconcile selected intake.".into(),
+            },
+        )
+        .unwrap();
+        let state = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        s.heartbeat_control(100, e.key, H::Resume { generation })
+            .unwrap();
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::ResumeLane {
+                lane: super::heartbeat::HeartbeatLane::Reports,
+                generation: state["lanes"]["reports"]["generation"].as_u64().unwrap(),
+            },
+        )
+        .unwrap();
+        s.heartbeat_control(
+            100,
+            e.key,
+            H::PauseLane {
+                lane: super::heartbeat::HeartbeatLane::WorkflowReturns,
+            },
+        )
+        .unwrap();
+        let (op, _) = s.stop_begin(100, "review-rearm").unwrap();
+        let held = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(
+            held["producer"]["finite_review"]["state"],
+            "purpose_retired"
+        );
+        assert_eq!(
+            held["producer"]["finite_review"]["periodic_tasks"][0]["state"],
+            "purpose_retired"
+        );
+        assert!(held["producer"]["finite_review"]["purpose_error"].is_string());
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE stop_operations SET phase='released' WHERE id=?1",
+                [&op.id],
+            )
+            .unwrap();
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let rearmed = s.heartbeat_control(100, e.key, H::Status).unwrap();
+        assert_eq!(rearmed["producer"]["state"], "configured");
+        assert_eq!(rearmed["producer"]["finite_review"]["state"], "configured");
+        assert_eq!(
+            rearmed["producer"]["finite_review"]["periodic_tasks"][0]["state"],
+            "selected"
+        );
+        assert!(rearmed["producer"]["finite_review"]["purpose_error"].is_null());
+        // End to end: the review check runs and offers the periodic task.
+        producer_edit(&s, &e, |p| p["review"]["next_check_ms"] = json!(0));
+        let check = s.heartbeat_begin_check(100, e.key).unwrap().unwrap();
+        s.heartbeat_finish_observation(&check, None, false).unwrap();
+        let conn = s.conn.lock().unwrap();
+        let parent = super::heartbeat::producer::load(&conn, 100, e.id)
+            .unwrap()
+            .unwrap();
+        let r = parent.native_returns.last().unwrap();
+        assert!(
+            r.envelope["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["key"] == "review-task:intake")
+        );
+        assert!(r.envelope["operating_purpose"]["revision"].is_string());
+    }
+
     #[test]
     fn heartbeat_operating_purpose_is_actual_human_original_and_hash_fenced() {
         use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract, HeartbeatPurpose};

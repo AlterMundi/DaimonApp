@@ -31,8 +31,7 @@ pub(super) fn purpose_on(
     let Some(review) = &p.review else {
         return Ok(None);
     };
-    let (source, revision) =
-        producer::purpose_source(conn, p.human, p.entry, &p.native, &review.contract.purpose)?;
+    let (source, revision) = producer::purpose_selected(conn, p, &review.contract.purpose)?;
     anyhow::ensure!(
         revision == review.purpose_revision,
         "Finite review purpose changed or retired"
@@ -73,7 +72,8 @@ pub(super) fn status_on(conn: &Connection, p: &producer::Parent) -> Result<Value
         json!({"state":state,"contract":r.contract,"checks":r.checks,
         "next_check_ms":r.next_check_ms,"maximum_executions":if r.contract.production {Value::Null} else {json!(4)},
         "mode":if r.contract.production {"production"} else {"finite"},
-        "periodic_tasks":r.tasks.iter().map(|t|json!({"id":t.id,"purpose":t.purpose,"revision":task_revision(t),"cadence":t.cadence,"state":if producer::purpose_source(conn,p.human,p.entry,&p.native,&t.purpose).is_ok_and(|(_,rev)|rev==t.purpose_revision){"selected"}else{"purpose_retired"}})).collect::<Vec<_>>(),
+        "periodic_tasks":r.tasks.iter().map(|t|json!({"id":t.id,"purpose":t.purpose,"revision":task_revision(t),"cadence":t.cadence,"state":if producer::purpose_selected(conn,p,&t.purpose).is_ok_and(|(_,rev)|rev==t.purpose_revision){"selected"}else{"purpose_retired"},"purpose_error":match producer::purpose_selected(conn,p,&t.purpose){Ok((_,rev)) if rev==t.purpose_revision=>None,Ok(_)=>Some("Periodic task purpose changed".to_owned()),Err(e)=>Some(e.to_string())}})).collect::<Vec<_>>(),
+        "purpose_error":purpose_on(conn, p).err().map(|e|e.to_string()),
         "funding":if r.contract.production {"shared_production_hourly_allowance"} else {"original_shared_pilot_only_no_standing_refill"},
         "meaning":"Selected purpose/source observation; native useful review and delivery remain separate"}),
     )
@@ -277,7 +277,7 @@ pub(in crate::store) fn task_current(
     }) else {
         return Ok(false);
     };
-    let (_, revision) = producer::purpose_source(conn, p.human, p.entry, &p.native, &task.purpose)?;
+    let (_, revision) = producer::purpose_selected(conn, p, &task.purpose)?;
     Ok(revision == task.purpose_revision
         && offer.evidence["task"] == serde_json::to_value(task)?
         && (task.change_source.is_none()
@@ -295,9 +295,7 @@ pub(in crate::store) fn task_offers(
     let now = Utc::now();
     let mut offers = Vec::new();
     for task in &review.tasks {
-        let Ok((_, revision)) =
-            producer::purpose_source(conn, p.human, p.entry, &p.native, &task.purpose)
-        else {
+        let Ok((_, revision)) = producer::purpose_selected(conn, p, &task.purpose) else {
             continue;
         };
         if revision != task.purpose_revision {

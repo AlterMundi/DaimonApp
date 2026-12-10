@@ -641,6 +641,16 @@ fn trace_original_on(
 }
 
 pub(super) fn eligible_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
+    eligible_carried_on(conn, input, &[])
+}
+
+/// `carried`: exact earlier admission epochs a pinned selection was carried
+/// across by its own guarded re-arm; empty for every new admission.
+pub(super) fn eligible_carried_on(
+    conn: &Connection,
+    input: &ConversationInput,
+    carried: &[String],
+) -> Result<()> {
     let own_portable = input.private_matrix.is_none()
         && input.portable.is_some()
         && input.local_turn.is_some()
@@ -656,15 +666,24 @@ pub(super) fn eligible_on(conn: &Connection, input: &ConversationInput) -> Resul
     if input.tribu_source.is_some() && super::tribu::paused_on(conn, input.entry)? {
         bail!("Tribu ingress is paused");
     }
-    eligible_binding_on(conn, input)
+    eligible_binding_carried_on(conn, input, carried)
 }
 
 pub(super) fn eligible_binding_on(conn: &Connection, input: &ConversationInput) -> Result<()> {
+    eligible_binding_carried_on(conn, input, &[])
+}
+
+fn eligible_binding_carried_on(
+    conn: &Connection,
+    input: &ConversationInput,
+    carried: &[String],
+) -> Result<()> {
     let (session, native) = super::presentation::entry_on(conn, input.human, input.entry)?;
     if input.retired
         || session != input.session
         || native != input.native
-        || super::stopping::admission_epoch_on(conn, input.entry)? != input.epoch
+        || (super::stopping::admission_epoch_on(conn, input.entry)? != input.epoch
+            && !carried.contains(&input.epoch))
         || super::stopping::fenced_on(conn, input.entry)?
         || super::maintenance_writer_held_on(conn, input.entry)?
     {
