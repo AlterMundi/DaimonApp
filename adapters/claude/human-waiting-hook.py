@@ -74,8 +74,12 @@ def waiting(marker, now=None):
 def notice(count, age, human):
     who = human or "The human"
     plural = "msg" if count == 1 else "msgs"
-    return (f"{who} is waiting ({count} {plural}, {age}s): reply now, end the turn; "
-            "continue work in the next turn or in subagents.")
+    # The queued messages are not in this turn: Gateway holds them until the
+    # turn ends. Never ask for an answer to text the model cannot see
+    # (live 2026-12-10: "reply now" produced a reply saying it could not see them).
+    return (f"{who} is waiting ({count} {plural}, {age}s) with messages you cannot see yet: Gateway "
+            "delivers them once this turn ends. End the turn now, without answering or guessing them; "
+            "you will read them in the next turn. Continue work there or in subagents.")
 
 
 STEERS_OWED = "steers-owed.json"

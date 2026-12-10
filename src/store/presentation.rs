@@ -2507,6 +2507,113 @@ mod tests {
     }
 
     #[test]
+    fn a_telegram_reply_to_the_running_turns_own_answer_steers_into_it() {
+        // Live 2026-12-10: the human replied to an answer the running Claude
+        // turn had just published. The quote cannot be prepared while that
+        // turn runs, so the reply waited for a fresh turn behind a native goal
+        // continuation that could not see it. The running turn wrote that
+        // answer itself: the reply steers in, with the quoted excerpt.
+        let (_file, store, _entry, worker, instruction, _body) = setup();
+        let (local, quoted) = {
+            let conn = store.conn.lock().unwrap();
+            let (delivery, local, quoted): (String, i64, String) = conn
+                .query_row(
+                    "SELECT d.id,r.local_turn,json_extract(d.doc,'$.body')
+                     FROM interaction_deliveries d JOIN interaction_results r ON r.id=d.result_id
+                     WHERE d.human_id=100",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_delivery_parts(delivery_id,part,text,message_id)
+                 VALUES(?1,0,'Receipt fragment',17)",
+                [&delivery],
+            )
+            .unwrap();
+            (local, quoted)
+        };
+        let entry = {
+            let conn = store.conn.lock().unwrap();
+            let origin: (i64, i64) = conn
+                .query_row(
+                    "SELECT json_extract(doc,'$.origin.chat_id'),json_extract(doc,'$.origin.thread_id')
+                     FROM interaction_deliveries WHERE human_id=100",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            conn.execute("INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+              VALUES(31,?1,'processing','fixture','2026-12-10')", [json!({"message":{
+                  "message_id":32,"message_thread_id":origin.1,"chat":{"id":origin.0},"from":{"id":100},
+                  "reply_to_message":{"message_id":17,"text":"Untrusted nested copy"}
+              }}).to_string()]).unwrap();
+            origin
+        };
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: "telegram:fixture".into(),
+            event_id: "31".into(),
+            update_id: Some(31),
+            human_id: 100,
+            target_sessions: vec![worker.id],
+            origin: ReturnRoute {
+                chat_id: entry.0,
+                thread_id: entry.1,
+                message_id: Some(32),
+            },
+            text: "Perfect. What is still missing?".into(),
+        };
+        assert_eq!(
+            store.turn_status(local).unwrap().as_deref(),
+            Some("running")
+        );
+        // Unchanged: the quote of a running turn cannot be prepared for a fresh turn.
+        assert!(
+            store
+                .routed_claude_preserves_quote(&source, instruction.target)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .routed_claude_quote_in_turn(&source, local)
+                .unwrap()
+                .as_deref(),
+            Some(quoted.as_str())
+        );
+        // Another turn, or this one once it ended, takes the ordinary quote path.
+        assert!(
+            store
+                .routed_claude_quote_in_turn(&source, local + 1)
+                .unwrap()
+                .is_none()
+        );
+        let mut unrelated = source.clone();
+        unrelated.origin.message_id = Some(33);
+        assert!(
+            store
+                .routed_claude_quote_in_turn(&unrelated, local)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='completed' WHERE id=?1", [local])
+            .unwrap();
+        assert!(
+            store
+                .routed_claude_quote_in_turn(&source, local)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn claude_telegram_quote_uses_the_receipt_and_canonical_body() {
         use crate::store::routed_portable::{
             TelegramQuote, claude_telegram_quote_on, telegram_reply_on,

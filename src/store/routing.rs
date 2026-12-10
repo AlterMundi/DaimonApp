@@ -488,6 +488,9 @@ pub(super) fn result_on(
         ));
     }
     selected.sort_by_key(|(order, sequence, _, _, _, _)| std::cmp::Reverse((*order, *sequence)));
+    if claude_anchor && item == "final" {
+        newest_incorporated_origin_on(tx, &root, human, local_turn, turn, &mut selected)?;
+    }
     // A request reserves one delivery per result. When it was selected both as
     // internal work and as the direct public reply, keep the public entry.
     let selected = one_entry_per_request(selected);
@@ -558,6 +561,74 @@ pub(super) fn result_on(
         deliveries.push(delivery);
     }
     Ok(deliveries)
+}
+
+/// A Claude turn's final answer is published as a reply to the newest paired
+/// human original its native turn incorporated, also one already answered by
+/// its own live reply. An earlier steer still without a visible answer keeps
+/// its request in this delivery, but quoting it would present the final
+/// answer as a reply to a message the human wrote long before the ones the
+/// turn had just seen (live 2026-12-10: a goal turn's final answer quoted a
+/// steer from four hours earlier).
+/// One selected public or internal reply: (ingress order, sequence, origin,
+/// authored request, internal audience, request).
+type SelectedReply = (Option<i64>, i64, ReturnRoute, Option<String>, bool, String);
+
+fn newest_incorporated_origin_on(
+    tx: &Connection,
+    root: &Instruction,
+    human: i64,
+    local_turn: i64,
+    turn: &str,
+    selected: &mut [SelectedReply],
+) -> Result<()> {
+    let mut query = tx.prepare(
+        "SELECT i.doc,s.doc FROM interaction_instructions i
+         JOIN interaction_sources s ON s.id=i.input_id
+         WHERE i.session_id=?1 AND s.human_id=?2 AND i.phase='accepted'
+           AND json_extract(i.doc,'$.local_turn')=?3
+           AND json_extract(i.doc,'$.native_turn')=?4
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=s.id)
+           AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+           AND NOT EXISTS(SELECT 1 FROM interaction_direct_parents p WHERE p.instruction=i.id)",
+    )?;
+    let rows = query
+        .query_map(
+            params![root.target_session, human, local_turn, turn],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    let mut newest: Option<((Option<i64>, i64), ReturnRoute)> = None;
+    for (input, source) in rows {
+        let input: Instruction = serde_json::from_str(&input)?;
+        let source: crate::interaction::SourceInput = serde_json::from_str(&source)?;
+        if source.origin.message_id.is_none() {
+            continue;
+        }
+        let key = (
+            super::dialogue::original_order_on(tx, &source)?,
+            input.sequence,
+        );
+        if newest.as_ref().is_none_or(|(best, _)| key > *best) {
+            newest = Some((key, source.origin));
+        }
+    }
+    let Some((key, origin)) = newest else {
+        return Ok(());
+    };
+    // `selected` is newest first: its first public entry in that topic
+    // decides the quote of the group it opens.
+    if let Some(entry) = selected.iter_mut().find(|(_, _, prior, _, internal, _)| {
+        !*internal
+            && prior.message_id.is_some()
+            && prior.chat_id == origin.chat_id
+            && prior.thread_id == origin.thread_id
+    }) && (entry.0, entry.1) < key
+    {
+        entry.2 = origin;
+    }
+    Ok(())
 }
 
 fn one_entry_per_request<O, S>(
@@ -2054,6 +2125,50 @@ mod tests {
             }
             assert!(observe().is_empty());
         }
+    }
+
+    #[test]
+    fn claude_final_answer_quotes_the_newest_incorporated_original() {
+        // Live 2026-12-10: a goal turn's final answer was published as a reply
+        // to a steer from four hours earlier that never had a visible answer,
+        // although the turn had since taken and answered a newer message.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let topic = target(&store, 7);
+        let root = admit(&store, &topic, 1, R::New);
+        let earlier = admit(&store, &topic, 2, R::New);
+        let later = admit(&store, &topic, 3, R::New);
+        let local = accept(&store, &topic, &root);
+        let native = topic.codex_thread_id.as_deref().unwrap();
+        let anchor = format!("gateway:claude:{}", root.id);
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?2) WHERE id=?1",
+            params![root.id, anchor],
+        ).unwrap();
+        for steer in [&earlier, &later] {
+            store
+                .interaction_transport(&steer.id, 100, local, P::Submitting, None)
+                .unwrap();
+            store
+                .interaction_transport(&steer.id, 100, local, P::Accepted, Some(&anchor))
+                .unwrap();
+        }
+        let report = |id, key: &str, text| {
+            store
+                .interaction_record_result(id, 100, local, native, &anchor, key, text, true)
+                .unwrap()
+        };
+        let item = format!("claude-correction:{}:{}", later.id, Uuid::new_v4());
+        let live = report(&later.id, &item, "Here is where I am.");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].origin.message_id, Some(3));
+        let final_reply = report(&root.id, "final", "Done.");
+        assert_eq!(final_reply.len(), 1, "{final_reply:?}");
+        // The earlier steer, never answered, is still covered by the final answer…
+        assert!(final_reply[0].requests().contains(&earlier.id));
+        assert!(!final_reply[0].requests().contains(&later.id));
+        // …which quotes the newest message the turn took, never an older one.
+        assert_eq!(final_reply[0].origin.message_id, Some(3));
     }
 
     #[test]

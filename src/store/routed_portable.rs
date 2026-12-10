@@ -2902,6 +2902,43 @@ impl Store {
             }))
     }
 
+    /// The body of this running turn's own published answer that a Telegram
+    /// original quotes, or None. The native session wrote that answer in the
+    /// turn the original would steer into, so it needs no quote preparation:
+    /// the original joins the running turn like text (2026-12-10).
+    pub(crate) fn routed_claude_quote_in_turn(
+        &self,
+        source: &SourceInput,
+        local: i64,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let Some(reply) = telegram_reply_on(&conn, source)? else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row(
+                "SELECT json_extract(d.doc,'$.body') FROM interaction_delivery_parts p
+                 JOIN interaction_public_deliveries d ON d.id=p.delivery_id
+                 JOIN interaction_results r ON r.id=d.result_id
+                 JOIN turns t ON t.id=r.local_turn
+                 WHERE p.message_id=?1 AND d.human_id=?2 AND r.local_turn=?3
+                   AND t.status='running' AND t.from_user_id=?2
+                   AND json_extract(d.doc,'$.origin.chat_id')=?4
+                   AND json_extract(d.doc,'$.origin.thread_id')=?5
+                 ORDER BY p.part LIMIT 1",
+                params![
+                    reply.message_id,
+                    source.human_id,
+                    local,
+                    source.origin.chat_id,
+                    source.origin.thread_id
+                ],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Resolve the previous harness and its owned exchanges at a paired Codex turn.
     pub(crate) fn codex_claude_predecessor(
         &self,

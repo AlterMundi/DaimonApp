@@ -46,8 +46,13 @@ answer" below).
   with a shell test of the marker, so a turn with nobody waiting runs no
   interpreter. Once the oldest queued original is 20 seconds old, the blocking
   tools (`Poll`, `REPL`, `Bash`, `Agent`/`Task`, `Monitor`, `Workflow`,
-  `TaskOutput`) are refused with "Ana is waiting (N msgs, Xs): reply now, end
-  the turn; continue work in the next turn or in subagents." Background `Bash`
+  `TaskOutput`) are refused with "Ana is waiting (N msgs, Xs) with messages
+  you cannot see yet: Gateway delivers them once this turn ends. End the turn
+  now, without answering or guessing them; you will read them in the next
+  turn. Continue work there or in subagents." The queued texts are not in the
+  running turn, so the guard never asks for an answer to them (2026-12-10: a
+  "reply now" refusal produced a reply saying the messages were not visible).
+  Background `Bash`
   and `Agent` launches stay allowed. From 60 seconds on every tool of the main
   conversation is refused, except in a Gateway turn the human drives
   (`turn-human` in the console state), which keeps its ordinary tools: the
@@ -86,7 +91,15 @@ A paired human's attachment original steers a running Claude turn like text
 (docs/conversation-files.md), so once steered it counts as steering and never
 refuses a tool.
 
-Steering is unchanged. The guard covers what steering cannot: turns that did
+A paired human's original keeps steering into a running Claude turn after
+that turn published a live reply to an earlier steer: only the turn's own
+final answer closes it to steering. A Telegram reply that quotes an answer the
+same running turn already published also steers in, with the quoted excerpt,
+because the native session wrote that answer. Live 2026-12-10, both were held
+for a fresh turn while a native goal kept the turn running, so the guard
+refused tools for messages the model could not see.
+
+Steering is unchanged otherwise. The guard covers what steering cannot: turns that did
 not negotiate steering, native work that continues after its Gateway turn
 closed, and single tool calls that wait for minutes.
 
