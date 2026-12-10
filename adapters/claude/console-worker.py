@@ -268,6 +268,24 @@ def code_mode_requested(profile):
     return profile.get("codeMode", True) is True
 
 
+def session_code_mode(profile, transcript, native):
+    """The tool mode to start the console with for this native session.
+
+    Claude fixes a session's tool mode when the session starts. A session
+    started in Code Mode cannot be resumed with Code Mode off: Claude exits at
+    once ("This session was started in Code Mode ... so it can't be
+    resumed"), which left a console failing every start (Refactor,
+    2026-12-09). Such a session keeps Code Mode; ordinary tools take effect
+    with the next fresh native session (a continuity seed). A session started
+    with ordinary tools already keeps them when Code Mode is requested."""
+    if code_mode_requested(profile):
+        return True
+    try:
+        return Path(transcript).is_file() and native_code_mode(transcript, native) == "code_mode"
+    except (OSError, ValueError):
+        return False
+
+
 def workspace_lease_requested(profile):
     """The shared-workspace lease is the default; "workspaceLease": false opts out.
 
@@ -2554,14 +2572,15 @@ def restart_resident(profile, console, native, launched):
     workspace = profile["workspace"]
     if not cmw.workspace_transcript(config, workspace, native).is_file():
         raise ValueError("No transcript to resume in the new workspace")
-    env = dict(cmw.launcher.environment(code_mode_requested(profile), config), HOME=profile["home"])
+    code_mode = session_code_mode(profile, cmw.workspace_transcript(config, workspace, native), native)
+    env = dict(cmw.launcher.environment(code_mode, config), HOME=profile["home"])
     env["PATH"] = f"{profile['home']}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     options = [part for flag in SYSTEM_PROMPT_FLAGS if flag in launched for part in (flag, launched[flag])]
     trust_workspace(config, workspace)
     launch = launch_command(profile, native, True, console.state, {}, options=options)
     console.start(launch, workspace, env)
     try:
-        console.ready(code_mode=code_mode_requested(profile))
+        console.ready(code_mode=code_mode)
     except ValueError:
         console.stop()
         raise
@@ -2871,9 +2890,14 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 or console_workspace(console) not in (None, workspace) or console.running_session() != native or not console.owned_server()):
             trust_workspace(config, workspace)
             launch = launch_command(profile, native, transcript.exists(), console.state, start)
+            code_mode = session_code_mode(profile, transcript, native)
+            if code_mode and not code_mode_requested(profile):
+                print("This native session started in Code Mode and keeps it; ordinary tools need a fresh "
+                      "native session.", file=sys.stderr, flush=True)
+            env = dict(env, CLAUDE_CODE_EXPERIMENTAL_CODE_MODE="1" if code_mode else "0")
             console.start(launch, workspace, env)
             try:
-                console.ready(code_mode=code_mode_requested(profile))
+                console.ready(code_mode=code_mode)
             except ValueError:
                 console.stop()
                 raise
