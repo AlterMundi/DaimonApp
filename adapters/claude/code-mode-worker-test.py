@@ -121,6 +121,25 @@ def send(child, value):
 
 
 class Worker(unittest.TestCase):
+    def test_a_code_mode_session_keeps_code_mode_when_the_profile_turns_it_off(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with TemporaryDirectory(prefix="claude-console-mode-") as root:
+            native = str(uuid4())
+            path = Path(root) / "native.jsonl"
+            off, on = {"codeMode": False}, {}
+            # No transcript yet: a fresh session follows the profile.
+            self.assertFalse(module.session_code_mode(off, path, native))
+            self.assertTrue(module.session_code_mode(on, path, native))
+            path.write_text(json.dumps({"sessionId": native, "type": "repl-mode", "replMode": True}) + "\n")
+            # Resuming it with Code Mode off makes Claude exit, so it keeps Code Mode.
+            self.assertTrue(module.session_code_mode(off, path, native))
+            path.write_text(json.dumps({"sessionId": native, "type": "repl-mode", "replMode": False}) + "\n")
+            self.assertFalse(module.session_code_mode(off, path, native))
+            # Another session's rows are not evidence.
+            self.assertFalse(module.session_code_mode(off, path, str(uuid4())))
+
     def test_console_config_follows_the_serving_release_through_a_stable_link(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)
