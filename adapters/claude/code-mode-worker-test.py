@@ -290,12 +290,14 @@ class Worker(unittest.TestCase):
         new_draft = "❯ [Pasted text #2 +2 lines]"
         with TemporaryDirectory() as directory:
             console.state = Path(directory)
+            # Enter submits the whole composer: the earlier label leaves with it.
             with (
-                patch.object(console, "screen", side_effect=[old_draft, old_draft, new_draft, new_draft]),
+                patch.object(console, "screen",
+                             side_effect=[old_draft, old_draft, new_draft, new_draft, "❯ "]),
                 patch.object(console, "tmux"),
                 patch.object(console, "key") as key,
                 patch.object(module.time, "sleep"),
-                patch.object(module.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2]),
+                patch.object(module.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2, 2, 2]),
             ):
                 self.assertTrue(console.paste(packet))
                 key.assert_called_once_with("Enter")
@@ -308,6 +310,78 @@ class Worker(unittest.TestCase):
             ):
                 self.assertFalse(console.paste(packet))
                 key.assert_not_called()
+
+    def paste_fixture(self, module, console, draft_before, after_paste, enters_dropped, *, repaint=None):
+        """A composer that shows the paste once tmux pasted it and drops the
+        first `enters_dropped` Enters (a console still settling after a
+        restart). Returns the Enter count and whether the text was submitted
+        more than once."""
+        clock = [0.0]
+        state = {"pasted": False, "enters": 0, "submitted": 0}
+
+        def screen():
+            if not state["pasted"]:
+                return draft_before
+            if state["submitted"]:
+                return repaint.pop(0) if repaint else "header\n❯ \n  ? for shortcuts"
+            return after_paste
+
+        def tmux(*args, **_kwargs):
+            if args[0] == "paste-buffer":
+                state["pasted"] = True
+
+        def key(name):
+            self.assertEqual(name, "Enter")
+            state["enters"] += 1
+            # Only the composer's own text is submitted; Enter on an empty
+            # composer submits nothing.
+            if state["enters"] > enters_dropped and state["pasted"] and not state["submitted"]:
+                state["submitted"] += 1
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(console, "screen", side_effect=screen),
+            patch.object(console, "tmux", side_effect=tmux),
+            patch.object(console, "key", side_effect=key),
+            patch.object(module.time, "sleep", side_effect=sleep),
+            patch.object(module.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            result = console.paste("[Gateway original fixture]\nWork.")
+        return result, state["enters"], state["submitted"]
+
+    def test_console_retries_enter_until_the_paste_leaves_the_composer(self):
+        # 2026-12-08: after a restart a console kept pasted text in its prompt,
+        # never submitted, until one more Enter resumed it.
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        console = module.Console.__new__(module.Console)
+        empty, pasted = "header\n❯ \n  ? for shortcuts", "header\n❯ [Pasted text #1 +2 lines]\n  ? for shortcuts"
+        with TemporaryDirectory() as directory:
+            console.state = Path(directory)
+            # Accepted at once: one Enter.
+            self.assertEqual(self.paste_fixture(module, console, empty, pasted, 0), (True, 1, 1))
+            # The first Enter is lost: retried once, submitted once.
+            self.assertEqual(self.paste_fixture(module, console, empty, pasted, 1), (True, 2, 1))
+            # Every Enter is lost: bounded, and reported unconfirmed.
+            self.assertEqual(
+                self.paste_fixture(module, console, empty, pasted, 99),
+                (False, module.PASTE_SUBMIT_ATTEMPTS, 0))
+            # A repaint without the composer is not read as a submission, and a
+            # slow repaint never makes a second Enter submit the text again.
+            self.assertEqual(
+                self.paste_fixture(module, console, empty, pasted, 0,
+                                   repaint=["header\n"] * 2 + [pasted] * 10 + [empty]),
+                (True, 2, 1))
+            # A short paste shown inline counts by its visible first line.
+            inline = "header\n❯ [Gateway original fixture] Work.\n  ? for shortcuts"
+            self.assertEqual(self.paste_fixture(module, console, empty, inline, 1), (True, 2, 1))
+            # A stale unsent label left before the paste goes with it.
+            stale = "header\n❯ [Pasted text #1 +2 lines]\n  ? for shortcuts"
+            both = "header\n❯ [Pasted text #1 +2 lines][Pasted text #2 +2 lines]\n  ? for shortcuts"
+            self.assertEqual(self.paste_fixture(module, console, stale, both, 1), (True, 2, 1))
 
     def test_console_confirms_code_mode_only_when_selected(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
