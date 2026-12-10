@@ -334,7 +334,25 @@ pub(super) fn result_on(
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let requests = claim
+    // A caller that yielded with a saved continuation was promised the
+    // dependency's result back on its human original: answering the return
+    // answers that original. Count the original as covered for publication.
+    let mut covered = covered;
+    let mut continuation_returns = HashSet::new();
+    if !live_correction && let Some(claim) = claim.as_ref() {
+        for (input, _) in &inputs {
+            if claim.covered.contains(&input.id)
+                && let Some(parent) =
+                    super::session_requests::continuation_parent_on(tx, input, human)?
+            {
+                continuation_returns.insert(input.id.clone());
+                if !covered.contains(&parent) {
+                    covered.push(parent);
+                }
+            }
+        }
+    }
+    let mut requests = claim
         .as_ref()
         .map(|c| c.requests.clone())
         .unwrap_or_else(|| {
@@ -350,6 +368,22 @@ pub(super) fn result_on(
                 root.requests.clone()
             }
         });
+    // A direct human message this execution covered is answered even when
+    // the declaration listed only another request.
+    if !live_correction && claim.is_some() {
+        for (input, source) in &inputs {
+            if covered.contains(&input.id)
+                && source.tribu_source.is_none()
+                && super::session_requests::author_on(tx, &input.input_id)?.is_none()
+            {
+                for request in &input.requests {
+                    if !requests.contains(request) {
+                        requests.push(request.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut selected = Vec::new();
     for request in requests {
         let mut candidates = Vec::new();
@@ -397,7 +431,9 @@ pub(super) fn result_on(
         // human requests share one response per actual requesting carrier.
         // A helper request always stays internal. A return-only wakeup may
         // address the parent's IDs, but needs an actual covered human input
-        // in this execution before producing another human-facing answer.
+        // in this execution before producing another human-facing answer,
+        // or a covered return its caller yielded for with a saved
+        // continuation on a direct human original (the promised result).
         let original_internal = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM interaction_requests q JOIN interaction_session_authors a ON a.input_id=q.input_id WHERE q.id=?1)",
                 [&request], |r|r.get::<_,bool>(0),
@@ -410,7 +446,8 @@ pub(super) fn result_on(
                     super::session_requests::author_on(tx, &candidate.input_id)?.is_some();
                 internal_input |= internal;
                 human_input |= (quota_reply && candidate.id == root.id)
-                    || !internal && (claim.is_none() || covered.contains(&candidate.id));
+                    || !internal && (claim.is_none() || covered.contains(&candidate.id))
+                    || continuation_returns.contains(&candidate.id);
             }
         }
         // A deferred logical task can genuinely finish after its original

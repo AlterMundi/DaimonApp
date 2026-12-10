@@ -372,6 +372,44 @@ pub(super) fn author_on(conn: &Connection, input: &str) -> Result<Option<Value>>
     raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
 }
 
+/// The direct human original a returned dependency answers when its caller
+/// yielded with a saved continuation for that original. The handoff promised
+/// the result back to that original, so the caller's follow-up answer is the
+/// promised delivery to the human, not return-only narration. Progress
+/// returns, returns without a continuation and session-authored parents
+/// (session-to-session work with no human original) stay internal.
+pub(super) fn continuation_parent_on(
+    conn: &Connection,
+    input: &Instruction,
+    human: i64,
+) -> Result<Option<String>> {
+    let Some(author) = author_on(conn, &input.input_id)? else {
+        return Ok(None);
+    };
+    if author["kind"] != "session_result" || author.get("dependency_status").is_some() {
+        return Ok(None);
+    }
+    let (Some(request), Some(parent)) = (
+        author["local_request"].as_str(),
+        author["parent_instruction"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let saved: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_session_requests c
+         JOIN interaction_instructions p ON p.id=c.parent_instruction AND p.phase='accepted'
+         JOIN interaction_sources s ON s.id=p.input_id AND s.human_id=c.human_id
+         WHERE c.id=?1 AND c.human_id=?2 AND c.parent_instruction=?3 AND c.phase='returned'
+           AND json_extract(c.doc,'$.return_instruction')=?4
+           AND json_type(c.doc,'$.continuation')='text'
+           AND json_type(s.doc,'$.tribu_source') IS NOT 'object'
+           AND NOT EXISTS(SELECT 1 FROM interaction_session_authors a WHERE a.input_id=p.input_id))",
+        params![request, human, parent, input.id],
+        |row| row.get(0),
+    )?;
+    Ok(saved.then(|| parent.to_owned()))
+}
+
 pub(super) fn interview_target_allowed_on(
     conn: &Connection,
     human: i64,
@@ -6816,6 +6854,168 @@ mod tests {
         assert!(
             !s.session_request_continuation(100, integrator.key, &p.id, &call.id, "late")
                 .unwrap()
+        );
+    }
+
+    /// Yield, return and answer: the caller delegates, optionally saves a
+    /// continuation and ends its turn; the returned answer wakes it in a new
+    /// turn, optionally with a direct human message steered into that turn.
+    /// Returns the deliveries the follow-up answer reserves.
+    fn continuation_follow_up(
+        saved: bool,
+        steered: bool,
+        claim: impl Fn(&Instruction, &Instruction, Option<&Instruction>) -> Value,
+    ) -> (
+        Instruction,
+        Option<Instruction>,
+        Vec<crate::interaction::Delivery>,
+    ) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let integrator = setup(&s, 7);
+        let helper = setup(&s, 8);
+        let p = parent(&s, &integrator);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let (call, i, _) = s
+            .interaction_session_request(
+                integrator.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &p.id,
+                "yielded-helper",
+                helper.key,
+                "Take the package and report",
+                &closed,
+            )
+            .unwrap();
+        if saved {
+            assert!(
+                s.session_request_continuation(
+                    100,
+                    integrator.key,
+                    &p.id,
+                    &call.id,
+                    "When the helper answers, tell the human what it takes and leaves."
+                )
+                .unwrap()
+            );
+        }
+        s.record_turn_finished(p.local_turn.unwrap(), "completed", None)
+            .unwrap();
+        let late = result(&s, &helper, &i);
+        let returned = s
+            .interaction_session_return(&late.id, 100)
+            .unwrap()
+            .unwrap();
+        let wake = "follow-up-turn";
+        let local = accept(&s, &integrator, &returned, wake);
+        let human = steered.then(|| {
+            let h = s
+                .interaction_admit(
+                    &SourceInput {
+                        telegram_files: vec![],
+                        telegram_album_members: Vec::new(),
+                        tribu_source: None,
+                        transcription: None,
+                        channel: "fixture".into(),
+                        event_id: "human-steered".into(),
+                        update_id: None,
+                        human_id: 100,
+                        target_sessions: vec![integrator.id],
+                        origin: ReturnRoute {
+                            chat_id: 100,
+                            thread_id: 1,
+                            message_id: Some(20),
+                        },
+                        text: "Also try it with a sung voice".into(),
+                    },
+                    integrator.key,
+                    RequestRelation::New,
+                )
+                .unwrap()
+                .0;
+            s.interaction_bind_epoch(&h.id, 100, "initial").unwrap();
+            s.interaction_transport(&h.id, 100, local, P::Submitting, None)
+                .unwrap();
+            s.interaction_transport(&h.id, 100, local, P::Accepted, Some(wake))
+                .unwrap();
+            s.interaction_instruction(&h.id, 100).unwrap().unwrap()
+        });
+        let returned = s
+            .interaction_instruction(&returned.id, 100)
+            .unwrap()
+            .unwrap();
+        let text = format!(
+            "What the helper takes and leaves.\n<daimon-result>{}</daimon-result>",
+            claim(&p, &returned, human.as_ref())
+        );
+        let deliveries = s
+            .interaction_record_result(
+                &returned.id,
+                100,
+                local,
+                integrator.codex_thread_id.as_deref().unwrap(),
+                wake,
+                "answer",
+                &text,
+                false,
+            )
+            .unwrap();
+        (p, human, deliveries)
+    }
+
+    /// Row shape b3d9e836: the follow-up covers only the returned answer and
+    /// completes the parent request. With a saved continuation it is the
+    /// promised answer to the human original; without one it stays internal.
+    #[test]
+    fn continuation_return_answers_the_human_original_it_was_promised_to() {
+        let claim = |p: &Instruction, r: &Instruction, _: Option<&Instruction>| json!({"requests":p.requests,"covered":[r.id],"completed":p.requests,"deferred":[]});
+        let (p, _, deliveries) = continuation_follow_up(true, false, claim);
+        assert_eq!(deliveries.len(), 1);
+        let d = &deliveries[0];
+        assert_eq!(d.internal, Some(false));
+        assert_eq!(d.request_id, p.id);
+        assert_eq!(d.origin, p.origin); // replies to (quotes) the human original
+        assert!(d.covered.contains(&p.id));
+        assert!(d.current && d.completed);
+        assert!(!d.body.contains("daimon-result"));
+
+        let (_, _, deliveries) = continuation_follow_up(false, false, claim);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].internal, Some(true));
+    }
+
+    /// Row shape 348df075: a human message steered into the wakeup is
+    /// covered, but the declaration lists only the parent request (deferred).
+    /// Both originals are answered by one public reply.
+    #[test]
+    fn covered_human_message_is_answered_even_when_its_request_is_not_listed() {
+        let claim = |p: &Instruction, r: &Instruction, h: Option<&Instruction>| json!({"requests":p.requests,"covered":[r.id, h.unwrap().id],"completed":[],"deferred":p.requests});
+        let (p, human, deliveries) = continuation_follow_up(true, true, claim);
+        let human = human.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        let d = &deliveries[0];
+        assert_eq!(d.internal, Some(false));
+        assert!(d.requests().contains(&p.id) && d.requests().contains(&human.id));
+        assert!(d.covered.contains(&p.id) && d.covered.contains(&human.id));
+        assert!(!d.completed);
+
+        // Without a continuation the return stays internal, but the steered
+        // human message still gets its own public answer.
+        let (p, human, deliveries) = continuation_follow_up(false, true, claim);
+        let human = human.unwrap();
+        let public: Vec<_> = deliveries
+            .iter()
+            .filter(|d| d.internal == Some(false))
+            .collect();
+        assert_eq!(public.len(), 1);
+        assert_eq!(public[0].requests(), std::slice::from_ref(&human.id));
+        assert_eq!(public[0].origin.message_id, Some(20));
+        assert!(
+            deliveries
+                .iter()
+                .any(|d| d.internal == Some(true) && d.request_id == p.id)
         );
     }
 

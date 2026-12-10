@@ -1281,6 +1281,12 @@ impl Store {
         source: &str,
         text: &str,
     ) -> Result<bool> {
+        // Console output is a native answer: its coverage declaration is
+        // protocol metadata and never reaches the topic.
+        let text = crate::interaction::visible_answer(text);
+        if text.trim().is_empty() {
+            return Ok(false);
+        }
         let conn = self.conn.lock().expect("store mutex poisoned");
         let local: Option<i64> = conn
             .query_row(
@@ -1316,7 +1322,13 @@ impl Store {
 
     pub fn topic_publication_notice(&self, local: i64, text: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        enqueue_on(&conn, local, "notice", &format!("collector:{local}"), text)
+        enqueue_on(
+            &conn,
+            local,
+            "notice",
+            &format!("collector:{local}"),
+            crate::interaction::visible_answer(text),
+        )
     }
 
     pub fn topic_projection_active(&self, local: i64) -> Result<bool> {
@@ -2076,6 +2088,55 @@ mod tests {
             )
             .unwrap();
         assert!(!s.topic_publication_reserve(p.id, 0).unwrap());
+    }
+
+    /// A console answer's coverage declaration is protocol metadata: the
+    /// topic shows the answer, never the raw marker.
+    #[test]
+    fn console_notice_never_publishes_the_coverage_marker() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_harness='claude',execution_generation=
+                  (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                 WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+        let declared = "The helper answered.\n\n<daimon-result>{\"requests\":[\"r\"],\"covered\":[\"c\"],\"completed\":[\"r\"],\"deferred\":[]}</daimon-result>";
+        assert!(
+            s.topic_console_output(key, 100, "agent-2", declared)
+                .unwrap()
+        );
+        let p = s.topic_publication_claim(key, 100).unwrap().unwrap();
+        assert_eq!(p.body, "The helper answered.");
+        assert!(!p.body.contains("daimon-result"));
+        // A declaration with no answer publishes nothing.
+        assert!(
+            !s.topic_console_output(
+                key,
+                100,
+                "agent-3",
+                "\n<daimon-result>{\"requests\":[],\"covered\":[]}</daimon-result>"
+            )
+            .unwrap()
+        );
+        s.topic_publication_notice(local, declared).unwrap();
+        let bodies: Vec<String> = s
+            .conn
+            .lock()
+            .unwrap()
+            .prepare("SELECT body FROM topic_publications")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(bodies.iter().all(|b| !b.contains("<daimon-result>")));
     }
 
     #[test]
