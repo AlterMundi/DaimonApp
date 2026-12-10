@@ -688,7 +688,15 @@ Routed Claude turns keep separate continuation candidates for their effective
 authorization scopes, including their controller grant. Older privileged
 transcripts without that distinction remain retained for explicit recovery. A turn resumes only the candidate that matches its
 current scope and authenticated being, embodiment and incarnation. A change
-to the signed roster alone preserves that incarnation's native history. A
+to the signed roster alone preserves that incarnation's native history.
+A Matrix body that answers its body status with another identity or a failed
+integrity still stops the turn. One that does not answer within the host
+deadline, or whose host command cannot start, does not keep the daimon from
+answering its human: the general delivery, portable or routed turn proceeds
+with the body Matrix last authenticated for that exact being and embodiment
+(retained on an exposed turn), the Gateway logs a warning, and the turn's
+Matrix tools are unavailable until Matrix answers again. Without such a
+retained body the turn fails as before. A
 known quota rejection before work leaves the last completed candidate usable.
 Conversation shows the retained usage limit beside the original even when the
 message was sent through Telegram. The reset is shown only when available

@@ -2685,10 +2685,10 @@ pub(super) async fn run_portable_turn(
     let observed = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(anyhow::anyhow!("Portable worker cancelled")),
-        observed = super::matrix::authenticate_foreground_body(&config.transport,&source) => observed,
+        observed = super::matrix::foreground_turn_body(store, &config.transport, &source) => observed,
     };
     let outcome = async {
-        let (_, body) = observed?;
+        let body = observed?;
         let resume = store.prior_portable_session(input, local, &body)?;
         if store
             .topic_native_predecessor(local)?
@@ -4174,10 +4174,10 @@ pub(super) async fn run_routed_portable(
                     && routed_host_access && human_authored),
             "Routed worker attachments require a paired human and an attachment-capable route"
         );
-        let (_,body) = tokio::select! {
+        let body = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Routed worker cancelled")),
-            result = super::matrix::authenticate_foreground_body(&config.transport,&source) => result,
+            result = super::matrix::foreground_turn_body(&app.shared.store, &config.transport, &source) => result,
         }?;
         // Only the dedicated, paired controller operation can produce a
         // session-authored native goal command.
