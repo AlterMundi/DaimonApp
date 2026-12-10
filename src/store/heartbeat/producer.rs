@@ -151,6 +151,10 @@ pub(in crate::store) struct Parent {
     #[serde(default)]
     pub next_activation: usize,
     pub stopped_reason: Option<String>,
+    /// Last automatic re-arm after a released Stop: previous and adopted
+    /// admission epochs and when. Audit only; never authorizes a resubmission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rearmed_after_stop: Option<Value>,
     #[serde(default)]
     pub inbox_state: Option<String>,
     #[serde(default)]
@@ -302,6 +306,45 @@ pub(in crate::store) fn load_return(
         .position(|r| r.id == id)
         .context("Heartbeat return is unavailable")?;
     Ok(Some((p, index)))
+}
+/// A Stop advances the human's admission epoch, which retires every binding
+/// taken before it. Once that Stop no longer fences the entry and the same
+/// session, native thread and entry binding still own it, the producer follows
+/// the current epoch instead of staying retired until an owner reconfigures it.
+/// Work admitted before the Stop is never resubmitted: re-arming waits while any
+/// execution is owned or stopping, or any return is reserved, submitting,
+/// uncertain, or accepted without a recorded review. Global and lane pauses are unchanged.
+fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
+    let current = super::super::stopping::admission_epoch_on(conn, p.entry)?;
+    if current == p.epoch
+        || super::super::stopping::fenced_on(conn, p.entry)?
+        || super::super::maintenance_writer_held_on(conn, p.entry)?
+        || executions::unresolved_on(conn, p.human, p.entry)?
+        || p.native_returns.iter().any(|r| {
+            // An accepted batch already recorded as reviewed is settled work.
+            matches!(r.phase.as_str(), "reserved" | "submitting" | "uncertain")
+                || r.phase == "accepted" && r.reported_revision.is_none()
+        })
+    {
+        return Ok(false);
+    }
+    let Ok((session, native)) = super::super::presentation::entry_on(conn, p.human, p.entry) else {
+        return Ok(false);
+    };
+    if session != p.session
+        || native != p.native
+        || super::super::presentation::entry_binding(conn, p.human, p.entry, session)? != p.binding
+    {
+        return Ok(false);
+    }
+    p.rearmed_after_stop = Some(json!({
+        "from_epoch": p.epoch,
+        "to_epoch": current,
+        "at_unix_ms": Utc::now().timestamp_millis(),
+    }));
+    p.epoch = current;
+    save(conn, p)?;
+    Ok(true)
 }
 pub(super) fn bound(conn: &Connection, p: &Parent) -> Result<bool> {
     let Ok((session, native)) = super::super::presentation::entry_on(conn, p.human, p.entry) else {
@@ -522,6 +565,7 @@ pub(in crate::store) fn configure_on(
             next_lane: false,
             next_activation: 0,
             stopped_reason: None,
+            rearmed_after_stop: None,
             inbox_state: None,
             last_check: None,
             previous_messaging_check: None,
@@ -604,7 +648,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -1165,6 +1209,11 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )
             .map(|raw| serde_json::from_str(&raw))??;
+        if rearm_after_stop_on(&tx, &mut p)? {
+            tx.commit()?;
+            // The adopted epoch is durable before any later check or admission.
+            return Ok(None);
+        }
         if control.paused || !bound(&tx, &p)? || purpose_on(&tx, &p).is_err() {
             return Ok(None);
         }
@@ -1761,6 +1810,132 @@ mod inbox_tests {
             envelope["offers"][0]["evidence"]["omitted"],
             "evidence_exceeds_offer_envelope"
         );
+    }
+
+    fn release_stop(store: &Store) -> String {
+        let (op, _) = store.stop_begin(100, "heartbeat-rearm-test").unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE stop_operations SET phase='released' WHERE id=?1",
+                [&op.id],
+            )
+            .unwrap();
+        op.id
+    }
+
+    #[test]
+    fn a_released_stop_rearms_the_heartbeat_at_the_next_check() {
+        let (_file, store, entry, _source) = setup();
+        let session = store.get_session(entry).unwrap().unwrap().id;
+        let before = store.conn.lock().unwrap();
+        let old_epoch = load(&before, 100, session).unwrap().unwrap().epoch;
+        drop(before);
+        // While the Stop fences the entry, nothing is checked or re-armed.
+        let (op, _) = store.stop_begin(100, "heartbeat-rearm-fenced").unwrap();
+        assert!(store.heartbeat_begin_check(100, entry).unwrap().is_none());
+        assert_eq!(
+            store.heartbeat_control(100, entry, H::Status).unwrap()["producer"]["state"],
+            "binding_retired"
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE stop_operations SET phase='released' WHERE id=?1",
+                [&op.id],
+            )
+            .unwrap();
+        // The first check after release adopts the current epoch and records it.
+        assert!(store.heartbeat_begin_check(100, entry).unwrap().is_none());
+        let status = store.heartbeat_control(100, entry, H::Status).unwrap();
+        assert_ne!(status["producer"]["state"], "binding_retired");
+        assert_eq!(
+            status["producer"]["rearmed_after_stop"]["from_epoch"],
+            old_epoch
+        );
+        assert_eq!(status["producer"]["rearmed_after_stop"]["to_epoch"], op.id);
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut parent = load(&conn, 100, session).unwrap().unwrap();
+            assert_eq!(parent.epoch, op.id);
+            parent.next_check_ms = 0;
+            save(&conn, &parent).unwrap();
+        }
+        assert!(store.heartbeat_begin_check(100, entry).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_released_stop_never_rearms_over_in_flight_or_rebound_work() {
+        for case in ["uncertain", "accepted", "reviewed", "rebound", "paused"] {
+            let (_file, store, entry, source) = setup();
+            let session = store.get_session(entry).unwrap().unwrap().id;
+            let generation = match case {
+                "uncertain" | "accepted" | "reviewed" => {
+                    let check = store.heartbeat_begin_check(100, entry).unwrap().unwrap();
+                    let selected = selection(&store, entry, &source);
+                    store
+                        .heartbeat_finish_check(
+                            &check,
+                            Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let conn = store.conn.lock().unwrap();
+                    let mut parent = load(&conn, 100, session).unwrap().unwrap();
+                    parent.native_returns[0].phase = if case == "uncertain" {
+                        "uncertain"
+                    } else {
+                        "accepted"
+                    }
+                    .into();
+                    if case == "reviewed" {
+                        parent.native_returns[0].reported_revision = Some("reviewed".into());
+                    }
+                    save(&conn, &parent).unwrap();
+                    None
+                }
+                "rebound" => {
+                    store
+                        .set_session_codex_thread(entry, "replacement-native")
+                        .unwrap();
+                    None
+                }
+                _ => store.heartbeat_control(100, entry, H::Pause).unwrap()["generation"].as_u64(),
+            };
+            let old_epoch = {
+                let conn = store.conn.lock().unwrap();
+                load(&conn, 100, session).unwrap().unwrap().epoch
+            };
+            let released = release_stop(&store);
+            assert!(store.heartbeat_begin_check(100, entry).unwrap().is_none());
+            let conn = store.conn.lock().unwrap();
+            let parent = load(&conn, 100, session).unwrap().unwrap();
+            drop(conn);
+            if case == "reviewed" {
+                // An accepted batch already reviewed is settled and does not hold re-arming.
+                assert_eq!(parent.epoch, released);
+            } else if case == "paused" {
+                // Re-arming follows the epoch but keeps the owner's pause.
+                assert_eq!(parent.epoch, released);
+                assert!(store.heartbeat_begin_check(100, entry).unwrap().is_none());
+                store
+                    .heartbeat_control(
+                        100,
+                        entry,
+                        H::Resume {
+                            generation: generation.unwrap(),
+                        },
+                    )
+                    .unwrap();
+            } else {
+                assert_eq!(parent.epoch, old_epoch, "{case}");
+                assert!(parent.rearmed_after_stop.is_none(), "{case}");
+            }
+        }
     }
 
     #[test]
