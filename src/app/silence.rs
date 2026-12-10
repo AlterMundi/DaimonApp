@@ -205,6 +205,21 @@ fn steered_text(label: &str, work: routing::RunningWork, es: bool) -> String {
     }
 }
 
+/// Where a steer receipt shows. In the topic the human wrote in, the
+/// message's reactions already show it entered the running turn, so a text
+/// receipt there is only noise (#1481 for queued statuses). A message the
+/// general relayed to another topic gets the receipt where the human wrote it
+/// and in the topic that took it.
+fn receipt_routes(
+    key: SessionKey,
+    origin: &crate::interaction::ReturnRoute,
+) -> Vec<crate::interaction::ReturnRoute> {
+    match topic_route(key, origin) {
+        Some(topic) => vec![topic, origin.clone()],
+        None => vec![],
+    }
+}
+
 /// The topic that took a steer, when the human wrote somewhere else.
 fn topic_route(
     key: SessionKey,
@@ -263,13 +278,15 @@ pub(super) fn steer_receipts(
         let Ok(Some(instruction)) = shared.store.interaction_instruction(id, human) else {
             continue;
         };
+        let routes = receipt_routes(key, &instruction.origin);
+        if routes.is_empty() {
+            continue;
+        }
         let text = steered_text(&routing::label(shared, key), work, es);
         // The receipt shows in the topic itself (Telegram topic and its web
-        // view) as well as where the human wrote, when that was elsewhere
-        // (the general conversation that routed the original here).
-        if topic_route(key, &instruction.origin).is_some() {
-            routing::notice_topic(shared.clone(), key, text.clone());
-        }
+        // view) as well as where the human wrote (the general conversation
+        // that routed the original here).
+        routing::notice_topic(shared.clone(), key, text.clone());
         routing::notice_original(shared.clone(), instruction.origin, text);
     }
 }
@@ -645,6 +662,33 @@ mod tests {
             message_id: Some(9),
         };
         assert!(topic_route(topic, &own).is_none());
+        // A relayed message: the receipt shows where the human wrote and in
+        // the topic that took it.
+        let routes = receipt_routes(topic, &general);
+        assert_eq!(
+            routes
+                .iter()
+                .map(|r| (r.thread_id, r.message_id))
+                .collect::<Vec<_>>(),
+            vec![(46, None), (1, None)]
+        );
+    }
+
+    /// Refactor, 2026-12-10: a message written in the topic while its own goal
+    /// turn ran got "#Refactor: tu mensaje ya entró en el turno en curso (...)"
+    /// as a bot reply in the same topic. Its reactions already show that.
+    #[test]
+    fn a_steer_into_the_topic_the_human_wrote_in_gets_no_text_receipt() {
+        let topic = SessionKey {
+            chat_id: 5,
+            thread_id: 46,
+        };
+        let own = crate::interaction::ReturnRoute {
+            chat_id: 5,
+            thread_id: 46,
+            message_id: Some(9),
+        };
+        assert!(receipt_routes(topic, &own).is_empty());
     }
 
     #[test]

@@ -102,6 +102,12 @@ impl SessionRequest {
     }
 }
 
+/// A request a session made to its own topic (only a Claude goal control may),
+/// without a saved continuation that would need to come back to it.
+fn own_topic_request(call: &SessionRequest, helper: &Instruction) -> bool {
+    call.caller == helper.target && call.continuation.is_none()
+}
+
 pub(super) fn progress_event(request: &str, result: &str) -> String {
     Uuid::new_v5(
         &Uuid::NAMESPACE_URL,
@@ -2253,6 +2259,22 @@ impl Store {
         // closes the request, whatever completion the worker declared.
         let arbiter_policy = config.and_then(|cfg| cfg.arbiter(helper.target));
         let progress = arbiter_policy.is_none() && !goal_control && result_status != "completed";
+        if own_topic_request(&call, &helper) {
+            // A session's request to its own topic (its own /goal set or
+            // clear) ran in the same native conversation, and its answer was
+            // already published there. Returning it would hand that answer
+            // back to the topic as a new input, which the session then answers
+            // again. A final result only closes the request.
+            if !progress {
+                call.phase = "returned".into();
+                tx.execute(
+                    "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
+                    params![call.id, serde_json::to_string(&call)?],
+                )?;
+                tx.commit()?;
+            }
+            return Ok(None);
+        }
         let event = if progress {
             let event = progress_event(&call.id, &result_id);
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_sources WHERE channel='local-session-result' AND event_id=?1)",
@@ -4324,6 +4346,106 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// Refactor, 2026-12-10: a session set its own /goal through the
+    /// controller. The goal turn's answer was published in the topic and then
+    /// returned to the same topic as "Selected local session dependency
+    /// returned", which the session answered again. A request to the caller's
+    /// own topic never returns its result as a new input.
+    #[test]
+    fn an_own_topic_request_never_returns_its_result_to_the_topic() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let caller = setup(&store, 7);
+        let helper = setup(&store, 8);
+        let parent = parent(&store, &caller);
+        let send = |client: &str| {
+            store
+                .interaction_session_request(
+                    caller.key,
+                    100,
+                    "native-7",
+                    "parent-turn",
+                    &parent.id,
+                    client,
+                    helper.key,
+                    "/goal keep going",
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        // Admission takes an own-topic request only as a Claude goal control on
+        // a Claude-served topic; the fixture names the topic after admission.
+        let own_topic = |request: &SessionRequest| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_session_requests SET caller_topic=8,
+                     doc=json_set(doc,'$.caller.thread_id',8) WHERE id=?1",
+                    [&request.id],
+                )
+                .unwrap();
+        };
+        let results = |store: &Store| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM interaction_sources WHERE channel='local-session-result'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let (progress, child, _) = send("own-progress");
+        own_topic(&progress);
+        let local = accept(&store, &helper, &child, "helper-turn");
+        let delivery = store
+            .interaction_record_result(
+                &child.id,
+                100,
+                local,
+                "native-8",
+                "helper-turn",
+                "final",
+                "Test step 1/6",
+                false,
+            )
+            .unwrap()
+            .remove(0);
+        assert!(
+            store
+                .interaction_session_return(&delivery.id, 100)
+                .unwrap()
+                .is_none()
+        );
+        // The goal keeps its admission: the request stays open.
+        assert_eq!(
+            store
+                .interaction_session_selected(helper.key, 100, "native-8", &progress.id)
+                .unwrap()
+                .phase,
+            "requested"
+        );
+        let (completed, child, _) = send("own-completed");
+        own_topic(&completed);
+        let delivery = result(&store, &helper, &child);
+        assert!(
+            store
+                .interaction_session_return(&delivery.id, 100)
+                .unwrap()
+                .is_none()
+        );
+        let closed = store
+            .interaction_session_selected(helper.key, 100, "native-8", &completed.id)
+            .unwrap();
+        assert_eq!(closed.phase, "returned");
+        assert!(closed.return_instruction.is_none());
+        assert_eq!(results(&store), 0);
     }
 
     /// A paired Conversation original in the caller topic with the parent

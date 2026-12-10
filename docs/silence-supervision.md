@@ -129,13 +129,32 @@ draft until the turn ends. The console pastes it while the native turn runs, and
 it at the next tool boundary. A late-originals packet of the same human joins
 the same way instead of starting its own turn.
 
-When the native receipt arrives (`steer_accepted`) and the turn was executing
-other work (a goal round, a late packet, a delegation), the human sees one
-receipt: "tu mensaje ya entró en el turno en curso… sin esperar a que
-termine". It is shown where the human wrote and, when that was elsewhere (the
-general conversation routed the original here), in the topic itself too, in its
-Telegram topic and web view. A receipt replayed after a Gateway restart shows
-nothing twice.
+When the native receipt arrives (`steer_accepted`) for a message written in
+the topic that took it, its reactions already show it (✍ being answered) and
+no text receipt is posted there. A message the general conversation relayed to
+a topic whose turn was executing other work (a goal round, a late packet, a
+delegation) gets one receipt, "tu mensaje ya entró en el turno en curso (…)",
+where the human wrote it and in the topic itself, in its Telegram topic and web
+view. The receipt names what the turn runs: a session's request to its own
+topic (its own `/goal` set through the controller) is a round of its goal,
+never "una consulta que le delegó otra sesión". A receipt replayed after a
+Gateway restart shows nothing twice.
+
+Only the paired human's messages and non-goal cross-topic `session_request`
+handoffs carry marked reply instructions (`[Gateway reply ID]` …
+`[Gateway end reply ID]`), each naming its actual sender; a `session_request`
+live reply returns internally to the calling session, never as the human's
+answer. Attributed session context steered into a turn (`session_result`,
+`claude_goal`, etc.) carries no reply markers and never emits `steer_reply`. A
+marked block addressed to any session-authored input is never promoted to the
+turn's human answer or forwarded to Telegram. When text follows one or more
+closed marked blocks, each eligible block is published once to its own message
+and the trailing text becomes the turn's text (or interim reply).
+
+A request a session makes to its own topic (only a Claude goal control may)
+runs in the same native conversation and its answer is published there. Its
+result is never returned to the topic as a new input ("Selected local session
+dependency returned…"); a final result only closes the request.
 
 An encargo a topic receives is a visible item of that topic's conversation
 ("Encargo de #Caller: …" in Telegram and in the web topic view), and the
