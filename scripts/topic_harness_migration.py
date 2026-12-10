@@ -140,6 +140,14 @@ def empty_profiles(conn):
     return found
 
 
+def new_topic_harnesses(conn):
+    """Harnesses Gateway recorded for topics first seen after interaction.new_topic_harness."""
+    try:
+        return dict(conn.execute('SELECT session_id, harness FROM new_topic_harness').fetchall())
+    except sqlite3.OperationalError:
+        return {}
+
+
 def session_rows(conn):
     conn.row_factory = sqlite3.Row
     return [dict(r) for r in conn.execute(
@@ -163,7 +171,7 @@ def activity(conn, session):
             'open_turns': open_turns, 'uncertain_inputs': uncertain}
 
 
-def classify(gw, row, profile, act, keep_codex):
+def classify(gw, row, profile, act, keep_codex, recorded=None):
     """Resolve the topic's harness the way Gateway routes it, and say why."""
     topic = row['thread_id']
     target = gw.targets.get(topic, {})
@@ -174,6 +182,9 @@ def classify(gw, row, profile, act, keep_codex):
     elif target.get('harness'):
         harness = target['harness']
         evidence.append('config.interaction.targets.harness=' + harness)
+    elif recorded:
+        harness = recorded
+        evidence.append('new_topic_harness=' + harness)
     else:
         harness = 'codex'
         evidence.append('gateway_default_codex')
@@ -211,12 +222,14 @@ def inventory(gw, keep_codex=()):
     with gw.connect() as conn:
         rows = session_rows(conn)
         profiles = empty_profiles(conn)
+        recorded = new_topic_harnesses(conn)
         acts = {r['id']: activity(conn, r['id']) for r in rows}
     goals = gw.goals({r['codex_thread_id'] for r in rows if r['codex_thread_id']})
     out = []
     for row in rows:
         act = acts[row['id']]
-        harness, kind, evidence = classify(gw, row, profiles.get(row['thread_id']), act, set(keep_codex))
+        harness, kind, evidence = classify(gw, row, profiles.get(row['thread_id']), act, set(keep_codex),
+                                           recorded.get(row['id']))
         goal = goals.get(row['codex_thread_id'])
         out.append({
             'session': row['id'], 'topic': row['thread_id'], 'title': row['session_title'],

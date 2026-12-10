@@ -524,6 +524,22 @@ impl App {
             } else {
                 store.ensure_session(profile.entry(), profile.human_id, &session_defaults)?;
             }
+            // Topics first seen from now on take the owner's new-topic harness.
+            if let Some(policy) = crate::store::NewTopicPolicy::from_config(profile) {
+                store.set_new_topic_policy(policy)?;
+            }
+            // A topic recorded on a harness never falls back to Codex: its
+            // direct worker must still be configured.
+            for harness in store.recorded_new_topic_harnesses(profile)? {
+                let engine = crate::interaction::ForegroundEngine::for_harness(harness);
+                anyhow::ensure!(
+                    engine
+                        .and_then(|engine| profile.foreground(engine))
+                        .is_some_and(|worker| worker.interaction_direct),
+                    "Topics recorded on {} by interaction.new_topic_harness need its interaction-direct worker",
+                    harness.name()
+                );
+            }
             // A fresh Claude-served general has no Codex thread; it receives a
             // stable binding anchor once, so its duties and controller have an
             // identity. A retained Codex thread stays the anchor unchanged.
@@ -953,6 +969,7 @@ impl App {
                     .store
                     .set_explicit_session_title(topic_key, &created.name)?;
             }
+            self.prepare_new_topic(topic_key, user.tg_user_id, Some(&created.name));
             return Ok(());
         }
         if message.forum_topic_closed.is_some() || message.forum_topic_reopened.is_some() {
@@ -989,6 +1006,9 @@ impl App {
             return Ok(());
         }
 
+        // A first message in a topic Gateway has not seen yet (its creation
+        // event was missed) records the owner's new-topic harness before routing.
+        self.prepare_new_topic(topic_key, user.tg_user_id, None);
         let text = message
             .text
             .as_deref()
@@ -2892,6 +2912,40 @@ impl App {
         Ok(unshared)
     }
 
+    /// A topic the owner's new-topic harness selected, not yet working: make
+    /// sure its session (and so its recorded harness) exists, and start it in
+    /// its own conversation folder under the managed root, as `/topic` and
+    /// controller creation do. A folder that cannot be allocated leaves the
+    /// topic in the receiving defaults; the topic still works.
+    fn prepare_new_topic(&self, key: SessionKey, user: i64, title: Option<&str>) {
+        if !self.shared.store.new_topic_policy_applies(key, user) {
+            return;
+        }
+        let prepared = (|| -> Result<()> {
+            let session = self.ensure_session(key, user)?;
+            if !self.shared.store.new_topic_folder_pending(key, user)? {
+                return Ok(());
+            }
+            let Some(root) = self.managed_topic_workspace_root(key.chat_id, user)? else {
+                return Ok(());
+            };
+            let title = title
+                .or(session.session_title.as_deref())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Topic");
+            let folder = self.allocate_topic_workspace(&root, title, key, user)?;
+            let cwd = Self::validate_independent_topic_workspace(&folder)?;
+            self.shared
+                .store
+                .adopt_new_topic_folder(key, user, &folder, &cwd)
+        })();
+        if let Err(error) = prepared {
+            tracing::warn!(chat = key.chat_id, topic = key.thread_id, %error,
+                "New topic keeps the receiving defaults directory");
+        }
+    }
+
     fn managed_topic_workspace_root(&self, chat: i64, human: i64) -> Result<Option<PathBuf>> {
         self.shared
             .config
@@ -3058,6 +3112,10 @@ impl App {
             .store
             .save_bot_state(&format!("fork_notice:{child}"), &notice)?;
         self.initialize_topic_session(key, user.tg_user_id, &template)?;
+        // A native fork continues a Codex thread: it stays on Codex.
+        self.shared
+            .store
+            .clear_new_topic_harness(key, user.tg_user_id)?;
         self.shared.store.audit(Some(user.tg_user_id), "fork_bound",
             serde_json::json!({"operation":operation,"parent":parent,"child":child,"boundary":boundary,"chat":target,"topic":topic.message_thread_id}))?;
         self.shared
@@ -3210,6 +3268,10 @@ impl App {
         template.force_fresh_thread = true;
         template.session_title = Some(topic.name.clone());
         self.initialize_topic_session(key, user.tg_user_id, &template)?;
+        // The handoff notice is loaded by the Codex turn: it stays on Codex.
+        self.shared
+            .store
+            .clear_new_topic_harness(key, user.tg_user_id)?;
         self.shared.store.save_bot_state(
             &format!("handoff_notice:{}:{}", key.chat_id, key.thread_id),
             &notice,

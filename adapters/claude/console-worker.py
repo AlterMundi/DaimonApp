@@ -1844,6 +1844,21 @@ def steer_reply_instructions(sid, goal):
     )
 
 
+def session_request_reply_instructions(sid, goal):
+    """Ask for a marked live answer to another owned session's steered request."""
+    resume = "let the native goal continue" if goal else "continue the current work"
+    return (
+        "\n\n[Gateway delivery instructions]\n"
+        "Another owned session sent this request while you were working. To return an answer "
+        "without waiting for the turn to end, put the answer and its <daimon-result> footer "
+        "between these exact lines:\n"
+        f"[Gateway reply {sid}]\n"
+        f"[Gateway end reply {sid}]\n"
+        "Use these markers only for the answer to this request (never for the human). "
+        f"After the reply, {resume}."
+    )
+
+
 INTERIM_REPLIES = "interim-replies"
 INTERIM_REPLIES_KEPT = 256
 
@@ -1876,16 +1891,129 @@ class CompleteReplies:
         return superseded
 
 
-def record_interim_reply(state, reply, published_steers=()):
+SESSION_AUTHORED = "[Interaction controller]"
+
+
+def session_authored_steer(text):
+    """A steer carrying another session's request or result, not the human's words."""
+    return isinstance(text, str) and text.lstrip().startswith(SESSION_AUTHORED)
+
+
+def steer_author_kind(message):
+    """Classify a steer frame: 'human', 'session_request', or 'session_context'.
+
+    A paired human steer (priority == 'human', or text not wrapped in Gateway's
+    [Interaction controller] handoff packet) is 'human'. A session-authored
+    [Interaction controller] packet with non-goal Transport provenance
+    kind == 'session_request' is 'session_request' (eligible for an internal
+    live steer_reply back to the caller); all other controller packets
+    (session_result, claude_goal, quota_recovery) are 'session_context' and
+    never get reply markers or steer_reply.
+    """
+    if not isinstance(message, dict) or message.get("priority") == "human":
+        return "human"
+    text = message.get("text")
+    if not session_authored_steer(text):
+        return "human"
+    for line in text.splitlines():
+        if line.startswith("Transport provenance: "):
+            try:
+                author = json.loads(line[len("Transport provenance: "):])
+            except ValueError:
+                break
+            if (isinstance(author, dict) and author.get("kind") == "session_request"
+                    and author.get("claude_goal") is not True):
+                return "session_request"
+            break
+    return "session_context"
+
+
+def split_marked_reply(text, steers):
+    """(sid, reply, rest) when `text` opens with a closed marked reply to one of
+    `steers`; `rest` is the text after the end marker, or "" when only a
+    result footer (or nothing) follows it."""
+    for sid in steers:
+        marker = f"[Gateway reply {sid}]"
+        if not text.startswith(marker + "\n"):
+            continue
+        closing = f"[Gateway end reply {sid}]"
+        lines = text[len(marker) + 1:].splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            if line.strip() == closing:
+                reply = "".join(lines[:index]).strip()
+                rest = "".join(lines[index + 1:]).strip()
+                visible = re.sub(r"<daimon-result>.*?</daimon-result>", "", rest, flags=re.S).strip()
+                return sid, reply, rest if visible else ""
+        return None
+    return None
+
+
+def split_marked_replies(text, steers):
+    """(blocks, rest) for one or more consecutive closed marked replies opening `text`."""
+    blocks, remaining = [], text
+    while remaining:
+        split = split_marked_reply(remaining, steers)
+        if not split:
+            break
+        sid, reply, rest = split
+        blocks.append((sid, reply))
+        remaining = rest
+    return blocks, remaining
+
+
+def consume_marked_replies(coordinates, reply, accepted, session, no_reply, published,
+                           publish_single_human=False):
+    """Process leading closed marked blocks in `reply` and return `(matched, turn_text)`.
+
+    - `matched` is False when `reply` does not open with a closed marked block
+      addressed to an accepted steer.
+    - For a single human marked block with no trailing text on a live row
+      (`publish_single_human=False`), returns `(True, answer)` without sending
+      `steer_reply` early so the existing turn-end / GoalCorrectionReply path
+      handles it cleanly.
+    - Otherwise, publishes each eligible block (`sid not in no_reply` and not yet
+      published) once via `steer_reply`, suppresses `no_reply` blocks, and returns
+      `(True, rest)` where `rest` is `""` if no text for the human follows.
+    """
+    source, text = reply
+    blocks, rest = split_marked_replies(text, accepted)
+    if not blocks:
+        return False, None
+    if (len(blocks) == 1 and not rest and blocks[0][0] not in session
+            and not publish_single_human):
+        return True, blocks[0][1]
+    for sid, answer in blocks:
+        if answer and sid not in no_reply and sid not in published and cmw.canonical_uuid(source):
+            cmw.send(coordinates, "steer_reply", id=sid, replyId=source, text=answer)
+            published.add(sid)
+    return True, rest
+
+
+def publish_marked_reply(coordinates, reply, accepted, session, published):
+    """The text after a marked reply, or None when nothing follows the marked block."""
+    matched, rest = consume_marked_replies(coordinates, reply, accepted, session, session, published)
+    return rest if matched and rest and split_marked_replies(reply[1], accepted)[1] else None
+
+
+def record_interim_reply(state, reply, published_steers=(), rest=None, publish=None):
     """Hand a complete reply that is not the turn's answer to the forwarder.
 
     `publish` is false for a correction reply the worker already published
-    (steer_reply): the forwarder then passes it without posting it again.
+    (steer_reply) or suppressed (a session-only marked block): the forwarder
+    then passes it without posting it again. `rest` is the text after a marked
+    reply: the forwarder posts it instead of the whole reply, so the text after
+    the end marker is never lost.
     """
     source, text = reply
-    publish = not any(text.startswith(f"[Gateway reply {sid}]") for sid in published_steers)
+    item = {"source": source, "publish": True}
+    if rest:
+        item["text"] = rest
+    elif publish is not None:
+        item["publish"] = bool(publish)
+    else:
+        item["publish"] = not any(text.startswith(f"[Gateway reply {sid}]") for sid in published_steers)
     path = Path(state) / INTERIM_REPLIES
-    line = json.dumps({"source": source, "publish": publish}) + "\n"
+    line = json.dumps(item) + "\n"
     try:
         kept = path.read_text().splitlines(keepends=True)
     except FileNotFoundError:
@@ -2848,6 +2976,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     submitted_steers = []
     accepted_steers = set()
     published_steers = set()
+    # Session-authored inputs steered into the turn: never published as the
+    # human's answer. Cross-topic session_requests may still use live
+    # steer_reply (routed internally to the caller); session_context inputs
+    # (session_result, claude_goal, etc.) are also in no_reply_steers and get
+    # no reply markers or steer_reply.
+    session_steers = set()
+    no_reply_steers = set()
     correction_reply = GoalCorrectionReply()
     answered_steers = []
     turn_rows = []
@@ -3209,8 +3344,16 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             stop_requested = True
                             cmw.send(coordinates, "steer_stop", id=sid, reason=reason)
                             continue
+                        author_kind = steer_author_kind(message)
                         steer_packet = f"[Gateway original {sid}]\n{message['text']}"
-                        if live_replies:
+                        if author_kind == "session_context":
+                            session_steers.add(sid)
+                            no_reply_steers.add(sid)
+                        elif author_kind == "session_request":
+                            session_steers.add(sid)
+                            if live_replies:
+                                steer_packet += session_request_reply_instructions(sid, goal_condition is not None)
+                        elif live_replies:
                             steer_packet += steer_reply_instructions(sid, goal_condition is not None)
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
@@ -3232,7 +3375,16 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     decider.observe(row, native)
                 superseded = replies.observe(row, native)
                 if superseded:
-                    record_interim_reply(console.state, superseded, published_steers)
+                    matched, rest = False, None
+                    if live_replies:
+                        matched, rest = consume_marked_replies(
+                            coordinates, superseded, accepted_steers, session_steers,
+                            no_reply_steers, published_steers, publish_single_human=True)
+                    suppressed = published_steers | session_steers
+                    if matched and not rest:
+                        record_interim_reply(console.state, superseded, suppressed, publish=False)
+                    else:
+                        record_interim_reply(console.state, superseded, suppressed, rest or None)
                 if (row.get("type") == "system" and row.get("subtype") == "stop_hook_summary"
                         and row.get("sessionId") == native and not row.get("isSidechain")):
                     boundary_at = time.monotonic()
@@ -3282,7 +3434,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     response = correction_reply.observe(row, native, goal_condition, pending_steers)
                     if response:
                         sid, reply, text = response
-                        if sid in accepted_steers and sid not in published_steers:
+                        if (sid in accepted_steers and sid not in published_steers
+                                and sid not in no_reply_steers):
                             cmw.send(coordinates, "steer_reply", id=sid, replyId=reply, text=text)
                             published_steers.add(sid)
                 if root_seen and row.get("type") == "assistant" and not row.get("isSidechain"):
@@ -3300,10 +3453,25 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         throttled = None
                         work_observed |= bool(row.get("requestId") or (row.get("message") or {}).get("content"))
                     if body:
+                        update_last_text = True
                         if live_replies and body.startswith("[Gateway reply "):
-                            body = next((reply for sid in accepted_steers
-                                         if (reply := goal_reply_body(body, sid))), body)
-                        last_text = body
+                            # Marked reply block(s) answer their own steers; any
+                            # trailing text is this turn's text for the human.
+                            # Session-only blocks never become the human's answer.
+                            matched, resolved = consume_marked_replies(
+                                coordinates, (row.get("uuid"), body), accepted_steers,
+                                session_steers, no_reply_steers, published_steers)
+                            if matched:
+                                if resolved:
+                                    body = resolved
+                                else:
+                                    update_last_text = False
+                            else:
+                                human_accepted = accepted_steers - session_steers
+                                body = next((reply for sid in human_accepted
+                                             if (reply := goal_reply_body(body, sid))), body)
+                        if update_last_text:
+                            last_text = body
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):

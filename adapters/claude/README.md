@@ -977,6 +977,7 @@ When the owner profile names a console template,
 a Claude topic that has no native session yet and no `topics.json` entry
 starts on the persistent console in Code Mode, whichever way it reached Claude
 (a creation with `empty_profile` `claude`, an `interaction.targets` harness,
+a topic opened after `interaction.new_topic_harness = "claude"` was selected,
 or a migration whose console profile was not staged). On that first turn the
 worker writes `default-<session ID>.json` beside `topics.json` (private, from
 the template, with the turn's workspace and session ID, `codeMode` and

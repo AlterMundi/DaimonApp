@@ -123,9 +123,12 @@ class Forwarder(unittest.TestCase):
         (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))
         (self.state / "turn-active").unlink()
 
-    def interim(self, row, publish=True):
+    def interim(self, row, publish=True, text=None):
+        item = {"source": row["uuid"], "publish": publish}
+        if text is not None:
+            item["text"] = text
         with (self.state / forwarder.INTERIM_REPLIES).open("a") as stream:
-            stream.write(json.dumps({"source": row["uuid"], "publish": publish}) + "\n")
+            stream.write(json.dumps(item) + "\n")
 
     def test_replies_collected_by_a_gateway_turn_and_side_threads_are_not_forwarded(self):
         (self.state / "turn-active").write_text("")
@@ -172,6 +175,20 @@ class Forwarder(unittest.TestCase):
         gateway = Gateway()
         self.assertTrue(self.step(gateway))
         self.assertEqual(list(gateway.published.values()), ["first", "goal continuation after the turn"])
+
+    def test_the_text_after_a_published_marked_reply_is_posted_once(self):
+        # Refactor, 2026-12-10 (turn 13609): only the marked block reached the
+        # human; the explanation written after its end marker was lost.
+        (self.state / "turn-active").write_text("")
+        marked = reply("[Gateway reply x]\nShort answer.\n[Gateway end reply x]\n\nThe explanation.")
+        self.append(marked, reply("answer"))
+        self.interim(marked, text="The explanation.")
+        gateway = Gateway()
+        self.assertTrue(self.step(gateway))
+        self.close_turn()
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(gateway.published, {marked["uuid"]: "The explanation."})
+        self.assertEqual(gateway.calls, [marked["uuid"]])
 
     def test_a_refused_interim_reply_is_retried_while_the_turn_runs(self):
         (self.state / "turn-active").write_text("")

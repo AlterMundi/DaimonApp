@@ -66,7 +66,8 @@ class Cases(unittest.TestCase):
                                          'failover': failover, 'accounts': accounts}))
         os.chmod(self.pool, 0o600)
 
-    def write_config(self, fallback='enabled = false', general='general_harness = "claude"', extra=''):
+    def write_config(self, fallback='enabled = false', general='general_harness = "claude"\nnew_topic_harness = "claude"',
+                     extra=''):
         self.config.write_text(f'''db_path = {json.dumps(str(self.db))}
 [telegram]
 external_polling = true
@@ -115,6 +116,8 @@ worker_command = ["/usr/bin/node", "w.mjs", "--profile", {json.dumps(str(self.pr
         self.assertEqual(code, 1)
         self.assertFalse(checks['no_provider_fallback']['ok'])
         self.assertFalse(checks['general_harness']['ok'])
+        self.assertFalse(checks['new_topic_harness']['ok'])
+        self.assertEqual(checks['new_topic_harness']['detail'], {'new_topic_harness': 'codex'})
 
     def test_pinned_seat_profile_and_thin_pool_fail(self):
         (self.console / 'pinned.json').write_text(json.dumps({'binary': '/c', 'configurationDirectory': '/p/a'}))
