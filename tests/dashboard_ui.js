@@ -291,9 +291,12 @@ const hung = (options) => new Promise((resolve, reject) => {
   assert.equal(JSON.parse(resumeRequest.options.body).operation, "op-A");
   vm.runInContext('controlButton({state:"stopped",operation:"op-A"}, false, 2)', stop.context);
   assert.equal(stop.nodes.get("#stop").disabled, true);
+  // Global Stop is disabled: after a resumed operation the button offers nothing new.
   vm.runInContext('controlButton({state:"resumed",operation:"op-A"}, false, 2)', stop.context);
-  assert.equal(stop.nodes.get("#stop").disabled, false);
-  assert.equal(stop.nodes.get("#stop").textContent, "Stop owned sessions");
+  assert.equal(stop.nodes.get("#stop").disabled, true);
+  assert.equal(stop.nodes.get("#stop").textContent, "Global Stop disabled");
+  vm.runInContext('controlButton({state:"no_operation"}, false, 2)', stop.context);
+  assert.equal(stop.nodes.get("#stop").disabled, true);
   for (const phase of ["stopping", "resuming", "partial", "unknown"])
     assert.equal(vm.runInContext(`controlButton({state:"${phase}"}, false, 2); $("#stop").disabled`, stop.context), true);
 

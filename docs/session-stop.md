@@ -1,5 +1,40 @@
 # Coordinated Stop and Resume
 
+## Global Stop is disabled until it is rewritten
+
+`/stop all` and every other global Stop route (the owner socket, including a
+confirmed dashboard or terminal request, the dashboard Stop button, the
+`--control CONFIG stop all` client, and a daimon's tools, which reach the
+receiver only through these routes) are refused before any effect, in any
+spelling (`all`, `stop all`, any case or spacing). Nothing is fenced, no
+operation is created and the admission epoch does not move. The human direction
+of 2026-12-10 keeps it off on every route, including a human-confirmed one,
+until it is rewritten.
+
+Why: on 2026-12-08 a raw `all` on the owner socket started a global Stop.
+After the hold was lifted, the heartbeat producer stayed `binding_retired`
+(its configuration captured the pre-Stop admission epoch, and nothing re-arms it),
+so alert attention stopped for 17 hours. A Stop that leaves the system in a state
+that does not work is worse than no Stop. Every local process with the owner UID
+can reach the socket, so a socket field cannot prove that a human is present.
+
+Global Stop returns only as a bounded transaction: stop, hold for a fixed window,
+then resume by itself, re-arm every producer (heartbeat, alert attention, quota
+resume, deliveries, consoles) and verify. If verification fails, it reverts to
+the state before the Stop and raises an alert. It stays disabled until a fixture
+Gateway proves that stop followed by automatic resume restores heartbeat
+delivery end to end.
+
+Still available:
+
+- per-topic `/stop` and `/interrupt`, and the typed stop order in a topic
+  (`src/stop_phrase.rs`), which never leave their topic;
+- `/stop status ID`, `/stop release ID` and `/stop resume ID` for an operation
+  that already exists, so a conversation held by an earlier Stop can be released.
+
+The rest of this page describes the coordinator that the bounded transaction will
+reuse. Its `/stop all` entry is currently refused.
+
 `/stop all` controls the requesting allowed human's registered conversations in
 this receiving provider. `/stop status [ID]` reports the operation and
 `/stop resume [ID]` requests continuation. An omitted ID selects that human's

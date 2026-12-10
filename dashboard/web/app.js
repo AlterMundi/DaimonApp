@@ -381,10 +381,12 @@ function controlButton(op, stale, count) {
     pendingKind = undefined;
   }
   const phase = op.state;
+  // Global Stop is disabled; the button only resumes an existing stopped operation.
+  const stopDisabled = !["stopped", "resuming", "stopping"].includes(phase);
   $("#stop").textContent = phase === "stopped" ? "Resume owned sessions"
     : phase === "resuming" ? "Resuming…"
-    : phase === "stopping" ? "Stopping…" : "Stop owned sessions";
-  $("#stop").disabled = stale || !count || pendingNonce !== undefined
+    : phase === "stopping" ? "Stopping…" : "Global Stop disabled";
+  $("#stop").disabled = stopDisabled || stale || !count || pendingNonce !== undefined
     || !["no_operation", "stopped", "resumed", "resumed_with_failures", "released", "superseded"].includes(phase)
     || (phase === "stopped" && !op.operation);
 }
@@ -665,6 +667,7 @@ for (const button of document.querySelectorAll("[data-filter]"))
 $("#stop").addEventListener("click", () => {
   if (!snapshot || $("#stop").disabled) return;
   const resume = snapshot.stop.state === "stopped";
+  if (!resume) return;
   controlIntent = resume ? { kind: "resume", operation: snapshot.stop.operation } : { kind: "stop" };
   $("#confirm-title").textContent = resume ? "Resume these sessions?" : "Stop these sessions?";
   $("#approve").textContent = resume ? "Resume" : "Stop";

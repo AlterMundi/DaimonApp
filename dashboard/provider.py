@@ -106,6 +106,10 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
 
 
 GLOBAL_STOP_CONFIRMATION = 'stop-all-owned-sessions'
+# Global Stop is disabled on every route until it is rewritten as a bounded
+# transaction that resumes and verifies by itself (human direction, 2026-12-10).
+GLOBAL_STOP_DISABLED = ('Global Stop is disabled until it is rewritten to resume and verify by itself. '
+                        'Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic.')
 
 
 def control(path, nonce=None, command=None, *, envelope=None, extra=None):
@@ -117,9 +121,8 @@ def control(path, nonce=None, command=None, *, envelope=None, extra=None):
     """
     if envelope is None and not (isinstance(command, str) and command.strip()):
         raise ValueError('Control command required')
-    if envelope is None and command.strip() in ('all', 'stop all') and not (
-            extra and extra.get('confirm') == GLOBAL_STOP_CONFIRMATION):
-        raise ValueError('A global Stop requires the explicit dashboard confirmation')
+    if envelope is None and command.strip() in ('all', 'stop all'):
+        raise ValueError(GLOBAL_STOP_DISABLED)
     with socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(12)
         try:
@@ -1918,9 +1921,9 @@ class Provider:
         self.assert_binding()
         if not self.authorized(self.human):
             raise ProviderUnavailable('Receiving owner grant no longer authorizes Stop')
-        # Only the human-confirmed dashboard dialog reaches here (see app.action).
-        return control(self.receiver['session_control']['socket_path'], nonce, 'all',
-                       extra={'confirm': GLOBAL_STOP_CONFIRMATION, 'origin': 'dashboard'})
+        # Only the human-confirmed dashboard dialog reaches here (see app.action),
+        # and global Stop is disabled: nothing is sent to the receiver.
+        raise ProviderUnavailable(GLOBAL_STOP_DISABLED)
 
     def resume(self, nonce, operation):
         self.assert_binding()

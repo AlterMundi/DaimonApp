@@ -4102,6 +4102,55 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     assert!(!app.shared.store.get_session(key).unwrap().unwrap().busy);
 }
 
+/// Global Stop is disabled on every route: the Telegram command path, the
+/// owner socket and the in-process control all refuse it before any effect.
+/// No operation is created, the admission epoch does not move and an existing
+/// operation can still be read and released.
+#[tokio::test]
+async fn global_stop_is_refused_on_every_route_without_any_effect() {
+    let (mut app, _db) = sample_app();
+    Arc::get_mut(&mut app.shared)
+        .unwrap()
+        .config
+        .codex
+        .shared_app_server = true;
+    let key = SessionKey::new(100, Some(7));
+    app.ensure_session(key, 100).unwrap();
+    let epoch = app.shared.store.stop_admission_epoch(key).unwrap();
+    for spelling in ["all", " all ", "ALL", "stop all", "Stop  All"] {
+        let telegram = stopping::telegram_command(&app, 100, spelling, Some("u-1".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(telegram.contains("Global Stop is disabled"), "{telegram}");
+        let owner = stopping::command(&app, 100, spelling, Some("n-1".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(owner.contains("Nothing was stopped"), "{owner}");
+        assert!(owner.contains("until it is rewritten"), "{owner}");
+    }
+    for command in ["all", "stop all", "ALL"] {
+        let request = serde_json::json!({"command":command,"nonce":"n-1",
+            "confirm":stopping::GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"});
+        assert!(stopping::socket_global_stop_refusal(&request).is_some());
+    }
+    assert_eq!(app.shared.store.stop_latest(100).unwrap(), None);
+    assert_eq!(app.shared.store.stop_admission_epoch(key).unwrap(), epoch);
+    assert!(!app.shared.store.stop_fenced(key).unwrap());
+    // A retained operation from before the switch still answers and releases.
+    let (op, _) = app.shared.store.stop_begin(100, "pre-existing").unwrap();
+    let status = stopping::command(&app, 100, &format!("status {}", op.id), None)
+        .await
+        .unwrap();
+    assert_eq!(status["operation"], op.id);
+    let released = stopping::command(&app, 100, &format!("release {}", op.id), None)
+        .await
+        .unwrap();
+    assert_eq!(released["state"], "released");
+    assert!(!app.shared.store.stop_fenced(key).unwrap());
+}
+
 #[tokio::test]
 async fn retired_approval_does_not_publish_or_keep_pending_state() {
     let (mut app, _db) = sample_app();
