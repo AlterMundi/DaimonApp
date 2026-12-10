@@ -320,6 +320,8 @@ async fn prepare(
         template.force_fresh_thread = true;
         template.session_title = Some(topic.name);
         app.initialize_topic_session(target, human, &template)?;
+        // The merge packet is delivered by the Codex turn: it stays on Codex.
+        app.shared.store.clear_new_topic_harness(target, human)?;
         let saved = app
             .shared
             .store

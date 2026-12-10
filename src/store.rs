@@ -283,12 +283,14 @@ mod presentation;
 pub use observer::SessionObservation;
 pub use observer_cards::{ObserverCard, ObserverPreparation};
 pub use observer_freshness::ObserverFreshness;
+mod new_topic_harness;
 mod repetition_guard;
 pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
 mod turn_failure_guard;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
+pub(crate) use new_topic_harness::NewTopicPolicy;
 pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
 pub use tribu::TribuAdmission;
 
@@ -306,6 +308,9 @@ pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
     instance_id: String,
+    /// The owner's harness for topics first seen from now on; see
+    /// docs/interaction.md#default-harness-for-new-topics.
+    new_topic_policy: std::sync::OnceLock<NewTopicPolicy>,
     /// Test databases live in temporary files that can be removed before
     /// the store closes; see `remove_orphan_sidecars`.
     #[cfg(test)]
@@ -456,10 +461,12 @@ impl Store {
             conn: Mutex::new(conn),
             presentation_reader: Mutex::new(presentation_reader),
             instance_id,
+            new_topic_policy: std::sync::OnceLock::new(),
             #[cfg(test)]
             db_path: db_path.to_path_buf(),
         };
         store.init_schema()?;
+        store.init_new_topic_harness()?;
         store.init_tribu()?;
         store.init_interactions()?;
         store.init_interaction(recover_resident)?;
@@ -1190,8 +1197,9 @@ impl Store {
 
         let now = now_string();
         let add_dirs = serde_json::to_string(&path_vec_to_strings(&defaults.add_dirs))?;
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO sessions(
                 chat_id, thread_id, session_title, codex_thread_id, force_fresh_thread, cwd, model, reasoning_effort, session_prompt, sandbox_mode, approval_policy,
                 search_mode, add_dirs_json, creator_user_id, busy, last_assistant_text, created_at, updated_at
@@ -1211,6 +1219,18 @@ impl Store {
                 now
             ],
         )?;
+        // A topic first seen after the owner selected a new-topic harness
+        // records it with its session, so the choice is frozen per topic.
+        if let Some(policy) = self.new_topic_policy.get() {
+            new_topic_harness::record_on(
+                &tx,
+                policy,
+                key,
+                creator_user_id,
+                tx.last_insert_rowid(),
+            )?;
+        }
+        tx.commit()?;
         drop(conn);
         self.get_session(key)?
             .ok_or_else(|| anyhow!("failed to reload newly created session"))

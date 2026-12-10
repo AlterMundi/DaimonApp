@@ -137,6 +137,17 @@ profile = "pinned"
         self.assertEqual(default['goal']['status'], 'paused')
         self.assertEqual(default['evidence'], ['gateway_default_codex'])
 
+    def test_topic_recorded_by_new_topic_harness_is_not_a_codex_default(self):
+        self.c.execute('CREATE TABLE new_topic_harness(session_id INTEGER PRIMARY KEY,harness TEXT,recorded_at TEXT)')
+        self.c.execute('INSERT INTO sessions VALUES(17,?,17,"Fresh",NULL,0,"/work/fresh","m","medium",NULL,0,?,"r")',
+                       (CHAT, HUMAN))
+        self.c.execute('INSERT INTO new_topic_harness VALUES(17,"claude","t")')
+        self.c.commit()
+        topics = {t['topic']: t for t in m.inventory(self.gw)['topics']}
+        self.assertEqual(topics[17]['classification'], 'other-harness')
+        self.assertEqual(topics[17]['evidence'], ['new_topic_harness=claude'])
+        self.assertEqual(topics[3]['classification'], 'codex-default')
+
     def test_plan_refuses_unsafe_or_non_default_topics(self):
         self.assertIn('not_codex_default:codex-deliberate', self.plan(4)['refusals'])
         self.assertIn('topic_active', self.plan(10)['refusals'])

@@ -104,6 +104,61 @@ one creation per original. Neither can import observer context or send the
 original to the new topic. Use `--control CONFIG creation status-original UPDATE`
 to look up the exact intent before recovering an uncertain call.
 
+## Default harness for new topics
+
+A body whose conversations all run on Claude selects the same harness for the
+topics a human opens later:
+
+```toml
+[interaction]
+new_topic_harness = "claude"   # omitted or "codex" keeps Codex
+```
+
+`claude` requires an interaction-direct `claude_foreground`; validation
+refuses any other harness or a missing worker. The key is read at startup.
+After that one restart, each new topic needs no Gateway restart, no
+`interaction.targets` entry and no `topics.json` edit.
+
+A topic is new when Gateway first creates its session after the selection.
+That covers a forum topic the human opens in Telegram (its creation event or,
+if that was missed, its first message), `/topic`, and a controller `create`
+without an `empty_profile`. Gateway records the harness with the new session,
+in the same transaction, so the choice is frozen per topic. Removing the key
+later moves no recorded topic, and a topic Gateway had already seen keeps its
+harness. The recorded topic is an owned target on that harness: it is
+selectable like an enrolled topic and every route resolves it to the Claude
+worker.
+
+Explicit choices still win:
+
+- a topic listed in `interaction.targets` or `interaction.arbiter_topics` is
+  never defaulted;
+- a controller `create` with an `empty_profile` harness keeps that harness,
+  `codex` included;
+- a native `/fork`, a `/fork` handoff and `/merge --new` carry Codex context
+  into the new topic, so they keep it on Codex.
+
+There is no cross-provider fallback. Gateway refuses to start when a recorded
+topic's harness no longer has its interaction-direct worker, instead of
+running that topic on Codex.
+
+A defaulted forum topic starts in its own conversation folder under
+`interaction.topic_workspace_root` (`<title>--<chat>-<thread>`), like
+`/topic` and controller creation. The folder is allocated before the topic's
+first work, only while the topic has no turn and no native session. Without a
+managed root, or if the folder cannot be allocated, the topic stays in the
+receiving defaults directory and still works.
+
+On its first turn the Claude worker selects a console for the topic from the
+owner profile's `consoleDefault` template (see
+[the Claude adapter](../adapters/claude/README.md#default-console-for-new-claude-topics)):
+the template's `codeMode`, its shared account pool, the topic's folder as the
+workspace and the forwarder for the topic's chat and thread. Without
+`consoleDefault` the topic runs on the Claude SDK worker.
+
+`topic_harness_migration.py inventory` reports a recorded topic as
+`other-harness` with the evidence `new_topic_harness=claude`.
+
 ## DaimonGateway and TeleDaimon boundary
 
 DaimonGateway owns the authenticated owner socket, canonical originals,

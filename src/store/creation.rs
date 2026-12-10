@@ -163,6 +163,22 @@ impl Store {
                 cfg.targets.push(target);
             }
         }
+        // Topics first seen after the owner selected a new-topic harness are
+        // owned targets on that harness. A creation's explicit worker, or a
+        // harness the owner configured, stays the current choice.
+        for (topic_id, title, harness) in super::new_topic_harness::owned_on(&conn, base)? {
+            if let Some(current) = cfg.targets.iter_mut().find(|t| t.topic_id == topic_id) {
+                if current.harness.is_none() {
+                    current.harness = Some(harness);
+                }
+            } else {
+                cfg.targets.push(Target {
+                    topic_id,
+                    name: topic_selector(topic_id, title),
+                    harness: Some(harness),
+                });
+            }
+        }
         if base.discover_owned_sessions {
             // Discovery is local metadata only: never enumerate unrelated native
             // history, start workers, or grant a client access to new targets.
@@ -1834,6 +1850,7 @@ mod tests {
             max_active_workers: 2,
             arbiter_topics: vec![],
             general_harness: None,
+            new_topic_harness: None,
             daimon_name: None,
             idle_status_card_seconds: None,
             discover_owned_sessions: false,
@@ -1940,6 +1957,7 @@ mod tests {
             max_active_workers: 2,
             arbiter_topics: vec![],
             general_harness: None,
+            new_topic_harness: None,
             daimon_name: None,
             idle_status_card_seconds: None,
             discover_owned_sessions: false,
@@ -2582,6 +2600,7 @@ mod tests {
             max_active_workers: 2,
             arbiter_topics: vec![],
             general_harness: None,
+            new_topic_harness: None,
             daimon_name: None,
             idle_status_card_seconds: None,
             discover_owned_sessions: false,

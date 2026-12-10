@@ -331,20 +331,44 @@ pub(super) fn portable_topic(
     &crate::interaction::ForegroundConfig,
 )> {
     let profile = shared.config.interaction.as_ref()?;
-    if profile.chat_id == key.chat_id
-        && let Some(selected) = shared
+    let mut explicit = None;
+    if profile.chat_id == key.chat_id {
+        explicit = shared
             .store
             .empty_topic_profile(key, profile.human_id)
-            .ok()?
+            .ok()?;
+        if let Some(selected) = explicit
+            .as_ref()
             .filter(|selected| selected.harness.is_portable())
-    {
-        let engine = crate::interaction::ForegroundEngine::for_harness(selected.harness)?;
-        let worker = profile
-            .foreground(engine)
-            .filter(|worker| worker.interaction_direct)?;
-        return Some((engine, worker));
+        {
+            let engine = crate::interaction::ForegroundEngine::for_harness(selected.harness)?;
+            let worker = profile
+                .foreground(engine)
+                .filter(|worker| worker.interaction_direct)?;
+            return Some((engine, worker));
+        }
     }
-    profile.portable_route(key)
+    if let Some(route) = profile.portable_route(key) {
+        return Some(route);
+    }
+    // A topic first seen after the owner selected a new-topic harness, with no
+    // explicit creation worker and no configured target of its own.
+    if explicit.is_some()
+        || profile.chat_id != key.chat_id
+        || key == profile.entry()
+        || profile.target(key.thread_id).is_some()
+    {
+        return None;
+    }
+    let harness = shared
+        .store
+        .new_topic_harness(key, profile.human_id)
+        .ok()??;
+    let engine = crate::interaction::ForegroundEngine::for_harness(harness)?;
+    let worker = profile
+        .foreground(engine)
+        .filter(|worker| worker.interaction_direct)?;
+    Some((engine, worker))
 }
 
 pub(super) fn handle_telegram_handoff_reply(
