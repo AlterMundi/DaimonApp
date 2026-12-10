@@ -238,10 +238,19 @@ class Sender:
         return {'outcome': 'uncertain'}
 
 
+def has_bot(provider):
+    """Whether the receiving configuration names a Telegram bot (directly or split)."""
+    if getattr(provider, 'telegram_split', None) is not None:
+        return True
+    receiver = getattr(provider, 'receiver', None)
+    telegram = receiver.get('telegram') if isinstance(receiver, dict) else None
+    return isinstance(telegram, dict) and 'bot_token_file' in telegram
+
+
 def delivery_binding(client, settings, config, provider, token):
     return hashlib.sha256(json.dumps([client.base, client.fingerprint,
         identifier(settings['receiving_scope']), identifier(settings['adapter_id']),
-        config['bot_id'], provider.human, provider.binding_bytes.hex(), token],
+        config.get('bot_id'), provider.human, provider.binding_bytes.hex(), token],
         sort_keys=True).encode()).hexdigest()
 
 
@@ -266,7 +275,14 @@ class Receiver:
                 or type(self.grace) is not int or not 0 <= self.grace <= 3600):
             raise ValueError('Invalid Alerts receiving settings')
         self.client = client or Client(settings)
-        self.sender = sender or Sender(provider, config)
+        # A read-only receiver of a body without a Telegram bot (its human chose none) still
+        # carries the daimon report; it has no sender, so it can never deliver or set a menu.
+        if sender is None and not has_bot(provider):
+            if self.deliver:
+                raise ValueError('Alerts delivery needs the receiving Telegram bot')
+            self.sender = None
+        else:
+            self.sender = sender or Sender(provider, config)
         self.notices = notices_for(config, provider)
         self.binding = delivery_binding(self.client, settings, config, provider, getattr(self.sender, 'token', ''))
         split = getattr(provider, 'telegram_split', None)
@@ -279,6 +295,8 @@ class Receiver:
         from .operator import menu_selection
         if type(settings.get('menu_attention', False)) is not bool:
             raise ValueError('Invalid menu attention setting')
+        if self.sender is None and settings.get('menu_attention', False):
+            raise ValueError('Menu attention needs the receiving Telegram bot')
         self.menu = (MenuAttention(self.sender, provider, root / 'menu-attention.json', self.binding,
                                    selected=menu_selection(config) if config.get('launcher_url') else None)
                      if settings.get('menu_attention', False) else None)
@@ -332,7 +350,8 @@ class Receiver:
     def assert_binding(self):
         self.provider.assert_binding()
         self.client.assert_binding()
-        self.sender.assert_binding()
+        if self.sender is not None:
+            self.sender.assert_binding()
 
     def authorized(self):
         self.assert_binding()
