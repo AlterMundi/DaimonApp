@@ -110,7 +110,9 @@ a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`
     Claude receives the transcript under a `[Machine transcription of the
     human's clip]` header (audio SHA-256, source); a spoken slash command is
     ordinary speech, never a native goal command, and the echo reads
-    `Your voice transcript`;
+    `Your voice transcript`. A committed Telegram voice transcript sent while
+    a Claude turn of the general runs steers into that turn with the same
+    header, as text does;
   - app `files` and a `visual` selection, and direct Telegram documents and
     photos (caption as text), reach the worker as attachments. A repeated
     Telegram update is recognized before its media is downloaded again.

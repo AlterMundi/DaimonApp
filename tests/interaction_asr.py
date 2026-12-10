@@ -459,6 +459,28 @@ class OpenAIOriginal(unittest.TestCase):
             with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):self.run_asr()
             self.assertEqual(recognizer.transcribe.call_count,1)
 
+    def test_uncertain_openai_calls_do_not_exhaust_the_cache_for_later_originals(self):
+        # An unknown OpenAI outcome stays retained and never replayed, but it
+        # holds no media: it must not reserve a full job. Three such calls
+        # under the default budget once refused every later voice original.
+        from unittest.mock import Mock
+        recognizer=Mock();recognizer.transcribe.side_effect=OSError('Lost response')
+        with patch.object(asr,'openai_recognizer',return_value=recognizer), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)):
+            for n in range(4):
+                self.source.write_bytes(b'uncertain original %d'%n)
+                with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):self.run_asr()
+        self.assertEqual(recognizer.transcribe.call_count,4)
+        recognizer=Mock();recognizer.transcribe.return_value='Later words'
+        with patch.object(asr,'openai_recognizer',return_value=recognizer), \
+             patch.object(asr,'probe_duration',return_value=(1,b'\1\0'*16000)):
+            self.source.write_bytes(b'later original')
+            self.assertEqual(self.run_asr()['text'],'Later words')
+            # Each uncertain call is still retained without automatic replay.
+            self.source.write_bytes(b'uncertain original 0')
+            with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):self.run_asr()
+        self.assertEqual(recognizer.transcribe.call_count,1)
+
     def test_explicit_route_cannot_select_legacy_previews_or_helper(self):
         self.cfg['streaming_cache_root']=str(self.root/'legacy');self.write_config()
         with self.assertRaisesRegex(asr.RenderError,'no-fallback'):self.run_asr()

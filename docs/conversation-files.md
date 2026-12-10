@@ -70,8 +70,10 @@ returns it to the queue for the next turn, and an unconfirmed one is retained
 without replay. The accepted reaction is set when the turn takes it, and the
 human-waiting guard counts it as steering, not queued.
 
-The original keeps its own fresh turn as before when it is forwarded, a voice
-note (transcription), a visual capture, a Tribu source, a `/goal` command, a
+A committed voice transcript steers the same way, as its attributed machine
+transcription packet (see `docs/interaction.md`). The original keeps its own
+fresh turn as before when it is forwarded, a voice note whose transcript is not
+committed, a visual capture, a Tribu source, a `/goal` command, a
 reply quote the turn must preserve, a caption that starts with `/` in the
 general, when its retained files no longer verify, or when the steer would
 exceed the native 16 KiB input bound. Size limits and download handling are
