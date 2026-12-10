@@ -100,6 +100,20 @@ pub(super) async fn handle(
             let(text,proof)=crate::voice::transcribe(&config,&attachment.path,&source.file_id).await?;
             if app.maintenance_writer_held(&message,human,Some(&text)).await? {bail!("Voice source held during preparation");}
             app.shared.store.voice_commit(update,human,&text,&proof)?;
+            // A Claude destination also receives the original clip, retained
+            // as a conversation file beside its transcript, as a photo or
+            // document is. Retention failure keeps the transcript delivery.
+            let claude_destination = if portable_topic {
+                routing::portable_topic(&app.shared, key)
+                    .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
+            } else {
+                super::general::claude(&app.shared, key).is_some()
+            };
+            let original = if claude_destination {
+                retain_original_clip(&app, &attachment, update, &proof.audio_sha256).await
+            } else {
+                Vec::new()
+            };
             let cleanup_path=attachment.path.clone();
             let cleanup_hash=proof.audio_sha256.clone();
             tokio::task::spawn_blocking(move || {
@@ -109,7 +123,7 @@ pub(super) async fn handle(
             });
             routing::notice(app.shared.clone(),origin(&message),format!("Automatic voice transcript:\n{}",text.chars().take(1800).collect::<String>()));
             if portable_topic {
-                return routing::admit_portable_voice(&app, &message, update, key, &text, proof).await;
+                return routing::admit_portable_voice(&app, &message, update, key, &text, proof, original).await;
             }
             // A Claude-served general admits the committed transcript through
             // its Claude route with the clip's proof; Codex stays below.
@@ -123,7 +137,7 @@ pub(super) async fn handle(
                     capture_stop: None,
                     transcription: Some(proof),
                 };
-                return super::conversation_inputs::submit_general_telegram_original(&app, human, update, &text, Vec::new(), Some(voice)).await.map(|_| ());
+                return super::conversation_inputs::submit_general_telegram_original(&app, human, update, &text, original, Some(voice)).await.map(|_| ());
             }
             if routing::handle(&app,&message,human,&text).await? {return Ok(());}
             // Voice bypasses the general slash-command dispatcher. Routing/status
@@ -148,6 +162,41 @@ pub(super) async fn handle(
     });
     Ok(true)
 }
+/// The committed clip's original bytes as one retained conversation file, or
+/// none when they could not be retained (the transcript still goes ahead).
+async fn retain_original_clip(
+    app: &App,
+    download: &LocalAttachment,
+    update: i64,
+    audio_sha256: &str,
+) -> Vec<crate::files::FileReference> {
+    #[cfg(unix)]
+    {
+        let database = app.shared.config.db_path.clone();
+        let download = download.clone();
+        let digest = audio_sha256.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            crate::voice::retain_telegram_clip(&database, &download, update, &digest)
+        })
+        .await
+        {
+            Ok(Ok(reference)) => vec![reference],
+            _ => {
+                tracing::warn!(
+                    update,
+                    "Voice original was not retained; the transcript goes alone"
+                );
+                Vec::new()
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (app, download, update, audio_sha256);
+        Vec::new()
+    }
+}
+
 fn origin(message: &Message) -> crate::interaction::ReturnRoute {
     crate::interaction::ReturnRoute {
         chat_id: message.chat.id,

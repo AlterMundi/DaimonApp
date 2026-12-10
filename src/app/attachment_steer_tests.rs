@@ -6,6 +6,7 @@
 use super::tests::cold_interaction_config;
 use super::*;
 use serde_json::{Value, json};
+use sha2::Digest;
 
 const HUMAN: i64 = 100;
 const PHOTO: &str = "synthetic-photo-bytes";
@@ -354,24 +355,15 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
                       steerSubmitted=[steer["id"]], text="Answered both"))), flush=True)
 "#;
 
-/// A paired human's Telegram voice clip in a Claude topic whose console
-/// negotiated no aggressive voice mode reaches the running turn as a steer
-/// once its transcript is committed, as text does: the attributed machine
-/// transcription packet with the clip's update and audio digest, no fresh
-/// turn. Transcription itself is the existing ASR adapter's (fixtures in
-/// tests/interaction_asr.py); here the committed transcript is recorded
-/// through the same store seam the voice adapter uses.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
-    let root = tempfile::tempdir().unwrap();
-    let log = root.path().join("frames.jsonl");
-    let transport = root.path().join("transport.py");
-    let worker = root.path().join("worker.py");
+/// A Claude topic fixture with the steering voice worker, its session, and a
+/// builder for the human's Telegram messages in topic 5.
+async fn voice_topic(root: &std::path::Path) -> (App, SessionKey, std::path::PathBuf) {
+    let log = root.join("frames.jsonl");
+    let transport = root.join("transport.py");
+    let worker = root.join("worker.py");
     std::fs::write(&transport, TRANSPORT).unwrap();
     std::fs::write(&worker, VOICE_WORKER).unwrap();
-    let mut config =
-        cold_interaction_config(root.path().join("topic.sqlite"), root.path().into(), HUMAN);
+    let mut config = cold_interaction_config(root.join("topic.sqlite"), root.into(), HUMAN);
     let (api, _requests) = telegram_api();
     config.telegram.api_base = api;
     config.telegram.enabled = true;
@@ -406,38 +398,43 @@ async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
             &json!({"id": app.shared.bot_id}).to_string(),
         )
         .unwrap();
-    let message = |id: i64, body: Value| {
-        let mut message = json!({"message_id":id,"message_thread_id":5,
-            "chat":{"id":HUMAN,"type":"private"},
-            "from":{"id":HUMAN,"is_bot":false,"first_name":"Human"}});
-        message
-            .as_object_mut()
-            .unwrap()
-            .extend(body.as_object().unwrap().clone());
-        message
-    };
-    telegram(
-        &app,
-        json!({"update_id":9201,"direct_human_text":true,
-        "message":message(9201, json!({"text":"Hold: sketch the stash"}))}),
-    )
-    .await;
-    let turn = wait_for("the running topic turn", || {
-        super::routing::active_turn(&app.shared, key)
-    })
-    .await;
+    (app, key, log)
+}
 
-    // The clip arrives while that turn runs; its transcript is committed.
+fn topic_message(id: i64, body: Value) -> Value {
+    let mut message = json!({"message_id":id,"message_thread_id":5,
+        "chat":{"id":HUMAN,"type":"private"},
+        "from":{"id":HUMAN,"is_bot":false,"first_name":"Human"}});
+    message
+        .as_object_mut()
+        .unwrap()
+        .extend(body.as_object().unwrap().clone());
+    message
+}
+
+const CLIP: &[u8] = b"OggS synthetic stash voice";
+
+/// Commits a Telegram voice clip's transcript and admits it to the topic as
+/// the voice adapter does after ASR: the original clip is retained as a
+/// conversation file first and the downloaded copy retired.
+async fn commit_topic_voice(
+    app: &App,
+    key: SessionKey,
+    root: &std::path::Path,
+    update_id: i64,
+    spoken: &str,
+) -> crate::files::FileReference {
     let update: crate::telegram::Update = serde_json::from_value(json!({
-        "update_id":9202,"direct_human_attachment":true,
-        "message":message(9202, json!({"voice":{"file_id":"stash-voice","mime_type":"audio/ogg"}}))}))
+        "update_id":update_id,"direct_human_attachment":true,
+        "message":topic_message(update_id, json!({"voice":{"file_id":"stash-voice","mime_type":"audio/ogg"}}))}))
     .unwrap();
     let store = &app.shared.store;
     assert!(store.admit_update(&update).unwrap());
-    store.begin_update(9202).unwrap();
-    store.voice_begin(9202, key, HUMAN, true).unwrap();
+    store.begin_update(update_id).unwrap();
+    store.voice_begin(update_id, key, HUMAN, true).unwrap();
+    let digest = format!("{:x}", sha2::Sha256::digest(CLIP));
     let proof = crate::voice::TranscriptSource {
-        audio_sha256: "d".repeat(64),
+        audio_sha256: digest.clone(),
         telegram_file_id: Some("stash-voice".into()),
         capture_id: None,
         capture_stop: None,
@@ -449,16 +446,76 @@ async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
         transcription_millis: 1,
         interpretation: "Machine transcription of the original human voice clip".into(),
     };
-    let spoken = "Sumale una vista de semillas";
-    store.voice_commit(9202, HUMAN, spoken, &proof).unwrap();
+    store
+        .voice_commit(update_id, HUMAN, spoken, &proof)
+        .unwrap();
+    let download = root.join(format!("voice-{update_id}.ogg"));
+    std::fs::write(&download, CLIP).unwrap();
+    let clip = crate::voice::retain_telegram_clip(
+        &app.shared.config.db_path,
+        &crate::models::LocalAttachment {
+            path: download.clone(),
+            file_name: "voice.ogg".into(),
+            mime_type: Some("audio/ogg".into()),
+            kind: crate::models::AttachmentKind::Voice,
+            transcript: None,
+        },
+        update_id,
+        &digest,
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &download,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+    )
+    .unwrap();
+    crate::voice::retire_transcribed_clip(&download, &digest).unwrap();
     let original = update.message.clone().unwrap();
     HUMAN_UPDATE_ID
         .scope(
-            9202,
-            super::routing::admit_portable_voice(&app, &original, 9202, key, spoken, proof),
+            update_id,
+            super::routing::admit_portable_voice(
+                app,
+                &original,
+                update_id,
+                key,
+                spoken,
+                proof,
+                vec![clip.clone()],
+            ),
         )
         .await
         .unwrap();
+    clip
+}
+
+/// A paired human's Telegram voice clip in a Claude topic whose console
+/// negotiated no aggressive voice mode reaches the running turn as a steer
+/// once its transcript is committed, as text does: the attributed machine
+/// transcription packet with the clip's update and audio digest, then the
+/// reference to the retained original clip, no fresh turn. Transcription
+/// itself is the existing ASR adapter's (fixtures in
+/// tests/interaction_asr.py); here the committed transcript is recorded
+/// through the same store seam the voice adapter uses.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, key, log) = voice_topic(root.path()).await;
+    telegram(
+        &app,
+        json!({"update_id":9201,"direct_human_text":true,
+        "message":topic_message(9201, json!({"text":"Hold: sketch the stash"}))}),
+    )
+    .await;
+    let turn = wait_for("the running topic turn", || {
+        super::routing::active_turn(&app.shared, key)
+    })
+    .await;
+
+    // The clip arrives while that turn runs; its transcript is committed.
+    let spoken = "Sumale una vista de semillas";
+    let clip = commit_topic_voice(&app, key, root.path(), 9202, spoken).await;
 
     let steer = wait_for("the steered voice", || {
         frames(&log)
@@ -467,12 +524,25 @@ async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
     })
     .await;
     let text = steer["text"].as_str().unwrap();
+    let marker = "\n[Retained original file attachments]\n";
+    let (packet, references) = text.split_once(marker).expect(text);
     assert!(
-        text.starts_with(
+        packet.starts_with(
             "[Machine transcription of the human's clip]\nFrom: Telegram\nTelegram update: 9202\n"
-        ) && text.contains(&"d".repeat(64))
-            && text.ends_with(spoken),
+        ) && packet.contains(&clip.sha256)
+            && packet.ends_with(spoken),
         "{text}"
+    );
+    // The retained original clip itself, readable by the turn.
+    let references: Vec<Value> =
+        serde_json::from_str(references.split_once('\n').unwrap().0).unwrap();
+    assert_eq!(references.len(), 1, "{references:?}");
+    assert_eq!(references[0]["sha256"], clip.sha256.as_str());
+    assert_eq!(references[0]["name"], "telegram-voice-9202.ogg");
+    assert_eq!(references[0]["declared_mime"], "audio/ogg");
+    assert_eq!(
+        std::fs::read(references[0]["local_path"].as_str().unwrap()).unwrap(),
+        CLIP
     );
     std::fs::write(log.with_extension("jsonl.release"), "").unwrap();
     wait_for("the running turn to end", || {
@@ -487,9 +557,53 @@ async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
         .filter(|frame| frame["type"] == "start")
         .collect();
     assert_eq!(starts.len(), 1, "{starts:#?}");
-    let voice = store
+    let voice = app
+        .shared
+        .store
         .interaction_instruction(steer["id"].as_str().unwrap(), HUMAN)
         .unwrap()
         .unwrap();
     assert_eq!(voice.local_turn, Some(turn));
+}
+
+/// A paired human's Telegram voice clip in an idle Claude topic starts its
+/// own turn with the machine-transcription packet and the original clip as
+/// an authorized attachment (path, name, media type), as a photo or document
+/// reaches a fresh turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_clip_in_an_idle_claude_topic_reaches_a_fresh_turn_with_its_original() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, key, log) = voice_topic(root.path()).await;
+    let spoken = "Guardalo como idea semilla";
+    let clip = commit_topic_voice(&app, key, root.path(), 9301, spoken).await;
+    let start = wait_for("the voice turn", || {
+        frames(&log)
+            .into_iter()
+            .find(|frame| frame["type"] == "start")
+    })
+    .await;
+    let text = start["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "[Machine transcription of the human's clip]\nFrom: Telegram\nTelegram update: 9301\n"
+        ) && text.contains(&clip.sha256)
+            && text.ends_with(spoken),
+        "{text}"
+    );
+    let attachments = start["attachments"].as_array().expect("attachments");
+    assert_eq!(attachments.len(), 1, "{attachments:?}");
+    assert_eq!(attachments[0]["name"], "telegram-voice-9301.ogg");
+    assert_eq!(attachments[0]["mime"], "audio/ogg");
+    assert_eq!(
+        std::fs::read(attachments[0]["path"].as_str().unwrap()).unwrap(),
+        CLIP
+    );
+    assert!(start.get("nativeGoalCommand").is_none_or(|v| v != true));
+    wait_for("the voice turn to end", || {
+        super::routing::active_turn(&app.shared, key)
+            .is_none()
+            .then_some(())
+    })
+    .await;
 }

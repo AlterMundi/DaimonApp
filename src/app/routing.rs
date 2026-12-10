@@ -642,8 +642,14 @@ pub(super) async fn admit_portable_voice(
     key: SessionKey,
     text: &str,
     proof: crate::voice::TranscriptSource,
+    original: Vec<crate::files::FileReference>,
 ) -> Result<()> {
     let human = message.from.as_ref().context("Voice author missing")?.id;
+    // A Claude topic receives the retained clip itself beside the transcript.
+    anyhow::ensure!(
+        crate::voice::original_clip_matches(&original, &proof.audio_sha256),
+        "Voice original does not match its committed transcript"
+    );
     let (engine, profile) =
         portable_topic(&app.shared, key).context("Voice topic route changed")?;
     let session = app
@@ -652,7 +658,7 @@ pub(super) async fn admit_portable_voice(
         .get_session(key)?
         .context("Voice topic session missing")?;
     let source = SourceInput {
-        telegram_files: Vec::new(),
+        telegram_files: original,
         telegram_album_members: Vec::new(),
         tribu_source: None,
         transcription: Some(proof),
@@ -2545,10 +2551,12 @@ fn a_late_packet_joins_a_running_claude_turn_instead_of_queueing() {
 
 /// The file references a paired human's direct attachment original carries
 /// into a running Claude turn: the retained originals' paths and metadata, as
-/// a fresh turn receives them. None keeps the original on its own fresh turn:
-/// no files, a visual or voice original, a goal command, a quote the turn
-/// must preserve, files that no longer verify, or a steer over the native
-/// byte limit. File contents are never read into the text or logged.
+/// a fresh turn receives them. A committed voice original carries only its
+/// own retained clip, after its transcript; a spoken slash is ordinary speech.
+/// None keeps the original on its own fresh turn: no files, a visual
+/// original, a typed goal command, a quote the turn must preserve, files that
+/// no longer verify, or a steer over the native byte limit. File contents are
+/// never read into the text or logged.
 fn claude_steer_file_references(
     shared: &AppShared,
     i: &Instruction,
@@ -2557,8 +2565,11 @@ fn claude_steer_file_references(
     let files = shared.store.interaction_files(&i.id, i.human_id)?;
     if files.is_empty()
         || source.tribu_source.is_some()
-        || source.transcription.is_some()
-        || native_claude_goal(&i.text)
+        || source
+            .transcription
+            .as_ref()
+            .is_some_and(|proof| !crate::voice::original_clip_matches(&files, &proof.audio_sha256))
+        || (source.transcription.is_none() && native_claude_goal(&i.text))
         || shared
             .store
             .interaction_visual(&i.id, i.human_id)?
@@ -2735,7 +2746,11 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         return Ok(());
     }
     let text = if let Some(prompt) = voice_prompt {
-        prompt
+        // The retained clip follows its transcript, as files follow a caption.
+        match &steered_files {
+            Some(references) => format!("{prompt}{references}"),
+            None => prompt,
+        }
     } else if live_claude_goal_clear {
         i.text.clone()
     } else if (claude || (muse && direct_portable_topic(&i)))

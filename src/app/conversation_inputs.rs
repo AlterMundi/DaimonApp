@@ -1306,15 +1306,27 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
     // originals, as a fresh turn receives them; files that no longer verify,
     // or a steer over the native byte limit, keep the original's own turn.
     // A voice transcript carries its machine-transcription attribution, as
-    // its fresh turn would.
-    let text = if input.voice.is_some() {
+    // its fresh turn would, followed by the reference to its retained clip.
+    let text = if let Some(voice) = &input.voice {
         let Some(prompt) = super::foreground::portable_transcription_prompt(input) else {
             return Ok(false);
         };
-        if !input.files.is_empty() {
-            return Ok(false);
+        if input.files.is_empty() {
+            prompt
+        } else {
+            if !crate::voice::original_clip_matches(&input.files, &voice.audio_sha256) {
+                return Ok(false);
+            }
+            let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)
+            else {
+                tracing::warn!(input = %input.id, "Retained voice original did not verify; the original keeps its own turn");
+                return Ok(false);
+            };
+            if prompt.len() + references.len() + 1024 > 16 * 1024 {
+                return Ok(false);
+            }
+            format!("{prompt}{references}")
         }
-        prompt
     } else if input.files.is_empty() {
         input.text.clone()
     } else {

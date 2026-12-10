@@ -515,6 +515,115 @@ async fn read_media(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Retain a committed Telegram voice clip's original bytes as one conversation
+/// file, so a Claude destination receives the clip itself beside its machine
+/// transcript (as it receives a photo or document). The retained file is
+/// content-addressed by the same SHA-256 the transcript proof names; any
+/// other digest is refused. Call before retiring the download.
+#[cfg(unix)]
+pub(crate) fn retain_telegram_clip(
+    database: &Path,
+    download: &crate::models::LocalAttachment,
+    update: i64,
+    audio_sha256: &str,
+) -> Result<crate::files::FileReference> {
+    let mime = download
+        .mime_type
+        .clone()
+        .filter(|mime| mime.starts_with("audio/"))
+        .unwrap_or_else(|| "audio/ogg".into());
+    let extension = match mime.split(';').next().unwrap_or_default().trim() {
+        "audio/mpeg" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aac" => "m4a",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/webm" => "webm",
+        _ => "ogg",
+    };
+    let clip = crate::models::LocalAttachment {
+        path: download.path.clone(),
+        file_name: format!("telegram-voice-{update}.{extension}"),
+        mime_type: Some(mime),
+        kind: crate::models::AttachmentKind::Voice,
+        transcript: None,
+    };
+    let mut retained = crate::files::retain_downloads(database, std::slice::from_ref(&clip))?;
+    let reference = retained.pop().context("Voice original was not retained")?;
+    anyhow::ensure!(
+        retained.is_empty()
+            && original_clip_matches(std::slice::from_ref(&reference), audio_sha256),
+        "Retained voice original does not match its committed transcript"
+    );
+    Ok(reference)
+}
+
+/// The files a committed Telegram voice original may carry: none, or exactly
+/// its own retained clip (the bytes its transcript proof names).
+pub(crate) fn original_clip_matches(
+    files: &[crate::files::FileReference],
+    audio_sha256: &str,
+) -> bool {
+    match files {
+        [] => true,
+        [clip] => clip.sha256 == audio_sha256 && clip.mime.starts_with("audio/"),
+        _ => false,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod clip_retention_tests {
+    use super::*;
+    #[test]
+    fn a_committed_clip_is_retained_under_its_transcript_digest() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("state.sqlite");
+        let download = root.path().join("voice.ogg");
+        std::fs::write(&download, b"OggS synthetic voice").unwrap();
+        std::fs::set_permissions(
+            &download,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"OggS synthetic voice"));
+        let attachment = crate::models::LocalAttachment {
+            path: download.clone(),
+            file_name: "voice.ogg".into(),
+            mime_type: None,
+            kind: crate::models::AttachmentKind::Voice,
+            transcript: None,
+        };
+        // A digest other than the committed proof's is refused.
+        assert!(retain_telegram_clip(&database, &attachment, 7, &"0".repeat(64)).is_err());
+        let reference = retain_telegram_clip(&database, &attachment, 7, &digest).unwrap();
+        assert_eq!(reference.sha256, digest);
+        assert_eq!(reference.name, "telegram-voice-7.ogg");
+        assert_eq!(reference.mime, "audio/ogg");
+        // The retained copy outlives the retired download.
+        retire_transcribed_clip(&download, &digest).unwrap();
+        let [retained] =
+            &crate::files::attachments(&database, std::slice::from_ref(&reference)).unwrap()[..]
+        else {
+            panic!("one retained original");
+        };
+        assert_eq!(
+            std::fs::read(&retained.path).unwrap(),
+            b"OggS synthetic voice"
+        );
+        assert!(original_clip_matches(&[], &digest));
+        assert!(original_clip_matches(
+            std::slice::from_ref(&reference),
+            &digest
+        ));
+        assert!(!original_clip_matches(
+            std::slice::from_ref(&reference),
+            &"1".repeat(64)
+        ));
+        assert!(!original_clip_matches(
+            &[reference.clone(), reference],
+            &digest
+        ));
+    }
+}
+
 /// Remove only the exact owned download whose interpretation was durably committed.
 /// The caller must commit text/provenance first. Cleanup failure never retries ASR.
 #[cfg(unix)]

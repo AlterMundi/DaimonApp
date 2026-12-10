@@ -71,7 +71,18 @@ without replay. The accepted reaction is set when the turn takes it, and the
 human-waiting guard counts it as steering, not queued.
 
 A committed voice transcript steers the same way, as its attributed machine
-transcription packet (see `docs/interaction.md`). The original keeps its own
+transcription packet (see `docs/interaction.md`), followed by the reference to
+its retained original clip.
+
+A Telegram voice clip for a Claude-served topic or the Claude-served general is
+also retained as a conversation file before its download is retired: its
+original bytes, named `telegram-voice-<update>.<ext>` with its audio media type,
+stored under the same SHA-256 the transcript proof names. A fresh Claude turn
+receives it in `attachments` (path, name, mime) beside the transcription
+packet, so the being can keep the original recording, for example as an idea
+seed with a timed transcript of its own. A voice original carries only that one
+clip; any other file is refused. If the clip cannot be retained (storage full),
+the transcript goes alone. Other harnesses keep receiving the transcript only. The original keeps its own
 fresh turn as before when it is forwarded, a voice note whose transcript is not
 committed, a visual capture, a Tribu source, a `/goal` command, a
 reply quote the turn must preserve, a caption that starts with `/` in the

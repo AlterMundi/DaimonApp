@@ -1024,13 +1024,14 @@ async fn claude_general_takes_a_telegram_photo_into_its_running_turn() {
 
 /// A paired human's Telegram voice clip sent while the Claude general's turn
 /// runs enters that turn as a steer once its transcript is committed, as text
-/// does: the transcript with its machine-transcription attribution and the
-/// clip's audio reference, no fresh turn, both answered by the running turn.
+/// does: the transcript with its machine-transcription attribution, then the
+/// reference to the retained original clip, no fresh turn, both answered by
+/// the running turn.
 /// A spoken slash is ordinary speech and steers too.
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn() {
-    let (app, _root, log, binding, entry) = claude_general_steer_fixture("steer").await;
+    let (app, root, log, binding, entry) = claude_general_steer_fixture("steer").await;
     let first = submit_general_text(&app, &binding, "Hold: review the dashboard").await;
     let local = wait_for_general_steer(&app, &log).await;
     let update: crate::telegram::Update = serde_json::from_value(serde_json::json!({
@@ -1041,15 +1042,32 @@ async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn(
         "voice":{"file_id":"telegram-voice-file","mime_type":"audio/ogg"}}}))
     .unwrap();
     assert!(app.shared.store.admit_update(&update).unwrap());
+    let bytes: &[u8] = b"OggS synthetic general voice";
+    let digest = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let download = root.path().join("voice.ogg");
+    std::fs::write(&download, bytes).unwrap();
+    let clip = crate::voice::retain_telegram_clip(
+        &app.shared.config.db_path,
+        &crate::models::LocalAttachment {
+            path: download,
+            file_name: "voice.ogg".into(),
+            mime_type: Some("audio/ogg".into()),
+            kind: crate::models::AttachmentKind::Voice,
+            transcript: None,
+        },
+        7601,
+        &digest,
+    )
+    .unwrap();
     let voice = crate::store::ConversationVoice {
         transcription_profile: None,
         avatar_interrupt: None,
         preserve_original: None,
-        audio_sha256: "c".repeat(64),
+        audio_sha256: digest.clone(),
         mime: "audio/ogg".into(),
         capture_stop: None,
         transcription: Some(crate::voice::TranscriptSource {
-            audio_sha256: "c".repeat(64),
+            audio_sha256: digest.clone(),
             telegram_file_id: Some("telegram-voice-file".into()),
             capture_id: None,
             capture_stop: None,
@@ -1067,7 +1085,7 @@ async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn(
         100,
         7601,
         "/también mirá los tests",
-        Vec::new(),
+        vec![clip.clone()],
         Some(voice),
     )
     .await
@@ -1086,12 +1104,23 @@ async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn(
     assert_eq!(frames[1]["type"], "steer");
     assert_eq!(frames[1]["id"], spoken.as_str());
     let text = frames[1]["text"].as_str().unwrap();
+    let (packet, references) = text
+        .split_once("\n[Retained original file attachments]\n")
+        .expect(text);
     assert!(
-        text.starts_with(
+        packet.starts_with(
             "[Machine transcription of the human's clip]\nSource: Telegram voice clip\n"
-        ) && text.contains(&"c".repeat(64))
-            && text.ends_with("/también mirá los tests"),
+        ) && packet.contains(&digest)
+            && packet.ends_with("/también mirá los tests"),
         "{text}"
+    );
+    let references: Vec<serde_json::Value> =
+        serde_json::from_str(references.split_once('\n').unwrap().0).unwrap();
+    assert_eq!(references.len(), 1, "{references:?}");
+    assert_eq!(references[0]["name"], "telegram-voice-7601.ogg");
+    assert_eq!(
+        std::fs::read(references[0]["local_path"].as_str().unwrap()).unwrap(),
+        bytes
     );
     let input = app
         .shared

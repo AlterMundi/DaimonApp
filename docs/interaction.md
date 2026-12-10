@@ -1455,6 +1455,10 @@ then the transcript) at its next native boundary instead of waiting for the
 next turn. The same holds for the Claude-served general, whose committed voice
 transcript steers with its `Telegram voice clip` attribution. A spoken slash
 is ordinary speech. The negotiated voice mode only adds the priority marking.
+In both, the original clip is retained as a conversation file and reaches the
+Claude turn with the transcript: as an `attachments` entry of a fresh turn, or
+as a retained file reference after the packet of a steer
+(`docs/conversation-files.md`).
 
 The console classifies each marked message as `stop`, `urgent` or `normal`
 without a model and without logic tied to a language

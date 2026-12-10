@@ -1098,7 +1098,7 @@ fn telegram_original_epoch_on(
         && telegram_forward_on(conn, source)?.is_some();
     let matching_voice = if let Some(proof) = &source.transcription {
         source.origin.thread_id == target.thread_id
-            && source.telegram_files.is_empty()
+            && crate::voice::original_clip_matches(&source.telegram_files, &proof.audio_sha256)
             && original.direct_human_attachment
             && super::voice::portable_generation_matches_on(conn, update, target, source.human_id)?
             && super::voice::content_on(conn, &original, source.human_id).is_ok_and(
@@ -1107,7 +1107,11 @@ fn telegram_original_epoch_on(
     } else {
         false
     };
-    let matching_album = if !source.telegram_files.is_empty() {
+    // A committed voice clip's only file is its own retained original,
+    // matched with the transcript proof above; it is never an album.
+    let matching_album = if source.transcription.is_some() {
+        source.telegram_album_members.is_empty()
+    } else if !source.telegram_files.is_empty() {
         match original.message.as_ref() {
             Some(anchor) => telegram_album_matches_on(conn, source, update, anchor, &epoch)?,
             None => false,
