@@ -69,7 +69,9 @@ and goal are kept. The operator command for the same proof is
 
 **Busy is not dead.** A live writer is never interrupted and nothing issues a
 Stop. While a turn is running, a requeued original takes the existing steer or
-queue path and arrives at the next turn boundary.
+queue path and arrives at the next turn boundary. A paired human's attachment
+original steers a running Claude turn as text does, with its retained files as
+file references (docs/conversation-files.md).
 
 **Goals.** Delivery never changes goal state. An original sent while a goal is
 paused is delivered as ordinary input and the goal stays paused.
