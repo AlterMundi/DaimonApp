@@ -220,6 +220,7 @@ fn admit_selected_with_origin_on(
                     | "local-goal-continuation"
                     | super::late_originals::LATE_CHANNEL
                     | "local-rollout-continuation"
+                    | super::session_requests::GENERAL_DELIVERY_CHANNEL
             ))
         || source.update_id.is_some_and(|id| id < 0)
         || relation.requests().len() > 64

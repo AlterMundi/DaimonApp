@@ -159,6 +159,21 @@ a steer, replaces the 👀 receipt with the ✍ reaction (`acceptance_reactions`
   `session_request` continues an attributed handoff and names `dispatch` for a
   direct original, and receipts are owned by the general's binding identity.
   A heartbeat batch is reviewed inside the delivery turn that carries it.
+- In a duty delivery turn (heartbeat, workflow or routed return, Tribu,
+  quota, alert or goal), the delivery itself is the turn's coordination
+  parent: `coordination_inputs` lists it with author `general_delivery`
+  (`eligible_human_parent: false`, never attributed to the human), and
+  `session_request` and `session_goal` anchor on it, so the general can ask
+  another topic with its own text and context from a heartbeat and receive
+  the result. Only the exact running delivery turn retains it, once per
+  delivery attempt, in the current admission generation.
+- `inputs` lists the turn's own original first (`current_turn: true`), then
+  up to twelve earlier originals of the general that a Claude turn already
+  delivered (`current_turn: false`). `dispatch` admits any of them (`new`,
+  `amends` or `context`), as a Codex general routes any retained original of
+  its entry binding and admission generation; the earlier text is routed as
+  the human wrote it, never as a new instruction of this turn. Tribu, signed
+  Matrix and undelegated foreground originals stay on their own paths.
   `candidates` `inventory` is paged (`cursor`, `next_cursor`) to fit one
   worker frame.
 - `topic_workspace` `status` and the live task operations (`publish_tasks`,

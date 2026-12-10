@@ -123,6 +123,21 @@ pub(in crate::store) fn general_delivery_controller_on(
     human: i64,
     writer: &str,
 ) -> Result<Option<Harness>> {
+    Ok(
+        general_delivery_controller_record_on(conn, local, key, human, writer)?
+            .map(|record| record.harness),
+    )
+}
+
+/// The exact delivery a running Claude turn of the general carries, as
+/// `general_delivery_controller_on` admits it.
+pub(in crate::store) fn general_delivery_controller_record_on(
+    conn: &Connection,
+    local: i64,
+    key: SessionKey,
+    human: i64,
+    writer: &str,
+) -> Result<Option<GeneralDeliveryRecord>> {
     let id: Option<String> = conn
         .query_row(
             "SELECT d.id FROM general_deliveries d
@@ -145,7 +160,7 @@ pub(in crate::store) fn general_delivery_controller_on(
         admitted_on(conn, &record, writer)?,
         "Delivery admission changed"
     );
-    Ok(Some(record.harness))
+    Ok(Some(record))
 }
 
 /// The latest Claude continuation of the general: either a human original or

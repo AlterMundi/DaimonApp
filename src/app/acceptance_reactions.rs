@@ -40,8 +40,9 @@ static SENDS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Send the stages recorded since the last wake, once each. Called where
-/// acceptance already wakes the topic projection and where a turn of any
-/// harness settles.
+/// acceptance already wakes the topic projection, where a turn of any
+/// harness settles and after a projected publication is sent (its answer
+/// part records `done`).
 pub(super) fn wake(shared: &Arc<AppShared>) {
     if !shared.config.telegram.enabled || !shared.config.telegram.acknowledge_human_messages {
         return;
