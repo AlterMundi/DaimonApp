@@ -792,6 +792,26 @@ pub(super) async fn process_turn(
             .get_or_insert_with(String::new)
             .push_str(&context);
     }
+    // A session handoff sees its project's open agreements, read-only.
+    if !direct_original
+        && queued.workflow_return.is_none()
+        && queued.goal.is_none()
+        && let Some(id) = queued.interaction.as_deref()
+        && super::agreements::handoff(
+            shared
+                .store
+                .interaction_author(id, queued.request.from_user_id)?
+                .as_ref(),
+        )
+        && let Some(context) =
+            super::agreements::turn_context(&shared, queued.request.session_key).await
+    {
+        let instructions = runtime_request
+            .runtime_instructions
+            .get_or_insert_with(String::new);
+        instructions.push_str("\n\n");
+        instructions.push_str(&context);
+    }
     if routed {
         let files = if shared
             .config

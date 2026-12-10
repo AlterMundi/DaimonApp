@@ -4371,6 +4371,11 @@ pub(super) async fn run_routed_portable(
                     let body=format!("{context}\n\n[Current input]\n{}",request.prompt);
                     (body.len()<=16*1024).then_some(body)
                 })
+        } else if !native_goal_command && super::agreements::handoff(author.as_ref()) {
+            // A handoff turn sees its project's open agreements, read-only.
+            super::agreements::turn_context(&app.shared, input.target).await
+                .map(|context| format!("{context}\n\n[Current input]\n{}", request.prompt))
+                .filter(|body| body.len() <= 16 * 1024)
         } else { None };
         let (history_seed, project_checkpoint, verified_checkpoint) = if engine == ForegroundEngine::Claude
             && routed_host_access

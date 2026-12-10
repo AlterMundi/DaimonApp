@@ -361,6 +361,25 @@ pub struct InteractionConfig {
     /// Omitted means ten seconds; see docs/activity-indicator.md.
     #[serde(default)]
     pub idle_status_card_seconds: Option<u64>,
+    /// Optional project work record (daimon-matrix specs/work-record.md):
+    /// its open agreements are shown where work is handed to a topic, and
+    /// record_add records a new one. Absent: neither is offered.
+    #[serde(default)]
+    pub work_record: Option<WorkRecordConfig>,
+}
+
+/// The project work record and the command that reads and writes it
+/// (`work_record.py`), run locally with `--root`; no network is used.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkRecordConfig {
+    /// Record used when a topic's folder holds none of its own.
+    pub root: std::path::PathBuf,
+    /// Program and leading arguments, e.g. ["python3", "<path>/work_record.py"].
+    pub command: Vec<String>,
+    /// Bounded wait for one record call; default 5 seconds.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
 }
 
 /// The accepted range of `idle_status_card_seconds`.
@@ -2029,6 +2048,7 @@ mod tests {
             general_harness: None,
             new_topic_harness: None,
             daimon_name: None,
+            work_record: None,
             idle_status_card_seconds: None,
             discover_owned_sessions: false,
             observer_model: None,
