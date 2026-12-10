@@ -62,6 +62,8 @@ pub(in crate::app) enum GeneralSource<'a> {
     Quota { local: i64 },
     /// A session's native goal command to the general (the delivery id).
     Goal { id: &'a str },
+    /// A Gateway alert for the daimon about one of its topics (the delivery id).
+    Alert { id: &'a str },
 }
 
 pub(in crate::app) async fn run_general_delivery(
@@ -100,14 +102,20 @@ pub(in crate::app) async fn run_general_delivery(
             None,
             crate::store::general_delivery_id(crate::store::QUOTA_KIND, &local.to_string(), 1),
         ),
-        GeneralSource::Goal { id } => (None, id.to_owned()),
+        GeneralSource::Goal { id } | GeneralSource::Alert { id } => (None, id.to_owned()),
     };
     // A session's goal command is Claude's native goal command, which needs
     // the general's full access (as a routed session goal does).
     let goal = matches!(source, GeneralSource::Goal { .. });
     // The human's own original keeps the general's host access; a Tribu
     // original does not.
-    let host_access = selected.is_some() || goal || matches!(source, GeneralSource::Quota { .. });
+    // A topic alert keeps it too: the daimon repairs its own console.
+    let host_access = selected.is_some()
+        || goal
+        || matches!(
+            source,
+            GeneralSource::Quota { .. } | GeneralSource::Alert { .. }
+        );
     let record = store
         .general_delivery(&id)?
         .context("General delivery was not retained")?;

@@ -68,18 +68,19 @@ pub(super) async fn process_turn(
     }
     // A session's native goal command to a Claude-served general is carried
     // only by the general delivery journal.
+    // A Gateway alert for the daimon is carried by the same journal.
     if let Some(id) = queued.general_goal.as_deref() {
         anyhow::ensure!(
             super::general::claude(&app.shared, queued.request.session_key).is_some(),
             "A goal command of the Claude general is not resent to another harness"
         );
-        return super::foreground::run_general_delivery(
-            &app,
-            &queued.request,
-            super::foreground::GeneralSource::Goal { id },
-            cancel_slot,
-        )
-        .await;
+        let source = if super::topic_failure_alerts::delivery(id) {
+            super::foreground::GeneralSource::Alert { id }
+        } else {
+            super::foreground::GeneralSource::Goal { id }
+        };
+        return super::foreground::run_general_delivery(&app, &queued.request, source, cancel_slot)
+            .await;
     }
     if let Some(input) = conversation
         .as_ref()

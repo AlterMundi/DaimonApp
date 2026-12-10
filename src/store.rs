@@ -284,12 +284,16 @@ pub use observer::SessionObservation;
 pub use observer_cards::{ObserverCard, ObserverPreparation};
 pub use observer_freshness::ObserverFreshness;
 mod repetition_guard;
+mod topic_failure_alerts;
 pub(crate) mod topic_publications;
 mod topics;
 mod tribu;
 mod turn_failure_guard;
 pub use interactions::{HumanInteraction, TaskWithdrawal};
 pub(crate) use repetition_guard::{RepetitionObservation, RepetitionTrip, ReplyEvent};
+pub(crate) use topic_failure_alerts::{
+    TopicAlertStage, TopicFailureAlert, console_blocked as topic_console_blocked,
+};
 pub use tribu::TribuAdmission;
 
 use crate::{
@@ -496,6 +500,7 @@ impl Store {
         store.init_goal_recovery()?;
         store.init_goal_alerts()?;
         store.init_turn_failure_guard()?;
+        store.init_topic_failure_alerts()?;
         store.init_repetition_guard()?;
         store.init_silence_supervision()?;
         store.init_observer_cards()?;

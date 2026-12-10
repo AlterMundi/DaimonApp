@@ -97,6 +97,7 @@ mod stopping;
 mod support;
 mod team_board;
 mod telegram_ingress;
+mod topic_failure_alerts;
 mod topic_publications;
 mod tribu;
 mod turns;
@@ -307,7 +308,8 @@ struct QueuedTurn {
     general_quota: Option<i64>,
     /// A native goal command of a Claude-served general from one of its own
     /// sessions, carried by its delivery journal (the delivery id); see
-    /// general::deliver_goal.
+    /// general::deliver_goal. A Gateway topic alert for the daimon uses the
+    /// same field (general::deliver_alert, topic_failure_alerts::delivery).
     general_goal: Option<String>,
     goal: Option<crate::codex::GoalActivation>,
     nexus: Option<String>,

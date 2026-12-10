@@ -117,6 +117,10 @@ pub(super) async fn run(app: App) {
                 }
                 Err(_) => tracing::warn!("Topic turn-failure observation remains pending"),
             }
+            // The daimon itself is told in its general conversation.
+            if super::topic_failure_alerts::run(&app, human).await.is_err() {
+                tracing::warn!("Topic failure alerts to the general remain pending");
+            }
         }
         let mailbox_alerts = app
             .shared
