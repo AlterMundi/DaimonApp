@@ -4117,17 +4117,20 @@ async fn global_stop_is_refused_on_every_route_without_any_effect() {
     let key = SessionKey::new(100, Some(7));
     app.ensure_session(key, 100).unwrap();
     let epoch = app.shared.store.stop_admission_epoch(key).unwrap();
-    let telegram = stopping::telegram_command(&app, 100, "all", Some("u-1".into()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(telegram.contains("Global Stop is disabled"), "{telegram}");
-    let owner = stopping::command(&app, 100, "all", Some("n-1".into()))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(owner.contains("Nothing was stopped"), "{owner}");
-    for command in ["all", "stop all"] {
+    for spelling in ["all", " all ", "ALL", "stop all", "Stop  All"] {
+        let telegram = stopping::telegram_command(&app, 100, spelling, Some("u-1".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(telegram.contains("Global Stop is disabled"), "{telegram}");
+        let owner = stopping::command(&app, 100, spelling, Some("n-1".into()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(owner.contains("Nothing was stopped"), "{owner}");
+        assert!(owner.contains("until it is rewritten"), "{owner}");
+    }
+    for command in ["all", "stop all", "ALL"] {
         let request = serde_json::json!({"command":command,"nonce":"n-1",
             "confirm":stopping::GLOBAL_STOP_CONFIRMATION,"origin":"dashboard"});
         assert!(stopping::socket_global_stop_refusal(&request).is_some());

@@ -21,15 +21,16 @@ pub async fn run(config: &crate::config::Config, command: &str) -> Result<()> {
     exchange(&cfg.socket_path, command).await
 }
 
-/// Global Stop is off on every route. On 2026-12-08 one left the heartbeat
-/// producer retired and alert attention dead for 17 hours after its hold was
-/// lifted. It returns only as a bounded transaction (stop, fixed hold,
-/// automatic resume that re-arms and verifies every producer, revert and alert
-/// on failure) once a fixture Gateway proves the round trip end to end.
+/// Global Stop is off on every route until it is rewritten (human direction,
+/// 2026-12-10). On 2026-12-08 one left the heartbeat producer retired and alert
+/// attention dead for 17 hours after its hold was lifted. The rewrite is a
+/// bounded transaction (stop, fixed hold, automatic resume that re-arms and
+/// verifies every producer, revert and alert on failure), proven end to end on
+/// a fixture Gateway before this switch is turned back on.
 pub const GLOBAL_STOP_ENABLED: bool = false;
 
 /// The refusal every route gives while global Stop is disabled.
-pub const GLOBAL_STOP_DISABLED: &str = "Global Stop is disabled on every route (Telegram, dashboard, terminal client, owner socket) until it is a bounded transaction that resumes and verifies by itself. Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic. An existing operation still answers /stop status ID, /stop release ID and /stop resume ID.";
+pub const GLOBAL_STOP_DISABLED: &str = "Global Stop is disabled on every route (Telegram, dashboard, terminal client, owner socket, daimon tools) until it is rewritten as a bounded transaction that resumes and verifies by itself. Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic. An existing operation still answers /stop status ID, /stop release ID and /stop resume ID.";
 
 /// The exact confirmation the receiver requires before a socket-side global Stop.
 pub const GLOBAL_STOP_CONFIRMATION: &str = "stop-all-owned-sessions";

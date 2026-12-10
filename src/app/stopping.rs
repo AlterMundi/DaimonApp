@@ -92,6 +92,12 @@ pub(super) async fn command(
     args: &str,
     nonce: Option<String>,
 ) -> Result<Value> {
+    // Global Stop is refused here, before every other branch, so no caller
+    // (Telegram, owner socket, terminal client, dashboard or a daimon's tool
+    // through any of them) can reach `stop_begin` while it is disabled.
+    if is_global_stop(args) && !GLOBAL_STOP_ENABLED {
+        bail!("{GLOBAL_STOP_DISABLED}");
+    }
     if let Some(selected) = args.strip_prefix("rollout ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
@@ -618,9 +624,6 @@ pub(super) async fn command(
     if let Some(selected) = args.strip_prefix("attach-active ") {
         return goals::attach_active(app, human, selected).await;
     }
-    if args == "all" && !GLOBAL_STOP_ENABLED {
-        bail!("{GLOBAL_STOP_DISABLED}");
-    }
     if !app.shared.config.codex.shared_app_server {
         bail!(
             "Coordinated Stop requires the receiving shared native App Server; no replacement was started"
@@ -725,9 +728,16 @@ const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
 /// minutes. The socket therefore accepts a global Stop only with an explicit
 /// confirmation, a client nonce and a human origin. Telegram `/stop all` is a
 /// human message and does not use this path.
+/// Every spelling of a global Stop request (`all`, `stop all`, any case or
+/// surrounding whitespace).
+fn is_global_stop(args: &str) -> bool {
+    let words = args.split_whitespace().collect::<Vec<_>>();
+    matches!(words.as_slice(), [one] if one.eq_ignore_ascii_case("all"))
+        || matches!(words.as_slice(), [stop, all] if stop.eq_ignore_ascii_case("stop") && all.eq_ignore_ascii_case("all"))
+}
 pub(crate) fn socket_global_stop_refusal(request: &Value) -> Option<String> {
     let command = request["command"].as_str().unwrap_or("").trim();
-    if !matches!(command, "all" | "stop all") {
+    if !is_global_stop(command) {
         return None;
     }
     if !GLOBAL_STOP_ENABLED {
@@ -1478,9 +1488,9 @@ mod global_stop_guard_tests {
 
     #[test]
     fn confirmed_human_origin_is_refused_while_disabled_and_other_commands_pass() {
-        assert!(!GLOBAL_STOP_ENABLED);
+        const { assert!(!GLOBAL_STOP_ENABLED) };
         for origin in ["dashboard", "human-terminal"] {
-            for command in ["all", "stop all", " all "] {
+            for command in ["all", "stop all", " all ", "ALL", "Stop  All"] {
                 let request = json!({"command":command,"nonce":"n-1","confirm":GLOBAL_STOP_CONFIRMATION,"origin":origin});
                 let refusal = socket_global_stop_refusal(&request).expect("disabled");
                 assert!(refusal.contains("Global Stop is disabled"), "{refusal}");

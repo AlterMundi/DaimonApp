@@ -1,11 +1,15 @@
 # Coordinated Stop and Resume
 
-## Global Stop is disabled (2026-12-08)
+## Global Stop is disabled until it is rewritten
 
 `/stop all` and every other global Stop route (the owner socket, including a
-confirmed dashboard or terminal request, the dashboard Stop button and the
-`--control CONFIG stop all` client) are refused before any effect. Nothing is
-fenced, no operation is created and the admission epoch does not move.
+confirmed dashboard or terminal request, the dashboard Stop button, the
+`--control CONFIG stop all` client, and a daimon's tools, which reach the
+receiver only through these routes) are refused before any effect, in any
+spelling (`all`, `stop all`, any case or spacing). Nothing is fenced, no
+operation is created and the admission epoch does not move. The human direction
+of 2026-12-10 keeps it off on every route, including a human-confirmed one,
+until it is rewritten.
 
 Why: on 2026-12-08 a raw `all` on the owner socket started a global Stop.
 After the hold was lifted, the heartbeat producer stayed `binding_retired`

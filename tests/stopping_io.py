@@ -251,7 +251,8 @@ def global_stop_disabled(binary):
         import uuid
         for request in ({'command':'all','nonce':None},
                         {'command':'all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'dashboard'},
-                        {'command':'stop all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'human-terminal'}):
+                        {'command':'stop all','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'human-terminal'},
+                        {'command':'ALL','nonce':str(uuid.uuid4()),'confirm':'stop-all-owned-sessions','origin':'dashboard'}):
             reply=j.raw_socket(request)
             assert reply.get('ok') is False and 'Global Stop is disabled' in reply['error'],reply
         time.sleep(.5)

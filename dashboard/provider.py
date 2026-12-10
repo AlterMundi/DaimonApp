@@ -106,9 +106,9 @@ def receiving_authority(receiver, *, legacy_native_helpers=False):
 
 
 GLOBAL_STOP_CONFIRMATION = 'stop-all-owned-sessions'
-# Global Stop is disabled on every route until the receiver runs it as a
-# bounded transaction that resumes and verifies by itself (2026-12-08).
-GLOBAL_STOP_DISABLED = ('Global Stop is disabled until it resumes and verifies by itself. '
+# Global Stop is disabled on every route until it is rewritten as a bounded
+# transaction that resumes and verifies by itself (human direction, 2026-12-10).
+GLOBAL_STOP_DISABLED = ('Global Stop is disabled until it is rewritten to resume and verify by itself. '
                         'Nothing was stopped. Stop one conversation with /stop or /interrupt in its topic.')
 
 
