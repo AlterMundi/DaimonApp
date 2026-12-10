@@ -1956,7 +1956,16 @@ provider = "claude-pool"           # the only provider
 socket = "<this caller's pool-call socket>"
 model = "claude-sonnet-5-5"        # or claude-haiku-5-5
 observer = true
+handoff = true                     # optional: /fork handoff summaries
+merge = true                       # optional: /merge context packets
 ```
+
+`observer` must be stated; `handoff` and `merge` default to `false`, which
+keeps that summary on the native summarizer. Each selected use goes through the
+same pool-call request (`daimon.pool-call.summary/v1`) with its own existing
+instructions, and has no native fallback: a pool failure fails that `/fork` or
+`/merge` before any topic is created or packet prepared, as a native failure
+does.
 
 The service picks a pool slot by headroom (no pinned seat) and never another
 provider. With `observer = true`, `observer_model` and

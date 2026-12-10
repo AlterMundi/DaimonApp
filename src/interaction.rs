@@ -248,9 +248,42 @@ pub struct SummarizerConfig {
     pub model: String,
     /// Observer cards use this summarizer; required so the choice is explicit.
     pub observer: bool,
+    /// `/fork` handoff summaries use this summarizer; absent keeps the native one.
+    #[serde(default)]
+    pub handoff: bool,
+    /// `/merge` context packets use this summarizer; absent keeps the native one.
+    #[serde(default)]
+    pub merge: bool,
+}
+
+/// Which derived summary asks for the pool summarizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryUse {
+    Observer,
+    Handoff,
+    Merge,
+}
+
+/// The owner-selected pool summarizer for one use, if any. Without one the
+/// caller keeps its native summarizer; with one there is no native fallback.
+pub fn pool_summarizer(
+    interaction: Option<&InteractionConfig>,
+    usage: SummaryUse,
+) -> Option<&SummarizerConfig> {
+    interaction
+        .and_then(|cfg| cfg.summarizer.as_ref())
+        .filter(|pool| pool.serves(usage))
 }
 
 impl SummarizerConfig {
+    pub fn serves(&self, usage: SummaryUse) -> bool {
+        match usage {
+            SummaryUse::Observer => self.observer,
+            SummaryUse::Handoff => self.handoff,
+            SummaryUse::Merge => self.merge,
+        }
+    }
+
     fn validate(&self, observer_model: bool) -> Result<()> {
         anyhow::ensure!(
             self.provider == "claude-pool"
@@ -2080,6 +2113,27 @@ mod tests {
             .is_err(),
             "observer must be stated explicitly"
         );
+    }
+
+    #[test]
+    fn pool_summarizer_is_selected_per_use_and_defaults_to_native() {
+        assert!(pool_summarizer(None, SummaryUse::Handoff).is_none());
+        let observer_only: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=true",
+        )
+        .unwrap();
+        assert!(observer_only.serves(SummaryUse::Observer));
+        assert!(!observer_only.serves(SummaryUse::Handoff));
+        assert!(!observer_only.serves(SummaryUse::Merge));
+        let sessions: SummarizerConfig = toml::from_str(
+            "provider=\"claude-pool\"\nsocket=\"/run/x.sock\"\nmodel=\"claude-sonnet-5-5\"\nobserver=false\nhandoff=true\nmerge=true",
+        )
+        .unwrap();
+        // Handoff and merge alone leave the native observer selection valid.
+        sessions.validate(true).unwrap();
+        assert!(!sessions.serves(SummaryUse::Observer));
+        assert!(sessions.serves(SummaryUse::Handoff));
+        assert!(sessions.serves(SummaryUse::Merge));
     }
 
     #[test]

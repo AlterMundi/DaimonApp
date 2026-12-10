@@ -341,7 +341,10 @@ async fn refresh(
                 };
                 shared.store.validate_owned_binding(key, human, native)?;
                 // The owner-selected pool summarizer has no native fallback.
-                let (summary, supports) = match cfg.summarizer.as_ref().filter(|s| s.observer) {
+                let (summary, supports) = match crate::interaction::pool_summarizer(
+                    Some(&cfg),
+                    crate::interaction::SummaryUse::Observer,
+                ) {
                     Some(pool) => {
                         crate::pool_call::summarize(
                             &pool.socket,
