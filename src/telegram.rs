@@ -2206,7 +2206,11 @@ pub(crate) mod tests {
         let worker = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for (status, value) in replies {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                // The deadline only bounds a missing request: accept returns as
+                // soon as the client connects. A parallel `cargo test` on a
+                // loaded CI runner can take several seconds between requests
+                // of one journey, so keep the bound well above that.
+                let deadline = Instant::now() + Duration::from_secs(60);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -2221,7 +2225,7 @@ pub(crate) mod tests {
                 // The fixture uses bounded blocking reads on every supported platform.
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .set_read_timeout(Some(Duration::from_secs(30)))
                     .unwrap();
                 let mut bytes = Vec::new();
                 let split = loop {
