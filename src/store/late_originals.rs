@@ -307,7 +307,11 @@ impl Store {
         .to_string();
         let epoch = super::stopping::admission_epoch_on(&tx, key)?;
         // Answer in the topic as a reply to the latest carried Telegram
-        // message; a packet of web originals only keeps a web-only answer.
+        // message. A packet of web originals only is answered where the human
+        // wrote them: the web conversation of the latest carried original,
+        // which the web presentation shows and the Telegram entry projection
+        // publishes. Keeping the topic as the origin without a message would
+        // leave the answer in neither place.
         let mut reply_to = None;
         for id in ids.iter().rev() {
             reply_to = tx
@@ -324,17 +328,39 @@ impl Store {
                 break;
             }
         }
+        let mut origin = ReturnRoute {
+            chat_id: key.chat_id,
+            thread_id: key.thread_id,
+            message_id: reply_to,
+        };
+        if reply_to.is_none() {
+            for id in ids.iter().rev() {
+                let web = tx
+                    .query_row(
+                        "SELECT s.origin_chat,s.origin_thread FROM interaction_instructions i
+                         JOIN interaction_sources s ON s.id=i.input_id
+                         WHERE i.id=?1 AND s.channel='conversation'",
+                        [id],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                if let Some((chat_id, thread_id)) = web {
+                    origin = ReturnRoute {
+                        chat_id,
+                        thread_id,
+                        message_id: None,
+                    };
+                    break;
+                }
+            }
+        }
         let source = SourceInput {
             channel: LATE_CHANNEL.into(),
             event_id: packet.clone(),
             update_id: None,
             human_id: cfg.human_id,
             target_sessions: vec![session],
-            origin: ReturnRoute {
-                chat_id: key.chat_id,
-                thread_id: key.thread_id,
-                message_id: reply_to,
-            },
+            origin,
             text,
             telegram_files: vec![],
             telegram_album_members: vec![],
@@ -654,6 +680,15 @@ mod tests {
         assert!(packet.text.find("Source 41").unwrap() < packet.text.find("Source 42").unwrap());
         let source = store.interaction_source(&packet.id, 100)?;
         assert_eq!(source.channel, LATE_CHANNEL);
+        // Telegram originals: the answer replies in the topic to the latest one.
+        assert_eq!(
+            (
+                source.origin.chat_id,
+                source.origin.thread_id,
+                source.origin.message_id
+            ),
+            (100, 7, Some(42))
+        );
         let author = store.interaction_author(&packet.id, 100)?.unwrap();
         assert_eq!(author["kind"], LATE_AUTHOR);
         assert_eq!(
@@ -713,6 +748,71 @@ mod tests {
         assert!(
             store.late_packets_unsent(100)?.is_empty(),
             "backoff applies"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_of_web_originals_is_answered_in_the_web_conversation() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults)?;
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults)?;
+        let being = format!("dm:being:v1:{}", "A".repeat(43));
+        let cfg: InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+        }))?;
+        {
+            // A paired human original written in the web conversation (entry
+            // topic 1), routed to topic 7 and retained unsent there.
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources(id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                 VALUES('web-original',100,'conversation','web-input',100,1,?1,'2026-12-06T21:12:00Z')",
+                [json!({"text":"Add a blowing intake."}).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,doc,instance_id,created_at)
+                 VALUES('web-input',100,?1,'entry-thread','queued',?2,'test','2026-12-06T21:12:00Z')",
+                params![session.id, json!({"paired_actor":true}).to_string()],
+            )?;
+            conn.execute(
+                "INSERT INTO interaction_instructions(id,input_id,session_id,sequence,phase,doc,instance_id)
+                 VALUES('web-instruction','web-original',?1,1,'retained_unsent',?2,'test')",
+                params![session.id, json!({"text":"Add a blowing intake."}).to_string()],
+            )?;
+        }
+        let now = (Utc::now() + Duration::seconds(1)).to_rfc3339();
+        let window = LateWindow {
+            since: None,
+            before: &now,
+        };
+        let header = LateHeader {
+            spanish: false,
+            human: None,
+        };
+        let (packet, ids) = store
+            .claim_late_packet(&cfg, key, window, header, "automatic")?
+            .expect("packet");
+        assert_eq!(ids, ["web-instruction"]);
+        assert_eq!(packet.target_session, session.id);
+        let source = store.interaction_source(&packet.id, 100)?;
+        assert_eq!(source.channel, LATE_CHANNEL);
+        // No Telegram message to reply to: the answer returns to the web
+        // conversation the original came from, not to a topic origin that
+        // neither the web presentation nor the Telegram publisher selects.
+        assert_eq!(
+            (
+                source.origin.chat_id,
+                source.origin.thread_id,
+                source.origin.message_id
+            ),
+            (100, 1, None)
         );
         Ok(())
     }
