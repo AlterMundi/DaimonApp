@@ -12,7 +12,10 @@ state directory, where the session's own goal hold (own-goal.json) lives.
 PreToolUse refuses blocking tools once a queued human original waited 20 s,
 and every tool of the main thread after 60 s (the next tool boundary) unless
 the running Gateway turn is itself driven by the human; subagents keep
-working. Originals already pasted into the turn (steering) never refuse tools.
+working. Originals already pasted into the turn (steering) do not count as
+waiting; a human one owes a visible answer instead: while the console
+worker's steers-owed.json lists it, the main thread's tools are refused until
+the transcript shows that answer (see owed_decision).
 
 The Stop side (`stop_decision`) runs inside the console's one Stop hook,
 console-hook.py: it never blocks, and ends a native /goal continuation with
@@ -75,9 +78,194 @@ def notice(count, age, human):
             "continue work in the next turn or in subagents.")
 
 
+STEERS_OWED = "steers-owed.json"
+STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
+# Interactive Claude Code may record the message that calls this tool only
+# after PreToolUse returns; a short wait catches a recorder that flushes sooner.
+OWED_FLUSH_WAIT = 0.3
+
+
+def owed_steers(state_dir, now=None):
+    """[(steer id, live)] of the running turn's human steers that owe a visible
+    answer, from a valid, unexpired record; [] otherwise."""
+    now = time.time() if now is None else now
+    try:
+        owed = json.loads((Path(state_dir) / STEERS_OWED).read_text())
+    except (OSError, ValueError):
+        return []
+    if (not isinstance(owed, dict) or owed.get("schema") != STEERS_OWED_SCHEMA
+            or not isinstance(owed.get("validUntil"), (int, float)) or now > owed["validUntil"]
+            or not isinstance(owed.get("steers"), list)):
+        return []
+    return [(item["id"], item.get("live") is True) for item in owed["steers"]
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
+
+
+def human_name(marker):
+    """The paired human's name from Gateway's waiting marker, or None."""
+    try:
+        value = json.loads(Path(marker).read_text())
+    except (OSError, ValueError):
+        return None
+    human = value.get("human") if isinstance(value, dict) else None
+    return human.strip() if isinstance(human, str) and human.strip() else None
+
+
+def _prompt_text(row):
+    """A main-thread prompt's text (typed, pasted or queued mid-turn), or None."""
+    if row.get("isSidechain"):
+        return None
+    if row.get("type") == "user" and not row.get("isMeta"):
+        content = (row.get("message") or {}).get("content")
+        if isinstance(content, list):
+            return "".join(item.get("text", "") for item in content
+                           if isinstance(item, dict) and item.get("type") == "text")
+        return content if isinstance(content, str) else None
+    attachment = row.get("attachment")
+    if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
+        prompt = attachment.get("prompt")
+        return prompt if isinstance(prompt, str) else None
+    return None
+
+
+def visible_text(row):
+    """The visible text of a main-thread assistant row; thinking never counts."""
+    if row.get("type") != "assistant" or row.get("isSidechain"):
+        return ""
+    content = (row.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return content.strip() if isinstance(content, str) else ""
+    return "".join(item.get("text", "") for item in content
+                   if isinstance(item, dict) and item.get("type") == "text").strip()
+
+
+MARKED_OPEN = re.compile(r"\[Gateway reply ([^\]\n]+)\]\n")
+# Closed progress updates, as console-forwarder.py posts them; the console
+# worker removes them before it reads a marked reply in a message that calls a
+# tool, so an update written before the reply never hides the answer.
+UPDATE_BLOCK = re.compile(r"^[ \t]*\[Gateway update\][ \t]*\n(.*?)^[ \t]*\[Gateway end update\][ \t]*(?:\n|\Z)",
+                          re.M | re.S)
+
+
+def closed_marked_reply(text, sid):
+    """Whether `text` opens with closed marked replies, one of them to `sid`
+    (the form the console worker publishes as that steer's answer)."""
+    while True:
+        opening = MARKED_OPEN.match(text)
+        if not opening:
+            return False
+        current = opening.group(1)
+        closing = f"[Gateway end reply {current}]"
+        lines = text[opening.end():].splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            if line.strip() == closing:
+                if current == sid:
+                    return any(part.strip() for part in lines[:index])
+                text = "".join(lines[index + 1:]).lstrip()
+                break
+        else:
+            return False
+
+
+def steer_answered(rows, sid, live):
+    """True when the main thread answered the steer visibly after its original;
+    None while the original is not in the transcript (the model has not seen it)."""
+    original = f"[Gateway original {sid}]"
+    start = None
+    for index, (_, row) in enumerate(rows):
+        prompt = _prompt_text(row)
+        if prompt and original in prompt:
+            start = index
+    if start is None:
+        return None
+    for _, row in rows[start + 1:]:
+        text = visible_text(row)
+        if text and live and "[Gateway update]" in text:
+            text = UPDATE_BLOCK.sub("", text).strip()
+        if text and (closed_marked_reply(text, sid) if live else True):
+            return True
+    return False
+
+
+def refused_call_recorded(state_dir, sid, rows):
+    """Whether a tool call this hook already refused for `sid` is now in the
+    transcript: the message that held it, and any answer it carried, has been
+    read and did not count, so calling the tool again unchanged cannot help."""
+    try:
+        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            raw = stream.read()
+    except OSError:
+        return False
+    calls = set()
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
+                and isinstance(entry.get("call"), str) and entry["call"]):
+            calls.add(entry["call"])
+    return bool(calls) and any(
+        isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
+        for _, row in rows if row.get("type") == "assistant" and not row.get("isSidechain")
+        for part in ((row.get("message") or {}).get("content") or []))
+
+
+def owed_reason(sid, live, human, retried=False):
+    who = human or "the human"
+    if live:
+        how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
+               "(the reply line opens your text, the end line closes the answer)")
+    else:
+        how = f"answer {who} in visible text first"
+    reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
+              f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
+    if retried:
+        # The refused message is recorded now and held no answer that counts:
+        # repeating the same call would only be refused again.
+        return (reason + " Your earlier refused call's message has been read and does not hold that answer "
+                "in this form, so do not repeat the call unchanged: write the answer now.")
+    return (reason + " If this same message already holds that answer, call the tool again unchanged: it is "
+            "recorded once this call returns.")
+
+
+def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
+    """Refuse a main-thread tool while a human steer of the running turn has no
+    visible answer. Only PreToolUse: a Stop is never held, and nothing here
+    depends on the answer being published (the transcript decides)."""
+    owed = owed_steers(state["dir"], now)
+    if not owed:
+        return None
+    transcript = event.get("transcript_path")
+    call = event.get("tool_use_id")
+    deadline = time.monotonic() + wait
+    while True:
+        rows, _ = tail_rows(transcript)
+        unanswered = [(sid, live) for sid, live in owed if steer_answered(rows, sid, live) is False]
+        if not unanswered:
+            return None
+        recorded = isinstance(call, str) and call and any(
+            isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") == call
+            for _, row in rows if row.get("type") == "assistant"
+            for part in ((row.get("message") or {}).get("content") or []))
+        if recorded or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    sid, live = unanswered[0]
+    retried = refused_call_recorded(state["dir"], sid, rows)
+    return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
+            "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
+            "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
+
+
 def pre_decision(event, state, now=None):
     if event.get("agent_id"):
         return None  # A subagent's own tool calls never hold the main conversation.
+    owed = owed_decision(event, state, now)
+    if owed:
+        return owed
     found = waiting(state["marker"], now)
     if found is None:
         return None
