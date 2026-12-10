@@ -399,6 +399,11 @@ impl Store {
                     )?;
                     "taken"
                 }
+                // The conversation already handled this original under an
+                // earlier binding or admission epoch (a re-read after a Stop
+                // made the job). It is not new mail: offering it again would
+                // replay it, and waiting can never take it. Retire the job.
+                _ if unhandled == Some(false) => "retired",
                 _ => continue,
             };
             let changed = tx.execute(
@@ -579,7 +584,7 @@ impl Store {
                 payload["summary"] = json!(if phase == "taken" {
                     "The waiting message from another daimon has now been taken into the conversation."
                 } else {
-                    "The waiting message from another daimon is no longer retained here, so it can no longer be taken."
+                    "The waiting message from another daimon was already handled earlier or is no longer retained here, so it is not taken again."
                 });
                 payload["action"] = json!("No action is needed. This notice started no work.");
             }
@@ -676,6 +681,17 @@ fn retain_mailbox_jobs_on(
         // Own copies are not mail to take; unreadable payloads stay visible
         // through the existing retained source without a distribution job.
         if !item.mailbox || item.state != "available" || item.author == selection.owner {
+            continue;
+        }
+        // An original this conversation already handled is not new mail. A
+        // re-read from an earlier cursor (a Stop starts a new admission epoch
+        // and so a new cursor) must not turn it into a job again.
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_matrix_inbox WHERE entry_session=?1
+               AND human_id=?2 AND message_id=?3 AND handling IS NOT NULL)",
+            params![selection.session, selection.human, item.message_id],
+            |row| row.get::<_, bool>(0),
+        )? {
             continue;
         }
         // Sender identity is invariant across embodiments. A reply is an
@@ -1483,6 +1499,107 @@ mod mailbox_tests {
             fixture.offers(&store),
             vec![format!("matrix-inbox:{message}")]
         );
+    }
+
+    #[test]
+    fn an_original_already_handled_is_not_mail_again_after_a_new_admission_epoch() {
+        let (fixture, store) = Fixture::new();
+        let message = Uuid::now_v7().to_string();
+        // Retained and handled by the conversation before mailbox distribution.
+        let selected = fixture.selection(&store);
+        store
+            .matrix_inbox_retain(&selected, fixture.page(0, vec![Fixture::mail(1, &message)]))
+            .unwrap();
+        let other = Uuid::now_v7().to_string();
+        let handled = |id: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE interaction_matrix_inbox SET handling='{\"phase\":\"no_reply\"}'
+                     WHERE message_id=?1",
+                    [id],
+                )
+                .unwrap();
+        };
+        handled(&message);
+        // A Stop starts a new admission epoch, and so a new cursor: the next
+        // observation reads the mailbox again from its start.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100','later-epoch')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(fixture.selection(&store).after, 0);
+        fixture.observe(
+            &store,
+            60_000,
+            fixture.page(0, vec![Fixture::mail(1, &message)]),
+        );
+        assert!(
+            jobs(&store).is_empty(),
+            "A handled original is not new mail"
+        );
+        assert_eq!(fixture.selection(&store).after, 1);
+
+        // A job a re-read already made for a handled original retires instead
+        // of staying untaken forever; it is never offered again.
+        store
+            .matrix_inbox_retain(
+                &fixture.selection(&store),
+                fixture.page(1, vec![Fixture::mail(2, &other)]),
+            )
+            .unwrap();
+        handled(&other);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('stop_admission_epoch:100','third-epoch')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO distribution_jobs(id,sender,message_id,message_hash,effect,destination,
+                   human_id,created_at,created_ms)
+                 SELECT 'job-handled',json_extract(doc,'$.author.being_ref'),message_id,'h',
+                   'peer_mail',entry_session,human_id,'t',0
+                 FROM interaction_matrix_inbox WHERE message_id=?1",
+                [&other],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .mailbox_observation_status(100, fixture.entry, UNTAKEN_ALERT_MS + 1)
+                .unwrap()["untaken"],
+            1
+        );
+        assert!(
+            store
+                .mailbox_admit(100, fixture.entry, 70_000)
+                .unwrap()
+                .is_empty(),
+            "Nothing is taken or offered again"
+        );
+        let rows = jobs(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str()),
+            (other.as_str(), "retired")
+        );
+        assert!(fixture.offers(&store).is_empty());
+        assert_eq!(model_work(&store), 0);
     }
 
     #[test]
