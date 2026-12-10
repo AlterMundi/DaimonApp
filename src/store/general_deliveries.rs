@@ -596,6 +596,29 @@ impl Store {
         Ok(local)
     }
 
+    /// The body Matrix last authenticated for this exact being and
+    /// embodiment, as a native exposure retained it on its turn. A foreground
+    /// turn uses it only when Matrix does not answer its body status.
+    pub(crate) fn last_authenticated_body(
+        &self,
+        being_ref: &str,
+        embodiment_id: &str,
+    ) -> Result<Option<Value>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT execution_body FROM turns
+                  WHERE execution_body IS NOT NULL AND json_valid(execution_body)
+                    AND json_extract(execution_body,'$.beingRef')=?1
+                    AND json_extract(execution_body,'$.embodimentId')=?2
+                  ORDER BY id DESC LIMIT 1",
+                params![being_ref, embodiment_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    }
+
     /// The general's Claude continuation for a delivery turn.
     pub(crate) fn general_delivery_resume(
         &self,
@@ -1095,6 +1118,46 @@ mod tests {
 
     fn prepared(session: &str) -> Value {
         json!({"native_session_id": session, "native_session_scope": "a".repeat(64)})
+    }
+
+    #[test]
+    fn last_authenticated_body_is_the_latest_for_the_exact_body() {
+        let (_file, store, key) = setup();
+        let session = store.get_session(key).unwrap().unwrap().id;
+        let body = |embodiment: &str, incarnation: &str| {
+            json!({"beingRef":"being","embodimentId":embodiment,
+                "incarnationId":incarnation,"manifestHash":"b".repeat(64)})
+        };
+        assert_eq!(
+            store.last_authenticated_body("being", "claude").unwrap(),
+            None
+        );
+        for (identity, native) in [
+            (Some(body("claude", "earlier")), "one"),
+            (Some(body("claude", "current")), "two"),
+            (Some(body("codex", "other")), "three"),
+            (None, "four"),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,
+                       native_thread_id,execution_body)
+                     VALUES (?1,100,'test','completed','2026-12-10',?2,?3)",
+                    params![session, native, identity.map(|value| value.to_string())],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.last_authenticated_body("being", "claude").unwrap(),
+            Some(body("claude", "current"))
+        );
+        assert_eq!(
+            store.last_authenticated_body("other", "claude").unwrap(),
+            None
+        );
     }
 
     #[test]

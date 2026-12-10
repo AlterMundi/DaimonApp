@@ -183,10 +183,10 @@ pub(in crate::app) async fn run_general_delivery(
     );
     let outcome = async {
         linked?;
-        let (_, body) = tokio::select! {
+        let body = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(anyhow::anyhow!("Delivery worker cancelled")),
-            observed = super::super::matrix::authenticate_foreground_body(&config.transport, &source) => observed,
+            observed = super::super::matrix::foreground_turn_body(store, &config.transport, &source) => observed,
         }?;
         let resume = store.general_delivery_resume(&id, local, &body)?;
         if store

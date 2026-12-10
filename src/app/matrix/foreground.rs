@@ -289,6 +289,75 @@ pub(in crate::app) async fn authenticate_foreground_body(
     Ok((observed, body))
 }
 
+/// The body of a foreground turn that starts native work for the paired human.
+///
+/// Guard behavior, never gate capability: a Matrix body that answers with a
+/// different identity or a failed integrity still stops the turn, but one that
+/// does not answer within the host deadline (or whose host command cannot
+/// start) does not keep the daimon from answering its human. The turn then
+/// proceeds with the body Matrix last authenticated for this exact being and
+/// embodiment, and its Matrix capabilities are unavailable for that turn: the
+/// Matrix tools report their own failures. Without a retained authenticated
+/// body the turn fails as before.
+pub(in crate::app) async fn foreground_turn_body(
+    store: &crate::store::Store,
+    transport: &MatrixTransportConfig,
+    source: &MatrixAuthor,
+) -> Result<Value> {
+    let observed =
+        host_command_mode(transport, &json!({"source":source}), Some("--body-status")).await;
+    turn_body(source, observed, || {
+        store.last_authenticated_body(&source.being_ref, &source.embodiment_id)
+    })
+}
+
+fn turn_body(
+    source: &MatrixAuthor,
+    observed: Result<Value>,
+    retained: impl FnOnce() -> Result<Option<Value>>,
+) -> Result<Value> {
+    let error = match observed {
+        Ok(status) => return worker_body(source, &status),
+        Err(error) => error,
+    };
+    // A non-zero exit can be the host's own identity or integrity refusal, so
+    // only a silent or unstartable host counts as unavailable.
+    if !matches!(
+        error.downcast_ref::<InboxFailure>(),
+        Some(InboxFailure::AdapterDeadline | InboxFailure::AdapterUnavailable)
+    ) {
+        return Err(error);
+    }
+    let Some(body) = retained()?.filter(|body| retained_body(source, body)) else {
+        return Err(
+            error.context("Matrix body status unavailable and no authenticated body is retained")
+        );
+    };
+    tracing::warn!(
+        being_ref = %source.being_ref,
+        embodiment_id = %source.embodiment_id,
+        error = %format!("{error:#}"),
+        "Matrix body status unavailable: the turn proceeds with the last authenticated body; Matrix capabilities are unavailable for this turn"
+    );
+    Ok(body)
+}
+
+/// A retained body has exactly the shape `worker_body` produces for this source.
+fn retained_body(source: &MatrixAuthor, body: &Value) -> bool {
+    body.as_object().is_some_and(|fields| fields.len() == 4)
+        && body["beingRef"] == source.being_ref
+        && body["embodimentId"] == source.embodiment_id
+        && body["incarnationId"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty() && value.len() <= 240)
+        && body["manifestHash"].as_str().is_some_and(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
 fn worker_body(source: &MatrixAuthor, status: &Value) -> Result<Value> {
     let observed = &status["local_origin"];
     anyhow::ensure!(
@@ -343,4 +412,120 @@ fn settle_return(outcome: Option<Value>, send_id: &str, thread: &str) -> (WePhas
         }
     }
     (WePhase::ReturnUncertain, result)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn source() -> MatrixAuthor {
+        MatrixAuthor {
+            being_ref: format!("dm:being:v1:{}", "A".repeat(43)),
+            embodiment_id: "embodiment:claude".into(),
+        }
+    }
+
+    fn body(source: &MatrixAuthor, incarnation: &str) -> Value {
+        json!({"beingRef":source.being_ref,"embodimentId":source.embodiment_id,
+            "incarnationId":incarnation,"manifestHash":"c".repeat(64)})
+    }
+
+    fn status(source: &MatrixAuthor, integrity: &str) -> Value {
+        json!({"schema":"dm.runtime.status/v1","integrity":integrity,
+            "being_ref":source.being_ref,"manifest_hash":"c".repeat(64),
+            "local_origin":{"embodiment_id":source.embodiment_id,"incarnation_id":"live"}})
+    }
+
+    fn transport(command: &[&str], timeout_seconds: u64) -> MatrixTransportConfig {
+        let source = source();
+        MatrixTransportConfig {
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+            source: MatrixDestination::Body {
+                being_ref: source.being_ref,
+                embodiment_id: source.embodiment_id,
+            },
+            timeout_seconds,
+            native_funding_binding: None,
+            native_attention_host_restrictions: Default::default(),
+            native_host_restrictions: None,
+        }
+    }
+
+    #[test]
+    fn an_answered_status_selects_the_live_body_and_keeps_its_checks() {
+        let source = source();
+        let unused = || -> Result<Option<Value>> { panic!("retained body read") };
+        assert_eq!(
+            turn_body(&source, Ok(status(&source, "ok")), unused).unwrap(),
+            body(&source, "live")
+        );
+        // An answer that contradicts the selection never falls back.
+        let retained = || Ok(Some(body(&source, "earlier")));
+        assert!(turn_body(&source, Ok(status(&source, "failed")), retained).is_err());
+        let mut foreign = status(&source, "ok");
+        foreign["being_ref"] = json!("dm:being:v1:other");
+        assert!(turn_body(&source, Ok(foreign), retained).is_err());
+    }
+
+    #[test]
+    fn only_a_silent_or_unstartable_host_falls_back_to_the_retained_body() {
+        let source = source();
+        let retained = || Ok(Some(body(&source, "earlier")));
+        for failure in [
+            InboxFailure::AdapterDeadline,
+            InboxFailure::AdapterUnavailable,
+        ] {
+            assert_eq!(
+                turn_body(
+                    &source,
+                    Err(anyhow::anyhow!("host").context(failure)),
+                    retained
+                )
+                .unwrap(),
+                body(&source, "earlier")
+            );
+        }
+        // A non-zero exit may be the host's own identity or integrity refusal.
+        for failure in [
+            InboxFailure::AdapterOutcomeUnconfirmed,
+            InboxFailure::InvalidAdapterResponse,
+        ] {
+            assert!(
+                turn_body(
+                    &source,
+                    Err(anyhow::anyhow!("host").context(failure)),
+                    retained
+                )
+                .is_err()
+            );
+        }
+        let deadline = || Err(anyhow::anyhow!("host").context(InboxFailure::AdapterDeadline));
+        assert!(turn_body(&source, deadline(), || Ok(None)).is_err());
+        let mut foreign = body(&source, "earlier");
+        foreign["embodimentId"] = json!("embodiment:codex");
+        assert!(turn_body(&source, deadline(), || Ok(Some(foreign))).is_err());
+        let mut widened = body(&source, "earlier");
+        widened["extra"] = json!(true);
+        assert!(turn_body(&source, deadline(), || Ok(Some(widened))).is_err());
+        let mut short = body(&source, "earlier");
+        short["manifestHash"] = json!("selected");
+        assert!(turn_body(&source, deadline(), || Ok(Some(short))).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_host_past_its_deadline_is_unavailable_and_a_refusal_is_not() {
+        let source = source();
+        let retained = || Ok(Some(body(&source, "earlier")));
+        let silent = transport(&["/bin/sh", "-c", "sleep 5"], 1);
+        let observed =
+            host_command_mode(&silent, &json!({"source":source}), Some("--body-status")).await;
+        assert_eq!(
+            turn_body(&source, observed, retained).unwrap(),
+            body(&source, "earlier")
+        );
+        let refused = transport(&["/bin/sh", "-c", "cat >/dev/null; exit 1"], 5);
+        let observed =
+            host_command_mode(&refused, &json!({"source":source}), Some("--body-status")).await;
+        assert!(turn_body(&source, observed, retained).is_err());
+    }
 }

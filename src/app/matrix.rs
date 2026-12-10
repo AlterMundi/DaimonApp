@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 mod foreground;
 mod members;
-pub(super) use foreground::authenticate_foreground_body;
+pub(super) use foreground::{authenticate_foreground_body, foreground_turn_body};
 pub(super) use members::historical_name;
 
 pub(super) async fn capabilities(
