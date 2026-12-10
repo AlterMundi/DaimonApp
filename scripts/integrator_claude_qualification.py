@@ -164,6 +164,16 @@ GATEWAY_DUTIES = {
         'paths': ['src/app/voice.rs handle', 'src/app/conversation_inputs.rs submit / voice_submit / '
                   'submit_general_telegram_original', 'src/app.rs general attachments',
                   'src/app/foreground.rs run_portable_turn']},
+    'claude_quota_hold': {
+        'status': 'implemented',
+        'detail': 'A general original refused by Claude quota is retained and continued once on the same Claude '
+                  'route after the reset or on another pool slot; never replayed after an uncertain submit. '
+                  'Requires claude_quota_resume_topics = "all" (a topic list never covers the general); '
+                  '--config checks it.',
+        'tests': ['general_claude_original_refused_by_quota_continues_once_after_reset',
+                  'general_claude_quota_refusal_moves_to_a_pool_slot_before_the_reset'],
+        'paths': ['src/app/goal_recovery.rs', 'src/store/conversation_inputs/portable.rs',
+                  'src/interaction.rs claude_quota_resume']},
     'observer_card_for_entry': {
         'status': 'not_required',
         'detail': 'The fresh Integradora boots from declared sources, not from the old history; no seed or '
@@ -443,12 +453,45 @@ def run_rust(names):
     return {name: outcome.get(name, False) for name in names}
 
 
+def config_preflight(path):
+    """Read-only checks of a receiving Gateway TOML for a Claude-served general.
+
+    Reports booleans only (never paths, ids or commands), so the result can be
+    shared from any daimon's host.
+    """
+    import tomllib
+    config = tomllib.loads(Path(path).read_text())
+    interaction = config.get('interaction') or {}
+    claude = interaction.get('claude_foreground') or {}
+    worker = [str(arg) for arg in claude.get('worker_command') or []]
+    quota = interaction.get('claude_quota_resume_topics')
+    source = (claude.get('transport') or {}).get('source') or {}
+    checks = {
+        'general_harness_claude': interaction.get('general_harness') == 'claude',
+        'claude_interaction_direct': claude.get('interaction_direct') is True,
+        'worker_names_general_topic': '--topic-models-v1' in worker,
+        'worker_preflight_configured': bool(claude.get('worker_preflight_command')),
+        'authenticated_body_source': source.get('kind') == 'body' and bool(source.get('embodiment_id')),
+        'general_quota_hold': quota == 'all',
+        'standing_identity': bool((config.get('identity_prompt') or {}).get('file')),
+        'entry_configured': all(interaction.get(key) is not None for key in ('human_id', 'chat_id', 'topic_id')),
+    }
+    return {'schema': 'telecodex.integrator-claude-config/v1', 'checks': checks, 'ok': all(checks.values())}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--keep', help='fixture directory to create and keep (default: temporary)')
+    parser.add_argument('--config',
+                        help='read-only preflight of a receiving Gateway TOML (booleans only); no fixture is run')
     parser.add_argument('--rust', action='store_true',
                         help='also run the Rust end-to-end fixtures of every implemented duty (needs cargo)')
     args = parser.parse_args(argv)
+    if args.config:
+        result = config_preflight(args.config)
+        json.dump(result, sys.stdout, indent=2, sort_keys=True)
+        sys.stdout.write('\n')
+        return 0 if result['ok'] else 1
     rust_results = None
     if args.rust:
         names = sorted({t for duty in GATEWAY_DUTIES.values() for t in duty['tests']})

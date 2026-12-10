@@ -30,6 +30,7 @@ class Qualification(unittest.TestCase):
                          'heartbeat_attention', 'controller', 'returns_to_general', 'tribu_originals',
                          'voice_and_files', 'steer_interrupt', 'goal_controls', 'session_goal_self'):
                 self.assertEqual(status[duty], ('implemented', False), duty)
+            self.assertEqual(status['claude_quota_hold'], ('implemented', False))
             self.assertEqual(status['observer_card_for_entry'], ('not_required', False))
             tests = {d['duty']: d['evidence']['tests'] for d in result['duties'] if d['duty'] in status
                      and isinstance(d['evidence'], dict) and 'tests' in d['evidence']}
@@ -40,6 +41,52 @@ class Qualification(unittest.TestCase):
             self.assertFalse(result['ready'])
             # Everything it wrote stays in the fixture.
             self.assertTrue((fixture / 'long-history' / 'console-state' / 'mcp.json').is_file())
+
+
+CONFIG = '''[identity_prompt]
+file = "identity.md"
+[interaction]
+human_id = 7
+chat_id = 100
+topic_id = 900
+general_harness = "claude"
+claude_quota_resume_topics = "all"
+[interaction.claude_foreground]
+worker_command = ["/usr/bin/node", "gateway-worker.mjs", "--profile", "p.json", "--topic-models-v1"]
+worker_preflight_command = ["/usr/bin/node", "gateway-worker.mjs", "--check-profile", "p.json"]
+interaction_direct = true
+[interaction.claude_foreground.transport]
+command = ["/usr/bin/true"]
+source = {kind = "body", being_ref = "dm:being:v1:fixture", embodiment_id = "embodiment:fixture"}
+'''
+
+
+class ConfigPreflight(unittest.TestCase):
+    def run_config(self, text):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'gateway.toml'
+            path.write_text(text)
+            run = subprocess.run([sys.executable, '-B', str(SCRIPT), '--config', str(path)],
+                                 capture_output=True, text=True, timeout=60)
+            return run.returncode, json.loads(run.stdout)
+
+    def test_a_claude_served_general_passes_with_booleans_only(self):
+        code, result = self.run_config(CONFIG)
+        self.assertEqual(code, 0)
+        self.assertTrue(result['ok'])
+        self.assertTrue(all(value is True for value in result['checks'].values()))
+        self.assertNotIn('fixture', json.dumps(result))
+
+    def test_a_topic_list_for_quota_resume_does_not_cover_the_general(self):
+        code, result = self.run_config(CONFIG.replace('claude_quota_resume_topics = "all"',
+                                                      'claude_quota_resume_topics = [900]'))
+        self.assertEqual(code, 1)
+        self.assertFalse(result['checks']['general_quota_hold'])
+
+    def test_a_codex_general_is_reported(self):
+        code, result = self.run_config(CONFIG.replace('general_harness = "claude"\n', ''))
+        self.assertEqual(code, 1)
+        self.assertFalse(result['checks']['general_harness_claude'])
 
 
 class FixtureNames(unittest.TestCase):
