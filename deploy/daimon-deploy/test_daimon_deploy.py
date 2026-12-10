@@ -139,6 +139,154 @@ class Releases(unittest.TestCase):
             self.assertEqual(dd.link_target(root, "current"), (root / "b").resolve())
 
 
+def _fake_process(proc, pid, exe=None, cwd=None, argv=(), environ=(), maps="", fds=()):
+    entry = Path(proc) / str(pid)
+    (entry / "fd").mkdir(parents=True)
+    if exe:
+        os.symlink(exe, entry / "exe")
+    if cwd:
+        os.symlink(cwd, entry / "cwd")
+    (entry / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+    (entry / "environ").write_bytes(b"".join(e.encode() + b"\0" for e in environ))
+    (entry / "maps").write_text(maps)
+    for number, target in enumerate(fds):
+        os.symlink(target, entry / "fd" / str(number))
+    return entry
+
+
+class ReferencedPaths(unittest.TestCase):
+    """Retirement keeps any release a running process or loaded unit still names."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.root = base / "releases"
+        self.proc = base / "proc"
+        self.etc = base / "etc"
+        for directory in (self.proc, self.etc):
+            directory.mkdir()
+        for n in range(1, 8):
+            (self.root / f"gateway-2026.12.06.{n}" / "adapters").mkdir(parents=True)
+        self.rel = lambda n: self.root / f"gateway-2026.12.06.{n}"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def refs(self, units=""):
+        return dd.referenced_paths(self.root, proc=self.proc, unit_properties=lambda: units)
+
+    def test_exe_cwd_and_argv(self):
+        _fake_process(self.proc, 10, exe=str(self.rel(1) / "daimon-gateway"), cwd=str(self.rel(2)),
+                      argv=["/usr/bin/python3", str(self.rel(3) / "adapters" / "x.py")])
+        self.assertEqual(self.refs(), {"gateway-2026.12.06.1", "gateway-2026.12.06.2", "gateway-2026.12.06.3"})
+
+    def test_environment_values(self):
+        _fake_process(self.proc, 11, argv=["/bin/true"],
+                      environ=["HOME=/home/x", f"PYTHONPATH=/opt/a:{self.rel(4)}/adapters"])
+        self.assertEqual(self.refs(), {"gateway-2026.12.06.4"})
+
+    def test_memory_maps_and_open_fds(self):
+        maps = (f"7f00-7f01 r-xp 00000000 08:01 1 {self.rel(5)}/adapters/lib.so\n"
+                "7f02-7f03 r--p 00000000 08:01 2 /usr/lib/libc.so.6\n")
+        _fake_process(self.proc, 12, argv=["/bin/sleep"], maps=maps,
+                      fds=["/dev/null", f"{self.rel(6)}/adapters/state.db", "socket:[123]"])
+        self.assertEqual(self.refs(), {"gateway-2026.12.06.5", "gateway-2026.12.06.6"})
+
+    def test_provider_source_in_a_config_named_by_argv(self):
+        """The native-bridge case: the release is named only inside its JSON config."""
+        config = self.etc / "bridge.json"
+        config.write_text(json.dumps({"provider_source": str(self.rel(1) / "adapters" / "provider"),
+                                      "port": 8080}))
+        toml = self.etc / "other.toml"
+        toml.write_text(f'source = "{self.rel(2)}/adapters"\n')
+        relative = self.etc / "rel.json"
+        relative.write_text(json.dumps({"path": str(self.rel(3))}))
+        _fake_process(self.proc, 13, cwd=str(self.etc),
+                      argv=["/usr/bin/node", "bridge.js", "--config", str(config),
+                            f"--other={toml}", "rel.json"])
+        self.assertEqual(self.refs(), {"gateway-2026.12.06.1", "gateway-2026.12.06.2", "gateway-2026.12.06.3"})
+
+    def test_config_named_by_environment_value(self):
+        config = self.etc / "env.json"
+        config.write_text(json.dumps({"provider_source": str(self.rel(7))}))
+        _fake_process(self.proc, 14, argv=["/bin/true"], environ=[f"BRIDGE_CONFIG={config}"])
+        self.assertEqual(self.refs(), {"gateway-2026.12.06.7"})
+
+    def test_named_files_are_bounded(self):
+        big = self.etc / "big.json"
+        big.write_bytes(b" " * (dd.SCAN_FILE_MAX + 1) + str(self.rel(1)).encode())
+        _fake_process(self.proc, 15, argv=["/bin/x", str(big), str(self.etc)])
+        self.assertEqual(self.refs(), set())
+
+    def test_exhausted_file_budget_keeps_every_release(self):
+        configs = []
+        for n in range(3):
+            config = self.etc / f"c{n}.json"
+            config.write_text("{}")
+            configs.append(str(config))
+        _fake_process(self.proc, 16, argv=["/bin/x", *configs])
+        old = dd.SCAN_FILES_BUDGET
+        dd.SCAN_FILES_BUDGET = 2
+        try:
+            self.assertEqual(self.refs(), {p.name for p in dd.release_dirs(self.root)})
+        finally:
+            dd.SCAN_FILES_BUDGET = old
+
+    def test_current_alias_resolves_to_its_release(self):
+        dd.set_link(self.root, "current", self.rel(4))
+        _fake_process(self.proc, 17, argv=[str(self.root / "current" / "daimon-gateway")])
+        self.assertIn("gateway-2026.12.06.4", self.refs())
+
+    def test_loaded_units_their_files_and_the_files_they_name(self):
+        units = self.etc / "systemd"
+        (units / "a.service.d").mkdir(parents=True)
+        fragment = units / "a.service"
+        fragment.write_text("[Service]\nExecStart=/usr/bin/node /srv/app/bridge.js\n")
+        envfile = self.etc / "a.env"
+        envfile.write_text(f"PROVIDER={self.rel(3)}/adapters\n")
+        config = self.etc / "unit-config.json"
+        config.write_text(json.dumps({"provider_source": str(self.rel(4))}))
+        dropin = units / "a.service.d" / "override.conf"
+        dropin.write_text(f"[Service]\nEnvironmentFile=-{envfile}\n"
+                          f"ExecStartPost={self.rel(5)}/adapters/hook --config {config}\n")
+        show = "\n".join([
+            "Id=a.service",
+            f"FragmentPath={fragment}",
+            f"DropInPaths={dropin}",
+            f"ExecStart={{ path=/usr/bin/node ; argv[]=/usr/bin/node {self.rel(1)}/adapters/b.js ; }}",
+            f"WorkingDirectory={self.rel(2)}",
+            "Environment=A=1",
+            "",
+            "Id=b.service",
+            "FragmentPath=",
+            f"Environment=SRC={self.rel(6)}/adapters",
+        ])
+        self.assertEqual(self.refs(show), {f"gateway-2026.12.06.{n}" for n in range(1, 7)})
+
+    def test_unreadable_sources_add_nothing(self):
+        (self.proc / "99").mkdir()
+        (self.proc / "self").mkdir()
+        self.assertEqual(self.refs("garbage\nFragmentPath=/nonexistent/unit.service\n"), set())
+
+    def test_gc_does_not_retire_a_release_named_only_in_a_running_config(self):
+        config = self.etc / "bridge.json"
+        config.write_text(json.dumps({"provider_source": str(self.rel(1) / "adapters" / "provider")}))
+        _fake_process(self.proc, 20, argv=["/usr/bin/node", "bridge.js", "--config", str(config)])
+        dd.set_link(self.root, "current", self.rel(7))
+        dd.set_link(self.root, "previous", self.rel(6))
+        original = dd.referenced_paths
+        dd.referenced_paths = lambda root: original(root, proc=self.proc, unit_properties=lambda: "")
+        try:
+            result = dd.gc(self.root, apply=True)
+        finally:
+            dd.referenced_paths = original
+        self.assertIn("gateway-2026.12.06.1", result["kept"])
+        self.assertTrue(self.rel(1).is_dir())
+        self.assertFalse(self.rel(2).exists())
+        self.assertEqual(sorted(p.name for p in dd.release_dirs(self.root)),
+                         ["gateway-2026.12.06.1", "gateway-2026.12.06.6", "gateway-2026.12.06.7"])
+
+
 class Locking(unittest.TestCase):
     def test_second_holder_is_refused_with_the_operator_record(self):
         with tempfile.TemporaryDirectory() as root:

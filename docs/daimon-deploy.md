@@ -133,8 +133,14 @@ A Gateway deploy runs these steps in order:
    `receipts/account-switch-rehearsal.json` with slot names only, never accounts.
    No session moves.
 11. **GC.** Remove every release directory except `current`, `previous` and any
-    release a running process still names (exe, argv or cwd, for example a console
-    forwarder). Small text evidence (receipts, logs, `release.json`) is kept in
+    release something running still names: a process's exe, cwd, argv,
+    environment, memory maps or open fds (for example a console forwarder); a
+    small config file (regular, at most 1 MiB) named in a process's argv or
+    environment, such as a JSON or TOML whose `provider_source` points into a
+    release; or a loaded systemd unit, system or the user's (ExecStart,
+    WorkingDirectory, Environment, its unit file and drop-ins and the small files
+    those name, such as `EnvironmentFile=`). Anything unreadable adds nothing;
+    if the file budget runs out, every release is kept. Small text evidence (receipts, logs, `release.json`) is kept in
     `<releases>/retired/<tag>-evidence.tar.gz`.
 12. **History.** Append one line to `<releases>/history.jsonl`. A detached follow-up
     (`cut_recovery.py verify`) records each cut session's next turn.

@@ -322,23 +322,173 @@ def free_enough(path, percent=15.0, absolute=100 * 2**30):
 
 # ---------------------------------------------------------------- GC
 
-def referenced_paths(root):
-    """Paths under root named by any running process (exe, argv, cwd)."""
-    root = str(Path(root))
-    seen = set()
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
+SCAN_FILE_MAX = 2**20          # config files named by a process or unit: regular, <= 1 MiB
+SCAN_FILES_BUDGET = 4000       # at most this many named files read per GC plan
+SCAN_FDS_MAX = 20000           # open fds inspected per process
+UNIT_PROPERTIES = ("Id,FragmentPath,DropInPaths,ExecStart,ExecStartPre,ExecStartPost,ExecReload,"
+                   "ExecStop,ExecStopPost,WorkingDirectory,RootDirectory,Environment,EnvironmentFiles")
+_PATH_TOKEN = re.compile(r"/[^\s\"'\0,;:=()\[\]{}<>|]+")
+
+
+class _References:
+    """Release names under one releases root that something running still names.
+
+    Every source is read best-effort: a source that cannot be read adds nothing,
+    a path that cannot be classified is kept, never removed.
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        roots = {str(self.root), os.path.realpath(self.root)}
+        self.pattern = re.compile("(?:" + "|".join(re.escape(r.rstrip("/")) for r in sorted(roots)) +
+                                  r")/([^/\s\"'\0,;:=()\[\]{}<>|]+)")
+        self.names = set()
+        self.scanned = set()
+        self.budget = SCAN_FILES_BUDGET
+        self.exhausted = False
+
+    def text(self, value):
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        for name in set(self.pattern.findall(value)) - self.names:
+            self.names.add(name)
+            link = self.root / name
+            if link.is_symlink():          # current/previous or any alias: keep its target
+                self.names.add(Path(os.path.realpath(link)).name)
+
+    def named_file(self, value, cwd=None):
+        """Scan a small regular file a process or unit names (e.g. --config X.json)."""
+        if isinstance(value, bytes):
+            value = value.decode(errors="replace")
+        value = value.split("=", 1)[1] if value.startswith("-") and "=" in value else value
+        value = value.lstrip("-@")
+        if not value or "\n" in value or len(value) > 4096:
+            return
+        path = os.path.join(cwd, value) if cwd and not value.startswith("/") else value
+        if not path.startswith("/") or path.startswith(("/proc/", "/sys/", "/dev/")):
+            return
         try:
-            values = [os.path.realpath(entry / "exe"), os.path.realpath(entry / "cwd"),
-                      *(entry / "cmdline").read_bytes().split(b"\0")]
+            path = os.path.realpath(path)
+            if path in self.scanned:
+                return
+            if self.budget <= 0:
+                self.exhausted = True
+                return
+            info = os.stat(path)
+            if not (os.path.isfile(path) and info.st_size <= SCAN_FILE_MAX):
+                return
+            self.scanned.add(path)
+            self.budget -= 1
+            with open(path, "rb") as handle:
+                self.text(handle.read(SCAN_FILE_MAX))
         except (OSError, ValueError):
+            return
+
+    def process(self, entry):
+        def read(name):
+            try:
+                return (entry / name).read_bytes()
+            except OSError:
+                return b""
+        cwd = None
+        for link in ("exe", "cwd", "root"):
+            try:
+                target = os.readlink(entry / link)
+            except OSError:
+                continue
+            self.text(target)
+            if link == "cwd":
+                cwd = target
+        argv = [a for a in read("cmdline").split(b"\0") if a]
+        environ = [e for e in read("environ").split(b"\0") if e]
+        for arg in argv:
+            self.text(arg)
+        for variable in environ:
+            self.text(variable)
+        self.text(read("maps"))
+        try:
+            fds = os.scandir(entry / "fd")
+        except OSError:
+            fds = None
+        if fds is not None:
+            with fds:
+                for count, fd in enumerate(fds):
+                    if count >= SCAN_FDS_MAX:
+                        break
+                    try:
+                        self.text(os.readlink(fd.path))
+                    except OSError:
+                        continue
+        # Small files a running process names (argv or environment values): a
+        # JSON/TOML config may carry a release path (e.g. a provider_source).
+        for arg in argv:
+            self.named_file(arg, cwd)
+        for variable in environ:
+            self.named_file(variable.split(b"=", 1)[-1], cwd)
+
+    def processes(self, proc):
+        try:
+            entries = [e for e in Path(proc).iterdir() if e.name.isdigit()]
+        except OSError:
+            return
+        for entry in entries:
+            self.process(entry)
+
+    def units(self, show_text):
+        """Loaded unit properties, their unit files + drop-ins and files those name."""
+        self.text(show_text)
+        unit_files, named = set(), []
+        for line in show_text.splitlines():
+            key, _, value = line.partition("=")
+            if key in ("FragmentPath", "DropInPaths"):
+                unit_files.update(value.split())
+            elif key and value:
+                named += _PATH_TOKEN.findall(value)
+        for path in sorted(unit_files):
+            try:
+                with open(path, "rb") as handle:
+                    text = handle.read(SCAN_FILE_MAX).decode(errors="replace")
+            except OSError:
+                continue
+            self.text(text)
+            named += _PATH_TOKEN.findall(text)
+        for path in named:   # one level: EnvironmentFile=, --config X in units
+            self.named_file(path)
+
+
+def loaded_unit_properties():
+    """`systemctl show` of every loaded unit, system and the user's; '' when unavailable."""
+    out = []
+    for scope in ([], ["--user"]):
+        try:
+            result = subprocess.run(["systemctl", *scope, "show", "*", f"--property={UNIT_PROPERTIES}"],
+                                    capture_output=True, text=True, timeout=20,
+                                    env={**os.environ, **user_env()} if scope else None)
+        except (OSError, subprocess.SubprocessError):
             continue
-        for value in values:
-            value = value.decode(errors="replace") if isinstance(value, bytes) else value
-            if value.startswith(root + "/"):
-                seen.add(value[len(root) + 1:].split("/", 1)[0])
-    return seen
+        out.append(result.stdout)
+    return "\n".join(out)
+
+
+def referenced_paths(root, proc="/proc", unit_properties=loaded_unit_properties):
+    """Release names under root that a running process or loaded unit still names.
+
+    Sources: each process's exe, cwd, root, argv, environment, memory maps and
+    open fds; small regular files (<= 1 MiB) named in a process's argv or
+    environment, such as a --config JSON/TOML whose text names a release path;
+    every loaded systemd unit (system and the user's): its ExecStart,
+    WorkingDirectory and Environment, its unit file and drop-ins and the small
+    files those name (EnvironmentFile=, config paths). Anything unreadable adds
+    nothing to scan, and every name matched is kept. If the file budget runs
+    out before everything named was read, every release is kept.
+    """
+    refs = _References(root)
+    refs.processes(proc)
+    if unit_properties is not None:
+        refs.units(unit_properties() or "")
+    if refs.exhausted:   # could not read everything named: keep every release
+        refs.names |= {p.name for p in release_dirs(root)}
+    return refs.names
 
 
 def gc_plan(releases, keep_extra=()):
