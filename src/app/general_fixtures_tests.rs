@@ -892,9 +892,13 @@ impl Fixture {
         std::fs::write(self.path("script.json"), calls.to_string()).unwrap();
     }
 
+    /// The worker's complete reply lines. A test polling while the worker
+    /// appends may see the last line partly written: only newline-terminated
+    /// lines are read.
     fn replies(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path("replies.jsonl"))
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(self.path("replies.jsonl")).unwrap_or_default();
+        let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+        complete
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
