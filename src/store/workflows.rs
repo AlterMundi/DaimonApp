@@ -5070,7 +5070,18 @@ mod tests {
     }
 
     fn producer_with_purpose(s: &Store, e: &SessionRecord, plan: &WorkflowPlan) {
-        use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract, HeartbeatPurpose};
+        producer_with(
+            s,
+            e,
+            crate::store::HeartbeatPurpose {
+                input_ref: plan.input_ref.clone(),
+                channel: "conversation".into(),
+            },
+        );
+    }
+
+    fn producer_with(s: &Store, e: &SessionRecord, purpose: crate::store::HeartbeatPurpose) {
+        use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract};
         s.heartbeat_control(100, e.key, H::Pause).unwrap();
         let resources = crate::store::heartbeat::test_contract();
         let expiry = resources.expires_at_unix_ms;
@@ -5089,10 +5100,7 @@ mod tests {
             H::ConfigureProducer {
                 generation: 1,
                 contract: HeartbeatProducerContract {
-                    purpose: Some(HeartbeatPurpose {
-                        input_ref: plan.input_ref.clone(),
-                        channel: "conversation".into(),
-                    }),
+                    purpose: Some(purpose),
                     interval_seconds: 30,
                     max_checks: 4,
                     expires_at_unix_ms: expiry,
@@ -5107,6 +5115,71 @@ mod tests {
         .unwrap();
         s.heartbeat_control(100, e.key, H::Resume { generation: 1 })
             .unwrap();
+    }
+
+    /// A Telegram original retained for this entry and native thread, captured
+    /// in the admission epoch current when it arrived.
+    fn telegram_original(
+        s: &Store,
+        e: &SessionRecord,
+        update_id: i64,
+        text: &str,
+    ) -> InputReference {
+        let update: crate::telegram::Update = serde_json::from_value(json!({"update_id":update_id,"message":{"message_id":update_id,"date":1,"message_thread_id":e.key.thread_id,"from":{"id":100,"is_bot":false,"first_name":"Human"},"chat":{"id":e.key.chat_id,"type":"private"},"text":text}})).unwrap();
+        s.admit_update(&update).unwrap();
+        s.begin_update(update_id).unwrap();
+        s.mark_update_queued(update_id).unwrap();
+        let local = turn(s, e, text);
+        s.link_update_turn(update_id, local).unwrap();
+        InputReference::Telegram(update_id)
+    }
+
+    #[test]
+    fn a_released_stop_carries_a_selected_telegram_purpose_only_from_its_own_epoch() {
+        use crate::store::{HeartbeatCommand as H, HeartbeatPurpose};
+        let (_file, s, e, _) = setup();
+        let input_ref = telegram_original(&s, &e, 900, "Keep the selected intake reconciled.");
+        producer_with(
+            &s,
+            &e,
+            HeartbeatPurpose {
+                input_ref,
+                channel: "telegram:123".into(),
+            },
+        );
+        let producer =
+            |s: &Store| s.heartbeat_control(100, e.key, H::Status).unwrap()["producer"].clone();
+        assert_eq!(producer(&s)["state"], "configured");
+        let first = release_stop_for(&s, "telegram-first");
+        assert_ne!(producer(&s)["state"], "configured");
+        // The first check after release re-arms; the Telegram purpose follows
+        // through the stop_input_epoch join with the exact carried epoch.
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let rearmed = producer(&s);
+        assert_eq!(rearmed["rearmed_after_stop"]["to_epoch"], first);
+        assert_eq!(rearmed["state"], "configured", "{rearmed}");
+        assert!(rearmed["purpose_error"].is_null(), "{rearmed}");
+        // Only the carried epoch is accepted: an original captured in any
+        // other epoch is never revived.
+        s.save_bot_state("stop_input_epoch:900", "unrelated-epoch")
+            .unwrap();
+        let unrelated = producer(&s);
+        assert_eq!(unrelated["state"], "purpose_retired");
+        assert!(unrelated["purpose_error"].is_string());
+        s.save_bot_state("stop_input_epoch:900", "initial").unwrap();
+        assert_eq!(producer(&s)["state"], "configured");
+        // A legacy parent (audit only) carries the same epoch.
+        producer_edit(&s, &e, |v| {
+            v.as_object_mut().unwrap().remove("carried_epochs");
+        });
+        assert_eq!(producer(&s)["state"], "configured");
+        // A newer Stop that still holds carries nothing.
+        s.stop_begin(100, "telegram-second").unwrap();
+        assert!(s.heartbeat_begin_check(100, e.key).unwrap().is_none());
+        let held = producer(&s);
+        assert_ne!(held["state"], "configured");
+        assert!(held["purpose_error"].is_string(), "{held}");
+        assert_eq!(held["checks"], 0);
     }
 
     #[test]
