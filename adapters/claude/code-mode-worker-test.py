@@ -12,6 +12,7 @@ import re
 import select
 import shlex
 import socket
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -2611,6 +2612,27 @@ class ConsoleSpecificGuards(unittest.TestCase):
             console.socket.unlink()
             console.socket.write_text("")
             with self.assertRaisesRegex(ValueError, "not owned"):
+                console.clear_stale_socket()
+
+    def test_missing_socket_directory_is_created_private(self):
+        # 2026-12-10: no tmux had ever run as the body's user, so /tmp/tmux-<uid>
+        # was missing and the first console start failed before any native write.
+        with TemporaryDirectory(prefix="ccs-", dir="/tmp") as root:
+            module, console = self._console(root)
+            console.socket = Path(root) / "tmux-fixture" / console.name
+            console.clear_stale_socket()
+            info = console.socket.parent.lstat()
+            self.assertTrue(stat.S_ISDIR(info.st_mode))
+            self.assertEqual(info.st_uid, os.getuid())
+            self.assertEqual(info.st_mode & 0o777, 0o700)
+            console.clear_stale_socket()  # present and private: unchanged
+            console.socket.parent.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "not private"):
+                console.clear_stale_socket()
+            console.socket.parent.rmdir()
+            (Path(root) / "elsewhere").mkdir(mode=0o700)
+            console.socket.parent.symlink_to(Path(root) / "elsewhere")
+            with self.assertRaisesRegex(ValueError, "not private"):
                 console.clear_stale_socket()
 class GoalContinuationReply(unittest.TestCase):
     """Game Mode 12400: an ordinary reply, then the active goal's Stop hook continues."""
