@@ -182,7 +182,22 @@ fallback. `status-requests.json` bounds supplemental command attempt receipts.
 After an abrupt restart, activity message IDs are reused instead
 of sending duplicates. A graceful stop cleans up the observer's own messages.
 An ambiguous initial send is never automatically repeated for the same native
-turn. Explicit rate-limit rejection permits a delayed retry. Disconnects replace
+turn. Explicit rate-limit rejection permits a delayed retry.
+
+One bot token is one Telegram rate limit, shared with the listener that
+delivers the being's replies. A Telegram 429 is therefore a bot-wide stop: the
+observer records its `retry_after` in `telegram-budget/<bot fingerprint>.json`
+under the state directory (or `--telegram-budget-dir`, an owner-only directory
+that other processes holding the same bot may share) and makes no further call
+for that bot, in any chat, until it elapses; it survives restart and logs one
+journal line with the method and wait only. Automatic card upkeep has a bounded
+share of the bot: at most 20 calls per minute per bot and 6 per chat. A refused
+automatic call never reached Telegram, so it is retried at the card's next
+cadence instead of being treated as an ambiguous send. Explicit `/status`
+answers keep priority over that share but not over a cooldown. A card without
+live work (pending human requests, delivery or goal notes) changes only by its
+clocks and is edited at most every five minutes; it returns to the normal
+cadence as soon as work resumes. Disconnects replace
 existing live claims with an unconfirmed-connection warning. An abrupt
 kill may leave an old activity message until restart; it cannot promise immediate
 cleanup without a running observer. Stop the observer to roll back; preserve its
