@@ -178,6 +178,13 @@ DEADLINE_STEER_CUTOFF_SECONDS = 15 * 60
 # be accepted and for a native Stop receipt after them.
 DEADLINE_GRACE_SECONDS = 10 * 60
 PASTE_DRAFT_TIMEOUT = 5
+# Enter is confirmed only when the paste visibly left the composer. A freshly
+# (re)started console can drop the first Enter while it is still settling; the
+# paste then stayed in the prompt unsent (2026-12-08). Enter is retried only
+# while the paste is still there, so it can never submit the same text twice.
+PASTE_SUBMIT_ATTEMPTS = 3
+PASTE_SUBMIT_WAIT = 2.0
+PASTED_LABEL = "[Pasted text"
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
 
@@ -561,11 +568,36 @@ class Console:
                 if observed_at is None:
                     observed_at = now
                 elif now - observed_at >= .6:
-                    self.key("Enter")
-                    return True
+                    return self.submit_draft(marker, draft_before)
             else:
                 observed_at = None
             time.sleep(.1)
+        return False
+
+    def draft_submitted(self, marker, draft_before):
+        """The composer no longer holds this paste: no more paste labels than
+        before it and no visible first line of it. False while the composer is
+        not on screen, so a repaint is never read as a submission."""
+        screen = self.screen()
+        if "❯" not in screen:
+            return False
+        draft = screen.rsplit("❯", 1)[-1]
+        if draft.count(PASTED_LABEL) > draft_before.count(PASTED_LABEL):
+            return False
+        return marker not in draft or marker in draft_before
+
+    def submit_draft(self, marker, draft_before):
+        """Press Enter until the paste left the composer, at most
+        PASTE_SUBMIT_ATTEMPTS times. Another Enter is pressed only while the
+        paste is still visibly in the composer, so the text is submitted once.
+        False when it is still there after the last attempt."""
+        for _attempt in range(PASTE_SUBMIT_ATTEMPTS):
+            self.key("Enter")
+            deadline = time.monotonic() + PASTE_SUBMIT_WAIT
+            while time.monotonic() < deadline:
+                time.sleep(.2)
+                if self.draft_submitted(marker, draft_before):
+                    return True
         return False
 
     def key(self, name):
