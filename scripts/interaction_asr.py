@@ -211,8 +211,15 @@ def reserve(root, job, state, limit):
                 previous = json.loads(private_bytes(other / 'state.json', 2*1024*1024))
             except FileNotFoundError:
                 previous = {}
-            # Intent and uncertain helper work occupy their maximum reservation.
-            used += max(actual, MAX_JOB) if previous.get('phase') in ('intent', 'unconfirmed') else actual
+            # Intent and uncertain helper work occupy their maximum reservation:
+            # a helper may still write preparation media into its job. An
+            # explicit OpenAI or live-result job never writes media there (the
+            # PCM stays in memory), so its retained bytes are its whole cost.
+            # Charging each finished uncertain OpenAI call a full job forever
+            # let three of them refuse every later voice original.
+            protected = (previous.get('phase') in ('intent', 'unconfirmed')
+                         and previous.get('preparation_kind') not in ('openai', 'streaming'))
+            used += max(actual, MAX_JOB) if protected else actual
         if used + MAX_JOB > limit:
             raise RenderError('asr-cache-capacity-text-remains-available')
         atomic(job / 'state.json', canonical(state))

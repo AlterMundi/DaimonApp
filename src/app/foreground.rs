@@ -2921,7 +2921,9 @@ fn portable_prompt_has_one_current_input_and_drops_device_context_first() {
 
 /// A committed voice transcript reaches Claude with the same machine
 /// transcription attribution as a routed Claude topic's clip.
-fn portable_transcription_prompt(input: &crate::store::ConversationInput) -> Option<String> {
+pub(super) fn portable_transcription_prompt(
+    input: &crate::store::ConversationInput,
+) -> Option<String> {
     let proof = input.voice.as_ref()?.transcription.as_ref()?;
     let origin = if proof.telegram_file_id.is_some() {
         "Telegram voice clip"

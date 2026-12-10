@@ -1247,13 +1247,17 @@ fn general_plain_text(app: &App, input: &ConversationInput) -> bool {
 }
 
 /// A paired human's original of a Claude-served general that may steer its
-/// running turn: plain text, or text with attached files. Visual and voice
-/// originals keep their own turn.
+/// running turn: plain text, text with attached files, or a committed voice
+/// transcript. Visual originals and voice still awaiting its transcript keep
+/// their own turn.
 fn general_steerable(app: &App, input: &ConversationInput) -> bool {
     super::general::claude(&app.shared, input.entry).is_some()
         && input.paired_actor
         && input.visual.is_none()
-        && input.voice.is_none()
+        && input
+            .voice
+            .as_ref()
+            .is_none_or(|voice| voice.transcription.is_some())
 }
 
 /// A typed stop order or `/interrupt` in a Claude-served general while one of
@@ -1292,14 +1296,26 @@ pub(super) fn steer_proven_unsent(error: &CodexSteerError) -> bool {
 /// the worker proves unsent returns to the queue; one that may have reached
 /// the native session stays unconfirmed and is never resent.
 fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
-    // A command keeps its own turn.
-    if !general_steerable(app, input) || input.text.trim_start().starts_with('/') {
+    // A typed command keeps its own turn; a spoken one is ordinary speech.
+    if !general_steerable(app, input)
+        || (input.voice.is_none() && input.text.trim_start().starts_with('/'))
+    {
         return Ok(false);
     }
     // Attached files reach the running turn as references to the retained
     // originals, as a fresh turn receives them; files that no longer verify,
     // or a steer over the native byte limit, keep the original's own turn.
-    let text = if input.files.is_empty() {
+    // A voice transcript carries its machine-transcription attribution, as
+    // its fresh turn would.
+    let text = if input.voice.is_some() {
+        let Some(prompt) = super::foreground::portable_transcription_prompt(input) else {
+            return Ok(false);
+        };
+        if !input.files.is_empty() {
+            return Ok(false);
+        }
+        prompt
+    } else if input.files.is_empty() {
         input.text.clone()
     } else {
         let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)

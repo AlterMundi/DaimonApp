@@ -318,3 +318,178 @@ async fn a_photo_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
         .unwrap();
     assert_eq!(photo.local_turn, Some(turn));
 }
+
+/// Holds the first turn open with steering and records the one correction it
+/// takes; the test releases it.
+const VOICE_WORKER: &str = r#"
+import json, os, sys, time
+log = sys.argv[1]
+def record(frame):
+    with open(log, "a") as f:
+        f.write(json.dumps(frame) + "\n")
+first = json.loads(sys.stdin.readline())
+record(first)
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+native = first["resume"]["sessionId"] if first.get("resume") else first["freshNativeSessionId"]
+extra = {"workspace": first["workspace"]} if "workspace" in first else {}
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64,
+                      steering=True, inputAcceptance=True, **extra)), flush=True)
+ack = json.loads(sys.stdin.readline())
+assert ack["committed"] is True and ack.get("steering") is True
+if ack.get("observeAcceptance"):
+    print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
+if "Hold" not in first["text"]:
+    print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                          steerSubmitted=[], text="Fresh turn"))), flush=True)
+    sys.exit(0)
+print(json.dumps(dict(ids, type="steer_ready")), flush=True)
+steer = json.loads(sys.stdin.readline())
+assert steer["type"] == "steer"
+record(steer)
+print(json.dumps(dict(ids, type="steer_accepted", ids=[steer["id"]])), flush=True)
+limit = time.monotonic() + 20
+while not os.path.exists(log + ".release") and time.monotonic() < limit:
+    time.sleep(0.02)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                      steerSubmitted=[steer["id"]], text="Answered both"))), flush=True)
+"#;
+
+/// A paired human's Telegram voice clip in a Claude topic whose console
+/// negotiated no aggressive voice mode reaches the running turn as a steer
+/// once its transcript is committed, as text does: the attributed machine
+/// transcription packet with the clip's update and audio digest, no fresh
+/// turn. Transcription itself is the existing ASR adapter's (fixtures in
+/// tests/interaction_asr.py); here the committed transcript is recorded
+/// through the same store seam the voice adapter uses.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_voice_clip_sent_during_a_claude_topic_turn_reaches_it_as_a_steer() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("frames.jsonl");
+    let transport = root.path().join("transport.py");
+    let worker = root.path().join("worker.py");
+    std::fs::write(&transport, TRANSPORT).unwrap();
+    std::fs::write(&worker, VOICE_WORKER).unwrap();
+    let mut config =
+        cold_interaction_config(root.path().join("topic.sqlite"), root.path().into(), HUMAN);
+    let (api, _requests) = telegram_api();
+    config.telegram.api_base = api;
+    config.telegram.enabled = true;
+    config.telegram.acknowledge_human_messages = false;
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.targets =
+        serde_json::from_value(json!([{"name":"stash","topic_id":5,"harness":"claude"}])).unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(json!({
+            "transport":{"command":["/usr/bin/python3",transport],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/usr/bin/python3",worker,&log,"--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.validate().unwrap();
+    let app = App::bootstrap(config).await.unwrap();
+    let key = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(key, HUMAN).unwrap();
+    // A topic once served by Codex keeps that legacy native thread on its
+    // session row; the voice fence reads it as is.
+    app.shared
+        .store
+        .set_session_codex_thread(key, "retained-codex-thread")
+        .unwrap();
+    app.shared
+        .store
+        .save_bot_state(
+            "telegram_identity",
+            &json!({"id": app.shared.bot_id}).to_string(),
+        )
+        .unwrap();
+    let message = |id: i64, body: Value| {
+        let mut message = json!({"message_id":id,"message_thread_id":5,
+            "chat":{"id":HUMAN,"type":"private"},
+            "from":{"id":HUMAN,"is_bot":false,"first_name":"Human"}});
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(body.as_object().unwrap().clone());
+        message
+    };
+    telegram(
+        &app,
+        json!({"update_id":9201,"direct_human_text":true,
+        "message":message(9201, json!({"text":"Hold: sketch the stash"}))}),
+    )
+    .await;
+    let turn = wait_for("the running topic turn", || {
+        super::routing::active_turn(&app.shared, key)
+    })
+    .await;
+
+    // The clip arrives while that turn runs; its transcript is committed.
+    let update: crate::telegram::Update = serde_json::from_value(json!({
+        "update_id":9202,"direct_human_attachment":true,
+        "message":message(9202, json!({"voice":{"file_id":"stash-voice","mime_type":"audio/ogg"}}))}))
+    .unwrap();
+    let store = &app.shared.store;
+    assert!(store.admit_update(&update).unwrap());
+    store.begin_update(9202).unwrap();
+    store.voice_begin(9202, key, HUMAN, true).unwrap();
+    let proof = crate::voice::TranscriptSource {
+        audio_sha256: "d".repeat(64),
+        telegram_file_id: Some("stash-voice".into()),
+        capture_id: None,
+        capture_stop: None,
+        configured_transcriber: "fixture-asr".into(),
+        actual_transcriber: None,
+        committed_at: "2026-12-10T00:00:00Z".into(),
+        audio_millis: 1200,
+        preparation_millis: 1,
+        transcription_millis: 1,
+        interpretation: "Machine transcription of the original human voice clip".into(),
+    };
+    let spoken = "Sumale una vista de semillas";
+    store.voice_commit(9202, HUMAN, spoken, &proof).unwrap();
+    let original = update.message.clone().unwrap();
+    HUMAN_UPDATE_ID
+        .scope(
+            9202,
+            super::routing::admit_portable_voice(&app, &original, 9202, key, spoken, proof),
+        )
+        .await
+        .unwrap();
+
+    let steer = wait_for("the steered voice", || {
+        frames(&log)
+            .into_iter()
+            .find(|frame| frame["type"] == "steer")
+    })
+    .await;
+    let text = steer["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "[Machine transcription of the human's clip]\nFrom: Telegram\nTelegram update: 9202\n"
+        ) && text.contains(&"d".repeat(64))
+            && text.ends_with(spoken),
+        "{text}"
+    );
+    std::fs::write(log.with_extension("jsonl.release"), "").unwrap();
+    wait_for("the running turn to end", || {
+        super::routing::active_turn(&app.shared, key)
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    // One turn answered both; the clip never started a fresh turn.
+    let starts: Vec<_> = frames(&log)
+        .into_iter()
+        .filter(|frame| frame["type"] == "start")
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:#?}");
+    let voice = store
+        .interaction_instruction(steer["id"].as_str().unwrap(), HUMAN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(voice.local_turn, Some(turn));
+}

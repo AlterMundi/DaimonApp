@@ -1021,3 +1021,83 @@ async fn claude_general_takes_a_telegram_photo_into_its_running_turn() {
     assert_eq!(input.phase, "claude_replied");
     assert_eq!(input.local_turn, Some(local));
 }
+
+/// A paired human's Telegram voice clip sent while the Claude general's turn
+/// runs enters that turn as a steer once its transcript is committed, as text
+/// does: the transcript with its machine-transcription attribution and the
+/// clip's audio reference, no fresh turn, both answered by the running turn.
+/// A spoken slash is ordinary speech and steers too.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn() {
+    let (app, _root, log, binding, entry) = claude_general_steer_fixture("steer").await;
+    let first = submit_general_text(&app, &binding, "Hold: review the dashboard").await;
+    let local = wait_for_general_steer(&app, &log).await;
+    let update: crate::telegram::Update = serde_json::from_value(serde_json::json!({
+        "update_id":7601,"direct_human_attachment":true,"message":{"message_id":7601,
+        "message_thread_id":entry.thread_id,
+        "from":{"id":100,"is_bot":false,"first_name":"Fixture"},
+        "chat":{"id":entry.chat_id,"type":"private"},
+        "voice":{"file_id":"telegram-voice-file","mime_type":"audio/ogg"}}}))
+    .unwrap();
+    assert!(app.shared.store.admit_update(&update).unwrap());
+    let voice = crate::store::ConversationVoice {
+        transcription_profile: None,
+        avatar_interrupt: None,
+        preserve_original: None,
+        audio_sha256: "c".repeat(64),
+        mime: "audio/ogg".into(),
+        capture_stop: None,
+        transcription: Some(crate::voice::TranscriptSource {
+            audio_sha256: "c".repeat(64),
+            telegram_file_id: Some("telegram-voice-file".into()),
+            capture_id: None,
+            capture_stop: None,
+            configured_transcriber: "fixture-asr".into(),
+            actual_transcriber: None,
+            committed_at: "2026-12-10T00:00:00Z".into(),
+            audio_millis: 1200,
+            preparation_millis: 1,
+            transcription_millis: 1,
+            interpretation: "Machine transcription of the original human voice clip".into(),
+        }),
+    };
+    let submitted = conversation_inputs::submit_general_telegram_original(
+        &app,
+        100,
+        7601,
+        "/también mirá los tests",
+        Vec::new(),
+        Some(voice),
+    )
+    .await
+    .unwrap();
+    let spoken = submitted["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        general_reply(&app, &first).await["claude_reply"]["text"],
+        "Answered both"
+    );
+    assert_eq!(
+        general_reply(&app, &spoken).await["claude_reply"]["text"],
+        "Answered both"
+    );
+    let frames = worker_frames(&log);
+    assert_eq!(frames.len(), 2, "{frames:#?}");
+    assert_eq!(frames[1]["type"], "steer");
+    assert_eq!(frames[1]["id"], spoken.as_str());
+    let text = frames[1]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "[Machine transcription of the human's clip]\nSource: Telegram voice clip\n"
+        ) && text.contains(&"c".repeat(64))
+            && text.ends_with("/también mirá los tests"),
+        "{text}"
+    );
+    let input = app
+        .shared
+        .store
+        .conversation_input_read(100, entry, &spoken)
+        .unwrap();
+    assert_eq!(input.phase, "claude_replied");
+    assert_eq!(input.local_turn, Some(local));
+}

@@ -2637,17 +2637,14 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     let needs_human_turn = !attributed
         && source.tribu_source.is_none()
         && !active.human_steer_allowed(&app.shared.store, i.target, i.human_id)?;
-    // A console that negotiated a voice steering mode takes the paired
-    // human's direct voice into the running turn, with its transcription
-    // attribution; it may deliver it early or treat it as a stop order.
+    // A running Claude turn takes the paired human's direct voice as it takes
+    // their text: the committed transcript with its machine-transcription
+    // attribution steers in at the next native boundary. A console that
+    // negotiated a voice steering mode may also deliver it early or treat it
+    // as a stop order; that marking stays with the negotiated mode.
     let voice_steer = claude
         && !attributed
         && source.transcription.is_some()
-        && active
-            .steer_modes
-            .lock()
-            .expect("steer mode mutex poisoned")
-            .is_some_and(|modes| modes.kind(true).is_some())
         && app
             .shared
             .store
@@ -2695,11 +2692,16 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                     .store
                     .interaction_files(&i.id, i.human_id)?
                     .is_empty()));
+    // The attributed packet a steered voice original carries; a direct voice
+    // original without one keeps its own fresh turn.
+    let voice_prompt = voice_steer
+        .then(|| telegram_transcription_prompt(&source, &i))
+        .flatten();
     // Inputs that need separate context preparation use the existing run queue.
     // A released hold owns a separate turn and result, even if its destination
     // is still closing the turn that satisfied the start condition.
     if needs_human_turn
-        || (direct_portable_topic(&i) && source.transcription.is_some() && !voice_steer)
+        || (direct_portable_topic(&i) && source.transcription.is_some() && voice_prompt.is_none())
         || needs_fresh_worker_turn
         || (source.channel == "local-session"
             && app
@@ -2732,9 +2734,6 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
         }
         return Ok(());
     }
-    let voice_prompt = voice_steer
-        .then(|| telegram_transcription_prompt(&source, &i))
-        .flatten();
     let text = if let Some(prompt) = voice_prompt {
         prompt
     } else if live_claude_goal_clear {

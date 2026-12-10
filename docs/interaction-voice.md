@@ -117,8 +117,12 @@ retries. The adapter does not recursively clear the generic transcription cache
 or unrelated notes, interviews and recordings.
 
 A private per-job lock and shared capacity reservation precede helper execution.
-The default cache budget is 128 MiB and each pending/uncertain preparation reserves
-32 MiB, covering the existing 20 MiB source limit and bounded prepared PCM. Full
+The default cache budget is 128 MiB and each pending/uncertain helper preparation
+reserves 32 MiB, covering the existing 20 MiB source limit and bounded prepared PCM.
+An explicit OpenAI (or live-result) job writes no media into its job directory, so
+its pending or uncertain state costs only its retained bytes: an unknown provider
+outcome stays retained without replay, but it no longer holds a full job's
+capacity and cannot exhaust the budget for later originals. Full
 protected storage refuses new ASR while ordinary text remains available. The
 native caller retains its process-group deadline and owns original-capture
 retirement after native transcript commit. Selecting this adapter is an explicit

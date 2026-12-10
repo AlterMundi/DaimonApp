@@ -1446,9 +1446,15 @@ input kind: `"aggressiveSteer"` for typed text (`"off" | "auto" | "on"`;
 key or `false` is `"off"`, which behaves exactly as before. Otherwise the
 console offers `steerToolCancel` with `steerModes`, Gateway echoes them, and
 marks a direct paired original (never an attributed request, return or Tribu
-source) with `"priority":"human"` and its `"kind"` (`text` or `voice`). A
-direct Telegram voice original then also steers the running turn, with its
-machine-transcription attribution, instead of waiting for the next turn.
+source) with `"priority":"human"` and its `"kind"` (`text` or `voice`).
+
+A direct Telegram voice original of the paired human steers a running Claude
+turn in every mode, as typed text does: once its transcript is committed, the
+turn receives the machine-transcription packet (Telegram update, audio SHA-256,
+then the transcript) at its next native boundary instead of waiting for the
+next turn. The same holds for the Claude-served general, whose committed voice
+transcript steers with its `Telegram voice clip` attribution. A spoken slash
+is ordinary speech. The negotiated voice mode only adds the priority marking.
 
 The console classifies each marked message as `stop`, `urgent` or `normal`
 without a model and without logic tied to a language
