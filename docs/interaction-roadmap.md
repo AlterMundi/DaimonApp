@@ -1341,7 +1341,12 @@ trust, species membership, an adoption decision or publication authority.
 Each finite held-lease check reads at most256KiB per regular report, selecting
 at most64KiB of JSON fields. Invalid/missing/unreadable/oversized reports become
 an explicit stable unavailable observation. Changes to selected values determine
-the revision; clock-only changes outside the selection stay quiet. Matrix,
+the revision; clock-only changes outside the selection stay quiet. A selected
+field holding incidents (a list or map whose every entry has an `incident_id`)
+contributes only its incident set: producer, incident ID, processing state and
+severity. Rewording an open incident, its producer revision counter, clocks,
+delivery acceptance and list order offer nothing new; a new incident, a state or
+severity change and a resolution do. The reader still returns the current text. Matrix,
 workflow and report lanes share the existing four-offer/16KiB batch. Reports
 consume the same check/cursor/receipt capacities and conserved execution account.
 No-news is model-free. Pause prevents new observation; retained exact source

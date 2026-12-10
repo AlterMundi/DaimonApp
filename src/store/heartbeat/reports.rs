@@ -81,11 +81,68 @@ fn selected(source: &HeartbeatReportSource) -> Result<Value> {
     Ok(json!({"state":"available","fields":value}))
 }
 
+/// One incident's actionable identity: who produced it, which incident it is
+/// and its state and severity. Free text (summary, action, problem code), the
+/// producer's own revision counter, clocks and delivery acceptance are left
+/// out, so rewording an incident that is already open offers nothing new.
+const INCIDENT_ATTENTION_KEYS: [&str; 4] =
+    ["producer_id", "incident_id", "processing_state", "severity"];
+
+/// The incident set a selected field holds: a non-empty list (or map) whose
+/// every entry is an object with a string `incident_id`. None for any other
+/// field, which keeps its exact value in the revision.
+fn incident_set(value: &Value) -> Option<Value> {
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(map) => map.values().collect(),
+        _ => return None,
+    };
+    if entries.is_empty() || !entries.iter().all(|e| e["incident_id"].is_string()) {
+        return None;
+    }
+    let mut set: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            let identity: serde_json::Map<String, Value> = INCIDENT_ATTENTION_KEYS
+                .iter()
+                .filter_map(|key| entry.get(*key).map(|v| ((*key).to_owned(), v.clone())))
+                .collect();
+            Value::Object(identity).to_string()
+        })
+        .collect();
+    // A set: the producer's ordering (by update time) and duplicates carry no news.
+    set.sort();
+    set.dedup();
+    Some(json!({"incident_set": set}))
+}
+
+/// What the revision is computed over. A field holding incidents contributes
+/// only its incident set; every other selected field contributes its exact
+/// value, so a report without incidents keeps the revision (and cursor) it had.
+fn attention_projection(value: &Value) -> Value {
+    let mut projected = value.clone();
+    if let Some(fields) = projected.get_mut("fields").and_then(Value::as_object_mut) {
+        for field in fields.values_mut() {
+            if let Some(set) = incident_set(field) {
+                *field = set;
+            }
+        }
+    }
+    projected
+}
+
 pub(super) fn snapshot(source: &HeartbeatReportSource) -> Result<(Value, String)> {
     // Failure is an explicit stable observation, not an empty successful read.
     // Never expose a path, private I/O error or arbitrary document in the offer.
     let value = selected(source).unwrap_or_else(|_| json!({"state":"unavailable"}));
-    let revision = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
+    // The revision is the actionable state only: the same incident set as one
+    // already offered (reviewed or attempted) is not offered again, while a new
+    // incident, a state or severity change and a resolution are. The reader
+    // still returns the current full text under this revision.
+    let revision = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&attention_projection(&value))?)
+    );
     Ok((value, revision))
 }
 
@@ -267,6 +324,152 @@ mod tests {
                 json!({"state":"unavailable"})
             );
         }
+    }
+
+    fn incident(id: &str, state: &str, severity: &str, summary: &str, revision: u64) -> Value {
+        json!({"acceptance":"accepted","action":format!("check {summary}"),
+            "incident_id":id,"operation_id":"service-x","phase":"availability",
+            "problem_code":summary.replace(' ', "_"),"processing_state":state,
+            "producer_id":"services","resource_ref":"service-x","revision":revision,
+            "severity":severity,"source_at":1,"summary":summary,"updated_at":revision,
+            "work_preserved":true})
+    }
+
+    fn incidents_revision(source: &HeartbeatReportSource, incidents: Vec<Value>) -> String {
+        std::fs::write(
+            &source.path,
+            serde_json::to_vec(&json!({"checked_at":revision_clock(),"incidents":incidents}))
+                .unwrap(),
+        )
+        .unwrap();
+        snapshot(source).unwrap().1
+    }
+
+    fn revision_clock() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    #[test]
+    fn incident_reports_offer_only_actionable_changes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = HeartbeatReportSource {
+            id: "incidents".into(),
+            path: file.path().to_path_buf(),
+            pointers: vec!["/incidents".into()],
+        };
+        let waiting = "daily memory review is waiting for confirmation of an earlier request";
+        let unverified = "daily memory review could not be verified";
+        let reviewed = incidents_revision(
+            &source,
+            vec![
+                incident("dmk-review", "open", "warning", waiting, 10),
+                incident("gateway", "resolved", "critical", "healthy", 3),
+            ],
+        );
+        // An open incident alternating between two texts, with the producer's
+        // revision, clock, problem code and delivery acceptance moving and the
+        // list reordered, is the same incident set: nothing new to offer.
+        let mut reworded = incident("dmk-review", "open", "warning", unverified, 11);
+        reworded["acceptance"] = json!("pending");
+        for incidents in [
+            vec![
+                incident("gateway", "resolved", "critical", "healthy", 3),
+                reworded.clone(),
+            ],
+            vec![
+                incident("dmk-review", "open", "warning", waiting, 12),
+                incident("gateway", "resolved", "critical", "healthy", 3),
+            ],
+            vec![
+                reworded,
+                incident("gateway", "resolved", "critical", "healthy", 3),
+                incident("gateway", "resolved", "critical", "healthy", 3),
+            ],
+        ] {
+            assert_eq!(incidents_revision(&source, incidents), reviewed);
+        }
+        // The reader still sees the current text under that same revision.
+        assert_eq!(
+            snapshot(&source).unwrap().0["fields"]["/incidents"][0]["summary"],
+            unverified
+        );
+        let base = || incident("gateway", "resolved", "critical", "healthy", 3);
+        let changed = [
+            // A new incident.
+            vec![
+                incident("dmk-review", "open", "warning", waiting, 13),
+                base(),
+                incident("mailbox", "open", "warning", "dispatch unresolved", 1),
+            ],
+            // A severity change.
+            vec![
+                incident("dmk-review", "open", "critical", waiting, 13),
+                base(),
+            ],
+            // A resolution.
+            vec![
+                incident("dmk-review", "resolved", "warning", "healthy", 14),
+                base(),
+            ],
+            // Another producer's incident with the same ID.
+            vec![
+                {
+                    let mut other = incident("dmk-review", "open", "warning", waiting, 13);
+                    other["producer_id"] = json!("other");
+                    other
+                },
+                base(),
+            ],
+        ];
+        let mut seen = std::collections::BTreeSet::from([reviewed.clone()]);
+        for incidents in changed {
+            assert!(seen.insert(incidents_revision(&source, incidents)));
+        }
+        // Reopening after the resolution returns to the reviewed set's
+        // revision; the cursor then holds the resolution, so it is offered.
+        assert_eq!(
+            incidents_revision(
+                &source,
+                vec![
+                    incident("dmk-review", "open", "warning", unverified, 15),
+                    base()
+                ]
+            ),
+            reviewed
+        );
+        let offered = offers(std::slice::from_ref(&source)).unwrap();
+        assert_eq!(offered[0].revision, reviewed);
+    }
+
+    #[test]
+    fn reports_without_incidents_keep_their_exact_revision() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = HeartbeatReportSource {
+            id: "learning".into(),
+            path: file.path().to_path_buf(),
+            pointers: vec!["/offers".into(), "/state".into()],
+        };
+        for document in [
+            json!({"offers":[{"id":1,"text":"a"}],"state":"ready"}),
+            json!({"offers":[],"state":"ready"}),
+            json!({"offers":{"one":{"text":"no incident id"}},"state":"ready"}),
+        ] {
+            std::fs::write(file.path(), serde_json::to_vec(&document).unwrap()).unwrap();
+            let (value, revision) = snapshot(&source).unwrap();
+            // The cursor such a source already holds stays valid.
+            assert_eq!(
+                revision,
+                format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()))
+            );
+        }
+        let text = |t: &str| json!({"offers":[{"id":1,"text":t}],"state":"ready"});
+        std::fs::write(file.path(), serde_json::to_vec(&text("a")).unwrap()).unwrap();
+        let first = snapshot(&source).unwrap().1;
+        std::fs::write(file.path(), serde_json::to_vec(&text("b")).unwrap()).unwrap();
+        assert_ne!(snapshot(&source).unwrap().1, first);
     }
 
     #[test]
