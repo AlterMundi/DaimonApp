@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from contextlib import contextmanager
@@ -830,6 +831,191 @@ class Guard(unittest.TestCase):
         self.assertEqual(json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
         # One Stop hook module: the event log and the guard's Stop side.
         self.assertEqual(len(settings["hooks"]["Stop"]), 1)
+
+
+class OwedReplies(unittest.TestCase):
+    """A human steer pasted into the running turn owes a visible answer before
+    the main thread's next tool (Nicolás, 2026-12-10: answers to mid-turn
+    messages are never lost, enforced mechanically)."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory(prefix="owed-replies-")
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "444"
+        self.state.mkdir()
+        self.mark = self.root / "444.json"
+        self.transcript = self.root / "native.jsonl"
+        self.transcript.write_text("")
+        self.sid = str(uuid4())
+        self.addCleanup(self.tmp.cleanup)
+
+    def owe(self, *, live=True, valid=600, sid=None):
+        (self.state / hook.STEERS_OWED).write_text(json.dumps({
+            "schema": hook.STEERS_OWED_SCHEMA, "turn": str(uuid4()),
+            "steers": [{"id": sid or self.sid, "live": live, "since": int(time.time())}],
+            "validUntil": int(time.time() + valid)}))
+
+    def append(self, *rows):
+        with self.transcript.open("a") as out:
+            for row in rows:
+                out.write(json.dumps({"uuid": str(uuid4()), **row}) + "\n")
+
+    def steer(self, queued=True):
+        packet = f"[Gateway original {self.sid}]\n¿Cómo va?"
+        if queued:
+            self.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt": packet}})
+        else:
+            self.append({"type": "user", "message": {"content": packet}})
+
+    def says(self, *blocks, reason="tool_use", sidechain=False):
+        self.append({"type": "assistant", "isSidechain": sidechain,
+                     "message": {"stop_reason": reason, "content": list(blocks)}})
+
+    def pre(self, tool="REPL", **event):
+        return run_hook("pre", self.mark, self.state, {"tool_name": tool, "tool_input": {},
+                                                        "transcript_path": str(self.transcript),
+                                                        "tool_use_id": "toolu_owed", **event})
+
+    def reply(self, text="Va bien, sigo con el PR."):
+        return f"[Gateway reply {self.sid}]\n{text}\n[Gateway end reply {self.sid}]"
+
+    def test_a_thinking_only_answer_is_refused_until_a_visible_marked_reply(self):
+        self.owe()
+        self.steer()
+        self.says({"type": "thinking", "thinking": self.reply()},
+                  {"type": "tool_use", "id": "toolu_1", "name": "REPL", "input": {}})
+        refused = self.pre()
+        self.assertEqual(refused["hookSpecificOutput"]["permissionDecision"], "deny")
+        reason = refused["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn(f"[Gateway reply {self.sid}]", reason)
+        self.assertIn(f"[Gateway end reply {self.sid}]", reason)
+        self.assertIn("the human", reason)
+        # Unmarked visible text or an unclosed block is not the marked answer.
+        self.says({"type": "text", "text": "Sigo trabajando."})
+        self.says({"type": "text", "text": f"[Gateway reply {self.sid}]\nVa bien."})
+        self.assertIsNotNone(self.pre())
+        # A subagent's tools never wait for the main thread's answer.
+        self.assertIsNone(self.pre(agent_id="agent-1"))
+        self.says({"type": "text", "text": self.reply()})
+        self.assertIsNone(self.pre())
+        log = [json.loads(line) for line in (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([entry["decision"] for entry in log], ["owed_reply", "owed_reply"])
+        self.assertNotIn("reason", log[0])
+
+    def test_a_progress_update_before_the_reply_does_not_hide_it(self):
+        # The worker strips closed update blocks before it reads the reply in a
+        # message that calls a tool; the hook reads the same answer.
+        self.owe()
+        self.steer()
+        self.says({"type": "text", "text": "[Gateway update]\nTests pass.\n[Gateway end update]\n\n" + self.reply()})
+        self.assertIsNone(self.pre())
+
+    def test_a_refused_message_once_recorded_is_not_retried_unchanged(self):
+        # First refusal: the calling message may not be recorded yet, so the
+        # model may retry unchanged. Once that message is recorded and holds no
+        # answer that counts, the next refusal says so instead of inviting
+        # another identical retry.
+        self.owe()
+        self.steer()
+        first = self.pre(tool_use_id="toolu_first")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("call the tool again unchanged", first)
+        self.says({"type": "text", "text": f"[Gateway reply {self.sid}] Va bien."},
+                  {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}})
+        second = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertNotIn("call the tool again unchanged", second)
+        self.assertIn("do not repeat the call unchanged", second)
+        log = [json.loads(line) for line in (self.state / "human-waiting-decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([(entry["call"], entry["retried"]) for entry in log],
+                         [("toolu_first", False), ("toolu_second", True)])
+        self.says({"type": "text", "text": self.reply()})
+        self.assertIsNone(self.pre(tool_use_id="toolu_third"))
+
+    def test_the_human_is_named_from_gateway_s_marker(self):
+        marker(self.mark, count=0, human="Nicolás")
+        self.owe()
+        self.steer(queued=False)
+        reason = self.pre()["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("answer Nicolás in visible text first", reason)
+
+    def test_a_reply_after_another_marked_block_counts_and_a_subagent_reply_does_not(self):
+        self.owe()
+        self.steer()
+        self.says({"type": "text", "text": self.reply()}, sidechain=True)
+        self.assertIsNotNone(self.pre())
+        other = str(uuid4())
+        self.says({"type": "text", "text": f"[Gateway reply {other}]\nOther.\n[Gateway end reply {other}]\n\n"
+                                           + self.reply() + "\n\nNow the tests."})
+        self.assertIsNone(self.pre())
+
+    def test_without_live_replies_any_visible_text_answers(self):
+        self.owe(live=False)
+        self.steer()
+        self.says({"type": "thinking", "thinking": "Ok."})
+        reason = self.pre()["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertNotIn("[Gateway reply", reason)
+        self.says({"type": "text", "text": "Va bien, sigo."})
+        self.assertIsNone(self.pre())
+
+    def test_an_original_the_model_has_not_seen_owes_nothing_yet(self):
+        self.owe()
+        self.says({"type": "text", "text": "Working."})
+        self.assertIsNone(self.pre())
+
+    def test_an_expired_or_foreign_record_never_refuses(self):
+        self.steer()
+        self.owe(valid=-1)
+        self.assertIsNone(self.pre())
+        (self.state / hook.STEERS_OWED).write_text(json.dumps({"schema": "other", "steers": [{"id": self.sid}],
+                                                             "validUntil": time.time() + 60}))
+        self.assertIsNone(self.pre())
+        (self.state / hook.STEERS_OWED).write_text("{not json")
+        self.assertIsNone(self.pre())
+
+    def test_stop_is_never_held_by_an_owed_reply(self):
+        self.owe()
+        self.steer()
+        self.says({"type": "thinking", "thinking": "..."}, reason="end_turn")
+        self.assertIsNone(run_hook("stop", self.mark, self.state, {"transcript_path": str(self.transcript)}))
+        # With an active goal the Stop side still never blocks for an owed reply.
+        self.append(goal_rows("Ship it."))
+        self.assertIsNone(run_hook("stop", self.mark, self.state, {"transcript_path": str(self.transcript)}))
+
+    def test_a_recorder_that_flushes_the_calling_message_is_waited_for_briefly(self):
+        self.owe()
+        self.steer()
+        flushed = threading.Event()
+
+        def flush():
+            time.sleep(0.1)
+            self.says({"type": "text", "text": self.reply()})
+            self.says({"type": "tool_use", "id": "toolu_owed", "name": "REPL", "input": {}})
+            flushed.set()
+        writer = threading.Thread(target=flush)
+        writer.start()
+        self.assertIsNone(hook.owed_decision({"transcript_path": str(self.transcript), "tool_use_id": "toolu_owed"},
+                                             {"dir": str(self.state), "marker": str(self.mark)}, wait=2))
+        writer.join()
+        self.assertTrue(flushed.is_set())
+
+    def test_installed_hook_runs_for_an_owed_reply_without_a_waiting_marker(self):
+        sys.modules.pop("console_worker", None)
+        try:
+            worker = load("console_worker", "console-worker.py")
+        except Exception as error:  # noqa: BLE001
+            self.skipTest(f"console worker not importable here: {error}")
+        pre = worker.hooks_settings(self.state, None, str(self.root))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        event = json.dumps({"tool_name": "REPL", "tool_input": {}, "transcript_path": str(self.transcript)})
+        quiet = subprocess.run(pre, shell=True, input=event, capture_output=True, text=True, timeout=10)
+        self.assertEqual((quiet.returncode, quiet.stdout), (0, ""))
+        self.steer()
+        # The worker writes the record; the hook reads the same schema.
+        worker.owe_steer_reply(self.state, str(uuid4()), self.sid, True)
+        self.assertEqual(hook.owed_steers(self.state), [(self.sid, True)])
+        # The stable adapter link points at this release.
+        refused = subprocess.run(pre, shell=True, input=event, capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        worker.release_steer_replies(self.state, {self.sid})
+        self.assertFalse((self.state / hook.STEERS_OWED).exists())
 
 
 class Terminal(unittest.TestCase):

@@ -29,12 +29,55 @@ pub struct HeartbeatPurpose {
     pub input_ref: crate::interaction::InputReference,
     pub channel: String,
 }
+/// Strict: the original must belong to the current admission epoch. Used to
+/// select a purpose, so a new selection never adopts an older original.
 pub(super) fn purpose_source(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     native: &str,
     purpose: &HeartbeatPurpose,
+) -> Result<(crate::interaction::SourceInput, String)> {
+    purpose_source_carried(conn, human, entry, native, purpose, &[])
+}
+/// Revalidates a purpose this parent already selected. Besides the current
+/// epoch it accepts only the exact epochs this parent was carried across by
+/// its own guarded re-arm after a released Stop (`carried_on`). The caller
+/// still compares the pinned revision, so a changed, newer or unrelated
+/// original is never adopted as the purpose.
+pub(super) fn purpose_selected(
+    conn: &Connection,
+    p: &Parent,
+    purpose: &HeartbeatPurpose,
+) -> Result<(crate::interaction::SourceInput, String)> {
+    let carried = carried_on(conn, p)?;
+    purpose_source_carried(conn, p.human, p.entry, &p.native, purpose, &carried)
+}
+/// Epochs a selected purpose may still carry: only while this parent is armed
+/// in the current admission epoch, never while a Stop holds or a newer epoch
+/// has not been re-armed. A parent re-armed by a release that predates this
+/// record keeps its last `from_epoch` audit as the single carried epoch.
+fn carried_on(conn: &Connection, p: &Parent) -> Result<Vec<String>> {
+    if super::super::stopping::admission_epoch_on(conn, p.entry)? != p.epoch {
+        return Ok(vec![]);
+    }
+    let mut carried = p.carried_epochs.clone();
+    if let Some(last) = p.rearmed_after_stop.as_ref()
+        && last["to_epoch"].as_str() == Some(p.epoch.as_str())
+        && let Some(from) = last["from_epoch"].as_str()
+        && !carried.iter().any(|e| e == from)
+    {
+        carried.push(from.to_owned());
+    }
+    Ok(carried)
+}
+fn purpose_source_carried(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    native: &str,
+    purpose: &HeartbeatPurpose,
+    carried: &[String],
 ) -> Result<(crate::interaction::SourceInput, String)> {
     use crate::interaction::InputReference;
     anyhow::ensure!(
@@ -47,7 +90,7 @@ pub(super) fn purpose_source(
         },
         "Select the actual retained human original channel"
     );
-    let (source, _) = crate::store::dialogue::original_owned_on(
+    let (source, _) = crate::store::dialogue::original_owned_carried_on(
         conn,
         entry,
         human,
@@ -55,6 +98,7 @@ pub(super) fn purpose_source(
         &purpose.input_ref,
         &purpose.channel,
         false,
+        carried,
     )?;
     anyhow::ensure!(
         !source.text.trim().is_empty() && source.text.len() <= 16384,
@@ -70,7 +114,7 @@ pub(super) fn purpose_on(
     let Some(purpose) = &p.contract.purpose else {
         return Ok(None);
     };
-    let (source, revision) = purpose_source(conn, p.human, p.entry, &p.native, purpose)?;
+    let (source, revision) = purpose_selected(conn, p, purpose)?;
     anyhow::ensure!(
         p.purpose_revision.as_deref() == Some(revision.as_str()),
         "Human operating-purpose original changed or retired"
@@ -155,6 +199,15 @@ pub(in crate::store) struct Parent {
     /// admission epochs and when. Audit only; never authorizes a resubmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rearmed_after_stop: Option<Value>,
+    /// Admission epochs this parent was re-armed from, oldest first. Purposes
+    /// it had already selected (producer, finite review, periodic tasks) stay
+    /// accepted from those exact epochs; new selections never use them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carried_epochs: Vec<String>,
+    /// Why the last check returned without observing (binding or purpose
+    /// retired), so an inactive heartbeat is never silent. Cleared by a check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inactive: Option<Value>,
     #[serde(default)]
     pub inbox_state: Option<String>,
     #[serde(default)]
@@ -307,6 +360,8 @@ pub(in crate::store) fn load_return(
         .context("Heartbeat return is unavailable")?;
     Ok(Some((p, index)))
 }
+/// Bound on `Parent::carried_epochs`; older epochs fall away and stay retired.
+const MAX_CARRIED_EPOCHS: usize = 16;
 /// A Stop advances the human's admission epoch, which retires every binding
 /// taken before it. Once that Stop no longer fences the entry and the same
 /// session, native thread and entry binding still own it, the producer follows
@@ -337,11 +392,30 @@ fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
     {
         return Ok(false);
     }
+    let previous = p.rearmed_after_stop.take();
     p.rearmed_after_stop = Some(json!({
         "from_epoch": p.epoch,
         "to_epoch": current,
         "at_unix_ms": Utc::now().timestamp_millis(),
     }));
+    // The purposes this parent already selected were admitted in the epoch it
+    // leaves (or one it was carried across before). Carry those exact epochs;
+    // the oldest beyond the bound fall away and their purposes stay retired.
+    // A re-arm recorded before this list existed contributes its from_epoch.
+    if let Some(last) = previous.as_ref()
+        && last["to_epoch"].as_str() == Some(p.epoch.as_str())
+        && let Some(from) = last["from_epoch"].as_str()
+        && !p.carried_epochs.iter().any(|e| e == from)
+    {
+        p.carried_epochs.push(from.to_owned());
+    }
+    if !p.carried_epochs.contains(&p.epoch) {
+        p.carried_epochs.push(p.epoch.clone());
+    }
+    if p.carried_epochs.len() > MAX_CARRIED_EPOCHS {
+        let excess = p.carried_epochs.len() - MAX_CARRIED_EPOCHS;
+        p.carried_epochs.drain(..excess);
+    }
     p.epoch = current;
     save(conn, p)?;
     Ok(true)
@@ -566,6 +640,8 @@ pub(in crate::store) fn configure_on(
             next_activation: 0,
             stopped_reason: None,
             rearmed_after_stop: None,
+            carried_epochs: Vec::new(),
+            inactive: None,
             inbox_state: None,
             last_check: None,
             previous_messaging_check: None,
@@ -648,7 +724,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -1214,8 +1290,40 @@ impl Store {
             // The adopted epoch is durable before any later check or admission.
             return Ok(None);
         }
-        if control.paused || !bound(&tx, &p)? || purpose_on(&tx, &p).is_err() {
+        if control.paused {
             return Ok(None);
+        }
+        let inactive = if !bound(&tx, &p)? {
+            Some(json!({"reason": "binding_retired", "error": null}))
+        } else if let Err(error) = purpose_on(&tx, &p) {
+            Some(json!({"reason": "purpose_retired", "error": error.to_string()}))
+        } else {
+            None
+        };
+        if let Some(mut inactive) = inactive {
+            // Never skip checks silently: record and log each new reason once.
+            let same = p.inactive.as_ref().is_some_and(|v| {
+                v["reason"] == inactive["reason"] && v["error"] == inactive["error"]
+            });
+            if !same {
+                tracing::warn!(
+                    human,
+                    session,
+                    reason = inactive["reason"].as_str().unwrap_or_default(),
+                    error = inactive["error"].as_str().unwrap_or_default(),
+                    "Heartbeat checks are skipped until the producer is active again"
+                );
+                inactive["since_unix_ms"] = json!(Utc::now().timestamp_millis());
+                p.inactive = Some(inactive);
+                save(&tx, &p)?;
+                tx.commit()?;
+            }
+            return Ok(None);
+        }
+        // Cleared with the next persisted check; status shows it only while
+        // the producer is actually retired.
+        if p.inactive.take().is_some() {
+            save(&tx, &p)?;
         }
         settle_terminal_attention_on(&tx, &mut p)?;
         compact_resolved_on(&tx, &mut p)?;

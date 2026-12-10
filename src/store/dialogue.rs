@@ -9,11 +9,12 @@ pub(super) fn entry_inputs_on(
     native: &str,
     selected: Option<i64>,
 ) -> Result<Vec<crate::telegram::Update>> {
-    entry_inputs_query(conn, key, human, native, selected, false, None)
+    entry_inputs_query(conn, key, human, native, selected, false, None, &[])
 }
 
 // Only relay chronology can name the exact local writer still preparing its
 // first native input. Original-selection callers always require a native binding.
+#[allow(clippy::too_many_arguments)]
 fn entry_inputs_query(
     conn: &Connection,
     key: SessionKey,
@@ -22,11 +23,12 @@ fn entry_inputs_query(
     selected: Option<i64>,
     committed: bool,
     preparing_local: Option<i64>,
+    carried: &[String],
 ) -> Result<Vec<crate::telegram::Update>> {
     let mut query=conn.prepare("SELECT i.payload_json FROM incoming_updates i JOIN turns t ON t.id=i.turn_id JOIN sessions s ON s.id=t.session_id JOIN users u ON u.tg_user_id=s.creator_user_id JOIN bot_state captured ON captured.key='stop_input_epoch:'||i.update_id LEFT JOIN bot_state current ON current.key='stop_admission_epoch:'||s.creator_user_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1 AND t.from_user_id=?3 AND s.codex_thread_id=?4 AND (t.native_thread_id=?4 OR (t.id=?7 AND t.native_thread_id IS NULL AND t.status='running')) AND (i.status IN ('started','settled','steering') OR (i.status='undetermined' AND EXISTS(
         SELECT 1 FROM native_input_receipts n WHERE n.update_id=i.update_id
         AND n.native_thread=?4 AND n.native_turn!=''))
-        OR (?6=1 AND i.status='undetermined' AND EXISTS(SELECT 1 FROM interaction_creations c WHERE c.human_id=?3 AND c.entry_chat=?1 AND c.entry_topic=?2 AND c.input_update=i.update_id))) AND json_extract(i.payload_json,'$.message.from.id')=?3 AND json_extract(i.payload_json,'$.message.chat.id')=?1 AND json_extract(i.payload_json,'$.message.message_thread_id')=?2 AND (json_type(i.payload_json,'$.message.text')='text' OR EXISTS(SELECT 1 FROM interaction_voice_inputs v WHERE v.update_id=i.update_id AND v.human_id=?3 AND v.phase='committed')) AND captured.value=COALESCE(current.value,'initial') AND (?5 IS NULL OR i.update_id=?5) ORDER BY i.update_id DESC LIMIT 12")?;
+        OR (?6=1 AND i.status='undetermined' AND EXISTS(SELECT 1 FROM interaction_creations c WHERE c.human_id=?3 AND c.entry_chat=?1 AND c.entry_topic=?2 AND c.input_update=i.update_id))) AND json_extract(i.payload_json,'$.message.from.id')=?3 AND json_extract(i.payload_json,'$.message.chat.id')=?1 AND json_extract(i.payload_json,'$.message.message_thread_id')=?2 AND (json_type(i.payload_json,'$.message.text')='text' OR EXISTS(SELECT 1 FROM interaction_voice_inputs v WHERE v.update_id=i.update_id AND v.human_id=?3 AND v.phase='committed')) AND (captured.value=COALESCE(current.value,'initial') OR captured.value IN (SELECT value FROM json_each(?8))) AND (?5 IS NULL OR i.update_id=?5) ORDER BY i.update_id DESC LIMIT 12")?;
     let rows = query.query_map(
         params![
             key.chat_id,
@@ -35,7 +37,8 @@ fn entry_inputs_query(
             native,
             selected,
             committed,
-            preparing_local
+            preparing_local,
+            serde_json::to_string(carried)?
         ],
         |r| r.get::<_, String>(0),
     )?;
@@ -89,16 +92,43 @@ pub(super) fn original_owned_on(
     channel: &str,
     committed: bool,
 ) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
+    original_owned_carried_on(conn, key, human, native, reference, channel, committed, &[])
+}
+
+/// As `original_owned_on`, also accepting an original admitted in one of the
+/// exact `carried` admission epochs. Only a selection that already pinned
+/// this original and was carried across a released Stop by its own guarded
+/// re-arm may pass them; every other caller passes none. Binding, native
+/// thread, fence and writer hold are still checked against the current entry.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn original_owned_carried_on(
+    conn: &Connection,
+    key: SessionKey,
+    human: i64,
+    native: &str,
+    reference: &InputReference,
+    channel: &str,
+    committed: bool,
+    carried: &[String],
+) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
     reference.validate()?;
     match reference {
         InputReference::Telegram(update) => {
             if channel == "telegram:0" {
                 bail!("Original Telegram provenance unavailable without a retained bot identity");
             }
-            let original =
-                entry_inputs_query(conn, key, human, native, Some(*update), committed, None)?
-                    .pop()
-                    .context("Original Telegram input unavailable")?;
+            let original = entry_inputs_query(
+                conn,
+                key,
+                human,
+                native,
+                Some(*update),
+                committed,
+                None,
+                carried,
+            )?
+            .pop()
+            .context("Original Telegram input unavailable")?;
             let (text, transcription) = super::voice::content_on(conn, &original, human)?;
             let message = original.message.context("Original message missing")?;
             let origin = ReturnRoute {
@@ -125,7 +155,7 @@ pub(super) fn original_owned_on(
         }
         InputReference::Conversation(id) => {
             let input = super::conversation_inputs::read_on(conn, id, human)?;
-            super::conversation_inputs::eligible_on(conn, &input)?;
+            super::conversation_inputs::eligible_carried_on(conn, &input, carried)?;
             // A portable (Claude) original runs in its own native session; its
             // entry binding identity is still the retained input.native.
             let linked:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3
@@ -582,8 +612,16 @@ impl Store {
             return Ok(vec![]);
         };
         let mut later = vec![];
-        for update in entry_inputs_query(&conn, key, human, &native, None, false, preparing_local)?
-        {
+        for update in entry_inputs_query(
+            &conn,
+            key,
+            human,
+            &native,
+            None,
+            false,
+            preparing_local,
+            &[],
+        )? {
             let order: Option<i64> = conn.query_row(
                 "SELECT id FROM original_ingress_order WHERE channel='telegram' AND event_id=?1",
                 [update.update_id.to_string()], |r|r.get(0),

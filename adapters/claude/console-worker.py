@@ -36,6 +36,7 @@ def _load_sibling(name, filename=None):
 
 cmw = _load_sibling("code_mode_worker", "code-mode-worker.py")
 account_pool = _load_sibling("claude_account_pool", "account-pool.py")
+forwarder = _load_sibling("console_forwarder", "console-forwarder.py")
 
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
@@ -1271,6 +1272,59 @@ def trust_workspace(config, workspace):
 
 
 HUMAN_WAITING_ROOT = Path.home() / ".local/state/dm-human-waiting"
+# The running turn's human steers that still owe a visible answer
+# (human-waiting-hook.py refuses main-thread tools until it is written).
+STEERS_OWED = "steers-owed.json"
+STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
+# A worker that died without its finally leaves no lasting refusal.
+STEERS_OWED_TTL_SECONDS = 3600
+
+
+def owe_steer_reply(state, turn, sid, live, now=None):
+    """Record that the human steer `sid`, pasted into the running turn `turn`,
+    owes a visible answer. `live`: the steer asked for a marked reply. A
+    record that cannot be written leaves the turn as it was (never raises)."""
+    try:
+        _owe_steer_reply(state, turn, sid, live, now)
+    except OSError:
+        pass
+
+
+def _owe_steer_reply(state, turn, sid, live, now=None):
+    now = time.time() if now is None else now
+    path = Path(state) / STEERS_OWED
+    try:
+        owed = json.loads(path.read_text())
+    except (OSError, ValueError):
+        owed = None
+    if not (isinstance(owed, dict) and owed.get("turn") == turn and isinstance(owed.get("steers"), list)):
+        owed = {"schema": STEERS_OWED_SCHEMA, "turn": turn, "steers": []}
+    owed["steers"] = [item for item in owed["steers"] if isinstance(item, dict) and item.get("id") != sid]
+    owed["steers"].append({"id": sid, "live": bool(live), "since": int(now)})
+    owed["validUntil"] = int(now + STEERS_OWED_TTL_SECONDS)
+    private_replace(path, json.dumps(owed))
+
+
+def release_steer_replies(state, answered):
+    """Drop answered steers from the owed record; remove it once none is left."""
+    path = Path(state) / STEERS_OWED
+    try:
+        owed = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(owed, dict) or not isinstance(owed.get("steers"), list):
+        path.unlink(missing_ok=True)
+        return
+    left = [item for item in owed["steers"] if isinstance(item, dict) and item.get("id") not in answered]
+    if len(left) == len(owed["steers"]):
+        return
+    try:
+        if left:
+            private_replace(path, json.dumps({**owed, "steers": left}))
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def human_waiting_marker(state, directory=None):
@@ -1281,11 +1335,14 @@ def human_waiting_marker(state, directory=None):
 
 def human_waiting_pre_hook(state, directory=None):
     """The guard's PreToolUse hook. Its command starts with a shell test of the
-    marker, so a turn with nobody waiting runs no interpreter at all."""
+    marker and of the turn's owed replies, so a turn with nobody waiting and no
+    unanswered human steer runs no interpreter at all."""
     script = str(adapter_link(state) / "human-waiting-hook.py")
     marker = str(human_waiting_marker(state, directory))
+    owed = str(Path(state) / STEERS_OWED)
     run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, "pre", marker, str(state)))
-    command = "/bin/sh -c " + shlex.quote(f"[ -e {shlex.quote(marker)} ] || exit 0; exec {run}")
+    command = "/bin/sh -c " + shlex.quote(
+        f"[ -e {shlex.quote(marker)} ] || [ -e {shlex.quote(owed)} ] || exit 0; exec {run}")
     return [{"hooks": [{"type": "command", "command": command}]}]
 
 
@@ -1839,8 +1896,13 @@ def steer_reply_instructions(sid, goal):
         "After the answer, place this exact line before any progress or coverage report:\n"
         f"[Gateway end reply {sid}]\n"
         "Use these markers only for the answer to this message. A check-in needs "
-        "an answer in assistant text rather than in a tool call or private reasoning. "
-        f"After the reply, {resume} unless the human asked you to stop or change it."
+        "an answer in assistant text rather than in a tool call or private reasoning; "
+        "until the closed reply is visible, your tool calls are refused. "
+        f"After the reply, {resume} unless the human asked you to stop or change it.\n"
+        "Later, to tell the human about progress while you keep working, write a short "
+        "update between a line [Gateway update] and a line [Gateway end update] in the "
+        "message that calls your next tool; each such block is sent as its own message. "
+        "Other text written beside tool calls is not shown to the human."
     )
 
 
@@ -1928,6 +1990,26 @@ def steer_author_kind(message):
     return "session_context"
 
 
+def prepare_steer(state, turn, message, live, goal):
+    """(author kind, packet) for a steer frame pasted into the running turn.
+
+    A human steer gets the reply instructions (with live replies) and is
+    recorded as owing a visible answer: human-waiting-hook.py refuses the main
+    thread's tools until the transcript shows it (never at Stop). Session
+    requests get their own markers; session context gets none. Neither owes."""
+    sid = message["id"]
+    kind = steer_author_kind(message)
+    packet = f"[Gateway original {sid}]\n{message['text']}"
+    if kind == "session_request":
+        if live:
+            packet += session_request_reply_instructions(sid, goal)
+    elif kind == "human":
+        if live:
+            packet += steer_reply_instructions(sid, goal)
+        owe_steer_reply(state, turn, sid, live)
+    return kind, packet
+
+
 def split_marked_reply(text, steers):
     """(sid, reply, rest) when `text` opens with a closed marked reply to one of
     `steers`; `rest` is the text after the end marker, or "" when only a
@@ -1993,6 +2075,32 @@ def publish_marked_reply(coordinates, reply, accepted, session, published):
     """The text after a marked reply, or None when nothing follows the marked block."""
     matched, rest = consume_marked_replies(coordinates, reply, accepted, session, session, published)
     return rest if matched and rest and split_marked_replies(reply[1], accepted)[1] else None
+
+
+def marked_turn_text(coordinates, row, body, live, accepted, session, no_reply, published):
+    """(text, is_turn_text) for one main-thread assistant row of a turn.
+
+    Explicit progress updates ([Gateway update] blocks) in a message that calls
+    a tool belong to the forwarder, which posts each once; they are never the
+    turn's text. A closed marked reply to a human steer in such a message is
+    published at once (steer_reply), not at the next tool result or the turn's
+    end, and is not the turn's text either; one in a finished reply (end_turn)
+    stays the turn's answer as before. Session-only blocks never become text
+    for the human."""
+    calls_tool = (row.get("message") or {}).get("stop_reason") == "tool_use"
+    if calls_tool:
+        body = forwarder.update_blocks(body)[1]
+    if not body:
+        return "", False
+    if live and body.startswith("[Gateway reply "):
+        matched, resolved = consume_marked_replies(
+            coordinates, (row.get("uuid"), body), accepted, session, no_reply, published,
+            publish_single_human=calls_tool)
+        if matched:
+            return (resolved, True) if resolved else ("", False)
+        human_accepted = accepted - session
+        body = next((reply for sid in human_accepted if (reply := goal_reply_body(body, sid))), body)
+    return body, True
 
 
 def record_interim_reply(state, reply, published_steers=(), rest=None, publish=None):
@@ -2976,6 +3084,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     submitted_steers = []
     accepted_steers = set()
     published_steers = set()
+    released_steers = set()
     # Session-authored inputs steered into the turn: never published as the
     # human's answer. Cross-topic session_requests may still use live
     # steer_reply (routed internally to the caller); session_context inputs
@@ -3251,6 +3360,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
+    (console.state / STEERS_OWED).unlink(missing_ok=True)
     human_marker = console.state / "turn-human"
     # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
     human_turn = start.get("humanOriginal") is True
@@ -3344,17 +3454,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             stop_requested = True
                             cmw.send(coordinates, "steer_stop", id=sid, reason=reason)
                             continue
-                        author_kind = steer_author_kind(message)
-                        steer_packet = f"[Gateway original {sid}]\n{message['text']}"
+                        author_kind, steer_packet = prepare_steer(
+                            console.state, start["inputId"], message, live_replies, goal_condition is not None)
+                        if author_kind != "human":
+                            session_steers.add(sid)
                         if author_kind == "session_context":
-                            session_steers.add(sid)
                             no_reply_steers.add(sid)
-                        elif author_kind == "session_request":
-                            session_steers.add(sid)
-                            if live_replies:
-                                steer_packet += session_request_reply_instructions(sid, goal_condition is not None)
-                        elif live_replies:
-                            steer_packet += steer_reply_instructions(sid, goal_condition is not None)
                         pending_steers[steer_packet] = sid
                         # A failed paste may still have crossed the PTY boundary.
                         submitted_steers.append(sid)
@@ -3453,25 +3558,13 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         throttled = None
                         work_observed |= bool(row.get("requestId") or (row.get("message") or {}).get("content"))
                     if body:
-                        update_last_text = True
-                        if live_replies and body.startswith("[Gateway reply "):
-                            # Marked reply block(s) answer their own steers; any
-                            # trailing text is this turn's text for the human.
-                            # Session-only blocks never become the human's answer.
-                            matched, resolved = consume_marked_replies(
-                                coordinates, (row.get("uuid"), body), accepted_steers,
-                                session_steers, no_reply_steers, published_steers)
-                            if matched:
-                                if resolved:
-                                    body = resolved
-                                else:
-                                    update_last_text = False
-                            else:
-                                human_accepted = accepted_steers - session_steers
-                                body = next((reply for sid in human_accepted
-                                             if (reply := goal_reply_body(body, sid))), body)
+                        # Marked reply block(s) answer their own steers; any
+                        # trailing text is this turn's text for the human.
+                        text, update_last_text = marked_turn_text(
+                            coordinates, row, body, live_replies, accepted_steers,
+                            session_steers, no_reply_steers, published_steers)
                         if update_last_text:
-                            last_text = body
+                            last_text = text
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):
@@ -3528,6 +3621,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
                     if found and found.group(1).strip():
                         last_text = found.group(1).strip()
+            if published_steers - released_steers:
+                # A published answer no longer holds the turn's tools.
+                release_steer_replies(console.state, published_steers)
+                released_steers = set(published_steers)
             if decider is not None and not (stop_requested or interrupted):
                 decider.tick()
             if goal_condition and not goal_verified and time.monotonic() - pasted_at > 8 and idle_now(console):
@@ -3639,6 +3736,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         except FileNotFoundError:
             pass
         (console.state / "turn-human").unlink(missing_ok=True)
+        # Owed answers belong to this turn only.
+        (console.state / STEERS_OWED).unlink(missing_ok=True)
         if listener:
             listener.close()
             try:

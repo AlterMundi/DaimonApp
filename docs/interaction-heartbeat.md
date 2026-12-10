@@ -146,6 +146,27 @@ the last adoption as `producer.rearmed_after_stop` (previous and adopted epoch,
 time). Re-arming keeps global and lane pauses and never resubmits earlier work.
 Neither configuration nor an empty check spends inference attempts.
 
+The purposes this parent had already selected follow the re-arm: the producer's
+operating purpose, the finite review's purpose and each periodic task's purpose.
+Their human originals were admitted in the epoch the producer left, so the re-arm
+records that exact epoch in `producer.carried_epochs` (count shown in status,
+bounded to the latest 16). Revalidating an already selected purpose accepts an
+original from a carried epoch only while the producer is armed in the current
+epoch; the original must still be the same retained, unchanged input of the same
+session, native thread and binding, with no Stop fence or writer hold, and its
+revision must equal the pinned one. A newer or unrelated original never replaces
+a purpose, and a new selection (configure, review, task select or replace) still
+requires an original from the current epoch. A Stop not yet released, a newer
+Stop not yet re-armed, or a changed session or native thread keeps every purpose
+`purpose_retired`. A parent re-armed before this record existed carries the
+`from_epoch` of its last `rearmed_after_stop`.
+
+A check that returns without observing because the binding or a purpose is
+retired is never silent: it logs a warning once per new reason and status keeps
+`producer.inactive` (reason, error, since) while that state lasts. Status also
+shows `producer.purpose_error`, `finite_review.purpose_error` and each periodic
+task's `purpose_error` whenever the purpose cannot be accepted.
+
 The owner status also retains `producer.matrix_inbox_recovery`, the most recent
 failed Matrix inbox check and the first subsequent successful authenticated read.
 It survives later successful checks, other lanes, and restarts of the same
