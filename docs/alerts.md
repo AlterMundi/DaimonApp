@@ -154,6 +154,9 @@ A body whose human chose no Telegram bot can still run this read-only
 receiver: with `deliver = false` and no bot in the receiving configuration it
 has no sender, so it carries only the daimon report and the Sessions view.
 Delivery and `menu_attention` refuse to start there instead of guessing a bot.
+A web-only application (`application_id`, Telegram disabled) accepts exactly
+this receiver with `alerts.enabled = true`; it still refuses `deliver`,
+`menu_attention` or a bot in the receiving configuration.
 
 ## Delivery and uncertainty
 

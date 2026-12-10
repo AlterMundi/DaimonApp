@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fastapi.testclient import TestClient
 from dashboard.speech import speech_part, speech_request
 from dashboard.app import create_app
-from dashboard.companion import Grants, authority
+from dashboard.companion import Grants, application_identity, authority
 from dashboard.provider import Provider, ProviderUnavailable, receiving_authority
 from dashboard.private_state import read_json, write_json
 from presentation_io import Receiver
@@ -127,8 +127,11 @@ class Companion(unittest.TestCase):
         candidates=[]
         for key,value in [('bot_id',123),('bot_username','not_a_real_bot'),('miniapp_short_name','App')]:
             item=copy.deepcopy(self.config);item[key]=value;candidates.append(item)
-        for name in ['alerts','traffic']:
-            item=copy.deepcopy(self.config);item[name]={'enabled':True};candidates.append(item)
+        item=copy.deepcopy(self.config);item['traffic']={'enabled':True};candidates.append(item)
+        # Alerts that would deliver or set a menu need a bot a web-only application has not.
+        for alerts in ({'enabled':True,'deliver':True},{'enabled':True,'menu_attention':True},
+                       {'enabled':True,'deliver':'no'}):
+            item=copy.deepcopy(self.config);item['alerts']=alerts;candidates.append(item)
         for config in candidates:
             with self.assertRaises(ValueError):create_app(config,self.provider)
         self.provider.receiver={'telegram':{'enabled':True}}
@@ -136,6 +139,19 @@ class Companion(unittest.TestCase):
         self.provider.receiver={'telegram':{'enabled':False}}
         del self.config['shared_auth']['human_ref']
         with self.assertRaises(ValueError):self.client_for()
+
+    def test_web_only_application_accepts_the_read_only_alerts_receiver(self):
+        # A body whose human chose no Telegram bot still carries the daimon
+        # report through a read-only Alerts receiver.
+        self.web_only()
+        expected={'application_id':self.config['application_id'],'human_ref':'human:telegram:100'}
+        for alerts in ({'enabled':True},{'enabled':True,'deliver':False,'menu_attention':False}):
+            config=copy.deepcopy(self.config);config['alerts']=alerts
+            self.assertEqual(application_identity(config,self.provider),expected)
+        # A bot in the receiving configuration is still refused, read-only or not.
+        config=copy.deepcopy(self.config);config['alerts']={'enabled':True,'deliver':False}
+        self.provider.receiver={'telegram':{'enabled':False,'bot_token_file':'/fixture/token'}}
+        with self.assertRaises(ValueError):application_identity(config,self.provider)
 
     def test_web_only_scope_change_invalidates_device_and_csrf_without_changing_legacy_scope(self):
         legacy=authority(self.config,self.provider)
