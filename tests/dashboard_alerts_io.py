@@ -69,7 +69,7 @@ class Receiving(unittest.TestCase):
         self.token.write_text(value)
         self.token.chmod(0o600)
         actor = dict(actor_id='fixture-receiver', token_sha256=hashlib.sha256(value.encode()).hexdigest(),
-            producers=['fixture'], scopes=['human', 'other'], adapters=['telegram'],
+            producers=['fixture'], scopes=['human', 'other', 'daimon'], adapters=['telegram'],
             grants=['publish', 'read', 'status', 'acknowledge', 'deliver', *getattr(self, 'extra_grants', [])])
         config = dict(database=str(self.root / 'core.sqlite'), listen=f'127.0.0.1:{port}',
             freshness_seconds=60, max_incidents=1000, retention_seconds=600, actors=[actor],
@@ -732,6 +732,39 @@ class Receiving(unittest.TestCase):
         self.receiver.tick()
         self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
         self.assertEqual(json.loads(self.receiver.daimon_report_path.read_text())['incidents'], [])
+
+    def test_daimon_scope_incident_reaches_only_the_daimon_report(self):
+        # The 'daimon' scope has no route: the service creates no delivery for it.
+        self.config['alerts']['daimon_scopes'] = ['daimon']
+        self.receiver = self.make_receiver()
+        # A human-action code at critical severity: the daimon-only scope still decides.
+        self.publish(self.attention_incident('loop-1', receiving_scope='daimon', problem_code='payment_required'))
+        self.receiver.tick()
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
+        self.assertEqual(self.deliveries_of('loop-1'), [])
+        view = self.receiver.snapshot()
+        self.assertNotIn('loop-1', [r['projection']['incident_id'] for r in view['incidents']])
+        report = json.loads(self.receiver.daimon_report_path.read_text())
+        [item] = report['incidents']
+        self.assertEqual((item['incident_id'], item['receiving_scope'], item['human_notified']),
+                         ('loop-1', 'daimon', False))
+        self.publish(self.attention_incident('loop-1', revision=2, receiving_scope='daimon',
+                                             processing_state='resolved', work_preserved=False))
+        self.receiver.tick()
+        # Resolved: it leaves the report and was never shown or sent to the human.
+        self.assertEqual(json.loads(self.receiver.daimon_report_path.read_text())['incidents'], [])
+        view = self.receiver.snapshot()
+        self.assertNotIn('loop-1', [r['projection']['incident_id']
+                                    for r in view['incidents'] + view['resolved_incidents']])
+        self.assertEqual([p['incident_id'] for p in self.sender.calls], ['credit-1'])
+        with self.assertRaises(AlertsUnavailable):
+            self.receiver.acknowledge('fixture', 'loop-1', 'a' * 32)
+
+    def test_daimon_scopes_are_bounded_and_exclude_the_receiving_scope(self):
+        for scopes in ('daimon', ['human'], ['daimon', 'daimon'], ['bad scope']):
+            self.config['alerts']['daimon_scopes'] = scopes
+            with self.assertRaises((ValueError, AlertsUnavailable)):
+                self.make_receiver()
 
     def test_bot_rotation_denies_cached_browser_view(self):
         bot_token = self.root / 'bot-token'
