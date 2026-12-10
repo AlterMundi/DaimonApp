@@ -137,6 +137,19 @@ reach the daimon's general conversation through the existing finite producer; no
 new scheduler, wakeup or autonomous reply is introduced here. A report write
 failure is labelled `daimon_report_state = unavailable` and never blocks delivery.
 
+A producer whose incidents are only the daimon's publishes into a separate
+daimon-only scope with no route in the service, so the service creates no
+delivery for it. List that scope in `alerts.daimon_scopes` (at most sixteen,
+never the receiving scope) and grant the receiver's credential `read` on it.
+Its open incidents then enter the same report whatever their code or severity,
+with their `receiving_scope` and `human_notified: false`. They never enter the
+Sessions view, menu attention, Questbook or a Telegram notice and cannot be
+acknowledged from Sessions. A resolved one simply leaves the report, so a repair
+leaves nothing for the human to see. This also works with `deliver = false`, so
+a read-only receiver can carry the daimon's report beside another one that
+delivers to the human. Adding a daimon scope does not change the delivery
+journal binding.
+
 ## Delivery and uncertainty
 
 The owner-only `state_dir/alerts/delivery.sqlite3` journal binds credentials,

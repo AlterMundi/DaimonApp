@@ -134,6 +134,16 @@ still apply. Successful authenticated inbox pages and source-check observations
 are retained under the existing caps; unavailable execution resources prevent
 offer-cursor advancement and native-return reservation. Later authorized
 execution sees the same original sources, without replaying them as new messages.
+
+A Stop advances the human's admission epoch and retires the producer's binding
+while it fences the entry. Once that Stop is released or resumed, the next check
+adopts the current epoch when the same session, native thread and entry binding
+still own the entry, no maintenance writer holds it, no execution is owned or
+stopping and no return is reserved, submitting, uncertain, or accepted without a
+recorded review. Otherwise
+the producer stays `binding_retired` until an owner reconfigures it. Status shows
+the last adoption as `producer.rearmed_after_stop` (previous and adopted epoch,
+time). Re-arming keeps global and lane pauses and never resubmits earlier work.
 Neither configuration nor an empty check spends inference attempts.
 
 The owner status also retains `producer.matrix_inbox_recovery`, the most recent

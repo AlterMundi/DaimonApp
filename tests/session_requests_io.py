@@ -500,7 +500,18 @@ def general_continues_handoff(binary):
         j.wait(lambda: len(j.instructions(1)) == 2 and j.instructions(1)[1][1] == 'accepted')
         j.answer(1, 'General relays the verified owner result.',
                  thread=j.row('SELECT codex_thread_id FROM sessions WHERE thread_id=1')[0][0])
-        j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
+        # The general's deferred turn already returned one private advance to
+        # Alpha (a native final that declared no completion), so Alpha's journal
+        # holds original, advance and then the final return. Wait for the exact
+        # return of Alpha's request: a count of two only held until the final
+        # return was admitted, and a slower poll under load never saw it.
+        def returned_to_alpha():
+            rows = j.row("SELECT json_extract(doc,'$.return_instruction') FROM interaction_session_requests "
+                         "WHERE caller_topic=7 AND phase='returned'")
+            return bool(rows and rows[0][0]) and j.row(
+                'SELECT phase FROM interaction_instructions WHERE id=?', (rows[0][0],)) == [('accepted',)]
+        j.wait(returned_to_alpha)
+        assert len(j.instructions(7)) == 3, j.instructions(7)
         j.answer(7, 'Char task completed with both handoffs.')
         j.wait(lambda: j.has('Char task completed with both handoffs.', 1))
         assert len(j.row("SELECT id FROM interaction_session_requests WHERE phase='returned'")) == 2

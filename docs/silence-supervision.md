@@ -79,6 +79,35 @@ While a circuit is open:
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
 
+## Telling the daimon
+
+The topic notice above is for the human. The daimon itself is told in its own
+general (integrating) conversation (`src/app/topic_failure_alerts.rs`), so a
+topic that cannot work no longer waits for the human to notice. An episode
+opens when the newest settled turns of a topic all failed, recently and within
+the same hour: two of them when the console could not take the turn (it
+failed or exited at start, or a permission, login, usage-limit or other dialog
+held it), three for any other cause. The daimon gets one attributed Gateway
+delivery for the episode, `topic_failure_alert`, with the topic's title and
+session, the number of failed turns, their times, the failure reason, the
+console's start-failure class and the last console screen or blocking dialog
+of that episode. The screen is reduced to its last lines without escape
+sequences, identifiers, addresses, private paths or anything that looks like
+a secret. Later failures of the same episode tell nothing new. When a turn in
+that topic completes, one short resolution follows; an episode that ended
+before the daimon was told stays quiet.
+
+The delivery uses the general delivery journal of a Claude-served general (the
+journal its heartbeat returns use), queued behind the general's running turn,
+with the general's host access so the daimon can repair its own console. It
+does not wait for the heartbeat producer. A known-unsent delivery is queued
+again at most three times; one that may have reached the native session is
+never resent. It is not sent to the human, starts no work in the failing topic
+and replays none of its originals. The general conversation is never told
+about its own console, and a Codex-served general is not told yet; the Alerts
+incident of the turn-failure guard and its daimon report remain the record
+there.
+
 ## Messages during a running turn
 
 A turn can run for hours: an encargo another topic sent, a return, a goal

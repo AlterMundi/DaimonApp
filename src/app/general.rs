@@ -70,7 +70,9 @@ pub(super) fn goal_round(shared: &AppShared, turn: &QueuedTurn) -> bool {
             .general_delivery(id)
             .ok()
             .flatten()
-            .is_some_and(|record| goal_set(&record.body));
+            .is_some_and(|record| {
+                record.kind == crate::store::GOAL_KIND && goal_set(&record.body)
+            });
     }
     turn.conversation_input.as_deref().is_some_and(|id| {
         shared
@@ -81,9 +83,16 @@ pub(super) fn goal_round(shared: &AppShared, turn: &QueuedTurn) -> bool {
 }
 
 /// An integrator duty queued for the general: a reserved return (heartbeat,
-/// workflow, routed, Live), a Tribu original or a quota continuation.
+/// workflow, routed, Live), a Tribu original, a quota continuation or a
+/// Gateway topic alert.
 pub(super) fn duty(turn: &QueuedTurn) -> bool {
-    turn.workflow_return.is_some() || turn.general_tribu.is_some() || turn.general_quota.is_some()
+    turn.workflow_return.is_some()
+        || turn.general_tribu.is_some()
+        || turn.general_quota.is_some()
+        || turn
+            .general_goal
+            .as_deref()
+            .is_some_and(super::topic_failure_alerts::delivery)
 }
 
 /// Whether the Claude-served general is running a goal round now.
@@ -688,6 +697,55 @@ pub(super) async fn deliver_quota(
         epoch,
     )
     .await
+}
+
+/// A Gateway alert for the daimon (topic_failure_alerts): one attributed
+/// delivery of the general's native session per (kind, source), queued behind
+/// its running turn. A known-unsent delivery is queued again at most three
+/// times; one that may have reached the native session is never resent.
+/// Returns true once the delivery is settled and needs no further attempt.
+pub(super) async fn deliver_alert(
+    app: &App,
+    human: i64,
+    entry: SessionKey,
+    kind: &str,
+    source: &str,
+    body: &str,
+) -> Result<bool> {
+    let store = &app.shared.store;
+    let (record, _) = store.general_delivery_capture(
+        human,
+        entry,
+        kind,
+        source,
+        1,
+        crate::execution::Harness::Claude,
+        body,
+    )?;
+    if store.general_delivery_requeue_allowed(&record.id)? {
+        let epoch = store.stop_admission_epoch(entry)?;
+        enqueue(
+            app,
+            &record,
+            entry,
+            human,
+            None,
+            None,
+            None,
+            Some(record.id.clone()),
+            epoch,
+        )
+        .await?;
+        return Ok(false);
+    }
+    let phase = store
+        .general_delivery(&record.id)?
+        .map(|record| record.phase)
+        .unwrap_or_default();
+    Ok(!matches!(
+        phase.as_str(),
+        "queued" | "sending" | "steering" | "accepted"
+    ))
 }
 
 /// Owner control: settle an uncertain delivery with the evidence observed.
