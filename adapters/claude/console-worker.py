@@ -433,7 +433,22 @@ class Console:
             "ActiveState=active", f"MainPID={pid}",
         }.issubset(unit.stdout.splitlines())
 
+    def ensure_socket_directory(self):
+        """tmux -S never creates the socket's parent, so a body where no tmux
+        had ever run as this user could not start its first console
+        (2026-12-10). Create it private, as tmux itself would, and refuse one
+        that is not this user's private directory."""
+        parent = self.socket.parent
+        try:
+            parent.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Console socket directory is not private to this worker")
+
     def clear_stale_socket(self):
+        self.ensure_socket_directory()
         try:
             original = self.socket.lstat()
         except FileNotFoundError:
