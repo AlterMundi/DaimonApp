@@ -2569,6 +2569,51 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
             self.assertLessEqual(len(lines), 2 * self.module.INTERIM_REPLIES_KEPT)
             self.assertNotIn(first, self.module.interim_replies(state))
 
+    def test_session_authored_steers_get_no_reply_markers(self):
+        # Refactor, 2026-12-10: the session's own goal result was steered back
+        # with reply markers, and its marked answer reached the human as the
+        # reply to his message.
+        self.assertTrue(self.module.session_authored_steer(
+            "[Interaction controller]\nSession-authored context for the selected owned conversation."))
+        self.assertFalse(self.module.session_authored_steer("From: Telegram\nWhy this duplicate ?"))
+        self.assertFalse(self.module.session_authored_steer(None))
+
+    def test_text_after_a_marked_reply_is_kept_for_the_human(self):
+        # Refactor, 2026-12-10 (turn 13609): the turn wrote a marked reply and
+        # then four paragraphs; only the marked line was published.
+        human, session = str(uuid4()), str(uuid4())
+        text = (f"[Gateway reply {human}]\nShort answer.\n[Gateway end reply {human}]\n\n"
+                "The explanation.\n\n<daimon-result>{}</daimon-result>")
+        self.assertEqual(self.module.split_marked_reply(text, {human, session}),
+                         (human, "Short answer.", "The explanation.\n\n<daimon-result>{}</daimon-result>"))
+        only = f"[Gateway reply {human}]\nShort answer.\n[Gateway end reply {human}]\n<daimon-result>{{}}</daimon-result>"
+        self.assertEqual(self.module.split_marked_reply(only, {human})[2], "")
+        self.assertIsNone(self.module.split_marked_reply(f"[Gateway reply {human}]\nUnclosed", {human}))
+        self.assertIsNone(self.module.split_marked_reply(text, {session}))
+        row = str(uuid4())
+        with patch.object(self.module.cmw, "send") as send:
+            published = set()
+            rest = self.module.publish_marked_reply({}, (row, text), {human}, set(), published)
+            self.assertTrue(rest.startswith("The explanation."))
+            send.assert_called_once_with({}, "steer_reply", id=human, replyId=row, text="Short answer.")
+            self.assertEqual(published, {human})
+            # Seen again (superseded later): the block is not published twice.
+            self.module.publish_marked_reply({}, (row, text), {human}, set(), published)
+            send.assert_called_once()
+            # A block addressed to a session-authored input is not the human's answer.
+            marked = text.replace(human, session)
+            self.assertTrue(self.module.publish_marked_reply({}, (row, marked), {session}, {session},
+                                                             set()).startswith("The explanation."))
+            send.assert_called_once()
+            # Nothing after the block: the existing path keeps the block as the answer.
+            self.assertIsNone(self.module.publish_marked_reply({}, (row, only), {human}, set(), set()))
+            send.assert_called_once()
+        with TemporaryDirectory() as root:
+            state = Path(root)
+            self.module.record_interim_reply(state, (row, text), {human}, rest)
+            item = json.loads((state / self.module.INTERIM_REPLIES).read_text())
+            self.assertEqual(item, {"source": row, "publish": True, "text": rest})
+
     def test_a_reply_the_forwarder_publishes_is_not_also_a_recovered_answer(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "native.jsonl"

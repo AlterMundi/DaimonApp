@@ -2998,6 +2998,64 @@ pub(super) enum RunningWork {
     Other,
 }
 
+/// What a run rooted in an input of 'channel' executes. A session request the
+/// topic's own session made (its own /goal set or clear through the
+/// controller) is its own work, not a consultation another session delegated.
+fn work_of(channel: &str, author: Option<&serde_json::Value>, key: SessionKey) -> RunningWork {
+    match channel {
+        c if crate::store::human_channel(c) => RunningWork::HumanOriginal,
+        "local-session-result" => RunningWork::HelperResult,
+        "local-session"
+            if author.is_some_and(|a| {
+                a["kind"] == "session_request" && a["session"] == serde_json::json!(key)
+            }) =>
+        {
+            if author.is_some_and(|a| a["claude_goal"] == true) {
+                RunningWork::GoalRound
+            } else {
+                RunningWork::Other
+            }
+        }
+        "local-session" => RunningWork::Delegation,
+        crate::store::GOAL_CHANNEL => RunningWork::GoalRound,
+        _ => RunningWork::Other,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_own_goal_request_is_named_as_the_topics_goal_not_a_delegation() {
+    // Refactor, 2026-12-10: the session set its own /goal through the
+    // controller and a message steered into that turn was told it ran "una
+    // consulta que le delegó otra sesión".
+    let own = SessionKey::new(100, Some(444));
+    let other = SessionKey::new(100, Some(7));
+    let request = |session: SessionKey, goal: bool| {
+        let mut author = serde_json::json!({"kind":"session_request","session":session});
+        if goal {
+            author["claude_goal"] = serde_json::json!(true);
+        }
+        author
+    };
+    assert_eq!(
+        work_of("local-session", Some(&request(own, true)), own),
+        RunningWork::GoalRound
+    );
+    assert_eq!(
+        work_of("local-session", Some(&request(own, false)), own),
+        RunningWork::Other
+    );
+    assert_eq!(
+        work_of("local-session", Some(&request(other, true)), own),
+        RunningWork::Delegation
+    );
+    assert_eq!(work_of("local-session", None, own), RunningWork::Delegation);
+    assert_eq!(
+        work_of("local-session-result", None, own),
+        RunningWork::HelperResult
+    );
+}
+
 /// The root input of the topic's current run (being prepared or running).
 pub(super) fn run_root(shared: &AppShared, key: SessionKey) -> Option<String> {
     shared
@@ -3033,13 +3091,8 @@ pub(super) fn running_work(
             .interaction_source(&root, human)
             .map(|source| source.channel)
             .unwrap_or_default();
-        return Some(match channel.as_str() {
-            c if crate::store::human_channel(c) => RunningWork::HumanOriginal,
-            "local-session-result" => RunningWork::HelperResult,
-            "local-session" => RunningWork::Delegation,
-            crate::store::GOAL_CHANNEL => RunningWork::GoalRound,
-            _ => RunningWork::Other,
-        });
+        let author = shared.store.interaction_author(&root, human).ok().flatten();
+        return Some(work_of(&channel, author.as_ref(), key));
     }
     shared
         .store

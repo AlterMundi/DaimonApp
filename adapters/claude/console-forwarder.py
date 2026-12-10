@@ -315,7 +315,11 @@ INTERIM_REPLIES = "interim-replies"
 
 
 def interim_replies(state):
-    """source -> publish: the worker's verdict on complete replies inside a turn."""
+    """source -> verdict: the worker's verdict on complete replies inside a turn.
+
+    True publishes the reply, False passes it (already published), and a string
+    is the text to publish instead: what follows a marked reply the worker
+    published on its own."""
     found = {}
     try:
         lines = (state / INTERIM_REPLIES).read_text().splitlines()
@@ -327,7 +331,9 @@ def interim_replies(state):
         except ValueError:
             continue  # A line the worker is still writing is read next pass.
         if isinstance(item, dict) and isinstance(item.get("source"), str):
-            found[item["source"]] = item.get("publish") is True
+            text = item.get("text")
+            published = item.get("publish") is True
+            found[item["source"]] = text if published and isinstance(text, str) and text.strip() else published
     return found
 
 
@@ -378,6 +384,8 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             verdict = interim.get(row["uuid"])
             if verdict is False:
                 text = None  # The worker already published it (a correction reply).
+            elif isinstance(verdict, str):
+                text = verdict  # The text after a marked reply the worker published.
             elif verdict is None and active:
                 # Possibly this turn's answer: wait until the worker supersedes
                 # it or the turn closes.
