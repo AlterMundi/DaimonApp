@@ -29,6 +29,10 @@ MAX_JOB = 32 * 1024 * 1024
 DEFAULT_BUDGET = 128 * 1024 * 1024
 PREPARED_BUDGET = 64 * 1024 * 1024
 PREPARED_RECORD = 65536
+# An unknown provider outcome is retained without automatic replay. Once no
+# process holds its identity lock and it is older than this, its disposable
+# preparation media is retired; the outcome record itself stays.
+UNKNOWN_OUTCOME_MAX_AGE = 7 * 24 * 3600
 LIVE_MODELS = ('qwen-audio-3.0-realtime-plus', 'gemini-3.5-transcribe-live',
                'gemini-3.8-live', 'gpt-live-transcribe')
 
@@ -193,6 +197,33 @@ def final_result(state, preparation_deleted, include_retention):
     return result
 
 
+def expire_unknown_preparation(job, now=None):
+    """Retire disposable preparation media of an old, idle unknown outcome.
+
+    The caller holds this job's identity lock. Only the adapter's private
+    preparation tree is removed; state.json (the unknown outcome) and the
+    caller's original stay, so the outcome is still never replayed.
+    """
+    state_path = job / 'state.json'
+    preparation = job / 'preparation'
+    info = state_path.lstat()
+    if (time.time() if now is None else now) - info.st_mtime < UNKNOWN_OUTCOME_MAX_AGE:
+        return False
+    try:
+        checked_directory(preparation)
+    except FileNotFoundError:
+        return False
+    payload_bytes(preparation)  # Refuse links or foreign files before removing.
+    for path in sorted(preparation.rglob('*'), key=lambda p: len(p.parts), reverse=True):
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink()
+    preparation.rmdir()
+    sync_directory(job)
+    return True
+
+
 def reserve(root, job, state, limit):
     with lock(root / '.budget.lock'):
         used = 0
@@ -206,19 +237,32 @@ def reserve(root, job, state, limit):
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                     or info.st_mode & 0o077):
                 raise RenderError('unsafe-asr-cache-directory')
-            actual = payload_bytes(other)
             try:
                 previous = json.loads(private_bytes(other / 'state.json', 2*1024*1024))
             except FileNotFoundError:
                 previous = {}
-            # Intent and uncertain helper work occupy their maximum reservation:
-            # a helper may still write preparation media into its job. An
-            # explicit OpenAI or live-result job never writes media there (the
-            # PCM stays in memory), so its retained bytes are its whole cost.
-            # Charging each finished uncertain OpenAI call a full job forever
-            # let three of them refuse every later voice original.
-            protected = (previous.get('phase') in ('intent', 'unconfirmed')
-                         and previous.get('preparation_kind') not in ('openai', 'streaming'))
+            unknown = previous.get('phase') in ('intent', 'unconfirmed')
+            in_flight = False
+            if unknown and other != job:
+                # Only a helper still running under this job's identity lock
+                # may write more preparation media. An unknown outcome whose
+                # process has ended (any provider) keeps only what it holds,
+                # and after a bounded age even its preparation is retired.
+                try:
+                    with lock(other / '.lock', create=False):
+                        expire_unknown_preparation(other)
+                except FileNotFoundError:
+                    pass
+                except RenderError as error:
+                    if str(error) != 'render-in-progress':
+                        raise
+                    in_flight = True
+            actual = payload_bytes(other)
+            # A running helper job occupies its maximum reservation. An explicit
+            # OpenAI or live-result job never writes media there (the PCM stays
+            # in memory), so its retained bytes are its whole cost even while
+            # its call is outstanding.
+            protected = in_flight and previous.get('preparation_kind') not in ('openai', 'streaming')
             used += max(actual, MAX_JOB) if protected else actual
         if used + MAX_JOB > limit:
             raise RenderError('asr-cache-capacity-text-remains-available')

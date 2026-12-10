@@ -323,6 +323,58 @@ class Retention(unittest.TestCase):
         self.source.write_bytes(b'another original')
         with self.assertRaisesRegex(asr.RenderError,'capacity'):self.run_asr()
         self.assertEqual(self.calls(),1)
+    def test_finished_unknown_helper_outcome_counts_only_retained_bytes(self):
+        # A helper whose process ended with an unknown outcome writes nothing
+        # more; four such jobs once held the whole budget for six weeks.
+        self.cfg['max_cache_bytes']=asr.MAX_JOB+1024*1024;self.write_config()
+        self.source.write_bytes(b'failed operation')
+        with self.assertRaisesRegex(asr.RenderError,'asr-unconfirmed'):self.run_asr()
+        self.source.write_bytes(b'another original')
+        self.assertEqual(self.run_asr()['text'],'Final words')
+        self.source.write_bytes(b'failed operation')
+        with self.assertRaisesRegex(asr.RenderError,'retained-asr-outcome'):self.run_asr()
+        self.assertEqual(self.calls(),2)
+    def test_running_helper_job_keeps_its_full_reservation(self):
+        self.cfg['max_cache_bytes']=asr.MAX_JOB+1024*1024;self.write_config()
+        root=self.root/'cache';root.mkdir(mode=0o700)
+        running=root/('a'*64);running.mkdir(mode=0o700)
+        (running/'state.json').write_text(json.dumps({'phase':'intent'}))
+        job=root/('f'*64);job.mkdir(mode=0o700)
+        with asr.lock(running/'.lock'):
+            with self.assertRaisesRegex(asr.RenderError,'capacity'):
+                asr.reserve(root,job,{'phase':'intent'},self.cfg['max_cache_bytes'])
+        asr.reserve(root,job,{'phase':'intent'},self.cfg['max_cache_bytes'])
+        self.assertEqual(json.loads((job/'state.json').read_text()),{'phase':'intent'})
+    def test_old_idle_unknown_outcome_retires_preparation_without_replay(self):
+        root=self.root/'cache';root.mkdir(mode=0o700)
+        def unknown(name,age):
+            old=root/(name*64);media=old/'preparation'/'source'/'chunks'
+            media.mkdir(mode=0o700,parents=True)
+            (media/'00000.wav').write_bytes(b'\0'*4096)
+            (old/'route.json').write_text('{}');(old/'.lock').write_bytes(b'')
+            state=old/'state.json';state.write_text(json.dumps({'phase':'unconfirmed'}))
+            stamp=state.stat().st_mtime-age;os.utime(state,(stamp,stamp))
+            return old
+        stale=unknown('a',asr.UNKNOWN_OUTCOME_MAX_AGE+60)
+        recent=unknown('b',60)
+        job=root/('f'*64);job.mkdir(mode=0o700)
+        asr.reserve(root,job,{'phase':'intent'},asr.DEFAULT_BUDGET)
+        self.assertFalse((stale/'preparation').exists())
+        self.assertEqual(json.loads((stale/'state.json').read_text()),{'phase':'unconfirmed'})
+        self.assertTrue((stale/'route.json').exists())
+        self.assertTrue((recent/'preparation'/'source'/'chunks'/'00000.wav').exists())
+    def test_unknown_outcome_expiry_refuses_links_in_preparation(self):
+        root=self.root/'cache';root.mkdir(mode=0o700)
+        old=root/('a'*64);(old/'preparation').mkdir(mode=0o700,parents=True)
+        outside=self.root/'outside.wav';outside.write_bytes(b'keep')
+        (old/'preparation'/'link').symlink_to(outside)
+        state=old/'state.json';state.write_text(json.dumps({'phase':'unconfirmed'}))
+        stamp=state.stat().st_mtime-asr.UNKNOWN_OUTCOME_MAX_AGE-60;os.utime(state,(stamp,stamp))
+        job=root/('f'*64);job.mkdir(mode=0o700)
+        with self.assertRaisesRegex(asr.RenderError,'unsafe-asr-cache-artifact'):
+            asr.reserve(root,job,{'phase':'intent'},asr.DEFAULT_BUDGET)
+        self.assertEqual(outside.read_bytes(),b'keep')
+        self.assertFalse((job/'state.json').exists())
     def test_history_accounting_is_read_only_and_new_intent_remains_durable(self):
         root=self.root/'cache';root.mkdir(mode=0o700)
         for n in range(40):
