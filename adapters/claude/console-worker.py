@@ -2778,6 +2778,10 @@ def main(path):
                 if not same_account and console.working():
                     return outcome({"phase": "not_submitted", "reason": "console_writer_busy"})
                 start["accountRestart"] = not same_account
+        elif prior and "relocation" not in start:
+            adoption = adopt_proxy_route(console, profile, native)
+            if adoption is not None:
+                return outcome({"phase": "not_submitted", "reason": adoption})
         config = profile.get("configurationDirectory") or str(Path(profile["home"]) / ".claude")
         env = dict(cmw.launcher.environment(code_mode_requested(profile),
                                             profile.get("configurationDirectory")), HOME=profile["home"],
@@ -2838,6 +2842,57 @@ def transcript_configs(profile, native, first=None):
             seen.add(real)
             ordered.append(os.path.normpath(directory))
     return ordered
+
+
+def proxy_route_origin(console, profile, native):
+    """The configuration root this session's history still lives in, when a
+    seat-proxied profile names another directory (a console moved onto the
+    seat proxy), or None.
+
+    The console records the transcript it last ran; when that file is not the
+    one in the profile's own directory, the session has not been adopted yet.
+    """
+    if "seatProxy" not in profile:
+        return None
+    try:
+        recorded = Path((console.state / "transcript-path").read_text().strip())
+    except OSError:
+        return None
+    expected = Path(cmw.workspace_transcript(profile["configurationDirectory"], profile["workspace"], native))
+    if recorded == expected or recorded.name != f"{native}.jsonl" or not recorded.is_file():
+        return None
+    return recorded.parents[2]
+
+
+def adopt_proxy_route(console, profile, native):
+    """Move one resident session onto the seat proxy, once, without losing work.
+
+    A console still running on its former slot keeps that route while it is
+    in use (this turn reads the former directory), so no turn or subagent is
+    cut. Once idle it stops, its history is copied into the body's own
+    directory (only onto an earlier prefix of the same transcript) and the
+    next start resumes the same native session through the proxy. From then
+    on seat changes happen per request in the proxy and never restart it.
+    Returns None, or a not_submitted reason.
+    """
+    origin = proxy_route_origin(console, profile, native)
+    if origin is None:
+        return None
+    if console.running_session() == native and console_in_use(console, profile, native, profile["workspace"]):
+        profile["configurationDirectory"] = str(origin)
+        return None
+    if console.server_alive():
+        console.stop()
+    target = Path(profile["configurationDirectory"])
+    try:
+        account_pool.export_session(origin, target, profile["workspace"], native)
+    except (OSError, ValueError, account_pool.HistoryConflict):
+        return "claude_continuation_history_unverified"
+    # The forwarder continues from its cursor in the adopted copy, so no
+    # reply already published is published again.
+    follow_moved_transcript(console, cmw.workspace_transcript(str(origin), profile["workspace"], native),
+                            cmw.workspace_transcript(str(target), profile["workspace"], native))
+    return None
 
 
 def pinned_slot(profile, native):

@@ -36,8 +36,16 @@ for example `ai003`.
   to rotation order. A window whose reset has passed counts as free. Fresh
   sessions and moves rank by headroom minus what the slot's observed burn
   would use before a turn boundary (20 minutes), so load spreads away from a
-  slot that is being spent fast.
-- **Moves happen at the limit.** A session moves when its slot is limited,
+  slot that is being spent fast. Every slot floats above a 20% floor; see
+  [Floating above the floor](#floating-above-the-floor).
+- **Moves of seat-proxied sessions happen per request.** The seat proxy holds
+  the credential, so a proxied session (a body's console, or a pool-host
+  console moved onto the proxy) changes seats between two model requests,
+  also in the middle of a turn and while its subagents work. Nothing
+  restarts and nothing is copied. See
+  [Floating above the floor](#floating-above-the-floor).
+- **Moves of consoles on a slot directory happen at the limit.** A session
+  moves when its slot is limited,
   expired, logged out or draining. Early (headroom) moves restart the console
   and stop its running subagents, so they are off unless the pool file sets
   `"proactiveMoves": true`. Even then, a session never moves early while its
@@ -48,7 +56,13 @@ for example `ai003`.
   slot's projected use until the following boundary (its burn per minute from
   two consecutive observations, times 20 minutes). A session does not move
   early again within 15 minutes. An older release refuses a pool file with
-  `proactiveMoves`: remove the key before selecting one.
+  `proactiveMoves`: remove the key before selecting one. The floor is the
+  pool's 20% (`FLOAT_FLOOR`). Because the move needs an idle console, a busy
+  console (a long turn, running subagents) cannot take it: on the pool host
+  every quota transfer of 2026-12-09 06:18–07:54 was refused as
+  `console_not_idle` and the session ran into the limit. Move such consoles
+  onto the seat proxy ([Pool-host consoles through the seat
+  proxy](#pool-host-consoles-through-the-seat-proxy)).
 - **Arbiter seats.** A topic whose `topicModels` entry (owner profile) or
   console profile sets `"separateSeat": true` never shares a slot with
   another session active in the last five hours, when a free slot exists:
@@ -131,6 +145,91 @@ for example `ai003`.
   can reconcile an existing terminal broker journal through
   `input reconcile-claude-sdk-quota INSTRUCTION` or
   `input reconcile-claude-console-quota INSTRUCTION`.
+
+## Floating above the floor
+
+Every slot should keep more than 20% headroom (`FLOAT_FLOOR`) in its tightest
+observed window (five-hour, weekly and the weekly per-model windows). The pool
+spends the reserve below the floor only when no slot is above it, and then
+still the slot with the most headroom first. Hitting a limit in the middle of
+a turn throws away the tokens of that turn; staying above the floor leaves
+room for the turns and subagents already running.
+
+**Projection.** A slot's projected headroom is its current headroom minus
+what its observed burn would use ahead: five minutes for a proxied session
+(it can move again at its next request), twenty for a console (it moves at
+turn boundaries). The burn is the slot's fastest window's rate from
+consecutive observations at least a minute apart; the slot's burn already
+contains every session and subagent on it. Each subagent of the session being
+placed adds a tenth of that burn (`SUBAGENT_SCALE`): the proxy counts the
+distinct `x-claude-code-agent-id` values the session sent in the last ten
+minutes, the console worker counts its active subagents. Burn samples are
+kept one per minute per window (the latest reading in the minute updates
+it), so the proxy's per-request readings never crowd out the rate.
+
+**Selection (seat proxy, per request).**
+
+1. A new session, or one whose slot was refused, takes a slot above the
+   floor with fewer than `perSlot` active sessions, then any slot above the
+   floor, then the ranking (most headroom).
+2. A session whose pinned slot is above the floor stays: no move for
+   headroom alone, so the prompt cache stays warm.
+3. A session whose pinned slot is projected at or below the floor moves at
+   its next request (`floor`) to the slot above the floor with the most
+   projected headroom (uncrowded first), if that slot has at least 5 points
+   (`RESERVE_STEP`) more.
+4. When no slot is above the floor (the reserve), a session moves
+   (`reserve`) only to a slot with at least 5 more points, so two slots near
+   the floor never trade a session back and forth.
+5. An automatic session (the [pool breaker](#pool-breaker)) keeps its seat
+   below the floor and is not moved: that is how a runaway session would burn
+   the pool seat by seat. A human message in the session lets it float again.
+
+The request that triggers a move is the one sent to the new seat, so the
+running turn continues there. Its earlier requests were complete answers;
+Claude Code sends the whole conversation with every request, so the next seat
+needs nothing from the previous one. All six team slots on the pool host
+belong to one provider organization, so a move between them keeps the prompt
+cache (measured above in [Stickiness and prompt
+cache](#stickiness-and-prompt-cache)); a move to the seat of another
+organization rewrites the conversation suffix into the cache once.
+
+**Consoles on slot directories.** A fresh session takes the slot with the
+most projected headroom. Their early move (`proactiveMoves`) uses the same
+20% floor but still restarts the console and so waits for an idle console.
+
+**Journal.** `rotation.sqlite3` keeps a `journal` table
+(`claude-pool-journal/v1`, 30 days) with slot names, session keys and
+numbers only:
+
+| Kind | Recorded when |
+|---|---|
+| `floor` | a proxied session left a slot projected at or below the floor |
+| `reserve` | a proxied session moved within the reserve |
+| `limit` | a proxied session moved because its slot refused (429, 401) or ran out |
+| `reserve_entered` | every usable slot is at or below the floor (current headroom) |
+| `reserve_left` | a slot is above the floor again |
+| `adopted_by_proxy` | a pinned session's history was copied into a proxied body directory |
+
+Moves carry `originHeadroom`, `targetHeadroom`, `agents` and `floor`;
+reserve changes carry each slot's headroom. Each move is also a
+`transitions` row (reason `floor`, `reserve` or `lease`).
+`account-pool.py journal POOL [--after ID]` prints the entries, and `report`
+adds `floor` (`percent`, `reserve`, `reserveSince`, `aboveFloor`) and
+`recentJournal`.
+
+**Reserve alert.** Entering the reserve opens one pool alert (key `pool`,
+tier `reserve`, severity `error`, `problem_code: rate_limited`) with each
+slot's headroom; leaving it resolves the alert. It is a breaker alert record,
+so the existing drain forwards it as a `daimon-alerts/v1` incident
+(`operation_id` `claude-pool__pool`) to the daimon report of the configured
+`receiving_scope`, from where the heartbeat Reports lane brings it to the
+integrating (general) conversation once that lane reads the report (see
+[Delivery to the integrating conversation](#delivery-to-the-integrating-conversation)).
+No alert is raised while any slot is
+above the floor. The check runs with every usage reading, every lease and
+selection, and on the `refresh-idle` timer (a window reset ends the reserve
+without traffic).
 
 ## Quota decision
 
@@ -504,11 +603,13 @@ On the body side, the owner profile and the console profile carry
 
 ### Stickiness and prompt cache
 
-A session keeps its slot while that slot is eligible, unlimited and has
-headroom. The proxy never rotates per request or per turn. A new session
-takes the best ranked slot, preferring slots with fewer than `perSlot`
-active sessions. A refusal before work (429 or 401) moves the session for
-that request: the request is sent again on the next slot.
+A session keeps its slot while that slot is eligible, unlimited and above
+the floor. The proxy never rotates for headroom alone. A new session takes a
+slot above the floor, preferring slots with fewer than `perSlot` active
+sessions. A slot projected at or below the floor gives its sessions to a slot
+above it at their next request ([Floating above the
+floor](#floating-above-the-floor)). A refusal before work (429 or 401) moves
+the session for that request: the request is sent again on the next slot.
 
 The prompt cache is scoped to the provider organization. Measured on a
 disposable VM (one native session, Sonnet):
@@ -575,6 +676,73 @@ Proved on two disposable VMs with no network, on the same seat:
   - the daily request cap and the lease key apply as for a local body;
   - no seat credential and no transcript crosses the VPN, only model requests
     and responses.
+
+## Pool-host consoles through the seat proxy
+
+A console that runs in a slot directory holds that slot's credential, so it
+can change seats only by stopping, copying its transcript and resuming in
+another slot, which needs an idle console. Through the seat proxy the same
+console changes seats per request and never stops for it. The clean path is
+to run the pool host's own consoles like any other body: in one body
+directory with no credential, through a local proxy socket.
+
+**Feasibility, as measured.**
+
+- Claude Code keeps no account binding in the session: its transcript and
+  session directory are local, and each request carries the whole
+  conversation. A forced seat switch kept the native session (disposable VMs,
+  [Isolation between bodies](#isolation-between-bodies)).
+- The prompt cache is per organization: switching between the team slots
+  costs nothing; a switch to the slot of another organization rewrites the
+  suffix once.
+- `/usage`, account and remote-session endpoints are refused through the
+  proxy. Usage windows come from the proxy's rate-limit headers instead of
+  the console's status line.
+- Subagents run inside the console's process and send their requests through
+  the same route, so they follow the session's seat.
+
+**Steps** (pool host owner; one console at a time is fine):
+
+1. **Proxy body.** Add one body to the seat proxy configuration for the pool
+   host itself, with a private socket and no `peerUid` (the console runs as
+   the proxy's own user):
+   `"<host body>": {"socket": "<runtime dir>/seat-proxy/<host body>.sock", "dailyRequests": N}`.
+   The proxy reads its configuration at start, so this needs one proxy
+   restart. A restart cuts the streams in flight for every proxied body, and
+   Claude Code retries those requests; do it when no proxied body is in a
+   long answer.
+2. **Body directory.** `account-pool.py prepare-slot POOL <host body>` creates
+   a private `config` directory beside the pool file with the canonical
+   profile, which `sync-profile` keeps in sync. Never log it in and never
+   enroll it: it is the body's own directory, like a remote body's.
+3. **Console profiles.** In each console profile replace `accountPoolFile`
+   and `subscriptionEmail` with `"seatProxy": {"socket": "<that socket>",
+   "subscriptionType": "team"}` and set `configurationDirectory` to the body
+   directory.
+4. **Automatic adoption.** At the console's next turn the worker finds the
+   session's history in its former slot (`transcript-path` of the resident
+   console):
+   - while the console is in use (a turn, a dialog, a draft, an attached
+     client, background work or subagents), that turn keeps the former
+     route, exactly as before the change. Nothing is stopped;
+   - at the first turn that finds it idle, the worker stops the console once,
+     copies the transcript and session directory into the body directory
+     (only onto an earlier prefix of the same transcript; a diverged copy
+     keeps the input `not_submitted` as
+     `claude_continuation_history_unverified`), points the forwarder's cursor
+     at the copy and resumes the same native session through the proxy.
+
+   `account-pool.py adopt-proxy POOL --body-config DIR --workspace WS --native
+   ID` does the same copy by hand, for a session whose console is stopped.
+   The slot keeps its copy and the broker's pin is not changed.
+5. **Check.** `report` shows the proxied sessions as leases on their slots
+   (`activeSessions`), `journal` shows their seat moves, and the console's
+   `claude auth status` reports the `oauth_token` route.
+
+Rollback is the previous profile: the slot still holds the transcript up to
+the move, and the body directory holds the rest. Copy the body's transcript
+back into the pinned slot (`export_session` semantics: an earlier prefix
+only) before selecting the old profile.
 
 ## Session-free calls (pool-call)
 
@@ -645,9 +813,11 @@ pool.
   resident console before the copy and restarts it on the new slot with
   `--resume`. Its usage windows come from its status line (see Usage
   observations).
-- A provider rejection in the middle of a turn does not move that turn. The
+- For consoles on slot directories, a provider rejection in the middle of a
+  turn does not move that turn. The
   slot is excluded until its reset, and the next admitted input (or the quota
-  continuation) moves the session. A console turn settles a mid-turn
+  continuation) moves the session. A seat-proxied session moves at the
+  refused request itself, and before it, at the floor. A console turn settles a mid-turn
   rejection only once the console is idle. Running background agents can keep
   it busy until they end or the turn is interrupted.
 - Gateway's `/status` does not show the per-slot report yet. Use the

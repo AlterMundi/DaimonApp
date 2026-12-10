@@ -12,9 +12,13 @@ Anthropic API. The response streams back unchanged.
 - Identity: each configured body has its own listener, which is its identity:
   a unix socket, or a vsock port whose peer context ID must be the body's VM.
 - Round robin and failover come from the broker: a session stays on its slot
-  while it is usable; a 429 or 401 from the provider (the request was refused
-  before any work) records the refusal for the slot and the same request is
-  sent once more on the next slot. A session moves only between requests.
+  while it is usable and above the pool's headroom floor (20%); a 429 or 401
+  from the provider (the request was refused before any work) records the
+  refusal for the slot and the same request is sent once more on the next
+  slot. A slot projected at or below the floor gives the session to a slot
+  above it at its next request, also inside a running turn; the session's
+  running subagents (x-claude-code-agent-id, last ten minutes) raise that
+  projection. A session moves only between requests, never inside one.
 - Usage: the provider's unified rate-limit headers are recorded for the slot in
   the broker's usage table, so every body's use counts in one ranking.
 - Each slot is tried at most once per request. A provider 401 marks the slot
@@ -123,6 +127,29 @@ UPSTREAM = {"host": "api.anthropic.com", "port": 443, "tls": True}
 # Claude Code marks requests that are not the main conversation's own turns.
 AUXILIARY_CLASSES = {"compaction", "auxiliary"}
 USAGE_LIMIT = 8 * 1024 * 1024
+# A subagent that sent a request within this many seconds counts as running
+# in its session's burn projection (account-pool.py projected).
+AGENT_SECONDS = 600
+
+
+class RunningAgents:
+    """Subagents (x-claude-code-agent-id) seen recently per session; ids are hashed, nothing else kept."""
+
+    def __init__(self):
+        self.seen, self.lock = {}, threading.Lock()
+
+    def note(self, key, agent, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            sessions = self.seen.setdefault(key, {})
+            if agent:
+                sessions[hashlib.sha256(agent.encode()).hexdigest()[:16]] = now
+            for name in [n for n, at in sessions.items() if at <= now - AGENT_SECONDS]:
+                del sessions[name]
+            count = len(sessions)
+            if not sessions:
+                del self.seen[key]
+            return count
 
 
 def classify_request(headers, payload):
@@ -364,8 +391,10 @@ def quota_refusal(headers):
     return False
 
 
-def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None, human_signal="declared"):
+def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, backoff=None, human_signal="declared",
+                 running=None):
     backoff = backoff or LoginBackoff()
+    running = running or RunningAgents()
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -477,9 +506,11 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                                                   context=context and {**context, "body": body_name})
                 if observed.get("reason") == pooler.BREAKER_HELD:
                     return self.held(observed)
+            # The session's running subagents raise its burn projection: they spend on the same seat.
+            agents = running.note(key, self.headers.get("x-claude-code-agent-id")) if session != "none" else 0
             while True:
                 lease = pooler.lease(pool, key=key, exclude=tried, skip=skipped + backoff.active(),
-                                     per_slot=per_slot, guard=guard)
+                                     per_slot=per_slot, guard=guard, agents=agents)
                 if lease.get("reason") == pooler.BREAKER_HELD:
                     return self.held(lease)
                 if lease.get("reason") == pooler.FAILOVER_REFUSED:
@@ -507,7 +538,7 @@ def make_handler(body_name, cap, pool_path, allowance, per_slot, upstream, log, 
                     refused = response.status in (401, 429)
                     log({"body": body_name, "slot": lease["slot"], "method": self.command,
                          "path": self.path.split("?")[0], "status": response.status, "retry": bool(tried),
-                         "moved": lease.get("moved", False)})
+                         "moved": lease.get("moved", False), **({"move": lease["move"]} if "move" in lease else {})})
                     if refused:
                         response.read()
                         if response.status == 401:
