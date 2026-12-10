@@ -224,6 +224,13 @@ fn relocatable_harness(
         );
         return Ok(harness.to_owned());
     }
+    // The Claude-served general keeps its console's directory: no settle or
+    // turn-time relocation reaches its native session yet, so a committed
+    // move would refuse every later turn as a workspace mismatch.
+    anyhow::ensure!(
+        cfg.general_claude(key).is_none(),
+        "The Claude-served general conversation has no qualified workspace relocation"
+    );
     // A Claude topic created empty is pinned to its worker's configured
     // directory, and the Claude route already accepts exactly its permanent
     // folder instead. A projectless migration targets that folder, so it is
@@ -452,6 +459,12 @@ pub(super) fn repair(
     anyhow::ensure!(
         plan["harness"] == "claude",
         "Only a Claude topic is repaired"
+    );
+    anyhow::ensure!(
+        super::routing::profile(&app.shared)?
+            .general_claude(key)
+            .is_none(),
+        "The Claude-served general conversation has no qualified workspace relocation"
     );
     let current = app
         .shared

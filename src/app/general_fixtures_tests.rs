@@ -1172,6 +1172,69 @@ async fn claude_general_cannot_move_its_workspace_or_write_checkpoints_mid_turn(
     );
 }
 
+/// The owner's topic workspace migration names the Claude-served general's
+/// real harness and refuses to move it: no settle or turn-time relocation
+/// reaches its console, so a committed move strands the console in the old
+/// directory and every later turn is refused as a workspace mismatch.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_owner_workspace_migration_is_refused_before_any_change() {
+    let mut fixture = Fixture::new(false, false);
+    let root = tempfile::tempdir().unwrap();
+    fixture
+        .config
+        .interaction
+        .as_mut()
+        .unwrap()
+        .topic_workspace_root = Some(root.path().canonicalize().unwrap());
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let session = app.ensure_session(entry, HUMAN).unwrap();
+    let store = &app.shared.store;
+    store
+        .set_session_codex_thread(entry, "general-codex-thread")
+        .unwrap();
+    let before = store.get_session(entry).unwrap().unwrap().cwd;
+    let topic = entry.thread_id;
+    let run = |args: String| creation::workspace_owner_command(&app, HUMAN, &args);
+
+    let plan = run(format!("plan {topic} {}", session.id)).unwrap();
+    assert_eq!(plan["harness"], "claude", "{plan}");
+    let id = "018f0c7e-0000-7000-8000-0000000000dd";
+    let refused = run(format!("prepare {topic} {} {id}", session.id)).unwrap_err();
+    assert!(
+        refused.to_string().contains("general conversation"),
+        "{refused:#}"
+    );
+    let previous = tempfile::tempdir().unwrap();
+    let repair = format!(
+        "repair {topic} {} {id} {} {}",
+        session.id,
+        uuid::Uuid::new_v4(),
+        previous.path().display()
+    );
+    assert!(run(repair).is_err());
+    assert!(
+        store
+            .workspace_migration(id, entry, HUMAN)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.get_session(entry).unwrap().unwrap().cwd, before);
+
+    // A Codex-served general keeps its projectless Codex migration.
+    let mut codex = Fixture::new(false, false);
+    let interaction = codex.config.interaction.as_mut().unwrap();
+    interaction.general_harness = None;
+    interaction.topic_workspace_root = Some(root.path().canonicalize().unwrap());
+    let app = App::bootstrap(codex.config.clone()).await.unwrap();
+    let session = app.ensure_session(codex.entry, HUMAN).unwrap();
+    let plan =
+        creation::workspace_owner_command(&app, HUMAN, &format!("plan {topic} {}", session.id))
+            .unwrap();
+    assert_eq!(plan["harness"], "codex", "{plan}");
+}
+
 /// A Claude general turn carrying a routed session result keeps the
 /// attributed-return restriction of a routed Claude topic.
 #[cfg(unix)]

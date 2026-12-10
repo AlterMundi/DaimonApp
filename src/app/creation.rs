@@ -1210,10 +1210,16 @@ pub(super) fn workspace_migration_plan(
             Ok(json!({"origin":repo,"commit":commit,"locator":format!("git:{}",repo.display())}))
         })
         .transpose()?;
-    let harness = cfg
-        .portable_route(key)
-        .map(|(engine, _)| engine.harness().name())
-        .unwrap_or("codex");
+    // A Claude-served general has no portable route, but its native writer is
+    // the Claude console, not the Codex thread: naming Codex here let a
+    // projectless migration move only the Codex side and strand the console.
+    let harness = if cfg.general_claude(key).is_some() {
+        "claude"
+    } else {
+        cfg.portable_route(key)
+            .map(|(engine, _)| engine.harness().name())
+            .unwrap_or("codex")
+    };
     Ok(json!({
         "schema":"daimon.topic-workspace-migration-plan/v1",
         "workspace":binding,
