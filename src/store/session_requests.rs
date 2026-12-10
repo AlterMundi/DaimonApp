@@ -5268,6 +5268,39 @@ mod tests {
             );
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Live 2026-12-10: the live reply to an earlier steer is not the turn's
+        // final answer; the next human original still enters the running turn
+        // instead of waiting behind a native goal continuation it cannot reach.
+        let answer = |item: &str| {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO interaction_native_messages(native_thread,native_turn,item_id,local_turn,phase,text,observed_at)
+                     VALUES('fixture-native','fixture-turn',?1,?2,'final_answer','Answer','2026-12-10T15:54:34Z')",
+                    params![item, local],
+                )
+                .unwrap();
+        };
+        answer(&format!(
+            "claude-correction:{}:{}",
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ));
+        assert!(store.human_steer_allowed(local, target, 100, true).unwrap());
+        answer("final");
+        assert!(!store.human_steer_allowed(local, target, 100, true).unwrap());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM interaction_native_messages WHERE local_turn=?1 AND item_id='final'",
+                [local],
+            )
+            .unwrap();
+        assert!(store.human_steer_allowed(local, target, 100, true).unwrap());
         // Work authorized for another human is never steered by this one.
         store
             .conn

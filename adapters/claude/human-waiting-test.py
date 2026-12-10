@@ -109,7 +109,11 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.pre("REPL", code="1"))
         reason = self.pre("Poll")["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertTrue(reason.startswith("Ana is waiting (2 msgs, 2"), reason)
-        self.assertIn("reply now, end the turn; continue work in the next turn or in subagents", reason)
+        # The queued messages are not in the turn: never ask for an answer to
+        # text the model cannot see (live 2026-12-10).
+        self.assertIn("messages you cannot see yet", reason)
+        self.assertIn("End the turn now, without answering or guessing them", reason)
+        self.assertNotIn("reply now", reason)
         # Reading files and background launches still work before 60 s.
         self.assertIsNone(self.pre("Read", file_path="/x"))
         self.assertIsNone(self.pre("Bash", command="make", run_in_background=True))

@@ -1105,9 +1105,13 @@ impl Store {
         let selected = tx.execute(
             "UPDATE turns AS t SET private_handoff=1
              WHERE t.id=?1 AND t.status='running' AND t.from_user_id=?4
+             -- A live reply to an earlier steer (claude-correction item) is not
+             -- the turn's final answer: the turn keeps running and the next
+             -- human original still enters it (2026-12-10).
              AND NOT EXISTS (
                 SELECT 1 FROM interaction_native_messages m
                 WHERE m.local_turn=t.id AND m.phase='final_answer'
+                  AND m.item_id NOT LIKE 'claude-correction:%'
              )
              AND EXISTS (
                 SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id

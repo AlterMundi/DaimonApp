@@ -2057,6 +2057,53 @@ mod tests {
     }
 
     #[test]
+    fn claude_final_answer_quotes_the_newest_original_without_a_live_reply() {
+        // Live 2026-12-10: a goal turn's final answer quoted a steer from four
+        // hours earlier. The rule it followed is the right one: the final quotes
+        // the newest original of the turn that has no live reply of its own;
+        // a steer answered live is never quoted again. That steer was the only
+        // unanswered one because the two newer messages had not been allowed
+        // into the turn; once they steer in, the newest of them is quoted.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let topic = target(&store, 7);
+        let root = admit(&store, &topic, 1, R::New);
+        let earlier = admit(&store, &topic, 2, R::New);
+        let answered = admit(&store, &topic, 3, R::New);
+        let newest = admit(&store, &topic, 4, R::New);
+        let local = accept(&store, &topic, &root);
+        let native = topic.codex_thread_id.as_deref().unwrap();
+        let anchor = format!("gateway:claude:{}", root.id);
+        store.conn.lock().unwrap().execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?2) WHERE id=?1",
+            params![root.id, anchor],
+        ).unwrap();
+        for steer in [&earlier, &answered, &newest] {
+            store
+                .interaction_transport(&steer.id, 100, local, P::Submitting, None)
+                .unwrap();
+            store
+                .interaction_transport(&steer.id, 100, local, P::Accepted, Some(&anchor))
+                .unwrap();
+        }
+        let report = |id, key: &str, text| {
+            store
+                .interaction_record_result(id, 100, local, native, &anchor, key, text, true)
+                .unwrap()
+        };
+        let item = format!("claude-correction:{}:{}", answered.id, Uuid::new_v4());
+        let live = report(&answered.id, &item, "Here is where I am.");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].origin.message_id, Some(3));
+        let final_reply = report(&root.id, "final", "Done.");
+        assert_eq!(final_reply.len(), 1, "{final_reply:?}");
+        let requests = final_reply[0].requests();
+        assert!(requests.contains(&earlier.id) && requests.contains(&newest.id));
+        assert!(!requests.contains(&answered.id));
+        assert_eq!(final_reply[0].origin.message_id, Some(4));
+    }
+
+    #[test]
     fn claude_goal_completion_returns_to_the_root_after_a_live_correction_reply() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();

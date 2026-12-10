@@ -2584,6 +2584,20 @@ fn claude_steer_file_references(
     Ok((i.text.len() + references.len() + 1024 <= 16 * 1024).then_some(references))
 }
 
+/// The quoted answer of the running turn, appended to a steered reply so the
+/// native session knows which of its own messages the human answered.
+fn quoted_in_turn_excerpt(quoted: &str) -> String {
+    const LIMIT: usize = 600;
+    let quoted = quoted.trim();
+    let excerpt: String = quoted.chars().take(LIMIT).collect();
+    let more = if quoted.chars().count() > LIMIT {
+        "…"
+    } else {
+        ""
+    };
+    format!("\n\n[Quoting your earlier answer in this turn]\n{excerpt}{more}\n[End quote]")
+}
+
 fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> {
     if !dispatch_allowed(&app.shared, &i)? {
         return Ok(());
@@ -2647,14 +2661,25 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
     } else {
         None
     };
+    // A paired human's Telegram reply that quotes this running turn's own
+    // published answer needs no quote preparation: the native session wrote
+    // that answer, so the reply steers in like text, with the quoted excerpt.
+    let quoted_in_turn = if claude && !attributed && !forwarded && !live_claude_goal_clear {
+        app.shared
+            .store
+            .routed_claude_quote_in_turn(&source, active.turn_id)?
+    } else {
+        None
+    };
     let needs_fresh_worker_turn = portable_steer
         && (source.tribu_source.is_some()
             || (!source.telegram_files.is_empty() && steered_files.is_none())
             || (native_claude_goal(&i.text) && !live_claude_goal_clear)
-            || app
-                .shared
-                .store
-                .routed_claude_preserves_quote(&source, i.target)?
+            || (quoted_in_turn.is_none()
+                && app
+                    .shared
+                    .store
+                    .routed_claude_preserves_quote(&source, i.target)?)
             || (attributed
                 && !live_claude_goal_clear
                 && !(claude && claude_steerable_attributed(&source.channel)))
@@ -2724,8 +2749,12 @@ fn steer(app: App, i: Instruction, active: ActiveTurnSteerHandle) -> Result<()> 
                 .interaction_client_surface(&i.id, i.human_id)?,
             &i.text,
         );
-        match &steered_files {
+        let text = match &steered_files {
             Some(references) => format!("{text}{references}"),
+            None => text,
+        };
+        match &quoted_in_turn {
+            Some(quoted) => format!("{text}{}", quoted_in_turn_excerpt(quoted)),
             None => text,
         }
     } else {
