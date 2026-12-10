@@ -58,6 +58,96 @@ class ActivityIO(unittest.TestCase):
         self.path = self.root / 'messages.json'
         self.publisher = activity.Publisher(self.telegram, self.path)
 
+    def elapse_bot_cooldown(self):
+        """These cases pass explicit observation times; the bot-wide cooldown
+        runs on its own clock, so let its retry_after elapse explicitly."""
+        self.telegram.budget.memory.pop('cooldown_until', None)
+
+    def bot(self, budget_dir=None):
+        return activity.Telegram({'bot_token_file': str(self.root / 'bot.token'),
+                                  'api_base': f'http://127.0.0.1:{self.server.server_port}'}, budget_dir)
+
+    def test_telegram_429_stops_every_card_and_process_sharing_the_bot(self):
+        shared = self.root / 'budget'
+        first, second = self.bot(shared), self.bot(shared)
+        cards = activity.Publisher(first, self.root / 'first.json')
+        other = activity.Publisher(second, self.root / 'second.json')
+        self.answers = [{'ok': False, 'error_code': 429, 'parameters': {'retry_after': 32000}}]
+        cards.update('100:7', 100, 7, 'turn-a', 'Working', 100)
+        self.assertEqual(len(self.calls), 1)
+        # Another card of this process and another process holding the same bot
+        # never reach Telegram while the flood wait lasts, in any chat.
+        cards.update('100:8', 100, 8, 'turn-b', 'Working', 100)
+        other.update('200:7', 200, 7, 'turn-c', 'Working', 100, requested=True)
+        restarted = activity.Publisher(self.bot(shared), self.root / 'first.json')
+        restarted.update('100:9', 100, 9, 'turn-d', 'Working', 100)
+        self.assertEqual(len(self.calls), 1)
+        self.assertGreater(other.entries['200:7']['retry_after_until'], 100 + 31000)
+        self.assertFalse(other.entries['200:7']['attempted'])  # Refused, never ambiguous.
+        retained = json.loads((shared / f"{first.budget.path.stem}.json").read_text())
+        self.assertGreater(retained['cooldown_until'], time.time() + 31000)
+        self.assertEqual(oct((shared / f"{first.budget.path.stem}.json").stat().st_mode & 0o777), '0o600')
+        self.assertNotIn('synthetic-activity-token', (shared / f"{first.budget.path.stem}.json").read_text())
+        # A different bot keeps its own limit.
+        token = self.root / 'other.token'
+        token.write_text('another-synthetic-token')
+        token.chmod(0o600)
+        separate = activity.Telegram({'bot_token_file': str(token),
+                                      'api_base': f'http://127.0.0.1:{self.server.server_port}'}, shared)
+        activity.Publisher(separate, self.root / 'third.json').update('100:7', 100, 7, 'turn-e', 'Working', 100)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_automatic_calls_have_a_bounded_share_and_explicit_status_keeps_priority(self):
+        clock = [1000.0]
+        self.telegram.budget.clock = lambda: clock[0]
+        with mock.patch.object(self.telegram, 'pace'):
+            for topic in range(1, 13):
+                self.publisher.update(f'100:{topic}', 100, topic, f'turn-{topic}', 'Working', 1000)
+            self.assertEqual(len(self.calls), activity.BACKGROUND_CHAT_BUDGET)
+            refused = [key for key, entry in self.publisher.entries.items() if 'message_id' not in entry]
+            self.assertTrue(refused and all(not self.publisher.entries[key]['attempted'] for key in refused))
+            # An explicit /status answer is not part of the automatic share.
+            self.publisher.update('100:12', 100, 12, 'turn-12', 'Working', 1000, requested=True)
+            self.assertEqual(len(self.calls), activity.BACKGROUND_CHAT_BUDGET + 1)
+            clock[0] += activity.BUDGET_WINDOW + 1
+            for topic in range(1, 13):
+                self.publisher.update(f'100:{topic}', 100, topic, f'turn-{topic}', 'Working', 1061)
+        sent = [payload['message_thread_id'] for method, payload in self.calls if method == 'sendMessage']
+        self.assertEqual(sorted(sent), list(range(1, 13)))  # Every card arrives, once.
+
+    def test_idle_pending_cards_do_not_follow_their_minute_clock(self):
+        # The incident shape: a dozen pending-request cards whose quota countdown
+        # changes every minute, observed every 8 seconds for an hour.
+        clock = [5000.0]
+        self.telegram.budget.clock = lambda: clock[0]
+        with mock.patch.object(self.telegram, 'pace'):
+            for second in range(0, 3600, 8):
+                clock[0] = 5000.0 + second
+                label = f'📋 Human requests · 1 pending · /pending · weekly 0% available · reset in 3h {59 - second // 60}m'
+                for topic in range(1, 13):
+                    self.publisher.update(f'100:{topic}', 100, topic, f'turn-{topic}', label, clock[0],
+                                          markup=activity.pending_markup(True),
+                                          interval=activity.BACKGROUND_INTERVAL)
+        times = [call for call in self.calls]
+        self.assertLessEqual(len(times), 12 * (3600 // activity.BACKGROUND_INTERVAL + 1))
+        self.assertTrue(all(method in ('sendMessage', 'editMessageText') for method, _ in times))
+        # Work resuming on an idle card is shown at once, not after the idle cadence.
+        before = len(self.calls)
+        with mock.patch.object(self.telegram, 'pace'):
+            clock[0] += activity.BUDGET_WINDOW
+            self.publisher.update('100:1', 100, 1, 'turn-1', '⏳ Working · 1m', clock[0], interval=30)
+        self.assertEqual(len(self.calls), before + 1)
+        self.assertEqual(self.calls[-1][0], 'editMessageText')
+
+    def test_bot_budget_file_must_be_owner_only_and_rejects_unknown_bots(self):
+        loose = self.root / 'loose'
+        loose.mkdir(mode=0o755)
+        loose.chmod(0o755)
+        with self.assertRaises(ValueError):
+            activity.BotBudget('a' * 64, loose)
+        with self.assertRaises(ValueError):
+            activity.BotBudget('not-a-fingerprint')
+
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
@@ -519,6 +609,7 @@ class ActivityIO(unittest.TestCase):
         self.publisher.update('100:7', 100, 7, 'turn-a', 'Working', 100)
         self.publisher.update('100:7', 100, 7, 'turn-a', 'Still working', 140)
         self.assertEqual(len(self.calls), 1)
+        self.elapse_bot_cooldown()
         self.publisher.update('100:7', 100, 7, 'turn-a', 'Still working', 161)
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.publisher.entries['100:7']['message_id'], 102)
@@ -1032,6 +1123,7 @@ class ActivityIO(unittest.TestCase):
         self.publisher.update('100:7', 100, 7, 'request-a', 'Working', 100, requested=True)
         self.publisher.update('100:7', 100, 7, 'request-a', 'Working', 140, requested=True)
         self.assertEqual(len(self.calls), 1)
+        self.elapse_bot_cooldown()
         self.answers = [None]
         self.publisher.update('100:7', 100, 7, 'request-a', 'Working', 161, requested=True)
         restarted = activity.Publisher(self.telegram, self.path)
@@ -1126,6 +1218,7 @@ class ActivityIO(unittest.TestCase):
         snapshot['observations']['100:7']['observed_at'] = now + 40
         markers.update(database, snapshot, now=now + 40)
         self.assertEqual(len(self.calls), 1)
+        self.elapse_bot_cooldown()
         snapshot['observations']['100:7']['observed_at'] = now + 61
         markers.update(database, snapshot, now=now + 61)
         self.assertEqual(len(self.calls), 2)

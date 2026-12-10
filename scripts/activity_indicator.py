@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -868,8 +869,104 @@ def with_pending(text, pending):
     return (text + '\n' if text else '') + pending['line']
 
 
+# One bot token is one Telegram rate limit, shared by every process that holds
+# it: Gateway, this observer and its /status worker. A 429 is therefore a
+# bot-wide stop: every caller that shares the budget directory waits out
+# retry_after instead of each card discovering it on its own. Automatic card
+# upkeep also gets a bounded share of the bot, so status cards can never become
+# the steady load that earns a long flood wait and blocks the being's replies.
+# (Observed: a dozen pending-request cards in one private chat, each edited every
+# minute because their quota countdown changed, ended in a 429 of several hours.)
+BACKGROUND_BOT_BUDGET = 20   # automatic calls per bot in BUDGET_WINDOW seconds
+BACKGROUND_CHAT_BUDGET = 6   # automatic calls per chat in BUDGET_WINDOW seconds
+BUDGET_WINDOW = 60
+MAX_COOLDOWN = 86400
+
+
+class BotBudget:
+    """Per-bot cooldown and automatic-call budget, optionally in an owner-only file
+    so separate processes holding the same bot share it."""
+    def __init__(self, bot, directory=None):
+        if not isinstance(bot, str) or len(bot) != 64 or any(c not in '0123456789abcdef' for c in bot):
+            raise ValueError('Telegram budget requires a bot fingerprint')
+        self.path = None
+        if directory is not None:
+            directory = pathlib.Path(directory)
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError('Telegram budget directory must be owner-only')
+            self.path = directory / f'{bot}.json'
+        self.memory = {}
+        self.lock = threading.Lock()
+        self.clock = time.time
+
+    def _transact(self, change):
+        with self.lock:
+            if self.path is None:
+                return change(self.memory)
+            descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'r+') as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                try:
+                    state = json.loads(stream.read(1024 * 1024) or '{}')
+                except ValueError:
+                    state = {}
+                if not isinstance(state, dict):
+                    state = {}
+                result = change(state)
+                stream.seek(0)
+                stream.truncate()
+                json.dump(state, stream)
+                stream.flush()
+                return result
+
+    def admit(self, chat, *, background, now=None):
+        """None admits the call; otherwise a refusal that never reached Telegram."""
+        now = self.clock() if now is None else now
+
+        def change(state):
+            until = state.get('cooldown_until', 0)
+            if type(until) in (int, float) and now < until:
+                return {'ok': False, 'not_submitted': True, 'error_code': 429,
+                        'description': 'Bot cooldown from an earlier Telegram 429',
+                        'parameters': {'retry_after': max(1, math.ceil(until - now))}}
+            if not background:
+                return None
+            recent = [item for item in state.get('background', [])
+                      if isinstance(item, list) and len(item) == 2
+                      and type(item[0]) in (int, float) and now - BUDGET_WINDOW < item[0] <= now]
+            same_chat = sum(1 for _, other in recent if other == chat)
+            if len(recent) >= BACKGROUND_BOT_BUDGET or same_chat >= BACKGROUND_CHAT_BUDGET:
+                state['background'] = recent
+                return {'ok': False, 'not_submitted': True, 'budget': True}
+            recent.append([now, chat])
+            state['background'] = recent
+            return None
+        return self._transact(change)
+
+    def note(self, method, result, now=None):
+        """Turn an actual Telegram 429 into a cooldown for every caller of this bot."""
+        if not isinstance(result, dict) or result.get('error_code') != 429 or result.get('not_submitted'):
+            return
+        retry = (result.get('parameters') or {}).get('retry_after')
+        retry = retry if type(retry) is int and retry > 0 else 30
+        now = self.clock() if now is None else now
+        until = now + min(retry, MAX_COOLDOWN) + 1
+
+        def change(state):
+            previous = state.get('cooldown_until', 0)
+            previous = previous if type(previous) in (int, float) else 0
+            state['cooldown_until'] = max(previous, until)
+            return previous < now
+        if self._transact(change):
+            # Method and wait only: no chat, text, token or URL reaches the journal.
+            print(f'activity: Telegram {method} answered 429; every call of this bot paused '
+                  f'for {retry}s', file=sys.stderr, flush=True)
+
+
 class Telegram:
-    def __init__(self, config):
+    def __init__(self, config, budget_dir=None):
         token_path = pathlib.Path(config['bot_token_file'])
         descriptor = os.open(token_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor) as stream:
@@ -880,6 +977,7 @@ class Telegram:
             if not self.token or len(self.token) >= 4096:
                 raise ValueError('invalid bounded token file')
         self.base = config.get('api_base', 'https://api.telegram.org').rstrip('/')
+        self.budget = BotBudget(hashlib.sha256(self.token.encode()).hexdigest(), budget_dir)
         self.next_chat = {}
         self.schedule_lock = threading.Lock()
 
@@ -893,6 +991,9 @@ class Telegram:
     def call(self, method, payload, *, background=False, topic=None, native_thread=None):
         if method not in ('sendMessage', 'editMessageText', 'deleteMessage', 'editForumTopic'):
             raise ValueError('observer Telegram method forbidden')
+        refusal = self.budget.admit(payload['chat_id'], background=background)
+        if refusal:
+            return refusal
         self.pace(payload['chat_id'])
         request = urllib.request.Request(f'{self.base}/bot{self.token}/{method}',
                                          data=json.dumps(payload).encode(),
@@ -908,12 +1009,13 @@ class Telegram:
                 value = {'ok': False}
         except (OSError, ValueError):
             return None  # Unknown delivery; do not log the credential-bearing URL.
+        self.budget.note(method, value)
         return value
 
 
 class GatewayTelegram(Telegram):
     """Send Activity projections through the existing authenticated owner socket."""
-    def __init__(self, config):
+    def __init__(self, config, budget_dir=None):
         self.socket = config['session_control']['socket_path']
         selection = config['activity_telegram']
         if set(selection) != {'credential_fingerprint'}:
@@ -921,6 +1023,7 @@ class GatewayTelegram(Telegram):
         self.fingerprint = selection['credential_fingerprint']
         if not isinstance(self.fingerprint, str) or len(self.fingerprint) != 64 or any(c not in '0123456789abcdef' for c in self.fingerprint):
             raise ValueError('Invalid Activity bot fingerprint')
+        self.budget = BotBudget(self.fingerprint, budget_dir)
         self.next_chat = {}
         self.schedule_lock = threading.Lock()
 
@@ -944,21 +1047,26 @@ class GatewayTelegram(Telegram):
             operation = {'kind':'topic_name', 'name':payload['name']}
         else:
             raise ValueError('observer Telegram method forbidden')
+        refusal = self.budget.admit(chat, background=background)
+        if refusal:
+            return refusal
         self.pace(chat)
         try:
-            return control(self.socket,envelope={'activity_telegram':{
+            value = control(self.socket,envelope={'activity_telegram':{
                 'chat':chat, 'topic':selected_topic, 'native_thread':native_thread,
                 'credential_fingerprint':self.fingerprint,'background':background,'operation':operation}})
+            self.budget.note(method, value)
+            return value
         except OwnerControlNotSubmitted:
             return {'ok': False, 'not_submitted': True}
         except (OSError, ValueError, ProviderUnavailable):
             return None
 
 
-def telegram_transport(config):
+def telegram_transport(config, budget_dir=None):
     if 'activity_telegram' in config:
-        return GatewayTelegram(config)
-    return Telegram(config['telegram'])
+        return GatewayTelegram(config, budget_dir)
+    return Telegram(config['telegram'], budget_dir)
 
 
 class Publisher:
@@ -1035,6 +1143,9 @@ class Publisher:
         entry['unconfirmed'] = warning
         if now < entry.get('retry_after_until', 0):
             return
+        if interval < entry.get('interval', interval):
+            entry['next_update'] = 0  # Work resumed on an idle card: show it now.
+        entry['interval'] = interval
         if not requested and now < entry.get('next_update', 0):
             return
         entry['next_update'] = now + interval
@@ -1074,13 +1185,13 @@ class Publisher:
             entry.pop('rejected_payload', None)
         if result and not result.get('ok'):
             code = result.get('error_code')
-            if result.get('not_submitted') is True and not message_id:
-                entry['attempted'] = False
-            elif code == 429:
+            if code == 429:
                 entry['next_update'] = now + max(30, result.get('parameters', {}).get('retry_after', 30))
                 entry['retry_after_until'] = entry['next_update']
                 if not message_id:
                     entry['attempted'] = False  # Explicitly rejected, not ambiguous.
+            elif result.get('not_submitted') is True and not message_id:
+                entry['attempted'] = False
             elif message_id and code == 400 and 'message to edit not found' in result.get('description', '').lower():
                 entry.pop('message_id')
                 entry['attempted'] = False
@@ -1109,12 +1220,12 @@ class Publisher:
         if message_id:
             payload = {'chat_id': entry['chat_id'], 'message_id': message_id}
             result = self.telegram.call('deleteMessage', payload, background=background, topic=entry.get('topic', 0), native_thread=entry.get('native_thread'))
-            if result and result.get('not_submitted') is True:
-                return
             if result and result.get('error_code') == 429:
                 entry['cleanup_retry'] = time.time() + max(30, result.get('parameters', {}).get('retry_after', 30))
                 self.save()
                 return  # An edit fallback shares the same known cooldown.
+            if result and result.get('not_submitted') is True:
+                return
             absent = result and result.get('error_code') == 400 and 'message to delete not found' in result.get('description', '').lower()
             outcome = 'already_absent' if absent else 'deleted'
             if not (result and result.get('ok') and result.get('result') is True) and not absent:
@@ -1491,6 +1602,7 @@ def run(args):
         return
     lock = open(state / 'observer.lock', 'a', opener=lambda p, f: os.open(p, f, 0o600))
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    budget_dir = pathlib.Path(getattr(args, 'telegram_budget_dir', None) or state / 'telegram-budget')
     bridge = readonly(config['db_path'])
     portable_supported = any(column['name'] == 'execution_harness'
                              for column in bridge.execute("PRAGMA table_info(turns)"))
@@ -1501,7 +1613,7 @@ def run(args):
     background_cache = {}
     if args.restore_topic_markers:
         try:
-            markers = TopicMarkers(telegram_transport(config), state / 'topic-markers.json')
+            markers = TopicMarkers(telegram_transport(config, budget_dir), state / 'topic-markers.json')
             markers.update(bridge, {}, restore=True)
             print(json.dumps({'schema': 'telecodex.topic-marker-retirement/v1',
                               'outcomes': {key: item['phase'] for key, item in markers.state.items()}}))
@@ -1511,7 +1623,7 @@ def run(args):
         return
     native_home = pathlib.Path(os.environ.get('CODEX_HOME', pathlib.Path.home() / '.codex'))
     native_db = readonly(native_home / 'state_5.sqlite')
-    publisher = None if args.probe else Publisher(telegram_transport(config), state / 'messages.json')
+    publisher = None if args.probe else Publisher(telegram_transport(config, budget_dir), state / 'messages.json')
     markers = TopicMarkers(publisher.telegram, state / 'topic-markers.json') if publisher and args.topic_markers else None
     stopped = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
@@ -1693,9 +1805,12 @@ def run(args):
                     active_text = with_goal(active_text, goal)
                     observations.append({'status': status.get('type'), 'visible': bool(text), 'working': work_active, 'command': bool(command)})
                     if publisher:
+                        # A card without live work (pending requests, delivery or
+                        # goal notes) only changes by its clocks: edit it rarely.
+                        interval = 30 if work_active or command else BACKGROUND_INTERVAL
                         publications.append((key, topic['chat_id'], topic['thread_id'],
                                              command['operation'] if command else reader.request_id or reader.turn_id, text, now,
-                                             active_text, position, pending_markup(pending), tid))
+                                             active_text, position, pending_markup(pending), tid, interval))
                 # Publish the native snapshot before automatic Telegram delivery can wait.
                 cache.update(reports, bindings, weekly, contexts)
                 topic_snapshot['connected'] = True
@@ -1772,6 +1887,9 @@ if __name__ == '__main__':
     parser.add_argument('--state-dir', required=True)
     parser.add_argument('--claude-console-state',
                         help='Claude console state root (default ~/.local/state/dm-claude-console)')
+    parser.add_argument('--telegram-budget-dir',
+                        help='owner-only directory shared by every process that holds this bot, for its '
+                             'Telegram cooldown and automatic-call budget (default: STATE_DIR/telegram-budget)')
     parser.add_argument('--pending-update-record', help='owner-only heartbeat receipt for an explicitly configured finite bot updater')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--probe', action='store_true', help='read-only; no token or Telegram calls')
