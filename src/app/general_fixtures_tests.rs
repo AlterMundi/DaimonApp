@@ -1095,6 +1095,93 @@ async fn claude_general_dispatches_an_earlier_original() {
     );
 }
 
+/// A work record configured: session_request and dispatch replies carry the
+/// target project's open agreements, and record_add records an agreement in
+/// one call with the turn's original as its origin.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_sees_open_agreements_and_records_one() {
+    let mut fixture = Fixture::new(false, false).with_work_topic();
+    let record = tempfile::tempdir().unwrap();
+    std::fs::write(
+        record.path().join("project.json"),
+        r#"{"name":"example-goals"}"#,
+    )
+    .unwrap();
+    let calls = record.path().join("calls");
+    let script = format!(
+        "echo \"$*\" >> '{}'; case \"$3\" in list) echo '[{{\"alias\":\"eg-1a2b3c4d\",\"title\":\"Show agreements\",\"state\":\"in-progress\"}}]';; new) echo 'eg-5e6f7a8b 5e6f7a8b-0000-4000-8000-000000000000'; echo 'commit 0123abcd';; esac",
+        calls.display()
+    );
+    fixture.config.interaction.as_mut().unwrap().work_record =
+        Some(crate::interaction::WorkRecordConfig {
+            root: record.path().to_path_buf(),
+            command: vec!["sh".into(), "-c".into(), script, "sh".into()],
+            timeout_seconds: Some(5),
+        });
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(work, "codex-work")
+        .unwrap();
+    fixture.script(json!({"when":"Agreed","calls":[
+        ["session_request", {"request_id":"agreements-1","selector":"t5","text":"Please start the agreed work"}],
+        ["inputs", {}],
+        ["dispatch", {"input_ref":"$INPUT","destinations":[{"selector":"work","relation":"new","requests":[]}]}],
+        ["record_add", {"title":"Show open agreements on session_request","paths":["src/app/agreements.rs"]}],
+        ["record_add", {"title":"two\nlines"}]
+    ]}));
+    let original = human_original(&app, entry, "Agreed: show the open agreements").await;
+    reply(&app, &original).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 5, "{replies:#?}");
+    let request = body(&replies[0]);
+    assert_eq!(request["kind"], "local_session_request", "{request}");
+    let open = &request["open_agreements"]["records"][0];
+    assert_eq!(open["record"], "example-goals", "{request}");
+    assert_eq!(open["targets"], json!(["t5"]), "{request}");
+    assert_eq!(
+        open["items"][0],
+        "eg-1a2b3c4d [in-progress] Show agreements"
+    );
+    let routed = body(&replies[2]);
+    assert_eq!(
+        routed["kind"], "integrator_routing_outcomes",
+        "{:#?}",
+        replies[2]
+    );
+    assert_eq!(
+        routed["open_agreements"]["records"][0]["items"], open["items"],
+        "{routed}"
+    );
+    let added = body(&replies[3]);
+    assert_eq!(added["kind"], "record_item", "{added}");
+    assert_eq!(added["cite"], "Record: eg-5e6f7a8b");
+    assert_eq!(added["committed"], true);
+    assert_eq!(body(&replies[4])["kind"], "record_add_rejected");
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    let new = calls.lines().find(|line| line.contains(" new ")).unwrap();
+    assert!(
+        new.contains("--commit")
+            && new.contains("--origin ")
+            && new.contains("--field paths=src/app/agreements.rs"),
+        "{calls}"
+    );
+    assert!(
+        new.ends_with("-- Show open agreements on session_request"),
+        "{calls}"
+    );
+    // The listing is cached: one read served both replies.
+    assert_eq!(
+        calls.lines().filter(|line| line.contains(" list ")).count(),
+        1,
+        "{calls}"
+    );
+}
+
 /// A heartbeat batch delivered to a Claude-served general is a coordination
 /// parent of its delivery turn: coordination_inputs lists it, a session
 /// request and the general's own goal anchor on it, and an earlier human

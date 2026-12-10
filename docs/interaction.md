@@ -812,6 +812,29 @@ remain unchanged until a session explicitly changes its own goal. No global
 Stop or automatic resume is added, and uncertain inputs are never replayed.
 Consult-only arbiter topics refuse goals from every surface.
 
+### Open agreements and the project work record
+
+The optional `[interaction.work_record]` setting names a project work record
+(daimon-matrix `specs/work-record.md`): `root` (the record used when a
+topic's folder has no `record/project.json` of its own at or above it),
+`command` (for example `["python3", "<path>/work_record.py"]`) and an
+optional `timeout_seconds` (default 5). With it, Gateway:
+
+- adds `open_agreements` to every `session_request` and `dispatch` reply:
+  the target project's open items, in progress first, at most twelve lines of
+  `<alias> [<state>] <title>`, grouped by record;
+- puts the same list at the top of a receiving topic's handoff turn as
+  attributed context;
+- offers `record_add` (`title`, optional `paths`, optional
+  `parent_instruction`), which records an explicit agreement as an item and
+  commits it with one `work_record.py new --commit` call.
+
+The list is read at most once a minute per record. A record that cannot be
+read shows nothing and never blocks or delays a request beyond the timeout.
+Nothing is gated: commits cite agreed items with a `Record: <alias>` trailer,
+checked before push by `work_record.py refs --pre-push` only when a commit
+changes files an open item names in `paths`.
+
 Gateway reserves a reply to an accepted direct Telegram message from the same
 Claude exchange even if the worker declares coverage only for earlier work.
 Declared coverage and completion stay intact. An existing public delivery to

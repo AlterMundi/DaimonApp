@@ -492,7 +492,7 @@ pub(super) fn tool_call(
             let attributed_return = portable_local.is_some()
                 && app.shared.store.interaction_author(&request.native_turn,human)?
                     .is_some_and(|author| matches!(author["kind"].as_str(),Some("session_result" | "quota_recovery")));
-            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "targets" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "rename" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | "topic_workspace" | "arbiter_usage" | crate::store::COORDINATION_GRAPH) && !super::team_board::is_operation(&args.operation) {
+            if portable_local.is_some() && !matches!(args.operation.as_str(), "capabilities" | "targets" | "inputs" | "coordination_inputs" | "session_requests" | "session_request" | "goal" | "rename" | "session_request_cancel" | "session_holds" | "session_receive" | "topic_history" | "project_checkpoint_shadow" | "topic_workspace" | "arbiter_usage" | "record_add" | crate::store::COORDINATION_GRAPH) && !super::team_board::is_operation(&args.operation) {
                 bail!("Operation is unavailable for this work session");
             }
             if portable_local.is_some() && args.operation=="capabilities" && args.arguments==json!({}) {
@@ -540,6 +540,7 @@ pub(super) fn tool_call(
                 catalog["destinations"]=destinations(catalog["targets"].as_array().map(Vec::as_slice).unwrap_or_default());
                 super::team_board::capabilities(&mut catalog, cfg.entry()==key);
                 catalog["operations"][super::session_goal::OPERATION]=super::session_goal::capability();
+                super::agreements::capabilities(&app.shared,&mut catalog);
                 if !cfg.arbiter_topics.is_empty() {
                     catalog["operations"]["arbiter_usage"]=json!({});
                     catalog["arbiters"]=arbiter_capability();
@@ -555,7 +556,7 @@ pub(super) fn tool_call(
                 }
 
                 "capabilities" if args.arguments==json!({})=>{let mut capabilities=json!({"schema":"telecodex.local-session/v1","operations":{"capabilities":{},"inputs":{}, "coordination_inputs":{},"companion_hint":super::presentation::companion_capability(&app)?,"session_requests":request_read_capability(),"session_receive":{"arguments":{"request_id":"retained local request id; select existing canonical result without rerunning helper","include_requests":"optional true to include the recent inventory"}},"session_request":{"arguments":{"parent_instruction":"accepted human instruction or first attributed handoff in this execution","request_id":"stable caller-chosen alphanumeric/_/- identifier; never change to hide uncertainty","selector":"name or stable_selector from targets, or general (display_name is a label)","text":"selected session-authored question/context only, at most16000bytes","hold":"optional {start:{not_before: RFC3339}|{after_request:{request_id,outcome}}|{capacity:\"target\"}|{idle:\"target\"}|{all:[...]},expires_at: RFC3339}; max 7 days","report_to_topic":"omit for the default: a destination owned by the paired human that supports visible handoffs (targets visible_handoff) shows the request, its state and its result or terminal state in both topics; otherwise private. false keeps this request private"}}},"targets":app.shared.store.interaction_target_labels(&cfg)?,"policy":"Coordinate through one intermediate session when needed. A bounded number of new dependencies may use the same human instruction. Exact existing calls remain inspectable. An interview cannot send session-authored requests to its pinned source work; select a separate explicit human instruction instead. Acknowledge and continue other work or end this turn with deferred work; do not poll or wait in a tool loop. Current progress, completed results and exact native final evidence return as attributed context. A final answer without completed coverage leaves the dependency open. Native transport is not proof of incorporation. No new-session creation, human impersonation or cross-body operation."});capabilities["operations"]["session_holds"]=json!({"arguments":{"before":"optional next_before cursor"}});capabilities["operations"]["targets"]=targets_capability();capabilities["destinations"]=destinations(capabilities["targets"].as_array().map(Vec::as_slice).unwrap_or_default());capabilities["operations"][super::session_goal::OPERATION]=super::session_goal::capability();capabilities["operations"]["rename"]=json!({"arguments":{"title":"new name, 1-128 chars","parent_instruction":"a direct human input of this turn","selector":"optional stable tID; default this topic"},"description":"Rename the Telegram topic and its sessions, as the human /rename does. No model turn."});capabilities["operations"]["session_request_cancel"]=json!({"arguments":{"request_id":"held request UUID","original_instruction":"accepted human original in this turn"}});capabilities["operations"]["project_checkpoint_shadow"]=project_shadow_capability();capabilities["operations"]["topic_workspace"]=topic_workspace_capability();capabilities["operations"][crate::store::COORDINATION_GRAPH]=coordination_graph_capability();super::workflows::capabilities(&mut capabilities,false);super::interactions::task_capabilities(&mut capabilities);super::team_board::capabilities(&mut capabilities,cfg.entry()==key);if app.shared.store.goal_delegation_allows_actor(human,key,&request.native_session)? {super::goal_controls::delegated_capabilities(&mut capabilities);}
-                    if !cfg.arbiter_topics.is_empty() {capabilities["operations"]["arbiter_usage"]=json!({});capabilities["arbiters"]=arbiter_capability();}Ok(capabilities)},
+                    if !cfg.arbiter_topics.is_empty() {capabilities["operations"]["arbiter_usage"]=json!({});capabilities["arbiters"]=arbiter_capability();}super::agreements::capabilities(&app.shared,&mut capabilities);Ok(capabilities)},
                 "arbiter_usage" if args.arguments==json!({}) =>{
                     Ok(json!({"arbiters":app.shared.store.arbiter_usage(human,key,&cfg)?}))
                 }
@@ -680,6 +681,26 @@ pub(super) fn tool_call(
                     }
                     Ok(json!({"request":app.shared.store.session_hold(human,&args.request_id)?}))
                 }
+                "record_add"=>{
+                    let Ok(add)=serde_json::from_value::<super::agreements::AddArgs>(args.arguments) else {
+                        return Ok(json!({"kind":"record_add_rejected","recorded":false,
+                            "reason":"Supply title (what was agreed), optional paths and optional parent_instruction from inputs."}));
+                    };
+                    if attributed_return {
+                        return Ok(json!({"kind":"record_add_rejected","recorded":false,
+                            "reason":"An attributed result is context; record an agreement from a turn with a current input."}));
+                    }
+                    let inputs=active_inputs()?;
+                    let origin=match add.parent_instruction.as_deref() {
+                        Some(parent) if !inputs.iter().any(|i| i.id==parent) => {
+                            return Ok(json!({"kind":"record_add_rejected","recorded":false,
+                                "reason":"parent_instruction must be an input of this turn; read inputs, or omit it."}));
+                        }
+                        Some(parent) => Some(parent.to_owned()),
+                        None => inputs.first().map(|i| i.id.clone()),
+                    };
+                    super::agreements::record_add(&app.shared,key,origin.as_deref(),add).await
+                }
                 "session_request"=>{
                     let Ok(mut args) = serde_json::from_value::<SendArgs>(args.arguments) else {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
@@ -778,6 +799,9 @@ pub(super) fn tool_call(
                         "native_thread":current.native_thread,"native_turn":current.native_turn
                     }));
                     let mut response=json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting_for":waiting_for,"continuation_saved":continuation_saved,"waiting":YIELD_GUIDANCE});
+                    if !goal_call && let Some(open)=super::agreements::for_targets(&app.shared,&[targets[0]]).await {
+                        response["open_agreements"]=open;
+                    }
                     if arbiter.is_some() {
                         response["arbiter"]=json!({"single_answer":true,
                             "quota_held_until":call.hold.as_ref().filter(|hold|hold.automatic).and_then(|hold| match &hold.spec.start {

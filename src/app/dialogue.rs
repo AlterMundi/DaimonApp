@@ -216,6 +216,7 @@ fn portable_operation(operation: &str) -> bool {
         "capabilities"
             | "targets"
             | "topic_workspace"
+            | "record_add"
             | "candidates"
             | "target_inputs"
             | "inputs"
@@ -547,6 +548,7 @@ pub(super) fn tool_call(
                     | "session_request_cancel"
                     | "session_receive"
                     | "topic_workspace"
+                    | "record_add"
             ) || super::team_board::is_operation(&args.operation)
                 || (args.operation == "goal" && request.harness.is_portable())
                 || args.operation == super::session_goal::OPERATION)
@@ -664,6 +666,7 @@ pub(super) fn tool_call(
                 capabilities["operations"]["coordination_inputs"]=json!({"arguments":{},"description":"Accepted direct originals and eligible attributed handoffs available to this execution. Use inputs for the original references accepted by dispatch."});
                 capabilities["operations"]["session_request"]=json!({"arguments":{"parent_instruction":"eligible instruction from coordination_inputs","request_id":"stable caller-chosen identifier","selector":"exact enrolled topic label or stable tID","text":"bounded coordination request with session authorship","report_to_topic":"omit for the default (visible in both topics when the paired human owns both and the destination supports it, otherwise private); false keeps it private","continuation":"optional, at most 4000 bytes: what you will do with the result when it returns. Save it and end this turn instead of waiting; the result brings it back once with this original"},"description":"Coordinate within the current original human instruction's shared budget. An attributed handoff permits bounded onward consultation. Nonblocking: yield the turn while the dependency works; newer human messages are served first."});
                 capabilities["operations"]["session_requests"]=json!({"arguments":{"request_id":"one exact request","list":"true for recent requests"},"description":"Read local coordination receipts, including actual transport and turn status."});
+                super::agreements::capabilities(shared,&mut capabilities);
                 if request.harness!=crate::execution::Harness::Codex {
                     capabilities["operations"]["capabilities"]=json!({"arguments":{"cursor":"optional next_cursor of a paged catalog"}});
                     return Ok(page_catalog(capabilities,catalog_cursor,PORTABLE_CATALOG_CHARS));
@@ -898,6 +901,7 @@ pub(super) fn tool_call(
             source.target_sessions=plan.iter().map(|(_,id,_)|*id).collect();
             if closed.is_cancelled() {bail!("Tool request closed before admission");}
             let selected=plan.into_iter().map(|(key,_,relation)|(key,relation)).collect::<Vec<_>>();
+            let targets=selected.iter().map(|(key,_)|*key).collect::<Vec<_>>();
             let admitted=shared.store.interaction_admit_entry_execution_plan(
                 key,human,execution,&source,&selected,&closed,Some(&cfg),
             )?;
@@ -911,7 +915,11 @@ pub(super) fn tool_call(
                 let current=shared.store.interaction_instruction(&i.id,human)?.context("Retained input unavailable")?;
                 results.push(json!({"target":i.target,"instruction":i.id,"requests":current.requests,"phase":current.phase.as_str(),"new_admission":fresh,"dispatch_error":error,"incorporation":"Not established by controller admission or native acceptance; inspect worker coverage"}));
             }
-            Ok(json!({"kind":"integrator_routing_outcomes","input_ref":args.input_ref,"original_ingress_update":args.input_ref.update(),"original_human":human,"results":results}))
+            let mut outcome=json!({"kind":"integrator_routing_outcomes","input_ref":args.input_ref,"original_ingress_update":args.input_ref.update(),"original_human":human,"results":results});
+            if let Some(open)=super::agreements::for_targets(shared,&targets).await {
+                outcome["open_agreements"]=open;
+            }
+            Ok(outcome)
         }).await;
         let result=match outcome {
             Ok(value)=>crate::execution::ToolReply::new(true,value.to_string()),

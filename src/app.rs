@@ -27,6 +27,7 @@ const ROOT_CHAT_TITLE: &str = "Root chat";
 #[cfg(unix)]
 mod acceptance_reactions;
 mod activity_telegram;
+mod agreements;
 mod artifact_outputs;
 mod attention;
 mod auth;
