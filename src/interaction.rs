@@ -344,6 +344,13 @@ pub struct InteractionConfig {
     /// retained Codex thread stays the entry's binding anchor and rollback.
     #[serde(default)]
     pub(crate) general_harness: Option<crate::execution::Harness>,
+    /// The harness of every topic Gateway first sees after this selection,
+    /// however it was created (a Telegram forum topic, `/topic`, a controller
+    /// creation). Omitted or `codex` keeps Codex. `claude` requires an
+    /// interaction-direct `claude_foreground`. The choice is recorded per topic
+    /// when its session starts; explicit targets and creation profiles win.
+    #[serde(default)]
+    pub(crate) new_topic_harness: Option<crate::execution::Harness>,
     /// The being's owner-selected display name, used when Gateway attributes
     /// a session's own changes (such as a goal it set) in a topic. Omitted
     /// shows "Daimon", the dashboard's default.
@@ -750,6 +757,11 @@ impl InteractionConfig {
             .unwrap_or(crate::execution::Harness::Codex)
     }
 
+    /// The harness selected for topics Gateway sees from now on, if any.
+    pub(crate) fn new_topic_harness(&self) -> Option<crate::execution::Harness> {
+        self.new_topic_harness
+    }
+
     /// The Claude worker that serves the general conversation when the owner
     /// selected Claude for it. See docs/general-conversation-harness.md.
     pub(crate) fn general_claude(&self, key: SessionKey) -> Option<&ForegroundConfig> {
@@ -822,6 +834,17 @@ impl InteractionConfig {
                 _ => false,
             },
             "The general conversation is served by Codex or by an interaction-direct Claude worker"
+        );
+        anyhow::ensure!(
+            match self.new_topic_harness {
+                None | Some(crate::execution::Harness::Codex) => true,
+                Some(crate::execution::Harness::Claude) => self
+                    .claude_foreground
+                    .as_ref()
+                    .is_some_and(|worker| worker.interaction_direct),
+                Some(_) => false,
+            },
+            "interaction.new_topic_harness is codex or claude; claude requires an interaction-direct claude_foreground"
         );
         if self.human_id <= 0
             || self.chat_id == 0
@@ -2004,6 +2027,7 @@ mod tests {
             max_active_workers: 2,
             arbiter_topics: vec![],
             general_harness: None,
+            new_topic_harness: None,
             daimon_name: None,
             idle_status_card_seconds: None,
             discover_owned_sessions: false,

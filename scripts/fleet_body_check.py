@@ -19,6 +19,7 @@ Checks (each one reports ok/fail with a short detail; "info" never fails):
 - claude_worker         interaction-direct Claude worker with --topic-models-v1 and --session-selection-v1
 - no_provider_fallback  [interaction.provider_fallback] enabled = false (no cross-provider fallback)
 - general_harness       the integrating conversation is served by Claude
+- new_topic_harness     every topic first seen from now on starts on Claude (interaction.new_topic_harness)
 - owner_profile         owner profile names an account pool; its and the pool's Claude Code are --expect-claude
 - pool                  pool file valid for the broker, failover on, at least --min-slots usable slots
                         (run on the pool host; a body served by the seat proxy is checked there)
@@ -56,11 +57,11 @@ import topic_harness_migration as thm  # noqa: E402
 
 SCHEMA = 'daimon-gateway.fleet-body-check/v1'
 CHECKS = ('gateway_release', 'running_gateway', 'teledaimon', 'claude_worker', 'no_provider_fallback',
-          'general_harness', 'owner_profile', 'pool', 'pool_logins', 'seat_isolation', 'console_profiles',
+          'general_harness', 'new_topic_harness', 'owner_profile', 'pool', 'pool_logins', 'seat_isolation', 'console_profiles',
           'topics_on_claude', 'topic_folders', 'uncertain_inputs', 'linger', 'reference_drift')
 # The checks each step adds; a step that fails before adding them fails every one.
 STEP_CHECKS = {
-    'config': ('teledaimon', 'claude_worker', 'no_provider_fallback', 'general_harness'),
+    'config': ('teledaimon', 'claude_worker', 'no_provider_fallback', 'general_harness', 'new_topic_harness'),
     'owner_profile': ('owner_profile', 'pool', 'pool_logins', 'seat_isolation'),
     'topics_on_claude': ('topics_on_claude', 'topic_folders', 'uncertain_inputs'),
 }
@@ -170,6 +171,7 @@ def check_config(report, config, teledaimon_unit, system):
     report.fingerprint.update({
         'worker.flags': sorted(f for f in command if f.startswith('--') and f != '--profile'),
         'interaction.general_harness': interaction.get('general_harness', 'codex'),
+        'interaction.new_topic_harness': interaction.get('new_topic_harness', 'codex'),
         'interaction.provider_fallback': fallback_on,
         'interaction.observer_model': interaction.get('observer_model'),
         'telegram.human_request_language': telegram.get('human_request_language'),
@@ -179,6 +181,8 @@ def check_config(report, config, teledaimon_unit, system):
                {'section': fallback_section is not None, 'enabled': fallback_on})
     report.add('general_harness', interaction.get('general_harness') == 'claude',
                {'general_harness': interaction.get('general_harness', 'codex')})
+    report.add('new_topic_harness', interaction.get('new_topic_harness') == 'claude',
+               {'new_topic_harness': interaction.get('new_topic_harness', 'codex')})
     return worker_profile(command)
 
 

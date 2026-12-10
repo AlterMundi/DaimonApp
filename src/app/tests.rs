@@ -6415,3 +6415,96 @@ async fn gateway_client_v1_original_submit_shares_the_telegram_admission_path() 
         .unwrap();
     assert_eq!(counts, (1, 1, "handled".into()));
 }
+
+/// With `interaction.new_topic_harness = "claude"`, a forum topic the human
+/// opens in Telegram is routed to Claude from its first message, in its own
+/// conversation folder, without a restart; a configured target keeps its
+/// own choice and a topic seen before the selection stays where it was.
+#[tokio::test]
+async fn new_forum_topics_take_the_owner_selected_harness_in_their_own_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let topics = root.path().join("topics");
+    std::fs::create_dir(&topics).unwrap();
+    let topics = topics.canonicalize().unwrap();
+    let mut config =
+        cold_interaction_config(root.path().join("db.sqlite"), root.path().into(), 100);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.claude_foreground = Some(
+        serde_json::from_value(serde_json::json!({
+            "transport":{"command":["/bin/true"],
+                "source":{"kind":"body","being_ref":format!("dm:being:v1:{}", "A".repeat(43)),
+                    "embodiment_id":"fixture-receiver"},"timeout_seconds":5},
+            "worker_command":["/bin/true","--topic-models-v1"],
+            "interaction_direct": true
+        }))
+        .unwrap(),
+    );
+    interaction.topic_workspace_root = Some(topics.clone());
+    interaction.targets =
+        serde_json::from_value(serde_json::json!([{"name":"Configured","topic_id":9}])).unwrap();
+    interaction.new_topic_harness = Some(crate::execution::Harness::Claude);
+    interaction.validate().unwrap();
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    let created = |id: i64, topic: i64, name: &str| -> crate::telegram::Update {
+        serde_json::from_value(serde_json::json!({"update_id":id,"message":{
+            "message_id":id,"message_thread_id":topic,"chat":{"id":100,"type":"private"},
+            "from":{"id":100,"is_bot":false,"first_name":"Human"},
+            "forum_topic_created":{"name":name,"icon_color":123}}}))
+        .unwrap()
+    };
+    app.process_update(created(2000, 88, "Field's notes"))
+        .await
+        .unwrap();
+    app.process_update(created(2001, 9, "Configured"))
+        .await
+        .unwrap();
+    let key = SessionKey::new(100, Some(88));
+    let engine = |key| routing::portable_topic(&app.shared, key).map(|(engine, _)| engine);
+    assert!(engine(key) == Some(crate::interaction::ForegroundEngine::Claude));
+    assert!(engine(SessionKey::new(100, Some(9))).is_none());
+    let folder = topics.join("Field_s notes--100-88");
+    let session = app.shared.store.get_session(key).unwrap().unwrap();
+    assert_eq!(session.cwd, folder);
+    assert!(folder.join(".daimon-topic").is_file());
+    assert_eq!(
+        app.shared.store.topic_folder(key, 100).unwrap(),
+        Some(folder)
+    );
+    let profile = routing::profile(&app.shared).unwrap();
+    assert_eq!(
+        profile.native_harness(key),
+        Some(crate::execution::Harness::Claude)
+    );
+    assert!(profile.portable_route(key).is_some());
+    // A first message whose creation event was never seen is prepared the
+    // same way before it is routed; the folder is named from its session.
+    let late = SessionKey::new(100, Some(89));
+    app.prepare_new_topic(late, 100, None);
+    assert!(engine(late) == Some(crate::interaction::ForegroundEngine::Claude));
+    assert_eq!(
+        app.shared.store.get_session(late).unwrap().unwrap().cwd,
+        topics.join("Topic--100-89")
+    );
+    // Preparing again changes nothing.
+    app.prepare_new_topic(late, 100, None);
+    assert_eq!(
+        app.shared.store.get_session(late).unwrap().unwrap().cwd,
+        topics.join("Topic--100-89")
+    );
+    // Removing the key keeps the recorded topics on Claude; removing their
+    // worker too is refused at startup rather than running them on Codex.
+    drop(app);
+    let interaction = config.interaction.as_mut().unwrap();
+    interaction.new_topic_harness = None;
+    let app = App::bootstrap(config.clone()).await.unwrap();
+    assert!(routing::portable_topic(&app.shared, key).is_some());
+    app.prepare_new_topic(SessionKey::new(100, Some(90)), 100, None);
+    assert!(routing::portable_topic(&app.shared, SessionKey::new(100, Some(90))).is_none());
+    drop(app);
+    config.interaction.as_mut().unwrap().claude_foreground = None;
+    let refused = App::bootstrap(config).await.err().unwrap();
+    assert!(
+        refused.to_string().contains("interaction-direct worker"),
+        "{refused:#}"
+    );
+}

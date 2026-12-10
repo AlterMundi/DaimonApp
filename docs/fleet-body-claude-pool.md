@@ -31,6 +31,11 @@ Every conversation of the body runs on Claude:
 
 - each topic target has `harness = "claude"`, and the general conversation has
   `general_harness = "claude"`;
+- every topic the human opens later starts on Claude too:
+  `new_topic_harness = "claude"`
+  ([interaction.md](interaction.md#default-harness-for-new-topics)). Without
+  it a new topic (a Telegram forum topic, `/topic`, a controller creation)
+  starts on Codex and has to be moved by hand;
 - there is no cross-provider fallback: set
   `[interaction.provider_fallback] enabled = false`. Released Gateways turn
   the fallback on when the section is absent, and releases that removed the
@@ -198,7 +203,14 @@ the old one, so confirm how to revoke a token before minting any.
    - **Never replay** a failed or uncertain input.
    - **Goals.** Paused and blocked goals stay with their status on the
      archived thread.
-6. **Move the general conversation** with `general_harness = "claude"`
+6. **Select Claude for new topics.** Add `new_topic_harness = "claude"` to
+   `[interaction]` in the same TOML, so it is adopted with the same restart.
+   It needs the owner profile's `consoleDefault` template (with the shared
+   pool) and `interaction.topic_workspace_root`; topics opened afterwards get
+   their own folder and a console from that template, with its `codeMode`.
+   Topics opened between the body's migration and this restart are still
+   Codex topics: move them with step 5.
+7. **Move the general conversation** with `general_harness = "claude"`
    ([general-conversation-harness.md](general-conversation-harness.md)).
    - Follow the preconditions of
      [general-conversation-cutover.md](general-conversation-cutover.md):
@@ -209,7 +221,7 @@ the old one, so confirm how to revoke a token before minting any.
      carried as the continuity seed. The fleet does not use the fresh-topic
      variant of the cutover document.
    - Settle uncertain deliveries by evidence only.
-7. **Deploy the Conversation app from the same release.**
+8. **Deploy the Conversation app from the same release.**
    - Copy the release's `dashboard/` and `scripts/` into a new directory
      and select it with the app unit's drop-in (`WorkingDirectory` and
      `PYTHONPATH`). Keep the previous directory, drop-in and unit file for
@@ -240,6 +252,26 @@ Allowed owner-control verbs during the pass:
 Never send `stop` or a bare `all` (a global Stop), and never use
 `input submit` to manufacture a test.
 
+## Bodies migrated before the new-topic harness
+
+A body that was moved before its Gateway release supported
+`interaction.new_topic_harness` still opens new topics on Codex. After the
+release that adds the key is deployed on it:
+
+1. Confirm the owner profile names `consoleDefault` with a template that
+   uses the shared pool, and that `interaction.topic_workspace_root` is set.
+2. Add `new_topic_harness = "claude"` under `[interaction]` in the body's
+   Gateway TOML (keep a copy of the previous file), and check it with
+   `daimon-gateway --preflight`.
+3. Restart the Gateway once, while no turn runs, as for any TOML change.
+4. Run `fleet_body_check.py`: `new_topic_harness` must pass.
+5. List the Codex-default topics opened since the body's migration with
+   `topic_harness_migration.py inventory` and move each with that tool.
+   Topics the human opens after the restart need nothing.
+
+Rollback is the previous TOML and one restart. Topics opened while the key
+was set keep Claude.
+
 ## Same behaviour as the reference body
 
 Every behaviour qualified on the reference body applies to every daimon by
@@ -247,6 +279,7 @@ default. A per-daimon difference is an explicit option, named in the check
 with `--option KEY`. Save the reference body's report and run each body
 against it with `--reference`. The `reference_drift` check lists every
 comparable value that differs: release, worker flags, general harness,
+new-topic harness,
 provider fallback, Observer model, language, identity selection, Claude Code
 version, model, effort and access mode.
 
@@ -274,7 +307,7 @@ Then confirm on the real path:
 
 - `--observe-status` of a topic names Code Mode and a pool slot;
 - the Conversation app runs the release's `dashboard/`. The check script
-  does not cover the app yet, so read it back as in cutover step 7;
+  does not cover the app yet, so read it back as in cutover step 8;
 - the being answers the next real message from its human on Claude;
 - the identity readback matches the being.
 

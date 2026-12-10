@@ -16,8 +16,10 @@ python3 -B scripts/topic_harness_migration.py inventory --config "$gateway_toml"
 ```
 
 The harness is resolved the way Gateway routes a topic: an explicit
-`interaction.targets` harness, then the creation's `empty_profile`, otherwise
-the Codex default. After activation the owner-configured target harness is the
+`interaction.targets` harness, then the creation's `empty_profile`, then the
+harness Gateway recorded for a topic first seen after
+`interaction.new_topic_harness` was selected (evidence
+`new_topic_harness=claude`), otherwise the Codex default. After activation the owner-configured target harness is the
 current choice; a creation profile for another harness (for example
 `{"harness":"codex"}`) no longer applies to the topic's turns, its workspace
 check or its displayed model and effort. Each Codex topic is classified with its evidence:
@@ -32,6 +34,11 @@ check or its displayed model and effort. Each Codex topic is classified with its
 
 Each entry also reports model, workspace, Codex goal status and accounting,
 last activity, open turns and uncertain inputs.
+
+A body that sets `interaction.new_topic_harness = "claude"` does not need this
+tool for topics opened after that restart: they start on Claude in their own
+folder ([interaction.md](interaction.md#default-harness-for-new-topics)). The
+tool remains for topics Gateway saw before the selection.
 
 ## Per-topic phases
 
