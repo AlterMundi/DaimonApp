@@ -4,7 +4,9 @@ mod portable;
 use super::*;
 use anyhow::bail;
 pub(crate) use portable::PortableSteerBegin;
-pub(super) use portable::portable_controller_input_on;
+pub(super) use portable::{
+    general_earlier_original_on, general_earlier_originals_on, portable_controller_input_on,
+};
 use serde::{Deserialize, Serialize};
 
 /// Untrusted client media progress attached to one original, never hearing proof.

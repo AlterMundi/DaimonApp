@@ -220,6 +220,9 @@ async fn drain(shared: &Arc<AppShared>, key: SessionKey, human: i64, files: bool
             }
         }
         shared.store.topic_publication_finish(publication.id)?;
+        // A sent part of an answer may finish its originals (done): send that
+        // stage now, not at the next unrelated wake.
+        super::acceptance_reactions::wake(shared);
         if publication.kind == "handoff_acknowledgement" {
             shared.handoff_ready.notify_one();
         }

@@ -866,7 +866,7 @@ pub(super) fn controller_parent_eligible_on(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(true);
     };
-    if goal_root_on(conn, parent)? {
+    if goal_root_on(conn, parent)? || general_delivery_root_on(conn, parent, &author)? {
         return Ok(true);
     }
     if author["kind"] == "session_result" {
@@ -890,6 +890,144 @@ pub(super) fn controller_parent_eligible_on(
     }
     Ok(coordination_root_on(conn, human, parent)?.is_some()
         && paired_request_parent_on(conn, parent)?)
+}
+
+/// The source channel of a duty delivery retained as the coordination parent
+/// of the Claude-served general's delivery turn.
+pub(crate) const GENERAL_DELIVERY_CHANNEL: &str = "local-general-delivery";
+/// The author kind of that parent: Gateway delivered it to the general; the
+/// paired human did not write it.
+const GENERAL_DELIVERY_AUTHOR: &str = "general_delivery";
+
+/// Retain the duty delivery a running Claude turn of the general carries as
+/// that turn's accepted coordination parent, once per delivery attempt. A
+/// Codex general coordinates from such a turn through the return it holds; a
+/// Claude general's turn holds the delivery itself, so a heartbeat batch (or
+/// any other duty) can ask another topic with the general's own text, attach
+/// context and receive the result, attributed to Gateway and never to the
+/// human. Only the exact running delivery turn `local` selects it.
+fn general_delivery_parent_on(
+    tx: &Connection,
+    delivery: &super::general_deliveries::GeneralDeliveryRecord,
+    caller: SessionKey,
+    local: i64,
+    original: &str,
+    instance: &str,
+) -> Result<Option<Instruction>> {
+    use crate::interaction::TransportPhase;
+
+    let human = delivery.human;
+    if delivery.local_turn != Some(local)
+        || delivery.body.trim().is_empty()
+        || super::stopping::fenced_on(tx, caller)?
+        || super::maintenance_writer_held_on(tx, caller)?
+    {
+        return Ok(None);
+    }
+    let source = SourceInput {
+        telegram_files: vec![],
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+        channel: GENERAL_DELIVERY_CHANNEL.into(),
+        event_id: delivery.input_id.clone(),
+        update_id: None,
+        human_id: human,
+        target_sessions: vec![],
+        origin: crate::interaction::ReturnRoute {
+            chat_id: caller.chat_id,
+            thread_id: caller.thread_id,
+            message_id: None,
+        },
+        text: delivery.body.clone(),
+    };
+    let (mut parent, fresh) = crate::store::PORTABLE_ORIGINAL_TURN
+        .sync_scope(Some(local), || {
+            super::interaction::retain_direct_parent_on(tx, &source, caller, instance)
+        })?;
+    if fresh {
+        let epoch = current_epoch(tx, human)?;
+        parent.phase = TransportPhase::Accepted;
+        parent.local_turn = Some(local);
+        parent.native_turn = Some(original.into());
+        save_epoch(tx, &mut parent, &epoch)?;
+        tx.execute(
+            "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+            [&parent.id],
+        )?;
+        tx.execute(
+            "INSERT INTO interaction_direct_parents VALUES(?1)",
+            [&parent.id],
+        )?;
+        let author = serde_json::json!({"kind":GENERAL_DELIVERY_AUTHOR,"authorized_human":human,
+            "delivery":delivery.id,"delivery_kind":delivery.kind,"local_turn":local});
+        tx.execute(
+            "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+            params![parent.input_id, author.to_string()],
+        )?;
+    } else if parent.local_turn != Some(local) || parent.native_turn.as_deref() != Some(original) {
+        return Ok(None);
+    }
+    Ok(Some(parent))
+}
+
+/// A retained delivery parent is a coordination root of the paired human's
+/// general, as its direct human original is: it was admitted in the human's
+/// current admission generation for the general's own delivery turn.
+fn general_delivery_root_on(
+    conn: &Connection,
+    parent: &Instruction,
+    author: &Value,
+) -> Result<bool> {
+    if author["kind"] != GENERAL_DELIVERY_AUTHOR
+        || author["authorized_human"].as_i64() != Some(parent.human_id)
+        || author["local_turn"].as_i64().is_none()
+        || author["local_turn"].as_i64() != parent.local_turn
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents WHERE instruction=?1)",
+        [&parent.id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// The delivery parent of the exact running delivery turn that retained it.
+fn general_delivery_owned_on(
+    conn: &Connection,
+    parent: &Instruction,
+    caller: SessionKey,
+    human: i64,
+    native: &str,
+    instance: &str,
+) -> Result<bool> {
+    let Some(local) = parent.local_turn else {
+        return Ok(false);
+    };
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(false);
+    };
+    let bound: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
+            WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4
+              AND u.allowed=1 AND s.codex_thread_id=?5)",
+        params![
+            parent.target_session,
+            caller.chat_id,
+            caller.thread_id,
+            human,
+            native
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(bound
+        && general_delivery_root_on(conn, parent, &author)?
+        && super::general_deliveries::general_delivery_controller_record_on(
+            conn, local, caller, human, instance,
+        )?
+        .is_some_and(|delivery| author["delivery"] == delivery.id.as_str()))
 }
 
 /// The current human original of a Claude-served general's own turn, retained
@@ -955,7 +1093,7 @@ fn coordination_root_with(
     let Some(author) = author_on(conn, &parent.input_id)? else {
         return Ok(Some(parent.clone()));
     };
-    if goal_root_on(conn, parent)? {
+    if goal_root_on(conn, parent)? || general_delivery_root_on(conn, parent, &author)? {
         return Ok(Some(parent.clone()));
     }
     if author["kind"] != "session_request" {
@@ -1138,7 +1276,10 @@ impl Store {
     /// turn, retained once as that turn's accepted direct parent, as a Codex
     /// general retains it on native acceptance. Only the exact running portable
     /// turn that committed this original selects it; a delivery turn, another
-    /// turn or an ineligible original selects nothing.
+    /// turn or an ineligible original selects nothing. A duty delivery turn
+    /// (heartbeat, workflow or routed return, Tribu, quota, alert or goal)
+    /// selects its exact delivery instead, attributed to Gateway, never to
+    /// the human: see `general_delivery_parent_on`.
     pub(crate) fn general_claude_direct_parent(
         &self,
         caller: SessionKey,
@@ -1150,16 +1291,23 @@ impl Store {
 
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if super::general_deliveries::general_delivery_controller_on(
+        if let Some(delivery) = super::general_deliveries::general_delivery_controller_record_on(
             &tx,
             local,
             caller,
             human,
             &self.instance_id,
-        )?
-        .is_some()
-        {
-            return Ok(None);
+        )? {
+            let parent = general_delivery_parent_on(
+                &tx,
+                &delivery,
+                caller,
+                local,
+                original,
+                &self.instance_id,
+            )?;
+            tx.commit()?;
+            return Ok(parent);
         }
         let input = super::conversation_inputs::portable_controller_input_on(
             &tx,
@@ -1614,7 +1762,8 @@ impl Store {
             p.phase == crate::interaction::TransportPhase::Accepted
                 && p.native_turn.as_deref() == Some(turn)
                 && (tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id JOIN turns t ON t.session_id=s.id WHERE s.id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND s.creator_user_id=?4 AND u.allowed=1 AND s.codex_thread_id=?5 AND t.id=?6 AND t.native_thread_id=?5 AND t.status='running')",params![p.target_session,caller.chat_id,caller.thread_id,human,native,p.local_turn],|r|r.get(0))?
-                    || general_claude_parent_on(&tx, &p, caller, human, native, turn, &self.instance_id)?)
+                    || general_claude_parent_on(&tx, &p, caller, human, native, turn, &self.instance_id)?
+                    || general_delivery_owned_on(&tx, &p, caller, human, native, &self.instance_id)?)
         };
         let withdrawn:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM interaction_session_withdrawals WHERE parent_instruction=?)",[parent],|r|r.get(0))?;
         if !caller_owned

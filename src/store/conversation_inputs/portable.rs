@@ -198,6 +198,95 @@ pub(in crate::store) fn portable_controller_input_on(
     Ok(input)
 }
 
+/// An original of the Claude-served general that an earlier (or the current)
+/// turn of the same entry already delivered to its native session, selected
+/// by a later running Claude turn of that general. As on Codex, the general
+/// routes or attaches any retained original of its own entry binding and
+/// admission generation, not only the one that opened the current turn.
+/// The caller's turn must be a running Claude turn of the entry's current
+/// generation; the original must be the paired human's own, delivered to the
+/// general (never a Tribu, signed Matrix or undelegated foreground source)
+/// and still admitted.
+pub(in crate::store) fn general_earlier_original_on(
+    conn: &Connection,
+    local: i64,
+    key: SessionKey,
+    human: i64,
+    writer: &str,
+    id: &str,
+) -> Result<ConversationInput> {
+    let caller: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id
+           JOIN conversation_entry_generations g ON g.session_id=t.session_id
+           WHERE t.id=?1 AND t.from_user_id=?2 AND s.chat_id=?3 AND s.thread_id=?4
+             AND s.creator_user_id=?2 AND t.status='running' AND t.completed_at IS NULL
+             AND t.execution_harness='claude' AND t.execution_generation=g.generation
+             AND t.native_thread_id IS NOT NULL)",
+        params![local, human, key.chat_id, key.thread_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        caller,
+        "Controller turn is not a running turn of the Claude-served general"
+    );
+    let input = read_on(conn, id, human)?;
+    let delivered: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND from_user_id=?3
+           AND execution_harness='claude' AND native_thread_id IS NOT NULL)",
+        params![input.local_turn, input.session, human],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        input.entry == key
+            && input
+                .portable
+                .as_ref()
+                .is_some_and(|selection| selection.harness == Harness::Claude)
+            && input.paired_actor
+            && input.private_matrix.is_none()
+            && input.tribu_source.is_none()
+            && (input.foreground_dialogue.is_none() || input.foreground_delegation.is_some())
+            && !input.text.trim().is_empty()
+            && matches!(
+                input.phase.as_str(),
+                "sending" | "steering" | "accepted" | "claude_replied"
+            )
+            && delivered
+            && admitted_on(conn, &input, writer)?,
+        "Original is not a delivered original of this general's current generation"
+    );
+    crate::store::matrix::unclaimed_on(conn, human, "conversation", &input.id, None)?;
+    Ok(input)
+}
+
+/// The recent originals of the Claude-served general a running turn may
+/// still route (see `general_earlier_original_on`), newest first.
+pub(in crate::store) fn general_earlier_originals_on(
+    conn: &Connection,
+    local: i64,
+    key: SessionKey,
+    human: i64,
+    writer: &str,
+    limit: usize,
+) -> Result<Vec<ConversationInput>> {
+    let mut query = conn.prepare(
+        "SELECT c.id FROM conversation_inputs c JOIN sessions s ON s.id=c.session_id
+         WHERE c.human_id=?1 AND s.chat_id=?2 AND s.thread_id=?3 AND c.retired=0
+           AND c.phase IN ('sending','steering','accepted','claude_replied')
+         ORDER BY c.created_at DESC LIMIT 32",
+    )?;
+    let ids = query
+        .query_map(params![human, key.chat_id, key.thread_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids
+        .iter()
+        .filter_map(|id| general_earlier_original_on(conn, local, key, human, writer, id).ok())
+        .take(limit)
+        .collect())
+}
+
 pub(super) fn recover_retired_writer(conn: &Connection, writer: &str) -> Result<()> {
     conn.execute(
         "UPDATE turns SET status='failed',completed_at=?2

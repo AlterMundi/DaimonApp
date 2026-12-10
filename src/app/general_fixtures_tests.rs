@@ -1045,6 +1045,133 @@ async fn claude_general_reviews_its_heartbeat_batch() {
     assert_eq!(body(&replies[0])["reviewed"], true, "{replies:#?}");
 }
 
+/// An earlier original of a Claude-served general stays routable from a later
+/// turn, as a Codex general routes any retained original of its entry:
+/// `inputs` lists it after the current one and `dispatch` admits it.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_dispatches_an_earlier_original() {
+    let fixture = Fixture::new(false, false).with_work_topic();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(work, "codex-work")
+        .unwrap();
+    let first = human_original(&app, entry, "Ask the work topic to check the targets").await;
+    reply(&app, &first).await;
+    fixture.script(json!({"when":"Report it","calls":[
+        ["inputs", {}],
+        ["dispatch", {"input_ref":first,"destinations":[{"selector":"work","relation":"new","requests":[]}]}],
+        ["dispatch", {"input_ref":"$INPUT","destinations":[{"selector":"work","relation":"new","requests":[]}]}],
+        ["dispatch", {"input_ref":first,"destinations":[{"selector":"work","relation":"new","requests":[]}]}]
+    ]}));
+    let second = human_original(&app, entry, "Report it to the work topic as well").await;
+    reply(&app, &second).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 4, "{replies:#?}");
+    assert!(replies.iter().all(|r| r["success"] == true), "{replies:#?}");
+    let inputs = body(&replies[0]);
+    assert_eq!(inputs["inputs"][0]["input_ref"], json!(second), "{inputs}");
+    assert_eq!(inputs["inputs"][0]["current_turn"], true, "{inputs}");
+    assert_eq!(inputs["inputs"][1]["input_ref"], json!(first), "{inputs}");
+    assert_eq!(inputs["inputs"][1]["current_turn"], false, "{inputs}");
+    let earlier = body(&replies[1]);
+    assert_eq!(earlier["input_ref"], json!(first), "{earlier}");
+    assert_eq!(earlier["results"][0]["new_admission"], true, "{earlier}");
+    assert_eq!(body(&replies[2])["results"][0]["new_admission"], true);
+    // The same selection again is the same admission, never a second one.
+    let again = body(&replies[3]);
+    assert_eq!(again["results"][0]["new_admission"], false, "{again}");
+    assert_eq!(
+        again["results"][0]["instruction"],
+        earlier["results"][0]["instruction"]
+    );
+}
+
+/// A heartbeat batch delivered to a Claude-served general is a coordination
+/// parent of its delivery turn: coordination_inputs lists it, a session
+/// request and the general's own goal anchor on it, and an earlier human
+/// original can still be dispatched from that turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_heartbeat_turn_coordinates() {
+    let fixture = Fixture::new(true, false).with_work_topic();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .set_session_codex_thread(work, "codex-work")
+        .unwrap();
+    configure_mailbox_heartbeat(&app, entry);
+    let earlier = human_original(&app, entry, "Keep the work topic informed").await;
+    reply(&app, &earlier).await;
+    fixture.script(json!({"when":"heartbeat_attention","calls":[
+        ["coordination_inputs", {}],
+        ["session_request", {"parent_instruction":"$PARENT","request_id":"heartbeat-ask-1",
+            "selector":"t5","text":"A peer mail arrived; please review it"}],
+        ["session_goal", {"action":"status"}],
+        ["inputs", {}],
+        ["dispatch", {"input_ref":"$INPUT","destinations":[{"selector":"work","relation":"new","requests":[]}]}],
+        ["matrix_status", {}],
+        ["heartbeat_reported", {"return_id":"$RETURN","revision":"$REVISION"}]
+    ]}));
+    fixture.mail("1");
+    tick_now(&app, entry).await;
+    let replies = wait_for("the heartbeat turn", || {
+        let replies = fixture.replies();
+        (replies.len() == 7).then_some(replies)
+    })
+    .await;
+    let named = |operation: &str| reply_named(&replies, operation)[0].clone();
+    let inputs = body(&named("coordination_inputs"));
+    assert_eq!(inputs["inputs"].as_array().unwrap().len(), 1, "{inputs}");
+    let parent = &inputs["inputs"][0];
+    assert_eq!(parent["author"]["kind"], "general_delivery", "{inputs}");
+    assert_eq!(
+        parent["author"]["delivery_kind"], "heartbeat_attention",
+        "{inputs}"
+    );
+    assert_eq!(parent["eligible_human_parent"], false, "{inputs}");
+    assert_eq!(parent["eligible_coordination_parent"], true, "{inputs}");
+    let request = body(&named("session_request"));
+    assert_eq!(request["kind"], "local_session_request", "{request}");
+    assert_eq!(request["new_admission"], true, "{request}");
+    assert_eq!(
+        request["request"]["parent_instruction"],
+        parent["instruction"]
+    );
+    let goal = body(&named("session_goal"));
+    assert_eq!(goal["kind"], "goal", "{goal}");
+    assert_eq!(goal["admitted"], true, "{goal}");
+    let originals = body(&named("inputs"));
+    assert_eq!(
+        originals["inputs"][0]["input_ref"],
+        json!(earlier),
+        "{originals}"
+    );
+    assert_eq!(originals["inputs"][0]["current_turn"], false, "{originals}");
+    let routed = named("dispatch");
+    assert_eq!(routed["success"], true, "{routed}");
+    assert_eq!(
+        body(&routed)["results"][0]["new_admission"],
+        true,
+        "{routed}"
+    );
+    // An argument error names its cause after the generic text.
+    let status = named("matrix_status");
+    assert_eq!(status["success"], false, "{status}");
+    assert!(
+        status["text"].as_str().unwrap().contains("Cause: "),
+        "{status}"
+    );
+    assert_eq!(named("heartbeat_reported")["success"], true);
+}
+
 // --- Topic workspace and human tasks from a Claude-served general ---
 
 /// topic_workspace status and the live task operations (publish_tasks,

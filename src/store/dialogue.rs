@@ -249,6 +249,9 @@ pub(super) fn dispatched_source_on(
 pub(crate) enum EntryExecution<'a> {
     Codex(&'a str),
     Portable(i64),
+    /// A running Claude turn of the general selecting another retained
+    /// original of its own entry (see `interaction_general_original`).
+    GeneralOriginal(i64),
 }
 
 impl Store {
@@ -313,6 +316,54 @@ impl Store {
         )?;
         super::matrix::unclaimed_on(&conn, human, "conversation", &input.id, None)?;
         Ok(conversation_source(&input))
+    }
+
+    /// Another delivered original of the Claude-served general that its
+    /// running turn `local` may route or attach, as a Codex general selects
+    /// any retained original of its entry.
+    pub(crate) fn interaction_general_original(
+        &self,
+        key: SessionKey,
+        human: i64,
+        local: i64,
+        reference: &InputReference,
+    ) -> Result<SourceInput> {
+        let InputReference::Conversation(id) = reference else {
+            bail!("Select the conversation original of the general");
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let input = super::conversation_inputs::general_earlier_original_on(
+            &conn,
+            local,
+            key,
+            human,
+            &self.instance_id,
+            id,
+        )?;
+        Ok(conversation_source(&input))
+    }
+
+    /// The recent originals of the Claude-served general its running turn
+    /// `local` may still route, newest first.
+    pub(crate) fn interaction_general_originals(
+        &self,
+        key: SessionKey,
+        human: i64,
+        local: i64,
+        limit: usize,
+    ) -> Result<Vec<SourceInput>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(super::conversation_inputs::general_earlier_originals_on(
+            &conn,
+            local,
+            key,
+            human,
+            &self.instance_id,
+            limit,
+        )?
+        .iter()
+        .map(conversation_source)
+        .collect())
     }
 
     pub fn interaction_entry_references(
@@ -487,6 +538,20 @@ impl Store {
                 original_on(&tx, key, human, native, &reference, &source.channel, false)?.0,
                 None,
             ),
+            EntryExecution::GeneralOriginal(local) => {
+                let InputReference::Conversation(id) = &reference else {
+                    bail!("Select the conversation original of the general");
+                };
+                let input = super::conversation_inputs::general_earlier_original_on(
+                    &tx,
+                    local,
+                    key,
+                    human,
+                    &self.instance_id,
+                    id,
+                )?;
+                (conversation_source(&input), Some(input))
+            }
             EntryExecution::Portable(local) => {
                 // A Claude quota continuation of the general admits the refused
                 // Codex original as that Codex entry would have.

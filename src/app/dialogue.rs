@@ -740,6 +740,29 @@ pub(super) fn tool_call(
             }
             if request.tool=="interaction_inputs" {
                 if request.arguments!=json!({}) {bail!("Unexpected input query arguments");}
+                let general_claude = shared.config.interaction.as_ref().is_some_and(|cfg| cfg.general_claude(key).is_some());
+                if request.harness != crate::execution::Harness::Codex && general_claude {
+                    // The Claude-served general lists the original of this turn
+                    // first, then the earlier originals it may still route.
+                    let current = shared.store.interaction_portable_entry_source(key,human,request.local_turn).ok();
+                    let earlier = shared.store.interaction_general_originals(key,human,request.local_turn,12)?;
+                    let mut inputs = vec![];
+                    for (source, is_current) in current.iter().map(|s| (s, true))
+                        .chain(earlier.iter().filter(|s| current.as_ref().is_none_or(|c| c.event_id != s.event_id)).map(|s| (s, false)))
+                    {
+                        let order=shared.store.interaction_source_order(source)?;
+                        inputs.push(json!({
+                            "input_ref":source.event_id,"human":human,"origin":source.origin,
+                            "channel":source.channel,"transcription":source.transcription,
+                            "capture_order":order,"current_turn":is_current,
+                            "text_excerpt":source.text.chars().take(2000).collect::<String>(),
+                            "excerpt_bounded":true,
+                        }));
+                    }
+                    validate_portable_read(shared,key,human,&request,&closed)?;
+                    return Ok(json!({"kind":"original_integrating_inputs","bounded":true,"inputs":inputs,
+                        "interpretation":"Originals of this general's own entry, newest first after the current one. Any of them can be dispatched (new, amends or context); an earlier one is routed as the human wrote it, never as a new human instruction of this turn."}));
+                }
                 if request.harness != crate::execution::Harness::Codex {
                     let source = shared.store.interaction_portable_entry_source(key,human,request.local_turn)?;
                     let order=shared.store.interaction_source_order(&source)?;
@@ -824,21 +847,33 @@ pub(super) fn tool_call(
             let args:DispatchArgs=serde_json::from_value(request.arguments)?;
             args.input_ref.validate()?;
             if args.destinations.is_empty() || args.destinations.len()>5 {bail!("Invalid routing selection");}
-            let execution=if request.harness==crate::execution::Harness::Codex {
+            let mut execution=if request.harness==crate::execution::Harness::Codex {
                 crate::store::EntryExecution::Codex(&bound.native_session)
             } else {
                 crate::store::EntryExecution::Portable(request.local_turn)
             };
-            let (mut source,message)=match execution {
-                crate::store::EntryExecution::Codex(native)=>shared.store.interaction_entry_original(
-                    key,human,native,&args.input_ref,&format!("telegram:{}",shared.bot_id)
-                ).context(ORIGINAL_UNAVAILABLE)?,
-                crate::store::EntryExecution::Portable(local)=>{
-                    let source=shared.store.interaction_portable_entry_source(key,human,local)?;
-                    if args.input_ref != InputReference::Conversation(source.event_id.clone()) {
+            // A Claude-served general routes or attaches any delivered original
+            // of its own entry, as a Codex general does, not only the original
+            // that opened this turn (none, in a duty delivery turn).
+            let general_claude=request.harness!=crate::execution::Harness::Codex
+                && shared.config.interaction.as_ref().is_some_and(|cfg| cfg.general_claude(key).is_some());
+            let (mut source,message)=if request.harness==crate::execution::Harness::Codex {
+                shared.store.interaction_entry_original(
+                    key,human,&bound.native_session,&args.input_ref,&format!("telegram:{}",shared.bot_id)
+                ).context(ORIGINAL_UNAVAILABLE)?
+            } else {
+                let local=request.local_turn;
+                match shared.store.interaction_portable_entry_source(key,human,local) {
+                    Ok(source) if args.input_ref == InputReference::Conversation(source.event_id.clone()) => (source,None),
+                    _ if general_claude => {
+                        let source=shared.store.interaction_general_original(key,human,local,&args.input_ref)?;
+                        execution=crate::store::EntryExecution::GeneralOriginal(local);
+                        (source,None)
+                    }
+                    current => {
+                        current?;
                         bail!("Reference does not match the active portable original");
                     }
-                    (source,None)
                 }
             };
             if source.text.trim().is_empty() || source.text.starts_with('/') || message.as_ref().is_some_and(|message|!(is_text_only_steer_candidate(message,&source.text) || source.transcription.is_some())) {bail!("This adapter requires original committed text");}
