@@ -516,6 +516,12 @@ fn human_keeps_the_brake() {
     );
     s.advance(1_500); // no outcome: the grace passes, the worker is ended
     assert!(s.ended.contains(&sid));
+    assert_eq!(
+        s.outcome_of(&id),
+        "in_flight",
+        "interrupted before the end was observed"
+    );
+    s.exit(&sid); // the host observed the end
     assert_eq!(s.outcome_of(&id), "interrupted");
     let _ = turn;
     assert!(
@@ -707,7 +713,76 @@ fn stop_is_stopped_only_on_confirmation() {
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
     s.advance(1_000);
     assert!(s.ended.contains(&s1));
+    assert_eq!(
+        stop_state(&s, "c1").as_deref(),
+        Some("stopping"),
+        "stopped before the end was observed"
+    );
+    s.exit(&s1);
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+}
+
+/// Review M2-r2 point 1: when the core ends a worker (an adapter without
+/// native interrupt, or the grace passed), the stop is confirmed only after
+/// the end of that worker is observed, once, also across a store reopen
+/// while the end is still pending.
+#[test]
+fn stop_confirmed_only_after_the_worker_end_is_observed() {
+    // No native interrupt: the proven equivalent.
+    let end_caps = daimon_core::contract::Capabilities {
+        interrupt: Some(daimon_core::contract::InterruptSupport::EndWorker),
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::memory().unwrap(), end_caps);
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(s.ended.contains(&sid), "the worker was not asked to end");
+    s.advance(5_000); // the host has not ended it yet
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    assert_eq!(stopped_notices(&s), 0);
+    assert_eq!(
+        s.ended.iter().filter(|x| **x == sid).count(),
+        1,
+        "End asked twice"
+    );
+    s.exit(&sid);
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&id), "interrupted");
+    assert_eq!(stopped_notices(&s), 1);
+
+    // Native interrupt never confirmed: the grace passes, End is pending,
+    // and the store is reopened before the end is observed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.advance(1_500);
+    assert!(s.ended.contains(&sid));
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    assert_eq!(
+        stop_state(&s, "c1").as_deref(),
+        Some("stopping"),
+        "confirmed by reopening alone"
+    );
+    assert_eq!(stopped_notices(&s), 0);
+    s.boot(&sid); // a new worker: the previous one is observed gone
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&id), "interrupted");
+    assert_eq!(stopped_notices(&s), 1);
+    s.advance(5_000);
+    assert_eq!(stopped_notices(&s), 1);
 }
 
 /// Review M2-3: an original for whose audience no part of the result is

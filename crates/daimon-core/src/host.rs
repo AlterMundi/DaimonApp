@@ -183,18 +183,13 @@ impl Host {
                         }
                     }
                     Effect::End { session, restart } => {
+                        // Killed and reaped: the end is observed before the
+                        // core is told.
                         self.end(&session);
                         if restart {
-                            let harness = self
-                                .core
-                                .observe()
-                                .conversations
-                                .iter()
-                                .find(|c| c.session.as_ref() == Some(&session))
-                                .and_then(|c| c.harness.clone());
-                            if let Some(h) = harness {
-                                let at = self.now().plus(RESTART_DELAY_MS);
-                                self.restarts.push((at, session, HarnessName::new(h)));
+                            let now = self.now();
+                            if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                                self.desync(&session, &e);
                             }
                         }
                     }

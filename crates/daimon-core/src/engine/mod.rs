@@ -97,8 +97,9 @@ pub enum Effect {
         /// Request.
         request: Request,
     },
-    /// End the session's worker. The core has already accounted for its
-    /// absence; events from the ended worker must be ignored.
+    /// End the session's worker. With `restart`, the host reports the
+    /// observed end through `Core::on_adapter_exit` (which also starts a
+    /// new worker); events from the ended worker must be ignored.
     End {
         /// Session.
         session: SessionId,
@@ -146,6 +147,9 @@ pub(crate) struct Link {
     pub open_sent: bool,
     pub opened: bool,
     pub probe: Option<ProbeResult>,
+    /// The core asked the host to end this worker and has not yet observed
+    /// its end.
+    pub ending: bool,
 }
 
 impl Link {

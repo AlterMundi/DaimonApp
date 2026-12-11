@@ -1043,7 +1043,23 @@ impl Core {
             }
             match evidence.and_then(|e| e.outcome) {
                 Some(result) => self.finish(&t.id, result),
-                None => self.finish(&t.id, TurnResult::Uncertain),
+                // The stop or hold asked for this turn to end; the worker
+                // that ran it is gone (a new one just opened): interrupted.
+                None => match t.interrupt_requested {
+                    Some((_, InterruptReason::Human)) => self.finish(
+                        &t.id,
+                        TurnResult::Interrupted {
+                            cause: InterruptCause::WorkerEnded,
+                        },
+                    ),
+                    Some((_, InterruptReason::Hold)) => self.finish(
+                        &t.id,
+                        TurnResult::Interrupted {
+                            cause: InterruptCause::Hold,
+                        },
+                    ),
+                    _ => self.finish(&t.id, TurnResult::Uncertain),
+                },
             }
         }
         // Late acknowledgements for turns already finished.
@@ -1210,11 +1226,7 @@ impl Core {
             match t.interrupt_requested {
                 None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
                 Some((at, _)) if at.plus(self.config.interrupt_grace_ms) <= now => {
-                    self.effect(Effect::End {
-                        session: t.session.clone(),
-                        restart: true,
-                    });
-                    self.worker_gone(&t.session, false);
+                    self.end_worker(&t.session);
                 }
                 _ => {}
             }
@@ -1236,14 +1248,24 @@ impl Core {
             {
                 self.send(&t.session, Request::Interrupt { turn: t.id.clone() });
             }
-            _ => {
-                self.effect(Effect::End {
-                    session: t.session.clone(),
-                    restart: true,
-                });
-                self.worker_gone(&t.session, false);
-            }
+            _ => self.end_worker(&t.session),
         }
+    }
+
+    /// Asks the host to end a session's worker (the proven equivalent of an
+    /// interrupt, or the end of the grace). Nothing is recorded as stopped
+    /// here: the turn stays live until the host reports the observed end
+    /// of that worker (`on_adapter_exit`).
+    pub(crate) fn end_worker(&mut self, sid: &SessionId) {
+        let link = self.links.entry(sid.clone()).or_default();
+        if link.ending {
+            return;
+        }
+        link.ending = true;
+        self.effect(Effect::End {
+            session: sid.clone(),
+            restart: true,
+        });
     }
 }
 
