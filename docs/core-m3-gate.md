@@ -102,11 +102,11 @@ routes per chat, as the old engine does in a private chat.
   every invariant 0. Its per-route figures are committed as
   [`tests/core_routes/old-engine-baseline-itaca-20261211.json`](../tests/core_routes/old-engine-baseline-itaca-20261211.json),
   which the new soak reads.
-- New engine (review round 5, `6eccca3d`, the integrated candidate):
-  `tests/core_routes/soak.py target/debug --minutes 15` (load average
-  1.8-3.2). 377 originals over eight routes, 44 warm samples per route,
-  every invariant 0 (steady and with faults), all eight faults contained with
-  their specific evidence, each fault's topic served again, exit 0.
+- New engine (review round 6, `853b67aa`): `tests/core_routes/soak.py
+  target/debug --minutes 15` (load average 1.7-2.3). 377 originals over
+  eight routes, 44 warm samples per route, every invariant 0 (steady and with
+  faults), all eight faults contained with their specific evidence, each
+  fault's topic served again, exit 0.
 
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
@@ -125,14 +125,14 @@ Added first-text p95, warm (ms):
 
 | Route | Old engine (baseline) | Gate: baseline + 250 | New engine |
 |---|---:|---:|---:|
-| `acp-antigravity` | — (acp-qwen used) | 267.9 | 52.4 |
-| `acp-goose` | — (acp-qwen used) | 267.9 | 48.7 |
-| `acp-minimax` | — (acp-qwen used) | 267.9 | 54.6 |
-| `acp-muse` | — (acp-qwen used) | 267.9 | 61.4 |
-| `acp-qwen` | 17.9 | 267.9 | 55 |
-| `claude-console` | 1.0 | 251.0 | 56 |
-| `claude-sdk` | 620.4 | 870.4 | 71.1 |
-| `codex` | 11.3 | 261.3 | 75.2 |
+| `acp-antigravity` | — (acp-qwen used) | 267.9 | 53.3 |
+| `acp-goose` | — (acp-qwen used) | 267.9 | 50.6 |
+| `acp-minimax` | — (acp-qwen used) | 267.9 | 61 |
+| `acp-muse` | — (acp-qwen used) | 267.9 | 63.2 |
+| `acp-qwen` | 17.9 | 267.9 | 51.1 |
+| `claude-console` | 1.0 | 251.0 | 58.1 |
+| `claude-sdk` | 620.4 | 870.4 | 66.5 |
+| `codex` | 11.3 | 261.3 | 68 |
 
 Caveats: the new engine runs as a debug build, the old as release; the new
 soak takes the direct native baseline as zero (conservative). Fixtures
@@ -364,6 +364,22 @@ journal write, latency measurement.
    whose tree is identical to `d7bda921`); `crates/daimon-core/src/host.rs`
    equals approved M2. The `host_end` regressions (3) and every M3 test pass
    on the merged commit; the 15-minute soak above ran on it.
+
+## Review round 6 (SabioAstra, M3 r4), point by point
+
+1. **A late write could restore an older goal after the newer one was
+   confirmed.** Fixed: Codex goal writes go one at a time per thread. While
+   one awaits its answer, the latest wanted state waits and is written after
+   it, and only its own answer confirms it. `kit_checks.py` K3 adds the
+   reversed completion order: E is answered late, and F is asked after it
+   (Codex would answer F at once). F is synced only after its own write, and
+   once both are done Codex's own goal reads F. The previous adapter fails
+   this check (F synced before E's write ended).
+2. **A partial match could account for an earlier steer.** Fixed: an
+   earlier identical steer is accounted for only by an entry with exactly its
+   normalized text. Kit test with the reviewer's case ("seguí esperando" at
+   2, one "seguí" at 4, sends at 2 and 3): neither attempt is credited.
+   Eight kit tests in all.
 
 ## Gaps and limits
 
