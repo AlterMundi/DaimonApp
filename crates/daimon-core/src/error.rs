@@ -38,6 +38,9 @@ pub enum CoreError {
     /// Only an uncertain original (or delivery) can be resolved.
     #[error("{0} is not uncertain")]
     NotUncertain(String),
+    /// A conversation bundle could not be imported (M4 handover).
+    #[error("import refused: {0}")]
+    Import(String),
     /// A delivery receipt arrived in a state that cannot take it.
     #[error("delivery {0} cannot take this receipt in its current state")]
     DeliveryTransition(DeliveryId),

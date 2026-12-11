@@ -1,0 +1,203 @@
+//! The core's side of R2/R3 (M4): rest under the handover hold, external
+//! writer evidence, export/import/verify of one conversation between two
+//! cores, activation on the incoming core and retirement on the outgoing
+//! one, so the native session has one writer at every instant.
+
+mod common;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{AdapterEvent, IdentityCheck, ProbeResult, Request};
+use daimon_core::engine::WriterYield;
+use daimon_core::model::GoalStatus;
+use daimon_core::{CoreConfig, CoreError, Store};
+
+fn spaced(space: &str) -> CoreConfig {
+    CoreConfig {
+        id_space: space.into(),
+        ..config()
+    }
+}
+
+#[test]
+fn a_held_conversation_with_a_queued_original_and_a_goal_moves_and_runs_once_on_the_incoming_core()
+{
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    let t = a.t();
+    a.core
+        .set_goal(t, &c("t"), "finish the report".into(), human())
+        .unwrap();
+    a.drain();
+    // Settle whatever the goal started, then hold and queue an original.
+    while a.core.rest(&c("t")).unwrap().running_turn {
+        a.serve(&sid, "progress");
+    }
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let queued = a.say("t", "please also add the summary");
+    assert_eq!(a.outcome_of(&queued), "queued");
+    let rest = a.core.rest(&c("t")).unwrap();
+    assert!(
+        rest.held && !rest.running_turn && !rest.in_flight,
+        "{rest:?}"
+    );
+    assert_eq!(
+        a.core.writer_yield(&c("t")).unwrap(),
+        Some(WriterYield::NotDeclared)
+    );
+
+    let bundle = a.core.export_conversation(&c("t")).unwrap();
+    assert!(bundle.intact());
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    b.drain();
+    assert!(b.started.is_empty(), "nothing runs before the flip");
+    assert!(b.core.verify_conversation(&bundle).unwrap().is_empty());
+    assert!(b.core.rest(&c("t")).unwrap().held);
+
+    // The flip happens in the engine flag; then each core does its part.
+    let t = a.t();
+    a.core.retire_conversation(t, &c("t"), "moved").unwrap();
+    a.drain();
+    assert_eq!(a.ended, vec![sid.clone()]);
+    let t = b.t();
+    b.core.activate_conversation(t, &c("t"), "test").unwrap();
+    b.drain();
+    assert_eq!(b.started.len(), 1);
+    b.boot(&sid);
+    let (_, inputs) = b.start(&sid);
+    assert!(inputs.iter().any(|i| i.original == queued));
+    let obs = b.obs();
+    let goal = obs.goals.iter().find(|g| g.conversation == c("t")).unwrap();
+    assert_eq!(goal.objective, "finish the report");
+    assert_ne!(goal.status, GoalStatus::Complete);
+    // The outgoing copy never runs again.
+    let t = a.t();
+    a.core.tick(t).unwrap();
+    a.drain();
+    assert!(a.take_prepare(&sid).is_none());
+}
+
+#[test]
+fn a_running_turn_is_not_rest_and_a_bundle_that_changed_is_not_verified() {
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    a.say("t", "hello");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let (turn, _) = a.start(&sid);
+    assert!(!a.core.rest(&c("t")).unwrap().at_rest());
+    a.complete(&sid, &turn, "hi");
+    assert!(!a.core.rest(&c("t")).unwrap().running_turn);
+    let mut bundle = a.core.export_conversation(&c("t")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    // A later write on the outgoing side shows as a discrepancy.
+    a.say("t", "late");
+    let later = a.core.export_conversation(&c("t")).unwrap();
+    assert!(!b.core.verify_conversation(&later).unwrap().is_empty());
+    // A tampered bundle is refused.
+    bundle.digest = "sha256:0".into();
+    assert!(matches!(
+        b.core.import_conversation(t, &bundle),
+        Err(CoreError::Import(_))
+    ));
+}
+
+#[test]
+fn an_external_writer_without_evidence_keeps_the_conversation() {
+    let mut cap = caps();
+    cap.external_writer = true;
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), cap);
+    let sid = a.conversation("t", "alpha");
+    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    let probe = |writer: Option<&str>| AdapterEvent::Probed {
+        result: ProbeResult {
+            healthy: true,
+            version: "v1".into(),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            quota: None,
+            writer_yielded: writer.map(str::to_string),
+        },
+    };
+    a.event(&sid, probe(None));
+    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    a.event(&sid, probe(Some("console lock released")));
+    assert_eq!(
+        a.core.writer_yield(&c("t")).unwrap(),
+        Some(WriterYield::Yielded {
+            evidence: "console lock released".into()
+        })
+    );
+    let t = a.t();
+    a.core.probe(t, &c("t")).unwrap();
+    a.drain();
+    assert!(a.sent.iter().any(|(_, r)| matches!(r, Request::Probe)));
+}
+
+#[test]
+fn import_refuses_an_id_that_belongs_to_another_conversation() {
+    let mut a = Sim::new();
+    a.conversation("t", "alpha");
+    a.say("t", "x");
+    let bundle = a.core.export_conversation(&c("t")).unwrap();
+    let mut b = Sim::new();
+    b.conversation("u", "alpha");
+    b.say("u", "y");
+    let t = b.t();
+    assert!(matches!(
+        b.core.import_conversation(t, &bundle),
+        Err(CoreError::Import(_))
+    ));
+    assert!(
+        b.core
+            .receive_consultation_return(
+                t,
+                &daimon_core::ids::ConsultationId::new("none"),
+                "r".into()
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_round_trip_replaces_the_dormant_copy() {
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    let first = a.say("t", "one");
+    a.serve(&sid, "answer one");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "out").unwrap();
+    let out = a.core.export_conversation(&c("t")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &out).unwrap();
+    let t = a.t();
+    a.core.retire_conversation(t, &c("t"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("t"), "test").unwrap();
+    b.drain();
+    b.boot(&sid);
+    // The simulator numbers its surface dedup keys per simulator: its first
+    // key repeats the imported "one" and is recognised as that duplicate.
+    assert_eq!(b.say("t", "one again"), first);
+    let second = b.say("t", "two");
+    b.serve(&sid, "answer two");
+    // And back.
+    let t = b.t();
+    b.core.hold_for_handover(t, &c("t"), "back").unwrap();
+    let back = b.core.export_conversation(&c("t")).unwrap();
+    let t = a.t();
+    a.core.import_conversation(t, &back).unwrap();
+    assert!(a.core.verify_conversation(&back).unwrap().is_empty());
+    let t = a.t();
+    a.core.activate_conversation(t, &c("t"), "test").unwrap();
+    assert_eq!(a.outcome_of(&first), "settled");
+    assert_eq!(a.outcome_of(&second), "settled");
+    assert_eq!(a.original(&second).answers, 1);
+}

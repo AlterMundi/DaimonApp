@@ -12,6 +12,7 @@
 //! reloads from the store and drops the pending effects.
 
 mod control;
+mod handover;
 mod queue;
 mod turns;
 
@@ -34,6 +35,9 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 
 pub use control::{ControllerToken, NewConversation};
+pub use handover::{
+    BUNDLE_FORMAT, ConversationBundle, HANDOVER_HOLD, OutboundReturn, Rest, WriterYield,
+};
 pub use queue::{Incoming, Received};
 
 /// Tunables of the core. Every bound of F12 is here.
@@ -60,6 +64,10 @@ pub struct CoreConfig {
     pub progress_keep: usize,
     /// Explicit configuration handed to every adapter at `open` (F16).
     pub adapter: AdapterConfig,
+    /// A prefix for the ids this core issues, so two cores that hand
+    /// conversations to each other (M4) never issue the same id. Empty by
+    /// default.
+    pub id_space: String,
 }
 
 impl Default for CoreConfig {
@@ -75,6 +83,7 @@ impl Default for CoreConfig {
             outbox_max_rows: 100_000,
             progress_keep: 8,
             adapter: AdapterConfig::default(),
+            id_space: String::new(),
         }
     }
 }
@@ -369,7 +378,10 @@ impl Core {
 
     pub(crate) fn next_id(&mut self, prefix: &str) -> String {
         self.state.counter += 1;
-        format!("{prefix}-{:010}", self.state.counter)
+        format!(
+            "{prefix}-{}{:010}",
+            self.config.id_space, self.state.counter
+        )
     }
 
     // ---- writes (each marks its document dirty) -------------------------

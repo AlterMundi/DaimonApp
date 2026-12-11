@@ -606,6 +606,7 @@ fn f16_explicit_configuration_and_version_change() {
                     identity: "b@e".into(),
                 },
                 quota: None,
+                writer_yielded: None,
             },
         },
     );

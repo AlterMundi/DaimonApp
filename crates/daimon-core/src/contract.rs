@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 0 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 1 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -293,6 +293,12 @@ pub struct ProbeResult {
     pub identity: IdentityCheck,
     /// Quota state, where `quota_probe` is declared.
     pub quota: Option<QuotaState>,
+    /// Where `external_writer` is declared: the adapter's evidence that the
+    /// external writer yielded the native session (for example the console
+    /// lock released), if it did. A quiet console is not evidence. Read by a
+    /// handover (R2/R3); contract 1.1, absent in 1.0 messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_yielded: Option<String>,
 }
 
 /// Gateway → adapter.

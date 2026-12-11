@@ -1,0 +1,577 @@
+//! The core's side of a conversation's handover between engines (core-spec
+//! §5.1 R2/R3, M4). The engine flag (crate `daimon-engine-flag`) decides who
+//! owns a conversation; these operations let a core give a conversation
+//! away and take one in without two writers at any instant:
+//!
+//! - [`Core::rest`]: is the conversation at rest under its hold (no running
+//!   turn, nothing submitting, no delivery in flight)?
+//! - [`Core::writer_yield`]: the adapter's evidence about an external writer.
+//! - [`Core::export_conversation`] / [`Core::import_conversation`] /
+//!   [`Core::verify_conversation`]: the conversation's documents as one
+//!   self-checking bundle, imported held (nothing runs until activation).
+//! - [`Core::activate_conversation`] (incoming, after the flip) and
+//!   [`Core::retire_conversation`] (outgoing, after the flip).
+//! - [`Core::outbound_returns`] and [`Core::receive_consultation_return`]:
+//!   a consultation answered on one engine for a conversation that moved to
+//!   the other travels through the ingress journal as a return.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::error::CoreError;
+use crate::events::EventKind;
+use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
+use crate::model::{
+    Author, ConsultationState, DeliveryState, Hold, HoldScope, Phase, SessionState,
+};
+
+use super::Core;
+
+/// The format name of a conversation bundle of the core.
+pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
+
+/// Hold owner used for every handover hold, so activation releases exactly
+/// these.
+pub const HANDOVER_HOLD: &str = "engine-flag";
+
+/// One conversation's documents, as one core exports them for another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationBundle {
+    /// [`BUNDLE_FORMAT`].
+    pub format: String,
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// Documents by kind, then by id (stored JSON, holds excluded).
+    pub docs: BTreeMap<String, BTreeMap<String, Value>>,
+    /// SHA-256 of the canonical JSON of `docs`.
+    pub digest: String,
+}
+
+impl ConversationBundle {
+    /// Recomputes the digest; a bundle is intact when it matches.
+    pub fn intact(&self) -> bool {
+        digest(&self.docs) == self.digest
+    }
+}
+
+fn digest(docs: &BTreeMap<String, BTreeMap<String, Value>>) -> String {
+    let text = serde_json::to_string(docs).unwrap_or_default();
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// Whether a conversation is at rest for a handover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rest {
+    /// A turn is preparing, running or recovering.
+    pub running_turn: bool,
+    /// An original is submitting or accepted and not yet answered.
+    pub in_flight: bool,
+    /// A delivery is pending or being sent (its receipt would land on the
+    /// outgoing engine).
+    pub delivering: bool,
+    /// A handover hold is in place (no new turn, no native continuation).
+    pub held: bool,
+}
+
+impl Rest {
+    /// At rest: held, and nothing running, in flight or delivering.
+    pub fn at_rest(&self) -> bool {
+        self.held && !self.running_turn && !self.in_flight && !self.delivering
+    }
+}
+
+/// The adapter's evidence about a second writer of the native session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "writer")]
+pub enum WriterYield {
+    /// The adapter does not declare `external_writer`.
+    NotDeclared,
+    /// The adapter declares it and reported that the writer yielded.
+    Yielded {
+        /// The adapter's evidence.
+        evidence: String,
+    },
+}
+
+/// A return for a conversation this core gave away, to be carried to its
+/// owner through the ingress journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundReturn {
+    /// The conversation it belongs to.
+    pub conversation: ConversationId,
+    /// The consultation it returns.
+    pub consultation: ConsultationId,
+    /// The return's text.
+    pub text: String,
+    /// The return original left in the retired copy (never run here).
+    pub original: OriginalId,
+}
+
+const FOREVER_MS: u64 = u64::MAX / 4;
+
+impl Core {
+    fn handover_holds(&self, conversation: &ConversationId) -> Vec<HoldId> {
+        self.state
+            .holds
+            .values()
+            .filter(|h| {
+                h.owner == HANDOVER_HOLD
+                    && matches!(&h.scope, HoldScope::Conversation { id } if id == conversation)
+            })
+            .map(|h| h.id.clone())
+            .collect()
+    }
+
+    /// Places the handover hold (no new turn, no native continuation; a
+    /// running turn finishes first, C5). Idempotent.
+    pub fn hold_for_handover(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        reason: &str,
+    ) -> Result<HoldId, CoreError> {
+        self.conversation(conversation)?;
+        if let Some(id) = self.handover_holds(conversation).into_iter().next() {
+            return Ok(id);
+        }
+        self.place_hold(
+            now,
+            &HoldScope::Conversation {
+                id: conversation.clone(),
+            },
+            HANDOVER_HOLD.into(),
+            reason.into(),
+            FOREVER_MS,
+            false,
+        )
+    }
+
+    /// Releases the handover holds of a conversation that stays here (the
+    /// handover was aborted).
+    pub fn release_handover(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        for id in self.handover_holds(conversation) {
+            self.release_hold(now, &id)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the conversation is at rest.
+    pub fn rest(&self, conversation: &ConversationId) -> Result<Rest, CoreError> {
+        self.conversation(conversation)?;
+        let held = !self.handover_holds(conversation).is_empty();
+        let running_turn = self.live_turn_of(conversation).is_some();
+        let in_flight = self.state.originals.values().any(|o| {
+            &o.conversation == conversation
+                && matches!(o.phase, Phase::Submitting | Phase::Accepted)
+        });
+        let delivering = self.state.deliveries.values().any(|d| {
+            d.destination.conversation == conversation.0
+                || self
+                    .state
+                    .originals
+                    .get(d.covers.first().unwrap_or(&OriginalId::new("")))
+                    .is_some_and(|o| &o.conversation == conversation)
+        } && matches!(d.state, DeliveryState::Pending | DeliveryState::Sending { .. }));
+        Ok(Rest {
+            running_turn,
+            in_flight,
+            delivering,
+            held,
+        })
+    }
+
+    /// The external-writer evidence: [`WriterYield::NotDeclared`] when the
+    /// session's adapter does not declare `external_writer` (or there is no
+    /// session), [`WriterYield::Yielded`] when it reported that the writer
+    /// yielded, `None` otherwise (a quiet console is not evidence): then the
+    /// conversation stays on its engine.
+    pub fn writer_yield(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Option<WriterYield>, CoreError> {
+        let conv = self.conversation(conversation)?;
+        let Some(sid) = conv.session else {
+            return Ok(Some(WriterYield::NotDeclared));
+        };
+        let link = self.link(&sid);
+        let Some(descriptor) = link.descriptor else {
+            // No worker has described itself: nobody is known to write.
+            return Ok(Some(WriterYield::NotDeclared));
+        };
+        if !descriptor.capabilities.external_writer {
+            return Ok(Some(WriterYield::NotDeclared));
+        }
+        Ok(link
+            .probe
+            .and_then(|p| p.writer_yielded)
+            .map(|evidence| WriterYield::Yielded { evidence }))
+    }
+
+    fn conversation_docs(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<BTreeMap<String, BTreeMap<String, Value>>, CoreError> {
+        let conv = self.conversation(conversation)?;
+        let mut docs: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+        let mut put = |kind: &str, id: &str, v: Value| {
+            docs.entry(kind.to_string())
+                .or_default()
+                .insert(id.to_string(), v);
+        };
+        put("conversation", &conv.id.0, serde_json::to_value(&conv)?);
+        for s in self
+            .state
+            .sessions
+            .values()
+            .filter(|s| &s.conversation == conversation)
+        {
+            put("session", &s.id.0, serde_json::to_value(s)?);
+        }
+        for o in self
+            .state
+            .originals
+            .values()
+            .filter(|o| &o.conversation == conversation)
+        {
+            put("original", &o.id.0, serde_json::to_value(o)?);
+            for a in &o.attempts {
+                if let Some(a) = self.state.attempts.get(a) {
+                    put("attempt", &a.id.0, serde_json::to_value(a)?);
+                }
+            }
+        }
+        for t in self
+            .state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conversation)
+        {
+            put("turn", &t.id.0, serde_json::to_value(t)?);
+        }
+        for d in self.state.deliveries.values().filter(|d| {
+            d.covers.iter().any(|o| {
+                self.state
+                    .originals
+                    .get(o)
+                    .is_some_and(|o| &o.conversation == conversation)
+            }) || d.destination.conversation == conversation.0
+        }) {
+            put("delivery", &d.id.0, serde_json::to_value(d)?);
+        }
+        for c in self
+            .state
+            .consultations
+            .values()
+            .filter(|c| &c.from == conversation || &c.to == conversation)
+        {
+            put("consultation", &c.id.0, serde_json::to_value(c)?);
+        }
+        if let Some(g) = self.state.goals.get(conversation) {
+            put("goal", &conversation.0, serde_json::to_value(g)?);
+        }
+        Ok(docs)
+    }
+
+    /// Exports the conversation's documents (R2 "export"). Read only.
+    pub fn export_conversation(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<ConversationBundle, CoreError> {
+        let docs = self.conversation_docs(conversation)?;
+        Ok(ConversationBundle {
+            format: BUNDLE_FORMAT.into(),
+            conversation: conversation.clone(),
+            digest: digest(&docs),
+            docs,
+        })
+    }
+
+    /// Imports a bundle held: the conversation's documents here (a dormant
+    /// copy from an earlier ownership included) are replaced, a handover
+    /// hold is placed and no worker is started until
+    /// [`Core::activate_conversation`]. Refused if the bundle is not intact,
+    /// or if one of its ids belongs to another conversation here.
+    pub fn import_conversation(
+        &mut self,
+        now: Timestamp,
+        bundle: &ConversationBundle,
+    ) -> Result<HoldId, CoreError> {
+        if bundle.format != BUNDLE_FORMAT || !bundle.intact() {
+            return Err(CoreError::Import("bundle is not intact".into()));
+        }
+        let conv = bundle.conversation.clone();
+        self.run(now, |core| {
+            let mine = if core.state.conversations.contains_key(&conv) {
+                core.conversation_docs(&conv)?
+            } else {
+                BTreeMap::new()
+            };
+            for (kind, ids) in &bundle.docs {
+                for id in ids.keys() {
+                    let here = core.state.body(kind, id)?.is_some();
+                    let ours = mine.get(kind).is_some_and(|m| m.contains_key(id));
+                    if here && !ours && kind != "consultation" {
+                        return Err(CoreError::Import(format!(
+                            "{kind} {id} belongs to another conversation here"
+                        )));
+                    }
+                }
+            }
+            for (kind, ids) in &mine {
+                for id in ids.keys() {
+                    core.forget(kind, id);
+                }
+            }
+            for (kind, ids) in &bundle.docs {
+                for (id, body) in ids {
+                    core.adopt(kind, id, body)?;
+                }
+            }
+            core.emit(EventKind::Hold {
+                hold: HoldId::new(format!("import:{}", conv.0)),
+                change: "imported".into(),
+            });
+            Ok(())
+        })?;
+        self.hold_for_handover(now, &conv, "imported by a handover; runs after the flip")
+    }
+
+    fn forget(&mut self, kind: &str, id: &str) {
+        let s = &mut self.state;
+        let known = match kind {
+            "conversation" => s.conversations.remove(&ConversationId::new(id)).is_some(),
+            "session" => s.sessions.remove(&crate::ids::SessionId::new(id)).is_some(),
+            "original" => {
+                let o = s.originals.remove(&OriginalId::new(id));
+                if let Some(key) = o
+                    .as_ref()
+                    .and_then(|o| o.dedup.clone().map(|d| (o.conversation.clone(), d)))
+                {
+                    s.dedup.remove(&key);
+                }
+                o.is_some()
+            }
+            "attempt" => s.attempts.remove(&crate::ids::AttemptId::new(id)).is_some(),
+            "turn" => s.turns.remove(&crate::ids::TurnId::new(id)).is_some(),
+            "delivery" => s
+                .deliveries
+                .remove(&crate::ids::DeliveryId::new(id))
+                .is_some(),
+            "consultation" => s.consultations.remove(&ConsultationId::new(id)).is_some(),
+            "goal" => s.goals.remove(&ConversationId::new(id)).is_some(),
+            _ => false,
+        };
+        if known {
+            let kind: &'static str = match kind {
+                "conversation" => "conversation",
+                "session" => "session",
+                "original" => "original",
+                "attempt" => "attempt",
+                "turn" => "turn",
+                "delivery" => "delivery",
+                "consultation" => "consultation",
+                _ => "goal",
+            };
+            self.dirty.insert((kind, id.to_string()));
+        }
+    }
+
+    fn adopt(&mut self, kind: &str, id: &str, body: &Value) -> Result<(), CoreError> {
+        let v = body.clone();
+        match kind {
+            "conversation" => self.put_conversation(serde_json::from_value(v)?),
+            "session" => self.put_session(serde_json::from_value(v)?),
+            "original" => self.put_original(serde_json::from_value(v)?),
+            "attempt" => self.put_attempt(serde_json::from_value(v)?),
+            "turn" => self.put_turn(serde_json::from_value(v)?),
+            "delivery" => self.put_delivery(serde_json::from_value(v)?),
+            "consultation" => self.put_consultation(serde_json::from_value(v)?),
+            "goal" => self.put_goal(serde_json::from_value(v)?),
+            other => {
+                return Err(CoreError::Import(format!(
+                    "unknown document kind {other} ({id})"
+                )));
+            }
+        }
+        // Counters continue past every imported id, so this core never
+        // reissues one.
+        if let Some(n) = id.rsplit('-').next().and_then(|n| {
+            n.trim_start_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u64>()
+                .ok()
+        }) {
+            self.state.counter = self.state.counter.max(n);
+        }
+        Ok(())
+    }
+
+    /// Compares the conversation here with the bundle (R2 "verify"): every
+    /// document present and identical. Returns the discrepancies (empty
+    /// when clean).
+    pub fn verify_conversation(
+        &self,
+        bundle: &ConversationBundle,
+    ) -> Result<Vec<String>, CoreError> {
+        let mut out = Vec::new();
+        if !bundle.intact() {
+            out.push("bundle digest does not match its documents".to_string());
+        }
+        let here = match self.conversation_docs(&bundle.conversation) {
+            Ok(d) => d,
+            Err(CoreError::UnknownConversation(_)) => {
+                out.push("conversation missing".into());
+                return Ok(out);
+            }
+            Err(e) => return Err(e),
+        };
+        for (kind, ids) in &bundle.docs {
+            for (id, body) in ids {
+                match here.get(kind).and_then(|m| m.get(id)) {
+                    None => out.push(format!("{kind} {id} lost")),
+                    Some(v) if v != body => out.push(format!("{kind} {id} changed")),
+                    Some(_) => {}
+                }
+            }
+        }
+        for (kind, ids) in &here {
+            for id in ids.keys() {
+                if !bundle.docs.get(kind).is_some_and(|m| m.contains_key(id)) {
+                    out.push(format!("{kind} {id} duplicated or added"));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// After the flip, on the incoming engine: releases the handover holds
+    /// and starts the session's worker; the conversation runs here now.
+    pub fn activate_conversation(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        owner: &str,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            conv.owner = owner.to_string();
+            let session = conv.session.clone();
+            core.put_conversation(conv);
+            for id in core.handover_holds(conversation) {
+                core.drop_hold(&id);
+                core.emit(EventKind::Hold {
+                    hold: id,
+                    change: "released".into(),
+                });
+            }
+            if let Some(sid) = session {
+                if let Some(s) = core.state.sessions.get(&sid).cloned() {
+                    if s.state != SessionState::Archived {
+                        core.effect(super::Effect::Start {
+                            session: sid,
+                            harness: s.harness,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// After the flip, on the outgoing engine: the conversation stays held
+    /// here forever (a dormant copy, replaced by a later import) and its
+    /// worker ends, so the native session has one writer: the new owner.
+    pub fn retire_conversation(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        owner: &str,
+    ) -> Result<(), CoreError> {
+        self.hold_for_handover(now, conversation, "moved to another engine")?;
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            conv.owner = owner.to_string();
+            let session = conv.session.clone();
+            core.put_conversation(conv);
+            if let Some(sid) = session {
+                core.effect(super::Effect::End {
+                    session: sid.clone(),
+                    restart: false,
+                });
+                core.links.remove(&sid);
+            }
+            Ok(())
+        })
+    }
+
+    /// True when the conversation is a dormant copy of this core.
+    pub fn is_retired(&self, conversation: &ConversationId, local_owner: &str) -> bool {
+        self.state
+            .conversations
+            .get(conversation)
+            .is_some_and(|c| c.owner != local_owner)
+    }
+
+    /// Returns queued here for conversations this core gave away: their
+    /// owner must receive them through the ingress journal.
+    pub fn outbound_returns(&self, local_owner: &str) -> Vec<OutboundReturn> {
+        self.state
+            .originals
+            .values()
+            .filter(|o| o.phase == Phase::Queued && self.is_retired(&o.conversation, local_owner))
+            .filter(|o| matches!(o.author, Author::Conversation { .. }))
+            .filter_map(|o| {
+                o.consultation.clone().map(|consultation| OutboundReturn {
+                    conversation: o.conversation.clone(),
+                    consultation,
+                    text: o.text.clone(),
+                    original: o.id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// A consultation return carried from the other engine: closes the
+    /// consultation here and queues its return original, exactly as a
+    /// local answer would. A second delivery changes nothing.
+    pub fn receive_consultation_return(
+        &mut self,
+        now: Timestamp,
+        consultation: &ConsultationId,
+        text: String,
+    ) -> Result<Option<OriginalId>, CoreError> {
+        self.run(now, |core| {
+            let Some(mut c) = core.state.consultations.get(consultation).cloned() else {
+                return Ok(None);
+            };
+            if c.state != ConsultationState::Open {
+                return Ok(None);
+            }
+            let rid = core.queue_return(&c, text);
+            c.state = ConsultationState::Returned {
+                original: rid.clone(),
+            };
+            core.put_consultation(c);
+            core.emit(EventKind::ConsultationClosed {
+                consultation: consultation.clone(),
+            });
+            Ok(Some(rid))
+        })
+    }
+
+    /// The holds of a conversation (observation for the handover driver).
+    pub fn holds_of(&self, conversation: &ConversationId) -> Vec<Hold> {
+        self.state
+            .holds
+            .values()
+            .filter(|h| matches!(&h.scope, HoldScope::Conversation { id } if id == conversation))
+            .cloned()
+            .collect()
+    }
+}

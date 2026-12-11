@@ -351,6 +351,7 @@ impl Fixture {
                     version: self.version.clone(),
                     identity: self.identity_check(),
                     quota: None,
+                    writer_yielded: None,
                 },
             }),
             Request::Continuation {

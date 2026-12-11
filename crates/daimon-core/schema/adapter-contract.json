@@ -1184,6 +1184,13 @@
         "version": {
           "description": "Harness version.",
           "type": "string"
+        },
+        "writer_yielded": {
+          "description": "Where `external_writer` is declared: the adapter's evidence that the\nexternal writer yielded the native session (for example the console\nlock released), if it did. A quiet console is not evidence. Read by a\nhandover (R2/R3); contract 1.1, absent in 1.0 messages.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
