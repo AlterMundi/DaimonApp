@@ -840,7 +840,12 @@ impl Fixture {
             format!("Reply: {said} (I remember {earlier} earlier messages)")
         };
         for s in &c.steered {
-            let _ = write!(text, " Also incorporated: \"{}\".", strip(&s.text));
+            let _ = write!(
+                text,
+                " Also incorporated, from {}: \"{}\".",
+                s.author,
+                strip(&s.text)
+            );
         }
         if let Some(out) = &c.hook_output {
             let _ = write!(text, " [{out}]");

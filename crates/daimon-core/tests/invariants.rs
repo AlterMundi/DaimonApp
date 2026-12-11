@@ -996,3 +996,96 @@ fn dissociated_receipts_change_nothing() {
     assert_eq!(t2v.state, "running");
     assert!(t2v.progress.is_empty());
 }
+
+/// Regression (J16 under parallel load, found by M4): the consulted side
+/// returns before the consulting turn finishes. That turn's interim text
+/// must not answer the consulted original; it is answered once, by the turn
+/// that takes the return (steered into the running turn, or a later one).
+#[test]
+fn return_before_the_consulting_turn_ends_answers_once() {
+    for steer in [true, false] {
+        let mut s = Sim::new();
+        let owner_caps = daimon_core::contract::Capabilities { steer, ..caps() };
+        let t = s.t();
+        s.core
+            .create_conversation(
+                t,
+                daimon_core::engine::NewConversation {
+                    id: c("c1"),
+                    owner: "t".into(),
+                    participants: vec![],
+                    workspace: "/w".into(),
+                    embodiment: daimon_core::model::Embodiment {
+                        being: "b".into(),
+                        embodiment: "e".into(),
+                    },
+                    arbiter: false,
+                },
+            )
+            .unwrap();
+        let t = s.t();
+        let owner = s
+            .core
+            .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+            .unwrap();
+        s.drain();
+        s.caps.insert(owner.clone(), owner_caps);
+        s.boot(&owner);
+        let arbiter = s.conversation_as("arb", "beta", true);
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("arb")]).unwrap();
+        let h = s.say("c1", "is it fair?");
+        let (turn, _) = s.start(&owner);
+        s.event(
+            &owner,
+            AdapterEvent::ControllerCall {
+                call: RequestId::new("k"),
+                turn: Some(turn.clone()),
+                op: ControllerOp::Consult {
+                    to: c("arb"),
+                    question: "fair?".into(),
+                    scope: ConsultScope::Arbiter,
+                    visibility: Visibility::Private,
+                },
+            },
+        );
+        // The arbiter answers while the consulting turn still runs.
+        s.serve(&arbiter, "it is fair");
+        if steer {
+            let Some(Request::Steer { input, .. }) =
+                s.take_request(&owner, |r| matches!(r, Request::Steer { .. }))
+            else {
+                panic!("the return was not offered to the running turn");
+            };
+            s.event(
+                &owner,
+                AdapterEvent::Steered {
+                    attempt: input.attempt,
+                    ack: SteerAck::Incorporated,
+                },
+            );
+            s.complete(&owner, &turn, "final answer");
+        } else {
+            s.complete(&owner, &turn, "asking the arbiter");
+            assert_eq!(
+                s.outcome_of(&h),
+                "in_flight",
+                "the interim text answered the consulted original"
+            );
+            let (rt, inputs) = s.start(&owner);
+            assert!(inputs.iter().any(|i| i.author == "conversation:arb"));
+            s.complete(&owner, &rt, "final answer");
+        }
+        assert!(s.take_prepare(&owner).is_none());
+        let o = s.original(&h);
+        assert_eq!(o.answers, 1, "steer={steer}");
+        let finals: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&h))
+            .collect();
+        assert_eq!(finals.len(), 1, "steer={steer}");
+        assert_eq!(finals[0].text, "final answer", "steer={steer}");
+    }
+}

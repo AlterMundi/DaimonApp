@@ -638,6 +638,13 @@ impl Core {
     /// each covered original's answer goes to its own surface, each audience
     /// sees only its part, a consultation request returns to its owner.
     fn answer(&mut self, turn: &Turn, parts: &[ResultPart]) {
+        let returns_covered: Vec<ConsultationId> = turn
+            .originals
+            .iter()
+            .filter_map(|o| self.state.originals.get(o))
+            .filter(|o| o.refers_to.is_some())
+            .filter_map(|o| o.consultation.clone())
+            .collect();
         let mut groups: BTreeMap<(Surface, String, Audience, bool), Vec<OriginalId>> =
             BTreeMap::new();
         let mut first_message: BTreeMap<(Surface, String, Audience, bool), Option<String>> =
@@ -660,11 +667,16 @@ impl Core {
                 }
             }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
+            // The original waits for its consultation's return, whatever the
+            // consultation's state when this turn ends: only the turn that
+            // takes the return answers it (a return that arrived before the
+            // consulting turn finished must not let that turn's interim text
+            // answer it). A turn covering the return itself answers it.
             let awaiting = self.original(&target).is_ok_and(|t| {
                 matches!(
                     t.obligation.as_ref().map(|ob| &ob.state),
                     Some(ObligationState::AwaitingConsultation { consultation })
-                        if self.state.consultations.get(consultation).is_some_and(|c| c.state == ConsultationState::Open)
+                        if !returns_covered.contains(consultation)
                 )
             });
             if !awaiting && !parts.iter().any(|p| authorized(p, &o.audience)) {
@@ -919,8 +931,29 @@ impl Core {
     pub(crate) fn queue_return(
         &mut self,
         c: &crate::model::Consultation,
-        text: String,
+        mut text: String,
     ) -> OriginalId {
+        // The human may have corrected the question while it was consulted:
+        // the return carries those messages as context, so the one answer to
+        // the consulted original integrates both (ADR 0007).
+        let since: Vec<String> = self
+            .state
+            .originals
+            .values()
+            .filter(|o| {
+                o.conversation == c.from
+                    && o.author.is_human()
+                    && Some(&o.id) != c.original.as_ref()
+                    && o.receipts.reception >= c.opened_at
+            })
+            .map(|o| format!("«{}»", o.text))
+            .collect();
+        if !since.is_empty() {
+            text = format!(
+                "{text}\n\nSince the question, the human also wrote: {}",
+                since.join(" ")
+            );
+        }
         let human = c.original.as_ref().and_then(|h| self.original(h).ok());
         let return_address = human
             .as_ref()
