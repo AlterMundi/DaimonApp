@@ -67,8 +67,19 @@ exactly its own state.
 - A native goal lives in the harness. It is read through the adapter's goal
   read and passed to export as `--native-goals FILE` (by native session).
 - Without that read, the goal is `unknown`, never "no goal".
-- `verify` compares the native goal's reference (harness and native
-  session) with the source and lists unknown goals in its report.
+- `verify` reads the destination's native goals independently, through the
+  destination adapter's own read (`--destination-goals FILE`, same shape as
+  `--native-goals`), never from the bundle. A goal is `verified` only when
+  both sides were read and status, pause, objective digest, budget,
+  accounting (tokens and time used) and the store's goal attribution
+  evidence are equal; `mismatched` when both were
+  read and any of them differs; `unverified` when either side was not read.
+- The report keeps two verdicts apart: `store_restored_exactly` (rows,
+  originals, files, workspace, seeds) and `native_goals` (verified,
+  unverified, mismatched). `ok` is true only when both hold. A mismatched
+  goal always fails. An unverified goal fails unless the caller passes
+  `--store-only`, which accepts the store verdict alone and still prints the
+  unverified goals.
 - Pending continuity seeds are carried and compared.
 
 `continuity verify` checks a bundle against a store:
@@ -87,8 +98,11 @@ failure.
 
 `continuity check` runs R1 for a whole store: export, exact verify, restore
 and exact verify of the restore for every conversation, one at a time. It
-reports `expected = exported = verified_exactly =
-restored_and_verified_exactly` and fails otherwise. `export --all` also
+reports `store_restored_exactly` when `expected = exported =
+store_verified_exactly = store_restored_and_verified_exactly`, and
+`native_goals_verified` with the counts of verified, unverified and
+mismatched native goals; it accepts the same `--destination-goals` and
+`--store-only`. `export --all` also
 writes one bundle at a time. It exits non-zero when any conversation has a
 loss or is inconclusive, after printing the report and keeping the sound
 bundles.
@@ -130,8 +144,11 @@ build storage, owned by the operator and not shared.
 4. **Verify** against the owning engine (a round trip on the same snapshot):
 
    ```sh
-   daimon-gateway continuity verify WORK/conversation.continuity.json.gz --store WORK/snapshot.sqlite3 --exact
+   daimon-gateway continuity verify WORK/conversation.continuity.json.gz --store WORK/snapshot.sqlite3 --exact --destination-goals WORK/destination-goals.json
    ```
+
+   Without the destination adapter's goal read, add `--store-only` and record
+   the native goals as not verified.
 
 5. **Isolated restore** into an empty directory:
 
@@ -170,13 +187,25 @@ parity soak call the same close explicitly. The steps:
    store that also verifies exactly;
 3. read every conversation back from its **restored** store;
 4. compare with what the fixture handed to Gateway, by (chat, thread,
-   original). The fake Bot API records each update Gateway fetched. Every
-   expected conversation must exist, and each original must be found once,
-   in its own conversation and nowhere else.
+   original). The fake Bot API records each update Gateway fetched. The
+   test web clients register each original the receiver accepted, with the
+   conversation the client selected: the one whose binding it read in a
+   presentation reply (`entry_binding`), else the fixture's configured
+   `[interaction]` entry. An explicit `target` does not loosen it; an
+   original without a known conversation fails the close. The clients are
+   the in-process dashboard Provider
+   through `dashboard.provider.control`, and the owner CLI through
+   `Journey.web_control`. Every expected conversation must exist, and each
+   original must be found once, in its own conversation and nowhere else.
 
-`tests/continuity_observation_test.py` (run in CI) makes the two negative
-cases fail: an expected topic missing after restore, and an original found
-once in the wrong topic. A conversation the fixture itself deletes with raw
+A journey whose receiver ran must leave its store: a missing `state.sqlite`
+fails the close. Journeys verify with `--store-only`: they have no
+destination adapter, so their native goals are reported, not verified.
+
+`tests/continuity_observation_test.py` (run in CI) makes the negative cases
+fail: an expected topic missing after restore, an original found once in the
+wrong topic, a web original lost or duplicated, and, through
+`Journey.close` itself, a lost store and an omitted web-only conversation. A conversation the fixture itself deletes with raw
 SQL (`observer_io.py`, `conversation_requests_http_io.py`) is declared
 with `continuity_removed`.
 
@@ -270,6 +299,32 @@ standard in CI (§7), from M2.
   state, digest-keyed projection cursors) stay with the body, not with one
   conversation.
 - A native goal's state is `unknown` unless the adapter's goal read is
-  supplied. Reading it from a live harness is the owner's operation, not R1's.
+  supplied, at the origin (`--native-goals`) and at the destination
+  (`--destination-goals`). Reading it from a live harness is the owner's
+  operation, not R1's; without both reads the native goal is not verified.
+  For Codex the read is the app-server's `thread/goal/get` (read-only),
+  through `codex app-server proxy` (WebSocket frames over the daemon
+  socket), taken once before export and once after restore. For Claude the
+  read is `adapters/claude/goal-read.py` (read-only): the session
+  transcript's main-thread `goal_status` records (set, evaluated, met,
+  cleared, failed) and the session's own hold (`own-goal.json`, paused).
+  Whether a hold still applies is the hook's own rule (`hold_current` in
+  `human-waiting-hook.py`), so the hook and the read never disagree; the
+  read never removes or rewrites the hold. The console state directory is
+  found by its `native-session`; an active goal whose console state cannot
+  be located is unknown. It reports "no goal" only from a complete
+  transcript attributed to the session with no goal record; a missing,
+  partial or foreign transcript is unknown.
+- An adapter read is an observation only when it matches the adapter's
+  contract: `{"goal": null}` is "no goal"; a goal needs a recognised
+  status, an objective and its accounting fields (Codex: its own thread,
+  tokens and time used; Claude: the transcript read). Anything else, an
+  empty object included, is unknown, so it can never verify.
+- The voice folder is searched by digest for a clip kept under another
+  name. A folder or file that could not be read makes that clip
+  inconclusive, never absent.
+- Web originals submitted by journey clients that bypass both registered
+  clients (a raw socket frame) are not registered; such journeys still
+  require every conversation in the store to round-trip.
 - The restore target is this engine's schema. Restoring into the new engine is
   M4 (R2, R3).

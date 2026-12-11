@@ -142,3 +142,9 @@ its conversation selected (M3).
 | 2 | A started goal continuation recovered without outcome was recorded as withdrawn | Withdrawn needs positive evidence: the turn had attempts and all are proven not sent; otherwise uncertain (or interrupted when a stop asked for it) | core test `recovered_continuation_without_outcome_is_uncertain` (fails without the fix) |
 | 3 | The host could report a worker's end without observing it | `end` reports only an observed end of that instance (reaped); a failed reap keeps the child and retries, and the core is told once, when observed; a worker not found was already reported by its exit | `tests/adapter_conformance/tests/host_end.rs`: reaping fails, the conversation stays `stopping`; once observed, one "Stopped" |
 | M3 | J16 restart timing (6f20af95 on feat/m3-adapters) | Adopted: the restart case waits for the correction (and the aside) to be answered before restarting | J16 |
+
+## M2 review round 4 (SabioAstra)
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | Three host paths (closed worker output, failed write to the worker, a core error on its behalf) could tell the core a worker ended without observing it | Every path that loses a worker goes through one place (`worker_down`): the core is told, and a replacement started, only once that instance is reaped; a failed reap keeps the child and retries; if the store fails after the end was observed, only the notification is retried | `host_end.rs`: a worker whose output closes during a pending stop stays `stopping` with no "Stopped" and no replacement while reaping fails, then one "Stopped" (fails without the fix); a commit failure right after the observed end retries only the notification and says "Stopped" once |
