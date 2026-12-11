@@ -200,6 +200,7 @@ class MatrixHostScope(unittest.TestCase):
                 self.assertTrue({"text", "activity"} <= selected([path]), selected([path]))
         workflow = WORKFLOW.read_text()
         self.assertIn("consultation_directions_io.py", workflow)
+        self.assertIn("claude_general_attention_io.py", workflow)
 
     def test_unrelated_native_features_and_self_check_keep_their_owning_jobs(self):
         self.assertIn("audio", selected(["src/transcribe.rs"]))

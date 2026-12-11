@@ -128,20 +128,13 @@ reports the same check as `continuity` in its report and fails when it fails.
 | J4 | Consultation Claude → Codex, same outcome | `consultation_directions_io.py`, `claude_to_codex` | passes |
 | J4, F14(b) | A late packet that carries only web originals is answered once in the web conversation, never as a Telegram reply in the topic | `late_originals_io.py`, step 4 | passes |
 | J5/J7 | Sequence: goal ready to continue, a human correction, the human pauses, a stale native continuation arrives late, Gateway restarts. The pause holds, no continuation reaches the human or starts, and the correction is answered once | `stopping_io.py`, `combined_goal_pause_sequence` (Codex native goal) | passes |
+| J6, F10 | A heartbeat return to the Claude-served general is refused before any native write. It keeps its `retained_unsent` receipt (no relabel to uncertain). A return left labelled uncertain, the state #1510 found in production, is seeded here and settled back by the owner's pause and resume. The next attempt delivers it once, and a later batch is delivered too: attention is not stuck | `claude_general_attention_io.py` (new: Claude-general heartbeat fixture whose worker makes the controller calls) | passes |
 | J8, F9 | A workspace migration of the Claude-served general names Claude and is refused before any change; the conversation keeps its workspace | `workspace_settle_io.py`, last step | passes |
 | J9, F11 | The Matrix host stalls on the body-status call at turn start. The turn starts after the host's deadline and answers with the last authenticated body | `original_delivery_io.py`, "stalled Matrix host" | passes |
 | J12 | Claude's quota runs out after the original was accepted and work was seen. The original stays on Claude and its session, no other provider is called, no fallback is recorded, and it is not resubmitted as a first attempt | `provider_quota_io.py`, "Claude limited after acceptance" | passes |
 
-Not added in M1:
+Left to the M2 gate:
 
-- **J6, F10** (a heartbeat return settled `retained_unsent`, then a generic
-  settlement, then an owner resume). The failure happens only on the
-  Claude-served general's heartbeat delivery path. No journey has a fixture
-  for that path today: `heartbeat_io.py` drives a Codex general through
-  bounded idle turns, and its controller calls come from the Codex thread.
-  The case needs a Claude-general heartbeat fixture whose controller calls
-  come from the worker. It remains an open M1 item; the core-level
-  regression test for F10 is M2 (A.2.1).
 - **The Claude stop-hook form of J5/J7.** In the target contract, the adapter
   asks the core before each continuation (A.3). It is exercised against the
   reference adapter by the conformance suite in M2 (A.4). On the old engine
