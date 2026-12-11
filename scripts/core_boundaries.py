@@ -24,15 +24,18 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract']
 NEW = ['crates/daimon-core', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys',
-       *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes']
-HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys']
-NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-test-entry/src', 'adapters/reference/src', *[a + '/src' for a in ADAPTERS]]
+       *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes', 'modules/attention']
+HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys',
+                'modules/attention']
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-test-entry/src', 'adapters/reference/src', *[a + '/src' for a in ADAPTERS], 'modules/attention/src']
 HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
 SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
 # Production adapters depend on the core's contract and on the shared adapter
-# kit only (ADR 0008); the kit depends on the core only.
-CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'], 'daimon-test-entry': ['daimon-core'],
+# kit only (ADR 0009); the kit depends on the core only.
+# Modules depend on the core's public API only; the test entry carries them.
+CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'],
+          'daimon-test-entry': ['daimon-core', 'daimon-attention'], 'daimon-attention': ['daimon-core'],
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-codex': ['daimon-core', 'daimon-adapter-kit'],
@@ -76,7 +79,8 @@ def main():
                 findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
     for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs',
                  'tests/adapter_conformance/src/lib.rs', 'adapters/kit/src/lib.rs', 'adapters/claude-contract/src/main.rs',
-                 'adapters/codex-contract/src/main.rs', 'adapters/acp-contract/src/main.rs']:
+                 'adapters/codex-contract/src/main.rs', 'adapters/acp-contract/src/main.rs',
+                 'modules/attention/src/lib.rs']:
         if '#![forbid(unsafe_code)]' not in (ROOT / root).read_text():
             findings.append(f'unsafe code not forbidden: {root}')
     for line in findings:

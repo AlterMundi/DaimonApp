@@ -15,6 +15,7 @@ name = "daimon-test-entry"
 path = "src/main.rs"
 
 [dependencies]
+daimon-attention = { path = "../../modules/attention" }
 daimon-core = { path = "../daimon-core" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"

@@ -292,6 +292,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-attention"
+version = "0.1.0"
+dependencies = [
+ "daimon-core",
+ "serde",
+]
+
+[[package]]
 name = "daimon-conformance"
 version = "0.1.0"
 dependencies = [
@@ -318,6 +326,7 @@ dependencies = [
 name = "daimon-test-entry"
 version = "0.1.0"
 dependencies = [
+ "daimon-attention",
  "daimon-core",
  "serde",
  "serde_json",

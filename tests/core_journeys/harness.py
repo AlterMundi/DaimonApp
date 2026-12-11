@@ -205,7 +205,7 @@ class Entry:
     """The test entry running the new core with the reference adapter."""
 
     def __init__(self, binary, adapter, profile='journey', telegram=True, matrix=False, core=None, conversations=None,
-                 adapter_args=None, adapters=None, placeholders=None):
+                 adapter_args=None, adapters=None, placeholders=None, attention=None):
         self.binary = binary
         self.adapter = adapter
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-journey-'))
@@ -216,6 +216,7 @@ class Entry:
             'adapter': {'program': adapter, 'profile': profile, 'args': adapter_args or []},
             'adapters': adapters or {},
             'placeholders': placeholders or [],
+            'attention': attention,
             'telegram': self.bot.api if self.bot else None,
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,
@@ -279,6 +280,10 @@ class Entry:
 
     def resolve(self, original=None, delivery=None, action='settled'):
         return self.request('POST', '/v1/resolve', {'original': original, 'delivery': delivery, 'action': action})
+
+    def attention(self, conv, kind, key, text):
+        """A producer offers an attention return (alert, inbox, mailbox)."""
+        return self.request('POST', '/v1/attention', {'conversation': conv, 'kind': kind, 'key': key, 'text': text})
 
     def controller(self, conv, op):
         return self.request('POST', '/v1/controller', {'conversation': conv, 'op': op})

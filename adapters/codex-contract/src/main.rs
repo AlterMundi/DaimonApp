@@ -6,8 +6,16 @@
 //! delivers into the running turn, `turn/interrupt` stops it, and
 //! `thread/read` is the native history read for late evidence. The
 //! controller tools reach Codex as an MCP server in the thread's
-//! configuration. Codex's own goal runner is not used: this adapter
-//! declares no native goal, so a goal never continues without the core.
+//! configuration.
+//!
+//! Goals: the core's goal is mirrored into the thread's native goal, held
+//! `paused` so Codex's own goal runner never starts a turn by itself. When
+//! the thread goes idle after a turn, the adapter asks the core
+//! (`continuation_request`); a continuation it grants is started here with
+//! `turn/start`. A native turn nobody started (the runner, if the goal was
+//! activated behind the adapter's back) is interrupted at once and the goal
+//! paused again; the model completing or replacing its goal natively
+//! becomes the session's controller call.
 
 #![forbid(unsafe_code)]
 
@@ -16,8 +24,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_adapter_kit::{Backend, End, JTurn, Journal, Kit, Native, OpenReq, Proc, render};
-use daimon_core::contract::{Capabilities, InterruptSupport};
+use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
+use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -36,6 +45,10 @@ struct Codex {
     error: Option<Value>,
     held: Vec<String>,
     open_req: Option<OpenParams>,
+    starting: bool,
+    after_turn: bool,
+    idle: u64,
+    mirrored: Option<String>,
 }
 
 struct OpenParams {
@@ -100,6 +113,13 @@ impl Codex {
             helper: String::new(),
             started: true,
             fresh: None,
+        }
+    }
+
+    fn pause_native(&mut self) {
+        if let Some(objective) = self.mirrored.clone() {
+            let params = json!({ "threadId": self.thread, "objective": objective, "status": "paused", "origin": "user" });
+            let _ = self.send("thread/goal/set", &params, None);
         }
     }
 
@@ -179,6 +199,11 @@ impl Backend for Codex {
             resume: true,
             steer: true,
             interrupt: Some(InterruptSupport::Native),
+            native_goal: Some(NativeGoal {
+                set: true,
+                clear: true,
+                pause: true,
+            }),
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
@@ -229,6 +254,7 @@ impl Backend for Codex {
         self.error = None;
         self.turn = None;
         self.held.clear();
+        self.starting = true;
         let params = json!({ "threadId": self.thread, "input": text_input(text) });
         self.send(
             "turn/start",
@@ -282,6 +308,7 @@ impl Backend for Codex {
                             End::Unavailable
                         }));
                     } else if let Some(t) = v["result"]["turn"]["id"].as_str() {
+                        self.starting = false;
                         self.turn = Some(t.to_string());
                         self.flush_held(&mut out);
                     }
@@ -317,9 +344,44 @@ impl Backend for Codex {
         let p = &v["params"];
         match method {
             "turn/started" => {
-                if let Some(t) = p["turn"]["id"].as_str() {
-                    self.turn = Some(t.to_string());
+                let t = p["turn"]["id"].as_str().unwrap_or_default().to_string();
+                if self.starting || self.turn.as_deref() == Some(t.as_str()) {
+                    self.starting = false;
+                    self.turn = Some(t);
                     self.flush_held(&mut out);
+                } else {
+                    // Nobody here started it: a native goal continuation the
+                    // core did not grant. Stop it and hold the goal again.
+                    let _ = self.send(
+                        "turn/interrupt",
+                        &json!({ "threadId": self.thread, "turnId": t }),
+                        None,
+                    );
+                    self.pause_native();
+                }
+            }
+            "thread/status/changed" if p["status"]["type"] == "idle" && self.after_turn => {
+                // The thread is at rest after our turn: the point where Codex's
+                // runner would continue; the core decides instead.
+                self.after_turn = false;
+                self.idle += 1;
+                out.push(Native::StopHook(format!("idle-{}", self.idle)));
+            }
+            "thread/goal/updated" => {
+                let g = &p["goal"];
+                let objective = g["objective"].as_str().unwrap_or_default().to_string();
+                match g["status"].as_str() {
+                    Some("complete") if self.mirrored.take().is_some() => {
+                        out.push(Native::Controller(ControllerOp::GoalClear));
+                    }
+                    Some("active") => {
+                        self.pause_native();
+                        if self.mirrored.as_deref() != Some(objective.as_str()) {
+                            self.mirrored = Some(objective.clone());
+                            out.push(Native::Controller(ControllerOp::GoalSet { objective }));
+                        }
+                    }
+                    _ => {}
                 }
             }
             "item/agentMessage/delta" => {
@@ -375,6 +437,11 @@ impl Backend for Codex {
                     _ if info.contains("serverOverloaded") => End::Busy,
                     other => End::Failed(format!("{other} {info}")),
                 };
+                let id = turn["id"].as_str().unwrap_or_default();
+                if !self.starting && self.turn.as_deref() != Some(id) {
+                    return out; // the end of a turn this adapter interrupted
+                }
+                self.after_turn = end == End::Completed;
                 self.turn = None;
                 for text in self.held.drain(..) {
                     out.push(Native::SteerAck {
@@ -387,6 +454,29 @@ impl Backend for Codex {
             _ => {}
         }
         out
+    }
+
+    fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) {
+        let live = matches!(goal.status, Some(GoalStatus::Active | GoalStatus::Paused))
+            && !goal.objective.is_empty();
+        if live {
+            if self.mirrored.as_deref() != Some(goal.objective.as_str()) {
+                self.mirrored = Some(goal.objective.clone());
+                self.pause_native();
+            }
+        } else if self.mirrored.take().is_some() {
+            let _ = self.send(
+                "thread/goal/clear",
+                &json!({ "threadId": self.thread }),
+                None,
+            );
+        }
+    }
+
+    fn answer_stop(&mut self, kit: &mut Kit, _token: &str, prompt: Option<&str>) {
+        if let Some(prompt) = prompt {
+            let _ = self.submit(kit, prompt);
+        }
     }
 
     fn exited(&mut self, _kit: &mut Kit, generation: u64) -> Vec<Native> {

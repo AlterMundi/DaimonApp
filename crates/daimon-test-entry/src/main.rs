@@ -13,6 +13,7 @@
 //! - `GET /v1/conversations/{id}/messages`: the published web answers
 //! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness, objective?, workspace?, harness?, seed?}`
 //! - `POST /v1/resolve` `{original?|delivery?, action: settled|send_again|dismissed}`
+//! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
 //!
@@ -21,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod attention;
 mod http;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +59,9 @@ struct Config {
     /// Adapters per harness name; a harness not listed uses `adapter`.
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfigFile>,
+    /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
+    #[serde(default)]
+    attention: Option<daimon_attention::Config>,
     /// Placeholders the adapters' helpers need (F16), given in `open`.
     #[serde(default)]
     placeholders: Vec<(String, String)>,
@@ -270,6 +275,10 @@ fn run(config: &Config) -> Result<(), String> {
             .collect();
         std::thread::spawn(move || telegram_send(&h2, &api2, &homes));
     }
+    if let Some(att) = config.attention.clone() {
+        let handle = handle.clone();
+        std::thread::spawn(move || attention::run(&handle, &att));
+    }
     if let Some(matrix) = config.matrix.clone() {
         let handle = handle.clone();
         std::thread::spawn(move || matrix_check(&handle, &matrix));
@@ -440,6 +449,15 @@ fn web(
                 Some(Ok(())) => ok(&json!({ "ok": true })),
                 Some(Err(e)) => bad(e),
                 None => bad("host gone"),
+            }
+        }
+        ("POST", ["v1", "attention"]) => {
+            let Ok(o) = serde_json::from_value::<daimon_attention::Offer>(body) else {
+                return bad("bad offer");
+            };
+            match attention::offer(handle, o) {
+                Ok(id) => ok(&json!({ "original": id })),
+                Err(e) => bad(e),
             }
         }
         ("POST", ["v1", "controller"]) => {

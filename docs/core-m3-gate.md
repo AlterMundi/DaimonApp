@@ -13,7 +13,7 @@ unchanged.
 
 | Part | Where | Notes |
 |---|---|---|
-| Adapter kit (shared) | [`adapters/kit`](../adapters/kit) | Contract loop, two-phase submit, steer echoes, journal and late evidence, MCP controller helper and hook helper over a bridge socket, the stop hook that asks the core before each continuation, the brake ([ADR 0008](adr/0008-production-adapters.md)) |
+| Adapter kit (shared) | [`adapters/kit`](../adapters/kit) | Contract loop, two-phase submit, steer echoes, journal and late evidence, MCP controller helper and hook helper over a bridge socket, the stop hook that asks the core before each continuation, the brake ([ADR 0009](adr/0009-production-adapters.md)) |
 | Claude adapter, modes `sdk` and `console` | [`adapters/claude-contract`](../adapters/claude-contract) | `sdk`: stream-JSON with control callbacks; `console`: the interactive console in its own tmux server, command hooks, transcript, `external_writer` |
 | Codex adapter | [`adapters/codex-contract`](../adapters/codex-contract) | `codex app-server` per session; no native goal (Codex's goal runner is not used) |
 | ACP-family adapter | [`adapters/acp-contract`](../adapters/acp-contract) | Profiles `qwen`, `goose`, `antigravity`, `muse`, `minimax` (MiniMax steers) |

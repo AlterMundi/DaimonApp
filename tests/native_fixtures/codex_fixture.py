@@ -53,7 +53,13 @@ class AppServer:
                                               **({'data': {'codexErrorInfo': info}} if info else {})}})
 
     def get(self, timeout):
-        if self.deferred:
+        # Fresh requests first, so an interrupt is never stuck behind requests
+        # deferred to the main loop.
+        try:
+            return self.events.get_nowait()
+        except queue.Empty:
+            pass
+        if self.deferred and timeout >= 0.5:
             return self.deferred.pop(0)
         try:
             return self.events.get(timeout=timeout)
@@ -125,10 +131,36 @@ class AppServer:
                 tid = str(uuid.uuid4())
                 self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
                 self.turn(tid, text)
-            elif method in ('turn/steer', 'turn/interrupt'):
+            elif self.goal_control(msg):
+                pass
+            elif method == 'turn/interrupt':
+                # A turn that already ended (or an automatic one being stopped).
+                self.ok(msg, {})
+            elif method == 'turn/steer':
                 self.fail(msg, 'no active turn')
             else:
                 self.fail(msg, f'unknown method {method}')
+
+    def goal_control(self, msg):
+        """thread/goal/set and thread/goal/clear, answered at once (also
+        while a turn runs)."""
+        method, p = msg.get('method'), msg.get('params') or {}
+        if method == 'thread/goal/set':
+            g = self.thread.get('goal') or {}
+            g.update({k: p[k] for k in ('objective', 'status') if p.get(k) is not None})
+            g.setdefault('status', 'active')
+            self.thread['goal'] = g
+            self.save()
+            self.ok(msg, {'goal': g})
+            self.note('thread/goal/updated', {'goal': {'threadId': self.thread['id'], **g}})
+            return True
+        if method == 'thread/goal/clear':
+            self.thread['goal'] = None
+            self.save()
+            self.ok(msg, {'cleared': True})
+            self.note('thread/goal/cleared', {})
+            return True
+        return False
 
     def item(self, turn, item):
         turn['items'].append(item)
@@ -142,8 +174,8 @@ class AppServer:
         self.save()
         self.note('turn/completed', {'turn': {'id': turn['id'], 'status': status, 'items': [], 'error': error}})
 
-    def turn(self, tid, text):
-        turn = {'id': tid, 'status': 'inProgress', 'items': []}
+    def turn(self, tid, text, automatic=False):
+        turn = {'id': tid, 'status': 'inProgress', 'items': [], 'automatic': automatic}
         self.thread['turns'].append(turn)
         d = parse(text)
         earlier = len(self.native.record['history'])
@@ -183,6 +215,8 @@ class AppServer:
                 break
             m = msg.get('method')
             p = msg.get('params') or {}
+            if self.goal_control(msg):
+                continue
             if m == 'turn/interrupt':
                 self.ok(msg, {})
                 return self.finish(turn, 'interrupted')
@@ -200,9 +234,45 @@ class AppServer:
                 continue
             self.deferred.append(msg)
         soak_mark(self.state, d, 'terminal')
-        for part in compose(text, d, consulted, steered, hook, earlier):
+        cont = None
+        if text.startswith('Continue working on the goal: '):
+            self.thread['continuations'] = self.thread.get('continuations', 0) + 1
+            cont = f"Continuing goal: {text[len('Continue working on the goal: '):]} (step {self.thread['continuations']})"
+        for part in compose(text, d, consulted, steered, hook, earlier, cont):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'm', 'delta': part})
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': part, 'phase': 'final_answer'})
         self.finish(turn, 'completed')
         if final:
             sys.exit(0)
+        if d.get('native_goal_active') and self.thread.get('goal'):
+            # The model resumes its own goal behind the client's back.
+            self.thread['goal']['status'] = 'active'
+            self.save()
+            self.note('thread/goal/updated', {'goal': {'threadId': self.thread['id'], **self.thread['goal']}})
+        self.idle(d)
+
+    def idle(self, d):
+        """The thread at rest; with an active native goal, Codex's own runner
+        would start the next turn now (the adapter keeps it paused)."""
+        if d.get('hook_delay'):
+            end = time.monotonic() + float(d['hook_delay']) / 1000.0
+            while time.monotonic() < end:
+                msg = self.get(0.02)
+                if msg == 'EOF':
+                    sys.exit(0)
+                if msg is not None and not self.goal_control(msg):
+                    self.deferred.append(msg)
+        self.note('thread/status/changed', {'status': {'type': 'idle'}})
+        # Requests that arrived with the turn's end (the client pausing the
+        # goal) are seen before the runner decides.
+        # (With native_goal_active the runner races the client: it starts at once.)
+        end = time.monotonic() + (0 if d.get('native_goal_active') else 0.05)
+        while time.monotonic() < end:
+            msg = self.get(0.01)
+            if msg == 'EOF':
+                sys.exit(0)
+            if msg is not None and not self.goal_control(msg):
+                self.deferred.append(msg)
+        g = self.thread.get('goal')
+        if g and g.get('status') == 'active':
+            self.turn(str(uuid.uuid4()), 'Continue working on the goal: ' + g['objective'], automatic=True)

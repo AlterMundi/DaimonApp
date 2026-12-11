@@ -10,7 +10,7 @@
 //! harness's native protocol and the normalized [`Native`] events. Everything
 //! the adapter and its helpers need comes from its arguments and the
 //! contract's explicit configuration, never from the ambient environment
-//! (F16). See ADR 0008.
+//! (F16). See ADR 0009.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

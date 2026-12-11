@@ -1,4 +1,4 @@
-# ADR 0008: Production adapters share a kit; native fixture harnesses stand in for harnesses
+# ADR 0009: Production adapters share a kit; native fixture harnesses stand in for harnesses
 
 Status: accepted (M3, 2026-12-11)
 
@@ -29,8 +29,13 @@ cannot act out.
    brake on repetition (three continuations of one objective) stays in the
    adapter. Claude's Stop hook is that point: a control callback in SDK mode,
    a command hook through the bridge socket in console mode. Codex and the
-   ACP agents declare no native goal: Codex's own goal runner is not used, so
-   no goal continues without the core.
+   ACP agents declare no native goal. Codex declares one: the core's goal is
+   mirrored into the thread's native goal held `paused`, so Codex's own
+   goal runner never starts a turn; the thread going idle after a turn is
+   the point where the adapter asks the core, and a granted continuation is
+   started with `turn/start`. A native turn nobody started is interrupted
+   at once and the goal paused again; the model completing or replacing its
+   goal natively becomes the session's controller call.
 3. **Claude, one adapter, two modes.** `sdk` drives Claude Code over
    stream-JSON (`--replay-user-messages` echoes are the acceptance receipt,
    `interrupt` is a control request, the turn ends at the model's
@@ -41,7 +46,7 @@ cannot act out.
    into the console is reported as an attributed original
    (`external_writer`). A console turn running when a worker restarts is
    awaited (`recover-wait-ms`) and then reported by the next worker.
-4. **Codex behind the contract**: one `codex app-server` per session over
+4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
    `turn/steer` (held until the native turn id is known), `turn/interrupt`,
    `thread/read` for evidence, the MCP helper in the thread configuration.

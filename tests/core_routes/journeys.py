@@ -89,6 +89,49 @@ def j4_cross(a, b):
         e.close()
 
 
+# ---- J5 on Codex: its own goal runner never continues without the core -----
+def j5_codex_runner():
+    e = entry('codex')
+    try:
+        e.control('topic', 'set_goal', objective='Write the report')
+        e.control('topic', 'pause_goal')
+        u, _ = e.bot.send(*TOPIC, 'Work on it [fixture:native_goal_active]')
+        tg_settled(e, u)
+        time.sleep(2.0)
+        obs = e.observe()
+        goal = next(g for g in obs['goals'] if g['conversation'] == 'topic')
+        assert goal['status'] == 'paused', f'the pause did not hold: {goal["status"]}'
+        assert not any(t['continuation'] for t in obs['turns']), 'a continuation ran without the core'
+        threads = list((e.root / 'state' / 'adapter' / 'codex-threads').glob('*.json'))
+        auto = [t for p in threads for t in json.loads(p.read_text())['turns'] if t.get('automatic')]
+        assert auto, 'the native runner never tried: the case proved nothing'
+        assert all(t['status'] == 'interrupted' for t in auto), [t['status'] for t in auto]
+    finally:
+        e.close()
+
+
+# ---- J6: attention returns offered, settled, never stuck ---------------------
+def j6(route):
+    att = {'heartbeat': ['topic'], 'heartbeat_ms': 1000, 'stuck_after_ms': 4000}
+    e = entry(route, attention=att, core={'turn_deadline_ms': 2500, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400})
+    try:
+        mods = lambda o, k=None: [x for x in o['originals'] if x['author']['kind'] == 'module'  # noqa: E731
+                                  and (k is None or x['author'].get('name') == k)]
+        e.wait('two heartbeats settled', lambda o: sum(1 for x in mods(o, 'heartbeat') if x['outcome'] == 'settled') >= 2, 30)
+        first = e.attention('topic', 'inbox', 'i1', 'An inbox item')['original']
+        assert e.attention('topic', 'inbox', 'i1', 'An inbox item')['original'] == first
+        lost = e.attention('topic', 'alert', 'a1', 'An alert whose outcome is lost [fixture:lost_outcome_once]')['original']
+        find = lambda i: (lambda o: next((x for x in o['originals'] if x['id'] == i), None))  # noqa: E731
+        e.wait_outcome(find(first), 'settled', 30)
+        e.wait_outcome(find(lost), 'resolved', 40)
+        n = sum(1 for x in mods(e.observe(), 'heartbeat') if x['outcome'] == 'settled')
+        e.wait('heartbeats go on', lambda o: sum(1 for x in mods(o, 'heartbeat') if x['outcome'] == 'settled') > n, 30)
+        assert received(e, 'An alert whose outcome is lost') == 1, 'the lost return was sent again'
+        assert all(x['answers'] <= 1 for x in mods(e.observe()))
+    finally:
+        e.close()
+
+
 # ---- J8: workspace through relocation and a harness change -----------------
 def j8(route, other):
     e = entry(route, other=other)
@@ -238,9 +281,12 @@ def main():
     if 'claude-console' in SELECTED and 'codex' in SELECTED:
         cases += [('J4 claude-console -> codex', lambda: j4_cross('claude-console', 'codex')),
                   ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
+    if 'codex' in SELECTED:
+        cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
-        cases += [(f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
+        cases += [(f'J6 {r}', lambda r=r: j6(r)),
+                  (f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),

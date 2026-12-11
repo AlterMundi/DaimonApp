@@ -108,6 +108,9 @@ pub enum Native {
     StopHook(String),
     /// The native process went away.
     Gone,
+    /// The harness changed its own goal (a model tool): the session's
+    /// controller call for it.
+    Controller(ControllerOp),
 }
 
 /// What `open` gets.
@@ -201,6 +204,8 @@ pub trait Backend {
     fn transcript(&self) -> Option<String> {
         None
     }
+    /// Mirrors the core's goal into the harness (`goal_sync`).
+    fn goal_sync(&mut self, _kit: &mut Kit, _goal: &GoalView) {}
     /// Called about every 100 ms (harnesses observed by polling).
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         Vec::new()
@@ -312,49 +317,29 @@ impl Kit {
 
     /// Waits for a native frame of `generation` that `pick` accepts; other
     /// messages keep their order for the main loop. `None` on timeout or
-    /// when the process ends.
+    /// when the process ends (its end stays queued).
     pub fn wait_for(
         &mut self,
         generation: u64,
         timeout: Duration,
         mut pick: impl FnMut(&Value) -> bool,
     ) -> Option<Value> {
-        let deadline = Instant::now() + timeout;
-        let mut found = None;
-        let mut kept: VecDeque<Msg> = VecDeque::new();
-        for m in std::mem::take(&mut self.backlog) {
-            match m {
-                Msg::Native {
-                    generation: g,
-                    value,
-                } if found.is_none() && g == generation && pick(&value) => {
-                    found = Some(value);
-                }
-                other => kept.push_back(other),
+        let got = self.wait_msg(timeout, |m| match m {
+            Msg::Native {
+                generation: g,
+                value,
+            } => *g == generation && pick(value),
+            Msg::NativeExit { generation: g } => *g == generation,
+            _ => false,
+        });
+        match got {
+            Some(Msg::Native { value, .. }) => Some(value),
+            Some(exit) => {
+                self.backlog.push_front(exit);
+                None
             }
+            None => None,
         }
-        while found.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match self.rx.recv_timeout(left) {
-                Ok(Msg::Native {
-                    generation: g,
-                    value,
-                }) if g == generation && pick(&value) => {
-                    found = Some(value);
-                }
-                Ok(Msg::NativeExit { generation: g }) if g == generation => {
-                    kept.push_back(Msg::NativeExit { generation: g });
-                    break;
-                }
-                Ok(m) => kept.push_back(m),
-                Err(_) => break,
-            }
-        }
-        self.backlog = kept;
-        found
     }
 
     /// A JSON-RPC request to a native process: `Ok(result)` or `Err(error)`.
@@ -689,6 +674,7 @@ impl<B: Backend> Driver<B> {
             }
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
+                self.b.goal_sync(&mut self.kit, &goal);
                 self.goal = goal;
                 Kit::emit(&AdapterEvent::GoalSynced { revision });
             }
@@ -1116,6 +1102,15 @@ impl<B: Backend> Driver<B> {
                 if self.turn.as_ref().is_some_and(|a| a.committed) {
                     self.end_turn(TurnResult::Uncertain);
                 }
+            }
+            Native::Controller(op) => {
+                let call = RequestId::new(self.kit.next_id("native"));
+                let turn = self
+                    .turn
+                    .as_ref()
+                    .filter(|a| a.committed)
+                    .map(|a| a.id.clone());
+                Kit::emit(&AdapterEvent::ControllerCall { call, turn, op });
             }
         }
     }
