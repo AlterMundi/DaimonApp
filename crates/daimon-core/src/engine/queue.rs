@@ -499,7 +499,7 @@ impl Core {
             .state
             .sessions
             .values()
-            .filter(|s| s.state != SessionState::Archived)
+            .filter(|s| s.state != SessionState::Archived && !self.dormant(&s.conversation))
             .cloned()
             .collect();
         for s in sessions {

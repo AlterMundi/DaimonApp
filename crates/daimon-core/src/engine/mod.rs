@@ -36,7 +36,8 @@ use crate::store::{DocWrite, Store};
 
 pub use control::{ControllerToken, NewConversation};
 pub use handover::{
-    BUNDLE_FORMAT, ConversationBundle, HANDOVER_HOLD, OutboundReturn, Rest, WriterYield,
+    BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
+    WriterYield,
 };
 pub use queue::{Incoming, Received};
 

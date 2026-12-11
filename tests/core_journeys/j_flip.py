@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""M4 flip journeys (core-spec §2.1 M4 gate; R2, R3 in §5.1 as amended by
+review B1). Two entries share one engine flag store, one fake Bot API and
+one native store: entry A runs as the old engine (it polls Telegram, as the
+old engine does), entry B as the new one. The driver performs R2 and R3 step
+by step: begin (all ingress journaled), hold, rest, external-writer evidence,
+export, journal position, import (held), verify, the conditional flip,
+release; each engine converges on the owner the flag names.
+
+- flip_old_new_old: a conversation with a queued original, an active goal
+  and a retained return flips old -> new -> old. A human message and a late
+  return are injected exactly at the owner change; the outgoing process
+  crashes just before the flip and the incoming one just after it, on the
+  way there and on the way back. Outcome: every original kept, at most one
+  execution of each, one writer at every instant, verify clean both ways.
+- stop_during_flip: a human stop during the handover aborts it and leaves
+  the conversation where it was; it stops, and serves again on resume.
+- J16 with a flip at the correction: the correction arrives exactly at the
+  owner change while the arbiter (on the old engine) works; the return
+  travels through the journal and one answer covers both originals at the
+  promised place.
+
+usage: j_flip.py <daimon-test-entry> <daimon-reference-adapter> [<daimon-engine-flag>]
+"""
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+from harness import TOPIC, Entry, FakeBot, answers, run
+
+ENTRY, ADAPTER = sys.argv[1], sys.argv[2]
+FLAG = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(ENTRY).with_name('daimon-engine-flag'))
+LIVE = ('preparing', 'running', 'recovering')
+
+
+class Pair:
+    """Entry A (old engine) and entry B (new engine) around one flag store."""
+
+    def __init__(self, telegram=True):
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-flip-'))
+        self.store = str(self.root / 'flag.sqlite')
+        shared = self.root / 'native'
+        self.bot = FakeBot() if telegram else None
+        core = {'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400}
+        self.a = Entry(ENTRY, ADAPTER, bot=self.bot, telegram=telegram, adapter_state=shared,
+                       core=dict(core, id_space='a'), flag={'store': self.store, 'engine': 'old'})
+        self.b = Entry(ENTRY, ADAPTER, bot=self.bot, telegram=telegram, telegram_poll=False, adapter_state=shared,
+                       core=dict(core, id_space='b'), flag={'store': self.store, 'engine': 'new'})
+        self.entries = {'old': self.a, 'new': self.b}
+        self.overlaps = []
+        self.watching = True
+        self.watcher = threading.Thread(target=self.watch, daemon=True)
+        self.watcher.start()
+
+    def flag(self, *args, ok=True):
+        r = subprocess.run([FLAG, self.store, *map(str, args)], capture_output=True, text=True)
+        out = json.loads(r.stdout or '{}')
+        if ok:
+            assert r.returncode == 0, f'flag {args}: {out}'
+        return out
+
+    def owner(self, conv):
+        return self.flag('owner', conv)
+
+    def watch(self):
+        """One writer at every instant: never a live turn of the same
+        conversation on both engines."""
+        while self.watching:
+            live = []
+            for name, e in self.entries.items():
+                try:
+                    obs = e.observe()
+                except Exception:  # noqa: BLE001 - a process being restarted
+                    continue
+                live.append({t['conversation'] for t in obs['turns'] if t['state'] in LIVE})
+            if len(live) == 2 and live[0] & live[1]:
+                self.overlaps.append(sorted(live[0] & live[1]))
+            time.sleep(0.03)
+
+    def move(self, conv, to, at_flip=None, crash_outgoing_before=False, crash_incoming_after=False):
+        """R2 (to new) or R3 (to old), step by step. Returns the bundle."""
+        out = self.entries['old' if to == 'new' else 'new']
+        inc = self.entries[to]
+        h = self.flag('begin', conv, to, 60000)
+        out.request('POST', '/v1/handover/hold', {'conversation': conv, 'handover': h['id']})
+        out.wait('rest', lambda _: out.request('GET', f'/v1/handover/rest/{conv}').get('at_rest'))
+        # The adapter's evidence about an external writer comes from a probe
+        # made under the hold; without it the conversation stays.
+        out.request('GET', f'/v1/handover/probe/{conv}')
+        deadline = time.time() + 3
+        rest = out.request('GET', f'/v1/handover/rest/{conv}')
+        while rest['writer'] is None and time.time() < deadline:
+            time.sleep(0.05)
+            rest = out.request('GET', f'/v1/handover/rest/{conv}')
+        self.flag('at-rest', h['id'])
+        writer = rest['writer']
+        evidence = 'none' if writer is None else ('not-declared' if writer['writer'] == 'not_declared' else writer['evidence'])
+        self.flag('writer', h['id'], evidence)
+        bundle = out.request('GET', f'/v1/handover/export/{conv}')
+        self.flag('exported', h['id'], bundle['digest'])
+        positioned = self.flag('positioned', h['id'])
+        assert inc.request('POST', '/v1/handover/import', bundle).get('hold'), 'import refused'
+        self.flag('imported', h['id'])
+        verify = inc.request('POST', '/v1/handover/verify', bundle)
+        assert verify['clean'], f'verify not clean: {verify}'
+        self.flag('verified', h['id'], 'clean')
+        if at_flip:
+            at_flip()
+        if crash_outgoing_before:
+            out.restart()
+        owner = self.flag('flip', h['id'])
+        assert owner['engine'] == to and owner['position'] == positioned['position'], owner
+        if crash_incoming_after:
+            inc.restart()
+        self.flag('release', h['id'])
+        return bundle, owner
+
+    def close(self):
+        self.watching = False
+        self.watcher.join(2)
+        self.a.close()
+        self.b.close()
+        if self.bot:
+            self.bot.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def post_return(entry, conv, text, dedup):
+    return entry.request('POST', f'/v1/conversations/{conv}/returns', {'text': text, 'dedup': dedup})
+
+
+def flip_old_new_old():
+    p = Pair()
+    a, b, bot = p.a, p.b, p.bot
+    try:
+        u1, _ = bot.send(*TOPIC, 'First message')
+        a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
+        # Held on the old engine: an active goal (its continuation
+        # suppressed), a queued original and a retained return.
+        a.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
+        bot.send(*TOPIC, '/goal Keep the report current')
+        a.wait('goal', lambda o: any(g['conversation'] == 'topic' and g['status'] == 'active' for g in o['goals']))
+        u2, _ = bot.send(*TOPIC, 'Queued while held')
+        a.wait_outcome(lambda o: a.telegram_original(o, u2), 'queued')
+        post_return(a, 'topic', 'Return of an earlier session request', 'ret:1')
+        a.wait('retained return', lambda o: any(x.get('dedup') == 'ret:1' and x['outcome'] == 'queued' for x in o['originals']))
+        injected = []
+
+        def at_flip_there():
+            u, _ = bot.send(*TOPIC, 'Human message exactly at the flip')
+            injected.append(u)
+            post_return(a, 'topic', 'Late return at the flip', 'ret:2')
+            time.sleep(0.3)   # A's poller journals it before the flip
+
+        there, owner = p.move('topic', 'new', at_flip=at_flip_there, crash_outgoing_before=True, crash_incoming_after=True)
+        assert owner == {'engine': 'new', 'revision': 1, 'position': owner['position']}
+        obs = b.wait('all served on the new engine', lambda o: all(
+            (b.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u1, u2, *injected))
+            and all(any(x.get('dedup') == d and x['outcome'] == 'settled' for x in o['originals']) for d in ('ret:1', 'ret:2')), timeout=30)
+        assert any(g['conversation'] == 'topic' and g['objective'] == 'Keep the report current' and g['status'] == 'active' for g in obs['goals'])
+        u3, _ = bot.send(*TOPIC, 'After the move')
+        b.wait_outcome(lambda o: b.telegram_original(o, u3), 'settled')
+
+        def at_flip_back():
+            u, _ = bot.send(*TOPIC, 'Human message exactly at the flip back')
+            injected.append(u)
+            post_return(a, 'topic', 'Late return at the flip back', 'ret:3')
+            time.sleep(0.3)
+
+        back, owner = p.move('topic', 'old', at_flip=at_flip_back, crash_outgoing_before=True, crash_incoming_after=True)
+        assert owner['engine'] == 'old' and owner['revision'] == 2, owner
+        humans = (u1, u2, u3, *injected)
+        obs = a.wait('all served back on the old engine', lambda o: all(
+            (a.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in humans)
+            and all(any(x.get('dedup') == d and x['outcome'] == 'settled' for x in o['originals']) for d in ('ret:1', 'ret:2', 'ret:3')), timeout=30)
+        for u in humans:
+            o = a.telegram_original(obs, u)
+            assert o['answers'] == 1, f'update {u} answered {o["answers"]} times'
+            assert a.received(o['id']) <= 1, f'update {u} executed {a.received(o["id"])} times'
+            shown = [m for m in bot.messages(*TOPIC) if m.get('x_kind') == 'answer' and o['id'] in m.get('x_covers', [])]
+            assert len({m['x_delivery'] for m in shown}) >= 1, f'update {u}: no answer shown'
+        rets = [x for x in obs['originals'] if (x.get('dedup') or '').startswith('ret:')]
+        assert sorted(x['dedup'] for x in rets) == ['ret:1', 'ret:2', 'ret:3'], rets
+        assert all(a.received(x['id']) <= 1 for x in rets)
+        assert any(g['conversation'] == 'topic' and g['objective'] == 'Keep the report current' for g in obs['goals'])
+        history = [e['event'] for e in p.flag('history', 'topic')]
+        assert history.count('flipped') == 2 and 'aborted' not in history, history
+        # The new engine keeps a dormant copy: held, never running.
+        b.wait('dormant copy', lambda _: b.request('GET', '/v1/handover/rest/topic')['rest']['held'])
+        journal = {e['dedup'] for e in p.flag('journal', 'topic')}
+        assert {f'tg:{u}' for u in injected} <= journal and {'ret:2', 'ret:3'} <= journal, journal
+        assert not p.overlaps, f'two writers at once: {p.overlaps[:3]}'
+    finally:
+        p.close()
+
+
+def stop_during_flip():
+    p = Pair()
+    a, b, bot = p.a, p.b, p.bot
+    try:
+        u1, _ = bot.send(*TOPIC, 'Hello')
+        a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
+        h = p.flag('begin', 'topic', 'new', 60000)
+        a.request('POST', '/v1/handover/hold', {'conversation': 'topic', 'handover': h['id']})
+        a.wait('rest', lambda _: a.request('GET', '/v1/handover/rest/topic').get('at_rest'))
+        p.flag('at-rest', h['id'])
+        p.flag('writer', h['id'], 'not-declared')
+        bundle = a.request('GET', '/v1/handover/export/topic')
+        p.flag('exported', h['id'], bundle['digest'])
+        p.flag('positioned', h['id'])
+        b.request('POST', '/v1/handover/import', bundle)
+        p.flag('imported', h['id'])
+        u2, _ = bot.send(*TOPIC, 'Sent during the handover')
+        bot.send(*TOPIC, '/stop')
+        a.wait('stopped where it was', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']))
+        refused = p.flag('verified', h['id'], 'clean', ok=False)
+        assert 'error' in refused, refused
+        assert p.flag('owner', 'topic') == {'engine': 'old', 'revision': 0, 'position': 0}
+        assert p.flag('handover', 'topic') is None
+        # Released on the old engine; the copy on the new engine stays dormant.
+        a.wait('hold released', lambda _: not a.request('GET', '/v1/handover/rest/topic')['rest']['held'])
+        assert b.request('GET', '/v1/handover/rest/topic')['rest']['held']
+        bot.send(*TOPIC, '/resume')
+        obs = a.wait_outcome(lambda o: a.telegram_original(o, u2), 'settled', timeout=20)
+        assert a.telegram_original(obs, u2)['answers'] == 1
+        assert not any(t['conversation'] == 'topic' for t in b.observe()['turns'] if t['state'] in LIVE)
+        assert not p.overlaps
+    finally:
+        p.close()
+
+
+def j16_flip_at_the_correction():
+    p = Pair(telegram=False)
+    a, b = p.a, p.b
+    try:
+        a.web_send('app', 'Is this split fair? [fixture:arbiter=arbiter,consulted_slow=2500]', 'q1')
+        a.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
+
+        def correction():
+            r = a.request('POST', '/v1/conversations/app/messages', {'text': 'Correction: the split is 60/40', 'client_id': 'q2'})
+            assert r.get('journaled'), r
+
+        p.move('app', 'new', at_flip=correction)
+        obs = b.wait('answered on the new engine', lambda o: all(
+            (b.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2')), timeout=30)
+        q1, q2 = b.web_original(obs, 'q1'), b.web_original(obs, 'q2')
+        assert q1['answers'] == 1 and q2['answers'] == 1
+        final = answers(obs, q1['id'])
+        assert len({d['turn'] for d in final}) == 1 and all(q2['id'] in d['covers'] for d in final), 'not one answer covering the correction'
+        b.wait('visible', lambda o: any(m['kind'] == 'answer' and q1['id'] in m['covers'] for m in b.web_messages('app')))
+        shown = [m for m in b.web_messages('app') + a.web_messages('app') if m['kind'] == 'answer']
+        assert len(shown) == 1, f'{len(shown)} answers shown'
+        assert shown[0]['reply_to'] == 'q1', f'answered at {shown[0]["reply_to"]}, promised q1'
+        assert 'Correction: the split is 60/40' in shown[0]['text'], shown[0]['text']
+        assert 'conversation:arbiter' in shown[0]['text'], 'the arbiter answer is missing'
+        arbiter_turns = [t for t in a.observe()['turns'] if t['conversation'] == 'arbiter']
+        assert len(arbiter_turns) == 1, f'arbiter answered {len(arbiter_turns)} times'
+        assert b.received(q1['id']) == 1 and b.received(q2['id']) == 1
+        assert not p.overlaps
+    finally:
+        p.close()
+
+
+run([
+    ('M4 flip old -> new -> old: queued original, goal, retained return; late message and return at the flip; crash on each side', flip_old_new_old),
+    ('M4 a human stop during the flip aborts it and leaves the conversation where it was', stop_during_flip),
+    ('J16 with an engine flip at the correction', j16_flip_at_the_correction),
+])

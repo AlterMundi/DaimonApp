@@ -351,7 +351,13 @@ impl Fixture {
                     version: self.version.clone(),
                     identity: self.identity_check(),
                     quota: None,
-                    writer_yielded: None,
+                    // Contract 1.1: the fixture's external writer is
+                    // simulated by directives; between them it is detached.
+                    writer_yielded: self
+                        .profile
+                        .caps
+                        .external_writer
+                        .then(|| "fixture: no external writer attached".to_string()),
                 },
             }),
             Request::Continuation {

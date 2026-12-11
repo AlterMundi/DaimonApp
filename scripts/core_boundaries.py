@@ -2,9 +2,10 @@
 """Blocking checks of the engineering standard for the new core (§7).
 
 1. Boundaries (§7.1): daimon-core depends on no other workspace crate;
-   adapters, the test entry and the conformance suite depend only on
-   daimon-core among workspace crates; the old engine depends on none of
-   them (the new core is not wired into production).
+   adapters and the conformance suite depend only on daimon-core among
+   workspace crates, the test entry also on daimon-engine-flag; the old
+   engine depends on none of them except daimon-engine-flag (M4: its entry
+   points resolve the owning engine).
 2. No harness name outside its adapter (§7.2): the core, the test entry,
    the conformance suite and the core journeys name no production harness.
 3. No unwrap/expect outside tests (§7.3) in the core, the adapters and the
@@ -22,14 +23,18 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-NEW = ['crates/daimon-core', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys']
-HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys']
-NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-test-entry/src', 'adapters/reference/src']
+NEW = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys']
+HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys']
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-engine-flag/src', 'crates/daimon-test-entry/src', 'adapters/reference/src']
 HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
 SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
-CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'], 'daimon-test-entry': ['daimon-core'],
-          'daimon-conformance': ['daimon-core']}
+# The engine flag (M4) depends on neither engine; both depend on it.
+CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-adapter-reference': ['daimon-core'],
+          'daimon-test-entry': ['daimon-core', 'daimon-engine-flag'], 'daimon-conformance': ['daimon-core']}
+# What the old engine may depend on among the new crates: only the flag, so
+# its entry points resolve the owner (M4); never the new core itself.
+OLD_ENGINE_MAY_USE = {'daimon-engine-flag'}
 CODE = {'.rs', '.py', '.toml', '.json', '.mjs', '.js'}
 
 
@@ -51,9 +56,9 @@ def main():
             if extra:
                 findings.append(f'boundary: {p["name"]} depends on {extra}')
         elif p['name'] == 'telecodex':
-            wired = sorted(set(local) & set(CRATES))
+            wired = sorted(set(local) & set(CRATES) - OLD_ENGINE_MAY_USE)
             if wired:
-                findings.append(f'boundary: the old engine depends on {wired} (the new core is not wired into production)')
+                findings.append(f'boundary: the old engine depends on {wired} (only the engine flag may be shared)')
     for f in files(HARNESS_FREE):
         for i, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
             if HARNESSES.search(line):
@@ -67,7 +72,7 @@ def main():
         for i, line in enumerate(text.splitlines(), 1):
             if HOST.search(line) or SECRET.search(line):
                 findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
-    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs', 'tests/adapter_conformance/src/lib.rs']:
+    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs', 'tests/adapter_conformance/src/lib.rs']:
         if '#![forbid(unsafe_code)]' not in (ROOT / root).read_text():
             findings.append(f'unsafe code not forbidden: {root}')
     for line in findings:

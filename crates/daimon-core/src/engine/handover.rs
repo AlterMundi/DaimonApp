@@ -33,9 +33,12 @@ use super::Core;
 /// The format name of a conversation bundle of the core.
 pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
 
-/// Hold owner used for every handover hold, so activation releases exactly
-/// these.
+/// Hold owner of the outgoing engine's handover hold (R2 "place a hold").
 pub const HANDOVER_HOLD: &str = "engine-flag";
+
+/// Hold owner of a dormant copy: imported and not yet activated, or retired
+/// after the flip. Activation releases both kinds.
+pub const DORMANT_HOLD: &str = "engine-flag:dormant";
 
 /// One conversation's documents, as one core exports them for another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +70,7 @@ fn digest(docs: &BTreeMap<String, BTreeMap<String, Value>>) -> String {
 pub struct Rest {
     /// A turn is preparing, running or recovering.
     pub running_turn: bool,
-    /// An original is submitting or accepted and not yet answered.
+    /// An original is submitting (handed over, not yet acknowledged).
     pub in_flight: bool,
     /// A delivery is pending or being sent (its receipt would land on the
     /// outgoing engine).
@@ -113,16 +116,55 @@ pub struct OutboundReturn {
 const FOREVER_MS: u64 = u64::MAX / 4;
 
 impl Core {
-    fn handover_holds(&self, conversation: &ConversationId) -> Vec<HoldId> {
+    fn holds_owned(&self, conversation: &ConversationId, owner: Option<&str>) -> Vec<HoldId> {
         self.state
             .holds
             .values()
             .filter(|h| {
-                h.owner == HANDOVER_HOLD
-                    && matches!(&h.scope, HoldScope::Conversation { id } if id == conversation)
+                owner.map_or(h.owner == HANDOVER_HOLD || h.owner == DORMANT_HOLD, |o| {
+                    h.owner == o
+                }) && matches!(&h.scope, HoldScope::Conversation { id } if id == conversation)
             })
             .map(|h| h.id.clone())
             .collect()
+    }
+
+    /// Both kinds of engine-flag holds of a conversation.
+    fn handover_holds(&self, conversation: &ConversationId) -> Vec<HoldId> {
+        self.holds_owned(conversation, None)
+    }
+
+    /// True for a dormant copy (imported and not yet activated, or retired):
+    /// its worker is not started, not even when the core opens.
+    pub(crate) fn dormant(&self, conversation: &ConversationId) -> bool {
+        !self
+            .holds_owned(conversation, Some(DORMANT_HOLD))
+            .is_empty()
+    }
+
+    fn place_dormant(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        reason: &str,
+    ) -> Result<HoldId, CoreError> {
+        if let Some(id) = self
+            .holds_owned(conversation, Some(DORMANT_HOLD))
+            .into_iter()
+            .next()
+        {
+            return Ok(id);
+        }
+        self.place_hold(
+            now,
+            &HoldScope::Conversation {
+                id: conversation.clone(),
+            },
+            DORMANT_HOLD.into(),
+            reason.into(),
+            FOREVER_MS,
+            false,
+        )
     }
 
     /// Places the handover hold (no new turn, no native continuation; a
@@ -134,7 +176,11 @@ impl Core {
         reason: &str,
     ) -> Result<HoldId, CoreError> {
         self.conversation(conversation)?;
-        if let Some(id) = self.handover_holds(conversation).into_iter().next() {
+        if let Some(id) = self
+            .holds_owned(conversation, Some(HANDOVER_HOLD))
+            .into_iter()
+            .next()
+        {
             return Ok(id);
         }
         self.place_hold(
@@ -156,7 +202,7 @@ impl Core {
         now: Timestamp,
         conversation: &ConversationId,
     ) -> Result<(), CoreError> {
-        for id in self.handover_holds(conversation) {
+        for id in self.holds_owned(conversation, Some(HANDOVER_HOLD)) {
             self.release_hold(now, &id)?;
         }
         Ok(())
@@ -167,10 +213,14 @@ impl Core {
         self.conversation(conversation)?;
         let held = !self.handover_holds(conversation).is_empty();
         let running_turn = self.live_turn_of(conversation).is_some();
-        let in_flight = self.state.originals.values().any(|o| {
-            &o.conversation == conversation
-                && matches!(o.phase, Phase::Submitting | Phase::Accepted)
-        });
+        // Submitting: handed to the harness and not yet acknowledged. An
+        // accepted original waiting for a consultation's return is at rest:
+        // the consultation moves with the conversation.
+        let in_flight = self
+            .state
+            .originals
+            .values()
+            .any(|o| &o.conversation == conversation && matches!(o.phase, Phase::Submitting));
         let delivering = self.state.deliveries.values().any(|d| {
             d.destination.conversation == conversation.0
                 || self
@@ -340,7 +390,7 @@ impl Core {
             });
             Ok(())
         })?;
-        self.hold_for_handover(now, &conv, "imported by a handover; runs after the flip")
+        self.place_dormant(now, &conv, "imported by a handover; runs after the flip")
     }
 
     fn forget(&mut self, kind: &str, id: &str) {
@@ -472,6 +522,7 @@ impl Core {
             }
             if let Some(sid) = session {
                 if let Some(s) = core.state.sessions.get(&sid).cloned() {
+                    // The host starts no second worker for a session.
                     if s.state != SessionState::Archived {
                         core.effect(super::Effect::Start {
                             session: sid,
@@ -493,7 +544,8 @@ impl Core {
         conversation: &ConversationId,
         owner: &str,
     ) -> Result<(), CoreError> {
-        self.hold_for_handover(now, conversation, "moved to another engine")?;
+        self.place_dormant(now, conversation, "moved to another engine")?;
+        self.release_handover(now, conversation)?;
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             conv.owner = owner.to_string();

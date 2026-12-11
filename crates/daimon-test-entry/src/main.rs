@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod flag;
 mod http;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +69,22 @@ struct Config {
     core: CoreTunables,
     /// Where to write readiness.
     ready_file: PathBuf,
+    /// The engine flag (M4): which engine this entry runs as and the shared
+    /// flag store. Without it every conversation is this core's.
+    #[serde(default)]
+    flag: Option<flag::FlagConfig>,
+    /// The adapters' state directory, shared by two entries that hand
+    /// conversations to each other (the native store is the body's).
+    #[serde(default)]
+    adapter_state: Option<PathBuf>,
+    /// Poll the Bot API for updates (one poller per bot); when false the
+    /// entry only publishes to it.
+    #[serde(default = "default_true")]
+    telegram_poll: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +112,7 @@ struct CoreTunables {
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    id_space: Option<String>,
 }
 
 struct EntryLauncher {
@@ -172,6 +190,7 @@ fn run(config: &Config) -> Result<(), String> {
             .consultation_deadline_ms
             .unwrap_or(defaults.consultation_deadline_ms),
         require_binding: config.matrix.is_some(),
+        id_space: config.core.id_space.clone().unwrap_or_default(),
         ..defaults
     };
     let store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
@@ -183,7 +202,7 @@ fn run(config: &Config) -> Result<(), String> {
             now,
             NewConversation {
                 id: id.clone(),
-                owner: "test-entry".into(),
+                owner: flag::LOCAL.into(),
                 participants: vec![HumanId::new(HUMAN)],
                 workspace: config
                     .dir
@@ -218,10 +237,22 @@ fn run(config: &Config) -> Result<(), String> {
     let launcher = EntryLauncher {
         program: config.adapter.program.clone(),
         profile: config.adapter.profile.clone(),
-        state_dir: config.dir.join("adapter"),
+        state_dir: config
+            .adapter_state
+            .clone()
+            .unwrap_or_else(|| config.dir.join("adapter")),
+    };
+    let flag = match &config.flag {
+        Some(f) => Some(Arc::new(flag::Flag::open(f, config)?)),
+        None => None,
     };
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
+    if let Some(f) = flag.clone() {
+        let handle = handle.clone();
+        let cfg = config.clone();
+        std::thread::spawn(move || flag::run(&handle, &cfg, &f));
+    }
     let listener = TcpListener::bind(&config.web).map_err(|e| e.to_string())?;
     let web_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let history = Arc::new(Mutex::new(load_history(&config.dir)));
@@ -229,8 +260,11 @@ fn run(config: &Config) -> Result<(), String> {
         let handle = handle.clone();
         let history = history.clone();
         let cfg = config.clone();
+        let flag = flag.clone();
         std::thread::spawn(move || {
-            http::serve(&listener, move |req| web(&handle, &cfg, &history, req));
+            http::serve(&listener, move |req| {
+                web(&handle, &cfg, flag.as_deref(), &history, req)
+            });
         });
     }
     {
@@ -243,7 +277,10 @@ fn run(config: &Config) -> Result<(), String> {
         let (h1, h2) = (handle.clone(), handle.clone());
         let cfg = config.clone();
         let api2 = api.clone();
-        std::thread::spawn(move || telegram_poll(&h1, &cfg, &api));
+        let flag = flag.clone();
+        if config.telegram_poll {
+            std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
+        }
         std::thread::spawn(move || telegram_send(&h2, &api2));
     }
     if let Some(matrix) = config.matrix.clone() {
@@ -308,6 +345,7 @@ fn bad(e: impl std::fmt::Display) -> (u16, String) {
 fn web(
     handle: &HostHandle,
     config: &Config,
+    flag: Option<&flag::Flag>,
     history: &Mutex<Vec<WebMessage>>,
     req: &http::Request,
 ) -> (u16, String) {
@@ -325,41 +363,48 @@ fn web(
             if !config.conversations.iter().any(|c| c.id == *id) {
                 return bad("unknown conversation");
             }
-            let text = body["text"].as_str().unwrap_or_default().to_string();
-            let client = body["client_id"].as_str().map(str::to_string);
-            let kind = match body["kind"].as_str() {
-                Some("voice") => InputKind::VoiceTranscript,
-                Some("file") => InputKind::File,
-                Some("quoted") => InputKind::QuotedReply {
-                    quoted: body["quoted"].as_str().unwrap_or_default().to_string(),
-                },
-                _ => InputKind::Text,
-            };
-            let audience =
-                body["audience"]
-                    .as_str()
-                    .map_or(Audience::Everyone, |h| Audience::Human {
-                        id: HumanId::new(h),
-                    });
-            let incoming = Incoming {
-                conversation: ConversationId::new(*id),
-                author: human(),
-                surface: Surface::Web,
-                kind,
-                text,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Web,
-                    conversation: (*id).to_string(),
-                    message: client.clone(),
-                },
-                audience,
-                dedup: client.map(|c| format!("web:{c}")),
-            };
+            let incoming = web_incoming(id, &body);
+            if let Some(f) = flag {
+                let dedup = incoming.dedup.clone().unwrap_or_else(|| f.unique("web"));
+                if !f.admit(
+                    id,
+                    flag::EntryPoint::Web,
+                    flag::IngressKind::Human,
+                    &dedup,
+                    &body,
+                ) {
+                    return ok(&json!({ "original": null, "journaled": true }));
+                }
+            }
             match receive(handle, incoming) {
                 Ok(original) => ok(&json!({ "original": original })),
                 Err(e) => bad(e),
             }
+        }
+        ("POST", ["v1", "conversations", id, "returns"]) => {
+            // A return owed to the conversation from outside this core (a
+            // session request's result, a consultation answered on the
+            // other engine): the session-request entry point.
+            let dedup = body["dedup"].as_str().unwrap_or_default().to_string();
+            if let Some(f) = flag {
+                if !f.admit(
+                    id,
+                    flag::EntryPoint::SessionRequest,
+                    flag::IngressKind::Return,
+                    &dedup,
+                    &body,
+                ) {
+                    return ok(&json!({ "original": null, "journaled": true }));
+                }
+            }
+            match flag::apply_return(handle, id, &body) {
+                Ok(original) => ok(&json!({ "original": original })),
+                Err(e) => bad(e),
+            }
+        }
+        ("POST", ["v1", "handover", op]) => flag::handover(handle, op, &body),
+        ("GET", ["v1", "handover", op, conv]) => {
+            flag::handover(handle, op, &json!({ "conversation": conv }))
         }
         ("GET", ["v1", "conversations", id, "messages"]) => {
             let list: Vec<WebMessage> = history
@@ -374,6 +419,24 @@ fn web(
             ok(&json!({ "messages": list }))
         }
         ("POST", ["v1", "conversations", id, "control"]) => {
+            if let Some(f) = flag {
+                let op = body["op"].as_str().unwrap_or_default();
+                let dedup = f.unique("control");
+                let direct = if op == "stop" {
+                    f.stop_first(id, flag::EntryPoint::Web, &dedup, &body)
+                } else {
+                    f.admit(
+                        id,
+                        flag::EntryPoint::Web,
+                        flag::IngressKind::Control,
+                        &dedup,
+                        &body,
+                    )
+                };
+                if !direct {
+                    return ok(&json!({ "ok": true, "journaled": true }));
+                }
+            }
             let id = ConversationId::new(*id);
             let op = body["op"].as_str().unwrap_or_default().to_string();
             let objective = body["objective"].as_str().unwrap_or_default().to_string();
@@ -409,6 +472,14 @@ fn web(
         }
         ("POST", ["v1", "controller"]) => {
             let conv = ConversationId::new(body["conversation"].as_str().unwrap_or_default());
+            if flag.is_some_and(|f| !f.owns(conv.as_str())) {
+                // A controller call belongs to the session of the owning
+                // engine; this engine does not own the conversation.
+                return (
+                    409,
+                    json!({ "error": "conversation is owned by the other engine" }).to_string(),
+                );
+            }
             let op: Result<ControllerOp, _> = serde_json::from_value(body["op"].clone());
             let Ok(op) = op else { return bad("bad op") };
             let r = call(handle, move |core, now| {
@@ -424,6 +495,40 @@ fn web(
             }
         }
         _ => (404, json!({ "error": "not found" }).to_string()),
+    }
+}
+
+/// The original a web client's message makes.
+fn web_incoming(id: &str, body: &Value) -> Incoming {
+    let text = body["text"].as_str().unwrap_or_default().to_string();
+    let client = body["client_id"].as_str().map(str::to_string);
+    let kind = match body["kind"].as_str() {
+        Some("voice") => InputKind::VoiceTranscript,
+        Some("file") => InputKind::File,
+        Some("quoted") => InputKind::QuotedReply {
+            quoted: body["quoted"].as_str().unwrap_or_default().to_string(),
+        },
+        _ => InputKind::Text,
+    };
+    let audience = body["audience"]
+        .as_str()
+        .map_or(Audience::Everyone, |h| Audience::Human {
+            id: HumanId::new(h),
+        });
+    Incoming {
+        conversation: ConversationId::new(id),
+        author: human(),
+        surface: Surface::Web,
+        kind,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Web,
+            conversation: id.to_string(),
+            message: client.clone(),
+        },
+        audience,
+        dedup: client.map(|c| format!("web:{c}")),
     }
 }
 
@@ -507,7 +612,77 @@ fn telegram_conversation(config: &Config, chat: i64, thread: i64) -> Option<Stri
         .map(|c| c.id.clone())
 }
 
-fn telegram_poll(handle: &HostHandle, config: &Config, api: &str) {
+/// One Telegram update as the entry understands it.
+pub(crate) enum TelegramItem {
+    /// A slash command for the conversation.
+    Command(String),
+    /// An original.
+    Original(Box<Incoming>),
+}
+
+/// Parses one Bot API update into its conversation and item.
+pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, TelegramItem)> {
+    let update_id = u["update_id"].as_i64().unwrap_or(0);
+    let m = &u["message"];
+    let chat = m["chat"]["id"].as_i64().unwrap_or(0);
+    let thread = m["message_thread_id"].as_i64().unwrap_or(0);
+    let conv = telegram_conversation(config, chat, thread)?;
+    let text = m["text"]
+        .as_str()
+        .or_else(|| m["caption"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(command) = text.strip_prefix('/') {
+        return Some((conv, TelegramItem::Command(command.to_string())));
+    }
+    let (kind, text) = if let Some(voice) = m.get("voice").filter(|v| !v.is_null()) {
+        // The fake Bot API carries the fixture transcript of the clip
+        // (the ASR of the journeys is out of scope of the core).
+        (
+            InputKind::VoiceTranscript,
+            voice["transcript"].as_str().unwrap_or_default().to_string(),
+        )
+    } else if m.get("document").is_some_and(|d| !d.is_null()) {
+        (InputKind::File, text)
+    } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
+        (
+            InputKind::QuotedReply {
+                quoted: quoted.to_string(),
+            },
+            text,
+        )
+    } else {
+        (InputKind::Text, text)
+    };
+    let incoming = Incoming {
+        conversation: ConversationId::new(&conv),
+        author: human(),
+        surface: Surface::Telegram,
+        kind,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: format!("{chat}:{thread}"),
+            message: m["message_id"].as_i64().map(|i| i.to_string()),
+        },
+        audience: Audience::Everyone,
+        dedup: Some(format!("tg:{update_id}")),
+    };
+    Some((conv, TelegramItem::Original(Box::new(incoming))))
+}
+
+/// Gives a Telegram item to this core.
+pub(crate) fn apply_telegram(handle: &HostHandle, conv: &str, item: TelegramItem) {
+    match item {
+        TelegramItem::Command(command) => telegram_command(handle, conv, &command),
+        TelegramItem::Original(incoming) => {
+            let _ = receive(handle, *incoming);
+        }
+    }
+}
+
+fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>, api: &str) {
     let mut offset = 0i64;
     loop {
         let body = json!({ "offset": offset, "timeout": 1 }).to_string();
@@ -524,56 +699,34 @@ fn telegram_poll(handle: &HostHandle, config: &Config, api: &str) {
         for u in updates {
             let update_id = u["update_id"].as_i64().unwrap_or(0);
             offset = offset.max(update_id + 1);
-            let m = &u["message"];
-            let chat = m["chat"]["id"].as_i64().unwrap_or(0);
-            let thread = m["message_thread_id"].as_i64().unwrap_or(0);
-            let Some(conv) = telegram_conversation(config, chat, thread) else {
+            let Some((conv, item)) = telegram_item(config, u) else {
                 continue;
             };
-            let text = m["text"]
-                .as_str()
-                .or_else(|| m["caption"].as_str())
-                .unwrap_or_default()
-                .to_string();
-            if let Some(command) = text.strip_prefix('/') {
-                telegram_command(handle, &conv, command);
-                continue;
-            }
-            let (kind, text) = if let Some(voice) = m.get("voice").filter(|v| !v.is_null()) {
-                // The fake Bot API carries the fixture transcript of the clip
-                // (the ASR of the journeys is out of scope of the core).
-                (
-                    InputKind::VoiceTranscript,
-                    voice["transcript"].as_str().unwrap_or_default().to_string(),
-                )
-            } else if m.get("document").is_some_and(|d| !d.is_null()) {
-                (InputKind::File, text)
-            } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
-                (
-                    InputKind::QuotedReply {
-                        quoted: quoted.to_string(),
+            // Every entry point resolves the owner from the engine flag.
+            let direct = match (&item, flag) {
+                (_, None) => true,
+                (TelegramItem::Command(c), Some(f)) if c.split(' ').next() == Some("stop") => f
+                    .stop_first(
+                        &conv,
+                        flag::EntryPoint::Telegram,
+                        &format!("tg:{update_id}"),
+                        u,
+                    ),
+                (item, Some(f)) => f.admit(
+                    &conv,
+                    flag::EntryPoint::Telegram,
+                    if matches!(item, TelegramItem::Command(_)) {
+                        flag::IngressKind::Control
+                    } else {
+                        flag::IngressKind::Human
                     },
-                    text,
-                )
-            } else {
-                (InputKind::Text, text)
+                    &format!("tg:{update_id}"),
+                    u,
+                ),
             };
-            let incoming = Incoming {
-                conversation: ConversationId::new(&conv),
-                author: human(),
-                surface: Surface::Telegram,
-                kind,
-                text,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Telegram,
-                    conversation: format!("{chat}:{thread}"),
-                    message: m["message_id"].as_i64().map(|i| i.to_string()),
-                },
-                audience: Audience::Everyone,
-                dedup: Some(format!("tg:{update_id}")),
-            };
-            let _ = receive(handle, incoming);
+            if direct {
+                apply_telegram(handle, &conv, item);
+            }
         }
     }
 }

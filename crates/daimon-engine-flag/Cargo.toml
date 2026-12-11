@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "daimon-engine-flag"
+path = "src/main.rs"
+
 [dependencies]
 # All three are already in the lock file through the old engine and the core.
 rusqlite = { version = "0.37.0", features = ["bundled"] }
