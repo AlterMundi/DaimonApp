@@ -166,6 +166,10 @@ pub(crate) const STREAM_SOURCES: &[StreamSource] = &[
 pub(crate) const STREAM_EXCLUSIONS: &[(&str, &str)] = &[
     ("integrator_stream", "the stream itself"),
     (
+        "engine_flag_returns",
+        "returns from another engine (core M4); each is handed to a native turn, whose prompt and answer reach the stream through turns",
+    ),
+    (
         "general_quota_refusals",
         "quota continuation ledger of a Claude-served general; its prompt is the original the stream records from its source, the refused turn's status comes from turns and the human-visible notice is a topic publication",
     ),
