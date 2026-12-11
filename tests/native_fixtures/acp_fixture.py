@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse
+from directives import Native, compose, controller, parse, soak_mark
 
 
 class Agent:
@@ -57,7 +57,9 @@ class Agent:
             return None
 
     def save(self):
-        (self.dir / f"{self.session['id']}.json").write_text(json.dumps(self.session))
+        tmp = self.dir / f"{self.session['id']}.json.tmp"
+        tmp.write_text(json.dumps(self.session))
+        tmp.replace(self.dir / f"{self.session['id']}.json")
 
     def servers(self, p):
         for s in p.get('mcpServers') or []:
@@ -121,6 +123,7 @@ class Agent:
             return self.fail(msg, 'Server overloaded, try again later (529)')
         self.session['history'].append(['user', text])
         self.save()
+        soak_mark(self.state, d, 'committed')
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.update(sessionUpdate='agent_message_chunk', content={'type': 'text', 'text': 'Draft of an answer whose outcome will be lost'})
             while True:
@@ -155,6 +158,8 @@ class Agent:
                     self.ok(ev, {'accepted': True})
                 continue
             self.deferred.append(ev)
+        soak_mark(self.state, d, 'first_text')
+        soak_mark(self.state, d, 'terminal')
         for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier)):
             self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
             self.session['history'].append(['agent', part])

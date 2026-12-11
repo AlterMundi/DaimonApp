@@ -34,7 +34,7 @@ struct Codex {
     draft: String,
     worked: bool,
     error: Option<Value>,
-    echo: Option<String>,
+    held: Vec<String>,
     open_req: Option<OpenParams>,
 }
 
@@ -65,6 +65,28 @@ fn user_text(item: &Value) -> String {
 }
 
 impl Codex {
+    fn flush_held(&mut self, out: &mut Vec<Native>) {
+        for text in std::mem::take(&mut self.held) {
+            if let Err(_e) = self.steer_now(&text) {
+                out.push(Native::SteerAck {
+                    text,
+                    incorporated: false,
+                });
+            }
+        }
+    }
+
+    fn steer_now(&mut self, text: &str) -> Result<(), String> {
+        let turn = self.turn.clone().unwrap_or_default();
+        let params =
+            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(text) });
+        self.send(
+            "turn/steer",
+            &params,
+            Some(Pending::Steer(text.to_string())),
+        )
+    }
+
     fn reopen_req(&self) -> OpenReq {
         let o = self.open_req.as_ref();
         OpenReq {
@@ -206,7 +228,7 @@ impl Backend for Codex {
         self.worked = false;
         self.error = None;
         self.turn = None;
-        self.echo = Some(text.to_string());
+        self.held.clear();
         let params = json!({ "threadId": self.thread, "input": text_input(text) });
         self.send(
             "turn/start",
@@ -216,16 +238,12 @@ impl Backend for Codex {
     }
 
     fn steer(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
-        let Some(turn) = self.turn.clone() else {
-            return Err("no native turn yet".into());
-        };
-        let params =
-            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(text) });
-        self.send(
-            "turn/steer",
-            &params,
-            Some(Pending::Steer(text.to_string())),
-        )
+        if self.turn.is_none() {
+            // The native turn id is not known yet: the steer waits for it.
+            self.held.push(text.to_string());
+            return Ok(());
+        }
+        self.steer_now(text)
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {
@@ -265,6 +283,7 @@ impl Backend for Codex {
                         }));
                     } else if let Some(t) = v["result"]["turn"]["id"].as_str() {
                         self.turn = Some(t.to_string());
+                        self.flush_held(&mut out);
                     }
                 }
                 Some(Pending::Steer(text)) => out.push(Native::SteerAck {
@@ -300,6 +319,7 @@ impl Backend for Codex {
             "turn/started" => {
                 if let Some(t) = p["turn"]["id"].as_str() {
                     self.turn = Some(t.to_string());
+                    self.flush_held(&mut out);
                 }
             }
             "item/agentMessage/delta" => {
@@ -356,6 +376,12 @@ impl Backend for Codex {
                     other => End::Failed(format!("{other} {info}")),
                 };
                 self.turn = None;
+                for text in self.held.drain(..) {
+                    out.push(Native::SteerAck {
+                        text,
+                        incorporated: false,
+                    });
+                }
                 out.push(Native::Ended(end));
             }
             _ => {}

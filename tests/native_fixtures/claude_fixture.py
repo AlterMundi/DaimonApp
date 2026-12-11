@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, strip
+from directives import Native, compose, controller, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -52,7 +52,8 @@ class Harness:
             print('refusing this workspace', file=sys.stderr)
             sys.exit(1)
         self.session = self.o['session'] or str(uuid.uuid4())
-        tdir = self.state / 'transcripts'
+        # Claude Code keeps a session's transcript under its working directory's project.
+        tdir = self.state / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', self.cwd)
         tdir.mkdir(parents=True, exist_ok=True)
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
@@ -68,6 +69,7 @@ class Harness:
                 self.mcp = (spec['command'], spec.get('args', []))
         self.events = queue.Queue()
         self.deferred = []
+        self.draft_visible = True
 
     def entry(self, kind, content, **extra):
         e = {'type': kind, 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'cwd': self.cwd,
@@ -127,6 +129,9 @@ class Harness:
             self.accepted(text)
             return self.refused('busy', False)
         self.accepted(text)
+        marks = set()
+        self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
+        self.soak('committed')
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.draft('Draft of an answer whose outcome will be lost')
             while True:  # the outcome is lost: nothing answers, interrupts are ignored
@@ -141,7 +146,9 @@ class Harness:
         hold = bool(d.get('hold'))
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
-        self.draft('Working')
+        if self.draft_visible:
+            self.soak('first_text')
+        self.draft(working(d))
         while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
@@ -174,6 +181,9 @@ class Harness:
             cont_text = f'Continuing goal: {continuation} (step {self.native.record["turns"]})'
             self.native.save()
         parts = compose(text, d, consulted, steered, hook, earlier, cont_text)
+        if hasattr(self, 'soak'):
+            self.soak('first_text')
+            self.soak('terminal')
         for i, part in enumerate(parts):
             self.draft(part)
             self.answer_part(part, last=i == len(parts) - 1)
@@ -340,6 +350,7 @@ class Console(Harness):
                     parts = re.findall(r"'([^']*)'", h.get('command', ''))
                     if '--hook' in parts:
                         self.socket = parts[parts.index('--hook') + 1]
+        self.draft_visible = False  # a console shows its answer in the transcript only
         threading.Thread(target=self.keyboard, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
 

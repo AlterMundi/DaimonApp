@@ -11,7 +11,7 @@
 //! Web API (JSON):
 //! - `POST /v1/conversations/{id}/messages` `{text, client_id, kind?, quoted?, audience?}`
 //! - `GET /v1/conversations/{id}/messages`: the published web answers
-//! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal, objective?}`
+//! - `POST /v1/conversations/{id}/control` `{op: stop|resume|pause_goal|resume_goal|set_goal|relocate|select_harness, objective?, workspace?, harness?, seed?}`
 //! - `POST /v1/resolve` `{original?|delivery?, action: settled|send_again|dismissed}`
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
@@ -54,6 +54,12 @@ struct Config {
     dir: PathBuf,
     /// The adapter executable and profile.
     adapter: AdapterConfigFile,
+    /// Adapters per harness name; a harness not listed uses `adapter`.
+    #[serde(default)]
+    adapters: BTreeMap<String, AdapterConfigFile>,
+    /// Placeholders the adapters' helpers need (F16), given in `open`.
+    #[serde(default)]
+    placeholders: Vec<(String, String)>,
     /// Telegram Bot API base (`http://host:port/botTOKEN`); absent disables Telegram.
     telegram: Option<String>,
     /// Address for the web API (`127.0.0.1:0` picks a port).
@@ -74,6 +80,9 @@ struct Config {
 struct AdapterConfigFile {
     program: PathBuf,
     profile: String,
+    /// The adapter's own configuration (for example its native harness).
+    #[serde(default)]
+    args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,18 +107,20 @@ struct CoreTunables {
 }
 
 struct EntryLauncher {
-    program: PathBuf,
-    profile: String,
+    default: AdapterConfigFile,
+    adapters: BTreeMap<String, AdapterConfigFile>,
     state_dir: PathBuf,
 }
 
 impl Launcher for EntryLauncher {
-    fn command(&self, _session: &SessionId, _harness: &HarnessName) -> Option<Command> {
-        let mut cmd = Command::new(&self.program);
+    fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
+        let a = self.adapters.get(&harness.0).unwrap_or(&self.default);
+        let mut cmd = Command::new(&a.program);
         cmd.arg("--profile")
-            .arg(&self.profile)
+            .arg(&a.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)
+            .args(&a.args)
             .env_clear();
         Some(cmd)
     }
@@ -172,6 +183,10 @@ fn run(config: &Config) -> Result<(), String> {
             .consultation_deadline_ms
             .unwrap_or(defaults.consultation_deadline_ms),
         require_binding: config.matrix.is_some(),
+        adapter: daimon_core::contract::AdapterConfig {
+            routes: Vec::new(),
+            placeholders: config.placeholders.clone(),
+        },
         ..defaults
     };
     let store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
@@ -179,6 +194,8 @@ fn run(config: &Config) -> Result<(), String> {
     let now = Timestamp::now();
     for conv in &config.conversations {
         let id = ConversationId::new(&conv.id);
+        // A harness works in its conversation's own directory (C12).
+        let _ = std::fs::create_dir_all(config.dir.join("workspaces").join(&conv.id));
         match core.create_conversation(
             now,
             NewConversation {
@@ -216,8 +233,8 @@ fn run(config: &Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
     let launcher = EntryLauncher {
-        program: config.adapter.program.clone(),
-        profile: config.adapter.profile.clone(),
+        default: config.adapter.clone(),
+        adapters: config.adapters.clone(),
         state_dir: config.dir.join("adapter"),
     };
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
@@ -244,7 +261,12 @@ fn run(config: &Config) -> Result<(), String> {
         let cfg = config.clone();
         let api2 = api.clone();
         std::thread::spawn(move || telegram_poll(&h1, &cfg, &api));
-        std::thread::spawn(move || telegram_send(&h2, &api2));
+        let homes: BTreeMap<String, (i64, i64)> = config
+            .conversations
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), c.telegram?)))
+            .collect();
+        std::thread::spawn(move || telegram_send(&h2, &api2, &homes));
     }
     if let Some(matrix) = config.matrix.clone() {
         let handle = handle.clone();
@@ -376,9 +398,20 @@ fn web(
         ("POST", ["v1", "conversations", id, "control"]) => {
             let id = ConversationId::new(*id);
             let op = body["op"].as_str().unwrap_or_default().to_string();
-            let objective = body["objective"].as_str().unwrap_or_default().to_string();
+            let arg = ["objective", "workspace", "harness"]
+                .iter()
+                .find_map(|k| body[*k].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let seed = body["seed"].as_str().map(str::to_string);
             let r = call(handle, move |core, now| {
-                control(core, now, &id, &op, objective)
+                if op == "select_harness" {
+                    return core
+                        .select_harness(now, &id, HarnessName::new(&arg), human(), seed)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+                control(core, now, &id, &op, arg)
             });
             match r {
                 Some(Ok(())) => ok(&json!({ "ok": true })),
@@ -440,6 +473,7 @@ fn control(
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),
         "set_goal" | "goal" => core.set_goal(now, id, objective, human()).map(|_| ()),
+        "relocate" => core.relocate(now, id, objective),
         other => return Err(format!("unknown op {other}")),
     }
     .map_err(|e| e.to_string())
@@ -603,9 +637,10 @@ fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
     });
 }
 
-fn telegram_send(handle: &HostHandle, api: &str) {
+fn telegram_send(handle: &HostHandle, api: &str, homes: &BTreeMap<String, (i64, i64)>) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
     let mut reacted: BTreeSet<OriginalId> = BTreeSet::new();
+    let mut drafted: BTreeMap<String, String> = BTreeMap::new();
     loop {
         std::thread::sleep(Duration::from_millis(40));
         let Some(pending) = call(handle, |core, _| core.pending_deliveries(Surface::Telegram))
@@ -656,6 +691,50 @@ fn telegram_send(handle: &HostHandle, api: &str) {
                 Sent::Answered { .. } | Sent::Refused => core.delivery_unsent(now, &id),
                 Sent::Unacknowledged => core.delivery_unacknowledged(now, &id),
             });
+        }
+        // Projection: the latest draft of each running turn, under the budget.
+        let homes = homes.clone();
+        let drafts = call(handle, move |core, _| {
+            let o = core.observe();
+            o.turns
+                .iter()
+                .filter(|t| t.state == "running" && !t.progress.is_empty())
+                .filter_map(|t| {
+                    let first = o
+                        .originals
+                        .iter()
+                        .find(|x| t.originals.contains(&x.id) && x.surface == Surface::Telegram)?;
+                    let (chat, thread) = homes.get(first.conversation.as_str())?;
+                    Some((
+                        t.id.0.clone(),
+                        format!("{chat}:{thread}"),
+                        t.progress.last()?.clone(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        for (turn, chat_thread, text) in drafts {
+            if drafted.get(&turn) == Some(&text) {
+                continue;
+            }
+            if budget.request(
+                Timestamp::now(),
+                &WriteKind::Projection {
+                    key: format!("draft:{turn}"),
+                },
+            ) != Permit::Now
+            {
+                break;
+            }
+            let (chat, thread) = chat_thread.split_once(':').unwrap_or(("0", "0"));
+            let _ = http::post(
+                &format!("{api}/sendMessageDraft"),
+                &json!({ "chat_id": chat.parse::<i64>().unwrap_or(0), "message_thread_id": thread.parse::<i64>().unwrap_or(0),
+                         "draft_id": turn, "text": text }).to_string(),
+                Duration::from_secs(2),
+            );
+            drafted.insert(turn, text);
         }
         // Projection: an acceptance reaction per original, under the budget.
         let accepted = call(handle, |core, _| {

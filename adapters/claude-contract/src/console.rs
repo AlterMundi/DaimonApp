@@ -24,6 +24,7 @@ pub struct Console {
     pub transcript: Option<String>,
     offset: u64,
     stops: HashMap<String, Sender<Value>>,
+    parts_since_prompt: usize,
     seq: u64,
     ticks: u32,
 }
@@ -42,6 +43,20 @@ impl Console {
             .env("TERM", "xterm-256color")
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    /// A start-up confirmation the console holds on.
+    fn dialog(&self) -> bool {
+        Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["capture-pane", "-p", "-t", "main"])
+            .env_clear()
+            .output()
+            .is_ok_and(|o| {
+                let screen = String::from_utf8_lossy(&o.stdout);
+                screen.contains("Yes, I trust this folder") || screen.contains("Yes, I accept")
+            })
     }
 
     fn alive(&self) -> bool {
@@ -92,9 +107,20 @@ impl Console {
         ]) {
             return Err("tmux could not start the console".into());
         }
-        let started = kit.wait_msg(Duration::from_millis(timeout_ms), |m| {
-            matches!(m, Msg::Bridge { request, .. } if request["kind"] == "hook" && request["event"] == "SessionStart")
-        });
+        // Wait for the console's SessionStart hook; an unattended start may
+        // first show a confirmation (folder trust, bypass mode), accepted here.
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut started = None;
+        while started.is_none() && std::time::Instant::now() < deadline {
+            started = kit.wait_msg(Duration::from_millis(500), |m| {
+                matches!(m, Msg::Bridge { request, .. } if request["kind"] == "hook" && request["event"] == "SessionStart")
+            });
+            if started.is_none() && self.dialog() {
+                self.tmux(&["send-keys", "-t", "main", "Down"]);
+                std::thread::sleep(Duration::from_millis(400));
+                self.tmux(&["send-keys", "-t", "main", "Enter"]);
+            }
+        }
         match started {
             Some(Msg::Bridge { request, reply }) => {
                 if let Some(t) = request["input"]["transcript_path"].as_str() {
@@ -140,7 +166,11 @@ impl Console {
             .join(" ");
             json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 3600 }] }])
         };
-        let settings = json!({ "hooks": {
+        let settings = json!({
+            // The console starts unattended: the bypass mode's confirmation
+            // dialog would hold it before any hook runs.
+            "skipDangerousModePermissionPrompt": true,
+            "hooks": {
             "SessionStart": hook("SessionStart"), "UserPromptSubmit": hook("UserPromptSubmit"), "Stop": hook("Stop") } });
         let path = kit.args.state_dir.join(format!(
             "console-{}.json",
@@ -216,7 +246,10 @@ impl Console {
                 Some("user") if text.starts_with("[Request interrupted") => {
                     out.push(Native::Ended(End::Interrupted));
                 }
-                Some("user") if !text.trim().is_empty() => out.push(Native::Prompted(text)),
+                Some("user") if !text.trim().is_empty() => {
+                    self.parts_since_prompt = 0;
+                    out.push(Native::Prompted(text));
+                }
                 Some("assistant") if e["isApiErrorMessage"] == true => {
                     let low = text.to_lowercase();
                     out.push(Native::Ended(if low.contains("limit") {
@@ -239,10 +272,14 @@ impl Console {
                         let tokens = e["message"]["usage"]["output_tokens"].as_u64().unwrap_or(0);
                         out.push(Native::Work(Spend { tokens, seconds: 0 }));
                     }
-                    if !text.trim().is_empty() {
+                    let has_text = !text.trim().is_empty();
+                    if has_text {
+                        self.parts_since_prompt += 1;
                         out.push(Native::Part(text));
                     }
-                    if e["message"]["stop_reason"] == "end_turn" {
+                    // A thinking-only entry can carry end_turn before the
+                    // text is written: only an answer with text ends the turn.
+                    if e["message"]["stop_reason"] == "end_turn" && has_text {
                         out.push(Native::Ended(End::Completed));
                     }
                 }
@@ -278,6 +315,15 @@ impl Console {
                 let _ = reply.send(json!({}));
             }
             "Stop" => {
+                // The hook may run before the transcript holds the answer.
+                if self.parts_since_prompt == 0
+                    && let Some(text) = input["last_assistant_message"]
+                        .as_str()
+                        .filter(|t| !t.trim().is_empty())
+                {
+                    out.push(Native::Part(text.to_string()));
+                }
+                self.parts_since_prompt = 0;
                 self.seq += 1;
                 let token = format!("stop-{}", self.seq);
                 self.stops.insert(token.clone(), reply);

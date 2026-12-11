@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, strip
+from directives import Native, compose, controller, parse, soak_mark, working
 
 
 class AppServer:
@@ -61,7 +61,9 @@ class AppServer:
             return None
 
     def save(self):
-        (self.dir / f"{self.thread['id']}.json").write_text(json.dumps(self.thread))
+        tmp = self.dir / f"{self.thread['id']}.json.tmp"
+        tmp.write_text(json.dumps(self.thread))
+        tmp.replace(self.dir / f"{self.thread['id']}.json")
 
     def load(self, tid):
         p = self.dir / f'{tid}.json'
@@ -153,6 +155,7 @@ class AppServer:
                 self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
                 return self.finish(turn, 'failed', err)
         self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
+        soak_mark(self.state, d, 'committed')
         if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
             while True:
@@ -168,7 +171,8 @@ class AppServer:
         hold = bool(d.get('hold'))
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
-        self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': 'Working'})
+        soak_mark(self.state, d, 'first_text')
+        self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
         final = False
         while hold or time.monotonic() - start < delay:
             msg = self.get(0.02)
@@ -195,6 +199,7 @@ class AppServer:
                     self.ok(msg, {'turnId': tid})
                 continue
             self.deferred.append(msg)
+        soak_mark(self.state, d, 'terminal')
         for part in compose(text, d, consulted, steered, hook, earlier):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'm', 'delta': part})
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': part, 'phase': 'final_answer'})

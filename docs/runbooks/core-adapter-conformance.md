@@ -1,4 +1,4 @@
-# R4: adapter conformance (core rewrite, M2)
+# R4: adapter conformance (core rewrite, M2, M3)
 
 This is the only supported way to admit an adapter to the new core
 ([core-spec](../core-spec.md) §5.1 R4, A.4). An adapter serves no conversation
@@ -6,7 +6,7 @@ through the core before it passes the suite for the profile it declares, and
 it runs the suite again whenever its harness version changes (F16).
 
 The core, the adapters and the suite live beside the old engine and are not
-wired into production (M2).
+wired into production (M2, M3).
 
 ## What the suite checks
 
@@ -84,11 +84,40 @@ declares them; the others are reported as skipped:
 The reference adapter passes under all nine profiles in CI (job `core`):
 `cargo test --locked -p daimon-conformance`.
 
+## Production adapters (M3)
+
+Each production adapter runs the suite with its native fixture harness
+(`tests/native_fixtures`), configured as adapter arguments
+(`--adapter-arg`). The routes are listed in
+[`tests/core_routes/routes.py`](../../tests/core_routes/routes.py):
+
+| Route | Adapter | Profile | Fixture face |
+|---|---|---|---|
+| `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
+| `claude-console` | `daimon-claude-adapter` | `console` | `claude-console` (needs tmux) |
+| `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
+| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp` |
+
+```
+python3 -B tests/core_routes/conformance.py target/debug --json conformance-routes.json
+```
+
+runs every route (or the routes named after the target directory). For a
+real harness, the adapter's arguments name the harness and its whole
+environment, for example
+`--native /path/to/claude --env HOME=... --env PATH=... --option model=haiku`
+(the adapter passes nothing else to it, F16); `--option trace=1` keeps the
+harness's frames in `native-trace.jsonl` for diagnosis.
+
 ## Known limits
 
 - The suite drives behaviour through the fixture directive vocabulary. A
   production adapter's fixture harness must implement it; the cases cannot
-  exercise a real model.
+  exercise a real model. Live checks of the real harnesses are recorded in
+  the M3 gate record (docs/core-m3-gate.md).
+- Audience-limited parts (`private=HUMAN`) are acted out only by the
+  reference: a real harness has no audience marker, so the native fixtures
+  never produce one and the case checks only that nothing private leaks.
 - `pending_human_original_goes_first` checks the order of turns; the refusal
   itself is proven deterministically by the core test
   `continuation_check_and_durable_pause`, because a fixture harness does not

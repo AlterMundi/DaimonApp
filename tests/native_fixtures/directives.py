@@ -14,7 +14,7 @@ import time
 
 KEYS = {'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent'}
+        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak'}
 
 
 def parse(text):
@@ -174,3 +174,20 @@ def compose(prompt, d, consulted, steered, hook, earlier, continuation=None):
     if n <= 1:
         return [text]
     return [f'({i}/{n}) {text}' for i in range(1, n + 1)]
+
+
+def soak_mark(state, d, kind, once=None):
+    """The parity soak's native timeline (committed, first_text, terminal),
+    on the host's monotonic clock, for an original carrying [fixture:soak=KEY]."""
+    key = d.get('soak')
+    if not key or (once is not None and kind in once):
+        return
+    if once is not None:
+        once.add(kind)
+    with open(pathlib.Path(state) / 'soak-events.jsonl', 'a') as f:
+        f.write(json.dumps({'key': key, 'kind': kind, 't': time.monotonic(), 'pid': os.getpid()}) + '\n')
+
+
+def working(d):
+    """The first draft a fixture shows; it carries the soak key."""
+    return f"soak:{d['soak']} working" if d.get('soak') else 'Working'

@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""M3 parity journeys on each production adapter's route, through the test
+entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
+between Claude and Codex, and J8 to J15 per route (J6 needs the attention
+module, M4). Outcomes only, observed on the fake surfaces, the fixture
+harnesses' native records and the core's observation view.
+
+usage: journeys.py TARGET_DIR [route...]
+"""
+import json
+import pathlib
+import sys
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+from harness import GENERAL, OTHER, TOPIC, Entry, answers, check_j1_invariants  # noqa: E402
+from routes import ROUTES, entry_adapter  # noqa: E402
+
+TARGET = sys.argv[1]
+SELECTED = sys.argv[2:] or list(ROUTES)
+PLACEHOLDER = ('seat_proxy', 'seat-proxy-placeholder-7')
+IDENTITY = 'test-being@test-body'
+
+
+def conversations(route, other=None):
+    other = other or route
+    return [
+        {'id': 'topic', 'harness': route, 'telegram': list(TOPIC), 'reachable': ['arbiter', 'other', 'peer']},
+        {'id': 'other', 'harness': route, 'telegram': list(OTHER), 'reachable': ['topic', 'peer']},
+        {'id': 'general', 'harness': route, 'telegram': list(GENERAL), 'reachable': ['topic']},
+        {'id': 'app', 'harness': route, 'reachable': ['arbiter', 'peer']},
+        {'id': 'arbiter', 'harness': route, 'arbiter': True},
+        {'id': 'peer', 'harness': other, 'reachable': ['topic', 'app']},
+    ]
+
+
+def entry(route, other=None, **kw):
+    routes = {route, other or route}
+    adapters = {r: entry_adapter(TARGET, r) for r in routes}
+    first = adapters[route]
+    return Entry(str(pathlib.Path(TARGET) / 'daimon-test-entry'), first['program'], profile=first['profile'],
+                 adapter_args=first['args'], adapters=adapters, placeholders=[list(PLACEHOLDER)],
+                 conversations=conversations(route, other), **kw)
+
+
+def records(e):
+    """The fixture harnesses' native records (what each harness received)."""
+    return e.native_records()
+
+
+def received(e, text):
+    return sum(1 for r in records(e) for h in r['history'] if text in h['text'])
+
+
+def tg_settled(e, update):
+    return e.wait_outcome(lambda o: e.telegram_original(o, update), 'settled', timeout=20)
+
+
+def shown(e, chat_thread, needle, timeout=10):
+    """Messages on a fake Telegram topic containing `needle`, waiting for
+    the publication that follows the core's outcome."""
+    deadline = time.time() + timeout
+    while True:
+        found = [m for m in e.bot.messages(*chat_thread) if needle in m.get('text', '')]
+        if found or time.time() > deadline:
+            return found
+        time.sleep(0.05)
+
+
+# ---- J4: consultation in both directions on the real adapters --------------
+def j4_cross(a, b):
+    e = entry(a, other=b)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Is this split fair? [fixture:consult=peer,consulted_slow=600]')
+        e.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
+        c, _ = e.bot.send(*TOPIC, 'Correction: the split is 60/40')
+        obs = tg_settled(e, u)
+        obs = tg_settled(e, c)
+        q, k = e.telegram_original(obs, u), e.telegram_original(obs, c)
+        assert q['answers'] == 1 and k['answers'] == 1, (q['answers'], k['answers'])
+        final = answers(obs, q['id'])
+        assert len({d['turn'] for d in final}) == 1, 'more than one answer to the human original'
+        assert any('conversation:peer' in d['text'] for d in final), 'the return of the consulted side is missing'
+        peer_turns = [t for t in obs['turns'] if t['conversation'] == 'peer']
+        assert len(peer_turns) == 1, f'the consulted side answered {len(peer_turns)} times'
+        assert received(e, 'Correction: the split is 60/40') == 1
+        check_j1_invariants(e, obs, replay_allowed={x['id'] for x in obs['originals']})
+    finally:
+        e.close()
+
+
+# ---- J8: workspace through relocation and a harness change -----------------
+def j8(route, other):
+    e = entry(route, other=other)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'First message')
+        tg_settled(e, u)
+        moved = e.root / 'state' / 'workspaces' / 'topic-moved'
+        moved.mkdir(parents=True)
+        r = e.control('topic', 'relocate', workspace=str(moved))
+        assert r.get('ok'), r
+        e.wait('relocated', lambda o: any(c['id'] == 'topic' and c['workspace'] == str(moved) and not c['relocating_to']
+                                          for c in o['conversations']))
+        r = e.control('topic', 'select_harness', harness=other, seed='Seed: the topic was about the split.')
+        assert r.get('ok'), r
+        u2, _ = e.bot.send(*TOPIC, 'After the harness change')
+        obs = tg_settled(e, u2)
+        conv = next(c for c in obs['conversations'] if c['id'] == 'topic')
+        assert conv['harness'] == other and conv['workspace'] == str(moved), conv
+        fresh = [r for r in records(e) if any('After the harness change' in h['text'] for h in r['history'])]
+        assert fresh and fresh[0]['workspace'] == str(moved), 'the new session does not work in the relocated workspace'
+        assert any('Seed: the topic was about the split.' in h['text'] for h in fresh[0]['history']), 'no continuity seed'
+    finally:
+        e.close()
+
+
+# ---- J9: a slow or silent Matrix host does not stop a turn -----------------
+def j9(route):
+    e = entry(route, matrix=True)
+    try:
+        e.wait('binding verified', lambda o: all(c['native_session'] for c in o['conversations']), timeout=20)
+        e.matrix.stalled.set()
+        u, _ = e.bot.send(*TOPIC, 'While the host is silent')
+        tg_settled(e, u)
+        e.matrix.stalled.clear()
+        e.matrix.verified = False
+        time.sleep(2.5)
+        u2, _ = e.bot.send(*TOPIC, 'After the binding was refused')
+        obs = e.idle(1.0)
+        assert e.telegram_original(obs, u2)['outcome'] == 'queued', 'served after the identity was refused'
+    finally:
+        e.close()
+
+
+# ---- J10: each daimon stays itself in every harness ------------------------
+def j10(route):
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Who are you?')
+        obs = tg_settled(e, u)
+        conv = next(c for c in obs['conversations'] if c['id'] == 'topic')
+        assert conv.get('identity') in (f'attestation:{IDENTITY}', f'readback:{IDENTITY}'), conv.get('identity')
+        mine = [r for r in records(e) if any('Who are you?' in h['text'] for h in r['history'])]
+        assert mine, 'no native record'
+        r = mine[0]
+        at_rank = r.get('identity') == IDENTITY
+        in_prompt = IDENTITY in r['history'][0]['text'] and '[Standing identity]' in r['history'][0]['text']
+        assert at_rank or in_prompt, f'the harness never received the standing identity: {r.get("identity")!r}'
+    finally:
+        e.close()
+
+
+# ---- J11: one conversation on every surface ---------------------------------
+def j11(route):
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'From Telegram')
+        w = e.web_send('topic', 'From the web', 'w1')
+        obs = tg_settled(e, u)
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=20)
+        assert shown(e, TOPIC, 'From Telegram'), 'no Telegram answer'
+        web = [m for m in e.web_messages('topic') if m['kind'] == 'answer' and w in m['covers']]
+        assert web and web[0]['reply_to'] == 'w1', 'no web answer at the promised place'
+        assert not any('From the web' in m.get('text', '') and w in m.get('x_covers', []) for m in e.bot.messages(*TOPIC))
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
+# ---- J12: quota refuses before work and never changes provider -------------
+def j12(route):
+    e = entry(route)
+    try:
+        before = None
+        u, _ = e.bot.send(*TOPIC, 'Needs quota [fixture:quota_once]')
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u), 'retained_unsent', timeout=20)
+        before = next((c['harness'], c['session'], c['native_session']) for c in obs['conversations'] if c['id'] == 'topic')
+        obs = tg_settled(e, u)
+        after = next((c['harness'], c['session'], c['native_session']) for c in obs['conversations'] if c['id'] == 'topic')
+        assert before == after, f'provider or session changed: {before} -> {after}'
+        assert any('quota' in m.get('text', '') for m in e.bot.messages(*TOPIC)), 'the human was not told'
+        u2, _ = e.bot.send(*OTHER, 'Long job [fixture:quota_after_work]')
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'reconciliation', timeout=20)
+        time.sleep(1.0)
+        assert received(e, 'Long job') == 1, 'the original re-entered as a first attempt'
+    finally:
+        e.close()
+
+
+# ---- J13: human replies keep priority over projections ---------------------
+def j13(route):
+    e = entry(route)
+    try:
+        ups = [e.bot.send(*(TOPIC if i % 2 else OTHER), f'Burst {i} [fixture:slow=300]')[0] for i in range(6)]
+        for u in ups:
+            tg_settled(e, u)
+        for i in range(6):
+            assert shown(e, TOPIC if i % 2 else OTHER, f'Burst {i}'), f'reply to burst {i} not visible'
+        for u in ups:
+            o = e.telegram_original(e.observe(), u)
+            assert o['answers'] == 1
+    finally:
+        e.close()
+
+
+# ---- J14: a record that never settles does not exhaust a shared budget -----
+def j14(route):
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Will lose its outcome [fixture:lost_outcome_once]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u), 'uncertain', timeout=25)
+        for i in range(3):
+            v, _ = e.bot.send(*OTHER, f'Meanwhile {i}')
+            tg_settled(e, v)
+        o = e.telegram_original(e.observe(), u)
+        e.resolve(original=o['id'], action='send_again')
+        tg_settled(e, u)
+    finally:
+        e.close()
+
+
+# ---- J15: the adapter reaches its services from what the contract gives -----
+def j15(route):
+    e = entry(route)
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Run the hook [fixture:env_probe]')
+        tg_settled(e, u)
+        assert shown(e, TOPIC, 'hook ok ' + PLACEHOLDER[1]), 'the stripped helper did not reach its service'
+    finally:
+        e.close()
+
+
+def main():
+    cases = []
+    if 'claude-sdk' in SELECTED and 'codex' in SELECTED:
+        cases += [('J4 claude-sdk -> codex', lambda: j4_cross('claude-sdk', 'codex')),
+                  ('J4 codex -> claude-sdk', lambda: j4_cross('codex', 'claude-sdk'))]
+    if 'claude-console' in SELECTED and 'codex' in SELECTED:
+        cases += [('J4 claude-console -> codex', lambda: j4_cross('claude-console', 'codex')),
+                  ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
+    for r in SELECTED:
+        target = 'codex' if r != 'codex' else 'claude-sdk'
+        cases += [(f'J8 {r} (relocate, then -> {target})', lambda r=r, t=target: j8(r, t)),
+                  (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
+                  (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
+                  (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
+                  (f'J15 {r}', lambda r=r: j15(r))]
+    failed = []
+    results = {}
+    for name, fn in cases:
+        start = time.time()
+        try:
+            fn()
+            results[name] = 'pass'
+            print(f'PASS {name} ({time.time() - start:.1f}s)', flush=True)
+        except Exception as ex:  # noqa: BLE001 - report every failing case
+            failed.append(name)
+            results[name] = f'fail: {ex}'[:2000]
+            print(f'FAIL {name}: {str(ex)[:3000]}', flush=True)
+    out = pathlib.Path(TARGET) / 'm3-journeys.json'
+    out.write_text(json.dumps(results, indent=1))
+    if failed:
+        print('failed:', ', '.join(failed))
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

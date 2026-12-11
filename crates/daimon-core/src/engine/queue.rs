@@ -299,6 +299,25 @@ impl Core {
     /// True while a consultation made by this conversation is open: its
     /// first-class originals (the human's and the returns) wait, so the
     /// answer that follows covers the correction too (J16).
+    /// A consultation of this conversation is open, or returned (or
+    /// expired) and its return is not answered yet. A human original that
+    /// arrives meanwhile is not steered into the turn that consulted: it
+    /// goes with the return, so the one answer covers it (F14, J16).
+    pub(crate) fn consultation_unanswered(&self, conv: &ConversationId) -> bool {
+        self.state.consultations.values().any(|c| {
+            &c.from == conv
+                && match &c.state {
+                    ConsultationState::Open => true,
+                    ConsultationState::Returned { original }
+                    | ConsultationState::Expired { original } => self
+                        .state
+                        .originals
+                        .get(original)
+                        .is_some_and(|o| o.phase != Phase::Answered),
+                }
+        })
+    }
+
     pub(crate) fn awaiting_consultation(&self, conv: &ConversationId) -> bool {
         self.state
             .consultations
@@ -398,7 +417,7 @@ impl Core {
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
-        if !self.link(sid).caps().steer || self.awaiting_consultation(conv) {
+        if !self.link(sid).caps().steer || self.consultation_unanswered(conv) {
             return;
         }
         if self

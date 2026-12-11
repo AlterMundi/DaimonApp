@@ -53,6 +53,9 @@ fn quota(error: &Value) -> Option<End> {
         "429",
         "usage limit",
         "token plan",
+        "insufficient balance",
+        "billing",
+        "credit",
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -294,7 +297,11 @@ impl Backend for Acp {
                 return out;
             };
             let kind = u["sessionUpdate"].as_str().unwrap_or_default();
-            if !self.started && !matches!(kind, "available_commands_update" | "current_mode_update")
+            if !self.started
+                && !matches!(
+                    kind,
+                    "available_commands_update" | "current_mode_update" | "session_info_update"
+                )
             {
                 // The agent is working on our prompt: it reached the model.
                 self.started = true;

@@ -1,0 +1,77 @@
+# ADR 0007: Production adapters share a kit; native fixture harnesses stand in for harnesses
+
+Status: accepted (M3, 2026-12-11)
+
+## Context
+
+M3 puts the harnesses in use behind the contract (core-spec §5, A.3, A.4):
+Claude (one adapter with modes, including the console's stop hook), Codex,
+and the ACP family the M0 inventory names (Antigravity, Goose, Qwen, Muse and
+MiniMax, only on ITACA). Each must pass the conformance suite for its declared
+profile, the M3 gate of §2.1 on its route, and hold its size budget (A.5).
+The suite speaks the `[fixture:...]` directive vocabulary, which a real model
+cannot act out.
+
+## Decision
+
+1. **One kit, thin adapters.** `adapters/kit` (`daimon-adapter-kit`) runs the
+   contract once: two-phase submit (nothing reaches the harness before
+   `commit`), steers acknowledged by the harness's own echo, interrupts, the
+   adapter's journal of each native session (late evidence after a restart),
+   the controller tools as an MCP helper, and the stop hook. Each adapter is a
+   `Backend` that translates its native protocol into normalized events.
+   The adapters depend only on `daimon-core` and the kit
+   (`scripts/core_boundaries.py`).
+2. **Before every native continuation the adapter asks the core.** At the end
+   of a native turn with a goal active, the adapter writes the turn's outcome
+   first, then sends `continuation_request` with the goal revision the
+   harness last worked under, and holds the hook until the core decides. The
+   brake on repetition (three continuations of one objective) stays in the
+   adapter. Claude's Stop hook is that point: a control callback in SDK mode,
+   a command hook through the bridge socket in console mode. Codex and the
+   ACP agents declare no native goal: Codex's own goal runner is not used, so
+   no goal continues without the core.
+3. **Claude, one adapter, two modes.** `sdk` drives Claude Code over
+   stream-JSON (`--replay-user-messages` echoes are the acceptance receipt,
+   `interrupt` is a control request, the turn ends at the model's
+   `end_turn`). `console` runs the interactive console in its own tmux
+   server, which outlives a worker: input is pasted, the transcript is
+   followed, hooks reach the adapter through the bridge socket, start-up
+   confirmations (folder trust, bypass mode) are accepted, and someone typing
+   into the console is reported as an attributed original
+   (`external_writer`). A console turn running when a worker restarts is
+   awaited (`recover-wait-ms`) and then reported by the next worker.
+4. **Codex behind the contract**: one `codex app-server` per session over
+   standard I/O; `thread/start` or `thread/resume`, `turn/start`,
+   `turn/steer` (held until the native turn id is known), `turn/interrupt`,
+   `thread/read` for evidence, the MCP helper in the thread configuration.
+5. **One ACP adapter for the family**: the profile names the agent, the
+   command is configuration. ACP has no instruction channel, so the standing
+   identity leads the first prompt of each native session. MiniMax Code
+   steers through its `mcode/session/steer` extension; the others declare no
+   steer.
+6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
+   harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
+   a fake Codex app-server and a fake ACP agent. Each acts out the directives
+   in its own native protocol, so the suite checks the real adapter's
+   translation. The worker-crash directives (`crash_before_commit_once`,
+   `crash_after_accept_once`) are about the adapter process itself; the kit
+   honours them only with `--test-faults`.
+7. **Nothing ambient** (F16): the harness gets exactly the environment given
+   with `--env`; helpers the harness launches (MCP server, hooks) find the
+   adapter only through the socket path and placeholders in their own
+   arguments.
+
+## Consequences
+
+- Each adapter's own code is well within its budget; the kit is reported as
+  its own part (shared, about 1,700 lines) instead of being copied into three
+  adapters (§7.2).
+- The fixture harnesses are test code; the live behaviour of each real
+  harness is checked separately and recorded in the M3 gate record.
+- The adapters exposed three core faults the reference adapter's timing never
+  produced; each has a regression test (`crates/daimon-core/tests/m3_findings.rs`)
+  and contract 1.1 adds the refused workspace to `relocate_failed`.
+- A quota refusal the harness proves before any work, after the prompt was
+  written, is `refused_before_work` with the attempt declined; the suite
+  accepts it beside the reference's refusal at prepare.

@@ -255,7 +255,7 @@ impl Kit {
             self.tx.clone(),
             self.generation,
         )
-        .map_err(|e| format!("cannot start {program}: {e}"))
+        .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
     }
 
     /// Emits a contract event.
@@ -579,6 +579,7 @@ impl<B: Backend> Driver<B> {
                 Some(Msg::Request(r)) => self.request(r),
                 Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),
                 Some(Msg::Native { generation, value }) => {
+                    self.trace(&value);
                     let events = self.b.translate(&mut self.kit, generation, value);
                     self.natives(events);
                 }
@@ -592,6 +593,20 @@ impl<B: Backend> Driver<B> {
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
             self.flush_progress(false);
+        }
+    }
+
+    /// With `--option trace=1`, native frames are kept in
+    /// `native-trace.jsonl` (diagnosis of a real harness).
+    fn trace(&self, value: &Value) {
+        use std::io::Write as _;
+        if self.kit.args.option("trace") == Some("1")
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.kit.args.state_dir.join("native-trace.jsonl"))
+        {
+            let _ = writeln!(f, "{value}");
         }
     }
 
