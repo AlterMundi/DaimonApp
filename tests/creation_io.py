@@ -170,9 +170,7 @@ def standalone_destination(binary,mixed=False):
         j.start()
         j.wait_control_socket(j.socket)
         def owner(*args):
-            result = subprocess.run([j.binary, '--control', str(j.config), *args], capture_output=True, text=True, timeout=15)
-            assert result.returncode == 0, result.stderr
-            return json.loads(result.stdout)['result']
+            return j.web_control(*args)['result']
         binding = owner('presentation', 'list', '0', '0')['binding']
         original = str(uuid.uuid4())
         owner('input', 'submit', json.dumps({'id':original,'binding':binding,'text':'NATURAL-ROUTE Start one standalone task from this exact browser original.'}))

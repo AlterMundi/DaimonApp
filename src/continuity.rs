@@ -1303,13 +1303,15 @@ fn native_goal(
         "kind": "native", "harness": native["effective"]["harness"], "native_session": session,
         "store_evidence": {"families": evidence, "goal_controls": controls.len()},
     });
-    match native_goals.get(session) {
-        Some(read) if read.is_null() || read == &json!({"goal": null}) => {
+    match native_goals
+        .get(session)
+        .map(|read| adapter_goal(read, session, &native["effective"]["harness"]))
+    {
+        Some(Ok(None)) => {
             goal["state"] = json!("observed");
             goal["status"] = json!("none");
         }
-        Some(read) => {
-            let read = read.get("goal").unwrap_or(read);
+        Some(Ok(Some(read))) => {
             goal["state"] = json!("observed");
             goal["status"] = read["status"].clone();
             goal["paused"] = json!(read["status"] == "paused");
@@ -1317,6 +1319,11 @@ fn native_goal(
             goal["token_budget"] = read["tokenBudget"].clone();
             goal["tokens_used"] = read["tokensUsed"].clone();
             goal["time_used_seconds"] = read["timeUsedSeconds"].clone();
+        }
+        // A read that does not match the adapter's contract is no observation.
+        Some(Err(reason)) => {
+            goal["state"] = json!("unknown");
+            goal["reason"] = json!(format!("invalid adapter goal read: {reason}"));
         }
         None => {
             goal["state"] = json!("unknown");
@@ -1328,6 +1335,70 @@ fn native_goal(
     Some(goal)
 }
 
+/// An adapter goal read checked against its contract: Ok(None) only for the
+/// explicit "no goal" ({"goal": null}), Ok(Some(goal)) for a goal with a
+/// recognised status, an objective and its accounting fields, Err otherwise.
+fn adapter_goal<'a>(
+    read: &'a Value,
+    session: &str,
+    harness: &Value,
+) -> Result<Option<&'a Value>, String> {
+    let Some(goal) = read.as_object().and_then(|r| r.get("goal")) else {
+        return Err("no goal field".into());
+    };
+    if goal.is_null() {
+        return Ok(None);
+    }
+    let fields = goal.as_object().ok_or("the goal is not an object")?;
+    let status = fields
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let claude = harness == "claude";
+    let known: &[&str] = if claude {
+        &["active", "paused", "complete", "cleared", "failed"]
+    } else {
+        // ThreadGoalGetResponse (codex app-server): its six goal states.
+        &[
+            "active",
+            "paused",
+            "blocked",
+            "usageLimited",
+            "budgetLimited",
+            "complete",
+        ]
+    };
+    if !known.contains(&status) {
+        return Err(format!("unrecognised status {status:?}"));
+    }
+    if fields
+        .get("objective")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err("no objective".into());
+    }
+    let integer = |key: &str| fields.get(key).is_some_and(Value::is_i64);
+    let integer_or_null = |key: &str| fields.get(key).is_some_and(|v| v.is_i64() || v.is_null());
+    if claude {
+        // Claude's transcript read: no budget, accounting when recorded.
+        if fields.get("source").and_then(Value::as_str) != Some("claude-transcript")
+            || !["tokenBudget", "tokensUsed", "timeUsedSeconds"]
+                .iter()
+                .all(|k| integer_or_null(k))
+        {
+            return Err("not a Claude transcript goal read".into());
+        }
+    } else if fields.get("threadId").and_then(Value::as_str) != Some(session)
+        || !integer("tokensUsed")
+        || !integer("timeUsedSeconds")
+        || !integer_or_null("tokenBudget")
+    {
+        return Err("not a goal read of this thread with its accounting".into());
+    }
+    Ok(Some(goal))
+}
+
 type Files = (BTreeMap<String, Value>, Vec<Value>, Vec<Value>, Vec<Value>);
 
 enum FileRead {
@@ -1336,25 +1407,76 @@ enum FileRead {
     Failed(String),
 }
 
-/// The voice folder's files by digest, computed once per folder and process.
-fn voice_by_digest(dir: &Path, digest: &str) -> Option<PathBuf> {
-    use std::sync::{Mutex, OnceLock};
-    static INDEX: OnceLock<Mutex<BTreeMap<PathBuf, BTreeMap<String, PathBuf>>>> = OnceLock::new();
-    let index = INDEX.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let mut index = index.lock().ok()?;
-    let entries = index.entry(dir.to_path_buf()).or_insert_with(|| {
-        let mut found = BTreeMap::new();
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    found.insert(format!("{:x}", Sha256::digest(&bytes)), path);
-                }
-            }
+/// Where a clip with this digest is in the voice folder: found, absent from
+/// a folder that was read completely, or inconclusive when the folder or one
+/// of its files could not be read (a clip there could not be ruled out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DigestSearch {
+    Found(PathBuf),
+    Absent,
+    Inconclusive(String),
+}
+
+#[derive(Default)]
+struct DigestIndex {
+    found: BTreeMap<String, PathBuf>,
+    errors: Vec<String>,
+}
+
+fn index_folder(dir: &Path) -> DigestIndex {
+    let mut index = DigestIndex::default();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return index,
+        Err(error) => {
+            index.errors.push(format!("{}: {error}", dir.display()));
+            return index;
         }
-        found
-    });
-    entries.get(digest).cloned()
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                index.errors.push(format!("{}: {error}", dir.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    index
+                        .found
+                        .insert(format!("{:x}", Sha256::digest(&bytes)), path);
+                }
+                Err(error) => index.errors.push(format!("{}: {error}", path.display())),
+            },
+            Ok(_) => {}
+            Err(error) => index.errors.push(format!("{}: {error}", path.display())),
+        }
+    }
+    index
+}
+
+/// Search the voice folder by digest, indexing it once per folder and process.
+fn voice_by_digest(dir: &Path, digest: &str) -> DigestSearch {
+    use std::sync::{Mutex, OnceLock};
+    static INDEX: OnceLock<Mutex<BTreeMap<PathBuf, DigestIndex>>> = OnceLock::new();
+    let Ok(mut index) = INDEX.get_or_init(|| Mutex::new(BTreeMap::new())).lock() else {
+        return DigestSearch::Inconclusive("voice digest index unavailable".into());
+    };
+    let entry = index
+        .entry(dir.to_path_buf())
+        .or_insert_with(|| index_folder(dir));
+    match entry.found.get(digest) {
+        Some(path) => DigestSearch::Found(path.clone()),
+        None if entry.errors.is_empty() => DigestSearch::Absent,
+        None => DigestSearch::Inconclusive(format!(
+            "{} entries of the voice folder could not be read: {}",
+            entry.errors.len(),
+            entry.errors[0]
+        )),
+    }
 }
 
 /// Files the conversation's records refer to, read from the store's sidecar
@@ -1428,14 +1550,19 @@ fn read_files(
             (format!("voice/{id}"), named)
         } else {
             match voice_by_digest(&sidecar(files_root, "voice"), audio) {
-                Some(found) => (
+                DigestSearch::Found(found) => (
                     format!(
                         "voice/{}",
                         found.file_name().and_then(|n| n.to_str()).unwrap_or(id)
                     ),
                     found,
                 ),
-                None => (format!("voice/{id}"), named),
+                DigestSearch::Absent => (format!("voice/{id}"), named),
+                // The clip may be there under another name: not a loss, not a pass.
+                DigestSearch::Inconclusive(error) => {
+                    inconclusive.push(json!({"item": "voice_clip", "ref": id, "error": error}));
+                    continue;
+                }
             }
         };
         match carry(key, path, audio, &mut losses) {
@@ -1631,7 +1758,7 @@ pub(crate) fn verify(
     files_root: &Path,
     exact: bool,
 ) -> Result<Value> {
-    verify_with(bundle, store, files_root, exact, None)
+    verify_with(bundle, store, files_root, exact, None, &Value::Null)
 }
 
 /// Verify, reading preserved voice clips from the media-retention archive.
@@ -1641,6 +1768,7 @@ pub(crate) fn verify_with(
     files_root: &Path,
     exact: bool,
     archive: Option<&Path>,
+    destination_goals: &Value,
 ) -> Result<Value> {
     let mut failures = integrity(bundle);
     for loss in bundle["losses"].as_array().into_iter().flatten() {
@@ -1655,13 +1783,15 @@ pub(crate) fn verify_with(
         thread: wanted["thread"].as_i64().context("bundle thread")?,
     };
     let target = match conversations(&conn, Some(selector)) {
+        // The destination's native goals come from its own adapter read,
+        // never from the bundle.
         Ok(found) => Some(build(
             &conn,
             &tables,
             &found[0],
             files_root,
             false,
-            &Value::Null,
+            destination_goals,
             archive,
         )?),
         Err(_) => None,
@@ -1764,10 +1894,38 @@ pub(crate) fn verify_with(
     if goal_refs(here) != goal_refs(there) {
         failures.push("goals differ from the bundle".into());
     }
-    let unknown: Vec<Value> = here["goals"].as_array().into_iter().flatten()
-        .filter(|g| g["state"] == "unknown")
-        .map(|g| json!({"item": "native_goal", "harness": g["harness"], "native_session": g["native_session"]}))
-        .collect();
+    // A native goal is verified only when both the origin and the destination
+    // were read through their adapters and every observed field agrees:
+    // status, pause, objective, budget and accounting.
+    let (mut verified, mut unverified, mut mismatched) = (Vec::new(), Vec::new(), Vec::new());
+    for goal in here["goals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["kind"] == "native")
+    {
+        let reference =
+            json!({"harness": goal["harness"], "native_session": goal["native_session"]});
+        let other = there["goals"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["kind"] == "native" && g["native_session"] == goal["native_session"]);
+        match other {
+            Some(other) if goal["state"] == "observed" && other["state"] == "observed" => {
+                // Authorship is the store's goal attribution evidence, compared too.
+                let fields = ["status", "paused", "objective_sha256", "token_budget", "tokens_used", "time_used_seconds", "store_evidence"];
+                let differing: Vec<&str> = fields.into_iter().filter(|f| goal[*f] != other[*f]).collect();
+                if differing.is_empty() {
+                    verified.push(reference);
+                } else {
+                    mismatched.push(json!({"goal": reference, "fields": differing}));
+                }
+            }
+            _ => unverified.push(json!({"goal": reference,
+                "origin": goal["state"], "destination": other.map_or(json!("absent"), |o| o["state"].clone())})),
+        }
+    }
     if here["workspace"]["path"] != there["workspace"]["path"] {
         failures.push("workspace path differs from the bundle".into());
     } else if here["workspace"]["exists"] == json!(true)
@@ -1819,10 +1977,16 @@ pub(crate) fn verify_with(
     if !inconclusive.is_empty() {
         failures.push(format!("inconclusive: {} reads failed", inconclusive.len()));
     }
+    let store_exact = failures.is_empty();
     Ok(json!({
-        "ok": failures.is_empty(),
+        // Continuity verified: the store restored exactly AND every native
+        // goal read and equal on both sides. 'store_restored_exactly' alone
+        // says nothing about native goals that were not read.
+        "ok": store_exact && unverified.is_empty() && mismatched.is_empty(),
+        "store_restored_exactly": store_exact,
+        "native_goals": {"verified": verified, "unverified": unverified, "mismatched": mismatched},
         "inconclusive": !inconclusive.is_empty(),
-        "unknown": unknown,
+        "unknown": unverified.len(),
         "rows_carried": carried, "rows_lost": lost, "rows_changed": changed, "rows_newer": newer,
         "originals": here["originals"].as_array().map_or(0, Vec::len),
         "files": bundle["files"].as_object().map_or(0, Map::len),
@@ -2097,9 +2261,9 @@ pub(crate) fn summary(bundle: &Value) -> Value {
 const USAGE: &str = "Usage:
   continuity snapshot (--config CFG | --store DB) --out SNAPSHOT [--floor-gb N]
   continuity export (--config CFG | --store DB) (--topic CHAT:THREAD | --session ID | --all) --out PATH [--native-goals FILE] [--media-archive DIR] [--floor-gb N]
-  continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR]
-  continuity restore BUNDLE --into EMPTY_DIR [--floor-gb N]
-  continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--media-archive DIR]
+  continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR] [--destination-goals FILE] [--store-only]
+  continuity restore BUNDLE --into EMPTY_DIR [--destination-goals FILE] [--store-only] [--floor-gb N]
+  continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
   continuity summary BUNDLE
 Every write must leave the storage floor free (default 100 GiB).";
 
@@ -2118,7 +2282,7 @@ fn parse(args: &[String]) -> Result<Args> {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if matches!(a.as_str(), "--all" | "--exact") {
+        if matches!(a.as_str(), "--all" | "--exact" | "--store-only") {
             parsed.flags.insert(a.clone());
         } else if let Some(name) = a.strip_prefix("--") {
             let value = args
@@ -2168,6 +2332,36 @@ fn restore_estimate(bundle: &Value) -> u64 {
         .map_or(0, |f| f.values().filter_map(|v| v["bytes"].as_u64()).sum());
     let rows = serde_json::to_vec(&bundle["tables"]).map_or(0, |v| v.len() as u64);
     (files + rows).saturating_mul(2) + 16 * 1024 * 1024
+}
+
+/// The destination adapter's own goal reads, by native session
+/// ('--destination-goals FILE'), independent of the bundle.
+fn destination_goal_reads(args: &Args) -> Result<Value> {
+    match args.options.get("destination-goals") {
+        Some(path) => Ok(serde_json::from_slice(&std::fs::read(path)?)?),
+        None => Ok(Value::Null),
+    }
+}
+
+/// The exit status of verify and restore: a mismatched native goal or an
+/// inexact store always fails; unverified native goals fail unless the
+/// caller accepts the store verdict alone ('--store-only').
+fn verdict(report: &Value, args: &Args) -> Result<()> {
+    ensure!(
+        report["native_goals"]["mismatched"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "A native goal differs at the destination"
+    );
+    ensure!(
+        report["store_restored_exactly"] == json!(true),
+        "Continuity verify failed"
+    );
+    ensure!(
+        report["ok"] == json!(true) || args.flags.contains("--store-only"),
+        "Store restored exactly; native goals not verified (no destination adapter read). Pass --store-only to accept the store verdict alone"
+    );
+    Ok(())
 }
 
 /// The adapter's goal reads, by native session ('--native-goals FILE').
@@ -2278,11 +2472,13 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             let out = PathBuf::from(args.options.get("out").context(USAGE)?);
             std::fs::create_dir_all(&out)?;
             let goals = native_goal_reads(&args)?;
+            let destination = destination_goal_reads(&args)?;
             let expected = {
                 let conn = open_read_only(&store)?;
                 conversations(&conn, None)?.len()
             };
             let (mut exported, mut verified, mut restored) = (0, 0, 0);
+            let (mut goals_verified, mut goals_unverified, mut goals_mismatched) = (0, 0, 0);
             let mut results = Vec::new();
             let archive = args.options.get("media-archive").map(PathBuf::from);
             export_each(
@@ -2300,28 +2496,60 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                         &files_root_of(&store),
                         true,
                         archive.as_deref(),
+                        &destination,
                     )?;
                     let scratch = out.join(format!("restored-{session}"));
                     ensure_floor(&out, restore_estimate(&bundle), floor(&args)?)?;
                     let db = restore(&bundle, &scratch)?;
-                    let again = verify_with(&bundle, &db, &db, true, archive.as_deref())?;
+                    let again =
+                        verify_with(&bundle, &db, &db, true, archive.as_deref(), &destination)?;
                     std::fs::remove_dir_all(&scratch)?;
-                    verified += usize::from(report["ok"] == json!(true));
-                    restored += usize::from(again["ok"] == json!(true));
-                    results.push(json!({"session": session, "verify": report["ok"], "restore_verify": again["ok"],
-                    "inconclusive": report["inconclusive"], "unknown": report["unknown"].as_array().map_or(0, Vec::len),
+                    verified += usize::from(report["store_restored_exactly"] == json!(true));
+                    restored += usize::from(again["store_restored_exactly"] == json!(true));
+                    goals_verified += report["native_goals"]["verified"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    goals_unverified += report["native_goals"]["unverified"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    goals_mismatched += report["native_goals"]["mismatched"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        + again["native_goals"]["mismatched"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                    results.push(json!({"session": session, "store_exact": report["store_restored_exactly"],
+                    "restored_store_exact": again["store_restored_exactly"], "continuity_verified": report["ok"],
+                    "inconclusive": report["inconclusive"], "native_goals_unverified": report["unknown"],
                     "losses": bundle["losses"].as_array().map_or(0, Vec::len),
                     "rows": report["rows_carried"], "originals": report["originals"], "files": report["files"],
                     "failures": report["failures"].as_array().map(|f| f.len()).unwrap_or(0) + again["failures"].as_array().map(|f| f.len()).unwrap_or(0)}));
                     Ok(())
                 },
             )?;
-            let ok = expected == exported && exported == verified && verified == restored;
+            let store_ok = expected == exported && exported == verified && verified == restored;
+            // Two separate verdicts: the store restored exactly, and the native
+            // goals read through the adapters on both sides and equal.
+            let goals_ok = goals_unverified == 0 && goals_mismatched == 0;
             print(
-                &json!({"ok": ok, "expected": expected, "exported": exported, "verified_exactly": verified,
-                "restored_and_verified_exactly": restored, "conversations": results}),
+                &json!({"ok": store_ok && goals_ok, "store_restored_exactly": store_ok,
+                "native_goals_verified": goals_ok, "expected": expected, "exported": exported,
+                "store_verified_exactly": verified, "store_restored_and_verified_exactly": restored,
+                "native_goals": {"verified": goals_verified, "unverified": goals_unverified, "mismatched": goals_mismatched},
+                "conversations": results}),
             );
-            ensure!(ok, "Not every conversation of this store verified clean");
+            ensure!(
+                goals_mismatched == 0,
+                "A native goal differs at the destination"
+            );
+            ensure!(
+                store_ok,
+                "Not every conversation of this store restored exactly"
+            );
+            ensure!(
+                goals_ok || args.flags.contains("--store-only"),
+                "Store restored exactly; native goals not verified (no destination adapter read). Pass --store-only to accept the store verdict alone"
+            );
         }
         "verify" => {
             let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
@@ -2333,9 +2561,10 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 &files_root_of(&store),
                 args.flags.contains("--exact"),
                 archive.as_deref(),
+                &destination_goal_reads(&args)?,
             )?;
             print(&report);
-            ensure!(report["ok"] == json!(true), "Continuity verify failed");
+            verdict(&report, &args)?;
         }
         "restore" => {
             let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
@@ -2347,12 +2576,16 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             )?;
             let db = restore(&bundle, &into)?;
             let archive = args.options.get("media-archive").map(PathBuf::from);
-            let report = verify_with(&bundle, &db, &db, true, archive.as_deref())?;
+            let report = verify_with(
+                &bundle,
+                &db,
+                &db,
+                true,
+                archive.as_deref(),
+                &destination_goal_reads(&args)?,
+            )?;
             print(&json!({"ok": report["ok"], "verify": report}));
-            ensure!(
-                report["ok"] == json!(true),
-                "Restored store does not verify"
-            );
+            verdict(&report, &args)?;
         }
         "summary" => print(&summary(&read_bundle(Path::new(
             args.positional.first().context(USAGE)?,
