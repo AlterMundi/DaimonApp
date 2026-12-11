@@ -32,13 +32,13 @@ unchanged.
 | Route | Adapter, profile | Passed | Failed | Skipped (capability not declared) |
 |---|---|---:|---:|---:|
 | `claude-sdk` | claude, `sdk` | 28 | 0 | 1 (`external_writer`) |
-| `claude-console` | claude, `console` | 29 | 0 | 0 |
+| `claude-console` | claude, `console` | 29 | 0 | 54.6 |
 | `codex` | codex, `app-server` | 28 | 0 | 1 (`external_writer`) |
-| `acp-qwen` | acp, `qwen` | 18 | 0 | 11 |
-| `acp-goose` | acp, `goose` | 18 | 0 | 11 |
-| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 11 |
-| `acp-muse` | acp, `muse` | 18 | 0 | 11 |
-| `acp-minimax` | acp, `minimax` | 22 | 0 | 7 |
+| `acp-qwen` | acp, `qwen` | 18 | 0 | 67.1 |
+| `acp-goose` | acp, `goose` | 18 | 0 | 63.1 |
+| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 53.5 |
+| `acp-muse` | acp, `muse` | 18 | 0 | 59.3 |
+| `acp-minimax` | acp, `minimax` | 22 | 0 | 58.3 |
 
 After the merge of M2 round 2 the suite has 27 cases (the new one: a worker
 serving as another identity leaves originals queued). Codex now declares a
@@ -102,11 +102,11 @@ routes per chat, as the old engine does in a private chat.
   every invariant 0. Its per-route figures are committed as
   [`tests/core_routes/old-engine-baseline-itaca-20261211.json`](../tests/core_routes/old-engine-baseline-itaca-20261211.json),
   which the new soak reads.
-- New engine (review round 3): `tests/core_routes/soak.py target/debug
-  --minutes 15` (load average 6.1-11.4 at the start from other builds on the
-  host, 2.2-4.3 at the end). 357 originals over eight routes, 44 warm samples
-  per route, every invariant 0 (steady and with faults), all eight faults
-  observed and held, each fault's topic served again, exit 0.
+- New engine (review round 4, `ae43a46a`): `tests/core_routes/soak.py target/debug
+  --minutes 15` (load average 1.9-2.5). 377 originals over eight routes, 44 warm
+  samples per route, every invariant 0 (steady and with faults), all eight
+  faults contained with their specific evidence, each fault's topic served
+  again, exit 0.
 
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
@@ -125,14 +125,14 @@ Added first-text p95, warm (ms):
 
 | Route | Old engine (baseline) | Gate: baseline + 250 | New engine |
 |---|---:|---:|---:|
-| `claude-sdk` | 620.4 | 870.4 | 72.0 |
+| `acp-antigravity` | — (acp-qwen used) | 267.9 | 53.5 |
+| `acp-goose` | — (acp-qwen used) | 267.9 | 63.1 |
+| `acp-minimax` | — (acp-qwen used) | 267.9 | 58.3 |
+| `acp-muse` | — (acp-qwen used) | 267.9 | 59.3 |
+| `acp-qwen` | 17.9 | 267.9 | 67.1 |
 | `claude-console` | 1.0 | 251.0 | 54.6 |
-| `codex` | 11.3 | 261.3 | 73.4 |
-| `acp-qwen` | 17.9 | 267.9 | 57.0 |
-| `acp-goose` | — (acp-qwen used) | 267.9 | 65.4 |
-| `acp-antigravity` | — (acp-qwen used) | 267.9 | 46.8 |
-| `acp-muse` | — (acp-qwen used) | 267.9 | 61.8 |
-| `acp-minimax` | — (acp-qwen used) | 267.9 | 61.6 |
+| `claude-sdk` | 620.4 | 870.4 | 69.7 |
+| `codex` | 11.3 | 261.3 | 74.5 |
 
 Caveats: the new engine runs as a debug build, the old as release; the new
 soak takes the direct native baseline as zero (conservative). Fixtures
@@ -324,8 +324,14 @@ Branch merged with `feat/m2-core` at `2a0ecaba` first.
    with a null outcome before). Negative control
    (`soak.py --negative-control`, in CI): every fault disarmed; it passes only
    when the evaluator reports none of them contained (all eight reported
-   with the missing evidence). The 15-minute run on the candidate commit is
-   below.
+   with the missing evidence). 15-minute run on `ae43a46a` (this round's code;
+   the only later code change is formatting of one test): 377 originals,
+   every invariant 0, all eight faults contained with their evidence, warm
+   added first-text p95 53.5-74.5 ms (44 warm samples per route),
+   every route within baseline + 250 ms, exit 0. A first run on `c4e3b8fd`
+   failed (exit 1) on `acp_reconnect` and `lost_outcome`: their evidence was
+   complete, but the judge looked for the uncertain notice before the paced
+   Telegram writer had published it; the judge now waits up to 10 s for it.
 
 ## Gaps and limits
 
