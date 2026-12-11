@@ -538,6 +538,57 @@ def own_goal_allowed(gateway, config, chat, thread):
     return reply.get("allowed") is True, reply.get("reason")
 
 
+REARM = "goal-rearm.json"
+REARM_ATTEMPTS = 3
+REARM_RETRY_SECONDS = 20
+REARM_EXPIRY_SECONDS = 3600
+
+
+def goal_rearm(gateway, config, chat, thread, condition):
+    """Gateway's reply to a native goal re-arm, or None when unreachable."""
+    encoded = base64.b64encode(condition.encode()).decode()
+    try:
+        result = subprocess.run([gateway, "--control", config, "topics", "goal-rearm", chat, thread, encoded],
+                                capture_output=True, timeout=60)
+        reply = json.loads(result.stdout or b"{}") if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return reply if isinstance(reply, dict) else None
+
+
+def rearm_step(state, chat, thread, gateway, config, console=None, call=goal_rearm, now=None):
+    """A native goal whose next step needed a Gateway turn ended its
+    continuation (the Stop hook asked for this re-arm): once the console is
+    idle and no Gateway turn holds it, Gateway re-arms the same goal as a
+    Gateway goal turn, so the goal continues with a controller instead of
+    waiting for a human message."""
+    state = Path(state)
+    path = state / REARM
+    try:
+        request = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    now = time.time() if now is None else now
+    if (not isinstance(request, dict) or not isinstance(request.get("condition"), str)
+            or not request["condition"].strip()
+            or now - int(request.get("at") or 0) > REARM_EXPIRY_SECONDS
+            or int(request.get("attempts", 0)) >= REARM_ATTEMPTS):
+        path.unlink(missing_ok=True)
+        return None
+    if (state / "turn-active").exists() or now - int(request.get("triedAt") or 0) < REARM_RETRY_SECONDS:
+        return None
+    console = console or load_console().Console(state.name)
+    if not idle_with_empty_composer(console.screen()):
+        return None
+    reply = call(gateway, config, chat, thread, request["condition"])
+    if reply is None:
+        request.update(attempts=int(request.get("attempts", 0)) + 1, triedAt=int(now))
+        save_hold(path, request.get("operation"), request)
+        return None
+    remove_hold(path, request.get("operation"))
+    return reply
+
+
 def idle_with_empty_composer(screen):
     """Claude is not working and its composer holds no draft."""
     if not screen or any(marker in screen.lower() for marker in WORKING_MARKERS):
@@ -766,6 +817,10 @@ def main(state, chat, thread, gateway, config, pool_file=None):
         try:
             own_goal_step(state, path, chat, thread, gateway, config)
         except Exception:  # noqa: BLE001 - the own-goal step never stops forwarding
+            pass
+        try:
+            rearm_step(state, chat, thread, gateway, config)
+        except Exception:  # noqa: BLE001 - the re-arm step never stops forwarding
             pass
         delay = FIRST_RETRY_SECONDS if delivered else min(delay * 2, MAX_RETRY_SECONDS)
 

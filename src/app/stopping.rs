@@ -277,6 +277,9 @@ pub(super) async fn command(
         };
         return Ok(json!({"allowed": reason.is_none(), "reason": reason}));
     }
+    if let Some(selected) = args.strip_prefix("topics goal-rearm ") {
+        return goal_rearm(app, human, selected);
+    }
     if let Some(selected) = args.strip_prefix("topics own-goal-withdraw ") {
         // A session paused, cleared or completed its own goal in its console
         // without a Gateway turn: withdraw its goal sets still on their way.
@@ -730,6 +733,39 @@ const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
 /// human message and does not use this path.
 /// Every spelling of a global Stop request (`all`, `stop all`, any case or
 /// surrounding whitespace).
+/// `topics goal-rearm CHAT THREAD BASE64_CONDITION`: a console's native goal
+/// needs a Gateway operation while no Gateway turn is open, so Gateway re-arms
+/// the goal as a Gateway goal turn (its controller carries the goal's
+/// authority) instead of pausing it.
+fn goal_rearm(app: &App, human: i64, selected: &str) -> Result<Value> {
+    // A console's native goal needs a Gateway operation while no Gateway
+    // turn is open: re-arm the goal as a Gateway goal turn (its controller
+    // carries the goal's authority) instead of pausing it.
+    use base64::Engine as _;
+    let fields: Vec<&str> = selected.split_whitespace().collect();
+    let [chat, thread, condition] = fields.as_slice() else {
+        bail!("Expected topics goal-rearm CHAT THREAD BASE64_CONDITION");
+    };
+    let cfg = routing::profile(&app.shared)?;
+    anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
+    let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+    anyhow::ensure!(key != cfg.entry(), "Expected an owned Claude work topic");
+    let condition =
+        String::from_utf8(base64::engine::general_purpose::STANDARD.decode(condition)?)?;
+    let Some(next) = app
+        .shared
+        .store
+        .claim_native_goal_rearm(&cfg, key, &condition)?
+    else {
+        return Ok(json!({"rearmed": false, "reason": "held_or_pending"}));
+    };
+    tracing::info!(topic = key.thread_id, instruction = %next.id,
+        "Native goal re-armed under a Gateway turn");
+    // The shared recovery loop hands it to the writer, as Gateway goal rounds.
+    app.shared.goal_recovery_wakeup.notify_one();
+    Ok(json!({"rearmed": true, "instruction": next.id}))
+}
+
 fn is_global_stop(args: &str) -> bool {
     let words = args.split_whitespace().collect::<Vec<_>>();
     matches!(words.as_slice(), [one] if one.eq_ignore_ascii_case("all"))

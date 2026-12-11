@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 BLOCK_AFTER = 20
@@ -1062,15 +1063,37 @@ def out_of_turn_blocked(state_dir, transcript):
     return blocked.get("operation") if isinstance(blocked.get("operation"), str) else "controller"
 
 
+REARM = "goal-rearm.json"
+
+
+def request_rearm(state_dir, goal):
+    """Ask the console forwarder to have Gateway re-arm this exact goal."""
+    try:
+        record = {"operation": str(uuid.uuid4()), "condition": goal["condition"],
+                  "goalId": goal.get("id"), "at": int(time.time())}
+        path = Path(state_dir) / REARM
+        temporary = path.with_name(f"{REARM}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(record))
+        os.replace(temporary, path)
+        (Path(state_dir) / BLOCKED).unlink(missing_ok=True)
+        return True
+    except (OSError, KeyError, TypeError):
+        return False
+
+
 def stop_decision(event, state, now=None):
     goal = goal_state(event.get("transcript_path"))
     if not goal:
         return None  # No native goal: Claude stops by itself, nothing to change.
     blocked = out_of_turn_blocked(state["dir"], event.get("transcript_path"))
     if blocked:
-        return {"decision": "goal_blocked", "operation": blocked,
-                "reason": f"{GUARD_PREFIX} the goal's next step ({blocked}) needs a Gateway turn, which "
-                          "this console does not have now; goal paused until the next message."}
+        # Never a pause (Nicolás, 2026-12-11: autonomous work must not wait for
+        # him): this continuation ends and Gateway re-arms the same goal as a
+        # Gateway goal turn, whose controller the next continuation holds.
+        requested = request_rearm(state["dir"], goal)
+        return {"decision": "goal_rearm", "operation": blocked, "requested": requested,
+                "reason": f"{GUARD_PREFIX} the goal's next step ({blocked}) needs a Gateway turn; "
+                          "Gateway re-arms this goal under a Gateway turn and it continues there."}
     if repeating(event.get("transcript_path")):
         return {"decision": "goal_repeating",
                 "reason": f"{GUARD_PREFIX} the goal repeated a near-identical reply "
