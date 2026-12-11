@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 # All three are already in the lock file through the old engine and the core.
-rusqlite = { version = "0.37.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 thiserror = "2.0.18"

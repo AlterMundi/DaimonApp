@@ -4187,7 +4187,11 @@ pub(super) async fn run_routed_portable(
             && routed_host_access
             && !transcribed_original
             && request.attachments.is_empty()
-            && author.as_ref().is_some_and(|a| a["kind"] == "session_request" && a["claude_goal"] == true)
+            && author.as_ref().is_some_and(|a| {
+                (a["kind"] == "session_request" && a["claude_goal"] == true)
+                    // Gateway re-arms a native goal blocked outside a Gateway turn.
+                    || (a["kind"] == "goal_continuation" && a["native_goal_rearm"] == true)
+            })
             && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
             && routed_host_access

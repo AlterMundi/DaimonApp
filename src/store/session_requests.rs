@@ -1875,6 +1875,16 @@ impl Store {
             |r| r.get(0),
         )?;
         let original: SourceInput = serde_json::from_str(&raw)?;
+        // A running goal of this session is its paired human's authority
+        // carried to the end (`goal_root_on`): its turns may coordinate as
+        // that human's original would, visibly and attributed to the goal,
+        // never as a human-typed input. Live 2026-12-11: a native /goal in
+        // Refactor could not consult its arbiter (report forced visible).
+        let goal_parent = if root.id == p.id && goal_root_on(&tx, &p)? {
+            author_on(&tx, &p.input_id)?
+        } else {
+            None
+        };
         if route.is_some_and(|(engine, _, agy_cli)| {
             agy_cli
                 || matches!(
@@ -1901,7 +1911,7 @@ impl Store {
                 anyhow::ensure!(
                     config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                         && caller.chat_id == target.chat_id
-                        && paired_original_on(&tx, &p, &original)?,
+                        && (goal_parent.is_some() || paired_original_on(&tx, &p, &original)?),
                     "A selected topic report requires a paired local request and a supported receiving adapter"
                 );
                 true
@@ -1912,7 +1922,7 @@ impl Store {
                     && !onward
                     && config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
                     && caller.chat_id == target.chat_id
-                    && paired_original_on(&tx, &p, &original)?
+                    && (goal_parent.is_some() || paired_original_on(&tx, &p, &original)?)
             }
         };
         let id = Uuid::new_v5(
@@ -2075,6 +2085,17 @@ impl Store {
         let mut author = json!({"kind":"session_request","session":caller,"native_thread":native,"native_turn":turn,"parent_instruction":parent,"local_request":id,"authorized_human":human, "human_parent":{"channel":original.channel,"input_ref":super::dialogue::source_reference(&original),"origin":original.origin}});
         if claude_goal {
             author["claude_goal"] = json!(true);
+        }
+        if let Some(goal) = &goal_parent {
+            // Attribution: the session's goal asked, under the human who set
+            // it. `human_parent` stays the goal's local-session input, so
+            // nothing presents this request as typed by the human.
+            author["goal_parent"] = json!({
+                "instruction": p.id,
+                "kind": goal["kind"],
+                "set_by": goal["session"],
+                "human_parent": goal["human_parent"],
+            });
         }
         if report_to_topic {
             author["report_to_topic"] = json!(true);
@@ -4998,6 +5019,157 @@ mod tests {
                 .contains("consult-only arbiter")
         );
         assert!(handoff_notices(&store).is_empty());
+    }
+
+    /// Live 2026-12-11 (Refactor): a session's own goal, running in its
+    /// Claude topic under the paired human's authority, consults an arbiter
+    /// with the goal input as parent. The consultation is visible in both
+    /// topics and attributed to the goal and its human origin, never as a
+    /// human-typed input; arbiter limits still hold, and a goal that is no
+    /// longer running has no authority left to consult.
+    #[test]
+    fn a_running_goal_consults_its_arbiter_attributed_to_the_goal() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, arbiter_topic, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        profile.arbiter_topics = vec![arbiter_limits(8, 3, 10, 500, 500)];
+        let goal_topic = SessionKey::new(100, Some(10));
+        store
+            .ensure_session(goal_topic, 100, &super::super::tests::defaults())
+            .unwrap();
+        // The paired human's turn sets the goal of the Claude topic.
+        let (_, goal, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "set-goal",
+                goal_topic,
+                "/goal Ship the refactor",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let (local, _) = store
+            .begin_routed_portable(
+                &goal,
+                &TurnRequest {
+                    session_key: goal_topic,
+                    from_user_id: 100,
+                    prompt: goal.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let native = Uuid::now_v7().to_string();
+        assert!(store.expose_routed_portable(
+            &goal, local,
+            &json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"}),
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            true, Default::default(),
+        ).unwrap());
+        assert!(
+            store
+                .interaction_session_parent_eligible(&goal.id, 100)
+                .unwrap()
+        );
+        let consult = |id: &str, question: &str, report: Option<bool>| {
+            store.interaction_arbiter_request_scoped(
+                goal_topic,
+                100,
+                &native,
+                &goal.id,
+                &goal.id,
+                id,
+                arbiter_topic.key,
+                question,
+                &Default::default(),
+                Some(local),
+                &profile,
+                report,
+                None,
+                &arbiter_evidence(),
+            )
+        };
+        // Arbiter limits are unchanged for a goal.
+        assert!(
+            consult("private", "Which design?", Some(false))
+                .unwrap_err()
+                .to_string()
+                .contains("report_to_topic cannot be false")
+        );
+        assert!(
+            consult("goal", "/goal keep going", None)
+                .unwrap_err()
+                .to_string()
+                .contains("Goal and loop control")
+        );
+        let (call, child, fresh) = consult("consult", "Which design?", None).unwrap();
+        assert!(fresh && call.report_to_topic);
+        assert_eq!(call.parent_instruction, goal.id);
+        let author = store.interaction_author(&child.id, 100).unwrap().unwrap();
+        assert_eq!(author["arbiter_consultation"]["single_answer"], true);
+        // Attributed to the goal under its human origin, never as human input.
+        assert_eq!(author["human_parent"]["channel"], "local-session");
+        assert_eq!(author["goal_parent"]["instruction"], goal.id);
+        assert_eq!(author["goal_parent"]["kind"], "session_request");
+        assert_eq!(
+            author["goal_parent"]["human_parent"]["channel"],
+            "conversation"
+        );
+        assert_eq!(author["authorized_human"], 100);
+        assert!(author.get("claude_goal").is_none());
+        let notices = handoff_notices(&store);
+        assert!(
+            notices
+                .iter()
+                .any(|(topic, kind, _)| *topic == 10 && kind == "handoff_request")
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|(topic, kind, _)| *topic == 8 && kind == "handoff_request")
+        );
+        assert_eq!(consultations(&store).len(), 1);
+        // The goal may ask another owned topic visibly as well.
+        let (other, _, _) = store
+            .interaction_session_request_scoped(
+                goal_topic,
+                100,
+                &native,
+                &goal.id,
+                &goal.id,
+                "ask-caller",
+                caller.key,
+                "Please review the slice",
+                &Default::default(),
+                Some(local),
+                Some(&profile),
+                Some(true),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(other.report_to_topic);
+        // A goal whose turn ended carries no authority to consult.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='completed' WHERE id=?1", [local])
+            .unwrap();
+        assert!(consult("after", "And now?", None).is_err());
+        assert_eq!(consultations(&store).len(), 1);
     }
 
     #[test]
