@@ -135,4 +135,6 @@ exposures) and K3 (a Codex goal change not yet confirmed by Codex, answered late
 or refused once, is not reported as synced and grants no continuation).
 
 `tests/core_routes/soak.py TARGET --negative-control` disarms every fault and
-passes only when the evaluator reports none of them as contained.
+passes only when the evaluator reports none of them as contained;
+`tests/core_routes/soak_evaluator_test.py` checks the evaluator offline (a notice
+about another original is not evidence).

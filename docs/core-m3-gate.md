@@ -102,11 +102,11 @@ routes per chat, as the old engine does in a private chat.
   every invariant 0. Its per-route figures are committed as
   [`tests/core_routes/old-engine-baseline-itaca-20261211.json`](../tests/core_routes/old-engine-baseline-itaca-20261211.json),
   which the new soak reads.
-- New engine (review round 4, `ae43a46a`): `tests/core_routes/soak.py target/debug
-  --minutes 15` (load average 1.9-2.5). 377 originals over eight routes, 44 warm
-  samples per route, every invariant 0 (steady and with faults), all eight
-  faults contained with their specific evidence, each fault's topic served
-  again, exit 0.
+- New engine (review round 5, `6eccca3d`, the integrated candidate):
+  `tests/core_routes/soak.py target/debug --minutes 15` (load average
+  1.8-3.2). 377 originals over eight routes, 44 warm samples per route,
+  every invariant 0 (steady and with faults), all eight faults contained with
+  their specific evidence, each fault's topic served again, exit 0.
 
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
@@ -125,14 +125,14 @@ Added first-text p95, warm (ms):
 
 | Route | Old engine (baseline) | Gate: baseline + 250 | New engine |
 |---|---:|---:|---:|
-| `acp-antigravity` | — (acp-qwen used) | 267.9 | 53.5 |
-| `acp-goose` | — (acp-qwen used) | 267.9 | 63.1 |
-| `acp-minimax` | — (acp-qwen used) | 267.9 | 58.3 |
-| `acp-muse` | — (acp-qwen used) | 267.9 | 59.3 |
-| `acp-qwen` | 17.9 | 267.9 | 67.1 |
-| `claude-console` | 1.0 | 251.0 | 54.6 |
-| `claude-sdk` | 620.4 | 870.4 | 69.7 |
-| `codex` | 11.3 | 261.3 | 74.5 |
+| `acp-antigravity` | — (acp-qwen used) | 267.9 | 52.4 |
+| `acp-goose` | — (acp-qwen used) | 267.9 | 48.7 |
+| `acp-minimax` | — (acp-qwen used) | 267.9 | 54.6 |
+| `acp-muse` | — (acp-qwen used) | 267.9 | 61.4 |
+| `acp-qwen` | 17.9 | 267.9 | 55 |
+| `claude-console` | 1.0 | 251.0 | 56 |
+| `claude-sdk` | 620.4 | 870.4 | 71.1 |
+| `codex` | 11.3 | 261.3 | 75.2 |
 
 Caveats: the new engine runs as a debug build, the old as release; the new
 soak takes the direct native baseline as zero (conservative). Fixtures
@@ -332,6 +332,38 @@ Branch merged with `feat/m2-core` at `2a0ecaba` first.
    failed (exit 1) on `acp_reconnect` and `lost_outcome`: their evidence was
    complete, but the judge looked for the uncertain notice before the paced
    Telegram writer had published it; the judge now waits up to 10 s for it.
+
+## Review round 5 (SabioAstra, M3 r3), point by point
+
+Closed by the reviewer from round 4: continuation audience, continuation
+journal write, latency measurement.
+
+1. **A Codex answer could confirm the wrong goal revision.** Fixed: a Codex
+   goal change keeps its thread and core revision until answered; only the
+   answer to the latest revision asked counts, and the kit ignores an answer
+   for another revision. `kit_checks.py` K3 now also overlaps revisions:
+   C is answered late (1.5 s) while D, asked just after, is refused once and
+   its retry answered at about 3.7 s. Until D's own retry is confirmed there
+   is no `goal_synced` and no continuation request. With the previous kit and
+   adapter the same check fails (`goal_synced` for D on C's answer).
+2. **Recovery could credit the second of two identical attempts with the
+   first one's evidence.** Fixed: an earlier identical attempt is accounted
+   for only by an entry after its own anchor and before the later attempt's
+   (each entry serving one attempt, oldest first). Kit tests: the reviewer's
+   case (sent at 2 and 3, old entry at 1, one entry at 4) leaves both
+   unconfirmed; an earlier attempt with its own entry leaves the later one
+   its entry.
+3. **The quota evaluator accepted another original's notice.** Fixed: quota
+   is contained only with a quota refusal (before work) in a turn of the
+   affected original's own attempts, a notice whose `x_covers` names that
+   original, and settlement. `tests/core_routes/soak_evaluator_test.py` (in
+   CI) checks the evaluator offline, with a foreign notice, a missing refusal
+   and another refusal reason as negative controls.
+4. **The candidate carried M2's host before the Stop fix.** Fixed: merged
+   `feat/m2-core` at `d7bda921` and then master `34472456` (M2's squash,
+   whose tree is identical to `d7bda921`); `crates/daimon-core/src/host.rs`
+   equals approved M2. The `host_end` regressions (3) and every M3 test pass
+   on the merged commit; the 15-minute soak above ran on it.
 
 ## Gaps and limits
 
