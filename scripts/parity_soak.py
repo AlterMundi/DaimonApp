@@ -1226,6 +1226,15 @@ class Soak:
                 'fixture_route_without_echo': self.run_canary(ROUTES['acp-qwen']['name'], timeout=8.0),
                 'not_configured': self.deploy_tool().canary(self.journey.binary, str(self.journey.config), {})['state']}
 
+    def continuity(self):
+        """Export, verify and restore every conversation; each sent original once."""
+        try:
+            bundles = self.journey.continuity_check()
+        except AssertionError as error:
+            return {'ok': False, 'error': str(error)[-2000:]}
+        return {'ok': True, 'conversations': len(bundles),
+                'originals': sum(len(b['contract']['originals']) for b in bundles.values())}
+
     def close(self):
         try:
             self.journey.close()
@@ -1348,6 +1357,9 @@ def main(argv=None):
             soak.canary_result = soak.check_canary()
             soak.note('canary checked', **soak.canary_result)
         report = soak.report()
+        # M1 (core-spec §2.1): J1/J2 end with a continuity round trip of the soak's store.
+        report['continuity'] = soak.continuity()
+        report['ok'] = report['ok'] and report['continuity']['ok']
         if args.canary:
             report['canary'] = soak.canary_result
             report['ok'] = report['ok'] and soak.canary_result['configured']['state'] == 'verified' \

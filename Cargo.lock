@@ -1925,6 +1925,7 @@ dependencies = [
  "chrono",
  "daimon-a2a",
  "dotenvy",
+ "flate2",
  "futures-util",
  "html-escape",
  "libc",

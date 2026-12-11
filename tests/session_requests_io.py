@@ -24,6 +24,7 @@ def provenance_of(text):
 
 
 class Sessions(Routing):
+    continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     def __init__(self,binary,*,control=False):
         self.outputs={};self.calls=0
         # A selected native steer receipt can be withheld to keep it outstanding.
@@ -146,8 +147,8 @@ def live_return(binary):
         assert 'Task completion was not declared' in json.loads(j.instructions(7)[1][2])['text']
         assert len(j.internal_delivery('Unreported helper evidence.'))==1
         j.answer(8,'Incomplete helper evidence.',covered=[],item='partial',finish=False)
-        j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Incomplete helper evidence.'")==[(1,)])
-        assert j.row('SELECT phase FROM interaction_session_requests')==[('requested',)]
+        j.wait(lambda:j.observe_results('Incomplete helper evidence.')==1)
+        assert [c['state'] for c in j.observe_consultations()]==['pending']
         j.internal_delivery('Incomplete helper evidence.')
         assert len(j.instructions(7))==2
         j.answer(8,'Selected dependency completed.')
@@ -236,7 +237,7 @@ def attributed_steers_yield_to_human(binary):
             claim={'requests':requests,'covered':[ident],'completed':requests}
             j.broadcast(thread,'item/completed',{'turnId':turn,'item':{'id':'answer-'+ident,'type':'agentMessage',
                 'phase':'final_answer','text':answer+'\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
-        j.wait(lambda:j.row("SELECT count(*) FROM interaction_session_requests WHERE phase='returned'")==[(2,)])
+        j.wait(lambda:sum(c['state']=='returned' for c in j.observe_consultations())==2)
         j.internal_delivery('First scoped answer.');j.internal_delivery('Second scoped answer.')
         for answer in ('First scoped answer.','Second scoped answer.'):
             j.wait(lambda:any(answer in text for text in j.steers('native-topic-7')))
@@ -271,7 +272,7 @@ def scheduled_local_hold(binary, seconds):
         selected = result['request']['id']
         instruction = result['instruction']['id']
         assert result['request']['hold']['phase'] == 'held'
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (instruction,)) == [('retained_unsent',)]
+        assert j.observe_work(instruction) == 'retained_unsent'
         assert j.read('hold', 'show', selected)['result']['request']['hold']['phase'] == 'held'
         j.defer(7)
         j.idle()
@@ -288,7 +289,7 @@ def scheduled_local_hold(binary, seconds):
         j.wait(lambda: bool(j.row(
             "SELECT id FROM interaction_session_requests WHERE id=? AND phase='returned'", (selected,)
         )))
-        assert j.row("SELECT count(*) FROM interaction_results WHERE body=?", ('Returned the scheduled synthetic request.',)) == [(1,)]
+        assert j.observe_results('Returned the scheduled synthetic request.') == 1
         print('PASS a held request survived Gateway restart, started at its retained time and returned once')
     finally:
         j.close()
@@ -345,10 +346,8 @@ def expired_dependency_returns_to_caller_after_restart(binary):
         j.wait(lambda: request()['hold']['phase'] == 'expired'
                and bool(request()['return_instruction']), seconds=35)
         returned = request()['return_instruction']
-        j.wait(lambda: j.row('SELECT phase FROM interaction_instructions WHERE id=?',
-                            (returned,)) == [('accepted',)], seconds=25)
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?',
-                     (target,)) == [('cancelled',)]
+        j.wait(lambda: j.observe_work(returned) == 'settled', seconds=25)
+        assert j.observe_work(target) == 'cancelled'
         assert any(row[0] == returned for row in j.instructions(7))
         success, result = j.tool(7, 'session_receive', {'request_id': expiring})
         assert success and result['canonical_result']['status'] == 'hold_expired', result
@@ -405,7 +404,7 @@ def current_human_original_cancels_exact_hold(binary):
         ok, settled = j.tool(7, 'session_request_cancel',
                              {'request_id': held, 'original_instruction': current})
         assert ok and settled['request']['hold']['phase'] == 'canceled', settled
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (target,)) == [('cancelled',)]
+        assert j.observe_work(target) == 'cancelled'
         ok, returned = j.tool(7, 'session_receive', {'request_id': held})
         assert ok and returned['canonical_result']['status'] == 'hold_canceled', returned
         canonical = returned['canonical_result']
@@ -442,18 +441,18 @@ def dependent_hold_and_cancellation(binary):
         blocked, blocked_input = send('wait-for-completion', {'after_request': {'request_id': initial_id}})
         canceled, canceled_input = send('do-not-run', {'not_before': (now + datetime.timedelta(minutes=4)).isoformat()})
         j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)) == [('retained_unsent',)]
+        assert j.observe_work(blocked_input) == 'retained_unsent'
         chosen = j.read('hold', 'cancel', canceled)['result']['request']
         assert chosen['hold']['phase'] == 'canceled' and chosen['return_instruction']
         assert j.read('hold', 'cancel', canceled)['result']['request']['return_instruction'] == chosen['return_instruction']
         returned = j.tool(7, 'session_receive', {'request_id': canceled})[1]['canonical_result']
         assert returned['status'] == 'hold_canceled'
         assert returned['return_instruction'] == chosen['return_instruction']
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
+        assert j.observe_work(canceled_input) == 'cancelled'
         prior_turn = j.runs['native-topic-8']
         j.answer(8, 'Prerequisite completed with exact native evidence.', finish=False)
         j.wait(lambda: j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released')
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)) == [('queued',)]
+        assert j.observe_work(blocked_input) == 'in_flight'
         assert all(item.get('params', {}).get('clientUserMessageId') != blocked_input
                    for item in j.rpc if item.get('method') == 'turn/steer')
         j.broadcast('native-topic-8', 'turn/completed', {'turn': {'id': prior_turn, 'status': 'completed'}})
@@ -461,7 +460,7 @@ def dependent_hold_and_cancellation(binary):
             'SELECT phase FROM interaction_instructions WHERE id=?', (blocked_input,)
         ) == [('accepted',)], seconds=85)
         assert j.read('hold', 'show', blocked)['result']['request']['hold']['phase'] == 'released'
-        assert j.row('SELECT phase FROM interaction_instructions WHERE id=?', (canceled_input,)) == [('cancelled',)]
+        assert j.observe_work(canceled_input) == 'cancelled'
         assert j.runs['native-topic-8'] != prior_turn
         assert any(item.get('params', {}).get('clientUserMessageId') == blocked_input
                    for item in j.rpc if item.get('method') == 'turn/start')
@@ -514,7 +513,7 @@ def general_continues_handoff(binary):
         assert len(j.instructions(7)) == 3, j.instructions(7)
         j.answer(7, 'Char task completed with both handoffs.')
         j.wait(lambda: j.has('Char task completed with both handoffs.', 1))
-        assert len(j.row("SELECT id FROM interaction_session_requests WHERE phase='returned'")) == 2
+        assert sum(c['state'] == 'returned' for c in j.observe_consultations()) == 2
         j.internal_delivery('Owner-side result for onward coordination.')
         j.internal_delivery('General relays the verified owner result.')
         print('PASS attributed worker → general → owner, private canonical returns and one human reply')
@@ -640,7 +639,7 @@ def direct_topic_request_and_return(binary):
         assert provenance['author']['parent_instruction'] == selected['instruction']
         assert provenance['author']['human_parent']['origin'] == selected['source_message']
         j.answer(8, 'Scoped direct-topic dependency result.')
-        j.wait(lambda: j.row('SELECT phase FROM interaction_session_requests') == [('returned',)])
+        j.wait(lambda: [c['state'] for c in j.observe_consultations()] == ['returned'])
         # Keep the original collector alive until the retained return accepts.
         # Observing the request row alone does not settle a steer in flight.
         thread = 'native-topic-7'
@@ -648,7 +647,7 @@ def direct_topic_request_and_return(binary):
             "SELECT json_extract(doc,'$.return_instruction') FROM interaction_session_requests WHERE id=?",
             (admission['request']['id'],),
         )[0][0]
-        j.wait(lambda: j.row("SELECT phase FROM interaction_instructions WHERE id=?", (return_id,)) == [('accepted',)])
+        j.wait(lambda: j.observe_work(return_id) == 'settled')
         j.wait(lambda: any(
             'Scoped direct-topic dependency result.' in packet['input'][0]['text']
             for packet in j.packets[thread]
@@ -684,7 +683,7 @@ def one_slot_deferred_return(binary):
         rows=j.instructions(7);returned=rows[-1][0]
         claim={'requests':json.loads(rows[0][2])['requests'],'covered':[returned],'completed':[],'deferred':json.loads(rows[0][2])['requests']}
         j.broadcast('native-topic-7','item/completed',{'turnId':j.runs['native-topic-7'],'item':{'id':'internal-narration','type':'agentMessage','phase':'final_answer','text':'Original logical task resumed using returned evidence.\n<daimon-result>'+json.dumps(claim)+'</daimon-result>'}})
-        j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Original logical task resumed using returned evidence.'")==[(1,)])
+        j.wait(lambda:j.observe_results('Original logical task resumed using returned evidence.')==1)
         hidden=j.internal_delivery('Original logical task resumed using returned evidence.')
         # The human correction gets a separate public execution after the
         # private result collector reaches its exact native terminal.
@@ -699,7 +698,7 @@ def one_slot_deferred_return(binary):
         # the presentation race. Do not require it to be delivered again.
         j.wait(lambda:j.row("SELECT count(*) FROM interaction_public_deliveries WHERE phase NOT IN ('delivered','withheld')")==[(0,)] and j.has('Corrected original task completed using internal evidence.',1),seconds=25)
         j.idle()
-        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?',(admitted['request']['id'],))==[('returned',)]
+        assert j.observe_consultation(admitted['request']['id']) == 'returned'
         assert sum('Corrected original task completed using internal evidence.' in m['text'] for m,_ in j.messages)==1
         j.stop();j.start();j.wait_control_socket(j.socket)
         j.internal_delivery('Original logical task resumed using returned evidence.')
@@ -774,7 +773,7 @@ def later_helper_completion(binary):
         j.broadcast('native-topic-8','turn/completed',
                     {'turn':{'id':j.runs['native-topic-8'],'status':'completed'}})
         j.idle()
-        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('requested',)]
+        assert j.observe_consultation(request) == 'pending'
         assert len(j.instructions(7)) == 1
 
         native = 'native-topic-8'
@@ -785,7 +784,7 @@ def later_helper_completion(binary):
         j.answer(8, 'A direct reply without the original covered instruction.',
                  covered=[], item='not-the-selected-answer', finish=False)
         j.wait(lambda: j.row("SELECT count(*) FROM interaction_native_messages WHERE item_id='not-the-selected-answer'") == [(1,)])
-        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('requested',)]
+        assert j.observe_consultation(request) == 'pending'
 
         helper = j.instructions(8)[0]
         selected = json.loads(helper[2])['requests']
@@ -796,7 +795,7 @@ def later_helper_completion(binary):
         j.broadcast(native, 'item/completed', interim)
         j.broadcast(native, 'item/completed', interim)
         j.wait(lambda: len(j.instructions(7)) == 2 and j.instructions(7)[1][1] == 'accepted')
-        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('requested',)]
+        assert j.observe_consultation(request) == 'pending'
         assert len(j.internal_delivery(advance)) == 1
         assert 'left this dependency open' in json.loads(j.instructions(7)[1][2])['text']
         j.defer(7)
@@ -811,7 +810,7 @@ def later_helper_completion(binary):
         j.broadcast(native, 'item/completed', params)
         j.broadcast(native, 'turn/completed', {'turn': {'id': j.runs[native], 'status': 'completed'}})
         j.wait(lambda: len(j.instructions(7)) == 3 and j.instructions(7)[2][1] == 'accepted')
-        assert j.row('SELECT phase FROM interaction_session_requests WHERE id=?', (request,)) == [('returned',)]
+        assert j.observe_consultation(request) == 'returned'
         assert len(j.internal_delivery(answer)) == 1
         assert len(j.instructions(8)) == 2
         j.answer(7, 'The consultation returned to its original caller.')
@@ -850,7 +849,7 @@ def completed_group_not_renarrated(binary,mixed=False):
         j.answer(8,'Helper finished after original human work completed.')
         j.wait(lambda:len(j.instructions(7))==3 and j.instructions(7)[2][1]=='accepted')
         j.answer(7,'Unwanted repeated completion of the first original task.',item='unwanted-repeat')
-        j.wait(lambda:j.row("SELECT count(*) FROM interaction_results WHERE body='Unwanted repeated completion of the first original task.'")==[(1,)])
+        j.wait(lambda:j.observe_results('Unwanted repeated completion of the first original task.')==1)
         j.internal_delivery('Unwanted repeated completion of the first original task.')
         j.idle()
         assert sum('Original grouped human answer.' in m['text'] for m,_ in j.messages)==1
@@ -868,7 +867,7 @@ def cancelled_caller(binary):
         _,admitted=j.request()
         j.wait(lambda:j.instructions(8) and j.instructions(8)[0][1]=='accepted')
         j.admit('/stop',topic=7)
-        j.wait(lambda:j.row('SELECT phase FROM interaction_session_requests WHERE id=?',(admitted['request']['id'],))==[('withdrawn',)])
+        j.wait(lambda:j.observe_consultation(admitted['request']['id']) == 'withdrawn')
         j.answer(8,'Completed already accepted helper work after caller interruption.')
         j.wait(lambda:j.row('SELECT count(*) FROM interaction_deliveries')[0][0]>=1,seconds=25)
         j.internal_delivery('Completed already accepted helper work after caller interruption.')

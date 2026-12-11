@@ -102,6 +102,7 @@ def audio(frames=3200):
 
 def run(binary):
     journey = CanonicalRouting(binary)
+    journey.continuity_round_trip = True  # M1: J1 ends with a continuity round trip (core-spec §2.1).
     try:
         journey.start()
         for topic in (1, 7):
@@ -116,7 +117,9 @@ def run(binary):
         release = journey.root / "delivery-release"
         plan.write_text("{}")
         host = journey.root / "delivery-host.py"
-        host.write_text("import json,sys\nassert sys.argv[1:] == ['--body-status']\nprint(" +
+        stall = journey.root / "delivery-host-stall"
+        host.write_text("import json,pathlib,sys,time\nassert sys.argv[1:] == ['--body-status']\n"
+                        f"if pathlib.Path({str(stall)!r}).exists(): time.sleep(60)\nprint(" +
                         repr(json.dumps({"schema": "dm.runtime.status/v1", "integrity": "ok",
                              "being_ref": BEING, "manifest_hash": "a" * 64,
                              "local_origin": {"embodiment_id": BODY, "incarnation_id": "fixture"}})) + ")\n")
@@ -306,6 +309,68 @@ timeout_seconds=5
         assert [e["step"] for e in entries(multipart)] == ["long", "committed"]
         journey.before_send_message_reply = lambda payload: None
         print("PASS multipart reply: a lost acknowledgement leaves the delivery uncertain, never complete or repeated")
+
+        # J1 (core-spec §2.1, review B2): the acknowledgement of the LAST
+        # published part is lost, then Gateway restarts. The native result and
+        # the delivery are separate: that delivery stays uncertain and its parts
+        # are never repeated, the turn is not run again, and the conversation
+        # keeps admitting and answering originals.
+        final = "Answer in several parts, last one unconfirmed."
+        plan.write_text(json.dumps({**json.loads(plan.read_text()), final: ["long"]}))
+        lost_last = []
+
+        def lose_last(payload):
+            text = payload.get("text", "")
+            if "Paragraph 15:" in text and not lost_last:
+                lost_last.append(payload)
+                return False
+            return None
+
+        journey.before_send_message_reply = lose_last
+        update = journey.admit(final, topic=7)
+        journey.wait(lambda: lost_last, seconds=60)
+        ident, _ = instruction(update)
+        journey.wait(lambda: journey.read("input", "delivery", ident)["result"]["publication"]["state"] == "uncertain",
+                     seconds=30)
+        journey.before_send_message_reply = lambda payload: None
+        journey.stop()
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        time.sleep(8)
+        status = journey.read("input", "delivery", ident)["result"]
+        try:
+            assert status["publication"]["state"] == "uncertain", status
+            assert status["incorporation"]["state"] == "verified", status
+            last_text = lost_last[0]["text"]
+            assert sum(1 for m, _ in journey.messages if m.get("text") == last_text) == 1, "never repeated"
+            assert len([m for m, _ in journey.messages if m.get("text", "").startswith("Reply to: " + final)]) == 1
+            assert [e["step"] for e in entries(final)] == ["long", "committed"], "the turn is not run again"
+            after = "A new original after the restart."
+            journey.admit(after, topic=7)
+            journey.wait(lambda: journey.has("Reply to: " + after, 7), seconds=60)
+        except AssertionError:
+            diagnose(update)
+            raise
+        print("PASS last part unconfirmed across a restart: delivery uncertain, turn not rerun, topic serves again")
+
+        # J9 class F11 (core-spec §2.1 rule 5): the Matrix host stalls on the
+        # body-status call at turn start. The turn still starts and completes
+        # with the body last authenticated for this being and embodiment.
+        stall.write_text("stall")
+        stalled = "Answer while the Matrix host is silent."
+        started = time.monotonic()
+        update = journey.admit(stalled, topic=7)
+        try:
+            journey.wait(lambda: journey.has("Reply to: " + stalled, 7), seconds=50)
+        except AssertionError:
+            diagnose(update)
+            raise
+        finally:
+            stall.unlink()
+        assert [e["step"] for e in entries(stalled)] == ["ok", "committed"]
+        # The answer waited out the host's deadline: the stalled call was made.
+        assert time.monotonic() - started >= 4
+        print(f"PASS stalled Matrix host: the turn ran and answered in {time.monotonic() - started:.0f} s without the body-status reply")
 
         # The worker dies after the native write, before its outcome. Gateway
         # keeps the original, says what happened and never replays it.

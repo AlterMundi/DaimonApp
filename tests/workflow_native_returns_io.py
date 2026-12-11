@@ -12,6 +12,7 @@ from workflow_io import WorkflowJourney
 
 
 class Returning(WorkflowJourney):
+    continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     def __init__(self, binary):
         self.internal_packets = []
         self.internal = {}
@@ -147,11 +148,11 @@ def qualify(binary, recovery=False):
         page = j.read('presentation', 'list', '0', '0')['result']
         assert page['workflow_attention']['automatic_native_return'] is True, 'Enabled return adapter reported disabled'
         binding = page['binding']
-        journal = j.row('SELECT count(*) FROM incoming_updates')
+        journal = j.observe_originals()
         j.messages.clear(); j.telegram_methods.clear()
         original, _ = j.submit(binding, 'A produces a checkpoint; B verifies it. Report the checkpoint and return here with the final verification.')
         j.original = original['id']
-        j.wait(lambda: j.row('SELECT phase FROM conversation_inputs WHERE id=?', (j.original,)) == [('accepted',)])
+        j.wait(lambda: j.observe_outcome('conversation:' + j.original, 1) == 'settled')
         plan = {'input_ref': j.original, 'request_id': 'native-return-workflow',
                 'expires_at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), 'steps': [
                     {'id': 'produce', 'selector': 't7', 'after': None, 'scope': 'Produce the checkpoint.',
@@ -164,7 +165,7 @@ def qualify(binary, recovery=False):
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         j.answer_worker(7, 'Selected predecessor evidence.')
         j.wait(lambda: len(j.internal_packets) == 1)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
         if recovery:
             j.fail_resume = True
@@ -176,7 +177,7 @@ def qualify(binary, recovery=False):
             assert len(j.internal_packets) == 1 and j.failed_resumes > 0
             j.fail_resume = False
         j.wait(lambda: len(j.internal_packets) == 2, seconds=35 if recovery else 15)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         page = j.read('presentation', 'list', '0', '0')['result']
         native = [item for item in page['items'] if item['kind'] == 'integrator_answer'
                   and item['preview'].startswith('Integrated selected workflow event:')]
@@ -184,8 +185,8 @@ def qualify(binary, recovery=False):
         assert len(native) == 2, native
         assert any(item.get('workflow_return') for item in native)
         assert not page['workflow_attention']['envelopes']
-        assert j.row('SELECT count(*) FROM incoming_updates') == journal
-        assert j.row('SELECT count(*) FROM conversation_inputs') == [(1,)]
+        # No original was fabricated: the human's web original is the only new one.
+        assert j.observe_originals() - journal == {'conversation:' + j.original: 1}
         assert not j.messages, 'Internal context acquired an old Telegram publication binding'
         view = json.loads(j.row('SELECT doc FROM interaction_workflows')[0][0])
         assert view['phase'] == 'completed'
@@ -262,11 +263,11 @@ def qualify_completion_race(binary,ack_after_terminal=False):
         j.config.write_text(j.config.read_text().replace('[interaction]\n', '[interaction]\nnative_workflow_returns=true\n') + j.target_config)
         j.start(); j.wait_control_socket(j.socket); j.routing = True
         binding = j.read('presentation', 'list', '0', '0')['result']['binding']
-        journal = j.row('SELECT count(*) FROM incoming_updates')
+        journal = j.observe_originals()
         j.messages.clear()
         original, _ = j.submit(binding, 'Produce the selected checkpoint and return the final integration here.')
         j.original = original['id']
-        j.wait(lambda: j.row('SELECT phase FROM conversation_inputs WHERE id=?', (j.original,)) == [('accepted',)])
+        j.wait(lambda: j.observe_outcome('conversation:' + j.original, 1) == 'settled')
         plan = {'input_ref': j.original, 'request_id': 'completion-race-workflow',
                 'expires_at': (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(), 'steps': [
                     {'id': 'produce', 'selector': 't7', 'after': None, 'scope': 'Produce the selected checkpoint.',
@@ -276,7 +277,7 @@ def qualify_completion_race(binary,ack_after_terminal=False):
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         j.answer_worker(7, 'Selected predecessor evidence.')
         j.wait(lambda: len(j.internal_packets) == 1)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         doc = json.loads(j.row('SELECT doc FROM interaction_workflows')[0][0])
         receipt = doc['native_returns'][0]
         assert receipt['phase'] == 'accepted_uncollected'
@@ -305,8 +306,8 @@ def qualify_completion_race(binary,ack_after_terminal=False):
         doc = json.loads(j.row('SELECT doc FROM interaction_workflows')[0][0])
         assert doc['native_returns'][0]['phase'] == 'accepted_reconciled'
         assert doc['phase'] == 'active', 'A recovered helper report completed overall integration'
-        assert len(j.internal_packets) == 1 and j.row('SELECT count(*) FROM conversation_inputs') == [(1,)]
-        assert j.row('SELECT count(*) FROM incoming_updates') == journal and not j.messages
+        assert len(j.internal_packets) == 1
+        assert j.observe_originals() - journal == {'conversation:' + j.original: 1} and not j.messages
         assert j.row('SELECT first_turn FROM native_collections WHERE local_turn=?', (old,)) == [(j.old_turn,)]
         print('ACK after terminal:',ack_after_terminal)
         print('PASS completion-race exact ACK → distinct finite observation → owned regular rollout fallback → late canonical final in same Conversation; old human collector preserved, no source replay or fabricated input; synthetic native boundary, zero models')

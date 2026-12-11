@@ -441,6 +441,8 @@ print(json.dumps({'text':'Keep this exact protected requirement.','final':True})
         retention={'directory':str(j.root/'archive'),'human_id':100,'chat_id':entry[1]['chat_id'],
             'topic_id':entry[1]['thread_id'],'native_thread':entry[3],
             'since':'2026-01-01T00:00:00+00:00','max_bytes':1048576}
+        # Preserved clips leave the receiver store only for this archive.
+        j.continuity_media_archive=j.root/'archive'
         original=audio(220);older=MediaRetention(retention).retain({'id':str(uuid.uuid4()),'entry_binding':entry},'human','audio/wav',original)
         config={'receiver_config':str(j.config),'state_dir':str(j.root/'dashboard'),'origin':'https://example.test','bot_id':123,
             'media_retention':{**retention,'max_bytes':1}}

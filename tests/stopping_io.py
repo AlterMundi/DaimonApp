@@ -3,9 +3,16 @@
 All conversations and model output are synthetic; no live model/bot calls.
 """
 import copy,json,pathlib,subprocess,sys,time,sqlite3
+import continuity_observation
 from goals_io import Goals
 
 class Stopping(Goals):
+    continuity_round_trip=True # M1: J7 ends with a continuity round trip (core-spec §2.1).
+    def outcome(self,update,topic):
+        """The engine-neutral outcome of a Telegram original, read from its continuity bundle."""
+        return continuity_observation.telegram_outcome(self.binary,self.root/'state.sqlite',update,topic)
+    def stops(self,topic):
+        return continuity_observation.stop_operations(self.binary,self.root/'state.sqlite',topic)
     def __init__(self,binary):
         super().__init__(binary,'hold')
         self.socket=self.root/'control.sock'
@@ -110,7 +117,7 @@ def stop_restart_resume(binary):
         assert j.native_turns==2
         assert j.control('all')['result']['operation']==ident
         held=j.admit('New input during Stop',topic=8)
-        j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('stop_held',)])
+        j.wait(lambda:j.outcome(held,8)=='held')
         assert j.native_turns==2
         j.stop();j.start()
         assert j.operation()==(ident,'stopped')
@@ -196,7 +203,7 @@ def retained_operation_resume_and_release(binary):
         j.interrupted_pair();turns=j.native_turns
         ident=j.retained_stop()
         held=j.admit('New input during the retained Stop',topic=8)
-        j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('stop_held',)])
+        j.wait(lambda:j.outcome(held,8)=='held')
         j.wait(lambda:j.has('/stop release '+ident,8))
         assert j.native_turns==turns
         assert j.control('status '+ident)['result']['state']=='stopped'
@@ -240,7 +247,6 @@ def global_stop_disabled(binary):
     j=Stopping(binary)
     try:
         j.seed()
-        epoch=j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")
         turns=j.native_turns
         # Telegram /stop all from the paired human.
         j.command('/stop all','Global Stop is disabled',topic=7)
@@ -256,8 +262,9 @@ def global_stop_disabled(binary):
             reply=j.raw_socket(request)
             assert reply.get('ok') is False and 'Global Stop is disabled' in reply['error'],reply
         time.sleep(.5)
-        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
-        assert j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")==epoch
+        # Outcome, not mechanism: no conversation shows a stop operation. The old
+        # engine's global admission epoch is not observed (a dropped mechanism, F4).
+        assert not j.stops(7) and not j.stops(8)
         assert j.holding.get('native-topic-7') and j.holding.get('native-topic-8')
         assert not any(r.get('method')=='turn/interrupt' for r in j.rpc)
         assert j.goals['native-topic-7']['status']=='active' and j.native_turns==turns
@@ -265,13 +272,147 @@ def global_stop_disabled(binary):
         j.command('/stop','Stop signal sent.',topic=7)
         j.wait(lambda:not j.holding.get('native-topic-7'))
         assert j.holding.get('native-topic-8')
-        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
+        assert not j.stops(7) and not j.stops(8)
         print('PASS global Stop refused on Telegram, terminal and owner socket with no fence, operation or epoch change; per-topic Stop still works')
+    finally:j.close()
+
+def combined_goal_pause_sequence(binary):
+    """J5/J7 (core-spec §2.1, review B4): the native session is ready to
+    continue its goal, a human correction arrives, the human pauses, a stale
+    continuation arrives late, Gateway restarts. The pause holds, no later
+    continuation reaches the human, and the correction is answered once."""
+    j=Goals(binary,'hold')
+    j.continuity_round_trip=True
+    try:
+        j.start();j.admit('/goal Finish the synthetic two-step work')
+        j.wait(lambda:bool(j.holding))
+        thread,turn=next(iter(j.holding.items()))
+        j.wait(lambda:j.goals.get(thread,{}).get('status')=='active')
+        correction=j.admit('Correction: use the second synthetic dataset.')
+        j.wait(lambda:any(x.get('method')=='turn/steer' for x in j.rpc))
+        j.command('/goal pause','Goal: paused')
+        assert j.goals[thread]['status']=='paused'
+        starts=sum(x.get('method')=='turn/start' for x in j.rpc);paused_at=len(j.rpc)
+        j.holding.clear();j.finish(thread,turn)
+        # The stale continuation the native loop had already begun.
+        stale=turn+'-stale-continuation'
+        j.broadcast(thread,'turn/started',{'turn':{'id':stale,'status':'inProgress'}})
+        j.broadcast(thread,'item/completed',{'turnId':stale,'item':{'id':stale+'-answer','type':'agentMessage','phase':'final_answer','text':'Stale continuation output.'}})
+        j.broadcast(thread,'turn/completed',{'turn':{'id':stale,'status':'completed'}})
+        time.sleep(1.5)
+        j.stop();j.start();time.sleep(4)
+        assert j.goals[thread]['status']=='paused','the pause holds across the restart'
+        assert sum(x.get('method')=='turn/start' for x in j.rpc)==starts,'no later continuation is started'
+        assert not any(x.get('method')=='thread/goal/set' and x['params'].get('status')=='active' for x in j.rpc[paused_at:]),'nothing resumes the goal'
+        published=[m['text'] for m,_ in j.messages if m.get('message_thread_id')==7]
+        assert not any('Stale continuation output.' in t for t in published),('a stale continuation reached the human',published)
+        assert sum('Initial goal turn delivered.' in t for t in published)==1,('one answer to the correction',published)
+        outcome=continuity_observation.telegram_outcome(j.binary,j.root/'state.sqlite',correction,7)
+        assert outcome=='settled',outcome
+        print('PASS goal ready to continue, correction, pause, stale continuation and restart: pause held, no continuation reached the human, one answer to the correction')
+    finally:j.close()
+
+CLAUDE_HOOK_WORKER = r"""
+import json, pathlib, sys, time
+log, release = map(pathlib.Path, sys.argv[1:3])
+if "--observe-models" in sys.argv:
+    print(json.dumps([{"value": "opus", "resolved": "claude-opus-5-5"}])); sys.exit(0)
+if "--observe-runtime" in sys.argv:
+    print("{}"); sys.exit(0)
+packet = json.loads(sys.stdin.readline())
+ids = {key: packet[key] for key in ("schema", "inputId", "sessionId")}
+text = packet["text"]
+resume = packet.get("resume")
+native = resume["sessionId"] if resume else packet.get("freshNativeSessionId", packet["sessionId"])
+with log.open("a") as out:
+    out.write(json.dumps({"input": packet["inputId"], "text": text[-300:]}) + "\n")
+def send(kind, **fields):
+    print(json.dumps(dict(ids, type=kind, **fields)), flush=True)
+send("prepare_submission", nativeSessionId=native, workspace=packet.get("workspace"),
+     sessionScope="a" * 64, inputAcceptance=True)
+decision = json.loads(sys.stdin.readline())
+assert decision["committed"], decision
+if decision.get("observeAcceptance"):
+    send("input_accepted", nativeSessionId=native)
+if "/goal Finish the synthetic chapter" in text:
+    # The native goal's stop hook is ready to continue; the continuation it
+    # already started arrives after the human paused.
+    deadline = time.monotonic() + 60
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    send("outcome", outcome={"phase": "completed", "sessionId": native,
+                             "text": "Late continuation after the pause."})
+else:
+    send("outcome", outcome={"phase": "completed", "sessionId": native, "text": "Reply to: " + text[-80:]})
+"""
+
+
+def claude_hook_late_continuation(binary):
+    """J5/J7 on a Claude-served topic (core-spec §2.1, review B4): a native
+    /goal is running, the human pauses, and the continuation the stop hook had
+    already started arrives after the pause. Target outcome: the pause holds
+    and no continuation reaches the human. The old engine's result is recorded
+    as the M0-style baseline for this case."""
+    from conversation_routing_io import CanonicalRouting
+    j=CanonicalRouting(binary)
+    try:
+        j.start()
+        for topic in (1,7):
+            j.admit('Seed the synthetic topic.',topic=topic)
+            j.wait(lambda:j.has('Initial goal turn delivered.',topic));j.idle()
+        j.stop()
+        worker=j.root/'hook-worker.py';worker.write_text(CLAUDE_HOOK_WORKER)
+        log=j.root/'hook.jsonl';release=j.root/'hook-release'
+        being='dm:being:v1:'+'A'*43
+        host=j.root/'hook-host.py'
+        host.write_text("import json,sys\nprint("+repr(json.dumps({'schema':'dm.runtime.status/v1','integrity':'ok','being_ref':being,'manifest_hash':'a'*64,'local_origin':{'embodiment_id':'embodiment:fixture','incarnation_id':'fixture'}}))+")\n")
+        config=j.config.read_text()+j.target_config.replace('name="Alpha"','name="Alpha"\nharness="claude"')
+        config+=f'''
+[interaction.claude_foreground]
+worker_command={json.dumps([sys.executable,str(worker),str(log),str(release)])}
+interaction_direct=true
+[interaction.claude_foreground.transport]
+command={json.dumps([sys.executable,str(host)])}
+source={{kind="body",being_ref="{being}",embodiment_id="embodiment:fixture"}}
+timeout_seconds=5
+'''
+        j.config.write_text(config);j.routing=True;j.start();j.wait_control_socket(j.socket)
+        def seen():
+            return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        j.admit('/goal Finish the synthetic chapter',topic=7)
+        try:
+            j.wait(lambda:any('/goal Finish the synthetic chapter' in e['text'] for e in seen()),seconds=60)
+        except AssertionError:
+            import os
+            os.set_blocking(j.process.stderr.fileno(),False)
+            try:print('gateway',os.read(j.process.stderr.fileno(),65536).decode(errors='replace')[-3000:])
+            except BlockingIOError:pass
+            print('topic7',[m.get('text') for m,_ in j.messages if m.get('message_thread_id')==7])
+            raise
+        before=len(j.messages)
+        pause=j.admit('/goal pause',topic=7)
+        time.sleep(5)
+        answer=[m['text'] for m,_ in j.messages[before:] if m.get('message_thread_id')==7]
+        release.write_text('go')
+        time.sleep(6)
+        published=[m['text'] for m,_ in j.messages if m.get('message_thread_id')==7]
+        late=any('Late continuation after the pause.' in t for t in published)
+        pause_outcome=continuity_observation.telegram_outcome(j.binary,j.root/'state.sqlite',pause,7)
+        if late:
+            # Known failure of the old engine (class F6, review B4): a Claude
+            # native goal has no pause the engine enforces, so the continuation
+            # its stop hook started reaches the human after the pause.
+            print('KNOWN FAILURE (old engine, F6/B4) Claude hook: the late continuation reached the human after /goal pause; '
+                  f'pause reply={answer[:1]!r}, pause original outcome={pause_outcome}')
+        else:
+            print(f'PASS Claude hook: no continuation reached the human after the pause; pause reply={answer[:1]!r}')
     finally:j.close()
 
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     global_stop_disabled(binary)
+    combined_goal_pause_sequence(binary)
+    claude_hook_late_continuation(binary)
     retained_operation_resume_and_release(binary)
     retained_operation_restart(binary)
     # The coordinator journeys below (stop_restart_resume, changed_goal_and_other_hold,

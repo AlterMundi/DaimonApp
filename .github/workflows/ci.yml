@@ -62,13 +62,19 @@ jobs:
                   for p in paths)
           matrix_only = matrix_host_only(files) and not text_ci_changed
           matrix_host = matrix_only or workflow_job(current,'matrix-host') != workflow_job(previous,'matrix-host')
-          text = text and not matrix_only
+          # Rule 6 of the core plan's parity gate (docs/core-spec.md §2.1): the
+          # journeys run on every pull request to the core, an adapter or a
+          # module. The Matrix operator is a module the Gateway runs, so a
+          # change to it alone runs the text journeys too, beside matrix-host.
           # Python/browser voice belongs to the always-run speech/dashboard gates.
           # The optional implementation lives in transcribe.rs and consumes
           # AttachmentTranscript from models.rs. Generic voice.rs envelopes
           # are covered by text; they do not change the optional recognizer.
           audio = common or header_changed or workflow_job(current,'audio') != workflow_job(previous,'audio') or any(p in {'src/transcribe.rs','src/models.rs'} or p.startswith('tests/') and p.endswith('.rs') and 'transcrib' in p for p in files)
           activity = common or header_changed or workflow_job(current,'activity') != workflow_job(previous,'activity') or bool(model_migration.intersection(files)) or any(p.startswith(('activity/','tests/activity','scripts/activity_indicator.py')) for p in files)
+          # The activity job carries journeys J8 and J13 (core-spec §2.1), so it
+          # runs whenever the text journeys run (rule 6).
+          activity = activity or text
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               for key, value in [('text',text),('audio',audio),('activity',activity),('matrix_host',matrix_host)]:
                   out.write(f'{key}={str(value).lower()}\n')
@@ -88,6 +94,9 @@ jobs:
           path: .matrix-sdk
       - run: python -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python -B tests/ci_matrix_host_scope.py
+      # The journeys' common continuity close fails on a missing conversation
+      # or a misplaced original (core-spec §2.1, M1 review).
+      - run: cd tests && python -B continuity_observation_test.py -v
       # Python operator boundaries do not depend on a Rust/audio build.
       - run: python -B tests/native_package_handoff_unit.py -v
       - run: python -B tests/matrix_execution.py -v
@@ -259,6 +268,7 @@ jobs:
           python3 -B adapters/claude/account-switch-rehearsal-test.py
           python3 -B adapters/claude/console-forwarder-test.py
           python3 -B adapters/claude/human-waiting-test.py
+          python3 -B adapters/claude/goal-read-test.py
           python3 -B adapters/claude/console-background-test.py
           python3 -B adapters/claude/pool-call-test.py
           python3 -B adapters/claude/seat-proxy-test.py
@@ -350,7 +360,7 @@ jobs:
           # These existing cases own separate temporary stores/native peers and
           # only read the built executable. Keep the established four-worker
           # ceiling, every invocation/flag, all logs and every nonzero outcome.
-          cases = (('tests/workflow_native_returns_io.py', 'target/release/telecodex'), ('tests/routed_native_returns_io.py', 'target/release/telecodex'), ('tests/live_context_returns_io.py', 'target/release/telecodex'), ('tests/entry_projection_io.py', 'target/release/telecodex'), ('tests/goal_controls_io.py', 'target/release/telecodex'), ('tests/scoped_maintenance_io.py', 'target/release/telecodex'), ('tests/goal_activation_io.py', 'target/release/telecodex'), ('tests/goal_objective_repair_io.py', 'target/release/telecodex'), ('tests/goal_delegation_io.py', 'target/release/telecodex'), ('tests/goal_recovery_io.py', 'target/release/telecodex'), ('tests/goal_recovery_alerts.py',), ('tests/goal_inspection_io.py', 'target/release/telecodex'), ('tests/live_tasks_io.py', 'target/release/telecodex'), ('tests/warm_controller_io.py', 'target/release/telecodex'), ('tests/heartbeat_io.py', 'target/release/telecodex'), ('tests/heartbeat_review_io.py', 'target/release/telecodex'))
+          cases = (('tests/workflow_native_returns_io.py', 'target/release/telecodex'), ('tests/routed_native_returns_io.py', 'target/release/telecodex'), ('tests/live_context_returns_io.py', 'target/release/telecodex'), ('tests/entry_projection_io.py', 'target/release/telecodex'), ('tests/goal_controls_io.py', 'target/release/telecodex'), ('tests/scoped_maintenance_io.py', 'target/release/telecodex'), ('tests/goal_activation_io.py', 'target/release/telecodex'), ('tests/goal_objective_repair_io.py', 'target/release/telecodex'), ('tests/goal_delegation_io.py', 'target/release/telecodex'), ('tests/goal_recovery_io.py', 'target/release/telecodex'), ('tests/goal_recovery_alerts.py',), ('tests/goal_inspection_io.py', 'target/release/telecodex'), ('tests/live_tasks_io.py', 'target/release/telecodex'), ('tests/warm_controller_io.py', 'target/release/telecodex'), ('tests/heartbeat_io.py', 'target/release/telecodex'), ('tests/heartbeat_review_io.py', 'target/release/telecodex'), ('tests/claude_general_attention_io.py', 'target/release/telecodex'))
           def qualify(argv):
               result = subprocess.run([sys.executable, '-B', *argv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               return argv, result
@@ -796,7 +806,7 @@ jobs:
           # Bound the existing isolated fixture concurrency at four; retain every
           # case, log and nonzero exit result.
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
+              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'consultation_directions_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
               for job in concurrent.futures.as_completed(jobs):
                   suite, result = job.result()
                   print(f'{suite}: exit {result.returncode}', flush=True)

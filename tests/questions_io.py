@@ -38,6 +38,35 @@ def client_gone(connection):
         return True
 
 
+_WEB_JOURNEYS = []
+
+
+def _watch_web_clients(journey):
+    """Register what the in-process dashboard Provider submits to a journey.
+
+    The Provider talks to the receiver through dashboard.provider.control; when
+    that module is loaded, its control is wrapped once to hand every accepted
+    submission to the live journey whose root holds the socket."""
+    import weakref
+    if not any(ref() is journey for ref in _WEB_JOURNEYS):
+        _WEB_JOURNEYS.append(weakref.ref(journey))
+    provider = sys.modules.get('dashboard.provider')
+    if provider is None or getattr(provider.control, 'journey_recorded', False):
+        return
+    original = provider.control
+
+    def control(path, nonce=None, command=None, **options):
+        result = original(path, nonce, command, **options)
+        if isinstance(command, str):
+            for ref in list(_WEB_JOURNEYS):
+                live = ref()
+                if live is not None and str(path).startswith(str(live.root)):
+                    live.record_web_input(command, result)
+        return result
+    control.journey_recorded = True
+    provider.control = control
+
+
 class Journey:
     def __init__(self, binary, mode, *, state=None, resume=False):
         self.binary, self.mode = binary, mode
@@ -135,6 +164,10 @@ class Journey:
                             result = list(owner.updates)[:1]
                         else:
                             result = [owner.updates.popleft()] if owner.updates else []
+                        # What Gateway was actually handed: only these originals
+                        # are expected back after the continuity round trip.
+                        owner.delivered_updates = getattr(owner, 'delivered_updates', set()) | {
+                            u['update_id'] for u in result}
                     before_poll_reply = getattr(owner, 'before_poll_reply', None)
                     if before_poll_reply is not None:
                         before_poll_reply(result)
@@ -244,6 +277,8 @@ import_desktop_history=false
         env.update(getattr(self, 'extra_env', {}))
         self.process = subprocess.Popen([self.binary, str(self.config)], cwd=self.root, env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.started = True
+        _watch_web_clients(self)
 
     def wait_control_socket(self, path):
         """A stale socket pathname is not a live receiving process."""
@@ -263,12 +298,128 @@ import_desktop_history=false
             assert 'synthetic-question-token' not in error
             self.process = None
 
+    # Every journey that leaves a store ends with the common continuity close
+    # (core-spec §2.1, M1): every conversation of the store exports, verifies,
+    # restores, and each original the test sent is read back exactly once from
+    # its own conversation's restored store. A journey opts out only with a
+    # reason recorded in docs/runbooks/core-export-verify.md.
+    continuity_round_trip = True
+
+    # Engine-neutral observation (core-spec §2.1 rule 3), read from the
+    # conversation's continuity bundle rather than from the engine's tables.
+    def observe_outcome(self, ref, topic):
+        import continuity_observation
+        return continuity_observation.outcome(self.binary, self.root / 'state.sqlite', ref, topic)
+
+    def observe_running(self, topic):
+        import continuity_observation
+        return continuity_observation.running(self.binary, self.root / 'state.sqlite', topic)
+
+    def observe_work(self, ref):
+        import continuity_observation
+        return continuity_observation.work_outcome(self.binary, self.root / 'state.sqlite', ref)
+
+    def observe_consultations(self):
+        import continuity_observation
+        return continuity_observation.consultations(self.binary, self.root / 'state.sqlite')
+
+    def observe_consultation(self, ref):
+        return next((c['state'] for c in self.observe_consultations() if c['ref'] == ref), None)
+
+    def observe_results(self, body):
+        import continuity_observation
+        return continuity_observation.results_with_body(self.binary, self.root / 'state.sqlite', body)
+
+    def observe_originals(self):
+        import continuity_observation
+        return continuity_observation.original_refs(self.binary, self.root / 'state.sqlite')
+
+    def continuity_check(self):
+        import continuity_observation
+        delivered = getattr(self, 'delivered_updates', set())
+        # A conversation the fixture deletes itself (raw SQL) is not expected back.
+        removed = getattr(self, 'continuity_removed', set())
+        sent = [(100, t, u) for u, t, user in getattr(self, 'sent_originals', ())
+                if user == 100 and u in delivered and (100, t) not in removed]
+        web = [(c, t, i) for c, t, i in getattr(self, 'web_originals', ()) if (c, t) not in removed]
+        return continuity_observation.round_trip(self.binary, self.root / 'state.sqlite', sent,
+                                                 archive=getattr(self, 'continuity_media_archive', None), web=web)
+
+    # The test web clients (the in-process dashboard Provider, and the owner
+    # CLI through web_control) register each original the receiver accepted,
+    # with the conversation it went to, for the continuity close.
+    WEB_SUBMIT = ('input submit ', 'input submit-human ', 'input voice submit ', 'input voice submit-human ')
+
+    def web_entry(self):
+        """The web client's entry conversation, from the receiver config."""
+        import tomllib
+        try:
+            profile = tomllib.loads(pathlib.Path(self.config).read_text()).get('interaction', {})
+        except (OSError, ValueError, AttributeError):
+            return None, None
+        chat, thread = profile.get('chat_id'), profile.get('topic_id')
+        return (chat, thread) if type(chat) is int and type(thread) is int else (None, None)
+
+    def record_web_input(self, command, result):
+        """Register what a web client selected and what the receiver accepted.
+
+        A presentation read gives the client the binding of a conversation
+        (entry_binding names it); a submission carries the binding it selected.
+        The expected conversation of an accepted original is the one its
+        binding was read for, else the fixture's configured entry; with neither
+        it is recorded as unknown, which fails the close."""
+        if not isinstance(result, dict):
+            return
+        binding, entry = result.get('binding'), result.get('entry_binding')
+        if (not any(command.startswith(prefix) for prefix in self.WEB_SUBMIT) and isinstance(binding, str)
+                and isinstance(entry, list) and len(entry) > 1 and isinstance(entry[1], dict)
+                and type(entry[1].get('chat_id')) is int and type(entry[1].get('thread_id')) is int):
+            with self.lock:
+                self.__dict__.setdefault('web_bindings', {})[binding] = (entry[1]['chat_id'], entry[1]['thread_id'])
+            return
+        if not any(command.startswith(prefix) for prefix in self.WEB_SUBMIT):
+            return
+        try:
+            body = json.loads(command[command.index('{'):])
+        except ValueError:
+            return
+        if not isinstance(body, dict) or result.get('id') != body.get('id'):
+            return
+        selected = getattr(self, 'web_bindings', {}).get(body.get('binding'))
+        chat, thread = selected or self.web_entry()
+        with self.lock:
+            originals = self.__dict__.setdefault('web_originals', [])
+            if not any(i == body['id'] for _, _, i in originals):
+                originals.append((chat, thread, body['id']))
+
+    def web_control(self, *arguments, ok=True):
+        """The owner CLI as a web client: run, check, and register what it submitted."""
+        run = subprocess.run([self.binary, '--control', str(self.config), *map(str, arguments)],
+                             capture_output=True, text=True, timeout=20)
+        assert (run.returncode == 0) == ok, run.stderr
+        reply = json.loads(run.stdout)
+        if run.returncode == 0 and isinstance(reply, dict) and reply.get('ok') is True:
+            self.record_web_input(' '.join(map(str, arguments)) + ' ', reply.get('result'))
+        return reply
+
     def close(self):
+        failure = None
+        # Only after a journey that passed: never mask the journey's own failure.
+        # A journey whose receiver ran must leave its store: a lost store fails.
+        if self.continuity_round_trip and not self.errors and sys.exc_info()[0] is None:
+            try:
+                if getattr(self, 'started', False) or (self.root / 'state.sqlite').exists():
+                    assert (self.root / 'state.sqlite').exists(), ('journey store missing at close', str(self.root))
+                    self.continuity_check()
+            except BaseException as error:  # Report after the fixture is released.
+                failure = error
         self.stop()
         for server in (self.telegram, self.native):
             server.shutdown(); server.server_close()
         if self.temporary is not None:
             self.temporary.cleanup()
+        if failure is not None:
+            raise failure
 
     def admit(self, text=None, *, topic=7, user=100, callback=None, reply=None, message_fields=None):
         with self.lock:
@@ -286,6 +437,7 @@ import_desktop_history=false
                 if reply:
                     message['reply_to_message'] = next((dict(m[0]) for m in self.messages if m[0]['message_id']==reply), {'message_id': reply})
                 update = {'update_id': self.sequence, 'message': message}
+                self.sent_originals = getattr(self, 'sent_originals', []) + [(self.sequence, topic, user)]
             self.updates.append(update)
             return self.sequence
 

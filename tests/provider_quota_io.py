@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 
+import continuity_observation
 from conversation_routing_io import CanonicalRouting
 
 BEING = "dm:being:v1:" + "A" * 43
@@ -56,6 +57,30 @@ entry = {"input": packet["inputId"], "key": key, "step": step, "native": native,
          "access": packet.get("routedHostAccess"), "text": text}
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
+if step.startswith("limited_after_acceptance"):
+    # J12 (core-spec §2.1, review I2): the quota runs out after the original
+    # was accepted and work was seen. The attempt is not refused before work.
+    # The account this attempt runs under (its session scope) and the spend
+    # observed for it are known, so the receipt of this same attempt can be
+    # checked: account, session and spend are kept.
+    scope = resume["scope"] if resume else "b" * 64
+    prepared = dict(ids, type="prepare_submission", nativeSessionId=native,
+                    workspace=packet.get("workspace"), sessionScope=scope, inputAcceptance=True)
+    print(json.dumps(prepared), flush=True)
+    decision = json.loads(sys.stdin.readline())
+    assert decision["committed"], decision
+    with log.open("a") as output:
+        output.write(json.dumps(dict(entry, step="committed", scope=scope)) + "\n")
+    if decision.get("observeAcceptance"):
+        print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
+    _, _, seconds = step.partition(":")
+    print(json.dumps(dict(ids, type="outcome", outcome={
+        "phase": "subscription_limited", "sessionId": native, "workObserved": True, "terminalObserved": True,
+        "sessionUsage": {"resultId": "8f1d2c3b-0000-4000-8000-000000000012",
+                         "inputTokens": 1200, "outputTokens": 340,
+                         "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+        "limit": {"window": "five_hour", "resetsAt": int((time.time() + int(seconds or 30)) * 1000)}})), flush=True)
+    sys.exit(0)
 if step != "ok":
     reason, _, seconds = step.partition(":")
     outcome = {"phase": "not_submitted", "reason": reason}
@@ -250,6 +275,41 @@ timeout_seconds=5
         assert not codex(first) and len(waiting(7, "Claude")) == 1, "the human hears once"
         assert fallbacks() == 0, "no provider fallback is recorded"
         print("PASS Claude limited: the original waited for Claude and was answered there")
+
+        # J12 (core-spec §2.1, review I2): the quota runs out after Claude
+        # accepted the original and worked on it. Account, session and spend
+        # stay; the attempt goes to reconciliation and the same original never
+        # re-enters as a first attempt, on Claude or on any other provider.
+        accepted = "Claude exhausted after acceptance: question."
+        journey.keys.append(accepted)
+        claude_plan.write_text(json.dumps({**json.loads(claude_plan.read_text()),
+                                           accepted: [f"limited_after_acceptance:{RESET}", "ok"]}))
+        update = journey.admit(accepted, topic=7)
+        wait(lambda: [e["step"] for e in entries(claude_log, accepted)] == [f"limited_after_acceptance:{RESET}", "committed"])
+        time.sleep(RESET + 15)
+        seen = entries(claude_log, accepted)
+        try:
+            assert sum(e["step"] == "committed" for e in seen) == 1, "never re-enters as a first attempt"
+            assert all(not e["resumed"] or e["native"] == seen[0]["native"] for e in seen), "same session"
+            assert not codex(accepted), "no other provider"
+            assert fallbacks() == 0
+            outcome = continuity_observation.telegram_outcome(journey.binary, journey.root / "state.sqlite", update, 7)
+            assert outcome in ("uncertain", "settled"), outcome
+            # The receipt of this same attempt keeps its account scope, its
+            # native session and the spend observed for it.
+            committed = next(e for e in seen if e["step"] == "committed")
+            attempts = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 7)["contract"]["attempts"]
+            receipt, = [a for a in attempts if a["native_session"] == committed["native"]
+                        and a["observed_usage"] is not None and a["account_scope"] == committed["scope"]]
+            assert receipt["harness"] == "claude", receipt
+            assert receipt["observed_usage"] == {"resultId": "8f1d2c3b-0000-4000-8000-000000000012",
+                                                 "inputTokens": 1200, "outputTokens": 340,
+                                                 "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}, receipt
+            assert receipt["status"] != "completed", receipt
+        except AssertionError:
+            diagnose()
+            raise
+        print(f"PASS Claude limited after acceptance: kept on its session, reconciled ({outcome}), never a new first attempt")
 
         # Codex topic with its current window at 100%: it stays on Codex.
         limited = "Codex window full: question."

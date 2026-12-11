@@ -139,16 +139,17 @@ class MatrixHostScope(unittest.TestCase):
     def test_host_changes_keep_the_real_canonical_consumer_without_unrelated_native_suites(
         self,
     ):
-        for path in (
-            "scripts/matrix_execution.py",
-            "scripts/matrix_operator.py",
-            "tests/matrix_execution.py",
-            "tests/matrix_conversation_http_io.py",
+        # Rule 6 (docs/core-spec.md §2.1): a change to the Matrix module or to
+        # a journey also runs the journeys, whose activity part runs with them.
+        # The operator's own unit test keeps only its owning jobs.
+        for path, expected in (
+            ("scripts/matrix_execution.py", {"matrix_host", "text", "activity"}),
+            ("scripts/matrix_operator.py", {"matrix_host", "text", "activity"}),
+            ("tests/matrix_execution.py", {"matrix_host"}),
+            ("tests/matrix_conversation_http_io.py", {"matrix_host", "text", "activity"}),
         ):
             with self.subTest(path=path):
-                self.assertEqual(
-                    selected([path, "docs/interaction-matrix.md"]), {"matrix_host"}
-                )
+                self.assertEqual(selected([path, "docs/interaction-matrix.md"]), expected)
 
     def test_native_dependency_unknown_and_workflow_changes_preserve_full_qualification(
         self,
@@ -190,6 +191,16 @@ class MatrixHostScope(unittest.TestCase):
         self.assertEqual(selected(['scripts/openai_live_speech.py','tests/openai_live_speech.py']),set())
         self.assertIn('python3 -B tests/openai_live_speech.py',WORKFLOW.read_text())
         self.assertIn('text',selected(['scripts/unqualified-new-transport.py']))
+
+    def test_every_journey_runs_on_core_and_module_changes(self):
+        # Rule 6 (docs/core-spec.md §2.1): J8 and J13 live in the activity job.
+        for path in ("src/app.rs", "src/store/matrix.rs", "adapters/claude/gateway-worker.mjs",
+                     "scripts/matrix_operator.py", "tests/consultation_directions_io.py"):
+            with self.subTest(path=path):
+                self.assertTrue({"text", "activity"} <= selected([path]), selected([path]))
+        workflow = WORKFLOW.read_text()
+        self.assertIn("consultation_directions_io.py", workflow)
+        self.assertIn("claude_general_attention_io.py", workflow)
 
     def test_unrelated_native_features_and_self_check_keep_their_owning_jobs(self):
         self.assertIn("audio", selected(["src/transcribe.rs"]))

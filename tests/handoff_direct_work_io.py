@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import uuid
 
+import continuity_observation
 from conversation_routing_io import CanonicalRouting
 
 BEING = "dm:being:v1:" + "A" * 43
@@ -83,6 +84,7 @@ class CodexDirectWorkJourney(CanonicalRouting):
 
 def run(binary, *, telegram, harness="claude"):
     journey = CodexDirectWorkJourney(binary) if harness == "codex" else CanonicalRouting(binary)
+    journey.continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     try:
         journey.start()
         for topic in (1, 7, 8):
@@ -132,14 +134,13 @@ timeout_seconds=5
         original = str(uuid.uuid4())
         journey.read("input", "submit-human", json.dumps({"id": original, "binding": binding,
                      "text": "Ask Alpha to review this project."}))
-        journey.wait(lambda: journey.row("SELECT phase FROM conversation_inputs WHERE id=?",
-                                        (original,)) == [("accepted",)])
+        journey.wait(lambda: journey.observe_outcome('conversation:' + original, 1) == 'settled')
         result = journey.call("route-ack-caller", "dispatch", {
             "input_ref": original, "destinations": [{"selector": "Beta", "relation": "new", "requests": []}],
         })
         assert result["results"][0]["new_admission"], result
         journey.wait(lambda: journey.instructions(8) and journey.instructions(8)[0][1] == "accepted")
-        beta, = journey.row("SELECT codex_thread_id FROM sessions WHERE thread_id=8")[0]
+        beta = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 8)["contract"]["native"]["effective"]["session"]
         caller = next(send for selected, send in journey.clients.values() if selected == beta)
 
         def call(ident, op, args):

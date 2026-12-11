@@ -100,11 +100,11 @@ def setup(binary, enabled):
         page = j.read('presentation', 'list', '0', '0')['result']
         assert page['workflow_attention']['automatic_routed_native_return'] is enabled
         binding = page['binding']
-        j.journal = j.row('SELECT count(*) FROM incoming_updates')
+        j.journal = j.observe_originals()
         j.messages.clear(); j.telegram_methods.clear()
         original, _ = j.submit(binding, 'Alpha and Beta independently return their selected results here.')
         j.original = original['id']
-        j.wait(lambda: j.row('SELECT phase FROM conversation_inputs WHERE id=?', (j.original,)) == [('accepted',)])
+        j.wait(lambda: j.observe_outcome('conversation:' + j.original, 1) == 'settled')
         j.call('route-ordinary-dispatch', 'dispatch', {'input_ref': j.original, 'destinations': [
             {'selector': name, 'relation': 'new', 'requests': []} for name in ('Alpha', 'Beta')]})
         j.wait(lambda: all(j.instructions(t) and j.instructions(t)[0][1] == 'accepted' for t in (7, 8)))
@@ -124,7 +124,7 @@ def qualify(binary, recovery=False):
         assert not j.internal_packets
         j.answer_worker(7, 'Ordinary Alpha result.')
         j.wait(lambda: len(j.internal_packets) == 1)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         if recovery:
             j.fail_resume = True
         send = next(send for selected, send in j.clients.values() if selected == 'native-topic-8')
@@ -138,7 +138,7 @@ def qualify(binary, recovery=False):
             assert j.failed_resumes > 0 and len(j.internal_packets) == 1
             j.fail_resume = False
         j.wait(lambda: len(j.internal_packets) == 2, seconds=35 if recovery else 15)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         assert j.row("SELECT state FROM human_interactions WHERE json_extract(payload_json,'$.source.kind')='question'") == [('pending',)]
         assert not j.native_answers, 'An integrating offer answered/cancelled a native question'
         if recovery:
@@ -147,7 +147,7 @@ def qualify(binary, recovery=False):
             assert receipt['attempts'] == 2 and receipt['phase'] == 'accepted'
         j.answer_worker(8, 'Ordinary Beta result.')
         j.wait(lambda: len(j.internal_packets) == 3)
-        j.wait(lambda: j.row('SELECT busy FROM sessions WHERE thread_id=1') == [(0,)])
+        j.wait(lambda: not j.observe_running(1))
         page = j.read('presentation', 'list', '0', '0')['result']
         offers = [i for i in page['items'] if i['preview'].startswith('Ordinary integrating offer:')]
         assert len(offers) == 3, offers
@@ -157,8 +157,8 @@ def qualify(binary, recovery=False):
         # Only callback-only executions freeze an internal source-set grant.
         assert all('workflow_returns' not in i for i in offers)
         assert j.row('SELECT count(*) FROM interaction_workflows') == [(0,)]
-        assert j.row('SELECT count(*) FROM conversation_inputs') == [(1,)]
-        assert j.row('SELECT count(*) FROM incoming_updates') == j.journal and not j.messages
+        # No original was fabricated: the human's web original is the only new one.
+        assert j.observe_originals() - j.journal == {'conversation:' + j.original: 1} and not j.messages
         assert all(len(j.worker_packets['native-topic-' + str(t)]) == 1 for t in (7, 8))
         j.idle()
         print('PASS ordinary active-result / idle-question / idle-result native returns; exact controller reads and incorporation, pending question preserved, no fabricated input/workflow or progress narration; recovery=' + str(recovery))

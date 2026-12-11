@@ -276,6 +276,8 @@ mod retired_fallback;
 mod workspace_migration;
 pub(crate) use continuity_seed::ContinuitySeed;
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
+#[cfg(test)]
+pub(crate) use project_checkpoint::continuity_fixture as checkpoint_fixture;
 pub(crate) use project_checkpoint::{ProjectEvidence, ProjectShadowCommand, ProjectStartup};
 pub(crate) use workspace_migration::{WorkspaceMigration, WorkspaceRelocation};
 mod observer_freshness;
