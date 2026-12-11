@@ -664,6 +664,10 @@ pub struct Consultation {
     /// human original's audience.
     #[serde(default)]
     pub result: Vec<ResultPart>,
+    /// When it was opened; human originals of the consulting conversation
+    /// received after this are carried into the return as context.
+    #[serde(default)]
+    pub opened_at: Timestamp,
 }
 
 /// Goal status.

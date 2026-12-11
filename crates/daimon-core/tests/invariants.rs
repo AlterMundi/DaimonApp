@@ -516,6 +516,12 @@ fn human_keeps_the_brake() {
     );
     s.advance(1_500); // no outcome: the grace passes, the worker is ended
     assert!(s.ended.contains(&sid));
+    assert_eq!(
+        s.outcome_of(&id),
+        "in_flight",
+        "interrupted before the end was observed"
+    );
+    s.exit(&sid); // the host observed the end
     assert_eq!(s.outcome_of(&id), "interrupted");
     let _ = turn;
     assert!(
@@ -707,7 +713,76 @@ fn stop_is_stopped_only_on_confirmation() {
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
     s.advance(1_000);
     assert!(s.ended.contains(&s1));
+    assert_eq!(
+        stop_state(&s, "c1").as_deref(),
+        Some("stopping"),
+        "stopped before the end was observed"
+    );
+    s.exit(&s1);
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+}
+
+/// Review M2-r2 point 1: when the core ends a worker (an adapter without
+/// native interrupt, or the grace passed), the stop is confirmed only after
+/// the end of that worker is observed, once, also across a store reopen
+/// while the end is still pending.
+#[test]
+fn stop_confirmed_only_after_the_worker_end_is_observed() {
+    // No native interrupt: the proven equivalent.
+    let end_caps = daimon_core::contract::Capabilities {
+        interrupt: Some(daimon_core::contract::InterruptSupport::EndWorker),
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::memory().unwrap(), end_caps);
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(s.ended.contains(&sid), "the worker was not asked to end");
+    s.advance(5_000); // the host has not ended it yet
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    assert_eq!(stopped_notices(&s), 0);
+    assert_eq!(
+        s.ended.iter().filter(|x| **x == sid).count(),
+        1,
+        "End asked twice"
+    );
+    s.exit(&sid);
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&id), "interrupted");
+    assert_eq!(stopped_notices(&s), 1);
+
+    // Native interrupt never confirmed: the grace passes, End is pending,
+    // and the store is reopened before the end is observed.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "work");
+    s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.advance(1_500);
+    assert!(s.ended.contains(&sid));
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    assert_eq!(
+        stop_state(&s, "c1").as_deref(),
+        Some("stopping"),
+        "confirmed by reopening alone"
+    );
+    assert_eq!(stopped_notices(&s), 0);
+    s.boot(&sid); // a new worker: the previous one is observed gone
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&id), "interrupted");
+    assert_eq!(stopped_notices(&s), 1);
+    s.advance(5_000);
+    assert_eq!(stopped_notices(&s), 1);
 }
 
 /// Review M2-3: an original for whose audience no part of the result is
@@ -995,4 +1070,346 @@ fn dissociated_receipts_change_nothing() {
     let t2v = s.obs().turns.into_iter().find(|t| t.id == t2).unwrap();
     assert_eq!(t2v.state, "running");
     assert!(t2v.progress.is_empty());
+}
+
+/// Regression (J16 under parallel load, found by M4): the consulted side
+/// returns before the consulting turn finishes. That turn's interim text
+/// must not answer the consulted original; it is answered once, by the turn
+/// that takes the return (steered into the running turn, or a later one).
+#[test]
+fn return_before_the_consulting_turn_ends_answers_once() {
+    for steer in [true, false] {
+        let mut s = Sim::new();
+        let owner_caps = daimon_core::contract::Capabilities { steer, ..caps() };
+        let t = s.t();
+        s.core
+            .create_conversation(
+                t,
+                daimon_core::engine::NewConversation {
+                    id: c("c1"),
+                    owner: "t".into(),
+                    participants: vec![],
+                    workspace: "/w".into(),
+                    embodiment: daimon_core::model::Embodiment {
+                        being: "b".into(),
+                        embodiment: "e".into(),
+                    },
+                    arbiter: false,
+                },
+            )
+            .unwrap();
+        let t = s.t();
+        let owner = s
+            .core
+            .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+            .unwrap();
+        s.drain();
+        s.caps.insert(owner.clone(), owner_caps);
+        s.boot(&owner);
+        let arbiter = s.conversation_as("arb", "beta", true);
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("arb")]).unwrap();
+        let h = s.say("c1", "is it fair?");
+        let (turn, _) = s.start(&owner);
+        s.event(
+            &owner,
+            AdapterEvent::ControllerCall {
+                call: RequestId::new("k"),
+                turn: Some(turn.clone()),
+                op: ControllerOp::Consult {
+                    to: c("arb"),
+                    question: "fair?".into(),
+                    scope: ConsultScope::Arbiter,
+                    visibility: Visibility::Private,
+                },
+            },
+        );
+        // The arbiter answers while the consulting turn still runs.
+        s.serve(&arbiter, "it is fair");
+        if steer {
+            let Some(Request::Steer { input, .. }) =
+                s.take_request(&owner, |r| matches!(r, Request::Steer { .. }))
+            else {
+                panic!("the return was not offered to the running turn");
+            };
+            s.event(
+                &owner,
+                AdapterEvent::Steered {
+                    attempt: input.attempt,
+                    ack: SteerAck::Incorporated,
+                },
+            );
+            s.complete(&owner, &turn, "final answer");
+        } else {
+            s.complete(&owner, &turn, "asking the arbiter");
+            assert_eq!(
+                s.outcome_of(&h),
+                "in_flight",
+                "the interim text answered the consulted original"
+            );
+            let (rt, inputs) = s.start(&owner);
+            assert!(inputs.iter().any(|i| i.author == "conversation:arb"));
+            s.complete(&owner, &rt, "final answer");
+        }
+        assert!(s.take_prepare(&owner).is_none());
+        let o = s.original(&h);
+        assert_eq!(o.answers, 1, "steer={steer}");
+        let finals: Vec<_> = s
+            .obs()
+            .deliveries
+            .into_iter()
+            .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&h))
+            .collect();
+        assert_eq!(finals.len(), 1, "steer={steer}");
+        assert_eq!(finals[0].text, "final answer", "steer={steer}");
+    }
+}
+
+/// Review M2-r2 point 2: a steer acknowledged after its turn ended, with no
+/// part of the result authorized for its audience, keeps its obligation open
+/// and gets no answer delivery.
+#[test]
+fn late_steer_ack_without_an_authorized_part_stays_open() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let steer = s.say("c1", "for everyone");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!()
+    };
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Completed {
+            parts: vec![ResultPart {
+                text: "only for 7".into(),
+                audience: Some(daimon_core::model::Audience::Human {
+                    id: daimon_core::ids::HumanId::new("7"),
+                }),
+            }],
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+        },
+    );
+    let o = s.original(&steer);
+    assert_eq!(o.outcome, "unanswered");
+    assert_eq!(o.attempts[0].state, AttemptState::Incorporated);
+    assert!(o.receipts.incorporation.is_some());
+    assert_eq!(
+        o.obligation.unwrap().state,
+        daimon_core::model::ObligationState::Open
+    );
+    assert!(
+        !s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&steer))
+    );
+}
+
+/// Found by J16 under CI load: the core recorded the exposure and the
+/// process died before `commit` reached the adapter. The adapter's native
+/// record proves the turn was only prepared, so its originals are proven
+/// unsent: the turn is withdrawn and nothing is fenced as uncertain.
+#[test]
+fn recovered_prepared_only_turn_is_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    let (turn, inputs) = s.take_prepare(&sid).unwrap();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    let now = s.now + 10;
+    drop(s); // the commit never reached the adapter
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.event(
+        &sid,
+        AdapterEvent::Descriptor {
+            descriptor: daimon_core::contract::Descriptor {
+                contract: daimon_core::contract::CONTRACT_VERSION,
+                harness: "alpha".into(),
+                version: "v1".into(),
+                profile: "sim".into(),
+                capabilities: caps(),
+            },
+        },
+    );
+    assert!(s.take_open(&sid));
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: "n".into(),
+            identity: daimon_core::contract::IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: vec![RecoveredTurn {
+                turn: turn.clone(),
+                attempts: vec![(inputs[0].attempt.clone(), SteerAck::Declined)],
+                outcome: None,
+            }],
+        },
+    );
+    assert!(
+        !s.obs().conversations[0].session_state.starts_with("fenced"),
+        "fenced as uncertain"
+    );
+    s.serve(&sid, "once");
+    let o = s.original(&id);
+    assert_eq!(o.outcome, "settled");
+    assert_eq!(o.answers, 1);
+    assert_eq!(o.attempts[0].state, AttemptState::NotSent);
+}
+
+/// Review M2-r3 point 1: the return carries the corrections of the consulted
+/// question (same author, same place, an audience that may see the answer),
+/// never a private or unrelated message received during the wait.
+#[test]
+fn return_carries_corrections_but_no_private_message() {
+    use daimon_core::ids::HumanId;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let owner = s.conversation("c1", "alpha");
+    let other = s.conversation("c2", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.caps.insert(
+        owner.clone(),
+        daimon_core::contract::Capabilities {
+            steer: false,
+            ..caps()
+        },
+    );
+    s.exit(&owner);
+    s.boot(&owner);
+    s.say_as(
+        "c1",
+        "is it fair?",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    let (turn, _) = s.start(&owner);
+    s.event(
+        &owner,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("c2"),
+                question: "q".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    s.complete(&owner, &turn, "consulting");
+    s.say_as(
+        "c1",
+        "public correction 60/40",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    s.serve(&owner, "noted");
+    s.say_as(
+        "c1",
+        "private secret for 300",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("300"),
+        },
+    );
+    s.serve(&owner, "private noted");
+    s.say_as(
+        "c1",
+        "from another place",
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    s.serve(&owner, "other place noted");
+    s.serve(&other, "the consulted answer");
+    let (_, inputs) = s.take_prepare(&owner).unwrap();
+    let ret = inputs
+        .iter()
+        .find(|i| i.author == "conversation:c2")
+        .unwrap();
+    assert!(ret.text.contains("public correction 60/40"), "{}", ret.text);
+    assert!(
+        !ret.text.contains("private secret"),
+        "a private message entered the return: {}",
+        ret.text
+    );
+    assert!(
+        !ret.text.contains("another place"),
+        "an unrelated message entered the return: {}",
+        ret.text
+    );
+}
+
+/// Review M2-r3 point 2: a goal continuation that started natively and is
+/// recovered without a terminal outcome is uncertain, not withdrawn: an empty
+/// list of attempts is no evidence that nothing ran.
+#[test]
+fn recovered_continuation_without_outcome_is_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    s.event(
+        &sid,
+        AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: "native start".into(),
+        },
+    );
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    let t = s.obs().turns.into_iter().find(|x| x.id == turn).unwrap();
+    assert_eq!(t.state, "finished");
+    assert_eq!(
+        t.result,
+        Some(TurnResult::Uncertain),
+        "no evidence was taken as proof that nothing ran"
+    );
 }

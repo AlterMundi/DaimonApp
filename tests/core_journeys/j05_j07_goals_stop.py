@@ -114,6 +114,12 @@ def stop_without_native_interrupt():
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'interrupted')
         turn = next(t for t in obs['turns'] if e.telegram_original(obs, u1)['id'] in t['originals'])
         assert turn['result']['result'] == 'interrupted' and turn['result']['cause']['cause'] == 'worker_ended', turn['result']
+        # Review M2-r2 point 1: "Stopping" at the request, "Stopped" once,
+        # after the host observed the end of the worker.
+        e.wait('stopped visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
+        texts = [m['text'] for m in e.bot.messages(*TOPIC)]
+        assert sum(t.startswith('Stopped') for t in texts) == 1, texts
+        assert next(i for i, t in enumerate(texts) if t.startswith('Stopping')) < next(i for i, t in enumerate(texts) if t.startswith('Stopped')), texts
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')
         assert e.telegram_original(obs, u2)['answers'] == 1
     finally:

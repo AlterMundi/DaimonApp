@@ -471,11 +471,19 @@ fn f14_answer_from_the_originals() {
         Surface::Web,
         InputKind::Text,
         human(),
+        Audience::Everyone,
+    );
+    let private = s.say_as(
+        "c1",
+        "for seven",
+        Surface::Web,
+        InputKind::Text,
+        human(),
         Audience::Human {
             id: HumanId::new("7"),
         },
     );
-    // Decline the steers so both are covered by the next turn together.
+    // Decline the steers so the queued ones are covered by later turns.
     while let Some(Request::Steer { input, .. }) =
         s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
     {
@@ -488,8 +496,16 @@ fn f14_answer_from_the_originals() {
         );
     }
     s.complete(&sid, &t0, "first");
+    // One audience per turn: the two public originals together, the
+    // private one on its own.
     let (t1, inputs) = s.start(&sid);
-    assert_eq!(inputs.len(), 2);
+    assert_eq!(
+        inputs
+            .iter()
+            .map(|i| i.original.clone())
+            .collect::<Vec<_>>(),
+        vec![tg.clone(), web.clone()]
+    );
     s.outcome(
         &sid,
         &t1,
@@ -501,6 +517,32 @@ fn f14_answer_from_the_originals() {
                 },
                 ResultPart {
                     text: "for 7 only".into(),
+                    audience: Some(Audience::Human {
+                        id: HumanId::new("7"),
+                    }),
+                },
+            ],
+        },
+    );
+    let (t2, inputs) = s.start(&sid);
+    assert_eq!(
+        inputs
+            .iter()
+            .map(|i| i.original.clone())
+            .collect::<Vec<_>>(),
+        vec![private.clone()]
+    );
+    s.outcome(
+        &sid,
+        &t2,
+        TurnResult::Completed {
+            parts: vec![
+                ResultPart {
+                    text: "public part".into(),
+                    audience: None,
+                },
+                ResultPart {
+                    text: "seven's part".into(),
                     audience: Some(Audience::Human {
                         id: HumanId::new("7"),
                     }),
@@ -526,12 +568,16 @@ fn f14_answer_from_the_originals() {
             .all(|d| d.destination.surface == Surface::Web)
     );
     assert!(
-        of(&tg).iter().all(|d| d.text != "for 7 only"),
+        of(&tg)
+            .iter()
+            .chain(of(&web).iter())
+            .all(|d| d.text != "for 7 only"),
         "a private part reached everyone"
     );
-    assert!(of(&web).iter().any(|d| d.text == "for 7 only"));
-    assert_eq!(s.original(&tg).answers, 1);
-    assert_eq!(s.original(&web).answers, 1);
+    assert!(of(&private).iter().any(|d| d.text == "seven's part"));
+    for id in [&tg, &web, &private] {
+        assert_eq!(s.original(id).answers, 1);
+    }
 }
 
 /// F15 shared surface budget: projections at saturation never delay a

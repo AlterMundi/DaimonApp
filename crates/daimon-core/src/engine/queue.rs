@@ -346,17 +346,22 @@ impl Core {
         }
         // A consultation makes only the obligation it was made for wait
         // (AwaitingConsultation); every other human original progresses.
-        let first: Vec<OriginalId> = queued
+        let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();
+        let class: Vec<&&Original> = if first.is_empty() {
+            queued.iter().filter(|o| !first_class(o)).collect()
+        } else {
+            first
+        };
+        // One audience per turn: the harness answers a turn as a whole, so
+        // originals meant for different audiences never share one (a private
+        // message is never mixed into a public answer). The others wait for
+        // their own turn.
+        let Some(audience) = class.first().map(|o| o.audience.clone()) else {
+            return Vec::new();
+        };
+        class
             .iter()
-            .filter(|o| first_class(o))
-            .map(|o| o.id.clone())
-            .collect();
-        if !first.is_empty() {
-            return first;
-        }
-        queued
-            .iter()
-            .filter(|o| !first_class(o))
+            .filter(|o| o.audience == audience)
             .map(|o| o.id.clone())
             .collect()
     }
@@ -433,15 +438,6 @@ impl Core {
         if !self.link(sid).caps().steer {
             return;
         }
-        // Without part audiences, only originals of the turn's audience join it.
-        let turn_audience = (!self.link(sid).caps().part_audiences)
-            .then(|| {
-                turn.originals
-                    .first()
-                    .and_then(|o| self.state.originals.get(o))
-                    .map(|o| o.audience.clone())
-            })
-            .flatten();
         if self
             .state
             .conversations
@@ -450,6 +446,12 @@ impl Core {
         {
             return;
         }
+        // Only originals for the turn's own audience are steered into it.
+        let turn_audience = turn
+            .originals
+            .first()
+            .and_then(|o| self.state.originals.get(o))
+            .map_or(Audience::Everyone, |o| o.audience.clone());
         let candidates: Vec<Original> = self
             .state
             .originals
@@ -458,8 +460,8 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && o.audience == turn_audience
                     && !o.declined_by.contains(&turn.id)
-                    && turn_audience.as_ref().is_none_or(|a| a == &o.audience)
             })
             .cloned()
             .collect();

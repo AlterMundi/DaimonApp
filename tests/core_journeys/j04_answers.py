@@ -46,7 +46,7 @@ def each_surface_and_audience():
         u0, _ = e.bot.send(*TOPIC, 'Busy [fixture:slow=800]')
         e.wait('busy', lambda o: any(t['state'] == 'running' for t in o['turns']))
         u1, _ = e.bot.send(*TOPIC, 'From Telegram [fixture:private=200]')
-        w1 = e.web_send('topic', 'From the web, privately', 'web-1', audience='200')
+        w1 = e.web_send('topic', 'From the web, privately [fixture:private=200]', 'web-1', audience='200')
         obs = e.wait('settled', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u0, u1))
                      and (e.web_original(o, 'web-1') or {}).get('outcome') == 'settled')
         tg = e.telegram_original(obs, u1)

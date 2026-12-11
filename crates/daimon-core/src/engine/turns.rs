@@ -644,6 +644,13 @@ impl Core {
     /// each covered original's answer goes to its own surface, each audience
     /// sees only its part, a consultation request returns to its owner.
     fn answer(&mut self, turn: &Turn, parts: &[ResultPart]) {
+        let returns_covered: Vec<ConsultationId> = turn
+            .originals
+            .iter()
+            .filter_map(|o| self.state.originals.get(o))
+            .filter(|o| o.refers_to.is_some())
+            .filter_map(|o| o.consultation.clone())
+            .collect();
         let mut groups: BTreeMap<(Surface, String, Audience, bool), Vec<OriginalId>> =
             BTreeMap::new();
         let mut first_message: BTreeMap<(Surface, String, Audience, bool), Option<String>> =
@@ -666,19 +673,16 @@ impl Core {
                 }
             }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
-            // Still waiting while the consultation is open, and also when it
-            // returned (or expired) before this turn ended but its return is
-            // not part of this turn: the return's own turn answers (F14).
+            // The original waits for its consultation's return, whatever the
+            // consultation's state when this turn ends: only the turn that
+            // takes the return answers it (a return that arrived before the
+            // consulting turn finished must not let that turn's interim text
+            // answer it). A turn covering the return itself answers it.
             let awaiting = self.original(&target).is_ok_and(|t| {
                 matches!(
                     t.obligation.as_ref().map(|ob| &ob.state),
                     Some(ObligationState::AwaitingConsultation { consultation })
-                        if self.state.consultations.get(consultation).is_some_and(|c| match &c.state {
-                            ConsultationState::Open => true,
-                            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
-                                !turn.originals.contains(original)
-                            }
-                        })
+                        if !returns_covered.contains(consultation)
                 )
             });
             if !awaiting && !parts.iter().any(|p| authorized(p, &o.audience)) {
@@ -781,6 +785,12 @@ impl Core {
     /// message where the turn already answered that destination.
     fn answer_late(&mut self, turn: &TurnId, oid: &OriginalId, parts: &[ResultPart]) {
         let Ok(o) = self.original(oid) else { return };
+        // The same audience decision as a normal finish: with no part
+        // authorized for this original, its obligation stays open.
+        if !parts.iter().any(|p| authorized(p, &o.audience)) {
+            self.unanswered(&o, turn);
+            return;
+        }
         self.answered(oid, turn);
         let existing: Vec<Delivery> = self
             .state
@@ -798,7 +808,7 @@ impl Core {
         if existing.is_empty() {
             let visible: Vec<&ResultPart> = parts
                 .iter()
-                .filter(|p| p.audience.as_ref().is_none_or(|a| a == &o.audience))
+                .filter(|p| authorized(p, &o.audience))
                 .collect();
             let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
             for (i, part) in visible.into_iter().enumerate() {
@@ -933,8 +943,40 @@ impl Core {
     pub(crate) fn queue_return(
         &mut self,
         c: &crate::model::Consultation,
-        text: String,
+        mut text: String,
     ) -> OriginalId {
+        // The human may have corrected the question while it was consulted:
+        // the return carries those corrections as context, so the one answer
+        // to the consulted original integrates both (ADR 0007). A correction
+        // is a message of the same author in the same place as the question
+        // whose own audience may see everything the question's answer shows;
+        // a private or unrelated message never enters the return.
+        let question = c.original.as_ref().and_then(|h| self.original(h).ok());
+        let since: Vec<String> = question
+            .as_ref()
+            .map(|q| {
+                self.state
+                    .originals
+                    .values()
+                    .filter(|o| {
+                        o.conversation == c.from
+                            && o.id != q.id
+                            && o.author == q.author
+                            && o.return_address.surface == q.return_address.surface
+                            && o.return_address.conversation == q.return_address.conversation
+                            && (o.audience == Audience::Everyone || o.audience == q.audience)
+                            && o.receipts.reception >= c.opened_at
+                    })
+                    .map(|o| format!("«{}»", o.text))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !since.is_empty() {
+            text = format!(
+                "{text}\n\nSince the question, the human also wrote: {}",
+                since.join(" ")
+            );
+        }
         let human = c.original.as_ref().and_then(|h| self.original(h).ok());
         let return_address = human
             .as_ref()
@@ -1018,7 +1060,37 @@ impl Core {
             }
             match evidence.and_then(|e| e.outcome) {
                 Some(result) => self.finish(&t.id, result),
-                None => self.finish(&t.id, TurnResult::Uncertain),
+                // The stop or hold asked for this turn to end; the worker
+                // that ran it is gone (a new one just opened): interrupted.
+                // Every attempt proven not sent (the harness never committed
+                // the turn): withdrawn, its originals wait again.
+                // Positive evidence only: the turn had attempts and every one
+                // is proven not sent. A turn without attempts (a goal
+                // continuation) that started natively stays uncertain.
+                None if {
+                    let attempts = self.attempts_of(&t.id);
+                    !attempts.is_empty()
+                        && attempts.iter().all(|a| a.state == AttemptState::NotSent)
+                } =>
+                {
+                    let current = self.state.turns.get(&t.id).cloned().unwrap_or(t.clone());
+                    self.finish_withdrawn(&current);
+                }
+                None => match t.interrupt_requested {
+                    Some((_, InterruptReason::Human)) => self.finish(
+                        &t.id,
+                        TurnResult::Interrupted {
+                            cause: InterruptCause::WorkerEnded,
+                        },
+                    ),
+                    Some((_, InterruptReason::Hold)) => self.finish(
+                        &t.id,
+                        TurnResult::Interrupted {
+                            cause: InterruptCause::Hold,
+                        },
+                    ),
+                    _ => self.finish(&t.id, TurnResult::Uncertain),
+                },
             }
         }
         // Late acknowledgements for turns already finished.
@@ -1185,11 +1257,7 @@ impl Core {
             match t.interrupt_requested {
                 None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
                 Some((at, _)) if at.plus(self.config.interrupt_grace_ms) <= now => {
-                    self.effect(Effect::End {
-                        session: t.session.clone(),
-                        restart: true,
-                    });
-                    self.worker_gone(&t.session, false);
+                    self.end_worker(&t.session);
                 }
                 _ => {}
             }
@@ -1211,14 +1279,24 @@ impl Core {
             {
                 self.send(&t.session, Request::Interrupt { turn: t.id.clone() });
             }
-            _ => {
-                self.effect(Effect::End {
-                    session: t.session.clone(),
-                    restart: true,
-                });
-                self.worker_gone(&t.session, false);
-            }
+            _ => self.end_worker(&t.session),
         }
+    }
+
+    /// Asks the host to end a session's worker (the proven equivalent of an
+    /// interrupt, or the end of the grace). Nothing is recorded as stopped
+    /// here: the turn stays live until the host reports the observed end
+    /// of that worker (`on_adapter_exit`).
+    pub(crate) fn end_worker(&mut self, sid: &SessionId) {
+        let link = self.links.entry(sid.clone()).or_default();
+        if link.ending {
+            return;
+        }
+        link.ending = true;
+        self.effect(Effect::End {
+            session: sid.clone(),
+            restart: true,
+        });
     }
 }
 

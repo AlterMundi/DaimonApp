@@ -169,3 +169,94 @@ fn j4_audiences_kept_apart_without_part_audiences() {
     assert_eq!(s.original(&public).answers, 1);
     assert_eq!(s.original(&private).answers, 1);
 }
+
+/// J4 (review M3 r2, point 1): a continuation starts with no originals; its
+/// audience is fixed (everyone) before any acknowledgement, so originals of
+/// two audiences arriving before the first steer is acknowledged never share
+/// it, in drafts or answers.
+#[test]
+fn continuation_audience_fixed_before_first_ack() {
+    use daimon_core::contract::ContinuationDecision;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let caps = daimon_core::contract::Capabilities {
+        part_audiences: false,
+        ..common::caps()
+    };
+    let mut s = Sim::with(
+        common::config(),
+        daimon_core::Store::memory().unwrap(),
+        caps,
+    );
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    let seven = Audience::Human {
+        id: daimon_core::ids::HumanId::new("7"),
+    };
+    let private = s.say_as(
+        "c1",
+        "for 7 only",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        seven.clone(),
+    );
+    let public = s.say("c1", "for everyone");
+    let mut steered = Vec::new();
+    while let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        steered.push(input);
+    }
+    assert_eq!(steered.len(), 1, "both audiences offered to one turn");
+    assert_eq!(steered[0].original, public);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: steered[0].attempt.clone(),
+            ack: SteerAck::Incorporated,
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: "drafting".into(),
+        },
+    );
+    s.complete(&sid, &turn, "continued, with the public message");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, private);
+    s.complete(&sid, &t1, "private answer");
+    let o = s.obs();
+    for d in &o.deliveries {
+        if d.covers.contains(&private) {
+            assert_eq!(d.audience, seven, "the private original reached {:?}", d.audience);
+            assert_ne!(d.turn.as_ref(), Some(&turn), "the private original was in the continuation");
+        }
+        if d.turn.as_ref() == Some(&turn) {
+            assert_eq!(d.audience, Audience::Everyone);
+        }
+    }
+    assert_eq!(s.original(&public).answers, 1);
+    assert_eq!(s.original(&private).answers, 1);
+}

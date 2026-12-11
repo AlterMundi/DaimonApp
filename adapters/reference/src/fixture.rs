@@ -31,6 +31,7 @@
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
+//! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -89,6 +90,7 @@ struct Directives {
     steer_drop: bool,
     repeat_continuations: bool,
     finish_after: Option<u32>,
+    steer_ack_late: bool,
 }
 
 fn parse(text: &str) -> Directives {
@@ -128,6 +130,7 @@ fn parse(text: &str) -> Directives {
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
+                "steer_ack_late" => d.steer_ack_late = true,
                 _ => {}
             }
         }
@@ -170,6 +173,14 @@ struct NativeTurn {
     outcome: Option<TurnResult>,
     /// Acknowledgements never sent to the core.
     unreported: bool,
+    /// False while the turn is only prepared: nothing reached the model, so
+    /// its attempts are proven not sent.
+    #[serde(default = "committed_default")]
+    committed: bool,
+}
+
+fn committed_default() -> bool {
+    true
 }
 
 /// The native record of one native session.
@@ -205,6 +216,7 @@ struct Current {
     continuation: bool,
     lost: bool,
     hook_output: Option<String>,
+    late_acks: Vec<AttemptId>,
 }
 
 enum Timer {
@@ -411,12 +423,14 @@ impl Fixture {
                         continuation: true,
                         lost: false,
                         hook_output: None,
+                        late_acks: Vec::new(),
                     });
                     self.record.turns.push(NativeTurn {
                         turn: turn.clone(),
                         attempts: Vec::new(),
                         outcome: None,
                         unreported: false,
+                        committed: true,
                     });
                     self.persist();
                     self.timers.push((
@@ -568,6 +582,19 @@ impl Fixture {
             });
             return;
         }
+        // The native record knows the turn was only prepared: if the core
+        // goes away before commit, the recovery proves its inputs unsent.
+        self.record.turns.push(NativeTurn {
+            turn: turn.clone(),
+            attempts: inputs
+                .iter()
+                .map(|i| (i.attempt.clone(), SteerAck::Declined))
+                .collect(),
+            outcome: None,
+            unreported: false,
+            committed: false,
+        });
+        self.persist();
         self.current = Some(Current {
             turn: turn.clone(),
             inputs,
@@ -579,6 +606,7 @@ impl Fixture {
             continuation: false,
             lost: false,
             hook_output: None,
+            late_acks: Vec::new(),
         });
         if let Some(ms) = self
             .current
@@ -610,11 +638,13 @@ impl Fixture {
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
         }
+        self.record.turns.retain(|t| &t.turn != turn);
         self.record.turns.push(NativeTurn {
             turn: turn.clone(),
             attempts,
             outcome: None,
             unreported: false,
+            committed: true,
         });
         self.persist();
         if self.profile.caps.acceptance_receipt {
@@ -778,7 +808,10 @@ impl Fixture {
         if c.directives.steer_drop {
             return; // the harness loses it: no record, no acknowledgement
         }
-        let silent = c.directives.steer_silent;
+        let silent = c.directives.steer_silent || c.directives.steer_ack_late;
+        if c.directives.steer_ack_late {
+            c.late_acks.push(input.attempt.clone());
+        }
         c.steered.push(input.clone());
         self.record.history.push(Received {
             turn: turn.clone(),
@@ -871,7 +904,12 @@ impl Fixture {
             format!("Reply: {said} (I remember {earlier} earlier messages)")
         };
         for s in &c.steered {
-            let _ = write!(text, " Also incorporated: \"{}\".", strip(&s.text));
+            let _ = write!(
+                text,
+                " Also incorporated, from {}: \"{}\".",
+                s.author,
+                strip(&s.text)
+            );
         }
         if let Some(out) = &c.hook_output {
             let _ = write!(text, " [{out}]");
@@ -923,6 +961,7 @@ impl Fixture {
         let continuation = c.continuation;
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
+        let late_acks = c.late_acks.clone();
         self.current = None;
         if continuation {
             self.record.continuations += 1;
@@ -954,6 +993,12 @@ impl Fixture {
             turn: turn.clone(),
             result,
         });
+        for attempt in late_acks {
+            Self::emit(&AdapterEvent::Steered {
+                attempt,
+                ack: SteerAck::Incorporated,
+            });
+        }
         if let Some(text) = external {
             Self::emit(&AdapterEvent::ExternalOriginal {
                 label: "console".into(),

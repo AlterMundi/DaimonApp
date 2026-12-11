@@ -29,10 +29,10 @@ and the M0 inventory (PR #1529). Nothing here is wired into production
 | One core-level regression per class F1-F16 | 16 tests in `crates/daimon-core/tests/classes.rs`, one per class |
 | J1 through the test entry | 3 cases pass (kept and answered once with the complete reply visible; lost acknowledgement of the last part with a restart; lost acknowledgement while running) |
 | J2: `worker_crash`, `gateway_restart`, `quota_refusal`, `lost_outcome` (new) | 4 cases pass; J1's invariants hold after each and the topic serves again |
-| J3 | 2 cases pass (text, quoted reply, voice transcript, file and a web message reach the running turn; a lost steer acknowledgement is neither duplicated nor dropped across a restart) |
+| J3 | 3 cases pass (plus: a late steer acknowledgement with no authorized part keeps its obligation open); (text, quoted reply, voice transcript, file and a web message reach the running turn; a lost steer acknowledgement is neither duplicated nor dropped across a restart) |
 | J4 | 6 cases pass (a pending consultation does not block other originals; a private consultation with mixed audiences and a recipient with no part; consultation return after the initial turn closed, at the promised place; each surface and audience; an arbiter answers once; F14(b) late packet of web-only originals) |
 | J5, J7 | 6 cases pass (a stop with a late Prepared commits nothing; "stopped" only on confirmation; goals inside and outside a turn with authorship; the combined J5/J7 sequence in the stop-hook form; stop one conversation, others go on, the pause survives a restart; a stop without native interrupt) |
-| J16 | 2 cases pass (Telegram disabled, arbiter consultation, a correction while waiting answered on its own, one complete answer to the consulted question at the promised place; again with the arbiter's outcome lost with the Gateway process) |
+| J16 | 5 cases pass (Telegram disabled, arbiter consultation, a correction while waiting, one answer at q1 that integrates both the arbiter and the correction; again with the arbiter's outcome lost with the Gateway process; the arbiter returning before the consulting turn ends, with and without steer; eight restart runs in parallel) |
 | Sizes reported (A.5) | below |
 | R4 written | [runbook](runbooks/core-adapter-conformance.md) |
 
@@ -124,3 +124,21 @@ only its duplicate per-harness paths are dropped).
 Contract note: the reference adapter now takes `--harness NAME` from its
 launcher and declares it; a production adapter must declare the harness name
 its conversation selected (M3).
+
+## M2 review round 2 (SabioAstra) and the J16 race found by M4
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| M4 | J16's restart case answered the first question twice under parallel load | Race: the consulted side's return could be queued before the consulting turn ended (an arbiter faster than the owner, or both outcomes recovered after a restart in that order); the consulting turn then saw the consultation no longer open and its interim text answered the original, and the return's turn answered it again. The consulting turn now leaves the original waiting whatever the consultation's state; only a turn covering the return answers it | core test `return_before_the_consulting_turn_ends_answers_once` (fails without the fix); J16 "arbiter returns before the consulting turn ends (no steer)" (answered twice without the fix); J16 parallel-load case; 30 J16 runs under 8 busy CPUs with no failure |
+| 1 | Stop confirmed before the worker ended | The core no longer records the worker gone when it asks for `End`: the turn stays live and the conversation `stopping` until the host reports the observed end (`on_adapter_exit` after kill and reap) or, after a restart, a new worker opens; `End` is asked once | core test `stop_confirmed_only_after_the_worker_end_is_observed` (both paths, `End` withheld, store reopened while pending; "Stopped" once); J7 without native interrupt checks "Stopping" before a single "Stopped" |
+| 2 | A late steer acknowledgement could close an obligation with no visible answer | `answer_late` takes the same audience decision as a normal finish: no authorized part → `unanswered`, obligation open, zero Answer deliveries, incorporation recorded | core test `late_steer_ack_without_an_authorized_part_stays_open` (fails without the fix); J3 `late steer acknowledgement with no authorized part` |
+| 3 | J16 did not check that the answer at q1 integrates the correction | The return carries the human's messages received while the question was consulted, as context; J16 requires `60/40` and the arbiter's answer in the single answer at q1, also after the restart | J16 (all five cases) |
+
+## M2 review round 3 (SabioAstra)
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | A public return could carry a private message received during the wait | A return carries only corrections of the consulted question (same author, same place, an audience that may see its answer). The harness answers a turn as a whole, so a turn now covers originals of one audience only, and only originals of its audience are steered into it | core tests `return_carries_corrections_but_no_private_message` (fails without the fix) and F14; J16 sends a public correction and an unrelated private aside during the wait: the answer at q1 holds the correction and the arbiter, the aside is in neither the return nor any public delivery (failed before) |
+| 2 | A started goal continuation recovered without outcome was recorded as withdrawn | Withdrawn needs positive evidence: the turn had attempts and all are proven not sent; otherwise uncertain (or interrupted when a stop asked for it) | core test `recovered_continuation_without_outcome_is_uncertain` (fails without the fix) |
+| 3 | The host could report a worker's end without observing it | `end` reports only an observed end of that instance (reaped); a failed reap keeps the child and retries, and the core is told once, when observed; a worker not found was already reported by its exit | `tests/adapter_conformance/tests/host_end.rs`: reaping fails, the conversation stays `stopping`; once observed, one "Stopped" |
+| M3 | J16 restart timing (6f20af95 on feat/m3-adapters) | Adopted: the restart case waits for the correction (and the aside) to be answered before restarting | J16 |
