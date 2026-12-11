@@ -28,11 +28,18 @@ def first_delivery(restart, owner_slow=None, profile='journey'):
         e.web_send('app', f'Is this split fair? [fixture:arbiter=arbiter,consulted_slow={slow}{owner}]', 'q1')
         e.wait('consultation opened', lambda o: o['consultations'])
         e.web_send('app', 'Correction: the split is 60/40', 'q2')
+        # An unrelated private message during the same wait (review M2-r3).
+        e.web_send('app', 'Private aside: my salary is 7k', 'p1', audience='300')
         if restart:
+            # The correction and the aside are answered on their own (ADR
+            # 0007); the restart hits the arbiter's turn, not a message still
+            # in flight (which could rightly end uncertain, C4). Reconciles
+            # 6f20af95 on feat/m3-adapters.
+            e.wait('correction and aside answered', lambda o: all((e.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q2', 'p1')), timeout=25)
             e.wait('arbiter working', lambda o: any(t['conversation'] == 'arbiter' and t['state'] in ('running', 'finished') for t in o['turns']))
             e.kill()
             e.start()
-        obs = e.wait('answered', lambda o: all((e.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2')), timeout=25)
+        obs = e.wait('answered', lambda o: all((e.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2', 'p1')), timeout=25)
         q1, q2 = e.web_original(obs, 'q1'), e.web_original(obs, 'q2')
         assert q1['answers'] == 1, f'q1 answered {q1["answers"]} times'
         assert q2['answers'] == 1, f'q2 answered {q2["answers"]} times'
@@ -44,6 +51,13 @@ def first_delivery(restart, owner_slow=None, profile='journey'):
         assert 'conversation:arbiter' in final['text'], f'the arbiter answer is missing: {final["text"]}'
         assert '60/40' in final['text'], f'the answer at q1 ignores the correction: {final["text"]}'
         assert any(m['kind'] == 'answer' and q2['id'] in m['covers'] for m in e.web_messages('app')), 'the correction got no answer'
+        # The private aside stays out of the public return and the answer at q1.
+        p1 = e.web_original(obs, 'p1')
+        assert p1['answers'] == 1
+        assert 'salary' not in final['text'], f'a private message reached the public answer: {final["text"]}'
+        returns = [o for o in obs['originals'] if o['author'] == {'kind': 'conversation', 'id': 'arbiter'}]
+        assert returns and not any('salary' in o['text'] for o in returns), 'a private message entered the return'
+        assert not any('salary' in d['text'] and d['audience'] == {'kind': 'everyone'} for d in obs['deliveries']), 'a private message was shown to everyone'
         arbiter_turns = [t for t in obs['turns'] if t['conversation'] == 'arbiter']
         assert len(arbiter_turns) == 1, f'arbiter answered {len(arbiter_turns)} times'
         assert e.received(q1['id']) == 1 and e.received(q2['id']) == 1
