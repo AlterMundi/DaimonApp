@@ -171,6 +171,8 @@ def qualify(binary):
         with sqlite3.connect(j.root/'state.sqlite') as db:
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('DELETE FROM sessions WHERE thread_id=7')
+        # The fixture removes this conversation itself: not expected back.
+        j.continuity_removed = {(100, 7)}
         archived=client.get('/api/interaction/requests/'+approval['id']+'/receipt',params={'revision':approval['revision']},headers=headers)
         assert archived.status_code==200 and archived.json()['recorded']
         assert decide(approval,{'kind':'approval','choice':'a'}).json()['new_decision'] is False

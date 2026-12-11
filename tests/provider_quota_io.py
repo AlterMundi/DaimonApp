@@ -60,18 +60,25 @@ with log.open("a") as output:
 if step.startswith("limited_after_acceptance"):
     # J12 (core-spec §2.1, review I2): the quota runs out after the original
     # was accepted and work was seen. The attempt is not refused before work.
+    # The account this attempt runs under (its session scope) and the spend
+    # observed for it are known, so the receipt of this same attempt can be
+    # checked: account, session and spend are kept.
+    scope = resume["scope"] if resume else "b" * 64
     prepared = dict(ids, type="prepare_submission", nativeSessionId=native,
-                    workspace=packet.get("workspace"), sessionScope="a" * 64, inputAcceptance=True)
+                    workspace=packet.get("workspace"), sessionScope=scope, inputAcceptance=True)
     print(json.dumps(prepared), flush=True)
     decision = json.loads(sys.stdin.readline())
     assert decision["committed"], decision
     with log.open("a") as output:
-        output.write(json.dumps(dict(entry, step="committed")) + "\n")
+        output.write(json.dumps(dict(entry, step="committed", scope=scope)) + "\n")
     if decision.get("observeAcceptance"):
         print(json.dumps(dict(ids, type="input_accepted", nativeSessionId=native)), flush=True)
     _, _, seconds = step.partition(":")
     print(json.dumps(dict(ids, type="outcome", outcome={
         "phase": "subscription_limited", "sessionId": native, "workObserved": True, "terminalObserved": True,
+        "sessionUsage": {"resultId": "8f1d2c3b-0000-4000-8000-000000000012",
+                         "inputTokens": 1200, "outputTokens": 340,
+                         "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
         "limit": {"window": "five_hour", "resetsAt": int((time.time() + int(seconds or 30)) * 1000)}})), flush=True)
     sys.exit(0)
 if step != "ok":
@@ -288,6 +295,17 @@ timeout_seconds=5
             assert fallbacks() == 0
             outcome = continuity_observation.telegram_outcome(journey.binary, journey.root / "state.sqlite", update, 7)
             assert outcome in ("uncertain", "settled"), outcome
+            # The receipt of this same attempt keeps its account scope, its
+            # native session and the spend observed for it.
+            committed = next(e for e in seen if e["step"] == "committed")
+            attempts = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 7)["contract"]["attempts"]
+            receipt, = [a for a in attempts if a["native_session"] == committed["native"]
+                        and a["observed_usage"] is not None and a["account_scope"] == committed["scope"]]
+            assert receipt["harness"] == "claude", receipt
+            assert receipt["observed_usage"] == {"resultId": "8f1d2c3b-0000-4000-8000-000000000012",
+                                                 "inputTokens": 1200, "outputTokens": 340,
+                                                 "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}, receipt
+            assert receipt["status"] != "completed", receipt
         except AssertionError:
             diagnose()
             raise

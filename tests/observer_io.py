@@ -199,6 +199,8 @@ def legacy_observer_session_links(binary):
             db.execute('PRAGMA foreign_keys=ON')
             assert db.execute('PRAGMA foreign_key_check').fetchall() == []
             db.execute('DELETE FROM sessions WHERE id=?',(session,))
+            # The fixture removes this conversation itself: not expected back.
+            j.continuity_removed = {(100, 7)}
             assert db.execute('SELECT source_doc FROM interaction_observer_attempts').fetchone()[0] == original
             assert db.execute('SELECT doc FROM interaction_observer_cards').fetchone()[0] == card
         print('PASS legacy observer schema migrates on actual startup; session removal preserves original evidence and summaries')

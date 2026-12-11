@@ -299,6 +299,25 @@ fn mismatches(db: &Path, root: &Path, o: &Originals) -> Vec<String> {
     out
 }
 
+/// Recompute a bundle's engine-neutral view and digest from its own tables.
+fn rederive(bundle: &mut Value) {
+    let c = Conversation {
+        session: bundle["conversation"]["session"].as_i64().unwrap(),
+        chat: bundle["conversation"]["chat"].as_i64().unwrap(),
+        thread: bundle["conversation"]["thread"].as_i64().unwrap(),
+        human: bundle["conversation"]["human"].as_i64().unwrap(),
+    };
+    let tables = bundle["tables"].as_object().unwrap().clone();
+    let files: BTreeMap<String, Value> = bundle["files"]
+        .as_object()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect();
+    bundle["contract"] = contract_view(&c, &tables, &files, &Value::Null);
+    bundle["sha256"] = json!(bundle_digest(bundle));
+}
+
 fn export_one(db: &Path, topic: SessionKey) -> Value {
     let mut bundles = export(
         db,
@@ -362,8 +381,9 @@ fn an_exporter_omission_is_caught_by_the_originals() {
     ] {
         let mut partial = complete.clone();
         partial["tables"].as_object_mut().unwrap().remove(omit);
-        // An exporter that omits a table also writes a consistent digest.
-        partial["sha256"] = json!(bundle_digest(&partial));
+        // An exporter that omits a table derives its view from what it kept
+        // and writes a consistent digest.
+        rederive(&mut partial);
         let scratch = root.path().join(format!("scratch-{omit}"));
         let restored = restore(&partial, &scratch).unwrap();
         // The bundle agrees with its own restore: only the originals catch it.
@@ -469,4 +489,402 @@ fn a_tampered_bundle_is_refused() {
     bundle["tables"]["gateway_goals"]["rows"][0][4] = json!("A different objective");
     assert!(restore(&bundle, &root.path().join("scratch")).is_err());
     assert_eq!(verify(&bundle, &db, &db, false).unwrap()["ok"], false);
+}
+
+// ---- Review of M0/M1 (2026-12-11): false greens that must fail ----
+
+fn turn(store: &Store, key: SessionKey) -> i64 {
+    let session = store.get_session(key).unwrap().unwrap();
+    store
+        .record_turn_started(
+            session.id,
+            &crate::models::TurnRequest {
+                session_key: key,
+                from_user_id: HUMAN,
+                prompt: "fixture".into(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            },
+        )
+        .unwrap()
+}
+
+fn bot_keys(bundle: &Value) -> BTreeSet<String> {
+    rows_of(bundle["tables"].as_object().unwrap(), "bot_state")
+        .into_iter()
+        .map(|r| r["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// bot_state is selected by each family's writer identifier: turn ids, the
+/// exact chat and topic, the human and session. Two chats with the same topic
+/// number and a general topic 0 each get exactly their own state.
+#[test]
+fn bot_state_is_selected_by_the_writer_identifier() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let mine = SessionKey::new(100, Some(7));
+    let other_chat = SessionKey::new(200, Some(7));
+    let general = SessionKey::new(100, None);
+    for key in [general, other_chat, mine] {
+        store
+            .ensure_session(key, HUMAN, &defaults(root.path()))
+            .unwrap();
+    }
+    // Turn ids that are not the topic number, in every conversation.
+    for _ in 0..9 {
+        turn(&store, general);
+    }
+    let (t_mine, t_other, t_general) = (
+        turn(&store, mine),
+        turn(&store, other_chat),
+        turn(&store, general),
+    );
+    assert!(![t_mine, t_other, t_general].contains(&7));
+    let session = |key| store.get_session(key).unwrap().unwrap().id;
+    let side = Connection::open(&db).unwrap();
+    let put = |key: String| {
+        side.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,'\"x\"')",
+            [key],
+        )
+        .unwrap();
+    };
+    for (key, t) in [(mine, t_mine), (other_chat, t_other), (general, t_general)] {
+        put(format!("goal_turn:{t}"));
+        put(format!("collector_attachment:{t}"));
+        put(format!("goal_intent:{}:{}", key.chat_id, key.thread_id));
+        put(format!("heartbeat_control:{HUMAN}:{}", session(key)));
+    }
+    // Turn 7 belongs to the general: a topic numbered 7 must not take it.
+    put("goal_turn:7".into());
+    put("goal_turn:99999".into());
+    put("stop_admission_epoch:100".into());
+    drop(side);
+    let expected = |key: SessionKey, t: i64| -> BTreeSet<String> {
+        [
+            format!("goal_turn:{t}"),
+            format!("collector_attachment:{t}"),
+            format!("goal_intent:{}:{}", key.chat_id, key.thread_id),
+            format!("heartbeat_control:{HUMAN}:{}", session(key)),
+        ]
+        .into_iter()
+        .chain(
+            // Keys the engine itself wrote for these turns (execution roots).
+            [format!("execution_root:{t}")],
+        )
+        .collect()
+    };
+    for (key, t) in [(mine, t_mine), (other_chat, t_other), (general, t_general)] {
+        let bundle = export_one(&db, key);
+        let keys = bot_keys(&bundle);
+        let mut own = expected(key, t);
+        if key == general {
+            own.insert("goal_turn:7".into());
+        }
+        assert!(
+            own.is_subset(&keys),
+            "{key:?}: missing {:?}",
+            own.difference(&keys).collect::<Vec<_>>()
+        );
+        for k in &keys {
+            let family = bot_state_family(k);
+            if matches!(family, "execution_root") {
+                // The general's earlier turns are its own too.
+                continue;
+            }
+            assert!(own.contains(k), "{key:?}: foreign key {k}");
+        }
+    }
+    // An unclassified family stops the export.
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_state(key,value) VALUES('brand_new_family:1','1')",
+            [],
+        )
+        .unwrap();
+    let error = export(
+        &db,
+        &db,
+        Some(Selector::Topic {
+            chat: 100,
+            thread: 7,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Unclassified bot_state families"),
+        "{error:#}"
+    );
+}
+
+/// A voice capture whose clip is missing and that has no attributed
+/// transcript is a contractual loss; a failed read makes verify inconclusive;
+/// a clip retired after its attributed transcript is an absence.
+#[test]
+fn a_missing_untranscribed_voice_clip_fails_and_a_failed_read_is_inconclusive() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let binding = store
+        .interaction_presentation_list(HUMAN, topic, 0, 0)
+        .unwrap()["binding"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = Uuid::now_v7().to_string();
+    let clip = ConversationVoice {
+        transcription_profile: None,
+        avatar_interrupt: None,
+        preserve_original: None,
+        audio_sha256: sha(CLIP),
+        mime: "audio/wav".into(),
+        capture_stop: None,
+        transcription: None,
+    };
+    store
+        .conversation_voice_capture(HUMAN, topic, &binding, &id, clip, true)
+        .unwrap();
+    let path = sidecar(&db, "voice").join(&id);
+    private_write(&path, CLIP);
+    let clean = export_one(&db, topic);
+    assert_eq!(clean["losses"], json!([]));
+    assert_eq!(verify(&clean, &db, &db, true).unwrap()["ok"], true);
+    // The read fails (permission): inconclusive, never an absence or a pass.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_err() {
+        let unread = export_one(&db, topic);
+        assert_eq!(
+            unread["inconclusive"].as_array().unwrap().len(),
+            1,
+            "{:#}",
+            unread["inconclusive"]
+        );
+        let report = verify(&clean, &db, &db, true).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["inconclusive"], true);
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // The clip of a capture that is still untranscribed disappears.
+    std::fs::remove_file(&path).unwrap();
+    let lost = export_one(&db, topic);
+    assert_eq!(
+        lost["losses"][0]["item"], "voice_clip",
+        "{:#}",
+        lost["losses"]
+    );
+    assert_eq!(verify(&lost, &db, &db, true).unwrap()["ok"], false);
+    assert_eq!(verify(&clean, &db, &db, true).unwrap()["ok"], false);
+}
+
+/// The B5 fixture's committed transcript lets its clip be retired: absent,
+/// not lost. Marked for preservation, the same missing clip is a loss.
+#[test]
+fn a_clip_retired_after_its_attributed_transcript_is_absent_unless_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let o = originals(root.path(), &db, 7);
+    std::fs::remove_file(sidecar(&db, "voice").join(&o.voice)).unwrap();
+    let bundle = export_one(&db, o.topic);
+    assert_eq!(bundle["losses"], json!([]), "{:#}", bundle["losses"]);
+    assert!(
+        bundle["absent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["item"] == "voice_clip")
+    );
+    let side = Connection::open(&db).unwrap();
+    side.execute("UPDATE conversation_inputs SET doc=json_set(doc,'$.voice.preserve_original',json('true')) WHERE id=?1", [&o.voice]).unwrap();
+    // Preserved: without the media archive the verdict stays open.
+    let bundle = export_one(&db, o.topic);
+    assert_eq!(
+        bundle["inconclusive"][0]["item"], "voice_clip",
+        "{:#}",
+        bundle["inconclusive"]
+    );
+    let archive = root.path().join("archive");
+    let selector = Some(Selector::Topic {
+        chat: o.topic.chat_id,
+        thread: o.topic.thread_id,
+    });
+    let with = |dir: &Path| {
+        let mut out = Vec::new();
+        export_each(&db, &db, selector, &Value::Null, Some(dir), |b| {
+            out.push(b);
+            Ok(())
+        })
+        .unwrap();
+        out.remove(0)
+    };
+    std::fs::create_dir(&archive).unwrap();
+    // Not in the archive either: a contractual loss.
+    assert_eq!(with(&archive)["losses"][0]["item"], "voice_clip");
+    // Kept by the archive under its digest: absent, not lost.
+    std::fs::write(archive.join(sha(CLIP)), CLIP).unwrap();
+    let archived = with(&archive);
+    assert_eq!(archived["losses"], json!([]));
+    assert!(
+        archived["absent"]
+            .to_string()
+            .contains("archived by media retention")
+    );
+}
+
+/// Goals that live in the harness: with no Gateway goal, a paused native goal
+/// and a pending continuity seed. Without the adapter's read the native goal is
+/// unknown, never "no goal"; with the read it is observed paused with its
+/// spend; the seed is carried and still pending after restore.
+#[test]
+fn a_native_goal_is_unknown_without_the_adapter_read_and_the_seed_is_carried() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    let session = store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let seed = "Continue the chapter review where the previous session stopped.";
+    let migration = Uuid::new_v4().to_string();
+    store
+        .stage_continuity_seed(
+            topic,
+            HUMAN,
+            session.id,
+            &migration,
+            &sha(seed.as_bytes()),
+            seed,
+        )
+        .unwrap();
+    let unread = export_one(&db, topic);
+    let goals = unread["contract"]["goals"].as_array().unwrap();
+    assert_eq!(goals.len(), 1, "{goals:#?}");
+    assert_eq!(goals[0]["kind"], "native");
+    assert_eq!(goals[0]["state"], "unknown");
+    assert_eq!(goals[0]["native_session"], NATIVE);
+    assert_eq!(
+        unread["contract"]["native"]["continuity_seeds"]["pending"],
+        1
+    );
+    let report = verify(&unread, &db, &db, true).unwrap();
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["unknown"].as_array().unwrap().len(), 1);
+    // The adapter's goal read, as Codex returns it for that thread.
+    let read = json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": "paused",
+        "tokenBudget": 200, "tokensUsed": 81, "timeUsedSeconds": 7}}});
+    let mut bundles = Vec::new();
+    export_each(
+        &db,
+        &db,
+        Some(Selector::Topic {
+            chat: topic.chat_id,
+            thread: topic.thread_id,
+        }),
+        &read,
+        None,
+        |b| {
+            bundles.push(b);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let observed = &bundles[0]["contract"]["goals"][0];
+    assert_eq!(observed["state"], "observed");
+    assert_eq!(observed["paused"], true);
+    assert_eq!(observed["tokens_used"], 81);
+    assert_eq!(
+        observed["objective_sha256"],
+        json!(sha(OBJECTIVE.as_bytes()))
+    );
+    let restored = restore(&bundles[0], &root.path().join("scratch")).unwrap();
+    assert_eq!(
+        verify(&bundles[0], &restored, &restored, true).unwrap()["ok"],
+        true
+    );
+    let back = Store::open(&restored, &[], &defaults(root.path())).unwrap();
+    let pending = back.pending_continuity_seed(topic, session.id).unwrap();
+    assert!(pending.is_some(), "the pending seed survives the restore");
+}
+
+/// Same workspace folder, different revision: verify fails.
+#[test]
+fn a_changed_workspace_revision_fails_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let o = originals(root.path(), &db, 7);
+    let bundle = export_one(&db, o.topic);
+    assert_eq!(verify(&bundle, &db, &db, true).unwrap()["ok"], true);
+    let story = o.workspace.join("story");
+    std::fs::write(story.join("story.txt"), "A rewritten chapter").unwrap();
+    checkpoint_fixture::git(
+        &story,
+        &["-c", "commit.gpgsign=false", "commit", "-qam", "Rewrite"],
+    );
+    let report = verify(&bundle, &db, &db, true).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["failures"]
+            .to_string()
+            .contains("workspace revision differs"),
+        "{report:#}"
+    );
+}
+
+/// A button press is authored by the human who pressed it.
+#[test]
+fn a_callback_is_attributed_to_the_human_who_pressed_it() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    drop(store);
+    let payload = json!({"update_id": 41, "callback_query": {"id": "cb", "data": "yes",
+        "from": {"id": HUMAN, "is_bot": false, "first_name": "Human"},
+        "message": {"message_id": 9, "message_thread_id": 7, "chat": {"id": HUMAN, "type": "private"},
+            "from": {"id": 999, "is_bot": true, "first_name": "Bot"}, "text": "Proceed?"}}});
+    Connection::open(&db).unwrap().execute(
+        "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at) VALUES(41,?1,'handled','fixture','2026-12-11')",
+        [payload.to_string()],
+    ).unwrap();
+    let bundle = export_one(&db, topic);
+    let original = originals_of(&bundle, "telegram:41");
+    assert_eq!(original["author"], HUMAN);
+    assert_eq!(original["kind"], "callback");
+    let restored = restore(&bundle, &root.path().join("scratch")).unwrap();
+    let again = export(
+        &restored,
+        &restored,
+        Some(Selector::Topic {
+            chat: HUMAN,
+            thread: 7,
+        }),
+    )
+    .unwrap();
+    assert_eq!(originals_of(&again[0], "telegram:41")["author"], HUMAN);
+}
+
+fn originals_of(bundle: &Value, reference: &str) -> Value {
+    bundle["contract"]["originals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["ref"] == reference)
+        .cloned()
+        .unwrap()
 }
