@@ -13,6 +13,7 @@ test's originals, not from the exporter's output).
 """
 import collections
 import gzip
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -72,6 +73,45 @@ def outcome(binary, store, ref, topic, chat=100):
     return found and found['outcome']
 
 
+def bundles(binary, store):
+    """Every conversation's bundle, read-only from the live journey store."""
+    with tempfile.TemporaryDirectory(prefix='continuity-observe-') as tmp:
+        out = pathlib.Path(tmp) / 'bundles'
+        _run(binary, 'export', '--store', store, '--all', '--out', out, '--floor-gb', '0')
+        return [_bundle(path) for path in sorted(out.glob('*.json.gz'))]
+
+
+def work_outcome(binary, store, ref):
+    """The engine-neutral outcome of work handed to a conversation (a routed
+    original, a session request or a return), by its reference."""
+    for bundle in bundles(binary, store):
+        for item in bundle['contract'].get('work', []):
+            if item['ref'] == ref:
+                return item['outcome']
+    return None
+
+
+def consultations(binary, store):
+    """Every consultation (session request), once, with its state: pending,
+    returned or withdrawn."""
+    seen = {}
+    for bundle in bundles(binary, store):
+        for item in bundle['contract'].get('session_requests', []):
+            seen[item['ref']] = item
+    return list(seen.values())
+
+
+def results_with_body(binary, store, body):
+    """How many worker results carry exactly this text."""
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    found = set()
+    for bundle in bundles(binary, store):
+        for item in bundle['contract'].get('results', []):
+            if item['body_sha256'] == digest:
+                found.add(item['ref'])
+    return len(found)
+
+
 def original_refs(binary, store):
     """Every original of every conversation, counted: nothing fabricated or lost."""
     with tempfile.TemporaryDirectory(prefix='continuity-observe-') as tmp:
@@ -83,30 +123,57 @@ def original_refs(binary, store):
         return refs
 
 
-def round_trip(binary, store, sent=()):
+def check_expected(restored, sent, expected):
+    """Compare what the restored stores hold with what the test admitted.
+
+    `restored` maps (chat, thread) to the Counter of original refs read back
+    from that conversation's restored store; `sent` lists the test's own
+    Telegram originals as (chat, thread, update_id); `expected` lists the
+    conversations the test created. A missing conversation fails, and so does
+    an original found anywhere but exactly once in its own conversation."""
+    for conversation in expected:
+        assert conversation in restored, ('expected conversation missing after restore', conversation, sorted(restored))
+    for chat, thread, update in sent:
+        ref = f'telegram:{update}'
+        assert (chat, thread) in restored, ('conversation of a sent original missing', chat, thread, update)
+        here = restored[(chat, thread)][ref]
+        elsewhere = sum(c[ref] for key, c in restored.items() if key != (chat, thread))
+        assert here == 1 and elsewhere == 0, ('original lost, duplicated or in another conversation',
+                                              chat, thread, update, here, elsewhere)
+
+
+def round_trip(binary, store, sent=(), expected=None, archive=None):
     """Export, verify, restore and compare every conversation of a journey store.
 
-    `sent` is the test's own record of the Telegram originals it sent to a
-    conversation, as (update_id, topic) pairs. Returns {topic: bundle}."""
+    `sent` is the test's own record of the Telegram originals it sent, as
+    (chat, thread, update_id); `expected` the conversations it created
+    (default: those of `sent`). The comparison reads the restored stores, not
+    the exported bundles. Returns {(chat, thread): restored bundle}."""
     store = pathlib.Path(store)
-    if not store.exists():
-        return {}
+    assert store.exists(), ('journey store missing', str(store))
+    expected = set(expected if expected is not None else ((c, t) for c, t, _ in sent))
     with tempfile.TemporaryDirectory(prefix='continuity-round-trip-') as tmp:
         tmp = pathlib.Path(tmp)
         snapshot = tmp / 'snapshot.sqlite'
         _run(binary, 'snapshot', '--store', store, '--out', snapshot, '--floor-gb', '0')
-        exported = _run(binary, 'export', '--store', snapshot, '--all', '--out', tmp / 'bundles', '--floor-gb', '0')
-        assert exported['conversations_with_losses'] == 0, exported
+        media = ['--media-archive', archive] if archive else []
+        exported = _run(binary, 'export', '--store', snapshot, '--all', '--out', tmp / 'bundles', '--floor-gb', '0', *media)
+        assert exported['ok'] is True, exported
+        restored = {}
         bundles = {}
         for path in sorted((tmp / 'bundles').glob('*.json.gz')):
-            report = _run(binary, 'verify', path, '--store', snapshot, '--exact')
+            report = _run(binary, 'verify', path, '--store', snapshot, '--exact', *media)
             assert report['ok'] is True, report
-            restored = _run(binary, 'restore', path, '--into', tmp / 'restored' / path.name.split('.')[0], '--floor-gb', '0')
-            assert restored['ok'] is True, restored
+            into = tmp / 'restored' / path.name.split('.')[0]
+            again = _run(binary, 'restore', path, '--into', into, '--floor-gb', '0', *media)
+            assert again['ok'] is True, again
             bundle = _bundle(path)
-            bundles[bundle['conversation']['thread']] = bundle
-    seen = collections.Counter(o['ref'] for b in bundles.values() for o in b['contract']['originals'])
-    for update, topic in sent:
-        if topic in bundles:
-            assert seen[f'telegram:{update}'] == 1, ('original lost or duplicated', update, topic, seen[f'telegram:{update}'])
+            key = (bundle['conversation']['chat'], bundle['conversation']['thread'])
+            readback = tmp / 'readback' / path.name
+            readback.parent.mkdir(exist_ok=True)
+            _run(binary, 'export', '--store', into / 'state.sqlite', '--topic', f'{key[0]}:{key[1]}',
+                 '--out', readback, '--floor-gb', '0', *media)
+            restored[key] = collections.Counter(o['ref'] for o in _bundle(readback)['contract']['originals'])
+            bundles[key] = bundle
+    check_expected(restored, sent, expected)
     return bundles

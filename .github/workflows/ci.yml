@@ -94,6 +94,9 @@ jobs:
           path: .matrix-sdk
       - run: python -m pip install cryptography==50.0.0 jsonschema==4.26.0 wasmtime==45.0.0 idna==3.20
       - run: python -B tests/ci_matrix_host_scope.py
+      # The journeys' common continuity close fails on a missing conversation
+      # or a misplaced original (core-spec §2.1, M1 review).
+      - run: cd tests && python -B continuity_observation_test.py -v
       # Python operator boundaries do not depend on a Rust/audio build.
       - run: python -B tests/native_package_handoff_unit.py -v
       - run: python -B tests/matrix_execution.py -v
