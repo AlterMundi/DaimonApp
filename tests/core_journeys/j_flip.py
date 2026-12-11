@@ -183,8 +183,9 @@ def flip_old_new_old():
             o = a.telegram_original(obs, u)
             assert o['answers'] == 1, f'update {u} answered {o["answers"]} times'
             assert a.received(o['id']) <= 1, f'update {u} executed {a.received(o["id"])} times'
-            shown = [m for m in bot.messages(*TOPIC) if m.get('x_kind') == 'answer' and o['id'] in m.get('x_covers', [])]
-            assert len({m['x_delivery'] for m in shown}) >= 1, f'update {u}: no answer shown'
+            # The answer is published after the result is recorded: wait for it.
+            a.wait(f'update {u}: answer shown', lambda _, oid=o['id']: any(
+                m.get('x_kind') == 'answer' and oid in m.get('x_covers', []) for m in bot.messages(*TOPIC)))
         rets = [x for x in obs['originals'] if (x.get('dedup') or '').startswith('ret:')]
         assert sorted(x['dedup'] for x in rets) == ['ret:1', 'ret:2', 'ret:3'], rets
         assert all(a.received(x['id']) <= 1 for x in rets)
