@@ -366,17 +366,24 @@ fn web(
             let incoming = web_incoming(id, &body);
             if let Some(f) = flag {
                 let dedup = incoming.dedup.clone().unwrap_or_else(|| f.unique("web"));
-                if !f.admit(
+                match f.try_admit(
                     id,
                     flag::EntryPoint::Web,
                     flag::IngressKind::Human,
                     &dedup,
                     &body,
                 ) {
-                    return ok(&json!({ "original": null, "journaled": true }));
+                    Ok(true) => {}
+                    Ok(false) => return ok(&json!({ "original": null, "journaled": true })),
+                    // Nothing was recorded: the client must send it again.
+                    Err(e) => return (503, json!({ "error": e }).to_string()),
                 }
             }
-            match receive(handle, incoming) {
+            let received = receive(handle, incoming);
+            if let Some(f) = flag {
+                f.confirm(id);
+            }
+            match received {
                 Ok(original) => ok(&json!({ "original": original })),
                 Err(e) => bad(e),
             }
@@ -387,17 +394,23 @@ fn web(
             // other engine): the session-request entry point.
             let dedup = body["dedup"].as_str().unwrap_or_default().to_string();
             if let Some(f) = flag {
-                if !f.admit(
+                match f.try_admit(
                     id,
                     flag::EntryPoint::SessionRequest,
                     flag::IngressKind::Return,
                     &dedup,
                     &body,
                 ) {
-                    return ok(&json!({ "original": null, "journaled": true }));
+                    Ok(true) => {}
+                    Ok(false) => return ok(&json!({ "original": null, "journaled": true })),
+                    Err(e) => return (503, json!({ "error": e }).to_string()),
                 }
             }
-            match flag::apply_return(handle, id, &body) {
+            let applied = flag::apply_return(handle, id, &body);
+            if let Some(f) = flag {
+                f.confirm(id);
+            }
+            match applied {
                 Ok(original) => ok(&json!({ "original": original })),
                 Err(e) => bad(e),
             }
@@ -437,12 +450,17 @@ fn web(
                     return ok(&json!({ "ok": true, "journaled": true }));
                 }
             }
+            let conv = (*id).to_string();
             let id = ConversationId::new(*id);
             let op = body["op"].as_str().unwrap_or_default().to_string();
+            let stop = op == "stop";
             let objective = body["objective"].as_str().unwrap_or_default().to_string();
             let r = call(handle, move |core, now| {
                 control(core, now, &id, &op, objective)
             });
+            if let Some(f) = flag.filter(|_| !stop) {
+                f.confirm(&conv);
+            }
             match r {
                 Some(Ok(())) => ok(&json!({ "ok": true })),
                 Some(Err(e)) => bad(e),
@@ -500,6 +518,17 @@ fn web(
 
 /// The original a web client's message makes.
 fn web_incoming(id: &str, body: &Value) -> Incoming {
+    // The old engine journals its request under "submit" with the canonical
+    // fields beside it; either form gives the same original.
+    let submit: Value = body["submit"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let body = if body["text"].is_null() && !submit.is_null() {
+        &json!({ "text": submit["text"], "client_id": body["client_id"].as_str().or(submit["id"].as_str()), "audience": body["audience"] })
+    } else {
+        body
+    };
     let text = body["text"].as_str().unwrap_or_default().to_string();
     let client = body["client_id"].as_str().map(str::to_string);
     let kind = match body["kind"].as_str() {
@@ -726,6 +755,9 @@ fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>
             };
             if direct {
                 apply_telegram(handle, &conv, item);
+                if let Some(f) = flag {
+                    f.confirm(&conv);
+                }
             }
         }
     }

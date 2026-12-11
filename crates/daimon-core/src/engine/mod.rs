@@ -156,6 +156,8 @@ pub(crate) struct Link {
     pub open_sent: bool,
     pub opened: bool,
     pub probe: Option<ProbeResult>,
+    /// When the last probe answered (a handover needs a current one).
+    pub probe_at: Option<Timestamp>,
 }
 
 impl Link {

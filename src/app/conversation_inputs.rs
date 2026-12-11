@@ -1050,11 +1050,21 @@ pub(super) async fn command_input(app: &App, human: i64, args: &str) -> Result<V
         crate::engine_flag::EntryPoint::Web,
         crate::engine_flag::IngressKind::Human,
         &format!("web:{}", request.id),
-        || serde_json::json!({ "submit": raw, "private_host_access": private_host_access }),
+        // One representation per entry point: the canonical web fields
+        // (text, client id, author, audience) and, for this engine's own
+        // replay, the request itself.
+        || {
+            serde_json::json!({
+                "text": request.text, "client_id": request.id, "author": human,
+                "audience": serde_json::Value::Null,
+                "submit": raw, "private_host_access": private_host_access,
+            })
+        },
     )? == crate::engine_flag::Route::Journaled
     {
         return Ok(serde_json::json!({ "id": request.id, "phase": "journaled" }));
     }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(cfg.entry());
     // A Claude-served general takes every original through its Claude route,
     // files and a visual selection included (the routed Claude attachments
     // contract), except the deploy canary's explicit #target probe (see

@@ -2326,6 +2326,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     {
         return Ok(());
     }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(i.target);
     let epoch = match i.admission_epoch.clone() {
         Some(epoch) => epoch,
         None => stopping::input_epoch(&app.shared, i.target)?,

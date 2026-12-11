@@ -107,12 +107,11 @@ fn a_running_turn_is_not_rest_and_a_bundle_that_changed_is_not_verified() {
 }
 
 #[test]
-fn an_external_writer_without_evidence_keeps_the_conversation() {
+fn an_external_writer_without_current_evidence_keeps_the_conversation() {
     let mut cap = caps();
     cap.external_writer = true;
     let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), cap);
     let sid = a.conversation("t", "alpha");
-    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
     let probe = |writer: Option<&str>| AdapterEvent::Probed {
         result: ProbeResult {
             healthy: true,
@@ -124,8 +123,19 @@ fn an_external_writer_without_evidence_keeps_the_conversation() {
             writer_yielded: writer.map(str::to_string),
         },
     };
-    a.event(&sid, probe(None));
+    // Evidence given before the handover is not evidence for it.
+    a.event(&sid, probe(Some("console lock released")));
     assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    a.advance(5);
+    a.event(&sid, probe(None));
+    assert_eq!(
+        a.core.writer_yield(&c("t")).unwrap(),
+        None,
+        "a quiet console is not evidence"
+    );
     a.event(&sid, probe(Some("console lock released")));
     assert_eq!(
         a.core.writer_yield(&c("t")).unwrap(),
@@ -137,6 +147,12 @@ fn an_external_writer_without_evidence_keeps_the_conversation() {
     a.core.probe(t, &c("t")).unwrap();
     a.drain();
     assert!(a.sent.iter().any(|(_, r)| matches!(r, Request::Probe)));
+    // A session whose worker never described itself gives no evidence.
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let bundle = a.core.export_conversation(&c("t")).unwrap();
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    assert_eq!(b.core.writer_yield(&c("t")).unwrap(), None);
 }
 
 #[test]

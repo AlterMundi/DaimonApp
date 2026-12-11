@@ -233,6 +233,47 @@ fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
     Ok(())
 }
 
+/// How long a direct admission may stay unconfirmed before a handover
+/// stops waiting for it (an entry point that never confirms is bounded).
+pub const DIRECT_LEASE_MS: u64 = 10_000;
+
+fn grant_direct(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    engine: Engine,
+    now: u64,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO admissions(conversation, engine, until) VALUES(?1, ?2, ?3)",
+        params![
+            key.as_str(),
+            engine.as_str(),
+            i(now.saturating_add(DIRECT_LEASE_MS))
+        ],
+    )?;
+    Ok(())
+}
+
+fn pending_direct(conn: &Connection, key: &ConversationKey, now: u64) -> Result<u64, FlagError> {
+    Ok(u(conn.query_row(
+        "SELECT COUNT(*) FROM admissions WHERE conversation = ?1 AND until >= ?2",
+        params![key.as_str(), i(now)],
+        |r| r.get::<_, i64>(0),
+    )?))
+}
+
+fn unapplied_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    engine: Engine,
+) -> Result<u64, FlagError> {
+    Ok(u(conn.query_row(
+        "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND taken_by = ?2 AND applied = 0",
+        params![key.as_str(), engine.as_str()],
+        |r| r.get::<_, i64>(0),
+    )?))
+}
+
 fn unclaimed_in(
     conn: &Connection,
     key: &ConversationKey,
@@ -311,7 +352,7 @@ impl FlagStore {
                 revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
                 entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
-                taken_by TEXT, UNIQUE(conversation, dedup));
+                taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
              CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
                 PRIMARY KEY(conversation, engine));
              CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
@@ -320,7 +361,9 @@ impl FlagStore {
                 lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
                 at INTEGER NOT NULL, event TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+                engine TEXT NOT NULL, until INTEGER NOT NULL);",
         )?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
@@ -451,6 +494,12 @@ impl FlagStore {
             )
             .optional()?;
         if let Some((seq, taken_by)) = existing {
+            let own = !handover
+                && owner.engine == receiving
+                && taken_by.as_deref() == Some(receiving.as_str());
+            if own {
+                grant_direct(&tx, key, receiving, now)?;
+            }
             tx.commit()?;
             // The receiving engine owns the conversation and took this very
             // item from the journal: it is its own, and its own dedup decides
@@ -469,6 +518,7 @@ impl FlagStore {
             });
         }
         if !handover && owner.engine == receiving && unclaimed_in(&tx, key, owner.engine)? == 0 {
+            grant_direct(&tx, key, receiving, now)?;
             tx.commit()?;
             return Ok(Admission::Direct { engine: receiving });
         }
@@ -521,26 +571,46 @@ impl FlagStore {
         Ok(found)
     }
 
-    /// The items the engine claimed in its current ownership of the
-    /// conversation (after the position of the flip that gave it to it).
-    /// An engine accepts them again on start.
-    pub fn claimed(
-        &self,
-        key: &ConversationKey,
-        engine: Engine,
-    ) -> Result<Vec<JournalEntry>, FlagError> {
-        let owner = owner_in(&self.conn, key)?;
-        if owner.engine != engine {
-            return Ok(Vec::new());
-        }
-        let cursor = cursor_in(&self.conn, key, engine)?;
+    /// Items this engine reserved by [`FlagStore::claim`] and has not yet
+    /// confirmed applied ([`FlagStore::ack`]): after a crash between the
+    /// reservation and its durable effect the engine applies them again
+    /// (their dedup keys make that harmless).
+    pub fn unapplied(&self, engine: Engine) -> Result<Vec<JournalEntry>, FlagError> {
         entries(
             &self.conn,
             &format!(
-                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq"
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq"
             ),
-            &[&key.as_str(), &i(owner.position), &i(cursor)],
+            &[&engine.as_str()],
         )
+    }
+
+    /// The engine durably applied the item (its original is accepted, its
+    /// control done).
+    pub fn ack(&mut self, engine: Engine, seq: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        tx.execute(
+            "UPDATE journal SET applied = 1 WHERE seq = ?1 AND taken_by = ?2",
+            params![i(seq), engine.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The entry point accepted (or refused) the item it was admitted
+    /// directly: a handover no longer waits for it.
+    pub fn release_direct(
+        &mut self,
+        key: &ConversationKey,
+        engine: Engine,
+    ) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        tx.execute(
+            "DELETE FROM admissions WHERE id = (SELECT MIN(id) FROM admissions WHERE conversation = ?1 AND engine = ?2)",
+            params![key.as_str(), engine.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every journal item of a conversation (observation).
@@ -665,8 +735,19 @@ impl FlagStore {
     }
 
     /// The outgoing engine is at rest under its hold.
+    /// Refused while a direct admission granted before the handover is not
+    /// yet confirmed, or while the outgoing engine has reserved journal items
+    /// it has not applied: the position must cover everything it accepted.
     pub fn at_rest(&mut self, id: &str, now: u64) -> Result<Handover, FlagError> {
-        self.step(id, Some(Step::AtRest), now, |_, _| Ok(()))
+        self.step(id, Some(Step::AtRest), now, |h, tx| {
+            if pending_direct(tx, &h.conversation, now)? > 0 {
+                return Err(FlagError::AdmissionsPending(h.conversation.clone()));
+            }
+            if unapplied_in(tx, &h.conversation, h.from)? > 0 {
+                return Err(FlagError::UnappliedJournal(h.conversation.clone()));
+            }
+            Ok(())
+        })
     }
 
     /// Records the external-writer evidence. Without it the handover is

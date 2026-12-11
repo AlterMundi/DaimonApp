@@ -1,6 +1,6 @@
 # Core rewrite M4: the engine flag
 
-Status: **M4 gate green locally on `feat/m4-engine-flag`, 2026-12-11, including the flip of a real old-engine conversation; awaiting CI and the adversarial review (§7.11).** Milestone M4 of
+Status: **M4 is open.** The Telegram flip of a real old-engine conversation passes, and so do the protocol tests. The §2.1 parity matrix does not yet run every engine-dependent journey on the new engine (see the matrix below). Adversarial review r1 (SabioAstra, at `77b12e38`) is answered point by point below. Milestone M4 of
 [core-spec](core-spec.md) §5, with R2/R3 (§5.1) as amended by review B1.
 Built on M2 (PR #1533). Production is unchanged: without an `[engine_flag]`
 section the old engine opens no flag store and owns every conversation, and
@@ -90,3 +90,34 @@ old engine), `scripts/core_boundaries.py` 0 findings.
 - **Cross-engine consultations.** A consultation whose other side stays on the old engine is carried with its state. The return path across engines is the journal (proven core to core).
 - **External-writer evidence.** It comes from contract 1.1 (`ProbeResult.writer_yielded`); the Claude console adapter must report it (M3).
 - **No production host of the new core** exists yet. The flag store is a file on one body, and a cross-body fence (§6.1) is M5 work.
+
+## Adversarial review r1 (SabioAstra), how each point is resolved
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | R3 could overwrite another conversation's history: turn ids chosen by the bridge in a global id space, rows replaced without an ownership check, files written after the rows | The bridge no longer picks ids. A turn the new engine added carries `core:<original>`, and `continuity import` assigns this store's id in the same transaction, recorded in `continuity_import_ids`, so a retry reuses it. Before writing, every carried row whose key already exists must belong to the same conversation (session, chat and thread, an update's chat and thread, a publication's session); otherwise the import is refused. Files are written first, by digest and idempotently, so a file error leaves no row written | `j_flip_old.py`: a second active topic whose exported history is identical before and after R3, and a second import of the same bundle that changes nothing |
+| 2 | A journal item could be lost between `claim` and its effect; the new engine skipped controls on recovery; the web route acknowledged `journaled` even when the flag store failed | Reservation is separate from confirmed application. `claim` reserves and `ack` confirms. Both engines first apply what they reserved and did not confirm (`unapplied`), controls included, then confirm each item. The old engine runs a journaled Telegram update only while it is `journaled` or carried back; an update that was exposed and became uncertain never runs again. A flag-store error is returned to the web or return client as an error (503). `at_rest` refuses while the outgoing engine has reserved items it has not applied | Flag test `a_crash_between_reservation_and_effect_loses_nothing_and_holds_the_handover`. Deterministic crash points right after the reservation in both engines: `j_flip.py` (new engine: a message, a return and a stop, each applied once after the restart) and `j_flip_old.py` (old engine: the message and the late return at the flip back) |
+| 3 | One writer: a direct admission could straddle `begin`; the old engine's rest was only "no native turn running"; an unknown descriptor counted as "no external writer" | A direct admission is a lease (`admissions`). Its entry point confirms it (`release_direct`; in the old engine a guard on every hooked entry point); `at_rest` refuses while one is unconfirmed, bounded by `DIRECT_LEASE_MS`. External-writer evidence now requires the session's descriptor and a probe answered after the handover hold was placed; otherwise there is none, and the conversation stays. **Old engine:** it cannot hold a native goal that continues by itself. Its hold is the flag (every input journaled from `begin`), and its rest is no native turn running **and no active goal**; R2 pauses the goal first. A Claude console conversation stays on its engine until the adapter gives evidence (M3) | Flag test `a_direct_admission_granted_before_the_handover_holds_rest_until_confirmed`; core test `an_external_writer_without_current_evidence_keeps_the_conversation` |
+| 4 | A translated bundle could verify clean while obligations were lost (unknown states became `queued`, receipts empty, goal revision, budget and spend reset) | Every old state is mapped explicitly, and an unknown one stops the translation (`Unrepresented`). A state that may have been exposed becomes uncertain, and a stop-held original keeps the conversation stopped (also on the way back). Receipts come from the old engine's records. The goal keeps pause, revision, budget and spend both ways. Audience is kept. The destination is compared with what the old engine observed **before** translating, and with the originals the test sent | Bridge test `a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_and_unknown_states_stop`; `j_flip_old.py` compares each original's outcome with the pre-translation export |
+| 5 | Entries lost content across engines (web text under `submit`; the late return on the way back) | One representation per entry point. The old engine journals web input with the canonical fields (text, client id, author, audience) beside its own request; the new engine reads either form. The late external return on the way back lands as the old engine's retained return, satisfied once | `j_flip_old.py` (late return at the flip back). **Open:** a real DaimonApp send in `j_flip_old.py` needs an old-engine fixture with an interaction profile; not done yet |
+| 6 | The §2.1 parity matrix is incomplete | Matrix below. On the old engine, CI now also runs J6, J8, J9 and J11 with the flag configured. On the new engine, only the journeys the new core implements run (J1-J5, J7, J16 and the flip journeys). **Open:** J6, J8, J9 and J11-J14 on the new engine need the new core's modules and real adapters (M3) | ci.yml |
+| Improvement | Report status and R2/R3 | Status above; R2 says what the hold is in each direction | runbooks |
+| Improvement | Deterministic sync points | Crash points right after the reservation in both engines. A direct admission is held open across `begin` in the flag tests. The import → activation window is covered by `j_flip.py`, where the new process is killed right after the flip, before activation | as above |
+
+## §2.1 parity matrix on this branch
+
+| Journey | Flag on old engine (same build) | Flag on new engine |
+|---|---|---|
+| J1, J3 | `ingress_io`, `original_delivery_io`, `media_steer_io`, `late_originals_io` | core journeys |
+| J2 | (soak, not engine-flag-specific) | core journeys |
+| J4 | `routed_native_returns_io` | core journeys |
+| J5, J7 | `stopping_io` | core journeys |
+| J6 | `heartbeat_io --inbox/--mailbox` | **open** |
+| J8 | `session_workspace_http_io`, `workspace_settle_io`, `topic_projection_io --migration` | **open** |
+| J9 | `matrix_conversation_http_io` | **open** |
+| J10 static, J15 | excluded by §2.1 | excluded |
+| J11 | `conversation_http_io` | **open** |
+| J12 | `provider_quota_io` | **open** |
+| J13, J14 | engine-independent scripts (no Gateway binary) | — |
+| J16 | (new in M2) | core journeys, and `j_flip.py` with a flip at the correction |
+| Flip | — | `j_flip.py` (core ↔ core), `j_flip_old.py` (real old engine ↔ core) |

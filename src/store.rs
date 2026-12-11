@@ -1074,21 +1074,23 @@ impl Store {
     /// Core M4: this engine took the update from the engine flag's journal
     /// (it owns the conversation again, or the update was carried back from
     /// the other engine, which never ran it): it is dispatched here now.
-    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<()> {
+    /// True when it runs now: it was journaled (never exposed here) or
+    /// carried back by R3. An update that already ran here, or was exposed
+    /// and became uncertain in a crash, does not run again (C4).
+    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
+        Ok(conn.execute(
             "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
              VALUES(?1,?2,'processing',?3,?4)
              ON CONFLICT(update_id) DO UPDATE SET status='processing',instance_id=?3,updated_at=?4
-             WHERE incoming_updates.status NOT IN ('settled','handled')",
+             WHERE incoming_updates.status IN ('journaled','received')",
             params![
                 update.update_id,
                 serde_json::to_string(update)?,
                 self.instance_id,
                 now_string()
             ],
-        )?;
-        Ok(())
+        )? == 1)
     }
 
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {

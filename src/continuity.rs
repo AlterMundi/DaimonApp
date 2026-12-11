@@ -99,6 +99,7 @@ const RULES: &[(&str, Class, &str)] = &[
     ),
     ("late_original_packets", C("C4 originals"), "session_id=:s"),
     ("general_deliveries", C("C4 deliveries"), "session_id=:s"),
+    ("continuity_import_ids", G, ""),
     (
         "engine_flag_returns",
         C("C4 retained returns (core M4)"),
@@ -1374,7 +1375,7 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         false,
     )?);
     let mut conn = Connection::open(&db)?;
-    merge(&mut conn, bundle)?;
+    merge(&mut conn, bundle, false)?;
     write_files(bundle, &db)?;
     Ok(db)
 }
@@ -1382,12 +1383,24 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// Writes every carried row of a bundle into a store in one transaction
 /// (rows with the same key are replaced). Triggers are suspended inside the
 /// transaction and restored before it commits.
-fn merge(conn: &mut Connection, bundle: &Value) -> Result<()> {
+fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
-    let tx = conn.transaction()?;
+    conn.execute_batch(IMPORT_IDS)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Into a live store (R3): rows the other engine added get this store's
+    // ids, stable across retries of the same bundle, and no carried row may
+    // replace a row of another conversation.
+    let bundle = if live {
+        let bundle = assign_ids(&tx, bundle)?;
+        ensure_owned(&tx, &bundle)?;
+        bundle
+    } else {
+        bundle.clone()
+    };
+    let bundle = &bundle;
     let triggers = tx
         .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -1439,6 +1452,160 @@ fn merge(conn: &mut Connection, bundle: &Value) -> Result<()> {
         tx.execute_batch(sql)?;
     }
     tx.commit()?;
+    Ok(bundle.clone())
+}
+
+use rusqlite::OptionalExtension as _;
+
+/// Ids this store gave to rows another engine added (core M4, R3): the same
+/// source always maps to the same local id, so importing a bundle twice
+/// changes nothing.
+const IMPORT_IDS: &str = "CREATE TABLE IF NOT EXISTS continuity_import_ids(
+    source TEXT PRIMARY KEY, table_name TEXT NOT NULL, local_id INTEGER NOT NULL)";
+
+/// Replaces each `core:...` turn id of the bundle with this store's id.
+fn assign_ids(tx: &rusqlite::Transaction<'_>, bundle: &Value) -> Result<Value> {
+    let mut out = bundle.clone();
+    let Some(table) = out["tables"].get_mut("turns") else {
+        return Ok(out);
+    };
+    let Some(id_column) = table["columns"]
+        .as_array()
+        .and_then(|c| c.iter().position(|c| c == "id"))
+    else {
+        return Ok(out);
+    };
+    let mut next: i64 = tx.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM turns),0), COALESCE((SELECT MAX(local_id) FROM continuity_import_ids WHERE table_name='turns'),0))",
+        [],
+        |r| r.get(0),
+    )?;
+    for row in table["rows"].as_array_mut().into_iter().flatten() {
+        let Some(source) = row[id_column]
+            .as_str()
+            .filter(|s| s.starts_with("core:"))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let known: Option<i64> = tx
+            .query_row(
+                "SELECT local_id FROM continuity_import_ids WHERE source=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = known {
+            id
+        } else {
+            next += 1;
+            tx.execute(
+                "INSERT INTO continuity_import_ids(source,table_name,local_id) VALUES(?1,'turns',?2)",
+                rusqlite::params![source, next],
+            )?;
+            next
+        };
+        row[id_column] = json!(id);
+    }
+    Ok(out)
+}
+
+/// Refuses a bundle whose rows would replace a row that belongs to another
+/// conversation of this store.
+fn ensure_owned(tx: &rusqlite::Transaction<'_>, bundle: &Value) -> Result<()> {
+    let session = bundle["conversation"]["session"].as_i64().unwrap_or(-1);
+    let chat = bundle["conversation"]["chat"].as_i64().unwrap_or(0);
+    let thread = bundle["conversation"]["thread"].as_i64().unwrap_or(0);
+    let engine = store_tables(tx)?;
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let Some(have) = engine.get(name) else {
+            continue;
+        };
+        if have.pk.is_empty() || name == "users" {
+            continue;
+        }
+        let columns: Vec<String> = table["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let owner: Vec<&str> = ["session_id", "chat_id", "thread_id"]
+            .into_iter()
+            .filter(|c| have.columns.iter().any(|h| h == c))
+            .collect();
+        let payload = name == "incoming_updates";
+        let parts = name == "topic_publication_parts";
+        if owner.is_empty() && !payload && !parts && name != "sessions" {
+            continue;
+        }
+        let select = if payload {
+            "json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.message.message_thread_id')".to_string()
+        } else if parts {
+            "(SELECT session_id FROM topic_publications p WHERE p.id=publication)".to_string()
+        } else if name == "sessions" {
+            "chat_id,thread_id".to_string()
+        } else {
+            owner
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let condition = have
+            .pk
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("\"{c}\"=?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("SELECT {select} FROM \"{name}\" WHERE {condition}");
+        for row in table["rows"].as_array().into_iter().flatten() {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let key: Vec<rusqlite::types::Value> = have
+                .pk
+                .iter()
+                .map(|p| {
+                    columns
+                        .iter()
+                        .position(|c| c == p)
+                        .map_or(Ok(rusqlite::types::Value::Null), |i| sql_of(&cells[i]))
+                })
+                .collect::<Result<_>>()?;
+            let found: Option<Vec<Value>> = tx
+                .query_row(&sql, rusqlite::params_from_iter(key), |r| {
+                    (0..r.as_ref().column_count())
+                        .map(|i| r.get_ref(i).map(value_of))
+                        .collect()
+                })
+                .optional()?;
+            let Some(found) = found else { continue };
+            let expected: Vec<Value> = if payload || name == "sessions" {
+                vec![json!(chat), json!(thread)]
+            } else if parts {
+                vec![json!(session)]
+            } else {
+                owner
+                    .iter()
+                    .map(|c| match *c {
+                        "session_id" => json!(session),
+                        "chat_id" => json!(chat),
+                        _ => json!(thread),
+                    })
+                    .collect()
+            };
+            let same = found
+                .iter()
+                .zip(&expected)
+                .all(|(f, e)| f.is_null() || f == e);
+            ensure!(
+                same,
+                "{name}: a carried row would replace a row of another conversation ({found:?} is not {expected:?})"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1467,8 +1634,9 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
     ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
     let mut conn = Connection::open(store)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    merge(&mut conn, bundle)?;
+    // Files first, by digest (idempotent): a failure leaves no row written.
     write_files(bundle, store)?;
+    let bundle = &merge(&mut conn, bundle, true)?;
     let mut discrepancies = Vec::new();
     let mut rows = 0usize;
     for (name, table) in bundle["tables"].as_object().into_iter().flatten() {

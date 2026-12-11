@@ -15,8 +15,10 @@ fn key() -> ConversationKey {
     ConversationKey::topic(-1001, 7)
 }
 
+/// An entry point admits a human message and, when it is direct, confirms
+/// it accepted it (as every entry point does).
 fn human(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) -> Admission {
-    store
+    let a = store
         .admit(
             &key(),
             receiving,
@@ -26,11 +28,15 @@ fn human(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) -> Adm
             &json!({"text": dedup}),
             now,
         )
-        .unwrap()
+        .unwrap();
+    if matches!(a, Admission::Direct { .. }) {
+        store.release_direct(&key(), receiving).unwrap();
+    }
+    a
 }
 
 fn late_return(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) -> Admission {
-    store
+    let a = store
         .admit(
             &key(),
             receiving,
@@ -40,7 +46,11 @@ fn late_return(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) 
             &json!({"return": dedup}),
             now,
         )
-        .unwrap()
+        .unwrap();
+    if matches!(a, Admission::Direct { .. }) {
+        store.release_direct(&key(), receiving).unwrap();
+    }
+    a
 }
 
 /// Runs R2/R3 up to and including the step before the flip.
@@ -57,13 +67,13 @@ fn prepare(store: &mut FlagStore, to: Engine, now: u64) -> String {
     h.id
 }
 
+/// The engine takes its items and applies them (confirms each).
 fn claimed_dedups(store: &mut FlagStore, engine: Engine, now: u64) -> Vec<String> {
-    store
-        .claim(engine, now, 100)
-        .unwrap()
-        .into_iter()
-        .map(|e| e.dedup)
-        .collect()
+    let items = store.claim(engine, now, 100).unwrap();
+    for e in &items {
+        store.ack(engine, e.seq).unwrap();
+    }
+    items.into_iter().map(|e| e.dedup).collect()
 }
 
 #[test]
@@ -411,7 +421,11 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
     s.recover(9).unwrap();
     assert!(claimed_dedups(&mut s, Engine::New, 10).is_empty());
     assert_eq!(
-        claimed_dedups(&mut s, Engine::Old, 10),
+        s.claim(Engine::Old, 10, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.dedup)
+            .collect::<Vec<_>>(),
         vec!["tg:2", "tg:3", "ret:late"]
     );
     assert_eq!(
@@ -420,10 +434,10 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
             engine: Engine::Old
         }
     );
-    // Restart of the old engine: it accepts again only what it claimed in
-    // its current ownership.
+    // A crash after the reservation and before the effect: the old engine
+    // applies again exactly what it reserved and did not confirm.
     let again: Vec<String> = s
-        .claimed(&key(), Engine::Old)
+        .unapplied(Engine::Old)
         .unwrap()
         .into_iter()
         .map(|e| e.dedup)
@@ -494,4 +508,94 @@ fn compaction_keeps_what_the_owner_has_not_taken() {
     assert_eq!(s.compact(1_000, 10).unwrap(), 1);
     assert_eq!(s.journal(&key()).unwrap().len(), 1);
     assert_eq!(Step::Flipped.previous(), Some(Step::Verified));
+}
+
+#[test]
+fn a_crash_between_reservation_and_effect_loses_nothing_and_holds_the_handover() {
+    let mut s = FlagStore::memory().unwrap();
+    human(&mut s, Engine::New, "web:1", 1);
+    late_return(&mut s, Engine::New, "ret:1", 1);
+    s.admit(
+        &key(),
+        Engine::New,
+        EntryPoint::Web,
+        IngressKind::Control,
+        "ctl:stop",
+        &json!({"op": "stop"}),
+        1,
+    )
+    .unwrap();
+    // The old engine reserves all three and crashes before applying them.
+    assert_eq!(s.claim(Engine::Old, 2, 10).unwrap().len(), 3);
+    // A handover cannot pass rest while they are not applied: the position
+    // would otherwise cover items the outgoing engine never applied.
+    let h = s.begin(&key(), Engine::New, 3, LEASE).unwrap();
+    assert!(matches!(
+        s.at_rest(&h.id, 3),
+        Err(FlagError::UnappliedJournal(_))
+    ));
+    let again: Vec<String> = s
+        .unapplied(Engine::Old)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.dedup)
+        .collect();
+    assert_eq!(again, vec!["web:1", "ret:1", "ctl:stop"]);
+    for e in s.unapplied(Engine::Old).unwrap() {
+        s.ack(Engine::Old, e.seq).unwrap();
+    }
+    assert!(s.unapplied(Engine::Old).unwrap().is_empty());
+    s.at_rest(&h.id, 4).unwrap();
+}
+
+#[test]
+fn a_direct_admission_granted_before_the_handover_holds_rest_until_confirmed() {
+    let mut s = FlagStore::memory().unwrap();
+    // Admitted directly and not yet accepted by the engine...
+    let a = s
+        .admit(
+            &key(),
+            Engine::Old,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            "tg:1",
+            &json!({}),
+            1,
+        )
+        .unwrap();
+    assert!(matches!(a, Admission::Direct { .. }));
+    // ...when the handover begins: from now on everything is journaled.
+    let h = s.begin(&key(), Engine::New, 2, LEASE).unwrap();
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:2", 3),
+        Admission::Journaled { .. }
+    ));
+    assert!(matches!(
+        s.at_rest(&h.id, 3),
+        Err(FlagError::AdmissionsPending(_))
+    ));
+    s.release_direct(&key(), Engine::Old).unwrap();
+    s.at_rest(&h.id, 4).unwrap();
+    // An entry point that never confirms is bounded by the lease.
+    s.abort(&h.id, "test", 5).unwrap();
+    claimed_dedups(&mut s, Engine::Old, 5);
+    let a = s
+        .admit(
+            &key(),
+            Engine::Old,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            "tg:3",
+            &json!({}),
+            6,
+        )
+        .unwrap();
+    assert!(matches!(a, Admission::Direct { .. }));
+    let h = s.begin(&key(), Engine::New, 7, LEASE).unwrap();
+    assert!(matches!(
+        s.at_rest(&h.id, 8),
+        Err(FlagError::AdmissionsPending(_))
+    ));
+    s.at_rest(&h.id, 7 + daimon_engine_flag::DIRECT_LEASE_MS)
+        .unwrap();
 }

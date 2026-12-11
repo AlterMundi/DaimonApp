@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use store::FlagStore;
+pub use store::{DIRECT_LEASE_MS, FlagStore};
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -177,6 +177,12 @@ pub enum FlagError {
     /// Verify was not clean: the conversation stays on its engine.
     #[error("conversation {0}: verify was not clean")]
     VerifyNotClean(ConversationKey),
+    /// A direct admission granted before the handover is not confirmed yet.
+    #[error("conversation {0}: a direct admission is not confirmed yet")]
+    AdmissionsPending(ConversationKey),
+    /// The outgoing engine reserved journal items it has not applied yet.
+    #[error("conversation {0}: journal items reserved but not applied")]
+    UnappliedJournal(ConversationKey),
     /// The engine does not own the conversation, or a handover is in
     /// progress: it may not take journal items.
     #[error("{1} does not own conversation {0} now")]

@@ -270,3 +270,92 @@ fn everything_the_contract_names_is_carried_both_ways() {
             .any(|r| r[0] == "r1" && r[12] == 20)
     );
 }
+
+#[test]
+fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_and_unknown_states_stop()
+ {
+    let mut base = rich();
+    {
+        let t = &mut base["tables"];
+        t["incoming_updates"]["rows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([
+                4,
+                update(4, "held by the stop"),
+                "stop_held",
+                "i",
+                "2026-12-11T12:00:00.250Z",
+                null
+            ]));
+        t["gateway_goals"]["columns"] = json!([
+            "chat_id",
+            "thread_id",
+            "human_id",
+            "id",
+            "objective",
+            "status",
+            "parent_instruction",
+            "rounds",
+            "detail",
+            "updated_at"
+        ]);
+        t["gateway_goals"]["rows"] = json!([[
+            100,
+            7,
+            100,
+            "g",
+            "Keep the report current",
+            "paused",
+            "",
+            4,
+            json!({"tokensUsed": 900, "timeUsedSeconds": 12, "tokenBudget": 5000}).to_string(),
+            "2026-12-11T12:00:00Z"
+        ]]);
+    }
+    stamp(&mut base);
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let o = &core_bundle.docs["original"]["o-tg4"];
+    assert_eq!(o["phase"]["phase"], "queued");
+    assert_eq!(o["receipts"]["reception"], 1_796_990_400_250u64);
+    assert!(
+        !core_bundle.docs["conversation"]["100:7"]["stop"].is_null(),
+        "a held original keeps the conversation stopped"
+    );
+    let g = &core_bundle.docs["goal"]["100:7"];
+    assert_eq!(g["status"], "paused");
+    assert_eq!(g["revision"], 5);
+    assert_eq!(g["accounting"]["tokens"], 900);
+    assert_eq!(g["accounting"]["seconds"], 12);
+    assert_eq!(g["budget"]["tokens"], 5000);
+    // Back: spend and pause kept, the partial delivery as it was.
+    let back = core_to_old(&core_bundle, &base, "@1").unwrap();
+    let goals = back.bundle["tables"]["gateway_goals"].clone();
+    let cols: Vec<String> = serde_json::from_value(goals["columns"].clone()).unwrap();
+    let row: serde_json::Map<String, Value> = cols
+        .iter()
+        .cloned()
+        .zip(goals["rows"][0].as_array().unwrap().iter().cloned())
+        .collect();
+    assert_eq!(row["status"], "paused");
+    assert_eq!(row["rounds"], 4);
+    let detail: Value = serde_json::from_str(row["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["tokensUsed"], 900);
+    let parts = back.bundle["tables"]["topic_publication_parts"]["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(parts.iter().any(|r| r[1] == 0 && r[3] == "sent"));
+    assert!(parts.iter().any(|r| r[1] == 1 && r[3] == "unconfirmed"));
+    // A state the translation does not know stops it.
+    let mut odd = base.clone();
+    odd["tables"]["incoming_updates"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([5, update(5, "?"), "some_new_state", "i", "t", null]));
+    stamp(&mut odd);
+    assert!(matches!(
+        old_to_core(&odd, &target()),
+        Err(daimon_continuity_bridge::BridgeError::Unrepresented(_))
+    ));
+}

@@ -261,21 +261,39 @@ pub(super) async fn engine_flag_loop(app: App) {
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
         deliver_flag_returns(&app).await;
-        let taken = match app.shared.engine_flag.claim(50) {
-            Ok(taken) => taken,
+        // What this engine reserved and did not confirm (a crash between the
+        // reservation and its effect) is applied first, then new items.
+        let mut taken = app.shared.engine_flag.unapplied().unwrap_or_default();
+        let fresh = match app.shared.engine_flag.claim(50) {
+            Ok(fresh) => fresh,
             Err(error) => {
                 tracing::warn!("Engine flag journal unavailable: {error:#}");
                 continue;
             }
         };
+        // Test hook (journeys): die once right after a reservation, before
+        // its effect.
+        if let Some(marker) =
+            std::env::var_os("TELECODEX_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from)
+        {
+            if !fresh.is_empty() && !marker.exists() {
+                let _ = std::fs::write(&marker, b"crashed after claim");
+                std::process::exit(9);
+            }
+        }
+        taken.extend(fresh);
         for item in taken {
+            let seq = item.seq;
             match item.entry {
                 // This engine owns the conversation and took the item: it
                 // runs here (also an original carried back by R3, which the
                 // driver journals under a carry key).
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
                     Ok(update) => match app.shared.store.take_journaled_update(&update) {
-                        Ok(()) => run_update_here(&app, update).await,
+                        Ok(true) => run_update_here(&app, update).await,
+                        // Already ran here, or exposed and uncertain after a
+                        // crash: never run again (C4).
+                        Ok(false) => {}
                         Err(error) => tracing::error!(
                             seq = item.seq,
                             "Journaled Telegram update not taken: {error:#}"
@@ -355,6 +373,9 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // retained in its store, which retries them.
                 _ => {}
             }
+            if let Err(error) = app.shared.engine_flag.ack(seq) {
+                tracing::warn!(seq, "Engine flag journal item not confirmed: {error:#}");
+            }
         }
     }
 }
@@ -424,6 +445,20 @@ async fn run_journaled_update(app: &App, update: Update) {
             return;
         }
     }
+    let key = update
+        .message
+        .as_ref()
+        .or_else(|| {
+            update
+                .callback_query
+                .as_ref()
+                .and_then(|c| c.message.as_ref())
+        })
+        .map(|m| SessionKey {
+            chat_id: m.chat.id,
+            thread_id: m.message_thread_id.unwrap_or(0),
+        });
+    let _confirm = key.map(|k| app.shared.engine_flag.confirm_on_drop(k));
     run_update_here(app, update).await;
 }
 

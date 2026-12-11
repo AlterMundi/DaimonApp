@@ -29,11 +29,16 @@ step taken out of order is refused.
    either engine, goes to the durable ingress journal; neither engine accepts
    an original except from it. Note the handover `id`. Renew the lease
    (`renew ID 600000`) if a step takes long; an expired lease aborts.
-2. **Hold** the conversation on the outgoing engine, naming the handover
+2. **Hold**. What it guarantees differs by direction.
+   - **From the new core:** a core hold. No new turn starts and native goal continuation is refused.
+   - **From the old engine:** every input is journaled from step 1, but the old engine cannot hold a native goal that continues by itself. Pause the conversation's goal *before* step 1, and resume it on the new engine after step 10.
+
+   Place the hold on the outgoing engine, naming the handover
    (`hold {conversation, handover: ID}`). No new turn starts; native goal
    continuation is suppressed; a running turn finishes first (C5).
-3. **Rest.** Wait until `rest` reports `at_rest`: no running turn, nothing
-   submitting, no delivery in flight. Then `at-rest ID`.
+3. **Rest.** Wait until the outgoing engine is at rest. For the new core, `rest` reports `at_rest`: no running turn, nothing submitting, no delivery in flight. For the old engine: no native turn running and no active goal. Then `at-rest ID`. It is refused in two cases; wait and retry:
+   - while a direct admission granted before step 1 is unconfirmed (at most `DIRECT_LEASE_MS`);
+   - while the outgoing engine has reserved journal items it has not applied.
 4. **External writer.** Ask the adapter for a probe under the hold
    (`probe`), then read `rest.writer`:
    - `not_declared`: `writer ID not-declared`;

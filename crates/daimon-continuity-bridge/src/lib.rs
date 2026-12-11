@@ -34,7 +34,7 @@ use daimon_core::model::{
     Attachment, Audience, Author, ConsultScope, Consultation, ConsultationState, Conversation,
     Delivery, DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, RefusalReason, ReturnAddress, Session,
-    SessionState, Spend, Surface, Visibility,
+    SessionState, Spend, StopRecord, Surface, Visibility,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,10 @@ pub enum BridgeError {
     /// A value could not be encoded or decoded.
     #[error("encoding")]
     Encoding(#[from] serde_json::Error),
+    /// An item the contract names has no representation on the other side:
+    /// the translation stops instead of guessing.
+    #[error("no representation for {0}")]
+    Unrepresented(String),
     /// The bundle lacks something the translation needs.
     #[error("bundle lacks {0}")]
     Missing(String),
@@ -97,17 +101,74 @@ fn text(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The engine-neutral outcome of an old-engine state (M1's vocabulary).
+/// The engine-neutral outcome of an old-engine state. Every state the old
+/// engine writes is named here; one that is not stops the translation (a
+/// contractual item without a representation is never guessed).
 fn outcome(state: &str) -> &'static str {
     match state {
         "handled" | "settled" | "accepted" | "routed" | "claude_replied" | "matrix_replied"
-        | "foreground" => "settled",
-        "undetermined" | "uncertain" | "preparation_unconfirmed" => "uncertain",
+        | "foreground" | "completed" | "delivered" | "answered" => "settled",
+        // Accepted here and not yet handed to a native session.
+        "received" | "queued" | "retained" | "pending" => "queued",
+        // Possibly exposed: uncertain, never replayed (C4).
+        "processing"
+        | "steering"
+        | "answering"
+        | "started"
+        | "sending"
+        | "preparing"
+        | "undetermined"
+        | "uncertain"
+        | "preparation_unconfirmed"
+        | "awaiting_target"
+        | "foreground_captured"
+        | "matrix_received"
+        | "matrix_requested"
+        | "submitted" => "uncertain",
+        // Held by the human's stop: kept, and nothing runs until resume.
+        "stop_held" | "held" => "held",
         "retained_unsent" => "retained_unsent",
-        "interruption" => "interrupted",
-        "claude_rejected" => "refused",
-        _ => "queued",
+        "interruption" | "interrupted" => "interrupted",
+        "claude_rejected" | "refused" | "rejected" => "refused",
+        "journaled" => "journaled",
+        _ => "unrepresented",
     }
+}
+
+/// Milliseconds of an RFC 3339 UTC time the old engine writes
+/// (`2026-12-11T12:02:53.311463824+00:00` or `...Z`); 0 when absent.
+fn millis(v: Option<&Value>) -> u64 {
+    let Some(s) = v.and_then(Value::as_str) else {
+        return 0;
+    };
+    let num = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse::<i64>().ok());
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
+        num(0, 4),
+        num(5, 7),
+        num(8, 10),
+        num(11, 13),
+        num(14, 16),
+        num(17, 19),
+    ) else {
+        return 0;
+    };
+    let frac: String = s
+        .get(20..)
+        .unwrap_or_default()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .take(3)
+        .collect();
+    let ms = format!("{frac:0<3}").parse::<i64>().unwrap_or(0);
+    // Days from the civil date (H. Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(((days * 24 + h) * 60 + mi) * 60_000 + se * 1000 + ms).unwrap_or(0)
 }
 
 fn put<T: serde::Serialize>(
@@ -235,6 +296,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             arbiter: false,
         },
     )?;
+    let mut held_by_stop = false;
     for u in table_rows(m1, "incoming_updates") {
         let payload = parsed(u.get("payload_json"));
         let m = &payload["message"];
@@ -270,33 +332,50 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         } else {
             InputKind::Text
         };
-        let (phase, state) =
-            match outcome(u.get("status").and_then(Value::as_str).unwrap_or_default()) {
-                "settled" => (
-                    Phase::Answered,
-                    ObligationState::Answered {
-                        turn: TurnId::new(format!(
-                            "t-previous{}",
-                            u.get("turn_id").and_then(Value::as_i64).unwrap_or(0)
-                        )),
-                    },
+        let status = u.get("status").and_then(Value::as_str).unwrap_or_default();
+        let state_name = outcome(status);
+        if state_name == "held" {
+            held_by_stop = true;
+        }
+        let (phase, state) = phase_of(
+            state_name,
+            &format!(
+                "t-previous{}",
+                u.get("turn_id").and_then(Value::as_i64).unwrap_or(0)
+            ),
+        )
+        .map_err(|_| {
+            BridgeError::Unrepresented(format!("telegram update {update} in state {status}"))
+        })?;
+        // The three receipts, from what the old engine recorded.
+        let incorporated = table_rows(m1, "native_input_receipts")
+            .into_iter()
+            .find(|r| r.get("update_id").and_then(Value::as_i64) == Some(update))
+            .map(|r| millis(r.get("observed_at")));
+        let published = table_rows(m1, "turns")
+            .into_iter()
+            .find(|t| {
+                t.get("id") == u.get("turn_id") && !u.get("turn_id").is_none_or(Value::is_null)
+            })
+            .filter(|_| state_name == "settled")
+            .map(|t| millis(t.get("completed_at")));
+        let receipts = Receipts {
+            reception: Timestamp(millis(u.get("updated_at"))),
+            incorporation: incorporated.map(Timestamp),
+            publication: published.map(Timestamp),
+        };
+        // A private chat's answer is for its human only.
+        let audience = if m["chat"]["type"] == "private" {
+            Audience::Human {
+                id: HumanId::new(
+                    m["from"]["id"]
+                        .as_i64()
+                        .map_or_else(|| human.clone(), |i| i.to_string()),
                 ),
-                "uncertain" => (
-                    Phase::Uncertain {
-                        since: Timestamp(0),
-                    },
-                    ObligationState::Open,
-                ),
-                "retained_unsent" => (
-                    Phase::RetainedUnsent {
-                        retry_at: Timestamp(0),
-                        reason: RefusalReason::Unavailable,
-                    },
-                    ObligationState::Open,
-                ),
-                "interrupted" | "refused" => (Phase::Interrupted, ObligationState::Released),
-                _ => (Phase::Queued, ObligationState::Open),
-            };
+            }
+        } else {
+            Audience::Everyone
+        };
         let id = OriginalId::new(format!("o-tg{update}"));
         put(
             &mut docs,
@@ -321,8 +400,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                     conversation: format!("{chat}:{thread}"),
                     message: m["message_id"].as_i64().map(|i| i.to_string()),
                 },
-                audience: Audience::Everyone,
-                receipts: Receipts::default(),
+                audience: audience.clone(),
+                receipts: receipts.clone(),
                 obligation: Some(Obligation {
                     owner: conv.clone(),
                     state,
@@ -338,11 +417,43 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
     }
     let address = format!("{chat}:{thread}");
     carry_more(m1, &conv, &address, &human, &mut docs)?;
+    // An original held by the human's stop keeps the conversation stopped:
+    // nothing runs until the human resumes it (C8).
+    if held_by_stop {
+        if let Some(c) = docs
+            .get_mut("conversation")
+            .and_then(|m| m.get_mut(&conv.0))
+        {
+            c["stop"] = serde_json::to_value(StopRecord {
+                by: Author::Human {
+                    id: HumanId::new(&human),
+                },
+                at: Timestamp(0),
+            })?;
+        }
+    }
     if let Some(g) = table_rows(m1, "gateway_goals").into_iter().next() {
         let status = match g.get("status").and_then(Value::as_str) {
             Some("paused") => GoalStatus::Paused,
             Some("complete" | "completed" | "done") => GoalStatus::Complete,
-            _ => GoalStatus::Active,
+            Some("active") => GoalStatus::Active,
+            other => return Err(BridgeError::Unrepresented(format!("goal status {other:?}"))),
+        };
+        // Spend and budget as the old engine recorded them (its detail).
+        let detail = parsed(g.get("detail"));
+        let num = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| detail.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0)
+        };
+        let budget = ["tokenBudget", "token_budget"]
+            .iter()
+            .find_map(|k| detail.get(*k).and_then(Value::as_u64))
+            .map(|tokens| Spend { tokens, seconds: 0 });
+        let rounds =
+            u64::try_from(g.get("rounds").and_then(Value::as_i64).unwrap_or(0)).unwrap_or(0);
+        let author = Author::Human {
+            id: HumanId::new(&human),
         };
         put(
             &mut docs,
@@ -352,19 +463,17 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 conversation: conv.clone(),
                 session: current.clone(),
                 objective: text(g.get("objective")),
-                revision: 1,
+                revision: rounds + 1,
                 status,
-                paused_by: None,
-                budget: None,
+                paused_by: (status == GoalStatus::Paused).then(|| author.clone()),
+                budget,
                 accounting: Spend {
-                    tokens: 0,
-                    seconds: 0,
+                    tokens: num(&["tokensUsed", "tokens_used", "tokens"]),
+                    seconds: num(&["timeUsedSeconds", "time_used_seconds", "seconds"]),
                 },
                 native_goal_ref: None,
-                updated_by: Author::Human {
-                    id: HumanId::new(&human),
-                },
-                updated_at: Timestamp(0),
+                updated_by: author,
+                updated_at: Timestamp(millis(g.get("updated_at"))),
             },
         )?;
     }
@@ -459,12 +568,6 @@ pub fn core_to_old(
         .into_iter()
         .filter_map(|u| u.get("update_id").and_then(Value::as_i64).map(|i| (i, u)))
         .collect();
-    let mut next_turn = table_rows(base, "turns")
-        .iter()
-        .filter_map(|t| t.get("id").and_then(Value::as_i64))
-        .max()
-        .unwrap_or(0)
-        + 1_000;
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
     let deliveries = docs("delivery");
     let current_native = docs("session")
@@ -476,6 +579,9 @@ pub fn core_to_old(
         .find_map(|c| c["harness"].as_str().map(str::to_owned));
     let mut carry = Vec::new();
     let mut carry_web = Vec::new();
+    // Stopped by the human on the new engine: still-queued originals stay
+    // held by that stop in the old engine, never run on arrival (C8).
+    let stopped = docs("conversation").values().any(|c| !c["stop"].is_null());
     for o in docs("original").values() {
         let Some(update) = o["dedup"]
             .as_str()
@@ -489,6 +595,7 @@ pub fn core_to_old(
             "answered" | "resolved" => "settled",
             "uncertain" => "uncertain",
             "interrupted" | "reconciliation" => "interruption",
+            _ if stopped => "stop_held",
             _ => "received",
         };
         let message = o["return_address"]["message"]
@@ -540,7 +647,12 @@ pub fn core_to_old(
                 .collect();
             let mut turn = Map::new();
             for (k, v) in [
-                ("id", json!(next_turn)),
+                // This store assigns the id at import, stable per source
+                // (`continuity import`); never an id chosen here.
+                (
+                    "id",
+                    json!(format!("core:{}", o["id"].as_str().unwrap_or_default())),
+                ),
                 ("session_id", session.clone()),
                 ("from_user_id", json!(human)),
                 ("prompt", o["text"].clone()),
@@ -556,7 +668,6 @@ pub fn core_to_old(
                 turn.insert(k.into(), v);
             }
             set_row(&mut bundle, "turns", &turn, &["id"]);
-            next_turn += 1;
         }
     }
     carry_back(core, base, &mut bundle, now, &mut carry_web);
@@ -570,20 +681,19 @@ pub fn core_to_old(
             ("objective", g["objective"].clone()),
             ("status", g["status"].clone()),
             ("parent_instruction", json!("")),
-            ("rounds", json!(0)),
+            ("rounds", json!(g["revision"].as_u64().unwrap_or(1).saturating_sub(1))),
             ("pending_dispatch", json!(0)),
             ("updated_at", json!(now)),
+            // Spend and budget kept (C5).
+            ("detail", json!(json!({
+                "tokensUsed": g["accounting"]["tokens"], "timeUsedSeconds": g["accounting"]["seconds"],
+                "tokenBudget": g["budget"]["tokens"],
+            }).to_string())),
         ] {
             row.insert(k.into(), v);
         }
         if let Some(old) = table_rows(base, "gateway_goals").into_iter().next() {
-            for k in [
-                "id",
-                "parent_instruction",
-                "rounds",
-                "last_instruction",
-                "detail",
-            ] {
+            for k in ["id", "parent_instruction", "last_instruction"] {
                 if let Some(v) = old.get(k) {
                     row.insert(k.into(), v.clone());
                 }
@@ -662,8 +772,8 @@ pub fn carried_files(m1: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn phase_of(outcome: &str, turn: &str) -> (Phase, ObligationState) {
-    match outcome {
+fn phase_of(outcome: &str, turn: &str) -> Result<(Phase, ObligationState), BridgeError> {
+    Ok(match outcome {
         "settled" => (
             Phase::Answered,
             ObligationState::Answered {
@@ -684,8 +794,10 @@ fn phase_of(outcome: &str, turn: &str) -> (Phase, ObligationState) {
             ObligationState::Open,
         ),
         "interrupted" | "refused" => (Phase::Interrupted, ObligationState::Released),
-        _ => (Phase::Queued, ObligationState::Open),
-    }
+        // Held by a stop: queued, and the conversation carries the stop.
+        "queued" | "held" => (Phase::Queued, ObligationState::Open),
+        other => return Err(BridgeError::Unrepresented(format!("state {other}"))),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -700,9 +812,9 @@ fn original(
     address: ReturnAddress,
     outcome: &str,
     dedup: String,
-) -> Original {
-    let (phase, state) = phase_of(outcome, &format!("t-previous-{id}"));
-    Original {
+) -> Result<Original, BridgeError> {
+    let (phase, state) = phase_of(outcome, &format!("t-previous-{id}"))?;
+    Ok(Original {
         id: OriginalId::new(id),
         conversation: conv.clone(),
         author,
@@ -723,7 +835,7 @@ fn original(
         attempts: Vec::new(),
         declined_by: Vec::new(),
         dedup: Some(dedup),
-    }
+    })
 }
 
 fn delivery_state(phase: &str, message: Option<String>) -> DeliveryState {
@@ -787,7 +899,7 @@ fn carry_more(
                     .unwrap_or_default(),
             ),
             format!("web:{id}"),
-        );
+        )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for i in table_rows(m1, "interaction_instructions") {
@@ -815,7 +927,7 @@ fn carry_more(
             },
             outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
             format!("instruction:{id}"),
-        );
+        )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for r in table_rows(m1, "engine_flag_returns") {
@@ -842,7 +954,7 @@ fn carry_more(
             },
             state,
             dedup,
-        );
+        )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for g in table_rows(m1, "general_deliveries") {
@@ -864,7 +976,7 @@ fn carry_more(
             },
             outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
             format!("general:{id}"),
-        );
+        )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for c in table_rows(m1, "arbiter_consultations") {

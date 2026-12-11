@@ -28,6 +28,20 @@ use serde_json::Value;
 
 use crate::models::SessionKey;
 
+/// Confirms a direct admission when dropped (see `EngineFlag::confirm`).
+pub(crate) struct ConfirmGuard<'a> {
+    flag: &'a EngineFlag,
+    key: SessionKey,
+}
+
+impl Drop for ConfirmGuard<'_> {
+    fn drop(&mut self) {
+        if self.flag.enabled() {
+            self.flag.confirm(self.key);
+        }
+    }
+}
+
 /// The `[engine_flag]` section of the configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +162,32 @@ impl EngineFlag {
         Ok(self
             .with(|s| s.owner(&key(k)))?
             .is_none_or(|o| o.engine == Engine::Old))
+    }
+
+    /// Items this engine reserved and did not confirm applied (a crash
+    /// between the reservation and its effect): applied again on start.
+    pub(crate) fn unapplied(&self) -> Result<Vec<JournalEntry>> {
+        Ok(self.with(|s| s.unapplied(Engine::Old))?.unwrap_or_default())
+    }
+
+    /// The item's effect is durable here.
+    pub(crate) fn ack(&self, seq: u64) -> Result<()> {
+        self.with(|s| s.ack(Engine::Old, seq))?;
+        Ok(())
+    }
+
+    /// The entry point is done with an item it was admitted directly: a
+    /// handover stops waiting for it. Returned by [`EngineFlag::confirm_on_drop`]
+    /// so every path out of the entry point confirms.
+    pub(crate) fn confirm(&self, k: SessionKey) {
+        if let Err(error) = self.with(|s| s.release_direct(&key(k), Engine::Old)) {
+            tracing::warn!("Engine flag confirmation failed: {error:#}");
+        }
+    }
+
+    /// Confirms the direct admission when the returned guard is dropped.
+    pub(crate) fn confirm_on_drop(&self, k: SessionKey) -> ConfirmGuard<'_> {
+        ConfirmGuard { flag: self, key: k }
     }
 
     /// The journal items waiting for this engine (after an aborted handover

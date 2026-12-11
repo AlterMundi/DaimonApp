@@ -103,6 +103,13 @@ class Flip:
         b = self.old_export(self.root / f'observe-{time.time()}.json.gz')
         return {o['ref']: o['outcome'] for o in b['contract']['originals']}, b
 
+    def other_turns(self):
+        out = self.root / f'other-{time.time()}.json.gz'
+        cli(OLD, 'continuity', 'export', '--store', self.old.root / 'state.sqlite', '--topic', '100:8', '--out', out, '--floor-gb', '0')
+        with gzip.open(out) as fh:
+            t = json.load(fh)['tables'].get('turns') or {'rows': []}
+        return t['rows']
+
     def restart_old(self):
         # A crash: the process dies without a clean shutdown.
         self.old.process.kill()
@@ -133,18 +140,31 @@ def real_old_engine_flip():
     old, new = f.old, f.new
     try:
         u1 = f.say('First message, served by the old engine')
-        wait('old answer', lambda: sum(ANSWER in m['text'] for m, _ in old.messages) == 1)
+        wait('old answer', lambda: sum(ANSWER in m['text'] for m, _ in old.messages if m.get('message_thread_id') == 7) == 1)
         old.idle()
+        # A second, active conversation of the same store: its history must
+        # stay identical through everything that follows (R3 writes rows).
+        old.admit('Another topic keeps its own history', topic=8)
+        wait('other topic served', lambda: f.other_turns())
+        old.idle()
+        other_before = f.other_turns()
 
         # ---- R2: old -> new ------------------------------------------
         h = f.flag('begin', KEY, 'new', 600000)
-        wait('old at rest', lambda: not f.old_outcomes()[1]['contract']['native']['running'])
+        # The old engine's rest: no native turn running and no active goal
+        # (a native goal can continue by itself; the runbook pauses it
+        # before the handover). Every input is journaled from begin on.
+        wait('old at rest', lambda: not f.old_outcomes()[1]['contract']['native']['running']
+             and not any(g.get('status') == 'active' for g in f.old_outcomes()[1]['contract']['goals']))
         f.flag('at-rest', h['id'])
         # The old engine serves this topic through a harness that declares no
         # external writer (a console adapter's evidence is its own, M3).
         f.flag('writer', h['id'], 'not-declared')
         base = f.root / 'base.json.gz'
         m1 = f.old_export(base)
+        # What the old engine observed before any translation: the expected
+        # result the new core must equal after import.
+        observed = {o['ref'].split(':', 1)[1]: o['outcome'] for o in m1['contract']['originals'] if o['ref'].startswith('telegram:')}
         f.flag('exported', h['id'], m1['sha256'])
         f.flag('positioned', h['id'])
         core = cli(BRIDGE, 'to-core', base, KEY, 'reference', 'test-being', 'test-body', f.root / 'files')
@@ -157,6 +177,7 @@ def real_old_engine_flip():
         got = {o['dedup']: (o['text'], o['outcome']) for o in obs['originals'] if o['conversation'] == KEY}
         expected = {f'tg:{u}': (t, 'settled') for u, t in f.sent}
         assert got == expected, (got, expected)
+        assert {d.split(':', 1)[1]: o for d, (_, o) in got.items()} == observed, (got, observed)
         f.flag('verified', h['id'], 'clean')
         # Exactly at the flip: a human message (the old engine polls it and
         # journals it) and a late return on the new engine's return entry.
@@ -172,7 +193,7 @@ def real_old_engine_flip():
             any(x['dedup'] == d and x['outcome'] == 'settled' for x in o['originals']) for d in (f'tg:{u2}', 'ret:1')), timeout=30)
         u3 = f.say('After the move')
         obs = new.wait('new engine answers', lambda o: any(x['dedup'] == f'tg:{u3}' and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
-        assert sum(ANSWER in m['text'] for m, _ in old.messages) == 1, 'the old engine answered after the move'
+        assert sum(ANSWER in m['text'] for m, _ in old.messages if m.get('message_thread_id') == 7) == 1, 'the old engine answered after the move'
         for u in (u2, u3):
             o = next(x for x in obs['originals'] if x['dedup'] == f'tg:{u}')
             assert o['answers'] == 1 and new.received(o['id']) == 1, o
@@ -198,6 +219,14 @@ def real_old_engine_flip():
             f.flag('admit', KEY, 'new', 'web', 'human', f'carry:web:{web["id"]}', json.dumps({'submit': web['submit']}))
         report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
         assert report['ok'] and not report['discrepancies'], report
+        # Importing the same bundle again changes nothing (stable ids), and
+        # the other conversation's history is untouched.
+        _, before_again = f.old_outcomes()
+        report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
+        assert report['ok'], report
+        _, after_again = f.old_outcomes()
+        assert after_again['tables']['turns'] == before_again['tables']['turns'], 'a second import changed the history'
+        assert f.other_turns() == other_before, 'R3 changed another conversation'
         f.flag('imported', h['id'])
         outcomes, _ = f.old_outcomes()
         expected = {f'telegram:{u}': 'settled' for u, _ in f.sent}
@@ -212,8 +241,15 @@ def real_old_engine_flip():
         new.restart()                            # crash just before the flip back
         owner = f.flag('flip', h['id'])
         assert owner['engine'] == 'old' and owner['revision'] == 2, owner
-        f.restart_old()                          # crash just after it
+        # The old engine restarts with a deterministic crash point right after
+        # it reserves journal items and before it applies them.
+        marker = f.root / 'old-crashed-after-claim'
+        old.extra_env = {'TELECODEX_TEST_CRASH_AFTER_CLAIM': str(marker)}
+        f.restart_old()                          # crash just after the flip
         f.flag('release', h['id'])
+        wait('old engine crashed after its reservation', lambda: marker.exists() and old.process.poll() is not None, 30)
+        old.process = None
+        old.start()                              # it applies what it reserved
         try:
             wait('the old engine answers the message sent at the flip back',
                  lambda: f.old_outcomes()[0].get(f'telegram:{u4}') == 'settled', 40)
@@ -269,6 +305,7 @@ def real_old_engine_flip():
         for u in (u1, u4, u5):
             o = next((x for x in new_obs['originals'] if x['dedup'] == f'tg:{u}'), None)
             assert o is None or new.received(o['id']) == 0, f'update {u} ran on the new engine'
+        assert f.other_turns() == other_before, 'another conversation changed'
         history = [e['event'] for e in f.flag('history', KEY)]
         assert history.count('flipped') == 2 and 'aborted' not in history, history
     finally:

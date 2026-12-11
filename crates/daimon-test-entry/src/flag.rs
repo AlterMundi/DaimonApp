@@ -105,7 +105,28 @@ impl Flag {
             .unwrap_or(false)
     }
 
-    /// Admits one ingress item: true means "accept it here now".
+    /// Admits one ingress item: Ok(true) means "accept it here now, then
+    /// [`Flag::confirm`]"; Ok(false) means it is durably in the journal; an
+    /// error means nobody can tell the owner and nothing was recorded (the
+    /// caller reports the error, the transport delivers the item again).
+    pub(crate) fn try_admit(
+        &self,
+        conv: &str,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: &Value,
+    ) -> Result<bool, String> {
+        match self.with(|s| s.admit(&key(conv), self.me, entry, kind, dedup, payload, now())) {
+            Some(Ok(Admission::Direct { .. })) => Ok(true),
+            Some(Ok(Admission::Journaled { .. })) => Ok(false),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Err("engine flag store unavailable".into()),
+        }
+    }
+
+    /// As [`Flag::try_admit`], for entry points whose transport delivers
+    /// again what was not accepted (an error is logged and nothing accepted).
     pub(crate) fn admit(
         &self,
         conv: &str,
@@ -114,16 +135,17 @@ impl Flag {
         dedup: &str,
         payload: &Value,
     ) -> bool {
-        match self.with(|s| s.admit(&key(conv), self.me, entry, kind, dedup, payload, now())) {
-            Some(Ok(Admission::Direct { .. })) => true,
-            Some(Err(e)) => {
-                // Without the flag nobody can tell the owner: nothing is
-                // accepted and the transport delivers the item again.
+        self.try_admit(conv, entry, kind, dedup, payload)
+            .unwrap_or_else(|e| {
                 eprintln!("engine flag: admit failed: {e}");
                 false
-            }
-            Some(Ok(Admission::Journaled { .. })) | None => false,
-        }
+            })
+    }
+
+    /// The entry point accepted (or refused) an item admitted directly: a
+    /// handover stops waiting for it.
+    pub(crate) fn confirm(&self, conv: &str) {
+        let _ = self.with(|s| s.release_direct(&key(conv), self.me));
     }
 
     /// A human stop: first the flag (a handover that has not flipped is
@@ -276,17 +298,20 @@ fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
 
 /// The entry's flag loop: take journal items, converge, carry returns.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
-    // After a restart: accept again the originals this engine claimed in its
-    // current ownership (their dedup keys make it harmless).
-    for c in &config.conversations {
-        let claimed = flag
-            .with(|s| s.claimed(&key(&c.id), flag.me))
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        for e in &claimed {
-            apply(handle, config, e, true);
-        }
+    // After a restart: apply again what this engine reserved and did not
+    // confirm (a crash between the reservation and the effect); the dedup
+    // keys make originals harmless to apply twice, and controls are
+    // idempotent (stop, resume, pause, the same objective).
+    let pending = flag
+        .with(|s| s.unapplied(flag.me))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    for e in &pending {
+        apply(handle, config, e, false);
+        let _ = flag.with(|s| s.ack(flag.me, e.seq));
     }
+    let crash_marker =
+        std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
     let mut forwarded: BTreeSet<String> = BTreeSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(40));
@@ -297,8 +322,18 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             .with(|s| s.claim(flag.me, now(), 50))
             .and_then(Result::ok)
             .unwrap_or_default();
+        // Test hook (journeys): die once right after a reservation, before
+        // its effect.
+        if let Some(marker) = crash_marker
+            .as_ref()
+            .filter(|m| !taken.is_empty() && !m.exists())
+        {
+            let _ = std::fs::write(marker, b"crashed after claim");
+            std::process::exit(9);
+        }
         for e in &taken {
             apply(handle, config, e, false);
+            let _ = flag.with(|s| s.ack(flag.me, e.seq));
         }
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
         for r in returns {

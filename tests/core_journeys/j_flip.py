@@ -267,7 +267,45 @@ def j16_flip_at_the_correction():
         p.close()
 
 
+def crash_between_reservation_and_effect():
+    """The new engine reserves a message, a return and a stop from the
+    journal and dies before applying them: after its restart each is applied
+    exactly once (deterministic crash point right after the reservation)."""
+    import os
+    p = Pair()
+    a, b, bot = p.a, p.b, p.bot
+    try:
+        p.move('topic', 'new')
+        marker = p.root / 'new-crashed-after-claim'
+        os.environ['DAIMON_TEST_CRASH_AFTER_CLAIM'] = str(marker)
+        try:
+            b.restart()
+        finally:
+            del os.environ['DAIMON_TEST_CRASH_AFTER_CLAIM']
+        b.wait('ready', lambda o: True)
+        # Journal all three before the new engine takes any: a dormant pause
+        # of its claim loop is the restart itself.
+        u, _ = bot.send(*TOPIC, 'Message reserved before the crash')
+        post_return(a, 'topic', 'Return reserved before the crash', 'ret:crash')
+        bot.send(*TOPIC, '/stop')
+        deadline = time.time() + 20
+        while time.time() < deadline and not (marker.exists() and b.proc.poll() is not None):
+            time.sleep(0.05)
+        assert marker.exists() and b.proc.poll() == 9, 'the new engine did not stop at the crash point'
+        b.start()
+        obs = b.wait('applied after the restart', lambda o: b.telegram_original(o, u)
+                     and any(x.get('dedup') == 'ret:crash' for x in o['originals'])
+                     and any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=20)
+        assert sum(1 for x in obs['originals'] if x.get('dedup') == f'tg:{u}') == 1
+        assert sum(1 for x in obs['originals'] if x.get('dedup') == 'ret:crash') == 1
+        assert b.received(b.telegram_original(obs, u)['id']) <= 1
+        assert not p.overlaps
+    finally:
+        p.close()
+
+
 run([
+    ('M4 a crash between the journal reservation and its effect loses nothing (message, return, stop)', crash_between_reservation_and_effect),
     ('M4 flip old -> new -> old: queued original, goal, retained return; late message and return at the flip; crash on each side', flip_old_new_old),
     ('M4 a human stop during the flip aborts it and leaves the conversation where it was', stop_during_flip),
     ('J16 with an engine flip at the correction', j16_flip_at_the_correction),

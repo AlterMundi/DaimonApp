@@ -758,6 +758,7 @@ pub(super) async fn deliver_alert(
     {
         return Ok(false);
     }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(entry);
     let store = &app.shared.store;
     let (record, _) = store.general_delivery_capture(
         human,

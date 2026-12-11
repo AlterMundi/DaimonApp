@@ -265,12 +265,31 @@ impl Core {
             return Ok(Some(WriterYield::NotDeclared));
         };
         let link = self.link(&sid);
+        // An existing session must have described itself: without its
+        // descriptor nobody can say whether another writer exists.
         let Some(descriptor) = link.descriptor else {
-            // No worker has described itself: nobody is known to write.
-            return Ok(Some(WriterYield::NotDeclared));
+            return Ok(None);
         };
         if !descriptor.capabilities.external_writer {
             return Ok(Some(WriterYield::NotDeclared));
+        }
+        // The evidence must be current for this handover: a probe answered
+        // after the handover hold was placed.
+        let held_since = self
+            .state
+            .holds
+            .values()
+            .filter(|h| {
+                h.owner == HANDOVER_HOLD
+                    && matches!(&h.scope, HoldScope::Conversation { id } if id == conversation)
+            })
+            .map(|h| h.expires_at.0.saturating_sub(FOREVER_MS))
+            .min();
+        let (Some(since), Some(at)) = (held_since, link.probe_at) else {
+            return Ok(None);
+        };
+        if at.0 < since {
+            return Ok(None);
         }
         Ok(link
             .probe

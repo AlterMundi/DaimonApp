@@ -539,6 +539,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
     {
         anyhow::bail!("Return journaled for the conversation's owning engine");
     }
+    let _confirm = app.shared.engine_flag.confirm_on_drop(selected.entry);
     if super::general::claude(&app.shared, selected.entry).is_some() {
         return super::general::deliver_claude(app, selected).await;
     }

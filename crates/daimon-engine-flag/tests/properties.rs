@@ -78,6 +78,7 @@ proptest! {
                             prop_assert_eq!(e, before.engine);
                             prop_assert!(!in_handover);
                             direct.push((dedup, e));
+                            s.release_direct(&key, e).unwrap();
                         }
                         Admission::Journaled { .. } => { journaled.insert(dedup); }
                     }
@@ -91,6 +92,7 @@ proptest! {
                         prop_assert_eq!(current.engine, e, "taken by a non-owner");
                         prop_assert!(!in_handover, "taken during a handover");
                         prop_assert!(taken.insert(item.dedup.clone(), e).is_none(), "taken twice");
+                        s.ack(e, item.seq).unwrap();
                     }
                 }
                 Op::Begin => {

@@ -201,6 +201,7 @@ impl Core {
         };
         let link = self.links.entry(sid.clone()).or_default();
         link.probe = Some(result.clone());
+        link.probe_at = Some(self.now);
         let Some(d) = link.descriptor.clone() else {
             return;
         };
