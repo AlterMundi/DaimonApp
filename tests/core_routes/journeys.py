@@ -202,6 +202,7 @@ def j11(route):
         obs = tg_settled(e, u)
         obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=20)
         assert shown(e, TOPIC, 'From Telegram'), 'no Telegram answer'
+        e.wait('web answer published', lambda o: any(m['kind'] == 'answer' and w in m['covers'] for m in e.web_messages('topic')))
         web = [m for m in e.web_messages('topic') if m['kind'] == 'answer' and w in m['covers']]
         assert web and web[0]['reply_to'] == 'w1', 'no web answer at the promised place'
         assert not any('From the web' in m.get('text', '') and w in m.get('x_covers', []) for m in e.bot.messages(*TOPIC))
