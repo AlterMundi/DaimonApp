@@ -1,7 +1,9 @@
 # Core rewrite M3: adapters in use
 
-Status: **M3 gate green locally on ITACA, 2026-12-11; CI pending on PR #1536;
-awaiting adversarial review (§7.11).** Milestone M3 of
+Status: **M3 gate green locally on ITACA and in CI at `55ea03dd` (run
+48789424122; job `core` green on the first attempt, the old-engine flake in
+`semantic_routing_io.py` green on rerun), 2026-12-11; awaiting adversarial
+review (§7.11).** Milestone M3 of
 [core-spec](core-spec.md) §5 and §2.1. Built on M2 (PR #1533,
 `feat/m2-core` at `0c8a585e`). Nothing is wired into production
 ([ADR 0001](adr/0001-core-beside-the-old-engine.md)); the old engine is
