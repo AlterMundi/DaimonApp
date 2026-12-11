@@ -123,26 +123,34 @@ def original_refs(binary, store):
         return refs
 
 
-def check_expected(restored, sent, expected):
+def check_expected(restored, sent, expected, web=()):
     """Compare what the restored stores hold with what the test admitted.
 
     `restored` maps (chat, thread) to the Counter of original refs read back
     from that conversation's restored store; `sent` lists the test's own
-    Telegram originals as (chat, thread, update_id); `expected` lists the
-    conversations the test created. A missing conversation fails, and so does
-    an original found anywhere but exactly once in its own conversation."""
+    Telegram originals as (chat, thread, update_id); `web` the originals its
+    web client had accepted, as (chat, thread, input_id), with chat and thread
+    None when the client chose another destination than its entry
+    conversation; `expected` lists the conversations the test created. A
+    missing conversation fails, and so does an original found anywhere but
+    exactly once in its own conversation (exactly once overall when the
+    conversation is not known to the client)."""
     for conversation in expected:
         assert conversation in restored, ('expected conversation missing after restore', conversation, sorted(restored))
-    for chat, thread, update in sent:
-        ref = f'telegram:{update}'
-        assert (chat, thread) in restored, ('conversation of a sent original missing', chat, thread, update)
+    originals = [(chat, thread, f'telegram:{update}') for chat, thread, update in sent]
+    originals += [(chat, thread, f'conversation:{ident}') for chat, thread, ident in web]
+    for chat, thread, ref in originals:
+        total = sum(c[ref] for c in restored.values())
+        if chat is None:
+            assert total == 1, ('web original lost or duplicated', ref, total)
+            continue
+        assert (chat, thread) in restored, ('conversation of a sent original missing', chat, thread, ref)
         here = restored[(chat, thread)][ref]
-        elsewhere = sum(c[ref] for key, c in restored.items() if key != (chat, thread))
-        assert here == 1 and elsewhere == 0, ('original lost, duplicated or in another conversation',
-                                              chat, thread, update, here, elsewhere)
+        assert here == 1 and total == 1, ('original lost, duplicated or in another conversation',
+                                          chat, thread, ref, here, total - here)
 
 
-def round_trip(binary, store, sent=(), expected=None, archive=None):
+def round_trip(binary, store, sent=(), expected=None, archive=None, web=()):
     """Export, verify, restore and compare every conversation of a journey store.
 
     `sent` is the test's own record of the Telegram originals it sent, as
@@ -151,7 +159,8 @@ def round_trip(binary, store, sent=(), expected=None, archive=None):
     the exported bundles. Returns {(chat, thread): restored bundle}."""
     store = pathlib.Path(store)
     assert store.exists(), ('journey store missing', str(store))
-    expected = set(expected if expected is not None else ((c, t) for c, t, _ in sent))
+    expected = set(expected if expected is not None else
+                   {(c, t) for c, t, _ in sent} | {(c, t) for c, t, _ in web if c is not None})
     with tempfile.TemporaryDirectory(prefix='continuity-round-trip-') as tmp:
         tmp = pathlib.Path(tmp)
         snapshot = tmp / 'snapshot.sqlite'
@@ -162,11 +171,13 @@ def round_trip(binary, store, sent=(), expected=None, archive=None):
         restored = {}
         bundles = {}
         for path in sorted((tmp / 'bundles').glob('*.json.gz')):
-            report = _run(binary, 'verify', path, '--store', snapshot, '--exact', *media)
-            assert report['ok'] is True, report
+            # No destination adapter in a journey: the verdict is the store's
+            # (--store-only); a native goal read differently still fails.
+            report = _run(binary, 'verify', path, '--store', snapshot, '--exact', '--store-only', *media)
+            assert report['store_restored_exactly'] is True, report
             into = tmp / 'restored' / path.name.split('.')[0]
-            again = _run(binary, 'restore', path, '--into', into, '--floor-gb', '0', *media)
-            assert again['ok'] is True, again
+            again = _run(binary, 'restore', path, '--into', into, '--floor-gb', '0', '--store-only', *media)
+            assert again['verify']['store_restored_exactly'] is True, again
             bundle = _bundle(path)
             key = (bundle['conversation']['chat'], bundle['conversation']['thread'])
             readback = tmp / 'readback' / path.name
@@ -175,5 +186,5 @@ def round_trip(binary, store, sent=(), expected=None, archive=None):
                  '--out', readback, '--floor-gb', '0', *media)
             restored[key] = collections.Counter(o['ref'] for o in _bundle(readback)['contract']['originals'])
             bundles[key] = bundle
-    check_expected(restored, sent, expected)
+    check_expected(restored, sent, expected, web)
     return bundles
