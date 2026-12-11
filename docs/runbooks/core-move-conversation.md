@@ -41,15 +41,20 @@ step taken out of order is refused.
    - nothing: `writer ID none`. The handover is aborted and the conversation
      **stays** on its engine. A quiet console is not evidence.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
-   bundle's digest. Run R1 (export/verify) as well while the old engine owns
-   the conversation.
+   bundle's digest. From the old engine: `telecodex continuity export --store
+   DB --topic KEY --out BASE.json.gz` (R1); keep `BASE.json.gz`, R3 completes
+   it. Translate it for the new core: `daimon-continuity-bridge to-core
+   BASE.json.gz KEY HARNESS BEING EMBODIMENT > CORE.json` (the harness is named
+   by the operator, never taken from a default).
 6. **Position.** `positioned ID` records the journal position up to which the
    outgoing engine received items. Anything after it is never seen by the
    outgoing engine.
-7. **Import** into the incoming engine (held: nothing runs there yet);
-   `imported ID`. An import that would reuse an id of another conversation is
+7. **Import** `CORE.json` into the incoming engine (held: nothing runs there
+   yet); `imported ID`. An import that would reuse an id of another conversation is
    refused: stop here, abort (`abort ID REASON`) and report.
-8. **Verify** on the incoming engine against the bundle. Clean:
+8. **Verify** on the incoming engine against the bundle, and against the
+   expected result built from the conversation's originals (each original
+   once, with its text and outcome). Clean:
    `verified ID clean`. Not clean: `verified ID discrepancies` aborts; the
    conversation stays.
 9. **Flip.** `flip ID`: owner and session revision change in one

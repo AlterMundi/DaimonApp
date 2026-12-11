@@ -824,7 +824,8 @@ fn outcome(state: Option<&Value>) -> String {
     match state {
         "handled" | "settled" | "accepted" | "routed" | "claude_replied" | "matrix_replied"
         | "foreground" => "settled",
-        "stop_held" => "held",
+        // Handed to the engine flag's journal for the owning engine (M4).
+        "stop_held" | "journaled" => "held",
         "undetermined" | "uncertain" | "preparation_unconfirmed" => "uncertain",
         "retained_unsent" => "retained_unsent",
         "claude_rejected" => "refused",
@@ -895,7 +896,7 @@ fn contract_view(
             .or_else(|| payload.pointer("/callback_query/message"))
             .cloned()
             .unwrap_or_default();
-        let kind = if payload.get("callback_query").is_some() {
+        let kind = if payload.get("callback_query").is_some_and(|c| !c.is_null()) {
             "callback"
         } else if message.get("voice").is_some() {
             "voice"
@@ -1368,6 +1369,15 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         false,
     )?);
     let mut conn = Connection::open(&db)?;
+    merge(&mut conn, bundle)?;
+    write_files(bundle, &db)?;
+    Ok(db)
+}
+
+/// Writes every carried row of a bundle into a store in one transaction
+/// (rows with the same key are replaced). Triggers are suspended inside the
+/// transaction and restored before it commits.
+fn merge(conn: &mut Connection, bundle: &Value) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     let tx = conn.transaction()?;
     let triggers = tx
@@ -1421,18 +1431,68 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         tx.execute_batch(sql)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn write_files(bundle: &Value, db: &Path) -> Result<()> {
     for (key, file) in bundle["files"].as_object().into_iter().flatten() {
         let (kind, name) = key.split_once('/').context("file key")?;
         ensure!(
             matches!(kind, "files" | "voice") && !name.contains('/') && !name.starts_with('.'),
             "Unexpected file key {key}"
         );
-        let dir = sidecar(&db, kind);
+        let dir = sidecar(db, kind);
         private_dir(&dir)?;
         let bytes = B64.decode(file["data"].as_str().context("file data")?)?;
         private_file(&dir.join(name), &bytes)?;
     }
-    Ok(db)
+    Ok(())
+}
+
+/// Imports a bundle into a live store (core M4, R3): the conversation's rows
+/// it carries are written (replacing rows with the same key) and then read
+/// back; the import is exact when every carried row is in the store as
+/// carried. The bundle comes from this engine's export at the earlier move,
+/// completed by the bridge with what the other engine accepted after it.
+pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
+    let failures = integrity(bundle);
+    ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
+    let mut conn = Connection::open(store)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    merge(&mut conn, bundle)?;
+    write_files(bundle, store)?;
+    let mut discrepancies = Vec::new();
+    let mut rows = 0usize;
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let columns: Vec<String> = table["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let condition = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("\"{c}\" IS ?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("SELECT COUNT(*) FROM \"{name}\" WHERE {condition}");
+        for row in table["rows"].as_array().into_iter().flatten() {
+            rows += 1;
+            let values = row
+                .as_array()
+                .context("row")?
+                .iter()
+                .map(sql_of)
+                .collect::<Result<Vec<_>>>()?;
+            let found: i64 =
+                conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?;
+            if found != 1 {
+                discrepancies.push(json!({"table": name, "row": row, "found": found}));
+            }
+        }
+    }
+    Ok(json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies}))
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -1601,6 +1661,7 @@ const USAGE: &str = "Usage:
   continuity export (--config CFG | --store DB) (--topic CHAT:THREAD | --session ID | --all) --out PATH [--floor-gb N]
   continuity verify BUNDLE (--config CFG | --store DB) [--exact]
   continuity restore BUNDLE --into EMPTY_DIR [--floor-gb N]
+  continuity import BUNDLE (--config CFG | --store DB)
   continuity summary BUNDLE
 Every write must leave the storage floor free (default 100 GiB).";
 
@@ -1738,6 +1799,15 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             )?;
             print(&report);
             ensure!(report["ok"] == json!(true), "Continuity verify failed");
+        }
+        "import" => {
+            let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
+            let report = import(&bundle, &store_path(&args)?)?;
+            print(&report);
+            ensure!(
+                report["ok"] == json!(true),
+                "Continuity import is not exact"
+            );
         }
         "restore" => {
             let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;

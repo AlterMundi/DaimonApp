@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""M4 flip with the real old engine (core-spec §2.1 M4; R2/R3 in §5.1).
+
+A fixture conversation (Telegram topic 100:7) served by the real old engine
+(a release build, with its fake Bot API and fake native app server from
+tests/goals_io.py) moves to the new core (the test entry with the reference
+adapter) and back, through the engine flag and M1's continuity bundle:
+
+- R2: begin (all ingress journaled) -> rest -> external-writer evidence ->
+  'continuity export' -> journal position -> bridge to-core -> import into
+  the new core (held) -> verify, clean and against an expected result built
+  from the originals the test sent -> a human message and a late return
+  exactly at the flip -> the old process crashes just before the flip -> the
+  conditional flip -> the new process crashes just after it -> release.
+- R3: begin -> hold, rest and the adapter's writer evidence on the new core
+  -> export -> position -> bridge to-old (the old engine's bundle completed
+  with what the new engine accepted; originals still queued are journaled
+  for the old engine under carry keys) -> 'continuity import' into the live
+  old store, exact -> verify against the expected result -> a human message
+  at the flip -> the new process crashes just before the flip -> flip -> the
+  old process crashes just after it -> release.
+
+Outcome, both ways: every original the human sent is kept and answered
+exactly once (by the engine that owned it), nothing runs on both engines,
+and the owner record names one engine at every instant.
+
+usage: j_flip_old.py <daimon-test-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> <daimon-continuity-bridge>
+"""
+import gzip
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+from goals_io import Goals  # noqa: E402  the old engine's journey fixture
+from harness import Entry, run  # noqa: E402
+
+ENTRY, ADAPTER, OLD, FLAG, BRIDGE = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:6])
+KEY = '100:7'
+ANSWER = 'Initial goal turn delivered.'
+
+
+class ApiOnly:
+    """The new engine publishes to the old fixture's Bot API; only the old
+    engine polls it (one poller per bot)."""
+
+    def __init__(self, port):
+        self.api = f'http://127.0.0.1:{port}/botFLIP'
+
+    def close(self):
+        pass
+
+
+def cli(*args, ok=True):
+    r = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=120)
+    out = json.loads(r.stdout or '{}') if r.stdout.strip().startswith(('{', '[', 'null')) else r.stdout
+    if ok:
+        assert r.returncode == 0, (args[:3], r.stdout[-3000:], r.stderr[-2000:])
+    return out
+
+
+class Flip:
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='core-flip-old-')
+        self.root = pathlib.Path(self.tmp.name)
+        self.store = str(self.root / 'flag.sqlite')
+        self.old = Goals(OLD, 'fast')
+        with open(self.old.config, 'a') as f:
+            f.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+        self.old.start()
+        self.new = Entry(ENTRY, ADAPTER, bot=ApiOnly(self.old.telegram.server_port), telegram_poll=False,
+                         conversations=[{'id': KEY, 'harness': 'reference', 'telegram': [100, 7]}],
+                         core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
+                         flag={'store': self.store, 'engine': 'new'})
+        self.sent = []   # (update id, text): the expected result is built from these
+
+    def flag(self, *args, ok=True):
+        return cli(FLAG, self.store, *args, ok=ok)
+
+    def say(self, text):
+        u = self.old.admit(text)
+        self.sent.append((u, text))
+        return u
+
+    def answers_shown(self, update):
+        # Every answer the human saw replying to that message, from either engine.
+        message = update   # the fixture's message ids equal its update ids
+        return [m for m, p in self.old.messages
+                if (p.get('reply_parameters') or {}).get('message_id') == message
+                or p.get('reply_to_message_id') == message]
+
+    def old_export(self, out):
+        cli(OLD, 'continuity', 'export', '--store', self.old.root / 'state.sqlite', '--topic', KEY, '--out', out, '--floor-gb', '0')
+        with gzip.open(out) as f:
+            return json.load(f)
+
+    def old_outcomes(self):
+        b = self.old_export(self.root / f'observe-{time.time()}.json.gz')
+        return {o['ref']: o['outcome'] for o in b['contract']['originals']}, b
+
+    def restart_old(self):
+        # A crash: the process dies without a clean shutdown.
+        self.old.process.kill()
+        self.old.process.wait(10)
+        self.old.process = None
+        self.old.start()
+
+    def close(self):
+        self.new.close()
+        self.old.close()
+        self.tmp.cleanup()
+
+
+def wait(what, pred, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if pred():
+                return
+        except (OSError, AssertionError, KeyError):
+            pass
+        time.sleep(0.1)
+    raise AssertionError(f'timed out waiting for {what}')
+
+
+def real_old_engine_flip():
+    f = Flip()
+    old, new = f.old, f.new
+    try:
+        u1 = f.say('First message, served by the old engine')
+        wait('old answer', lambda: sum(ANSWER in m['text'] for m, _ in old.messages) == 1)
+        old.idle()
+
+        # ---- R2: old -> new ------------------------------------------
+        h = f.flag('begin', KEY, 'new', 600000)
+        wait('old at rest', lambda: not f.old_outcomes()[1]['contract']['native']['running'])
+        f.flag('at-rest', h['id'])
+        # The old engine serves this topic through a harness that declares no
+        # external writer (a console adapter's evidence is its own, M3).
+        f.flag('writer', h['id'], 'not-declared')
+        base = f.root / 'base.json.gz'
+        m1 = f.old_export(base)
+        f.flag('exported', h['id'], m1['sha256'])
+        f.flag('positioned', h['id'])
+        core = cli(BRIDGE, 'to-core', base, KEY, 'reference', 'test-being', 'test-body')
+        assert new.request('POST', '/v1/handover/import', core).get('hold'), 'import refused'
+        f.flag('imported', h['id'])
+        verify = new.request('POST', '/v1/handover/verify', core)
+        assert verify['clean'], verify
+        # Exact against the expected result built from what the test sent.
+        obs = new.observe()
+        got = {o['dedup']: (o['text'], o['outcome']) for o in obs['originals'] if o['conversation'] == KEY}
+        expected = {f'tg:{u}': (t, 'settled') for u, t in f.sent}
+        assert got == expected, (got, expected)
+        f.flag('verified', h['id'], 'clean')
+        # Exactly at the flip: a human message (the old engine polls it and
+        # journals it) and a late return on the new engine's return entry.
+        u2 = f.say('Human message exactly at the flip')
+        new.request('POST', f'/v1/conversations/{KEY}/returns', {'text': 'Late return at the flip', 'dedup': 'ret:1'})
+        wait('journaled', lambda: {e['dedup'] for e in f.flag('journal', KEY)} >= {f'tg:{u2}', 'ret:1'}, 15)
+        f.restart_old()                          # crash just before the flip
+        owner = f.flag('flip', h['id'])
+        assert owner['engine'] == 'new' and owner['revision'] == 1, owner
+        new.restart()                            # crash just after it
+        f.flag('release', h['id'])
+        obs = new.wait('served on the new engine', lambda o: all(
+            any(x['dedup'] == d and x['outcome'] == 'settled' for x in o['originals']) for d in (f'tg:{u2}', 'ret:1')), timeout=30)
+        u3 = f.say('After the move')
+        obs = new.wait('new engine answers', lambda o: any(x['dedup'] == f'tg:{u3}' and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
+        assert sum(ANSWER in m['text'] for m, _ in old.messages) == 1, 'the old engine answered after the move'
+        for u in (u2, u3):
+            o = next(x for x in obs['originals'] if x['dedup'] == f'tg:{u}')
+            assert o['answers'] == 1 and new.received(o['id']) == 1, o
+
+        # ---- R3: new -> old ------------------------------------------
+        h = f.flag('begin', KEY, 'old', 600000)
+        new.request('POST', '/v1/handover/hold', {'conversation': KEY, 'handover': h['id']})
+        new.wait('new at rest', lambda _: new.request('GET', f'/v1/handover/rest/{KEY}').get('at_rest'))
+        f.flag('at-rest', h['id'])
+        new.request('GET', f'/v1/handover/probe/{KEY}')
+        wait('writer evidence', lambda: new.request('GET', f'/v1/handover/rest/{KEY}')['writer'] is not None, 5)
+        writer = new.request('GET', f'/v1/handover/rest/{KEY}')['writer']
+        f.flag('writer', h['id'], 'not-declared' if writer['writer'] == 'not_declared' else writer['evidence'])
+        core = new.request('GET', f'/v1/handover/export/{KEY}')
+        f.flag('exported', h['id'], core['digest'])
+        f.flag('positioned', h['id'])
+        (f.root / 'core.json').write_text(json.dumps(core))
+        back = f.root / 'back.json.gz'
+        carry = cli(BRIDGE, 'to-old', f.root / 'core.json', base, back)['carry']
+        for update in carry:
+            f.flag('admit', KEY, 'new', 'telegram', 'human', f'carry:tg:{update["update_id"]}', json.dumps(update))
+        report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
+        assert report['ok'] and not report['discrepancies'], report
+        f.flag('imported', h['id'])
+        outcomes, _ = f.old_outcomes()
+        expected = {f'telegram:{u}': 'settled' for u, _ in f.sent}
+        assert {k: v for k, v in outcomes.items() if k.startswith('telegram:')} == expected, (outcomes, expected)
+        f.flag('verified', h['id'], 'clean')
+        u4 = f.say('Human message exactly at the flip back')
+        wait('journaled', lambda: f'tg:{u4}' in {e['dedup'] for e in f.flag('journal', KEY)}, 15)
+        new.restart()                            # crash just before the flip back
+        owner = f.flag('flip', h['id'])
+        assert owner['engine'] == 'old' and owner['revision'] == 2, owner
+        f.restart_old()                          # crash just after it
+        f.flag('release', h['id'])
+        try:
+            wait('the old engine answers the message sent at the flip back',
+                 lambda: f.old_outcomes()[0].get(f'telegram:{u4}') == 'settled', 40)
+        except AssertionError:
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            print('updates', db.execute('select update_id,status from incoming_updates').fetchall(),
+                  'turns', db.execute('select id,status,prompt from turns').fetchall(),
+                  'busy', db.execute('select busy from sessions').fetchall())
+            fl = sqlite3.connect(f.store)
+            print('cursors', fl.execute('select * from cursors').fetchall(), fl.execute('select seq,taken_by from journal').fetchall(),
+                  'owner', fl.execute('select * from owners').fetchall(), 'handovers', fl.execute('select id,step from handovers').fetchall())
+            old.process.kill()
+            print('old stderr', old.process.communicate(timeout=10)[1][-3000:])
+            raise
+        u5 = f.say('Back on the old engine')
+        wait('old engine serves again', lambda: f.old_outcomes()[0].get(f'telegram:{u5}') == 'settled', 40)
+        outcomes, _ = f.old_outcomes()
+        for u, _ in f.sent:
+            assert outcomes.get(f'telegram:{u}') == 'settled', (u, outcomes)
+        # Answered once each: by the old engine (u1, u4, u5) or the new one
+        # (u2, u3), never by both. The old engine's history (its bundle's
+        # turns) has one completed turn per message it served, and the ones
+        # the new engine answered were carried into it by R3 (C2).
+        _, bundle = f.old_outcomes()
+        cols = bundle['tables']['turns']['columns']
+        turns = [dict(zip(cols, r)) for r in bundle['tables']['turns']['rows']]
+        for u, text in f.sent:
+            served = [t for t in turns if t['prompt'] == text and t['status'] == 'completed']
+            assert len(served) == 1, (text, served)
+        new_obs = new.observe()
+        for u in (u1, u4, u5):
+            o = next((x for x in new_obs['originals'] if x['dedup'] == f'tg:{u}'), None)
+            assert o is None or new.received(o['id']) == 0, f'update {u} ran on the new engine'
+        history = [e['event'] for e in f.flag('history', KEY)]
+        assert history.count('flipped') == 2 and 'aborted' not in history, history
+    finally:
+        f.close()
+
+
+run([('M4 flip of a real old-engine conversation old -> new -> old, late message and return at the flip, crash on each side', real_old_engine_flip)])

@@ -23,14 +23,14 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-NEW = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys']
+NEW = ['crates/daimon-core', 'crates/daimon-continuity-bridge', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys']
 HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys']
-NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-engine-flag/src', 'crates/daimon-test-entry/src', 'adapters/reference/src']
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-continuity-bridge/src', 'crates/daimon-engine-flag/src', 'crates/daimon-test-entry/src', 'adapters/reference/src']
 HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
 SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
 # The engine flag (M4) depends on neither engine; both depend on it.
-CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-adapter-reference': ['daimon-core'],
+CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-continuity-bridge': ['daimon-core'], 'daimon-adapter-reference': ['daimon-core'],
           'daimon-test-entry': ['daimon-core', 'daimon-engine-flag'], 'daimon-conformance': ['daimon-core']}
 # What the old engine may depend on among the new crates: only the flag, so
 # its entry points resolve the owner (M4); never the new core itself.
@@ -72,7 +72,7 @@ def main():
         for i, line in enumerate(text.splitlines(), 1):
             if HOST.search(line) or SECRET.search(line):
                 findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
-    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs', 'tests/adapter_conformance/src/lib.rs']:
+    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs', 'crates/daimon-continuity-bridge/src/lib.rs', 'crates/daimon-continuity-bridge/src/main.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs', 'tests/adapter_conformance/src/lib.rs']:
         if '#![forbid(unsafe_code)]' not in (ROOT / root).read_text():
             findings.append(f'unsafe code not forbidden: {root}')
     for line in findings:

@@ -191,6 +191,18 @@ pub(super) async fn command(
             chat_id: cfg.entry().chat_id,
             thread_id,
         };
+        // Core M4: a thread-only stop of one conversation goes to the engine
+        // flag first (it aborts a handover that has not flipped), then to the
+        // owner; when the new engine owns it, the stop is journaled for it.
+        if app.shared.engine_flag.stop_first(
+            key,
+            crate::engine_flag::EntryPoint::OwnerSocket,
+            &format!("owner:interrupt-turn:{thread_id}:{local_turn}"),
+            || serde_json::json!({ "op": "stop", "command": "topics interrupt-turn", "local_turn": local_turn }),
+        )? == crate::engine_flag::Route::Journaled
+        {
+            return Ok(serde_json::json!({ "requested": true, "journaled": true }));
+        }
         anyhow::ensure!(
             app.shared.store.session_creator(key)? == human,
             "Topic owner changed"

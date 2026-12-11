@@ -54,6 +54,20 @@ pub struct ConversationBundle {
 }
 
 impl ConversationBundle {
+    /// A bundle of the given documents, with its digest (used by the
+    /// translation from another engine's continuity bundle).
+    pub fn new(
+        conversation: ConversationId,
+        docs: BTreeMap<String, BTreeMap<String, Value>>,
+    ) -> Self {
+        Self {
+            format: BUNDLE_FORMAT.into(),
+            conversation,
+            digest: digest(&docs),
+            docs,
+        }
+    }
+
     /// Recomputes the digest; a bundle is intact when it matches.
     pub fn intact(&self) -> bool {
         digest(&self.docs) == self.digest

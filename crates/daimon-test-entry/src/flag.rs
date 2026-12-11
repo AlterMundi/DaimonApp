@@ -190,8 +190,16 @@ pub(crate) fn apply_return(
 fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only: bool) {
     let conv = e.conversation.as_str();
     match (e.entry, e.kind) {
-        (EntryPoint::Telegram, _) => {
+        (EntryPoint::Telegram, kind) => {
             if let Some((c, item)) = telegram_item(config, &e.payload) {
+                // The old engine journals a typed stop order inside a message
+                // as a control: it is the human's stop of the conversation.
+                let item = match item {
+                    crate::TelegramItem::Original(_) if kind == IngressKind::Control => {
+                        crate::TelegramItem::Command("stop".into())
+                    }
+                    other => other,
+                };
                 let command = matches!(item, crate::TelegramItem::Command(_));
                 if !(originals_only && command) {
                     apply_telegram(handle, &c, item);

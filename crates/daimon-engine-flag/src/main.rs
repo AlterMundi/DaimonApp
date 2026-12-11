@@ -20,6 +20,7 @@
 //! daimon-engine-flag STORE release ID
 //! daimon-engine-flag STORE abort ID REASON
 //! daimon-engine-flag STORE stop KEY
+//! daimon-engine-flag STORE admit KEY old|new ENTRY human|return|control DEDUP PAYLOAD_JSON
 //! daimon-engine-flag STORE recover
 //! ```
 
@@ -87,6 +88,20 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "release" => value(store.release(arg(args, 1)?, t)),
         "abort" => value(store.abort(arg(args, 1)?, arg(args, 2)?, t)),
         "stop" => value(store.stop(&key()?, t)),
+        "admit" => {
+            let receiving = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
+            let entry = daimon_engine_flag::EntryPoint::ALL
+                .into_iter()
+                .find(|e| e.as_str() == arg(args, 3).unwrap_or_default())
+                .ok_or("unknown entry point")?;
+            let kind = match arg(args, 4)? {
+                "human" => daimon_engine_flag::IngressKind::Human,
+                "return" => daimon_engine_flag::IngressKind::Return,
+                _ => daimon_engine_flag::IngressKind::Control,
+            };
+            let payload: Value = serde_json::from_str(arg(args, 6)?).map_err(|e| e.to_string())?;
+            value(store.admit(&key()?, receiving, entry, kind, arg(args, 5)?, &payload, t))
+        }
         "recover" => value(store.recover(t)),
         other => Err(format!("unknown command {other}")),
     }

@@ -1000,6 +1000,39 @@ impl Store {
         Ok(())
     }
 
+    /// Core M4: the update went to the engine flag's ingress journal for the
+    /// conversation's owning engine. It was never exposed to a native session
+    /// here, so a restart does not mark it uncertain.
+    pub fn mark_update_journaled(&self, update_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE incoming_updates SET status='journaled',updated_at=?2
+             WHERE update_id=?1 AND status IN ('received','processing')",
+            params![update_id, now_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Core M4: this engine took the update from the engine flag's journal
+    /// (it owns the conversation again, or the update was carried back from
+    /// the other engine, which never ran it): it is dispatched here now.
+    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(?1,?2,'processing',?3,?4)
+             ON CONFLICT(update_id) DO UPDATE SET status='processing',instance_id=?3,updated_at=?4
+             WHERE incoming_updates.status NOT IN ('settled','handled')",
+            params![
+                update.update_id,
+                serde_json::to_string(update)?,
+                self.instance_id,
+                now_string()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

@@ -524,6 +524,10 @@ jobs:
           for journey in stopping_io ingress_io original_delivery_io media_steer_io late_originals_io provider_quota_io routed_native_returns_io; do
             python3 -B "tests/$journey.py" "$RUNNER_TEMP/flagged-telecodex"
           done
+      - name: Flip of a real old-engine conversation to the new core and back (core M4 gate, R2/R3)
+        run: |
+          cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
+          python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge
   text-io-matrix:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
@@ -863,9 +867,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
       - name: Build the reference adapter, the test entry and the suite
@@ -874,6 +878,8 @@ jobs:
         run: cargo test --locked -p daimon-core
       - name: Engine flag, R2/R3 handover, property tests (M4)
         run: cargo test --locked -p daimon-engine-flag
+      - name: Translation between the engines' bundles (M4)
+        run: cargo test --locked -p daimon-continuity-bridge
       - name: Conformance suite, reference adapter under every profile (A.4)
         run: cargo test --locked -p daimon-conformance
       - name: Parity journeys J1-J5, J7, J16 and the flip journeys through the test entry (M2, M4 gates)

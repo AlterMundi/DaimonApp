@@ -266,6 +266,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-continuity-bridge"
+version = "0.1.0"
+dependencies = [
+ "daimon-core",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "daimon-core"
 version = "0.1.0"
 dependencies = [

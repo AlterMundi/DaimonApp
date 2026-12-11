@@ -19,6 +19,8 @@ PARTS = [
     # M4: the entry flag shared by both engines (A.5: added within budget).
     ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_500, 'core'),
     ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
+    # M4: the translation between the engines' bundles (R2/R3).
+    ('continuity bridge (crates/daimon-continuity-bridge)', ['crates/daimon-continuity-bridge/src'], 1_000, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     ('modules (none yet)', [], 30_000, 'modules'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),

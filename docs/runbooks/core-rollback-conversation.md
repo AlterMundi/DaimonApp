@@ -19,7 +19,14 @@ land.
 5. **Export** from the engine that owns it now, **including everything it
    accepted after the flip**; `exported ID DIGEST`.
 6. **Position**: `positioned ID` (the new engine's cursor).
-7. **Import** into the old engine (held); `imported ID`.
+7. **Translate and import** into the old engine: `daimon-continuity-bridge
+   to-old CORE.json BASE.json.gz BACK.json.gz` completes the bundle the old
+   engine exported at R2 with what the new engine accepted and answered, and
+   prints the Telegram originals still queued there. Journal each of these
+   for the old engine: `daimon-engine-flag STORE admit KEY new telegram human
+   carry:tg:N 'UPDATE'`. Then `telecodex continuity import BACK.json.gz --store
+   DB` writes it into the live store and reads every carried row back. It
+   must report `ok`. Then `imported ID`.
 8. **Verify** against the bundle; `verified ID clean` (or abort).
 9. **Flip back**: `flip ID` (the conditional write; the revision increments
    again).
@@ -34,10 +41,6 @@ Stops and crashes behave as in R2: a stop before the flip leaves the
 conversation on the new engine; a crash leaves the owner the record names;
 `recover` aborts or releases what a crashed driver left.
 
-## Current limit
+## Verified by
 
-The import of a bundle into the old engine (translation of the new core's
-documents into the old engine's tables) is not written yet (ADR 0008,
-Consequences). Until it is, R3 is exercised between two engines of the new
-core (`tests/core_journeys/j_flip.py`, the way back of the flip journey),
-and no real conversation is moved (§0).
+`tests/core_journeys/j_flip_old.py` moves a conversation of the real old engine (release build) to the new core and back. It covers a human message at each flip, a late return on the way there, and a crash on each side of each flip. The gaps in what the translation carries are listed in [the M4 gate record](../core-m4-gate.md#gaps-and-limits).

@@ -269,8 +269,17 @@ pub(super) async fn engine_flag_loop(app: App) {
         };
         for item in taken {
             match item.entry {
+                // This engine owns the conversation and took the item: it
+                // runs here (also an original carried back by R3, which the
+                // driver journals under a carry key).
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
-                    Ok(update) => run_journaled_update(&app, update).await,
+                    Ok(update) => match app.shared.store.take_journaled_update(&update) {
+                        Ok(()) => run_update_here(&app, update).await,
+                        Err(error) => tracing::error!(
+                            seq = item.seq,
+                            "Journaled Telegram update not taken: {error:#}"
+                        ),
+                    },
                     Err(error) => tracing::error!(
                         seq = item.seq,
                         "Journaled Telegram update unreadable: {error:#}"
@@ -341,7 +350,13 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         .as_ref()
         .and_then(|message| message.text.as_deref())
         .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
-        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"));
+        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
+        // A typed stop order inside an ordinary message is a stop too.
+        || update
+            .message
+            .as_ref()
+            .and_then(|message| message.text.as_deref())
+            .is_some_and(crate::stop_phrase::is_stop_order);
     let dedup = format!("tg:{}", update.update_id);
     let payload = || serde_json::to_value(update).unwrap_or_default();
     if stop {
@@ -359,7 +374,12 @@ async fn run_journaled_update(app: &App, update: Update) {
     match engine_flag_route(app, &update) {
         Ok(Route::Here) => {}
         // In the ingress journal for the owning engine: not accepted here.
-        Ok(Route::Journaled) => return,
+        Ok(Route::Journaled) => {
+            if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
+                tracing::error!("Could not record a journaled Telegram update: {error:#}");
+            }
+            return;
+        }
         Err(error) => {
             // Nobody can tell the owner: nothing is accepted; the update
             // stays admitted and undispatched in this engine's journal.
@@ -367,6 +387,11 @@ async fn run_journaled_update(app: &App, update: Update) {
             return;
         }
     }
+    run_update_here(app, update).await;
+}
+
+/// Runs an update this engine accepted (after its owner was resolved).
+async fn run_update_here(app: &App, update: Update) {
     let id = update.update_id;
     let result = HUMAN_UPDATE_ID
         .scope(id, Box::pin(app.process_update(update)))

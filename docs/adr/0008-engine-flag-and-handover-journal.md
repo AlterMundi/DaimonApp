@@ -73,7 +73,10 @@ owner.
   they are journaled and retry them; the retry is accepted only once the old
   engine owns the conversation again and took that journal item itself. An
   item the other engine took stays journaled for good, so it never runs twice.
-- Translating the old engine's store into the new core's documents (and
-  back) is the remaining part of R2/R3 for the old engine: until it exists,
-  the flip journeys run between two engines of the new core, the old engine
-  routes and journals, and no real conversation moves (§0 still blocks M5).
+- The translation between the engines (`crates/daimon-continuity-bridge`)
+  uses M1's bundle as the interchange in both directions; the old engine
+  imports a bundle into its live store with `continuity import` and reads
+  every carried row back. Updates the old engine journals are recorded as
+  `journaled` in its own ingress journal, so a restart never marks them
+  uncertain; when the old engine takes one back from the flag journal it
+  dispatches it as its own.
