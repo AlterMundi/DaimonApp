@@ -68,9 +68,25 @@ old engine), `scripts/core_boundaries.py` 0 findings.
 | Adapter: reference | 1,004 | 1,500 |
 | Old engine: `src/engine_flag.rs` and the entry-point hooks | about 300 | — |
 
+## What the translation carries
+
+| Item (contract) | Old → new core | New core → old |
+|---|---|---|
+| Telegram originals (C4) | Original: text, return address, dedup key, outcome | Status of the existing row, or a new row; still queued: journaled for the old engine (carry key) |
+| Web originals of the entry conversation (C4) | Original on the web surface, dedup `web:ID` | `conversation_inputs` phase or a new row; still queued: journaled for the old engine's web entry |
+| Voice and attributed transcripts (C4) | `voice_transcript` with the attributed transcript as text (Telegram: `interaction_voice_inputs`; web: the input's voice) | Carried back with the original |
+| Attachments (C4) | Core attachments (digest, size, type); the bytes M1 carries are written to the incoming engine's file store | The old rows keep their references |
+| Session-request instructions (C5) | Original `instruction:ID` | Stays retained in the old store. One the new engine took stays journaled, so it never runs twice |
+| Retained returns (C4) | Original from the returns table | `engine_flag_returns`: `retained` or `submitted` |
+| Consultations (C5) | Consultation, open or returned | `answered_at` once returned |
+| Deliveries in flight (C4) | Per destination and part: published stays published, possibly sent stays **uncertain**, proven unsent is pending | A part the new engine published is `sent` with its message; an uncertain one stays as it was |
+| Goal (C5), native session (C3), history (C2) | Goal; old session archived, seeded new session | Goal; the new engine's answers become turns |
+
+**Late external returns on the way back.** A return that arrives for the conversation while the old engine does not own it is journaled. Once the old engine owns the conversation again, it lands as the old engine's own retained return in `engine_flag_returns`, keyed by its dedup. It is handed to a turn once and recorded as `submitted` before it is handed, so it is never handed twice. `j_flip_old.py` sends such a return at the flip back and checks that it lands once and that a turn serves it. A return the new engine served on the way there comes back as `submitted`.
+
 ## Gaps and limits
 
-- **What the translation carries.** Telegram originals with their outcomes, the goal, the native session (archived, with a seeded new one), and the history of answers in both directions. It does not carry yet: web-client originals of the entry conversation (`conversation_inputs`), voice captures and attachments as core attachments, consultations and session-request instructions, or deliveries in flight. Rest excludes deliveries and submissions in flight, and `continuity verify` stops a move whose bundle has a loss. The old engine has no import of a foreign return: a late return arriving at the flip *back* to the old engine is journaled for it, and it waits there. The old engine's own instructions are retried from its store, so they are not affected.
-- **External-writer evidence** comes from contract 1.1 (`ProbeResult.writer_yielded`), and the reference adapter reports it. The Claude console adapter must report it (M3). Until then its conversations stay where they are. The old engine side of the journey declares no external writer.
-- **Old-engine continuations under a handover**: no new original reaches the old engine while it is handing over, because the flag journals everything. A native goal that continues by itself inside the native session is not suppressed by the old engine. Rest waits for the session to be idle.
-- **No production host of the new core** exists yet: the test entry is the new engine in the journeys. Both engines open the flag store as a file on the same body, and a cross-body fence (§6.1) is M5 work.
+- **Mapping checked against synthetic rows.** The translation of web originals, voice, files, instructions, consultations and deliveries is checked against synthetic rows (`crates/daimon-continuity-bridge/tests/bridge.rs`). The real-engine journey exercises Telegram originals, retained returns and history. Rows of these kinds from a live store should be checked in M5's per-conversation verify.
+- **Cross-engine consultations.** A consultation whose other side stays on the old engine is carried with its state. The return path across engines is the journal (proven core to core).
+- **External-writer evidence.** It comes from contract 1.1 (`ProbeResult.writer_yielded`); the Claude console adapter must report it (M3).
+- **No production host of the new core** exists yet. The flag store is a file on one body, and a cross-body fence (§6.1) is M5 work.

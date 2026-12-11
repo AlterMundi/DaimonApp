@@ -145,3 +145,128 @@ fn core_to_old_carries_the_new_engines_answers_and_queued_originals() {
     stamp(&mut again);
     assert_eq!(again["sha256"], back.bundle["sha256"]);
 }
+
+fn rich() -> Value {
+    let mut b = m1();
+    let t = &mut b["tables"];
+    t["conversation_inputs"] = json!({"columns": ["id", "human_id", "session_id", "native_thread", "phase", "local_turn", "retired", "doc", "instance_id", "created_at"], "rows": [
+        ["w1", 100, 1, "native-7", "settled", 1, 0, json!({"binding": "b", "id": "w1", "text": "typed on the web", "files": [{"sha256": "aa"}]}).to_string(), "i", "t"],
+        ["w2", 100, 1, "native-7", "queued", null, 0, json!({"binding": "b", "id": "w2", "text": "the transcript", "voice": {"audio_sha256": "bb", "transcription": {"capture_id": "c"}}}).to_string(), "i", "t"]]});
+    t["interaction_voice_inputs"] = json!({"columns": ["update_id", "human_id", "session_id", "native", "phase", "text", "source", "instance_id"], "rows": [[2, 100, 1, "native-7", "committed", "spoken words", "asr", "i"]]});
+    t["interaction_instructions"] = json!({"columns": ["id", "input_id", "session_id", "sequence", "phase", "doc", "instance_id"], "rows": [["in1", "s1", 1, 1, "queued", json!({"text": "please check the result"}).to_string(), "i"]]});
+    t["arbiter_consultations"] = json!({"columns": ["request_id", "human_id", "arbiter_chat", "arbiter_topic", "caller_chat", "caller_topic", "parent_instruction", "reason", "evidence", "request_tokens", "requested_at", "charged_at", "answered_at"], "rows": [["r1", 100, 100, 9, 100, 7, "in1", "is it fair?", "", 1, 10, 10, null]]});
+    t["topic_publications"] = json!({"columns": ["id", "local_turn", "session_id", "human_id", "kind", "source", "body", "phase", "instance_id", "created_at"], "rows": [[5, 1, 1, 100, "native", "s", "answer", "sending", "i", "t"]]});
+    t["topic_publication_parts"] = json!({"columns": ["publication", "part", "body", "phase", "message_id"], "rows": [[5, 0, "first part", "sent", 900], [5, 1, "second part", "unconfirmed", null], [5, 2, "third part", "pending", null]]});
+    t["engine_flag_returns"] = json!({"columns": ["dedup", "chat_id", "thread_id", "human_id", "text", "phase", "updated_at"], "rows": [["ret:9", 100, 7, 100, "a retained return", "retained", "t"]]});
+    b["files"] = json!({"files/aa": {"sha256": "aa", "bytes": 3, "data": "YWJj"}, "voice/w2": {"sha256": "bb", "bytes": 1, "data": "eA=="}});
+    stamp(&mut b);
+    b
+}
+
+#[test]
+fn everything_the_contract_names_is_carried_both_ways() {
+    let base = rich();
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let o = &core_bundle.docs["original"];
+    assert_eq!(o["o-web-w1"]["surface"], "web");
+    assert_eq!(o["o-web-w1"]["attachments"][0]["digest"], "sha256:aa");
+    assert_eq!(o["o-web-w2"]["kind"]["kind"], "voice_transcript");
+    assert_eq!(o["o-web-w2"]["text"], "the transcript");
+    assert_eq!(
+        o["o-tg2"]["text"], "spoken words",
+        "a voice clip's attributed transcript"
+    );
+    assert_eq!(o["o-instr-in1"]["dedup"], "instruction:in1");
+    assert_eq!(o["o-ret-ret-9"]["phase"]["phase"], "queued");
+    let c = &core_bundle.docs["consultation"]["c-r1"];
+    assert_eq!(c["from"], "100:7");
+    assert_eq!(c["to"], "100:9");
+    assert_eq!(c["state"]["state"], "open");
+    let d = &core_bundle.docs["delivery"];
+    assert_eq!(d["d-pub5-0"]["state"]["state"], "published");
+    assert_eq!(
+        d["d-pub5-1"]["state"]["state"], "uncertain",
+        "possibly sent stays uncertain"
+    );
+    assert_eq!(d["d-pub5-2"]["state"]["state"], "pending", "proven unsent");
+    assert_eq!(d["d-pub5-1"]["parts"], 3);
+    assert_eq!(daimon_continuity_bridge::carried_files(&base).len(), 2);
+    // The new core imports and verifies all of it.
+    let mut core = Core::open(
+        Store::memory().unwrap(),
+        CoreConfig::default(),
+        Timestamp(1),
+    )
+    .unwrap();
+    core.import_conversation(Timestamp(3), &core_bundle)
+        .unwrap();
+    assert!(core.verify_conversation(&core_bundle).unwrap().is_empty());
+
+    // Back: the new engine answered the web voice original, published the
+    // proven-unsent part, and the retained return was served.
+    let mut docs = core_bundle.docs.clone();
+    docs.get_mut("original")
+        .unwrap()
+        .get_mut("o-web-w2")
+        .unwrap()["phase"] = json!({"phase": "answered"});
+    docs.get_mut("original")
+        .unwrap()
+        .get_mut("o-ret-ret-9")
+        .unwrap()["phase"] = json!({"phase": "answered"});
+    docs.get_mut("delivery")
+        .unwrap()
+        .get_mut("d-pub5-2")
+        .unwrap()["state"] = json!({"state": "published", "message": "901", "at": 5});
+    docs.get_mut("consultation")
+        .unwrap()
+        .get_mut("c-r1")
+        .unwrap()["state"] = json!({"state": "returned", "original": "o-x"});
+    let mut web_new = docs["original"]["o-web-w1"].clone();
+    web_new["id"] = json!("o-web-w3");
+    web_new["dedup"] = json!("web:w3");
+    web_new["phase"] = json!({"phase": "queued"});
+    docs.get_mut("original")
+        .unwrap()
+        .insert("o-web-w3".into(), web_new);
+    let changed =
+        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+    let back = core_to_old(&changed, &base, "@20").unwrap();
+    let rows = |t: &str| -> Vec<Value> {
+        back.bundle["tables"][t]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert!(
+        rows("conversation_inputs")
+            .iter()
+            .any(|r| r[0] == "w2" && r[4] == "settled")
+    );
+    assert!(
+        rows("conversation_inputs")
+            .iter()
+            .any(|r| r[0] == "w3" && r[4] == "retained")
+    );
+    assert_eq!(back.carry_web.len(), 1);
+    assert!(
+        rows("engine_flag_returns")
+            .iter()
+            .any(|r| r[0] == "ret:9" && r[5] == "submitted")
+    );
+    assert!(
+        rows("topic_publication_parts")
+            .iter()
+            .any(|r| r[1] == 2 && r[3] == "sent" && r[4] == 901)
+    );
+    assert!(
+        rows("topic_publication_parts")
+            .iter()
+            .any(|r| r[1] == 1 && r[3] == "unconfirmed"),
+        "uncertain stays uncertain"
+    );
+    assert!(
+        rows("arbiter_consultations")
+            .iter()
+            .any(|r| r[0] == "r1" && r[12] == 20)
+    );
+}

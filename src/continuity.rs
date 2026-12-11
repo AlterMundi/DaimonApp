@@ -100,6 +100,11 @@ const RULES: &[(&str, Class, &str)] = &[
     ("late_original_packets", C("C4 originals"), "session_id=:s"),
     ("general_deliveries", C("C4 deliveries"), "session_id=:s"),
     (
+        "engine_flag_returns",
+        C("C4 retained returns (core M4)"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
         "interaction_results",
         C("C2 C4 results"),
         "local_turn IN @TURNS",
@@ -1379,6 +1384,9 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// transaction and restored before it commits.
 fn merge(conn: &mut Connection, bundle: &Value) -> Result<()> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
+    // A table this engine creates on first use (core M4) may be carried
+    // before the store ever used it.
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
     let tx = conn.transaction()?;
     let triggers = tx
         .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?

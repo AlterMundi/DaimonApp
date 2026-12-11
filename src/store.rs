@@ -310,6 +310,13 @@ use crate::{
 
 pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was lost";
 
+/// Core M4: retained returns from outside this engine (see
+/// `Store::engine_flag_return_retain`). One row per return; bounded by the
+/// conversation's returns.
+pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_flag_returns(
+    dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
+    text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
+
 pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
@@ -998,6 +1005,57 @@ impl Store {
             return Err(anyhow!("telegram update cannot start another turn"));
         }
         Ok(())
+    }
+
+    /// Core M4: a return from outside this engine (journaled for it while
+    /// another engine owned the conversation, or carried back by R3) becomes
+    /// this engine's own retained return. Keyed by its dedup: retained once.
+    pub fn engine_flag_return_retain(
+        &self,
+        key: SessionKey,
+        human: i64,
+        dedup: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO engine_flag_returns(dedup,chat_id,thread_id,human_id,text,phase,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'retained',?6)",
+            params![dedup, key.chat_id, key.thread_id, human, text, now_string()],
+        )? == 1)
+    }
+
+    /// Retained returns not yet handed to a turn (oldest first).
+    pub fn engine_flag_returns_due(&self) -> Result<Vec<(String, SessionKey, i64, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let mut q = conn.prepare(
+            "SELECT dedup,chat_id,thread_id,human_id,text FROM engine_flag_returns WHERE phase='retained' ORDER BY rowid LIMIT 16",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    SessionKey {
+                        chat_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                    },
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The return was handed to a turn: satisfied, never handed again.
+    pub fn engine_flag_return_submitted(&self, dedup: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase='submitted',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            params![dedup, now_string()],
+        )? == 1)
     }
 
     /// Core M4: the update went to the engine flag's ingress journal for the
@@ -2461,6 +2519,7 @@ impl Store {
 
             ",
         )?;
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,

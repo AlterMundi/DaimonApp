@@ -147,7 +147,7 @@ def real_old_engine_flip():
         m1 = f.old_export(base)
         f.flag('exported', h['id'], m1['sha256'])
         f.flag('positioned', h['id'])
-        core = cli(BRIDGE, 'to-core', base, KEY, 'reference', 'test-being', 'test-body')
+        core = cli(BRIDGE, 'to-core', base, KEY, 'reference', 'test-being', 'test-body', f.root / 'files')
         assert new.request('POST', '/v1/handover/import', core).get('hold'), 'import refused'
         f.flag('imported', h['id'])
         verify = new.request('POST', '/v1/handover/verify', core)
@@ -191,9 +191,11 @@ def real_old_engine_flip():
         f.flag('positioned', h['id'])
         (f.root / 'core.json').write_text(json.dumps(core))
         back = f.root / 'back.json.gz'
-        carry = cli(BRIDGE, 'to-old', f.root / 'core.json', base, back)['carry']
-        for update in carry:
+        carried = cli(BRIDGE, 'to-old', f.root / 'core.json', base, back)
+        for update in carried['carry']:
             f.flag('admit', KEY, 'new', 'telegram', 'human', f'carry:tg:{update["update_id"]}', json.dumps(update))
+        for web in carried['carry_web']:
+            f.flag('admit', KEY, 'new', 'web', 'human', f'carry:web:{web["id"]}', json.dumps({'submit': web['submit']}))
         report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
         assert report['ok'] and not report['discrepancies'], report
         f.flag('imported', h['id'])
@@ -202,7 +204,11 @@ def real_old_engine_flip():
         assert {k: v for k, v in outcomes.items() if k.startswith('telegram:')} == expected, (outcomes, expected)
         f.flag('verified', h['id'], 'clean')
         u4 = f.say('Human message exactly at the flip back')
-        wait('journaled', lambda: f'tg:{u4}' in {e['dedup'] for e in f.flag('journal', KEY)}, 15)
+        # A late external return on the way back: it arrives at the new
+        # engine's return entry exactly at the flip and is journaled for the
+        # old engine, which keeps it as its own retained return.
+        new.request('POST', f'/v1/conversations/{KEY}/returns', {'text': 'Late return at the flip back', 'dedup': 'ret:2'})
+        wait('journaled', lambda: {e['dedup'] for e in f.flag('journal', KEY)} >= {f'tg:{u4}', 'ret:2'}, 15)
         new.restart()                            # crash just before the flip back
         owner = f.flag('flip', h['id'])
         assert owner['engine'] == 'old' and owner['revision'] == 2, owner
@@ -223,8 +229,29 @@ def real_old_engine_flip():
             old.process.kill()
             print('old stderr', old.process.communicate(timeout=10)[1][-3000:])
             raise
+        def retained(dedup):
+            _, b = f.old_outcomes()
+            t = b['tables'].get('engine_flag_returns') or {'columns': [], 'rows': []}
+            return [dict(zip(t['columns'], r)) for r in t['rows'] if dict(zip(t['columns'], r))['dedup'] == dedup]
+        wait('the late return lands once as the old engine\'s retained return and is handed to a turn',
+             lambda: [r['phase'] for r in retained('ret:2')] == ['submitted'], 40)
+        wait('a turn served the late return', lambda: any(
+            'Late return at the flip back' in (dict(zip(f.old_outcomes()[1]['tables']['turns']['columns'], r))['prompt'] or '')
+            for r in f.old_outcomes()[1]['tables']['turns']['rows']), 40)
+        # The return the new engine served on the way there came back as
+        # satisfied, never to run again.
+        assert [r['phase'] for r in retained('ret:1')] == ['submitted'], retained('ret:1')
+        old.idle()   # the return's turn finished (a message during it would steer)
         u5 = f.say('Back on the old engine')
-        wait('old engine serves again', lambda: f.old_outcomes()[0].get(f'telegram:{u5}') == 'settled', 40)
+        try:
+            wait('old engine serves again', lambda: f.old_outcomes()[0].get(f'telegram:{u5}') == 'settled', 40)
+        except AssertionError:
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            print('turns', db.execute('select id,status,substr(prompt,1,60) from turns').fetchall(), 'updates', db.execute('select update_id,status from incoming_updates').fetchall(), 'busy', db.execute('select busy from sessions').fetchall())
+            old.process.kill()
+            print('stderr', old.process.communicate(timeout=10)[1][-2500:])
+            raise
         outcomes, _ = f.old_outcomes()
         for u, _ in f.sent:
             assert outcomes.get(f'telegram:{u}') == 'settled', (u, outcomes)
@@ -248,4 +275,4 @@ def real_old_engine_flip():
         f.close()
 
 
-run([('M4 flip of a real old-engine conversation old -> new -> old, late message and return at the flip, crash on each side', real_old_engine_flip)])
+run([('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

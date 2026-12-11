@@ -260,6 +260,7 @@ pub(super) async fn engine_flag_loop(app: App) {
             () = app.shared.shutdown.cancelled() => return,
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
+        deliver_flag_returns(&app).await;
         let taken = match app.shared.engine_flag.claim(50) {
             Ok(taken) => taken,
             Err(error) => {
@@ -314,8 +315,44 @@ pub(super) async fn engine_flag_loop(app: App) {
                         tracing::error!(seq = item.seq, "Journaled web input refused: {error:#}");
                     }
                 }
-                // Instructions, returns and alerts stay retained in this
-                // engine's store, which retries them.
+                // A return from outside this engine (another engine's
+                // session request, or one carried back by R3): it becomes this
+                // engine's own retained return, satisfied once.
+                _ if item.kind == IngressKind::Return
+                    && item.payload.get("instruction").is_none()
+                    && item.payload.get("return").is_none()
+                    && item.payload["text"].is_string() =>
+                {
+                    let key = item
+                        .conversation
+                        .as_str()
+                        .split_once(':')
+                        .and_then(|(c, t)| {
+                            Some(SessionKey {
+                                chat_id: c.parse().ok()?,
+                                thread_id: t.parse().ok()?,
+                            })
+                        });
+                    let human = routing::profile(&app.shared)
+                        .map(|p| p.human_id)
+                        .unwrap_or(0);
+                    if let Some(key) = key {
+                        let text = item.payload["text"].as_str().unwrap_or_default();
+                        if let Err(error) = app.shared.store.engine_flag_return_retain(
+                            key,
+                            human,
+                            &item.dedup,
+                            text,
+                        ) {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled return not retained: {error:#}"
+                            );
+                        }
+                    }
+                }
+                // Instructions, this engine's own returns and alerts stay
+                // retained in its store, which retries them.
                 _ => {}
             }
         }
@@ -388,6 +425,70 @@ async fn run_journaled_update(app: &App, update: Update) {
         }
     }
     run_update_here(app, update).await;
+}
+
+/// Hands each retained external return of a conversation this engine owns
+/// to a turn of that conversation, once. A return that cannot be handed now
+/// stays retained and is tried again.
+async fn deliver_flag_returns(app: &App) {
+    let due = match app.shared.store.engine_flag_returns_due() {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::warn!("Retained returns unavailable: {error:#}");
+            return;
+        }
+    };
+    for (dedup, key, human, text) in due {
+        if !app.shared.engine_flag.owns(key).unwrap_or(false) {
+            continue;
+        }
+        let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
+            continue;
+        };
+        let Ok(worker) = app.worker_for(key).await else {
+            continue;
+        };
+        // Recorded before it is handed over: a crash after this point leaves
+        // it handed (never twice), as for any input exposed to a turn.
+        if !app
+            .shared
+            .store
+            .engine_flag_return_submitted(&dedup)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let queued = QueuedTurn {
+            request: TurnRequest {
+                session_key: key,
+                from_user_id: human,
+                prompt: format!(
+                    "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+                ),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            },
+            chat_kind: "conversation".into(),
+            update_id: None,
+            conversation_input: None,
+            workflow_return: None,
+            tribu_admission: None,
+            general_tribu: None,
+            general_quota: None,
+            general_goal: None,
+            goal: None,
+            nexus: None,
+            merge: None,
+            stop_resume: None,
+            interaction: None,
+            admission_epoch: epoch,
+        };
+        if worker.sender.send(queued).is_err() {
+            tracing::error!(dedup, "Retained return handed but its worker is gone");
+        }
+    }
 }
 
 /// Runs an update this engine accepted (after its owner was resolved).

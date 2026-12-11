@@ -27,12 +27,14 @@ use std::fmt::Write as _;
 
 use daimon_core::engine::ConversationBundle;
 use daimon_core::ids::{
-    ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
+    ConsultationId, ConversationId, DeliveryId, HarnessName, HumanId, OriginalId, SessionId,
+    Timestamp, TurnId,
 };
 use daimon_core::model::{
-    Audience, Author, Conversation, Embodiment, Goal, GoalStatus, InputKind, Obligation,
+    Attachment, Audience, Author, ConsultScope, Consultation, ConsultationState, Conversation,
+    Delivery, DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, RefusalReason, ReturnAddress, Session,
-    SessionState, Spend, Surface,
+    SessionState, Spend, Surface, Visibility,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -253,6 +255,12 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             continue;
         }
         let update = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
+        // A voice clip's attributed transcript is its text (F13).
+        let transcript = table_rows(m1, "interaction_voice_inputs")
+            .into_iter()
+            .find(|v| v.get("update_id").and_then(Value::as_i64) == Some(update))
+            .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
+        let body = transcript.unwrap_or(body);
         let kind = if !m["voice"].is_null() {
             InputKind::VoiceTranscript
         } else if !m["document"].is_null() || m["photo"].as_array().is_some_and(|p| !p.is_empty()) {
@@ -328,6 +336,8 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             },
         )?;
     }
+    let address = format!("{chat}:{thread}");
+    carry_more(m1, &conv, &address, &human, &mut docs)?;
     if let Some(g) = table_rows(m1, "gateway_goals").into_iter().next() {
         let status = match g.get("status").and_then(Value::as_str) {
             Some("paused") => GoalStatus::Paused,
@@ -426,6 +436,9 @@ pub struct Rollback {
     /// Telegram updates of originals still queued in the new core: the
     /// driver journals them for the old engine (carry keys).
     pub carry: Vec<Value>,
+    /// Web submissions still queued in the new core: the driver journals
+    /// them for the old engine's web entry (carry keys).
+    pub carry_web: Vec<Value>,
 }
 
 /// The new core's documents completing the old engine's earlier bundle (R3).
@@ -462,6 +475,7 @@ pub fn core_to_old(
         .values()
         .find_map(|c| c["harness"].as_str().map(str::to_owned));
     let mut carry = Vec::new();
+    let mut carry_web = Vec::new();
     for o in docs("original").values() {
         let Some(update) = o["dedup"]
             .as_str()
@@ -545,6 +559,7 @@ pub fn core_to_old(
             next_turn += 1;
         }
     }
+    carry_back(core, base, &mut bundle, now, &mut carry_web);
     if let Some(g) = docs("goal").values().next() {
         let mut row = Map::new();
         for (k, v) in [
@@ -583,5 +598,574 @@ pub fn core_to_old(
     }
     bundle["carried_from"] = json!({"format": core.format, "digest": core.digest});
     stamp(&mut bundle);
-    Ok(Rollback { bundle, carry })
+    Ok(Rollback {
+        bundle,
+        carry,
+        carry_web,
+    })
+}
+
+/// The files an old-engine row refers to, as core attachments (the bytes
+/// travel with the bundle; see [`carried_files`]).
+fn attachments(m1: &Value, row: &Value) -> Vec<Attachment> {
+    let files = m1["files"].as_object().cloned().unwrap_or_default();
+    let mut found = Vec::new();
+    collect_refs(row, &files, &mut found);
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|key| {
+            let f = &files[&key];
+            Attachment {
+                name: key.rsplit('/').next().unwrap_or(&key).to_string(),
+                media_type: f["mime"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+                bytes: f["bytes"].as_u64().unwrap_or(0),
+                digest: format!("sha256:{}", f["sha256"].as_str().unwrap_or_default()),
+            }
+        })
+        .collect()
+}
+
+fn collect_refs(v: &Value, files: &Map<String, Value>, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            if let Ok(inner) = serde_json::from_str::<Value>(s) {
+                if inner.is_object() || inner.is_array() {
+                    collect_refs(&inner, files, out);
+                }
+            }
+            for prefix in ["files/", "voice/"] {
+                let key = format!("{prefix}{s}");
+                if files.contains_key(&key) {
+                    out.push(key);
+                }
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_refs(x, files, out)),
+        Value::Object(o) => o.values().for_each(|x| collect_refs(x, files, out)),
+        _ => {}
+    }
+}
+
+/// The carried file bytes (base64), by bundle key, for the incoming engine's
+/// file store.
+pub fn carried_files(m1: &Value) -> BTreeMap<String, String> {
+    m1["files"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, f)| f["data"].as_str().map(|d| (k.clone(), d.to_string())))
+        .collect()
+}
+
+fn phase_of(outcome: &str, turn: &str) -> (Phase, ObligationState) {
+    match outcome {
+        "settled" => (
+            Phase::Answered,
+            ObligationState::Answered {
+                turn: TurnId::new(turn),
+            },
+        ),
+        "uncertain" => (
+            Phase::Uncertain {
+                since: Timestamp(0),
+            },
+            ObligationState::Open,
+        ),
+        "retained_unsent" => (
+            Phase::RetainedUnsent {
+                retry_at: Timestamp(0),
+                reason: RefusalReason::Unavailable,
+            },
+            ObligationState::Open,
+        ),
+        "interrupted" | "refused" => (Phase::Interrupted, ObligationState::Released),
+        _ => (Phase::Queued, ObligationState::Open),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn original(
+    conv: &ConversationId,
+    id: String,
+    author: Author,
+    surface: Surface,
+    kind: InputKind,
+    text: String,
+    attachments: Vec<Attachment>,
+    address: ReturnAddress,
+    outcome: &str,
+    dedup: String,
+) -> Original {
+    let (phase, state) = phase_of(outcome, &format!("t-previous-{id}"));
+    Original {
+        id: OriginalId::new(id),
+        conversation: conv.clone(),
+        author,
+        surface,
+        kind,
+        text,
+        attachments,
+        return_address: address,
+        audience: Audience::Everyone,
+        receipts: Receipts::default(),
+        obligation: Some(Obligation {
+            owner: conv.clone(),
+            state,
+        }),
+        refers_to: None,
+        consultation: None,
+        phase,
+        attempts: Vec::new(),
+        declined_by: Vec::new(),
+        dedup: Some(dedup),
+    }
+}
+
+fn delivery_state(phase: &str, message: Option<String>) -> DeliveryState {
+    match phase {
+        "sent" | "published" | "delivered" | "settled" => DeliveryState::Published {
+            message,
+            at: Timestamp(0),
+        },
+        "pending" | "queued" | "retained" => DeliveryState::Pending,
+        // Possibly sent: it stays uncertain, never sent again automatically.
+        _ => DeliveryState::Uncertain {
+            since: Timestamp(0),
+        },
+    }
+}
+
+/// Web originals with voice and files, session-request instructions,
+/// retained returns, consultations and deliveries per destination and part.
+fn carry_more(
+    m1: &Value,
+    conv: &ConversationId,
+    address: &str,
+    human: &str,
+    docs: &mut BTreeMap<String, BTreeMap<String, Value>>,
+) -> Result<(), BridgeError> {
+    let human_author = |h: Option<&Value>| Author::Human {
+        id: HumanId::new(
+            h.and_then(Value::as_i64)
+                .map_or_else(|| human.to_string(), |i| i.to_string()),
+        ),
+    };
+    for input in table_rows(m1, "conversation_inputs") {
+        let id = text(input.get("id"));
+        let doc = parsed(input.get("doc"));
+        let voice = doc.get("voice").is_some_and(Value::is_object);
+        let files = attachments(m1, &Value::Object(input.clone()));
+        let kind = if voice {
+            InputKind::VoiceTranscript
+        } else if files.is_empty() {
+            InputKind::Text
+        } else {
+            InputKind::File
+        };
+        let o = original(
+            conv,
+            format!("o-web-{id}"),
+            human_author(input.get("human_id")),
+            Surface::Web,
+            kind,
+            text(doc.get("text")),
+            files,
+            ReturnAddress {
+                surface: Surface::Web,
+                conversation: conv.0.clone(),
+                message: Some(id.clone()),
+            },
+            outcome(
+                input
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
+            format!("web:{id}"),
+        );
+        put(docs, "original", &o.id.0.clone(), &o)?;
+    }
+    for i in table_rows(m1, "interaction_instructions") {
+        let id = text(i.get("id"));
+        let doc = parsed(i.get("doc"));
+        let body = ["text", "instruction", "body", "prompt"]
+            .iter()
+            .find_map(|k| doc.get(*k).and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let o = original(
+            conv,
+            format!("o-instr-{id}"),
+            Author::Module {
+                name: "session_request".into(),
+            },
+            Surface::Internal,
+            InputKind::Text,
+            body,
+            Vec::new(),
+            ReturnAddress {
+                surface: Surface::Internal,
+                conversation: conv.0.clone(),
+                message: None,
+            },
+            outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            format!("instruction:{id}"),
+        );
+        put(docs, "original", &o.id.0.clone(), &o)?;
+    }
+    for r in table_rows(m1, "engine_flag_returns") {
+        let dedup = text(r.get("dedup"));
+        let state = if r.get("phase").and_then(Value::as_str) == Some("retained") {
+            "queued"
+        } else {
+            "settled"
+        };
+        let o = original(
+            conv,
+            format!("o-ret-{}", dedup.replace(':', "-")),
+            Author::Module {
+                name: "session_request".into(),
+            },
+            Surface::Internal,
+            InputKind::Text,
+            text(r.get("text")),
+            Vec::new(),
+            ReturnAddress {
+                surface: Surface::Internal,
+                conversation: conv.0.clone(),
+                message: None,
+            },
+            state,
+            dedup,
+        );
+        put(docs, "original", &o.id.0.clone(), &o)?;
+    }
+    for g in table_rows(m1, "general_deliveries") {
+        let id = text(g.get("id"));
+        let o = original(
+            conv,
+            format!("o-general-{id}"),
+            Author::Module {
+                name: text(g.get("kind")),
+            },
+            Surface::Internal,
+            InputKind::Text,
+            text(g.get("body")),
+            Vec::new(),
+            ReturnAddress {
+                surface: Surface::Internal,
+                conversation: conv.0.clone(),
+                message: None,
+            },
+            outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
+            format!("general:{id}"),
+        );
+        put(docs, "original", &o.id.0.clone(), &o)?;
+    }
+    for c in table_rows(m1, "arbiter_consultations") {
+        let id = text(c.get("request_id"));
+        let key = |chat: &str, topic: &str| {
+            format!(
+                "{}:{}",
+                c.get(chat).and_then(Value::as_i64).unwrap_or(0),
+                c.get(topic).and_then(Value::as_i64).unwrap_or(0)
+            )
+        };
+        let answered = c.get("answered_at").is_some_and(|a| !a.is_null());
+        let consultation = Consultation {
+            id: ConsultationId::new(format!("c-{id}")),
+            from: ConversationId::new(key("caller_chat", "caller_topic")),
+            to: ConversationId::new(key("arbiter_chat", "arbiter_topic")),
+            original: None,
+            effective_author: human_author(c.get("human_id")),
+            return_to: ConversationId::new(key("caller_chat", "caller_topic")),
+            visibility: Visibility::Private,
+            scope: ConsultScope::Arbiter,
+            question: text(c.get("reason")),
+            request: OriginalId::new(format!("o-consult-{id}")),
+            state: if answered {
+                ConsultationState::Returned {
+                    original: OriginalId::new(format!("o-consult-return-{id}")),
+                }
+            } else {
+                ConsultationState::Open
+            },
+            deadline: Timestamp(
+                u64::try_from(c.get("requested_at").and_then(Value::as_i64).unwrap_or(0))
+                    .unwrap_or(0)
+                    .saturating_mul(1000)
+                    .saturating_add(30 * 60 * 1000),
+            ),
+        };
+        put(
+            docs,
+            "consultation",
+            &consultation.id.0.clone(),
+            &consultation,
+        )?;
+    }
+    // Deliveries per destination and part: published stays published,
+    // possibly sent stays uncertain, proven unsent is pending.
+    let updates = table_rows(m1, "incoming_updates");
+    let covers = |turn: Option<&Value>| -> Vec<OriginalId> {
+        updates
+            .iter()
+            .filter(|u| turn.is_some() && u.get("turn_id") == turn)
+            .filter_map(|u| u.get("update_id").and_then(Value::as_i64))
+            .map(|n| OriginalId::new(format!("o-tg{n}")))
+            .collect()
+    };
+    let publications = table_rows(m1, "topic_publications");
+    let parts = table_rows(m1, "topic_publication_parts");
+    for p in &publications {
+        let pid = p.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let mine: Vec<_> = parts
+            .iter()
+            .filter(|x| x.get("publication").and_then(Value::as_i64) == Some(pid))
+            .collect();
+        let total = u32::try_from(mine.len()).unwrap_or(1);
+        for part in mine {
+            let n =
+                u32::try_from(part.get("part").and_then(Value::as_i64).unwrap_or(0)).unwrap_or(0);
+            let d = Delivery {
+                id: DeliveryId::new(format!("d-pub{pid}-{n}")),
+                turn: None,
+                covers: covers(p.get("local_turn")),
+                destination: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: address.to_string(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                part: n,
+                parts: total,
+                kind: DeliveryKind::Answer,
+                text: text(part.get("body")),
+                state: delivery_state(
+                    part.get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    part.get("message_id")
+                        .and_then(Value::as_i64)
+                        .map(|m| m.to_string()),
+                ),
+                created_at: Timestamp(0),
+            };
+            put(docs, "delivery", &d.id.0.clone(), &d)?;
+        }
+    }
+    let ideliveries = table_rows(m1, "interaction_deliveries");
+    let iparts = table_rows(m1, "interaction_delivery_parts");
+    for d in &ideliveries {
+        let did = text(d.get("id"));
+        let mine: Vec<_> = iparts
+            .iter()
+            .filter(|x| text(x.get("delivery_id")) == did)
+            .collect();
+        let total = u32::try_from(mine.len()).unwrap_or(1);
+        let phase = ["phase", "state", "status"]
+            .iter()
+            .find_map(|k| d.get(*k).and_then(Value::as_str))
+            .unwrap_or_default();
+        for part in mine {
+            let n =
+                u32::try_from(part.get("part").and_then(Value::as_i64).unwrap_or(0)).unwrap_or(0);
+            let message = part
+                .get("message_id")
+                .and_then(Value::as_i64)
+                .map(|m| m.to_string());
+            let state = if message.is_some() { "sent" } else { phase };
+            let x = Delivery {
+                id: DeliveryId::new(format!("d-int-{did}-{n}")),
+                turn: None,
+                covers: Vec::new(),
+                destination: ReturnAddress {
+                    surface: Surface::Telegram,
+                    conversation: address.to_string(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                part: n,
+                parts: total,
+                kind: DeliveryKind::Answer,
+                text: text(part.get("text")),
+                state: delivery_state(state, message),
+                created_at: Timestamp(0),
+            };
+            put(docs, "delivery", &x.id.0.clone(), &x)?;
+        }
+    }
+    Ok(())
+}
+
+fn old_phase(phase: &str, queued: &'static str) -> &'static str {
+    match phase {
+        "answered" | "resolved" => "settled",
+        "uncertain" => "uncertain",
+        "interrupted" | "reconciliation" => "interruption",
+        "retained_unsent" => "retained_unsent",
+        _ => queued,
+    }
+}
+
+/// Everything else the new core holds for the conversation, back into the
+/// old engine's rows: web originals, retained returns, deliveries per part
+/// (uncertain stays uncertain) and consultations.
+fn carry_back(
+    core: &ConversationBundle,
+    base: &Value,
+    bundle: &mut Value,
+    now: &str,
+    carry_web: &mut Vec<Value>,
+) {
+    let human = base["conversation"]["human"].as_i64().unwrap_or(0);
+    let session = base["conversation"]["session"].clone();
+    let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
+    let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
+    let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
+    let inputs: BTreeMap<String, Map<String, Value>> = table_rows(base, "conversation_inputs")
+        .into_iter()
+        .map(|r| (text(r.get("id")), r))
+        .collect();
+    for o in docs("original").values() {
+        let dedup = o["dedup"].as_str().unwrap_or_default();
+        let phase = o["phase"]["phase"].as_str().unwrap_or_default();
+        if let Some(id) = dedup.strip_prefix("web:") {
+            let status = old_phase(phase, "retained");
+            let mut row = inputs.get(id).cloned().unwrap_or_else(|| {
+                let mut r = Map::new();
+                for (k, v) in [
+                    ("id", json!(id)),
+                    ("human_id", json!(human)),
+                    ("session_id", session.clone()),
+                    ("native_thread", json!("")),
+                    ("local_turn", Value::Null),
+                    ("retired", json!(0)),
+                    (
+                        "doc",
+                        json!(
+                            json!({"binding": "core-m4", "id": id, "text": o["text"]}).to_string()
+                        ),
+                    ),
+                    ("instance_id", json!("core-m4-bridge")),
+                    ("created_at", json!(now)),
+                ] {
+                    r.insert(k.into(), v);
+                }
+                r
+            });
+            row.insert("phase".into(), json!(status));
+            set_row(bundle, "conversation_inputs", &row, &["id"]);
+            if status == "retained" {
+                let doc = parsed(row.get("doc"));
+                let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": o["text"]});
+                carry_web.push(json!({"id": id, "submit": submit.to_string()}));
+            }
+        } else if dedup.starts_with("tg:")
+            || dedup.starts_with("instruction:")
+            || dedup.starts_with("general:")
+        {
+            // Telegram originals are carried above. Instructions and general
+            // deliveries stay retained in the old store, which retries them;
+            // one the new engine took stays journaled for good, so it never
+            // runs twice.
+        } else if o["author"]["kind"] == "module" || o["author"]["kind"] == "conversation" {
+            let mut row = Map::new();
+            for (k, v) in [
+                ("dedup", json!(dedup)),
+                ("chat_id", json!(chat)),
+                ("thread_id", json!(thread)),
+                ("human_id", json!(human)),
+                ("text", o["text"].clone()),
+                (
+                    "phase",
+                    json!(if phase == "queued" || phase == "retained_unsent" {
+                        "retained"
+                    } else {
+                        "submitted"
+                    }),
+                ),
+                ("updated_at", json!(now)),
+            ] {
+                row.insert(k.into(), v);
+            }
+            if bundle["tables"]["engine_flag_returns"].is_null() {
+                bundle["tables"]["engine_flag_returns"] = json!({
+                    "columns": ["dedup", "chat_id", "thread_id", "human_id", "text", "phase", "updated_at"],
+                    "rows": []
+                });
+            }
+            set_row(bundle, "engine_flag_returns", &row, &["dedup"]);
+        }
+    }
+    for d in docs("delivery").values() {
+        let id = d["id"].as_str().unwrap_or_default();
+        let published = d["state"]["state"] == "published";
+        let message = d["state"]["message"]
+            .as_str()
+            .and_then(|m| m.parse::<i64>().ok());
+        if let Some(rest) = id.strip_prefix("d-pub") {
+            let Some((p, n)) = rest.split_once('-') else {
+                continue;
+            };
+            if !published {
+                continue;
+            }
+            let mut row = Map::new();
+            row.insert("publication".into(), json!(p.parse::<i64>().unwrap_or(0)));
+            row.insert("part".into(), json!(n.parse::<i64>().unwrap_or(0)));
+            row.insert("phase".into(), json!("sent"));
+            row.insert("message_id".into(), json!(message));
+            row.insert("body".into(), d["text"].clone());
+            set_row(
+                bundle,
+                "topic_publication_parts",
+                &row,
+                &["publication", "part"],
+            );
+        } else if let Some(rest) = id.strip_prefix("d-int-") {
+            let Some((did, n)) = rest.rsplit_once('-') else {
+                continue;
+            };
+            if !published {
+                continue;
+            }
+            let mut row = Map::new();
+            row.insert("delivery_id".into(), json!(did));
+            row.insert("part".into(), json!(n.parse::<i64>().unwrap_or(0)));
+            row.insert("text".into(), d["text"].clone());
+            row.insert("message_id".into(), json!(message));
+            set_row(
+                bundle,
+                "interaction_delivery_parts",
+                &row,
+                &["delivery_id", "part"],
+            );
+        }
+    }
+    for c in docs("consultation").values() {
+        let Some(id) = c["id"].as_str().and_then(|i| i.strip_prefix("c-")) else {
+            continue;
+        };
+        if c["state"]["state"] == "returned" {
+            if let Some(old) = table_rows(base, "arbiter_consultations")
+                .into_iter()
+                .find(|r| text(r.get("request_id")) == id)
+            {
+                if old.get("answered_at").is_none_or(Value::is_null) {
+                    let mut row = old.clone();
+                    row.insert(
+                        "answered_at".into(),
+                        json!(now.trim_start_matches('@').parse::<i64>().unwrap_or(0)),
+                    );
+                    set_row(bundle, "arbiter_consultations", &row, &["request_id"]);
+                }
+            }
+        }
+    }
 }
