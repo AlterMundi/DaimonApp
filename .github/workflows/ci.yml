@@ -827,6 +827,74 @@ jobs:
               print(f'{name}: {result}')
           sys.exit(0 if all(result == 'success' for result in results.values()) else 1)
           PY
+  # The new core (docs/core-spec.md M2): core, reference adapter, conformance
+  # suite, test entry and parity journeys. Unconditional (rule 6 of §2.1):
+  # it runs on every pull request, whatever the path filter selects.
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Journeys share a four-CPU runner; waits return as soon as their
+      # condition holds, so this only lengthens a real failure.
+      CORE_JOURNEY_WAIT_SCALE: "4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - name: Restore core Rust build cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Formatting (§7.4)
+        run: cargo fmt -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --check
+      - name: Lints, clippy pedantic (§7.4)
+        run: cargo clippy --locked -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --all-targets -- -D warnings
+      - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
+        run: python3 -B scripts/core_boundaries.py
+      - name: Build the reference adapter, the test entry and the suite
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance
+      - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
+        run: cargo test --locked -p daimon-core
+      - name: Conformance suite, reference adapter under every profile (A.4)
+        run: cargo test --locked -p daimon-conformance
+      - name: Parity journeys J1-J5, J7, J16 through the test entry (M2 gate)
+        run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: Size budgets (A.5, informative)
+        run: python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save core Rust build cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+  core-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      # Licences, advisories, bans and sources of the new crates (§7.8).
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          command: check
+          arguments: --workspace --exclude telecodex
+      # Duplicated blocks of 50 tokens or more are reported, informative and
+      # not blocking (§7.2): reviewers act on them.
+      - name: Duplication report (informative)
+        continue-on-error: true
+        run: npx --yes jscpd@4.0.5 --min-tokens 50 --reporters console --silent crates adapters/reference tests/adapter_conformance tests/core_journeys | tee -a "$GITHUB_STEP_SUMMARY"
   audio:
     needs: scope
     if: needs.scope.outputs.audio == 'true'

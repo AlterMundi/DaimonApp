@@ -1,0 +1,108 @@
+# Core rewrite M2: core, reference adapter, conformance suite
+
+Status: **M2 gate green locally, 2026-12-11; awaiting CI and adversarial
+review.** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
+and the M0 inventory (PR #1529). Nothing here is wired into production
+([ADR 0001](adr/0001-core-beside-the-old-engine.md)).
+
+## What M2 adds
+
+| Part | Where | Notes |
+|---|---|---|
+| Core (A.3) | [`crates/daimon-core`](../crates/daimon-core) | Conversation, session, original (return address, audience, three receipts, one owner of the answer obligation), queue phases, attempts with stable ids and the three states for submit and steer, turn, result written once, Delivery per destination and part separate from Result, Consultation carrying a reference, per-session goal with the pre-continuation check, hold, controller valid outside turns, event outbox, SQLite store, host |
+| Adapter contract v1.0 | [`contract.rs`](../crates/daimon-core/src/contract.rs), [JSON Schema](../crates/daimon-core/schema/adapter-contract.json) | [ADR 0002](adr/0002-adapter-contract-v1.md) |
+| Reference adapter, fixture backend | [`adapters/reference`](../adapters/reference) | Nine profiles; [ADR 0005](adr/0005-reference-adapter.md) |
+| Conformance suite (A.4) | [`tests/adapter_conformance`](../tests/adapter_conformance) | 26 cases; CLI for R4 |
+| Test entry (§2.1) | [`crates/daimon-test-entry`](../crates/daimon-test-entry) | Fake Bot API, web client, fake Matrix host → new core |
+| Parity journeys | [`tests/core_journeys`](../tests/core_journeys) | J1, J2, J3, J4, J5, J7, J16 |
+| Engineering standard (§7) in CI | job `core` and `core-dependencies` in [ci.yml](../.github/workflows/ci.yml) | unconditional (rule 6) |
+| Runbook R4 | [core-adapter-conformance.md](runbooks/core-adapter-conformance.md) | |
+| ADRs | [docs/adr](adr/README.md) | 0001-0006 |
+
+## The M2 gate (§2.1)
+
+| Gate item | Result |
+|---|---|
+| The suite passes on the reference adapter under every profile | 167 case runs over 9 profiles: 167 passed, 0 failed (skips are cases whose capability the profile does not declare) |
+| Core property tests | pass (`tests/properties.rs`: arbitrary interleavings of submit, steer, accept, outcome, crash, restart, stop, resume and lost outcome) |
+| One core-level regression per class F1-F16 | 16 tests in `crates/daimon-core/tests/classes.rs`, one per class |
+| J1 through the test entry | 3 cases pass (kept and answered once with the complete reply visible; lost acknowledgement of the last part with a restart; lost acknowledgement while running) |
+| J2: `worker_crash`, `gateway_restart`, `quota_refusal`, `lost_outcome` (new) | 4 cases pass; J1's invariants hold after each and the topic serves again |
+| J3 | 2 cases pass (text, quoted reply, voice transcript, file and a web message reach the running turn; a lost steer acknowledgement is neither duplicated nor dropped across a restart) |
+| J4 | 4 cases pass (consultation return after the initial turn closed, at the promised place; each surface and audience; an arbiter answers once; F14(b) late packet of web-only originals) |
+| J5, J7 | 4 cases pass (goals inside and outside a turn with authorship; the combined J5/J7 sequence in the stop-hook form; stop one conversation, others go on, the pause survives a restart; a stop without native interrupt) |
+| J16 | 2 cases pass (Telegram disabled, arbiter consultation, a correction while waiting, one complete answer at the promised place; again with the arbiter's outcome lost with the Gateway process) |
+| Sizes reported (A.5) | below |
+| R4 written | [runbook](runbooks/core-adapter-conformance.md) |
+
+The journeys ran three times in a row locally with no failure. Also in this
+change: `cargo fmt`, clippy pedantic with `-D warnings` on the four new
+crates, `scripts/core_boundaries.py` (0 findings), and `cargo deny` on the new
+crates (advisories, bans, licences and sources ok; see the ignored advisories
+below).
+
+## Sizes (A.5, informative)
+
+`scripts/size_budget.py`, non-blank, non-comment lines of non-test code:
+
+| Part | Lines | Budget |
+|---|---:|---:|
+| Core (`crates/daimon-core`) | 4,620 | 10,000 |
+| Adapter: reference | 999 | 1,500 |
+| Modules | 0 (none yet) | 30,000 |
+| Test entry (test-only, reported) | 791 | — |
+| Core tests (reported) | 1,628 | — |
+| Conformance suite (reported) | 1,555 | — |
+| Core journeys (reported) | 352 | — |
+
+## Old-store reads of the J1-J4 and J7 scripts (M1 → M2)
+
+R1 left 124 old-store reads in the old journey scripts ("rewritten against the
+M2 test entry or dropped with their mechanism"). The old scripts stay as they
+are: they keep gating the old engine until M4 runs every journey on both
+engines. Their outcomes are now asserted against the new core by the M2
+journeys, through engine-neutral observations; the rest are mechanism reads
+dropped with the M0 verdict of their mechanism (#1529).
+
+| Script (reads) | What the reads observed | M2 assertion through the test entry, or verdict |
+|---|---|---|
+| `session_requests_io.py` (61) | session requests 11, direct parents 3 | Consultation (G20 rebuild): `consultation.from/to/original/state`, one owner, return at the promised place (J4 `consultation_return_after_turn_closed`, J16, conformance `consultation_one_owner_one_answer`) |
+| | instructions 10 | routing instructions, per-harness entry paths: **drop** (G17) |
+| | sessions 5, turns 4, results 4 | observation `conversations`, `turns[].result` (J1, J4) |
+| | public deliveries 5, deliveries 5 | Delivery per destination and part (J1, J4 `each_surface_and_audience`) |
+| | native messages 2, other 6 | native records: what the harness received (`Entry.received`) |
+| `workflow_native_returns_io.py` (12) | workflows 5 | **drop** (G21: a workflow is a set of Consultations) |
+| | native collections 4, turns 2 | native records; observation turns |
+| `routed_native_returns_io.py` (9) | human interactions 4, deliveries 3 | original outcomes and deliveries (J4) |
+| | workflows 2 | **drop** (G21) |
+| `handoff_direct_work_io.py` (6) | publications, session requests | deliveries; Consultation (J4) |
+| | instructions, handoff clarifications and acknowledgements | **drop** (G17, G24) |
+| `late_originals_io.py` (8) | fixture seeding of the activation time 1 | **drop**: seeds a mechanism's clock, not an outcome |
+| | diagnostics 6 | outcome asserted by J4 `late_packet_of_web_originals` (F14(b)) |
+| `original_delivery_io.py` (7) | instruction lookup 1 | **drop** (G17) |
+| | diagnostics and the human-message count 6 | J1 `kept_and_answered_once` (messages the human saw, answers per original) |
+| `ingress_io.py` (6) | sessions and turns (steer binding) | J3: attempt `via: steer`, `state: incorporated`, the running turn covers the original |
+| `stopping_io.py` (6) | fixture seeding of retained global Stop operations | **drop** with global Stop (G9, F4); J7 asserts per-conversation stop |
+| `conversation_live_response_http_io.py` (8) | native messages 3, sessions 2, inputs 2, deliveries 1 | J3 web steer: the web original reaches the running turn and is answered on the web |
+| `CanonicalRouting.instructions` (1) | routing fixture | **drop** (G17) |
+
+## Gaps and limits
+
+- **CI has not run yet** on this branch at the time of writing; the gate above
+  is local (debug build, shared target).
+- The suite drives adapters through the fixture directive vocabulary. Real
+  harness adapters (M3) need fixture harnesses that implement it.
+- The reference adapter speaks the contract directly; an ACP backend
+  (Freehand) is deferred (ADR 0005).
+- The stop-hook form of J5/J7 runs on the reference adapter's `stop-hook`
+  profile, which models a stop hook asking the core to continue. The real
+  console hook is M3.
+- `pending_human_original_goes_first` in the suite checks turn order; the
+  refusal itself is proven by the core test (R4, Known limits).
+- J6, J8-J15 do not run against the new core yet; they are M3/M4 per §2.1.
+- `deny.toml` ignores four advisories in `serde_json` 1.0.149 and the bundled
+  SQLite of `rusqlite` 0.37, both shared with the old engine's lock file;
+  upgrading them changes the production build and belongs in its own pull
+  request.
+- The store keeps every document in memory (ADR 0003); measured fine for the
+  journeys, not yet for a body's full history.

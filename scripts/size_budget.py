@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Size budgets of the new core (core-spec A.5), informative (§7.10).
+
+Counts non-blank, non-comment lines of non-test code per part and reports
+them against the budgets. Tests are reported, not budgeted. Exit status is
+0 unless --strict is given and a part is over budget.
+
+usage: scripts/size_budget.py [--json] [--strict]
+"""
+import json
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# (part, paths, budget or None for reported-only, kind)
+PARTS = [
+    ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
+    ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
+    ('modules (none yet)', [], 30_000, 'modules'),
+    ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
+    ('core tests', ['crates/daimon-core/tests'], None, 'test'),
+    ('conformance suite', ['tests/adapter_conformance/src', 'tests/adapter_conformance/tests'], None, 'test'),
+    ('core journeys', ['tests/core_journeys'], None, 'test'),
+]
+
+# Today's engine, for comparison (A.5 "Today").
+TODAY = [
+    ('old engine src/ (Rust)', ['src']),
+    ('adapter today: claude', ['adapters/claude']),
+    ('adapter today: acp family', ['adapters/acp']),
+    ('adapter today: muse', ['adapters/muse']),
+    ('adapter today: antigravity', ['adapters/antigravity']),
+]
+
+EXT = {'.rs': '//', '.py': '#', '.mjs': '//', '.js': '//', '.sh': '#'}
+
+
+def count(paths):
+    total = 0
+    for p in paths:
+        base = ROOT / p
+        files = [base] if base.is_file() else sorted(base.rglob('*')) if base.exists() else []
+        for f in files:
+            if not f.is_file() or f.suffix not in EXT or '__pycache__' in f.parts:
+                continue
+            if f.name.endswith(('-test.py', '_test.py', '.test.mjs')) or f.name.startswith('test_'):
+                continue
+            marker = EXT[f.suffix]
+            in_block = False
+            for line in f.read_text(errors='replace').splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if f.suffix == '.py' and s.startswith(('"""', "'''")):
+                    quotes = s[:3]
+                    if not (len(s) > 3 and s.endswith(quotes)):
+                        in_block = not in_block
+                    continue
+                if in_block:
+                    continue
+                if s.startswith(marker) or (marker == '//' and s.startswith(('/*', '*'))):
+                    continue
+                total += 1
+    return total
+
+
+def main():
+    rows = []
+    for name, paths, budget, kind in PARTS:
+        n = count(paths)
+        rows.append({'part': name, 'lines': n, 'budget': budget, 'kind': kind,
+                     'over': bool(budget is not None and n > budget)})
+    today = [{'part': name, 'lines': count(paths)} for name, paths in TODAY]
+    if '--json' in sys.argv:
+        print(json.dumps({'parts': rows, 'today': today}, indent=1))
+    else:
+        print('| Part | Lines | Budget | |')
+        print('|---|---:|---:|---|')
+        for r in rows:
+            budget = f'{r["budget"]:,}' if r['budget'] is not None else 'reported'
+            flag = 'over' if r['over'] else ('within' if r['budget'] is not None else '')
+            print(f'| {r["part"]} | {r["lines"]:,} | {budget} | {flag} |')
+        print()
+        print('| Today, for comparison | Lines |')
+        print('|---|---:|')
+        for r in today:
+            print(f'| {r["part"]} | {r["lines"]:,} |')
+    if '--strict' in sys.argv and any(r['over'] for r in rows):
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()

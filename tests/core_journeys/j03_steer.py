@@ -3,7 +3,7 @@
 turn, whatever its kind (text, reply quoting the turn, voice transcript,
 file); a steer whose acknowledgement is lost is neither duplicated nor
 dropped after a restart."""
-from harness import TOPIC, Entry, binaries, check_j1_invariants, run
+from harness import TOPIC, Entry, answers, binaries, check_j1_invariants, run
 
 ENTRY, ADAPTER = binaries()
 
@@ -22,7 +22,12 @@ def every_kind_reaches_the_running_turn():
             e.bot.send(*TOPIC, None, voice={'file_id': 'v1', 'duration': 2, 'transcript': 'a voice transcript'})[0],
             e.bot.send(*TOPIC, None, caption='a file caption', document={'file_id': 'f1', 'file_name': 'notes.txt'})[0],
         ]
-        obs = e.wait('all settled', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in [u1] + steers))
+        e.web_send('topic', 'from the web client while it runs', 'wsteer')
+        obs = e.wait('all settled', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in [u1] + steers)
+                     and (e.web_original(o, 'wsteer') or {}).get('outcome') == 'settled')
+        web = e.web_original(obs, 'wsteer')
+        assert web['attempts'][0]['via'] == 'steer' and web['attempts'][0]['state'] == 'incorporated', web['attempts']
+        assert all(d['destination']['surface'] == 'web' for d in answers(obs, web['id'])), 'web steer answered elsewhere'
         turn = next(t for t in obs['turns'] if e.telegram_original(obs, u1)['id'] in t['originals'])
         for u in steers:
             o = e.telegram_original(obs, u)

@@ -4,8 +4,8 @@ that original's surface, after a continuation, a consultation or a late
 packet; one owner answers it exactly once; a result covering originals with
 different audiences shows each audience only its authorized part; an
 arbiter stays limited to one answer. The return arrives after the initial
-turn closed. (Claude -> Codex and Codex -> Claude run on the real adapters
-in M3; here both sides are the reference adapter.)"""
+turn closed. (Both directions between two production harnesses run on the
+real adapters in M3; here both sides are the reference adapter.)"""
 import time
 
 from harness import TOPIC, Entry, answers, binaries, check_j1_invariants, run

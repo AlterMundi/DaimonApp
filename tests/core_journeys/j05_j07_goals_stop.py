@@ -5,7 +5,7 @@ human stops one conversation and sees it stop while the others go on; a
 pause survives restart and lease expiry; on an adapter without native
 interrupt the turn is still stopped. The combined J5/J7 sequence runs in the
 stop-hook form (a harness whose continuation is asked of the core by a stop
-hook, as Claude's is)."""
+hook, the form named in the core plan's M1 review)."""
 import time
 
 from harness import OTHER, TOPIC, Entry, binaries, check_j1_invariants, run
