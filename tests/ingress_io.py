@@ -15,6 +15,7 @@ import re
 import signal
 import socketserver
 import sqlite3
+import continuity_observation
 import struct
 import subprocess
 import sys
@@ -591,6 +592,8 @@ import_desktop_history=false
                               'native_thread_methods': threads,
                               'native_turn_start_inputs': starts, 'native_steer_inputs': steers,
                               'exit': process.returncode, 'log_tail': err[-400:]}), flush=True)
+            # M1 (core-spec §2.1): the journey's store exports, verifies and restores clean.
+            continuity_observation.round_trip(BINARY, root / 'state.sqlite')
         finally:
             if process.poll() is None:
                 process.kill()

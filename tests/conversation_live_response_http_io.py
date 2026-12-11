@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 
 def qualify(binary):
-    j=ColdEntry(str(Path(binary).resolve()));b=None;voice=speech_fixture.Render();voice.setUp()
+    j=ColdEntry(str(Path(binary).resolve()));j.continuity_round_trip=True;b=None;voice=speech_fixture.Render();voice.setUp()
     try:
         voice.qwen_route();voice.content_type='text/event-stream';voice.data=voice.stream_data()
         j.prepare();b=Browser(j,speech={'binding':str(voice.binding),'timeout_seconds':10,'streaming_output':True,'live_response':True})
@@ -132,7 +132,7 @@ def continuous_overlap(binary):
                                  'pcm_sha256':hashlib.sha256(self.pcm).hexdigest(),'audio_millis':len(self.pcm)*1000//32000}
         def close(self):self.events.put(None)
 
-    previous=os.umask(0o077);j=ColdEntry(str(Path(binary).resolve()));b=None
+    previous=os.umask(0o077);j=ColdEntry(str(Path(binary).resolve()));j.continuity_round_trip=True;b=None
     voice=speech_fixture.Render();voice.setUp()
     try:
         voice.qwen_route();voice.content_type='text/event-stream';voice.data=voice.stream_data()

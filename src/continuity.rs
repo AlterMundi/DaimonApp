@@ -1,0 +1,1768 @@
+//! Continuity export, verify and restore of one conversation (core-spec §2, M1).
+//!
+//! 'export' reads a conversation's C1-C12 state from a Gateway store through one
+//! read-only transaction and writes it as a self-checking, compressed bundle.
+//! 'verify' checks a bundle against a store: nothing lost, changed or
+//! duplicated, the same native session, addresses and workspace, every carried
+//! file present with its digest. 'restore' writes a bundle into an empty
+//! scratch store created by this engine, for the isolated restore check.
+//! None of these commands writes the source store or calls the owner socket.
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+pub(crate) const FORMAT: &str = "daimon-continuity/1";
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+#[derive(Clone, Copy)]
+enum Class {
+    /// Carried in the bundle; a loss stops this conversation's move.
+    Contract(&'static str),
+    /// A rebuildable cache or projection: counted, not carried (§2).
+    Rebuildable,
+    /// Not owned by one conversation.
+    Global,
+}
+use Class::{Contract as C, Global as G, Rebuildable as R};
+
+/// Every table of the store is classified here. An unclassified table stops
+/// the export, so a new table cannot be left out silently.
+// table, class, contract item, filter
+const RULES: &[(&str, Class, &str)] = &[
+    (
+        "sessions",
+        C("C2 C3 C12 conversation, native session, workspace"),
+        "id=:s",
+    ),
+    ("users", C("C2 paired human"), "tg_user_id=:h"),
+    ("turns", C("C2 history"), "session_id=:s"),
+    (
+        "incoming_updates",
+        C("C4 Telegram originals"),
+        "update_id IN @UPDATES",
+    ),
+    ("conversation_inputs", C("C4 originals"), "session_id=:s"),
+    (
+        "interaction_session_authors",
+        C("C4 authorship"),
+        "input_id IN @INPUTS OR input_id IN (SELECT input_id FROM interaction_instructions WHERE session_id=:s)",
+    ),
+    (
+        "general_telegram_originals",
+        C("C4 originals"),
+        "input_id IN @INPUTS OR update_id IN @UPDATES",
+    ),
+    (
+        "original_ingress_order",
+        C("C4 ingress order"),
+        "event_id IN @INPUTS OR event_id IN (SELECT CAST(update_id AS TEXT) FROM incoming_updates WHERE update_id IN @UPDATES)",
+    ),
+    (
+        "interaction_sources",
+        C("C4 originals"),
+        "(origin_chat=:c AND origin_thread=:t) OR update_id IN @UPDATES",
+    ),
+    (
+        "interaction_instructions",
+        C("C4 C5 instructions"),
+        "session_id=:s",
+    ),
+    (
+        "interaction_requests",
+        C("C4 answer obligations"),
+        "session_id=:s",
+    ),
+    (
+        "interaction_request_links",
+        C("C4 answer obligations"),
+        "request_id IN @REQS OR instruction_id IN @INSTR",
+    ),
+    (
+        "interaction_direct_parents",
+        C("C4 answer obligations"),
+        "instruction IN @INSTR",
+    ),
+    (
+        "native_input_receipts",
+        C("C4 receipts"),
+        "update_id IN @UPDATES",
+    ),
+    (
+        "interaction_voice_inputs",
+        C("C4 voice originals"),
+        "session_id=:s",
+    ),
+    ("late_original_packets", C("C4 originals"), "session_id=:s"),
+    ("general_deliveries", C("C4 deliveries"), "session_id=:s"),
+    (
+        "interaction_results",
+        C("C2 C4 results"),
+        "local_turn IN @TURNS",
+    ),
+    (
+        "interaction_deliveries",
+        C("C4 deliveries"),
+        "request_id IN @REQS",
+    ),
+    (
+        "interaction_delivery_parts",
+        C("C4 deliveries"),
+        "delivery_id IN (SELECT id FROM interaction_deliveries WHERE request_id IN @REQS)",
+    ),
+    (
+        "interaction_delivery_requests",
+        C("C4 deliveries"),
+        "request_id IN @REQS",
+    ),
+    (
+        "interaction_native_messages",
+        C("C2 history"),
+        "local_turn IN @TURNS OR native_thread IN @NATIVE",
+    ),
+    (
+        "interaction_message_bindings",
+        C("C2 surface addresses"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "handoff_messages",
+        C("C2 history"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    ("human_interactions", C("C4 questions"), "session_id=:s"),
+    (
+        "human_interaction_messages",
+        C("C4 questions"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "question_messages",
+        C("C4 questions"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    ("question_answers", C("C4 questions"), "turn_id IN @TURNS"),
+    (
+        "telegram_turn_answers",
+        C("C4 receipts"),
+        "local_turn IN @TURNS",
+    ),
+    (
+        "topic_publications",
+        C("C2 C4 published answers"),
+        "session_id=:s",
+    ),
+    (
+        "topic_publication_parts",
+        C("C4 published parts"),
+        "publication IN @PUBS",
+    ),
+    (
+        "interaction_handoff_acknowledgements",
+        C("C4 handoffs"),
+        "instruction IN @INSTR",
+    ),
+    (
+        "interaction_handoff_acknowledgement_audience",
+        C("C4 handoffs"),
+        "publication IN @PUBS",
+    ),
+    (
+        "interaction_handoff_clarifications",
+        C("C4 handoffs"),
+        "instruction IN @INSTR",
+    ),
+    (
+        "interaction_clarifications",
+        C("C4 questions"),
+        "question_chat=:c AND question_thread=:t",
+    ),
+    (
+        "conversation_returns",
+        C("C4 returns"),
+        "source_input IN @INPUTS OR native_thread IN @NATIVE",
+    ),
+    (
+        "gateway_goals",
+        C("C5 goals"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "interaction_goal_controls",
+        C("C5 C8 goal controls"),
+        "id IN @CONTROLS",
+    ),
+    (
+        "goal_control_attempt_receipts",
+        C("C5 goal controls"),
+        "control_id IN @CONTROLS",
+    ),
+    (
+        "interaction_goal_inputs",
+        C("C5 goal controls"),
+        "control_id IN @CONTROLS",
+    ),
+    ("goal_retries", C("C5 goals"), "session_id=:s"),
+    ("goal_delegations", C("C5 goals"), "request_id IN @SREQ"),
+    (
+        "arbiter_consultations",
+        C("C4 consultations"),
+        "(caller_chat=:c AND caller_topic=:t) OR (arbiter_chat=:c AND arbiter_topic=:t)",
+    ),
+    (
+        "interaction_session_requests",
+        C("C4 C6 consultations"),
+        "id IN @SREQ",
+    ),
+    (
+        "interaction_session_withdrawals",
+        C("C4 consultations"),
+        "parent_instruction IN @INSTR",
+    ),
+    (
+        "conversation_decisions",
+        C("C4 decisions"),
+        "entry_session=:s",
+    ),
+    (
+        "interaction_matrix_requests",
+        C("C6 reachability"),
+        "entry_session=:s",
+    ),
+    (
+        "interaction_matrix_inbox",
+        C("C6 reachability"),
+        "entry_session=:s",
+    ),
+    (
+        "interaction_matrix_results",
+        C("C6 reachability"),
+        "request_id IN (SELECT id FROM interaction_matrix_requests WHERE entry_session=:s)",
+    ),
+    (
+        "interaction_workflows",
+        C("C5 work in flight"),
+        "entry_chat=:c AND entry_topic=:t",
+    ),
+    (
+        "interaction_creations",
+        C("C2 conversation creation"),
+        "topic_session_id=:s OR (entry_chat=:c AND entry_topic=:t)",
+    ),
+    (
+        "interaction_creation_receipts",
+        C("C2 conversation creation"),
+        "creation_id IN (SELECT id FROM interaction_creations WHERE topic_session_id=:s OR (entry_chat=:c AND entry_topic=:t))",
+    ),
+    (
+        "interaction_enrollments",
+        C("C6 reachability"),
+        "session_id=:s OR (entry_chat=:c AND entry_topic=:t)",
+    ),
+    (
+        "tribu_admissions",
+        C("C6 reachability"),
+        "chat_id=:c AND topic_id=:t",
+    ),
+    (
+        "conversation_matrix_publications",
+        C("C7 publications"),
+        "entry_session=:s",
+    ),
+    (
+        "conversation_matrix_publication_retention",
+        C("C7 publications"),
+        "entry_session=:s",
+    ),
+    (
+        "interaction_artifacts",
+        C("C7 artifacts"),
+        "source_session=:s",
+    ),
+    (
+        "interaction_artifact_blobs",
+        C("C7 artifacts"),
+        "sha256 IN (SELECT sha256 FROM interaction_artifacts WHERE source_session=:s)",
+    ),
+    (
+        "interaction_artifact_audiences",
+        C("C7 artifacts"),
+        "session_id=:s OR artifact IN (SELECT id FROM interaction_artifacts WHERE source_session=:s)",
+    ),
+    (
+        "interaction_artifact_jobs",
+        C("C7 artifacts"),
+        "local IN @TURNS",
+    ),
+    (
+        "claude_continuity_seeds",
+        C("C3 continuity seeds"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "claude_continuity_seed_deliveries",
+        C("C3 continuity seeds"),
+        "migration_id IN (SELECT migration_id FROM claude_continuity_seeds WHERE chat_id=:c AND thread_id=:t)",
+    ),
+    (
+        "conversation_entry_generations",
+        C("C3 native session"),
+        "session_id=:s",
+    ),
+    (
+        "claude_native_renewals",
+        C("C3 native session"),
+        "session_id=:s",
+    ),
+    (
+        "claude_model_activations",
+        C("C3 native session"),
+        "session_id=:s",
+    ),
+    (
+        "codex_project_lineage",
+        C("C3 C11 native session lineage"),
+        "session_id=:s",
+    ),
+    (
+        "provider_fallbacks",
+        C("C3 native session"),
+        "session_id=:s",
+    ),
+    ("new_topic_harness", C("C3 harness"), "session_id=:s"),
+    ("general_quota_refusals", C("C3 C4 quota"), "session_id=:s"),
+    (
+        "resident_controller_receipts",
+        C("C4 controller receipts"),
+        "turn_id IN @TURNS",
+    ),
+    (
+        "project_checkpoint_deltas",
+        C("C11 project, revision, checkpoint"),
+        "session_id=:s",
+    ),
+    (
+        "project_checkpoint_recovery",
+        C("C11 checkpoint recovery"),
+        "session_id=:s",
+    ),
+    (
+        "interaction_observer_cards",
+        C("C11 checkpoint evidence"),
+        "session_id=:s",
+    ),
+    (
+        "interaction_observer_attempts",
+        C("C11 checkpoint evidence"),
+        "session_id=:s",
+    ),
+    (
+        "topic_workspace_migrations",
+        C("C12 workspace"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
+        "stop_operations",
+        C("C8 stop"),
+        "EXISTS(SELECT 1 FROM json_each(document,'$.targets') x WHERE json_extract(x.value,'$.key.chat_id')=:c AND json_extract(x.value,'$.key.thread_id')=:t)",
+    ),
+    ("merge_operations", C("C4 merges"), "origin_session=:s"),
+    (
+        "merge_legs",
+        C("C4 merges"),
+        "operation IN (SELECT id FROM merge_operations WHERE origin_session=:s)",
+    ),
+    ("merge_executions", C("C4 merges"), "local_turn IN @TURNS"),
+    ("nexus_requests", C("C6 nexus"), "local_turn IN @TURNS"),
+    (
+        "nexus_receipts",
+        C("C6 nexus"),
+        "request_id IN (SELECT id FROM nexus_requests WHERE local_turn IN @TURNS)",
+    ),
+    ("nexus_executions", C("C6 nexus"), "local_turn IN @TURNS"),
+    (
+        "nexus_input_context",
+        C("C6 nexus"),
+        "update_id IN @UPDATES",
+    ),
+    (
+        "bot_state",
+        C("C5 C8 control state"),
+        "(:t!=0 AND (key LIKE '%:'||:t OR key LIKE '%:'||:t||':%'))",
+    ),
+    // Rebuildable caches and projections: counted, not carried (§2 proportionality).
+    ("integrator_stream", R, "session_id=:s"),
+    ("interaction_observer_activity", R, "session_id=:s"),
+    ("interaction_observer_checks", R, "session_id=:s"),
+    ("topic_projection_turns", R, "local_turn IN @TURNS"),
+    ("original_status_lines", R, ""),
+    ("original_supervision_status", R, "instruction IN @INSTR"),
+    ("telegram_acceptance_reactions", R, ""),
+    ("telegram_reaction_lifecycle", R, ""),
+    ("telegram_reaction_settlements", R, "local_turn IN @TURNS"),
+    ("native_recovery_baseline", R, "native_thread IN @NATIVE"),
+    ("native_collections", R, "local_turn IN @TURNS"),
+    ("turn_failure_reasons", R, "turn_id IN @TURNS"),
+    ("turn_failure_incidents", R, "session_id=:s"),
+    ("turn_failure_streaks", R, "chat_id=:c AND thread_id=:t"),
+    ("turn_circuit_incidents", R, "chat_id=:c AND thread_id=:t"),
+    ("topic_failure_alerts", R, "session_id=:s"),
+    ("topic_repetition_replies", R, "chat_id=:c AND thread_id=:t"),
+    ("topic_repetition_trips", R, "chat_id=:c AND thread_id=:t"),
+    ("goal_failure_observations", R, "session_id=:s"),
+    ("mailbox_observations", R, "session_id=:s"),
+    ("live_context", R, "chat=:c AND topic=:t"),
+    ("direct_topic_turns", R, "local_turn IN @TURNS"),
+    // Not owned by one conversation.
+    ("app_instance_lock", G, ""),
+    ("app_instance_process", G, ""),
+    ("audit_log", G, ""),
+    ("sqlite_sequence", G, ""),
+    ("provider_exhaustion", G, ""),
+    ("goal_recovery_alert_outbox", G, ""),
+    ("integrator_stream_backfills", G, ""),
+    ("conversation_request_order", G, ""),
+    ("nexus_bindings", G, ""),
+    ("team_tasks", G, ""),
+    ("team_task_marks", G, ""),
+    ("distribution_jobs", G, ""),
+];
+
+/// Id sets the filters share. Expanded until no token remains.
+const SETS: &[(&str, &str)] = &[
+    (
+        "@UPDATES",
+        "(SELECT update_id FROM incoming_updates WHERE turn_id IN @TURNS OR (COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=:c AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=:t))",
+    ),
+    ("@TURNS", "(SELECT id FROM turns WHERE session_id=:s)"),
+    (
+        "@NATIVE",
+        "(SELECT codex_thread_id FROM sessions WHERE id=:s AND codex_thread_id IS NOT NULL UNION SELECT native_thread_id FROM turns WHERE session_id=:s AND native_thread_id IS NOT NULL)",
+    ),
+    (
+        "@INPUTS",
+        "(SELECT id FROM conversation_inputs WHERE session_id=:s)",
+    ),
+    (
+        "@INSTR",
+        "(SELECT id FROM interaction_instructions WHERE session_id=:s)",
+    ),
+    (
+        "@REQS",
+        "(SELECT id FROM interaction_requests WHERE session_id=:s)",
+    ),
+    (
+        "@PUBS",
+        "(SELECT id FROM topic_publications WHERE session_id=:s)",
+    ),
+    (
+        "@CONTROLS",
+        "(SELECT id FROM interaction_goal_controls WHERE (target_chat=:c AND target_topic=:t) OR (entry_chat=:c AND entry_topic=:t))",
+    ),
+    (
+        "@SREQ",
+        "(SELECT id FROM interaction_session_requests WHERE (caller_chat=:c AND caller_topic=:t) OR parent_instruction IN @INSTR OR target_instruction IN @INSTR)",
+    ),
+];
+
+fn expand(filter: &str) -> String {
+    let mut sql = filter.to_owned();
+    while sql.contains('@') {
+        let before = sql.clone();
+        for (token, set) in SETS {
+            sql = sql.replace(token, set);
+        }
+        assert_ne!(before, sql, "unknown id set in continuity filter");
+    }
+    sql
+}
+
+/// Which conversation to export.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Selector {
+    Topic { chat: i64, thread: i64 },
+    Session(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Conversation {
+    session: i64,
+    chat: i64,
+    thread: i64,
+    human: i64,
+}
+
+/// Open a store for reading only. The connection cannot write, and every read
+/// of one export happens inside one transaction (one consistent snapshot).
+fn open_read_only(path: &Path) -> Result<Connection> {
+    ensure!(path.is_file(), "No store at {}", path.display());
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("Could not open {} read-only", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    Ok(conn)
+}
+
+fn conversations(conn: &Connection, selector: Option<Selector>) -> Result<Vec<Conversation>> {
+    let (sql, a, b) = match selector {
+        None => (
+            "SELECT id,chat_id,thread_id,creator_user_id FROM sessions WHERE ?1=?2 ORDER BY id",
+            0,
+            0,
+        ),
+        Some(Selector::Session(id)) => (
+            "SELECT id,chat_id,thread_id,creator_user_id FROM sessions WHERE id=?1 AND ?2=0",
+            id,
+            0,
+        ),
+        Some(Selector::Topic { chat, thread }) => (
+            "SELECT id,chat_id,thread_id,creator_user_id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            chat,
+            thread,
+        ),
+    };
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement
+        .query_map([a, b], |r| {
+            Ok(Conversation {
+                session: r.get(0)?,
+                chat: r.get(1)?,
+                thread: r.get(2)?,
+                human: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if selector.is_some() {
+        ensure!(
+            rows.len() == 1,
+            "No single conversation matches the selection"
+        );
+    }
+    Ok(rows)
+}
+
+fn value_of(value: ValueRef<'_>) -> Value {
+    match value {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(v) => json!(v),
+        ValueRef::Real(v) => json!({ "$real": v.to_string() }),
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => json!(text),
+            Err(_) => json!({ "$text_bytes": B64.encode(bytes) }),
+        },
+        ValueRef::Blob(bytes) => json!({ "$blob": B64.encode(bytes) }),
+    }
+}
+
+fn sql_of(value: &Value) -> Result<rusqlite::types::Value> {
+    use rusqlite::types::Value as V;
+    Ok(match value {
+        Value::Null => V::Null,
+        Value::Number(n) => V::Integer(n.as_i64().context("Non-integer number in a bundle row")?),
+        Value::String(s) => V::Text(s.clone()),
+        Value::Object(o) => match (o.get("$real"), o.get("$blob"), o.get("$text_bytes")) {
+            (Some(Value::String(r)), None, None) => V::Real(r.parse()?),
+            (None, Some(Value::String(b)), None) => V::Blob(B64.decode(b)?),
+            // Text that was not UTF-8 in the source keeps its exact bytes.
+            (None, None, Some(Value::String(b))) => V::Blob(B64.decode(b)?),
+            _ => bail!("Unknown cell encoding in a bundle row"),
+        },
+        _ => bail!("Unknown cell in a bundle row"),
+    })
+}
+
+fn bind(statement: &mut rusqlite::Statement<'_>, c: &Conversation) -> Result<()> {
+    for (name, value) in [
+        (":s", c.session),
+        (":c", c.chat),
+        (":t", c.thread),
+        (":h", c.human),
+    ] {
+        if let Some(index) = statement.parameter_index(name)? {
+            statement.raw_bind_parameter(index, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn digest(value: &impl serde::Serialize) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(value).expect("serializable"))
+    )
+}
+
+struct StoreTable {
+    columns: Vec<String>,
+    pk: Vec<String>,
+}
+
+fn store_tables(conn: &Connection) -> Result<BTreeMap<String, StoreTable>> {
+    let names = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tables = BTreeMap::new();
+    for name in names {
+        let mut info = conn.prepare("SELECT name,pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns = info
+            .query_map([&name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pk = columns
+            .iter()
+            .filter(|(_, k)| *k > 0)
+            .map(|(n, k)| (*k, n.clone()))
+            .collect::<Vec<_>>();
+        pk.sort();
+        tables.insert(
+            name,
+            StoreTable {
+                columns: columns.into_iter().map(|(n, _)| n).collect(),
+                pk: pk.into_iter().map(|(_, n)| n).collect(),
+            },
+        );
+    }
+    Ok(tables)
+}
+
+fn rule_of(table: &str) -> Option<(Class, &'static str)> {
+    RULES
+        .iter()
+        .find(|(name, _, _)| *name == table)
+        .map(|(_, class, filter)| (*class, *filter))
+}
+
+type Rows = (Map<String, Value>, Map<String, Value>);
+
+/// Read one conversation's rows. Returns (carried tables, rebuildable counts).
+fn read_rows(
+    conn: &Connection,
+    tables: &BTreeMap<String, StoreTable>,
+    c: &Conversation,
+) -> Result<Rows> {
+    let mut carried = Map::new();
+    let mut rebuildable = Map::new();
+    for (name, table) in tables {
+        let Some((class, filter)) = rule_of(name) else {
+            if name.starts_with("sqlite_") {
+                continue;
+            }
+            bail!(
+                "Unclassified store table {name}: classify it in continuity::RULES before exporting"
+            );
+        };
+        match class {
+            Class::Global => {}
+            Class::Rebuildable => {
+                let count = if filter.is_empty() {
+                    Value::Null
+                } else {
+                    let mut statement = conn.prepare(&format!(
+                        "SELECT count(*) FROM \"{name}\" WHERE {}",
+                        expand(filter)
+                    ))?;
+                    bind(&mut statement, c)?;
+                    let mut rows = statement.raw_query();
+                    json!(rows.next()?.context("count")?.get::<_, i64>(0)?)
+                };
+                rebuildable.insert(name.clone(), count);
+            }
+            Class::Contract(item) => {
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut statement = conn.prepare(&format!(
+                    "SELECT {columns} FROM \"{name}\" WHERE {}",
+                    expand(filter)
+                ))?;
+                bind(&mut statement, c)?;
+                let mut out = Vec::new();
+                let mut rows = statement.raw_query();
+                while let Some(row) = rows.next()? {
+                    out.push(Value::Array(
+                        (0..table.columns.len())
+                            .map(|i| row.get_ref(i).map(value_of))
+                            .collect::<rusqlite::Result<Vec<_>>>()?,
+                    ));
+                }
+                out.sort_by_cached_key(|row| serde_json::to_string(row).expect("row"));
+                let body = json!({"columns": table.columns, "rows": out});
+                carried.insert(
+                    name.clone(),
+                    json!({
+                        "contract": item, "columns": table.columns, "pk": table.pk,
+                        "rows": out, "sha256": digest(&body),
+                    }),
+                );
+            }
+        }
+    }
+    Ok((carried, rebuildable))
+}
+
+/// Rows of one carried table as column maps.
+fn rows_of(tables: &Map<String, Value>, table: &str) -> Vec<Map<String, Value>> {
+    let Some(t) = tables.get(table) else {
+        return Vec::new();
+    };
+    let columns = t["columns"].as_array().cloned().unwrap_or_default();
+    t["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            columns
+                .iter()
+                .zip(row.as_array().into_iter().flatten())
+                .map(|(c, v)| (c.as_str().unwrap_or_default().to_owned(), v.clone()))
+                .collect()
+        })
+        .collect()
+}
+
+fn parsed(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::String(s)) if s.starts_with('{') || s.starts_with('[') => {
+            serde_json::from_str(s).unwrap_or(Value::Null)
+        }
+        _ => Value::Null,
+    }
+}
+
+fn text_digest(value: Option<&Value>) -> Value {
+    match value.and_then(Value::as_str) {
+        Some(text) => json!(format!("{:x}", Sha256::digest(text.as_bytes()))),
+        None => Value::Null,
+    }
+}
+
+/// Every retained file reference ('file_id', 'sha256', 'size') in a JSON document.
+fn file_references(value: &Value, out: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(o) => {
+            if let (Some(Value::String(sha)), true, true) = (
+                o.get("sha256"),
+                o.contains_key("file_id"),
+                o.contains_key("size"),
+            ) {
+                if sha.len() == 64
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    out.insert(sha.clone());
+                }
+            }
+            o.values().for_each(|v| file_references(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| file_references(v, out)),
+        Value::String(s) if s.starts_with('{') || s.starts_with('[') => {
+            if let Ok(inner) = serde_json::from_str::<Value>(s) {
+                file_references(&inner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sidecar(store: &Path, kind: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{kind}", store.display()))
+}
+
+fn git_head(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// The workspace as it is on disk: path, existence, and the Git revision of the
+/// folder and of each direct checkout in it (read without taking Git locks).
+fn workspace_view(path: Option<&str>) -> Value {
+    let Some(path) = path else { return Value::Null };
+    let dir = Path::new(path);
+    let mut checkouts = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten().take(256) {
+            let p = entry.path();
+            if p.join(".git").exists() {
+                checkouts.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    json!(git_head(&p)),
+                );
+            }
+        }
+    }
+    json!({"path": path, "exists": dir.is_dir(), "head": git_head(dir), "checkouts": checkouts})
+}
+
+/// The engine-neutral outcome of an original, whatever the engine calls its phase:
+/// settled (answered or handed on), held (by a stop), in_flight, retained_unsent
+/// (proven not sent), uncertain (exposed, outcome unknown), refused or interrupted.
+fn outcome(state: Option<&Value>) -> String {
+    let state = state.and_then(Value::as_str).unwrap_or_default();
+    match state {
+        "handled" | "settled" | "accepted" | "routed" | "claude_replied" | "matrix_replied"
+        | "foreground" => "settled",
+        "stop_held" => "held",
+        "undetermined" | "uncertain" | "preparation_unconfirmed" => "uncertain",
+        "retained_unsent" => "retained_unsent",
+        "claude_rejected" => "refused",
+        "interruption" => "interrupted",
+        "received"
+        | "processing"
+        | "queued"
+        | "steering"
+        | "answering"
+        | "started"
+        | "retained"
+        | "sending"
+        | "preparing"
+        | "awaiting_target"
+        | "foreground_captured"
+        | "matrix_received"
+        | "matrix_requested" => "in_flight",
+        other => return format!("other:{other}"),
+    }
+    .into()
+}
+
+/// The engine-neutral view of a conversation (§2.1 rule 3): what the human,
+/// the daimon and the harness can rely on, without table shapes.
+fn contract_view(
+    c: &Conversation,
+    t: &Map<String, Value>,
+    files: &BTreeMap<String, Value>,
+) -> Value {
+    let session = rows_of(t, "sessions")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let turns = rows_of(t, "turns");
+    let mut originals = Vec::new();
+    for input in rows_of(t, "conversation_inputs") {
+        let doc = parsed(input.get("doc"));
+        let mut refs = BTreeSet::new();
+        file_references(&doc, &mut refs);
+        let id = input
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let voice = doc.get("voice").filter(|v| v.is_object()).map(|v| {
+            let transcribed = v.get("transcription").is_some_and(Value::is_object);
+            json!({
+                "audio_sha256": v["audio_sha256"], "mime": v["mime"],
+                "transcript_sha256": if transcribed { text_digest(doc.get("text")) } else { Value::Null },
+                "transcriber": v["transcription"]["configured_transcriber"],
+                "capture_id": v["transcription"]["capture_id"],
+                "clip_carried": files.contains_key(&format!("voice/{id}")) || refs.contains(v["audio_sha256"].as_str().unwrap_or_default()),
+            })
+        });
+        originals.push(json!({
+            "ref": format!("conversation:{id}"),
+            "author": input.get("human_id"), "state": input.get("phase"), "outcome": outcome(input.get("phase")),
+            "retired": input.get("retired"),
+            "text_sha256": text_digest(doc.get("text")),
+            "files": refs, "voice": voice,
+        }));
+    }
+    let mut telegram_messages = BTreeMap::<String, u64>::new();
+    for update in rows_of(t, "incoming_updates") {
+        let payload = parsed(update.get("payload_json"));
+        let message = payload
+            .get("message")
+            .or_else(|| payload.pointer("/callback_query/message"))
+            .cloned()
+            .unwrap_or_default();
+        let kind = if payload.get("callback_query").is_some() {
+            "callback"
+        } else if message.get("voice").is_some() {
+            "voice"
+        } else if message.get("document").is_some() || message.get("photo").is_some() {
+            "file"
+        } else {
+            "text"
+        };
+        if payload.get("message").is_some() {
+            if let Some(id) = message.get("message_id") {
+                *telegram_messages.entry(id.to_string()).or_default() += 1;
+            }
+        }
+        let mut refs = BTreeSet::new();
+        file_references(&payload, &mut refs);
+        originals.push(json!({
+            "ref": format!("telegram:{}", update.get("update_id").cloned().unwrap_or_default()),
+            "message": message.get("message_id"), "kind": kind,
+            "author": message.pointer("/from/id").or_else(|| payload.pointer("/callback_query/from/id")),
+            "state": update.get("status"), "outcome": outcome(update.get("status")),
+            "text_sha256": text_digest(message.get("text").or_else(|| message.get("caption"))),
+            "files": refs,
+        }));
+    }
+    let duplicated: Vec<_> = telegram_messages
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(m, _)| m)
+        .collect();
+    let history = turns
+        .iter()
+        .map(|r| {
+            json!([
+                r.get("id"),
+                r.get("status"),
+                text_digest(r.get("prompt")),
+                text_digest(r.get("assistant_text"))
+            ])
+        })
+        .collect::<Vec<_>>();
+    let goals = rows_of(t, "gateway_goals")
+        .into_iter()
+        .map(|g| json!({
+            "kind": "gateway", "objective_sha256": text_digest(g.get("objective")),
+            "status": g.get("status"), "paused": g.get("status").and_then(Value::as_str) == Some("paused"),
+            "spend_rounds": g.get("rounds"),
+        }))
+        .collect::<Vec<_>>();
+    let consultations = rows_of(t, "arbiter_consultations")
+        .into_iter()
+        .map(|a| {
+            let caller = a.get("caller_chat") == Some(&json!(c.chat))
+                && a.get("caller_topic") == Some(&json!(c.thread));
+            json!({
+                "ref": a.get("request_id"), "role": if caller { "caller" } else { "arbiter" },
+                "pending": a.get("answered_at").is_none_or(Value::is_null),
+                "reason_sha256": text_digest(a.get("reason")),
+            })
+        })
+        .collect::<Vec<_>>();
+    let requests = rows_of(t, "interaction_session_requests")
+        .into_iter()
+        .map(|r| json!({"ref": r.get("id"), "phase": r.get("phase")}))
+        .collect::<Vec<_>>();
+    let checkpoints = rows_of(t, "project_checkpoint_deltas");
+    let revision = checkpoints
+        .iter()
+        .filter_map(|r| r.get("revision").and_then(Value::as_i64))
+        .max();
+    let links = checkpoints
+        .iter()
+        .filter(|r| r.get("revision").and_then(Value::as_i64) == revision)
+        .map(|r| {
+            let doc = parsed(r.get("doc"));
+            let link = doc.pointer("/delta/link").or_else(|| doc.get("link")).cloned().unwrap_or_default();
+            json!({"project": link["project"], "repository": link["repository"], "commit": link["commit"]})
+        })
+        .collect::<Vec<_>>();
+    let stops = rows_of(t, "stop_operations")
+        .into_iter()
+        .map(|s| json!({"ref": s.get("id"), "phase": s.get("phase")}))
+        .collect::<Vec<_>>();
+    let folder = session
+        .get("topic_folder")
+        .and_then(Value::as_str)
+        .or_else(|| session.get("cwd").and_then(Value::as_str));
+    json!({
+        "surface": {"chat": c.chat, "thread": c.thread, "human": c.human},
+        "native": {
+            "session": session.get("codex_thread_id"),
+            "harness": session.get("selection_harness"),
+            "last_turn": turns.iter().max_by_key(|r| r.get("id").and_then(Value::as_i64)).map(|r| json!({
+                "harness": r.get("execution_harness"), "native_thread": r.get("native_thread_id")})),
+            "continuity_seeds": rows_of(t, "claude_continuity_seeds").len(),
+        },
+        "originals": originals,
+        "duplicated_telegram_messages": duplicated,
+        "history": {"turns": turns.len(), "sha256": digest(&history),
+            "published_answers": rows_of(t, "topic_publications").len(),
+            "deliveries": rows_of(t, "interaction_deliveries").len()},
+        "goals": goals,
+        "goal_controls": rows_of(t, "interaction_goal_controls").len(),
+        "consultations": consultations,
+        "session_requests": requests,
+        "project": {"revision": revision, "links": links, "recovery": !rows_of(t, "project_checkpoint_recovery").is_empty()},
+        "workspace": workspace_view(folder),
+        "stop": stops,
+        "reachability": {"enrollments": rows_of(t, "interaction_enrollments").len(),
+            "tribe_admissions": rows_of(t, "tribu_admissions").len(),
+            "matrix_requests": rows_of(t, "interaction_matrix_requests").len()},
+        "published": {"artifacts": rows_of(t, "interaction_artifacts").len(),
+            "matrix_publications": rows_of(t, "conversation_matrix_publications").len()},
+    })
+}
+
+type Files = (BTreeMap<String, Value>, Vec<Value>, Vec<Value>);
+
+/// Files the conversation's records refer to, read from the store's sidecar
+/// directories. Returns (carried files, contractual losses, absences).
+fn read_files(files_root: &Path, tables: &Map<String, Value>, with_bytes: bool) -> Result<Files> {
+    let mut refs = BTreeSet::new();
+    for table in tables.values() {
+        for row in table["rows"].as_array().into_iter().flatten() {
+            file_references(row, &mut refs);
+        }
+    }
+    let mut files = BTreeMap::new();
+    let mut losses = Vec::new();
+    let mut absent = Vec::new();
+    let mut carry = |key: String, path: PathBuf, expected: &str, losses: &mut Vec<Value>| -> bool {
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        if expected != sha {
+            losses.push(json!({"item": "file", "ref": key, "reason": "file bytes do not match their recorded digest"}));
+            return true;
+        }
+        let mut entry = json!({"sha256": sha, "bytes": bytes.len()});
+        if with_bytes {
+            entry["data"] = json!(B64.encode(&bytes));
+        }
+        files.insert(key, entry);
+        true
+    };
+    for sha in &refs {
+        if !carry(
+            format!("files/{sha}"),
+            sidecar(files_root, "files").join(sha),
+            sha,
+            &mut losses,
+        ) {
+            losses.push(json!({"item": "attachment", "ref": sha, "reason": "referenced original file is missing from the store's files"}));
+        }
+    }
+    for input in rows_of(tables, "conversation_inputs") {
+        let doc = parsed(input.get("doc"));
+        let Some(voice) = doc.get("voice").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
+        let audio = voice["audio_sha256"].as_str().unwrap_or_default();
+        if id.is_empty() || id.contains('/') || id.starts_with('.') || refs.contains(audio) {
+            continue;
+        }
+        if !carry(
+            format!("voice/{id}"),
+            sidecar(files_root, "voice").join(id),
+            audio,
+            &mut losses,
+        ) {
+            // Transcribed clips are retired by design (voice::retire_transcribed_clip);
+            // the attributed transcript and the clip digest are what is kept.
+            let reason = if voice.get("transcription").is_some_and(Value::is_object) {
+                "retired after its attributed transcript was committed"
+            } else {
+                "no retained clip"
+            };
+            absent.push(json!({"item": "voice_clip", "ref": id, "reason": reason}));
+        }
+    }
+    let external = rows_of(tables, "interaction_artifact_blobs").len();
+    if external > 0 {
+        absent.push(json!({"item": "artifact_blob", "count": external, "reason": "artifact bytes live in the configured artifact store, outside the Gateway store; links and digests are carried"}));
+    }
+    Ok((files, losses, absent))
+}
+
+fn schema_digest(conn: &Connection) -> Result<String> {
+    let rows = conn
+        .prepare("SELECT type,name,COALESCE(sql,'') FROM sqlite_master ORDER BY type,name")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(digest(&rows))
+}
+
+fn build(
+    conn: &Connection,
+    tables: &BTreeMap<String, StoreTable>,
+    c: &Conversation,
+    files_root: &Path,
+    with_bytes: bool,
+) -> Result<Value> {
+    let (carried, rebuildable) = read_rows(conn, tables, c)?;
+    let (files, losses, absent) = read_files(files_root, &carried, with_bytes)?;
+    let contract = contract_view(c, &carried, &files);
+    let mut bundle = json!({
+        "format": FORMAT,
+        "engine": {"name": "daimon-gateway", "version": env!("CARGO_PKG_VERSION"), "schema_sha256": schema_digest(conn)?},
+        "conversation": {"session": c.session, "chat": c.chat, "thread": c.thread, "human": c.human},
+        "contract": contract,
+        "tables": carried,
+        "rebuildable": rebuildable,
+        "files": files,
+        "losses": losses,
+        "absent": absent,
+    });
+    bundle["sha256"] = json!(bundle_digest(&bundle));
+    Ok(bundle)
+}
+
+fn bundle_digest(bundle: &Value) -> String {
+    let mut body = bundle.clone();
+    if let Some(o) = body.as_object_mut() {
+        o.remove("sha256");
+        o.remove("exported_at");
+    }
+    digest(&body)
+}
+
+/// Export conversations from a store through one read-only transaction.
+pub(crate) fn export(
+    store: &Path,
+    files_root: &Path,
+    selector: Option<Selector>,
+) -> Result<Vec<Value>> {
+    let conn = open_read_only(store)?;
+    conn.execute_batch("BEGIN")?;
+    let tables = store_tables(&conn)?;
+    let selected = conversations(&conn, selector)?;
+    let mut bundles = Vec::new();
+    for c in &selected {
+        let mut bundle = build(&conn, &tables, c, files_root, true)?;
+        bundle["exported_at"] = json!(chrono::Utc::now().to_rfc3339());
+        bundles.push(bundle);
+    }
+    conn.execute_batch("ROLLBACK")?;
+    Ok(bundles)
+}
+
+/// Check a bundle's own digests (tables, files, whole bundle).
+fn integrity(bundle: &Value) -> Vec<String> {
+    let mut failures = Vec::new();
+    if bundle["format"] != FORMAT {
+        failures.push(format!("format: expected {FORMAT}"));
+    }
+    if bundle["sha256"].as_str() != Some(bundle_digest(bundle).as_str()) {
+        failures.push("bundle digest does not match its content".into());
+    }
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        if table["sha256"].as_str()
+            != Some(digest(&json!({"columns": table["columns"], "rows": table["rows"]})).as_str())
+        {
+            failures.push(format!("table {name}: digest does not match its rows"));
+        }
+    }
+    for (key, file) in bundle["files"].as_object().into_iter().flatten() {
+        let ok = file["data"]
+            .as_str()
+            .and_then(|d| B64.decode(d).ok())
+            .is_some_and(|bytes| {
+                format!("{:x}", Sha256::digest(&bytes))
+                    == file["sha256"].as_str().unwrap_or_default()
+            });
+        if !ok {
+            failures.push(format!("file {key}: bytes do not match their digest"));
+        }
+    }
+    failures
+}
+
+/// Verify a bundle against a store: the bundle is intact, nothing it carries is
+/// lost, changed or duplicated in the store, and the native session, surface
+/// address, workspace and files are the same. Rows the store accepted after the
+/// export are reported as newer (an error only with 'exact').
+pub(crate) fn verify(
+    bundle: &Value,
+    store: &Path,
+    files_root: &Path,
+    exact: bool,
+) -> Result<Value> {
+    let mut failures = integrity(bundle);
+    for loss in bundle["losses"].as_array().into_iter().flatten() {
+        failures.push(format!("contractual loss recorded at export: {loss}"));
+    }
+    let conn = open_read_only(store)?;
+    conn.execute_batch("BEGIN")?;
+    let tables = store_tables(&conn)?;
+    let wanted = &bundle["conversation"];
+    let selector = Selector::Topic {
+        chat: wanted["chat"].as_i64().context("bundle chat")?,
+        thread: wanted["thread"].as_i64().context("bundle thread")?,
+    };
+    let target = match conversations(&conn, Some(selector)) {
+        Ok(found) => Some(build(&conn, &tables, &found[0], files_root, false)?),
+        Err(_) => None,
+    };
+    conn.execute_batch("ROLLBACK")?;
+    let Some(target) = target else {
+        failures.push("conversation is not in the store".into());
+        return Ok(json!({"ok": false, "failures": failures}));
+    };
+    let (mut lost, mut changed, mut newer, mut carried) = (0, 0, 0, 0);
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let columns = table["columns"].as_array().cloned().unwrap_or_default();
+        let pk: Vec<usize> = table["pk"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| columns.iter().position(|c| c == p))
+            .collect();
+        let key = |row: &Value| -> String {
+            let cells = row.as_array().cloned().unwrap_or_default();
+            if pk.is_empty() {
+                serde_json::to_string(&cells).unwrap_or_default()
+            } else {
+                serde_json::to_string(&pk.iter().map(|i| cells[*i].clone()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            }
+        };
+        let Some(there) = target["tables"].get(name) else {
+            failures.push(format!("table {name}: absent from the store"));
+            continue;
+        };
+        // Columns are matched by name: a store migrated in place may order them
+        // differently from a fresh schema, or have columns added since.
+        let their_columns = there["columns"].as_array().cloned().unwrap_or_default();
+        let Some(positions) = columns
+            .iter()
+            .map(|c| their_columns.iter().position(|t| t == c))
+            .collect::<Option<Vec<_>>>()
+        else {
+            failures.push(format!(
+                "table {name}: the store lacks a column the bundle carries"
+            ));
+            continue;
+        };
+        let projected: Vec<Value> = there["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| Value::Array(positions.iter().map(|i| r[*i].clone()).collect()))
+            .collect();
+        let there: BTreeMap<String, &Value> = projected.iter().map(|r| (key(r), r)).collect();
+        let here: BTreeMap<String, &Value> = table["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| (key(r), r))
+            .collect();
+        for (k, row) in &here {
+            carried += 1;
+            match there.get(k) {
+                None => {
+                    lost += 1;
+                    failures.push(format!("table {name}: row {k} lost"));
+                }
+                Some(other) if other != row => {
+                    changed += 1;
+                    failures.push(format!("table {name}: row {k} changed"));
+                }
+                _ => {}
+            }
+        }
+        let extra = there.keys().filter(|k| !here.contains_key(*k)).count();
+        newer += extra;
+        if exact && extra > 0 {
+            failures.push(format!("table {name}: {extra} rows not in the bundle"));
+        }
+    }
+    let (here, there) = (&bundle["contract"], &target["contract"]);
+    if here["surface"] != there["surface"] {
+        failures.push("surface address differs from the bundle".into());
+    }
+    if here["native"]["session"] != there["native"]["session"] {
+        failures.push("native session differs from the bundle".into());
+    }
+    if here["workspace"]["path"] != there["workspace"]["path"] {
+        failures.push("workspace path differs from the bundle".into());
+    } else if here["workspace"]["exists"] == json!(true)
+        && there["workspace"]["exists"] != json!(true)
+    {
+        failures.push("workspace folder no longer exists".into());
+    }
+    let refs: BTreeSet<&str> = there["originals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["ref"].as_str())
+        .collect();
+    for original in here["originals"].as_array().into_iter().flatten() {
+        if !refs.contains(original["ref"].as_str().unwrap_or_default()) {
+            failures.push(format!("original {} lost", original["ref"]));
+        }
+    }
+    if there["duplicated_telegram_messages"]
+        .as_array()
+        .is_some_and(|d| !d.is_empty())
+    {
+        failures.push(format!(
+            "duplicated originals: {}",
+            there["duplicated_telegram_messages"]
+        ));
+    }
+    for (key, file) in bundle["files"].as_object().into_iter().flatten() {
+        if target["files"].get(key).map(|f| &f["sha256"]) != Some(&file["sha256"]) {
+            failures.push(format!("file {key}: missing or changed in the store"));
+        }
+    }
+    for loss in target["losses"].as_array().into_iter().flatten() {
+        failures.push(format!("contractual loss in the store: {loss}"));
+    }
+    Ok(json!({
+        "ok": failures.is_empty(),
+        "rows_carried": carried, "rows_lost": lost, "rows_changed": changed, "rows_newer": newer,
+        "originals": here["originals"].as_array().map_or(0, Vec::len),
+        "files": bundle["files"].as_object().map_or(0, Map::len),
+        "rebuildable_not_carried": bundle["rebuildable"].as_object().map_or(0, Map::len),
+        "absent": bundle["absent"].as_array().map_or(0, Vec::len),
+        "failures": failures,
+    }))
+}
+
+/// Restore a bundle into an empty directory as 'state.sqlite' (with its files),
+/// creating the schema with this engine, then inserting the carried rows
+/// exactly. Triggers are suspended during the insert and recreated after, so
+/// no row is rewritten; rebuildable projections are left empty.
+pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
+    let failures = integrity(bundle);
+    ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
+    std::fs::create_dir_all(into)?;
+    ensure!(
+        std::fs::read_dir(into)?.next().is_none(),
+        "Restore needs an empty directory"
+    );
+    let db = into.join("state.sqlite");
+    let defaults = crate::store::SessionDefaults {
+        cwd: into.to_path_buf(),
+        model: None,
+        reasoning_effort: None,
+        session_prompt: None,
+        sandbox_mode: "read-only".into(),
+        approval_policy: "never".into(),
+        search_mode: crate::config::SearchMode::Disabled,
+        add_dirs: Vec::new(),
+    };
+    drop(crate::store::Store::open_with_external_bot(
+        &db,
+        &[],
+        &defaults,
+        None,
+        false,
+    )?);
+    let mut conn = Connection::open(&db)?;
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let tx = conn.transaction()?;
+    let triggers = tx
+        .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, _) in &triggers {
+        tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+    }
+    let engine = store_tables(&tx)?;
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let columns: Vec<String> = table["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let have = engine
+            .get(name)
+            .with_context(|| format!("This engine has no table {name}"))?;
+        for column in &columns {
+            ensure!(
+                have.columns.contains(column),
+                "This engine's {name} has no column {column}"
+            );
+        }
+        let sql = format!(
+            "INSERT OR REPLACE INTO \"{name}\"({}) VALUES({})",
+            columns
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(","),
+            (1..=columns.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut statement = tx.prepare(&sql)?;
+        for row in table["rows"].as_array().into_iter().flatten() {
+            let values = row
+                .as_array()
+                .context("row")?
+                .iter()
+                .map(sql_of)
+                .collect::<Result<Vec<_>>>()?;
+            statement.execute(rusqlite::params_from_iter(values))?;
+        }
+    }
+    for (_, sql) in &triggers {
+        tx.execute_batch(sql)?;
+    }
+    tx.commit()?;
+    for (key, file) in bundle["files"].as_object().into_iter().flatten() {
+        let (kind, name) = key.split_once('/').context("file key")?;
+        ensure!(
+            matches!(kind, "files" | "voice") && !name.contains('/') && !name.starts_with('.'),
+            "Unexpected file key {key}"
+        );
+        let dir = sidecar(&db, kind);
+        private_dir(&dir)?;
+        let bytes = B64.decode(file["data"].as_str().context("file data")?)?;
+        private_file(&dir.join(name), &bytes)?;
+    }
+    Ok(db)
+}
+
+fn private_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("Could not write {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Free bytes on the filesystem holding 'path'.
+fn free_bytes(path: &Path) -> Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        };
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        ensure!(
+            unsafe { libc::statvfs(c.as_ptr(), &mut stat) } == 0,
+            "Could not read free space of {}",
+            dir.display()
+        );
+        Ok(stat.f_bavail as u64 * stat.f_frsize as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(u64::MAX)
+    }
+}
+
+fn ensure_floor(path: &Path, writing: u64, floor_gb: u64) -> Result<()> {
+    let floor = floor_gb.saturating_mul(1 << 30);
+    let free = free_bytes(path)?;
+    ensure!(
+        free.saturating_sub(writing) >= floor,
+        "Writing {writing} bytes at {} would leave less than the {floor_gb} GiB storage floor free ({free} bytes free)",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Write a bundle as gzip-compressed JSON, refusing to cross the storage floor.
+pub(crate) fn write_bundle(bundle: &Value, path: &Path, floor_gb: u64) -> Result<u64> {
+    let raw = serde_json::to_vec(bundle)?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&raw)?;
+    let compressed = encoder.finish()?;
+    ensure_floor(path, compressed.len() as u64, floor_gb)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("Could not create {}", path.display()))?;
+    file.write_all(&compressed)?;
+    file.sync_all()?;
+    Ok(compressed.len() as u64)
+}
+
+pub(crate) fn read_bundle(path: &Path) -> Result<Value> {
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path)?).read_to_end(&mut raw)?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+/// Copy a live store into a consistent snapshot through a read-only connection
+/// ('VACUUM INTO'); the source is never written. The source path is recorded
+/// beside the snapshot so files are read from the source's sidecar folders.
+pub(crate) fn snapshot(store: &Path, out: &Path, floor_gb: u64) -> Result<u64> {
+    ensure!(!out.exists(), "Snapshot target exists: {}", out.display());
+    let size = [
+        store.to_path_buf(),
+        PathBuf::from(format!("{}-wal", store.display())),
+    ]
+    .iter()
+    .filter_map(|p| std::fs::metadata(p).ok())
+    .map(|m| m.len())
+    .sum::<u64>();
+    ensure_floor(out, size, floor_gb)?;
+    let conn = Connection::open_with_flags(
+        store,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    conn.execute(
+        "VACUUM INTO ?1",
+        [out.to_str().context("snapshot path is not UTF-8")?],
+    )?;
+    std::fs::write(
+        PathBuf::from(format!("{}.source", out.display())),
+        std::fs::canonicalize(store)?.to_string_lossy().as_bytes(),
+    )?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
+/// The store whose sidecar folders hold this store's files.
+fn files_root_of(store: &Path) -> PathBuf {
+    std::fs::read_to_string(format!("{}.source", store.display()))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .unwrap_or_else(|| store.to_path_buf())
+}
+
+/// Counts only, for receipts: no text, ids or names.
+pub(crate) fn summary(bundle: &Value) -> Value {
+    let c = &bundle["contract"];
+    let originals = c["originals"].as_array().cloned().unwrap_or_default();
+    let count = |f: &dyn Fn(&Value) -> bool| originals.iter().filter(|o| f(o)).count();
+    json!({
+        "tables_carried": bundle["tables"].as_object().map_or(0, Map::len),
+        "rows_carried": bundle["tables"].as_object().map_or(0, |t| t.values().map(|v| v["rows"].as_array().map_or(0, Vec::len)).sum::<usize>()),
+        "originals": originals.len(),
+        "voice_originals": count(&|o| o["voice"].is_object() || o["kind"] == "voice"),
+        "originals_with_files": count(&|o| o["files"].as_array().is_some_and(|f| !f.is_empty())),
+        "turns": c["history"]["turns"], "published_answers": c["history"]["published_answers"],
+        "goals": c["goals"].as_array().map_or(0, Vec::len),
+        "consultations_pending": c["consultations"].as_array().map_or(0, |a| a.iter().filter(|x| x["pending"] == json!(true)).count()),
+        "project_revision": c["project"]["revision"],
+        "workspace_exists": c["workspace"]["exists"],
+        "native_session_present": !c["native"]["session"].is_null(),
+        "files_carried": bundle["files"].as_object().map_or(0, Map::len),
+        "file_bytes": bundle["files"].as_object().map_or(0, |f| f.values().filter_map(|v| v["bytes"].as_u64()).sum::<u64>()),
+        "losses": bundle["losses"].as_array().map_or(0, Vec::len),
+        "absent": bundle["absent"].as_array().map_or(0, Vec::len),
+        "rebuildable_tables": bundle["rebuildable"].as_object().map_or(0, Map::len),
+    })
+}
+
+const USAGE: &str = "Usage:
+  continuity snapshot (--config CFG | --store DB) --out SNAPSHOT [--floor-gb N]
+  continuity export (--config CFG | --store DB) (--topic CHAT:THREAD | --session ID | --all) --out PATH [--floor-gb N]
+  continuity verify BUNDLE (--config CFG | --store DB) [--exact]
+  continuity restore BUNDLE --into EMPTY_DIR [--floor-gb N]
+  continuity summary BUNDLE
+Every write must leave the storage floor free (default 100 GiB).";
+
+struct Args {
+    positional: Vec<String>,
+    options: BTreeMap<String, String>,
+    flags: BTreeSet<String>,
+}
+
+fn parse(args: &[String]) -> Result<Args> {
+    let mut parsed = Args {
+        positional: Vec::new(),
+        options: BTreeMap::new(),
+        flags: BTreeSet::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(a.as_str(), "--all" | "--exact") {
+            parsed.flags.insert(a.clone());
+        } else if let Some(name) = a.strip_prefix("--") {
+            let value = args
+                .get(i + 1)
+                .with_context(|| format!("--{name} needs a value\n{USAGE}"))?;
+            parsed.options.insert(name.to_owned(), value.clone());
+            i += 1;
+        } else {
+            parsed.positional.push(a.clone());
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
+fn store_path(args: &Args) -> Result<PathBuf> {
+    match (args.options.get("store"), args.options.get("config")) {
+        (Some(store), None) => Ok(PathBuf::from(store)),
+        (None, Some(config)) => {
+            // Only the store path is read; nothing else of the profile is loaded.
+            let value: toml::Value = toml::from_str(&std::fs::read_to_string(config)?)?;
+            let db = PathBuf::from(
+                value
+                    .get("db_path")
+                    .and_then(toml::Value::as_str)
+                    .context("The profile has no db_path")?,
+            );
+            Ok(if db.is_relative() {
+                Path::new(config)
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(db)
+            } else {
+                db
+            })
+        }
+        _ => bail!("Give exactly one of --store or --config\n{USAGE}"),
+    }
+}
+
+fn floor(args: &Args) -> Result<u64> {
+    Ok(args
+        .options
+        .get("floor-gb")
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(100))
+}
+
+/// The 'continuity' command. Prints one JSON document; the exit status is the verdict.
+pub(crate) fn cli(args: &[String]) -> Result<()> {
+    let command = args.first().map(String::as_str).unwrap_or_default();
+    let args = parse(args.get(1..).unwrap_or_default())?;
+    let print = |v: &Value| println!("{}", serde_json::to_string_pretty(v).expect("json"));
+    match command {
+        "snapshot" => {
+            let out = PathBuf::from(args.options.get("out").context(USAGE)?);
+            let bytes = snapshot(&store_path(&args)?, &out, floor(&args)?)?;
+            print(&json!({"ok": true, "snapshot_bytes": bytes}));
+        }
+        "export" => {
+            let store = store_path(&args)?;
+            let out = PathBuf::from(args.options.get("out").context(USAGE)?);
+            let selector = match (
+                args.options.get("topic"),
+                args.options.get("session"),
+                args.flags.contains("--all"),
+            ) {
+                (Some(topic), None, false) => {
+                    let (chat, thread) = topic.split_once(':').context("--topic CHAT:THREAD")?;
+                    Some(Selector::Topic {
+                        chat: chat.parse()?,
+                        thread: thread.parse()?,
+                    })
+                }
+                (None, Some(id), false) => Some(Selector::Session(id.parse()?)),
+                (None, None, true) => None,
+                _ => bail!("Select one of --topic, --session or --all\n{USAGE}"),
+            };
+            let bundles = export(&store, &files_root_of(&store), selector)?;
+            let mut written = Vec::new();
+            let paths: Vec<PathBuf> = if selector.is_some() {
+                vec![out.clone()]
+            } else {
+                std::fs::create_dir_all(&out)?;
+                bundles
+                    .iter()
+                    .map(|b| {
+                        out.join(format!(
+                            "conversation-{}.continuity.json.gz",
+                            b["conversation"]["session"]
+                        ))
+                    })
+                    .collect()
+            };
+            for (bundle, path) in bundles.iter().zip(&paths) {
+                let bytes = write_bundle(bundle, path, floor(&args)?)?;
+                written.push(json!({"bundle_bytes": bytes, "summary": summary(bundle)}));
+            }
+            let with_losses = bundles
+                .iter()
+                .filter(|b| b["losses"].as_array().is_some_and(|l| !l.is_empty()))
+                .count();
+            print(
+                &json!({"ok": with_losses == 0, "conversations": bundles.len(), "conversations_with_losses": with_losses, "bundles": written}),
+            );
+        }
+        "verify" => {
+            let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
+            let store = store_path(&args)?;
+            let report = verify(
+                &bundle,
+                &store,
+                &files_root_of(&store),
+                args.flags.contains("--exact"),
+            )?;
+            print(&report);
+            ensure!(report["ok"] == json!(true), "Continuity verify failed");
+        }
+        "restore" => {
+            let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
+            let into = PathBuf::from(args.options.get("into").context(USAGE)?);
+            let carried: u64 = bundle["files"]
+                .as_object()
+                .map_or(0, |f| f.values().filter_map(|v| v["bytes"].as_u64()).sum());
+            ensure_floor(
+                into.parent().unwrap_or(Path::new(".")),
+                carried.saturating_mul(2),
+                floor(&args)?,
+            )?;
+            let db = restore(&bundle, &into)?;
+            let report = verify(&bundle, &db, &db, true)?;
+            print(&json!({"ok": report["ok"], "verify": report}));
+            ensure!(
+                report["ok"] == json!(true),
+                "Restored store does not verify"
+            );
+        }
+        "summary" => print(&summary(&read_bundle(Path::new(
+            args.positional.first().context(USAGE)?,
+        ))?)),
+        _ => bail!("{USAGE}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

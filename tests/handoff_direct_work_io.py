@@ -83,6 +83,7 @@ class CodexDirectWorkJourney(CanonicalRouting):
 
 def run(binary, *, telegram, harness="claude"):
     journey = CodexDirectWorkJourney(binary) if harness == "codex" else CanonicalRouting(binary)
+    journey.continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     try:
         journey.start()
         for topic in (1, 7, 8):

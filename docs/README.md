@@ -13,4 +13,5 @@
 | Use the shared client API or publish to Home from a topic | [Gateway client API v1](gateway-client-api-v1.md) |
 | Work with voice, uploads or generated files | [Voice](interaction-voice.md), [conversation files](conversation-files.md), [retained artifacts](retained-artifacts.md) |
 | Review the proposed harness-agnostic core and its migration | [Core specification](core-spec.md) (proposal) |
+| Export, verify and restore a conversation's continuity state (core rewrite M1) | [R1 runbook](runbooks/core-export-verify.md) |
 | Run checks or trace current development | [Contributing](../CONTRIBUTING.md), [qualification](interaction-qualification.md), [roadmap](interaction-roadmap.md), [release records](releases/) |

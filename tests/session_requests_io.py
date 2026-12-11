@@ -24,6 +24,7 @@ def provenance_of(text):
 
 
 class Sessions(Routing):
+    continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     def __init__(self,binary,*,control=False):
         self.outputs={};self.calls=0
         # A selected native steer receipt can be withheld to keep it outstanding.

@@ -989,6 +989,184 @@ impl Store {
     }
 }
 
+/// Test-only entry for the continuity restore check (core-spec §2, review B5):
+/// one project checkpoint written and recovered through the engine's own
+/// checkpoint path, so the check does not read what the exporter wrote.
+#[cfg(test)]
+pub(crate) mod continuity_fixture {
+    use super::*;
+    use crate::store::observer_cards::ObserverPreparation;
+
+    pub(crate) struct Written {
+        pub project: Uuid,
+        pub commit: String,
+        pub revision: i64,
+    }
+
+    pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
+        let result = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        String::from_utf8(result.stdout).unwrap().trim().into()
+    }
+
+    fn turn(
+        store: &Store,
+        topic: SessionKey,
+        human: i64,
+        native: &str,
+    ) -> crate::execution::ToolInvocation {
+        let session = store.execution_binding(topic, human).unwrap().unwrap();
+        let request = TurnRequest {
+            session_key: topic,
+            from_user_id: human,
+            prompt: "Continue the story".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let local_turn = store
+            .record_turn_started(session.conversation_id, &request)
+            .unwrap();
+        store.record_turn_native_thread(local_turn, native).unwrap();
+        crate::execution::ToolInvocation {
+            local_turn,
+            harness: crate::execution::Harness::Codex,
+            native_session: native.into(),
+            native_turn: "fixture-turn".into(),
+            tool: "interaction_controller".into(),
+            namespace: None,
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// Commit a checkout 'story' in the topic workspace, push it to 'remote'
+    /// and record its checkpoint (revision 1) from an Observer card.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write(
+        store: &Store,
+        topic: SessionKey,
+        entry: SessionKey,
+        human: i64,
+        workspace: &Path,
+        claim: &str,
+        remote: &Path,
+        native: &str,
+    ) -> Written {
+        // The topic workspace's ownership marker, as Gateway writes it for the folder.
+        std::fs::write(workspace.join(".daimon-topic"), claim).unwrap();
+        let checkout = workspace.join("story");
+        std::fs::create_dir(&checkout).unwrap();
+        git(&checkout, &["init", "-q", "--object-format=sha1"]);
+        std::fs::write(checkout.join("story.txt"), "Once upon a time").unwrap();
+        git(&checkout, &["add", "story.txt"]);
+        git(
+            &checkout,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "First story"],
+        );
+        let commit = git(&checkout, &["rev-parse", "HEAD"]);
+        git(remote, &["init", "-q", "--bare", "--object-format=sha1"]);
+        let locator = remote.to_str().unwrap();
+        git(&checkout, &["remote", "add", "origin", locator]);
+        git(&checkout, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        git(remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let link = ProjectLink {
+            project: Uuid::now_v7(),
+            repository: None,
+            locator: format!("git:{locator}"),
+            commit: commit.clone(),
+            label: Some("Story".into()),
+        };
+        let invocation = turn(store, topic, human, native);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let scope = CheckpointScope {
+            key: topic,
+            entry,
+            human,
+            invocation: &invocation,
+            closed: &closed,
+            workspace_read: false,
+        };
+        let work = vec![ProjectWorkItem {
+            kind: ProjectWorkKind::NextAction,
+            text: "Review the draft chapter.".into(),
+        }];
+        let citation = format!(
+            "A story was committed.\nProject checkpoint: {}",
+            serde_json::json!({"link":link,"work":work})
+        );
+        let snapshot = serde_json::json!({
+            "native": native, "revision": "retained-source", "boundary": "fixture-turn",
+            "turn_ids": ["fixture-turn"], "entries": [citation],
+            "in_progress_entries": [], "bounded": false, "text_truncated": false
+        });
+        let ObserverPreparation::Ready(attempt) = store
+            .observer_prepare(topic, human, &snapshot, 0, false)
+            .unwrap()
+        else {
+            panic!("fixture should have one retained Observer attempt")
+        };
+        let card = store
+            .observer_commit(topic, human, &attempt, "The story can be reviewed", &[0])
+            .unwrap();
+        let delta = ProjectDelta {
+            operation: Uuid::now_v7(),
+            expected_revision: 0,
+            workspace: claim.into(),
+            link: link.clone(),
+            work: Some(work),
+            sources: vec![CheckpointSource::Observer {
+                native: native.into(),
+                revision: card.revision,
+                source_revision: card.source_revision,
+            }],
+        };
+        let ProjectDeltaOutcome::Accepted { checkpoint } = store
+            .apply_project_delta(&scope, delta, Path::new("story"))
+            .unwrap()
+        else {
+            panic!("fixture checkpoint should be accepted")
+        };
+        Written {
+            project: link.project,
+            commit,
+            revision: checkpoint.revision,
+        }
+    }
+
+    /// Recover the newest checkpoint of the checkout 'story' through a new turn.
+    pub(crate) fn recover(
+        store: &Store,
+        topic: SessionKey,
+        entry: SessionKey,
+        human: i64,
+        claim: &str,
+        native: &str,
+    ) -> Result<Option<(i64, Uuid, String)>> {
+        let invocation = turn(store, topic, human, native);
+        let closed = tokio_util::sync::CancellationToken::new();
+        let scope = CheckpointScope {
+            key: topic,
+            entry,
+            human,
+            invocation: &invocation,
+            closed: &closed,
+            workspace_read: false,
+        };
+        Ok(store
+            .project_checkpoint(&scope, claim, Path::new("story"), LinkSelector::default())?
+            .map(|c| (c.revision, c.delta.link.project, c.delta.link.commit)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

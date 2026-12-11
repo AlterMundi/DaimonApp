@@ -4,11 +4,18 @@ import base64
 import hashlib
 import pathlib
 import sys
+import continuity_observation
 from routing_io import Routing
 
 PNG=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQ1cAAAAASUVORK5CYII=')
 
 class Media(Routing):
+    continuity_round_trip=True # M1: J3 ends with a continuity round trip (core-spec §2.1).
+    def outcome(self,update,topic=7):
+        """The engine-neutral outcome of a Telegram original, read from its continuity bundle."""
+        return continuity_observation.telegram_outcome(self.binary,self.root/'state.sqlite',update,topic)
+    def turns(self,topic=7):
+        return continuity_observation.turns(self.binary,self.root/'state.sqlite',topic)
     def __init__(self,binary,mode):
         self.media_mode=mode
         self.media_packets=[]
@@ -18,6 +25,7 @@ class Media(Routing):
         with self.lock:
             self.sequence+=1
             ident=self.sequence
+            self.sent_originals=getattr(self,'sent_originals',[])+[(ident,7,100)]
             self.updates.append({'update_id':ident,'message':{
                 'message_id':ident,'message_thread_id':7,
                 'from':{'id':100,'is_bot':False,'first_name':'Human'},
@@ -43,7 +51,7 @@ def qualify(binary,mode):
         j.prepare(telegram_ingress=False);j.allow_native_launch=True
         j.admit('Hold this existing direct turn.',topic=7)
         j.wait(lambda:len(j.packets.get('native-topic-7',[]))==1)
-        initial=j.row('SELECT count(*) FROM turns')[0][0]
+        initial=j.turns()
         update=j.photo()
         j.wait(lambda:len(j.media_packets)==1)
         media=j.media_packets[0]
@@ -56,26 +64,26 @@ def qualify(binary,mode):
             j.wait(lambda:j.has('Files downloaded and queued',7))
             assert path.exists(),'Definite rejection deleted the queued input'
             j.answer(7,'First execution finished.')
-            j.wait(lambda:j.row('SELECT count(*) FROM turns')[0][0]==initial+1)
+            j.wait(lambda:j.turns()==initial+1)
             j.wait(lambda:len(j.packets['native-topic-7'])==2)
             assert path.exists(),'Fallback lost the exact downloaded file'
             assert any(p.get('type')=='localImage' and p['path']==str(path) for p in j.packets['native-topic-7'][-1]['input'])
             j.answer(7,'Queued image processed.')
         elif mode=='uncertain':
-            j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(update,))==[('undetermined',)],seconds=15)
+            j.wait(lambda:j.outcome(update)=='uncertain',seconds=15)
             assert path.exists()
-            assert j.row('SELECT count(*) FROM turns')[0][0]==initial,'Uncertain media was replayed'
+            assert j.turns()==initial,'Uncertain media was replayed'
             # Native completion is deliberately absent; disconnect retains input.
             j.stop()
             assert path.exists(),'Unknown native completion deleted input'
             print('PASS uncertain media retained without replay or file deletion')
             return
         else:
-            j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(update,))==[('started',)])
+            j.wait(lambda:j.outcome(update)=='in_flight')
             j.admit('This later text describes the same screenshot.',topic=7)
             j.wait(lambda:len(j.packets['native-topic-7'])==3)
             assert path.exists(),'Later steering retired the file too early'
-            assert j.row('SELECT count(*) FROM turns')[0][0]==initial,'Accepted photo created an extra turn'
+            assert j.turns()==initial,'Accepted photo created an extra turn'
             j.answer(7,'Image and follow-up processed in the same execution.')
         j.idle();j.wait(lambda:not path.exists())
         assert not j.errors,j.errors

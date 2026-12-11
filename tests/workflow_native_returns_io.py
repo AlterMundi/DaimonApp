@@ -12,6 +12,7 @@ from workflow_io import WorkflowJourney
 
 
 class Returning(WorkflowJourney):
+    continuity_round_trip = True  # M1: J4 ends with a continuity round trip (core-spec §2.1).
     def __init__(self, binary):
         self.internal_packets = []
         self.internal = {}

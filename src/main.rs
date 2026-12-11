@@ -6,6 +6,7 @@ mod codex;
 mod codex_history;
 mod commands;
 mod config;
+mod continuity;
 mod control_client;
 mod execution;
 mod files;
@@ -38,6 +39,10 @@ async fn main() -> Result<()> {
         .and_then(std::ffi::OsStr::to_str);
     let gateway = executable == Some("daimon-gateway");
     let first = args.get(1).map(String::as_str);
+    // Read-only continuity export and verify (core-spec §2); never starts the Gateway.
+    if first == Some("continuity") && executable != Some("teledaimon") {
+        return continuity::cli(&args[2..]);
+    }
     let adapter_config = match (executable, first) {
         (Some("teledaimon"), Some(path)) if args.len() == 2 && !path.starts_with('-') => Some(path),
         (Some("teledaimon"), _) => anyhow::bail!("Usage: teledaimon CONFIG"),

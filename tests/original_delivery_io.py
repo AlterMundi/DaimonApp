@@ -102,6 +102,7 @@ def audio(frames=3200):
 
 def run(binary):
     journey = CanonicalRouting(binary)
+    journey.continuity_round_trip = True  # M1: J1 ends with a continuity round trip (core-spec §2.1).
     try:
         journey.start()
         for topic in (1, 7):

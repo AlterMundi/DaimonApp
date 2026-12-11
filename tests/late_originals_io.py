@@ -97,6 +97,7 @@ print(json.dumps(dict(ids, type="outcome", outcome={
 
 def run(binary):
     journey = CanonicalRouting(binary)
+    journey.continuity_round_trip = True  # M1: J1/J4 end with a continuity round trip (core-spec §2.1).
     try:
         journey.start()
         journey.admit("Seed the synthetic topic.", topic=7)

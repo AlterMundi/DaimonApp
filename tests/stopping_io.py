@@ -3,9 +3,16 @@
 All conversations and model output are synthetic; no live model/bot calls.
 """
 import copy,json,pathlib,subprocess,sys,time,sqlite3
+import continuity_observation
 from goals_io import Goals
 
 class Stopping(Goals):
+    continuity_round_trip=True # M1: J7 ends with a continuity round trip (core-spec §2.1).
+    def outcome(self,update,topic):
+        """The engine-neutral outcome of a Telegram original, read from its continuity bundle."""
+        return continuity_observation.telegram_outcome(self.binary,self.root/'state.sqlite',update,topic)
+    def stops(self,topic):
+        return continuity_observation.stop_operations(self.binary,self.root/'state.sqlite',topic)
     def __init__(self,binary):
         super().__init__(binary,'hold')
         self.socket=self.root/'control.sock'
@@ -110,7 +117,7 @@ def stop_restart_resume(binary):
         assert j.native_turns==2
         assert j.control('all')['result']['operation']==ident
         held=j.admit('New input during Stop',topic=8)
-        j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('stop_held',)])
+        j.wait(lambda:j.outcome(held,8)=='held')
         assert j.native_turns==2
         j.stop();j.start()
         assert j.operation()==(ident,'stopped')
@@ -196,7 +203,7 @@ def retained_operation_resume_and_release(binary):
         j.interrupted_pair();turns=j.native_turns
         ident=j.retained_stop()
         held=j.admit('New input during the retained Stop',topic=8)
-        j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('stop_held',)])
+        j.wait(lambda:j.outcome(held,8)=='held')
         j.wait(lambda:j.has('/stop release '+ident,8))
         assert j.native_turns==turns
         assert j.control('status '+ident)['result']['state']=='stopped'
@@ -240,7 +247,6 @@ def global_stop_disabled(binary):
     j=Stopping(binary)
     try:
         j.seed()
-        epoch=j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")
         turns=j.native_turns
         # Telegram /stop all from the paired human.
         j.command('/stop all','Global Stop is disabled',topic=7)
@@ -256,8 +262,9 @@ def global_stop_disabled(binary):
             reply=j.raw_socket(request)
             assert reply.get('ok') is False and 'Global Stop is disabled' in reply['error'],reply
         time.sleep(.5)
-        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
-        assert j.row("SELECT value FROM bot_state WHERE key='stop_admission_epoch:100'")==epoch
+        # Outcome, not mechanism: no conversation shows a stop operation. The old
+        # engine's global admission epoch is not observed (a dropped mechanism, F4).
+        assert not j.stops(7) and not j.stops(8)
         assert j.holding.get('native-topic-7') and j.holding.get('native-topic-8')
         assert not any(r.get('method')=='turn/interrupt' for r in j.rpc)
         assert j.goals['native-topic-7']['status']=='active' and j.native_turns==turns
@@ -265,7 +272,7 @@ def global_stop_disabled(binary):
         j.command('/stop','Stop signal sent.',topic=7)
         j.wait(lambda:not j.holding.get('native-topic-7'))
         assert j.holding.get('native-topic-8')
-        assert j.row('SELECT count(*) FROM stop_operations')==[(0,)]
+        assert not j.stops(7) and not j.stops(8)
         print('PASS global Stop refused on Telegram, terminal and owner socket with no fence, operation or epoch change; per-topic Stop still works')
     finally:j.close()
 

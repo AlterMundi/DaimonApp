@@ -263,12 +263,31 @@ import_desktop_history=false
             assert 'synthetic-question-token' not in error
             self.process = None
 
+    # Set by the journeys ported in M1 (core-spec §2.1): at the end of the run,
+    # every conversation of the store exports, verifies, restores and keeps
+    # each original the test sent exactly once.
+    continuity_round_trip = False
+
+    def continuity_check(self):
+        import continuity_observation
+        sent = [(u, t) for u, t, user in getattr(self, 'sent_originals', ()) if user == 100]
+        return continuity_observation.round_trip(self.binary, self.root / 'state.sqlite', sent)
+
     def close(self):
+        failure = None
+        # Only after a journey that passed: never mask the journey's own failure.
+        if self.continuity_round_trip and not self.errors and sys.exc_info()[0] is None:
+            try:
+                self.continuity_check()
+            except BaseException as error:  # Report after the fixture is released.
+                failure = error
         self.stop()
         for server in (self.telegram, self.native):
             server.shutdown(); server.server_close()
         if self.temporary is not None:
             self.temporary.cleanup()
+        if failure is not None:
+            raise failure
 
     def admit(self, text=None, *, topic=7, user=100, callback=None, reply=None, message_fields=None):
         with self.lock:
@@ -286,6 +305,7 @@ import_desktop_history=false
                 if reply:
                     message['reply_to_message'] = next((dict(m[0]) for m in self.messages if m[0]['message_id']==reply), {'message_id': reply})
                 update = {'update_id': self.sequence, 'message': message}
+                self.sent_originals = getattr(self, 'sent_originals', []) + [(self.sequence, topic, user)]
             self.updates.append(update)
             return self.sequence
 
