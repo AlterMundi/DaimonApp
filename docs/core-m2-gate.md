@@ -1,7 +1,7 @@
 # Core rewrite M2: core, reference adapter, conformance suite
 
-Status: **M2 gate green locally, 2026-12-11; awaiting CI and adversarial
-review.** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
+Status: **M2 gate green, locally and in CI (run 48761721090 and its re-run
+at `4a2fd776`), 2026-12-11; awaiting adversarial review (§7.11).** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
 and the M0 inventory (PR #1529). Nothing here is wired into production
 ([ADR 0001](adr/0001-core-beside-the-old-engine.md)).
 
@@ -88,8 +88,8 @@ dropped with the M0 verdict of their mechanism (#1529).
 
 ## Gaps and limits
 
-- **CI has not run yet** on this branch at the time of writing; the gate above
-  is local (debug build, shared target).
+- CI ran every job green at `4a2fd776`, including the unchanged old-engine
+  journeys; the gate above was also run locally three times.
 - The suite drives adapters through the fixture directive vocabulary. Real
   harness adapters (M3) need fixture harnesses that implement it.
 - The reference adapter speaks the contract directly; an ACP backend
