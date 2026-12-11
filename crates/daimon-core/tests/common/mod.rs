@@ -167,12 +167,19 @@ impl Sim {
             .get(sid)
             .cloned()
             .unwrap_or_else(|| self.default_caps.clone());
+        let harness = self
+            .obs()
+            .conversations
+            .into_iter()
+            .find(|c| c.session.as_ref() == Some(sid))
+            .and_then(|c| c.harness)
+            .unwrap_or_default();
         self.event(
             sid,
             AdapterEvent::Descriptor {
                 descriptor: Descriptor {
                     contract: CONTRACT_VERSION,
-                    harness: "sim".into(),
+                    harness,
                     version: self.version.clone(),
                     profile: "sim".into(),
                     capabilities: caps,

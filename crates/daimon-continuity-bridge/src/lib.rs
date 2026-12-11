@@ -425,6 +425,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             .and_then(|m| m.get_mut(&conv.0))
         {
             c["stop"] = serde_json::to_value(StopRecord {
+                confirmed_at: Some(Timestamp(0)),
                 by: Author::Human {
                     id: HumanId::new(&human),
                 },
@@ -990,6 +991,8 @@ fn carry_more(
         };
         let answered = c.get("answered_at").is_some_and(|a| !a.is_null());
         let consultation = Consultation {
+            result: Vec::new(),
+            opened_at: Timestamp(millis(c.get("requested_at"))),
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
             to: ConversationId::new(key("arbiter_chat", "arbiter_topic")),

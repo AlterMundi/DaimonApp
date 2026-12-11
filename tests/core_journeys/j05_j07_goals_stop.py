@@ -113,13 +113,72 @@ def stop_without_native_interrupt():
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'interrupted')
         turn = next(t for t in obs['turns'] if e.telegram_original(obs, u1)['id'] in t['originals'])
         assert turn['result']['result'] == 'interrupted' and turn['result']['cause']['cause'] == 'worker_ended', turn['result']
+        # Review M2-r2 point 1: "Stopping" at the request, "Stopped" once,
+        # after the host observed the end of the worker.
+        e.wait('stopped visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
+        texts = [m['text'] for m in e.bot.messages(*TOPIC)]
+        assert sum(t.startswith('Stopped') for t in texts) == 1, texts
+        assert next(i for i, t in enumerate(texts) if t.startswith('Stopping')) < next(i for i, t in enumerate(texts) if t.startswith('Stopped')), texts
         obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')
         assert e.telegram_original(obs, u2)['answers'] == 1
     finally:
         e.close()
 
 
+def stop_state(obs, conv):
+    return next(c for c in obs['conversations'] if c['id'] == conv)['stop_state']
+
+
+def stop_with_late_prepared():
+    """Review M2-2: the stop arrives while the adapter is still preparing;
+    its Prepared arrives after the stop. Nothing is committed, another
+    conversation keeps working, and "Stopped" is said once, on confirmation."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Prepared late [fixture:slow_prepare=500,slow_interrupt=1500]')
+        e.wait('preparing', lambda o: any(t['state'] == 'preparing' for t in o['turns']))
+        e.bot.send(*TOPIC, '/stop')
+        e.wait('stopping', lambda o: stop_state(o, 'topic') == 'stopping')
+        u2, _ = e.bot.send(*OTHER, 'The other conversation goes on')
+        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')
+        obs = e.wait('stopped', lambda o: stop_state(o, 'topic') == 'stopped')
+        time.sleep(1.0)
+        obs = e.observe()
+        o1 = e.telegram_original(obs, u1)
+        assert o1['outcome'] == 'held', o1['outcome']
+        assert e.received(o1['id']) == 0, 'committed to the harness after the stop'
+        assert all(a['state'] == 'not_sent' for a in o1['attempts']), o1['attempts']
+        e.wait('stopped visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
+        assert len([m for m in e.bot.messages(*TOPIC) if m['text'].startswith('Stopped')]) == 1
+    finally:
+        e.close()
+
+
+def stop_confirmed_late():
+    """Review M2-2: an adapter slow to confirm the interrupt; the human sees
+    "Stopping" at once and "Stopped" only after the confirmation."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Long work [fixture:hold,slow_interrupt=1500]')
+        e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+        e.bot.send(*TOPIC, '/stop')
+        e.wait('stopping visible', lambda o: any(m['text'].startswith('Stopping') for m in e.bot.messages(*TOPIC)))
+        obs = e.observe()
+        assert stop_state(obs, 'topic') == 'stopping'
+        assert not any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)), 'stopped before confirmation'
+        u2, _ = e.bot.send(*OTHER, 'Meanwhile')
+        e.wait_outcome(lambda o: e.telegram_original(o, u2), 'settled')
+        e.wait_outcome(lambda o: e.telegram_original(o, u1), 'interrupted')
+        e.wait('stopped visible', lambda o: any(m['text'].startswith('Stopped') for m in e.bot.messages(*TOPIC)))
+        texts = [m['text'] for m in e.bot.messages(*TOPIC)]
+        assert next(i for i, t in enumerate(texts) if t.startswith('Stopping')) < next(i for i, t in enumerate(texts) if t.startswith('Stopped'))
+    finally:
+        e.close()
+
+
 run([
+    ('J7 stop with a late Prepared commits nothing', stop_with_late_prepared),
+    ('J7 stopped only on confirmation', stop_confirmed_late),
     ('J5 goals inside and outside a turn', goals_inside_and_outside_a_turn),
     ('J5/J7 combined sequence, stop-hook form', combined_sequence_stop_hook_form),
     ('J7 stop one conversation; pause survives restart', stop_one_conversation),

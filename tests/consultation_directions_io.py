@@ -168,7 +168,7 @@ def show_web(journey):
 
 
 def beta_packets(journey):
-    beta = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 8)["contract"]["native"]["session"]
+    beta = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 8)["contract"]["native"]["effective"]["session"]
     return beta, journey.worker_packets.get(beta, [])
 
 

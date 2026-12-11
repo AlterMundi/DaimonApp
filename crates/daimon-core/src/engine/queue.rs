@@ -9,10 +9,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState,
-    ConsultationState, Delivery, DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason,
-    InputKind, Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session,
-    SessionState, Surface, Turn, TurnKind, TurnState,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
+    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
+    Turn, TurnKind, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -145,7 +145,37 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.confirm_stop(&id);
             self.pump_conversation(&id);
+        }
+    }
+
+    /// A requested stop is confirmed once no turn of the conversation can
+    /// still run: its interrupt was acknowledged by an outcome, the turn was
+    /// withdrawn before commit, or its worker was seen to end. Only then is
+    /// the human told it stopped.
+    fn confirm_stop(&mut self, id: &ConversationId) {
+        let Some(mut conv) = self.state.conversations.get(id).cloned() else {
+            return;
+        };
+        let Some(stop) = conv.stop.as_mut() else {
+            return;
+        };
+        if stop.confirmed_at.is_some() || self.live_turn_of(id).is_some() {
+            return;
+        }
+        stop.confirmed_at = Some(self.now);
+        self.put_conversation(conv);
+        self.emit(EventKind::StopChanged {
+            conversation: id.clone(),
+            stopped: true,
+        });
+        if let Some(home) = self.home_address(id) {
+            self.notice(
+                home,
+                Vec::new(),
+                "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+            );
         }
     }
 
@@ -296,16 +326,6 @@ impl Core {
         })
     }
 
-    /// True while a consultation made by this conversation is open: its
-    /// first-class originals (the human's and the returns) wait, so the
-    /// answer that follows covers the correction too (J16).
-    pub(crate) fn awaiting_consultation(&self, conv: &ConversationId) -> bool {
-        self.state
-            .consultations
-            .values()
-            .any(|c| &c.from == conv && c.state == ConsultationState::Open)
-    }
-
     fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let queued: Vec<&Original> = self
             .state
@@ -313,18 +333,24 @@ impl Core {
             .values()
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
-        let awaiting = self.awaiting_consultation(conv);
-        let first: Vec<OriginalId> = queued
+        // A consultation makes only the obligation it was made for wait
+        // (AwaitingConsultation); every other human original progresses.
+        let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();
+        let class: Vec<&&Original> = if first.is_empty() {
+            queued.iter().filter(|o| !first_class(o)).collect()
+        } else {
+            first
+        };
+        // One audience per turn: the harness answers a turn as a whole, so
+        // originals meant for different audiences never share one (a private
+        // message is never mixed into a public answer). The others wait for
+        // their own turn.
+        let Some(audience) = class.first().map(|o| o.audience.clone()) else {
+            return Vec::new();
+        };
+        class
             .iter()
-            .filter(|o| first_class(o))
-            .map(|o| o.id.clone())
-            .collect();
-        if !first.is_empty() && !awaiting {
-            return first;
-        }
-        queued
-            .iter()
-            .filter(|o| !first_class(o))
+            .filter(|o| o.audience == audience)
             .map(|o| o.id.clone())
             .collect()
     }
@@ -398,7 +424,7 @@ impl Core {
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
-        if !self.link(sid).caps().steer || self.awaiting_consultation(conv) {
+        if !self.link(sid).caps().steer {
             return;
         }
         if self
@@ -409,6 +435,12 @@ impl Core {
         {
             return;
         }
+        // Only originals for the turn's own audience are steered into it.
+        let turn_audience = turn
+            .originals
+            .first()
+            .and_then(|o| self.state.originals.get(o))
+            .map_or(Audience::Everyone, |o| o.audience.clone());
         let candidates: Vec<Original> = self
             .state
             .originals
@@ -417,6 +449,7 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && o.audience == turn_audience
                     && !o.declined_by.contains(&turn.id)
             })
             .cloned()

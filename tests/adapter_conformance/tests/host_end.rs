@@ -1,0 +1,72 @@
+//! Review M2-r3 point 3: the host tells the core a worker ended only after
+//! observing the end of that instance. With reaping failing, the
+//! conversation stays "stopping"; once the end is observed, "Stopped" is
+//! said once.
+
+use std::time::Duration;
+
+use daimon_conformance::{AdapterSpec, Ctx, HUMAN, descriptor, sibling_executable};
+use daimon_core::ids::{ConversationId, HumanId, Timestamp};
+use daimon_core::model::Author;
+
+fn stop_state(x: &mut Ctx) -> Option<String> {
+    x.obs()
+        .conversations
+        .into_iter()
+        .find(|c| c.id.as_str() == "c1")
+        .and_then(|c| c.stop_state)
+}
+
+fn stopped_notices(x: &mut Ctx) -> usize {
+    x.obs()
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Stopped"))
+        .count()
+}
+
+#[test]
+fn stopped_only_after_the_worker_end_is_observed() {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let spec = AdapterSpec { program };
+    // No native interrupt: the core asks the host to end the worker.
+    let caps = descriptor(&spec, "end-worker")
+        .expect("descriptor")
+        .capabilities;
+    let mut x = Ctx::new(&spec, "end-worker", caps, |_| {}).expect("context");
+    x.say("c1", "Long work [fixture:hold]").expect("say");
+    x.wait("running", Duration::from_secs(10), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })
+    .expect("running");
+    x.host().inject_wait_failures(15);
+    x.core()
+        .stop(
+            Timestamp::now(),
+            &ConversationId::new("c1"),
+            &Author::Human {
+                id: HumanId::new(HUMAN),
+            },
+        )
+        .expect("stop");
+    x.apply();
+    // Reaping keeps failing: the end is not observed, nothing is confirmed.
+    for _ in 0..8 {
+        x.idle(20).expect("idle");
+        assert_eq!(
+            stop_state(&mut x).as_deref(),
+            Some("stopping"),
+            "stopped without an observed end"
+        );
+        assert_eq!(stopped_notices(&mut x), 0);
+    }
+    x.wait("stopped", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.stop_state.as_deref() == Some("stopped"))
+    })
+    .expect("stopped once the end is observed");
+    x.idle(300).expect("idle");
+    assert_eq!(stopped_notices(&mut x), 1);
+}

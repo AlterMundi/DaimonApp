@@ -62,7 +62,32 @@ def lost_steer_acknowledgement_across_restart():
         e.close()
 
 
+def late_steer_ack_with_no_authorized_part():
+    """Review M2-r2 point 2: the turn ends, then the incorporation of a steer
+    is acknowledged; no part of the result is authorized for that
+    original's audience. The incorporation is recorded, the obligation
+    stays open and no answer is delivered for it."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        u1, _ = e.bot.send(*TOPIC, 'Private work [fixture:slow=800,steer_ack_late,private_only=200]')
+        e.wait('turn running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+        u2, _ = e.bot.send(*TOPIC, 'A steer for everyone')
+        obs = e.wait('late acknowledgement applied', lambda o: (e.telegram_original(o, u2) or {}).get('outcome') == 'unanswered')
+        o2 = e.telegram_original(obs, u2)
+        assert len(o2['attempts']) == 1 and o2['attempts'][0]['state'] == 'incorporated', o2['attempts']
+        assert any(ev['kind'] == 'late_acknowledged' for ev in o2['attempts'][0]['evidence']), o2['attempts'][0]['evidence']
+        assert o2['receipts']['incorporation'] is not None
+        assert o2['obligation']['state']['state'] == 'open', o2['obligation']
+        assert not answers(obs, o2['id']), 'an answer was delivered for it'
+        assert o2['answers'] == 0
+        assert answers(obs, o2['id'], 'notice'), 'the open obligation is not visible'
+        assert not any('Private note' in m['text'] or 'Private work' in m['text'] for m in e.bot.messages(*TOPIC)), 'a restricted part reached everyone'
+    finally:
+        e.close()
+
+
 run([
+    ('J3 late steer acknowledgement with no authorized part', late_steer_ack_with_no_authorized_part),
     ('J3 every input kind reaches the running turn', every_kind_reaches_the_running_turn),
     ('J3 lost steer acknowledgement across a restart', lost_steer_acknowledgement_across_restart),
 ])

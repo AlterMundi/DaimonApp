@@ -107,8 +107,9 @@ pub enum Effect {
         /// Request.
         request: Request,
     },
-    /// End the session's worker. The core has already accounted for its
-    /// absence; events from the ended worker must be ignored.
+    /// End the session's worker. With `restart`, the host reports the
+    /// observed end through `Core::on_adapter_exit` (which also starts a
+    /// new worker); events from the ended worker must be ignored.
     End {
         /// Session.
         session: SessionId,
@@ -158,6 +159,9 @@ pub(crate) struct Link {
     pub probe: Option<ProbeResult>,
     /// When the last probe answered (a handover needs a current one).
     pub probe_at: Option<Timestamp>,
+    /// The core asked the host to end this worker and has not yet observed
+    /// its end.
+    pub ending: bool,
 }
 
 impl Link {
@@ -329,20 +333,28 @@ impl Core {
     ) -> Result<T, CoreError> {
         self.now = now;
         let mark = self.effects.len();
-        match f(self) {
-            Ok(value) => {
-                self.pump();
-                self.commit()?;
-                Ok(value)
-            }
-            Err(error) => {
-                self.effects.truncate(mark);
-                self.events.clear();
-                self.dirty.clear();
-                self.state = State::load(&self.store)?;
-                Err(error)
-            }
+        let links = self.links.clone();
+        let outcome = f(self).and_then(|value| {
+            self.pump();
+            self.commit().map(|()| value)
+        });
+        if outcome.is_err() {
+            // One recovery for a failed operation and a failed commit: no
+            // effect of this operation reaches an adapter, the worker links
+            // are as they were, and the state is the committed one.
+            self.effects.truncate(mark);
+            self.events.clear();
+            self.dirty.clear();
+            self.links = links;
+            self.state = State::load(&self.store)?;
         }
+        outcome
+    }
+
+    /// Fault injection: the next `n` commits fail as a store write would.
+    /// For tests of the recovery path only.
+    pub fn inject_commit_failures(&mut self, n: u32) {
+        self.store.fail_next_commits(n);
     }
 
     fn commit(&mut self) -> Result<(), CoreError> {

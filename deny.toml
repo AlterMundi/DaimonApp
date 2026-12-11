@@ -34,12 +34,3 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 [advisories]
 # Unmaintained crates are reported; vulnerabilities fail the check.
 unmaintained = "workspace"
-# Shared with the old engine's lock file: upgrading them changes the
-# production build, so they land in their own pull request (reported in
-# the M2 pull request). Remove each entry when that upgrade merges.
-ignore = [
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in rusqlite 0.37, shared with the old engine" },
-    { id = "RUSTSEC-2026-0649", reason = "serde_json < 1.0.157, shared with the old engine" },
-    { id = "RUSTSEC-2026-0650", reason = "serde_json < 1.0.157, shared with the old engine" },
-    { id = "RUSTSEC-2026-0659", reason = "serde_json < 1.0.156, shared with the old engine" },
-]

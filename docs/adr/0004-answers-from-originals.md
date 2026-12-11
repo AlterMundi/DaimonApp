@@ -1,6 +1,7 @@
 # ADR 0004: Answers are addressed from the originals; consultations carry references
 
-Status: accepted (M2, 2026-12-11)
+Status: accepted (M2, 2026-12-11); the waiting rule is superseded by
+[ADR 0007](0007-only-the-consulted-obligation-waits.md)
 
 ## Context
 

@@ -140,7 +140,7 @@ timeout_seconds=5
         })
         assert result["results"][0]["new_admission"], result
         journey.wait(lambda: journey.instructions(8) and journey.instructions(8)[0][1] == "accepted")
-        beta = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 8)["contract"]["native"]["session"]
+        beta = continuity_observation.export(journey.binary, journey.root / "state.sqlite", 8)["contract"]["native"]["effective"]["session"]
         caller = next(send for selected, send in journey.clients.values() if selected == beta)
 
         def call(ident, op, args):

@@ -174,6 +174,12 @@ pub enum Phase {
     },
     /// Its turn was interrupted by the human or a hold.
     Interrupted,
+    /// A result covered it but no part of it was authorized for its
+    /// audience: the obligation stays open and visible (resolve action).
+    Unanswered {
+        /// The turn whose result had nothing for it.
+        turn: TurnId,
+    },
     /// Settled by an explicit human resolve action.
     Resolved {
         /// The action taken.
@@ -204,6 +210,7 @@ impl Phase {
             Phase::Uncertain { .. } => "uncertain",
             Phase::Reconciliation { .. } => "reconciliation",
             Phase::Interrupted => "interrupted",
+            Phase::Unanswered { .. } => "unanswered",
             Phase::Resolved { .. } => "resolved",
         }
     }
@@ -652,6 +659,15 @@ pub struct Consultation {
     pub state: ConsultationState,
     /// When the owner stops waiting.
     pub deadline: Timestamp,
+    /// The consulted side's result, part by part with its audience, kept
+    /// for audit; the return carries only the parts authorized for the
+    /// human original's audience.
+    #[serde(default)]
+    pub result: Vec<ResultPart>,
+    /// When it was opened; human originals of the consulting conversation
+    /// received after this are carried into the return as context.
+    #[serde(default)]
+    pub opened_at: Timestamp,
 }
 
 /// Goal status.
@@ -755,6 +771,17 @@ pub enum FenceReason {
     /// No passing conformance record exists for this harness version and
     /// profile (R4).
     NeedsConformance,
+    /// The adapter reported a standing identity other than the one the
+    /// session is opened as.
+    IdentityMismatch {
+        /// What the adapter reported.
+        reported: String,
+    },
+    /// The adapter declared a harness other than the session's.
+    HarnessMismatch {
+        /// What the adapter declared.
+        declared: String,
+    },
     /// The adapter could not open the session.
     OpenFailed {
         /// The adapter's reason.
@@ -811,8 +838,14 @@ pub struct Session {
 pub struct StopRecord {
     /// Who stopped it.
     pub by: Author,
-    /// When.
+    /// When the stop was requested; from then on it is durable and nothing
+    /// new starts.
     pub at: Timestamp,
+    /// When the stop was confirmed: the running turn's interrupt was
+    /// acknowledged by its outcome or its worker was seen to end. Until then
+    /// the human is told the conversation is stopping, not stopped.
+    #[serde(default)]
+    pub confirmed_at: Option<Timestamp>,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).

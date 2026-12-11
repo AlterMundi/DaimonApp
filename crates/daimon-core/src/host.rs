@@ -68,6 +68,14 @@ pub struct Host {
     pub trace: Vec<String>,
     /// Workers started so far, per session.
     pub starts: HashMap<SessionId, u32>,
+    /// Sessions whose worker was ended after a failed core operation; the
+    /// core is told of the end as soon as an operation commits again.
+    resync: Vec<SessionId>,
+    /// Workers killed whose exit was not yet observed; `true` when the
+    /// core waits for the observed end.
+    unreaped: Vec<(SessionId, Child, bool)>,
+    /// Fault injection: reaping attempts that fail.
+    fail_waits: u32,
 }
 
 /// A cloneable handle to the host thread.
@@ -111,6 +119,9 @@ impl Host {
             restarts: Vec::new(),
             trace: Vec::new(),
             starts: HashMap::new(),
+            resync: Vec::new(),
+            unreaped: Vec::new(),
+            fail_waits: 0,
         };
         host.apply();
         host
@@ -179,19 +190,11 @@ impl Host {
                         }
                     }
                     Effect::End { session, restart } => {
-                        self.end(&session);
-                        if restart {
-                            let harness = self
-                                .core
-                                .observe()
-                                .conversations
-                                .iter()
-                                .find(|c| c.session.as_ref() == Some(&session))
-                                .and_then(|c| c.harness.clone());
-                            if let Some(h) = harness {
-                                let at = self.now().plus(RESTART_DELAY_MS);
-                                self.restarts.push((at, session, HarnessName::new(h)));
-                            }
+                        // The core is told only once the end of that worker
+                        // instance is observed (reaped); a worker not found
+                        // has already been reported through its exit.
+                        if self.end_observed(&session, restart) && restart {
+                            self.report_end(&session);
                         }
                     }
                 }
@@ -256,10 +259,64 @@ impl Host {
     }
 
     fn end(&mut self, session: &SessionId) {
-        if let Some(mut w) = self.workers.remove(session) {
-            let _ = w.child.kill();
-            let _ = w.child.wait();
+        self.end_observed(session, false);
+    }
+
+    /// Kills a worker and reaps it. Returns true only when the end of this
+    /// instance was observed; otherwise the child is kept and reaped later
+    /// (`report`: tell the core when it is).
+    fn end_observed(&mut self, session: &SessionId, report: bool) -> bool {
+        let Some(mut w) = self.workers.remove(session) else {
+            return false;
+        };
+        let _ = w.child.kill();
+        if self.fail_waits > 0 {
+            self.fail_waits -= 1;
+            self.unreaped.push((session.clone(), w.child, report));
+            return false;
         }
+        if w.child.wait().is_ok() {
+            true
+        } else {
+            self.unreaped.push((session.clone(), w.child, report));
+            false
+        }
+    }
+
+    fn report_end(&mut self, session: &SessionId) {
+        let now = self.now();
+        if let Err(e) = self.core.on_adapter_exit(now, session) {
+            self.desync(session, &e);
+        }
+    }
+
+    /// Retries reaping killed workers; reports each observed end once.
+    fn reap(&mut self) {
+        let mut observed = Vec::new();
+        for (session, mut child, report) in std::mem::take(&mut self.unreaped) {
+            let reaped = if self.fail_waits > 0 {
+                self.fail_waits -= 1;
+                false
+            } else {
+                matches!(child.try_wait(), Ok(Some(_)))
+            };
+            if reaped {
+                if report {
+                    observed.push(session);
+                }
+            } else {
+                self.unreaped.push((session, child, report));
+            }
+        }
+        for session in observed {
+            self.report_end(&session);
+        }
+    }
+
+    /// Fault injection: the next `n` reaping attempts fail, as a failed
+    /// `wait` would. For tests of the stop confirmation.
+    pub fn inject_wait_failures(&mut self, n: u32) {
+        self.fail_waits = n;
     }
 
     /// Kills a worker without telling the core (a crash, for tests and
@@ -274,11 +331,11 @@ impl Host {
     /// due, and a tick.
     pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
         match self.rx.recv_timeout(wait) {
-            Ok(msg) => self.dispatch(msg)?,
+            Ok(msg) => self.dispatch(msg),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
         while let Ok(msg) = self.rx.try_recv() {
-            self.dispatch(msg)?;
+            self.dispatch(msg);
         }
         let now = self.now();
         let due: Vec<(Timestamp, SessionId, HarnessName)> = {
@@ -293,12 +350,32 @@ impl Host {
                 self.start(&session, &harness);
             }
         }
-        self.core.tick(now)?;
+        self.reap();
+        for session in std::mem::take(&mut self.resync) {
+            if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                self.note(format!("!! resync {session}: {e}"));
+                self.resync.push(session);
+            }
+        }
+        if let Err(e) = self.core.tick(now) {
+            self.note(format!("!! tick: {e}"));
+        }
         self.apply();
         Ok(())
     }
 
-    fn dispatch(&mut self, msg: Inbound) -> Result<(), CoreError> {
+    /// A core operation on behalf of a worker failed and was rolled back:
+    /// whatever the worker holds may be ahead of the store, so it is ended
+    /// and the core learns of the end once it can commit again.
+    fn desync(&mut self, session: &SessionId, error: &CoreError) {
+        self.note(format!("!! {session}: {error}; ending the worker"));
+        self.end(session);
+        if !self.resync.contains(session) {
+            self.resync.push(session.clone());
+        }
+    }
+
+    fn dispatch(&mut self, msg: Inbound) {
         let now = self.now();
         match msg {
             Inbound::Event {
@@ -307,28 +384,31 @@ impl Host {
                 event,
             } => {
                 if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
-                    return Ok(());
+                    return;
                 }
                 if let Ok(line) = serde_json::to_string(&event) {
                     self.note(format!("<- {session} {line}"));
                 }
-                self.core.on_adapter(now, &session, event)?;
+                if let Err(e) = self.core.on_adapter(now, &session, event) {
+                    self.desync(&session, &e);
+                }
             }
             Inbound::Exited {
                 session,
                 generation,
             } => {
                 if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
-                    return Ok(());
+                    return;
                 }
                 self.end(&session);
                 self.note(format!("xx {session} exited"));
-                self.core.on_adapter_exit(now, &session)?;
+                if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                    self.desync(&session, &e);
+                }
             }
             Inbound::Call(f) => f(self),
         }
         self.apply();
-        Ok(())
     }
 
     /// Steps until `done` holds or `timeout` passes. Returns whether it held.
@@ -376,6 +456,10 @@ impl Host {
         let sessions: Vec<SessionId> = self.workers.keys().cloned().collect();
         for s in sessions {
             self.end(&s);
+        }
+        for (_, mut child, _) in std::mem::take(&mut self.unreaped) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
