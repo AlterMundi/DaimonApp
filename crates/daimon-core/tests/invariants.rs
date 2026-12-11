@@ -520,3 +520,61 @@ fn recovery_withdraws_uncommitted_turns() {
     assert_eq!(o.attempts[0].state, AttemptState::NotSent);
     let _ = Timestamp(0);
 }
+
+/// Review M2-1: a failed commit takes the same recovery as a failed
+/// operation. With a write failure injected when `Prepared` is recorded, no
+/// `Commit` leaves the core, the store keeps the prior state, and the
+/// original is recovered exactly once after the worker is ended.
+#[test]
+fn commit_failure_sends_nothing_and_recovers_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    let (turn, _) = s.take_prepare(&sid).unwrap();
+    s.core.inject_commit_failures(1);
+    let t = s.t();
+    assert!(
+        s.core
+            .on_adapter(t, &sid, AdapterEvent::Prepared { turn: turn.clone() })
+            .is_err()
+    );
+    s.drain();
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_none(),
+        "commit sent after a failed write"
+    );
+    let o = s.original(&id);
+    assert_eq!(
+        o.attempts[0].state,
+        AttemptState::Pending,
+        "the store did not keep the prior state"
+    );
+    let on_disk: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT body FROM docs WHERE kind = 'attempt'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        on_disk.contains("\"state\":\"pending\""),
+        "the store holds more than the prior state: {on_disk}"
+    );
+    // The host ends the worker; once the core commits again it learns of it.
+    s.exit(&sid);
+    s.boot(&sid);
+    s.serve(&sid, "answered once");
+    let o = s.original(&id);
+    assert_eq!(o.answers, 1);
+    assert_eq!(o.attempts.len(), 2);
+    assert_eq!(o.attempts[0].state, AttemptState::NotSent);
+    assert_eq!(
+        o.attempts
+            .iter()
+            .filter(|a| a.evidence.iter().any(|e| e.kind == EvidenceKind::Exposed))
+            .count(),
+        1
+    );
+}

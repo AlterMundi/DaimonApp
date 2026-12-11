@@ -19,6 +19,7 @@ const SCHEMA_VERSION: &str = "1";
 /// The SQLite store.
 pub struct Store {
     conn: Connection,
+    fail_commits: u32,
 }
 
 /// One document write: `None` deletes it.
@@ -52,7 +53,10 @@ impl Store {
             "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
             params![SCHEMA_VERSION],
         )?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            fail_commits: 0,
+        })
     }
 
     /// Every document of one kind, as stored JSON.
@@ -83,6 +87,13 @@ impl Store {
         meta: &[(&str, String)],
         events: &[CoreEvent],
     ) -> Result<(), CoreError> {
+        if self.fail_commits > 0 {
+            self.fail_commits -= 1;
+            return Err(CoreError::Store(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected write failure".into()),
+            )));
+        }
         let tx = self.conn.transaction()?;
         for doc in docs {
             match &doc.body {
@@ -110,6 +121,11 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Fault injection: the next `n` commits fail before writing anything.
+    pub fn fail_next_commits(&mut self, n: u32) {
+        self.fail_commits = n;
     }
 
     /// Events after `cursor`, at most `limit`, with their sequence numbers.

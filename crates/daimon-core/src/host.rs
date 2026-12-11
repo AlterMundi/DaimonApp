@@ -68,6 +68,9 @@ pub struct Host {
     pub trace: Vec<String>,
     /// Workers started so far, per session.
     pub starts: HashMap<SessionId, u32>,
+    /// Sessions whose worker was ended after a failed core operation; the
+    /// core is told of the end as soon as an operation commits again.
+    resync: Vec<SessionId>,
 }
 
 /// A cloneable handle to the host thread.
@@ -111,6 +114,7 @@ impl Host {
             restarts: Vec::new(),
             trace: Vec::new(),
             starts: HashMap::new(),
+            resync: Vec::new(),
         };
         host.apply();
         host
@@ -274,11 +278,11 @@ impl Host {
     /// due, and a tick.
     pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
         match self.rx.recv_timeout(wait) {
-            Ok(msg) => self.dispatch(msg)?,
+            Ok(msg) => self.dispatch(msg),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
         while let Ok(msg) = self.rx.try_recv() {
-            self.dispatch(msg)?;
+            self.dispatch(msg);
         }
         let now = self.now();
         let due: Vec<(Timestamp, SessionId, HarnessName)> = {
@@ -293,12 +297,31 @@ impl Host {
                 self.start(&session, &harness);
             }
         }
-        self.core.tick(now)?;
+        for session in std::mem::take(&mut self.resync) {
+            if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                self.note(format!("!! resync {session}: {e}"));
+                self.resync.push(session);
+            }
+        }
+        if let Err(e) = self.core.tick(now) {
+            self.note(format!("!! tick: {e}"));
+        }
         self.apply();
         Ok(())
     }
 
-    fn dispatch(&mut self, msg: Inbound) -> Result<(), CoreError> {
+    /// A core operation on behalf of a worker failed and was rolled back:
+    /// whatever the worker holds may be ahead of the store, so it is ended
+    /// and the core learns of the end once it can commit again.
+    fn desync(&mut self, session: &SessionId, error: &CoreError) {
+        self.note(format!("!! {session}: {error}; ending the worker"));
+        self.end(session);
+        if !self.resync.contains(session) {
+            self.resync.push(session.clone());
+        }
+    }
+
+    fn dispatch(&mut self, msg: Inbound) {
         let now = self.now();
         match msg {
             Inbound::Event {
@@ -307,28 +330,31 @@ impl Host {
                 event,
             } => {
                 if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
-                    return Ok(());
+                    return;
                 }
                 if let Ok(line) = serde_json::to_string(&event) {
                     self.note(format!("<- {session} {line}"));
                 }
-                self.core.on_adapter(now, &session, event)?;
+                if let Err(e) = self.core.on_adapter(now, &session, event) {
+                    self.desync(&session, &e);
+                }
             }
             Inbound::Exited {
                 session,
                 generation,
             } => {
                 if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
-                    return Ok(());
+                    return;
                 }
                 self.end(&session);
                 self.note(format!("xx {session} exited"));
-                self.core.on_adapter_exit(now, &session)?;
+                if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                    self.desync(&session, &e);
+                }
             }
             Inbound::Call(f) => f(self),
         }
         self.apply();
-        Ok(())
     }
 
     /// Steps until `done` holds or `timeout` passes. Returns whether it held.
