@@ -582,7 +582,7 @@ fn f16_explicit_configuration_and_version_change() {
     cfg.adapter.placeholders = vec![("seat_proxy".into(), "placeholder".into())];
     let mut s = Sim::with(cfg, Store::memory().unwrap(), caps());
     let t = s.t();
-    s.core.record_conformance(t, "sim", "v1", "sim").unwrap();
+    s.core.record_conformance(t, "alpha", "v1", "sim").unwrap();
     let sid = s.conversation("c1", "alpha");
     assert!(s.obs().conversations[0].native_session.is_some());
     // The harness is upgraded.
@@ -615,7 +615,7 @@ fn f16_explicit_configuration_and_version_change() {
             .contains("NeedsConformance")
     );
     let t = s.t();
-    s.core.record_conformance(t, "sim", "v2", "sim").unwrap();
+    s.core.record_conformance(t, "alpha", "v2", "sim").unwrap();
     s.drain();
     let open = s
         .take_request(&sid, |r| matches!(r, Request::Open { .. }))
@@ -651,7 +651,7 @@ fn f16_explicit_configuration_and_version_change() {
                     major: CONTRACT_VERSION.major + 1,
                     minor: 0,
                 },
-                harness: "x".into(),
+                harness: "alpha".into(),
                 version: "1".into(),
                 profile: "p".into(),
                 capabilities: caps(),

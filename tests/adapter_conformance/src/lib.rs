@@ -46,9 +46,11 @@ struct SuiteLauncher {
 }
 
 impl Launcher for SuiteLauncher {
-    fn command(&self, _session: &SessionId, _harness: &HarnessName) -> Option<Command> {
+    fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
         let mut cmd = Command::new(&self.program);
-        cmd.arg("--profile")
+        cmd.arg("--harness")
+            .arg(harness.as_str())
+            .arg("--profile")
             .arg(&self.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)

@@ -115,7 +115,7 @@ fn steer_attempt_states_and_late_ack() {
         AdapterEvent::Descriptor {
             descriptor: daimon_core::contract::Descriptor {
                 contract: daimon_core::contract::CONTRACT_VERSION,
-                harness: "sim".into(),
+                harness: "alpha".into(),
                 version: "v1".into(),
                 profile: "sim".into(),
                 capabilities: caps(),
@@ -131,7 +131,7 @@ fn steer_attempt_states_and_late_ack() {
         AdapterEvent::Opened {
             native_session: "n".into(),
             identity: daimon_core::contract::IdentityCheck::Attestation {
-                identity: "x".into(),
+                identity: "b@e".into(),
             },
             recovered: vec![RecoveredTurn {
                 turn: turn.clone(),
@@ -812,4 +812,158 @@ fn consultation_return_keeps_part_audiences() {
             "the consulted result was not kept"
         );
     }
+}
+
+/// Review M2-4: the session opens only as the identity and harness it was
+/// asked for; a mismatch leaves its originals queued.
+#[test]
+fn identity_and_harness_are_checked_at_open() {
+    let mut s = Sim::new();
+    let t = s.t();
+    s.core
+        .create_conversation(
+            t,
+            daimon_core::engine::NewConversation {
+                id: c("c1"),
+                owner: "t".into(),
+                participants: vec![],
+                workspace: "/w".into(),
+                embodiment: daimon_core::model::Embodiment {
+                    being: "b".into(),
+                    embodiment: "e".into(),
+                },
+                arbiter: false,
+            },
+        )
+        .unwrap();
+    let t = s.t();
+    let sid = s
+        .core
+        .select_harness(t, &c("c1"), HarnessName::new("alpha"), human(), None)
+        .unwrap();
+    s.drain();
+    let descriptor = |harness: &str| daimon_core::contract::Descriptor {
+        contract: daimon_core::contract::CONTRACT_VERSION,
+        harness: harness.into(),
+        version: "v1".into(),
+        profile: "p".into(),
+        capabilities: caps(),
+    };
+    s.event(
+        &sid,
+        AdapterEvent::Descriptor {
+            descriptor: descriptor("alpha"),
+        },
+    );
+    assert!(s.take_open(&sid));
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: "n".into(),
+            identity: daimon_core::contract::IdentityCheck::Readback {
+                identity: "someone-else@e".into(),
+            },
+            recovered: vec![],
+        },
+    );
+    let id = s.say("c1", "hello");
+    assert!(s.take_prepare(&sid).is_none(), "served as another identity");
+    assert_eq!(s.outcome_of(&id), "queued");
+    assert!(
+        s.obs().conversations[0]
+            .session_state
+            .contains("IdentityMismatch")
+    );
+    // A worker declaring another harness is refused before open.
+    let mut s = Sim::new();
+    let sid = s.conversation("c2", "alpha");
+    s.exit(&sid);
+    s.event(
+        &sid,
+        AdapterEvent::Descriptor {
+            descriptor: descriptor("beta"),
+        },
+    );
+    assert!(
+        s.obs().conversations[0]
+            .session_state
+            .contains("HarnessMismatch")
+    );
+    assert!(!s.take_open(&sid));
+}
+
+/// Review M2-4: a receipt is checked against session, turn and attempt
+/// before it changes anything; a dissociated one alters no conversation.
+#[test]
+fn dissociated_receipts_change_nothing() {
+    let mut s = Sim::new();
+    let s1 = s.conversation("c1", "alpha");
+    let s2 = s.conversation("c2", "alpha");
+    s.say("c1", "one");
+    let (t1, _) = s.take_prepare(&s1).unwrap();
+    s.event(&s1, AdapterEvent::Prepared { turn: t1.clone() });
+    s.say("c2", "two");
+    let (t2, inputs2) = s.take_prepare(&s2).unwrap();
+    s.event(&s2, AdapterEvent::Prepared { turn: t2.clone() });
+    let before = serde_json::to_string(
+        &s.obs()
+            .originals
+            .iter()
+            .filter(|o| o.conversation == c("c2"))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let other_attempt = inputs2[0].attempt.clone();
+    // From c1's worker: an acceptance, a steer answer, progress, an outcome
+    // and recovered evidence, all naming c2's turn or attempt.
+    s.event(
+        &s1,
+        AdapterEvent::Accepted {
+            turn: t2.clone(),
+            attempt: other_attempt.clone(),
+        },
+    );
+    s.event(
+        &s1,
+        AdapterEvent::Accepted {
+            turn: t1.clone(),
+            attempt: other_attempt.clone(),
+        },
+    );
+    s.event(
+        &s1,
+        AdapterEvent::Steered {
+            attempt: other_attempt.clone(),
+            ack: SteerAck::Declined,
+        },
+    );
+    s.event(
+        &s1,
+        AdapterEvent::Progress {
+            turn: t2.clone(),
+            text: "x".into(),
+        },
+    );
+    s.event(
+        &s1,
+        AdapterEvent::Outcome {
+            turn: t2.clone(),
+            result: TurnResult::Uncertain,
+        },
+    );
+    let after = serde_json::to_string(
+        &s.obs()
+            .originals
+            .iter()
+            .filter(|o| o.conversation == c("c2"))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(
+        before, after,
+        "a dissociated receipt changed another conversation"
+    );
+    let t2v = s.obs().turns.into_iter().find(|t| t.id == t2).unwrap();
+    assert_eq!(t2v.state, "running");
+    assert!(t2v.progress.is_empty());
 }

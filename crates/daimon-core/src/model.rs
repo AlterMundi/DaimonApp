@@ -767,6 +767,17 @@ pub enum FenceReason {
     /// No passing conformance record exists for this harness version and
     /// profile (R4).
     NeedsConformance,
+    /// The adapter reported a standing identity other than the one the
+    /// session is opened as.
+    IdentityMismatch {
+        /// What the adapter reported.
+        reported: String,
+    },
+    /// The adapter declared a harness other than the session's.
+    HarnessMismatch {
+        /// What the adapter declared.
+        declared: String,
+    },
     /// The adapter could not open the session.
     OpenFailed {
         /// The adapter's reason.

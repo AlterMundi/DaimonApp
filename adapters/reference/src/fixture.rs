@@ -196,6 +196,7 @@ enum Timer {
 }
 
 pub struct Fixture {
+    harness: String,
     profile: Profile,
     state_dir: PathBuf,
     version: String,
@@ -213,8 +214,9 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn new(profile: Profile, state_dir: PathBuf, version: String) -> Self {
+    pub fn new(profile: Profile, state_dir: PathBuf, version: String, harness: String) -> Self {
         Self {
+            harness,
             profile,
             state_dir,
             version,
@@ -279,7 +281,7 @@ impl Fixture {
         Self::emit(&AdapterEvent::Descriptor {
             descriptor: Descriptor {
                 contract: CONTRACT_VERSION,
-                harness: "reference".into(),
+                harness: self.harness.clone(),
                 version: self.version.clone(),
                 profile: self.profile.name.clone(),
                 capabilities: self.profile.caps.clone(),
@@ -474,7 +476,9 @@ impl Fixture {
         });
         self.record_path = Some(path);
         self.session = Some(session);
-        self.identity = identity;
+        // A fixture harness signed in as someone else (conformance case).
+        self.identity = std::fs::read_to_string(self.state_dir.join("identity-override"))
+            .map_or(identity, |s| s.trim().to_string());
         self.config = config;
         let mut recovered = Vec::new();
         for t in &mut self.record.turns {

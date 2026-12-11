@@ -177,6 +177,11 @@ pub fn all_cases() -> Vec<Case> {
             needs: external,
             run: external_writer,
         },
+        Case {
+            name: "identity_mismatch_leaves_originals_queued",
+            needs: any,
+            run: identity_mismatch,
+        },
     ]
 }
 
@@ -1102,5 +1107,37 @@ fn external_writer(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             .any(|c| c.id.as_str() == "c1" && c.external_writes),
         "session not marked as externally written"
     );
+    Ok(())
+}
+
+/// Review M2-4: a worker that opens as another identity serves nothing; its
+/// originals stay queued until a worker opens as the right one.
+fn identity_mismatch(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    std::fs::create_dir_all(x.state_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(
+        x.state_dir().join("identity-override"),
+        "someone-else@suite-body",
+    )
+    .map_err(|e| e.to_string())?;
+    x.restart()?;
+    x.wait("identity refused", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.session_state.contains("IdentityMismatch"))
+    })?;
+    let id = x.say("c1", "Who are you?")?;
+    x.idle(500)?;
+    ensure!(
+        x.original(&id).outcome == "queued",
+        "served as another identity"
+    );
+    ensure!(
+        x.exposures(&id) == 0,
+        "exposed to a worker with another identity"
+    );
+    std::fs::remove_file(x.state_dir().join("identity-override")).map_err(|e| e.to_string())?;
+    x.restart()?;
+    x.wait_outcome(&id, "settled")?;
     Ok(())
 }
