@@ -420,5 +420,59 @@ class VelocityHook(unittest.TestCase):
         self.assertEqual(hook.fast_continuations(chatty), 0)
         self.assertIsNone(hook.decide({"hook_event_name": "Stop", "transcript_path": "/nonexistent"}))
 
+class GoalRearm(unittest.TestCase):
+    setUp, tearDown = Forwarder.setUp, Forwarder.tearDown
+
+    class Idle:
+        def __init__(self, idle=True):
+            self.idle = idle
+
+        def screen(self):
+            return "\u276f " if self.idle else "Working (esc to interrupt)"
+
+    def request(self, **extra):
+        (self.state / forwarder.REARM).write_text(json.dumps(
+            dict({"operation": "op", "condition": "ship it", "goalId": "g1", "at": 1000}, **extra)))
+
+    def test_an_idle_console_asks_gateway_once_to_rearm_the_same_goal(self):
+        self.request()
+        calls = []
+
+        def call(gateway, config, chat, thread, condition):
+            calls.append((chat, thread, condition))
+            return {"rearmed": True, "instruction": "i1"}
+        reply = forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(), call=call, now=1001)
+        self.assertEqual(reply["rearmed"], True)
+        self.assertEqual(calls, [("100", "7", "ship it")])
+        self.assertFalse((self.state / forwarder.REARM).exists())
+        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                                               call=call, now=1002))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_gateway_turn_or_a_busy_console_waits_and_an_unreachable_gateway_is_retried_bounded(self):
+        calls = []
+
+        def unreachable(*args):
+            calls.append(args)
+            return None
+        self.request()
+        (self.state / "turn-active").write_text("x")
+        forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(), call=unreachable, now=1001)
+        (self.state / "turn-active").unlink()
+        forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(False), call=unreachable, now=1001)
+        self.assertEqual(calls, [])
+        for attempt in range(forwarder.REARM_ATTEMPTS + 1):
+            forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(), call=unreachable,
+                                 now=1001 + attempt * forwarder.REARM_RETRY_SECONDS)
+        self.assertEqual(len(calls), forwarder.REARM_ATTEMPTS)
+        self.assertFalse((self.state / forwarder.REARM).exists())
+
+    def test_an_expired_request_is_dropped(self):
+        self.request()
+        forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                             call=lambda *a: self.fail("called"), now=1000 + forwarder.REARM_EXPIRY_SECONDS + 1)
+        self.assertFalse((self.state / forwarder.REARM).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

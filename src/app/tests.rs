@@ -3364,6 +3364,58 @@ fn detects_commands_that_require_codex_auth() {
     )));
 }
 
+#[test]
+fn turn_cleanup_keeps_retained_originals_and_removes_temporary_downloads() {
+    // A relayed original whose turn finished on the foreground path (a
+    // Telegram message steered into it selected a direct return) used to
+    // remove its retained bytes from the original store.
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("state.sqlite");
+    std::fs::write(&db, "").unwrap();
+    let attachment = |path: std::path::PathBuf| LocalAttachment {
+        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        path,
+        mime_type: Some("application/json".to_string()),
+        kind: AttachmentKind::Document,
+        transcript: None,
+    };
+    let mut kept = Vec::new();
+    for store in ["state.sqlite.files", "state.sqlite.visual"] {
+        let dir = root.path().join(store);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a".repeat(64));
+        std::fs::write(&path, "{}").unwrap();
+        kept.push(path);
+    }
+    let download = root.path().join("download.json");
+    std::fs::write(&download, "{}").unwrap();
+    let foreign = root.path().join("other.sqlite.files");
+    std::fs::create_dir(&foreign).unwrap();
+    let foreign = foreign.join("b".repeat(64));
+    std::fs::write(&foreign, "{}").unwrap();
+    let turn_root = root.path().join("turn-root");
+    std::fs::create_dir_all(&turn_root).unwrap();
+
+    let attachments = kept
+        .iter()
+        .cloned()
+        .chain([download.clone(), foreign.clone()])
+        .map(attachment)
+        .collect::<Vec<_>>();
+    finish_turn_cleanup(&db, &attachments, &turn_root, Ok(())).unwrap();
+
+    for path in &kept {
+        assert!(
+            path.exists(),
+            "retained original removed: {}",
+            path.display()
+        );
+    }
+    assert!(!download.exists());
+    assert!(!foreign.exists());
+    assert!(!turn_root.exists());
+}
+
 #[tokio::test]
 async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recovery() {
     let tmp = NamedTempFile::new().unwrap();
@@ -3419,7 +3471,7 @@ async fn upload_failure_marks_turn_failed_and_retains_output_for_explicit_recove
         },
     )
     .await;
-    let result = finish_turn_cleanup(&[attachment], &turn_root, result);
+    let result = finish_turn_cleanup(tmp.path(), &[attachment], &turn_root, result);
 
     assert!(result.is_err());
     assert_eq!(

@@ -864,19 +864,23 @@ class Guard(unittest.TestCase):
         (self.state / "settings.json").write_text(json.dumps({"hooks": {"PostToolUse": []}}))
         self.assertIsNone(send("native-1"))
 
-    def test_an_operation_refused_outside_a_turn_pauses_the_goal_until_the_next_prompt(self):
+    def test_an_operation_refused_outside_a_turn_rearms_the_goal_and_never_pauses_it(self):
         self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
         (self.state / "transcript-path").write_text(str(self.transcript))
         sock = self.state / "controller.sock"  # absent: no Gateway turn
         mcp.record_out_of_turn(sock, {"name": "interaction_controller",
                                       "arguments": {"operation": "session_request"}})
         reply = self.stop()
+        # This continuation ends; the goal is re-armed under a Gateway turn.
         self.assertEqual(reply["continue"], False)
         self.assertIn("(session_request) needs a Gateway turn", reply["stopReason"])
-        with self.transcript.open("a") as stream:
-            stream.write(json.dumps({"type": "user", "uuid": "p", "message": {"content": "do it now"}}) + "\n")
-        self.assertIsNone(self.stop())
+        self.assertIn("re-arms this goal", reply["stopReason"])
+        self.assertNotIn("paused", reply["stopReason"])
+        rearm = json.loads((self.state / "goal-rearm.json").read_text())
+        self.assertEqual((rearm["condition"], rearm["goalId"]), ("finish", "g1"))
         self.assertFalse((self.state / "out-of-turn-blocked.json").exists())
+        # The request is consumed once: the next stop is not blocked again.
+        self.assertIsNone(self.stop())
 
     def test_the_next_human_prompt_ends_the_hold(self):
         self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")

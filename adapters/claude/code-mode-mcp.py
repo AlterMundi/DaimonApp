@@ -13,7 +13,8 @@ LIMIT = 128 * 1024
 NO_TURN = ("No Gateway turn holds this console's controller right now, so nothing was sent. "
            "The controller is available while a Gateway turn that grants it is open in this "
            "console; native work that continues after that turn has none. A native goal that "
-           "needs this step pauses at its next stop; say what is pending and end the turn.")
+           "needs this step is re-armed by Gateway as a Gateway goal turn at its next stop, "
+           "where this call works; say what is pending and end the turn.")
 
 
 class NotSent(Exception):

@@ -262,6 +262,20 @@ fn attachments_with_limit(
     }
     Ok(result)
 }
+/// True when `path` is held by one of the retained original stores beside
+/// `db` (`<db>.files` for original files, `<db>.visual` for selected
+/// images). Those bytes belong to the conversation input and its continuity
+/// export, never to the turn that read them, so turn cleanup must not remove
+/// them.
+pub(crate) fn is_retained_original(db: &Path, path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    ["files", "visual"]
+        .iter()
+        .any(|store| parent == Path::new(&format!("{}.{store}", db.display())))
+}
+
 pub fn rendered(db: &Path, files: &[FileReference]) -> Result<String> {
     rendered_with_limit(db, files, MAX_FILES)
 }
