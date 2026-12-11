@@ -723,8 +723,11 @@ rejected rather than turned into a steer; there is no native goal; and it has
 What we take from it is the contract's minimality, not necessarily the program:
 
 1. **Reference adapter** (`adapters/reference/`, in this repository): the
-   smallest implementation of the contract in A.3 over the existing ACP worker path. Two
-   backends behind the same adapter: a deterministic *fixture* backend (no
+   smallest implementation of the contract in A.3. M2 writes it against
+   the contract's own types and speaks the contract directly; the ACP
+   worker path is the later Freehand backend
+   ([ADR 0005](adr/0005-reference-adapter.md)). Two backends behind the
+   same adapter: a deterministic *fixture* backend (no
    model, no network; scripted replies, refusals, quota results, crashes and
    lost outcomes, like today's soak fixture worker and canary worker).
    Freehand over ACP may be added later as a real backend, in a

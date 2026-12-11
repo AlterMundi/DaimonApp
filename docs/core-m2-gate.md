@@ -1,7 +1,8 @@
 # Core rewrite M2: core, reference adapter, conformance suite
 
-Status: **M2 gate green, locally and in CI at `4a2fd776`, 2026-12-11;
-awaiting adversarial review (§7.11).** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
+Status: **M2 gate green after the M2 review (SabioAstra, 2026-12-11):
+locally on the integrated branch (M1 round 2 and master merged); CI
+recorded on PR #1533. Awaiting re-review.** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
 and the M0 inventory (PR #1529). Nothing here is wired into production
 ([ADR 0001](adr/0001-core-beside-the-old-engine.md)).
 
@@ -23,15 +24,15 @@ and the M0 inventory (PR #1529). Nothing here is wired into production
 
 | Gate item | Result |
 |---|---|
-| The suite passes on the reference adapter under every profile | 167 case runs over 9 profiles: 167 passed, 0 failed (skips are cases whose capability the profile does not declare) |
+| The suite passes on the reference adapter under every profile | 27 cases; 176 case runs over 9 profiles: 176 passed, 0 failed (skips are cases whose capability the profile does not declare) |
 | Core property tests | pass (`tests/properties.rs`: arbitrary interleavings of submit, steer, accept, outcome, crash, restart, stop, resume and lost outcome) |
 | One core-level regression per class F1-F16 | 16 tests in `crates/daimon-core/tests/classes.rs`, one per class |
 | J1 through the test entry | 3 cases pass (kept and answered once with the complete reply visible; lost acknowledgement of the last part with a restart; lost acknowledgement while running) |
 | J2: `worker_crash`, `gateway_restart`, `quota_refusal`, `lost_outcome` (new) | 4 cases pass; J1's invariants hold after each and the topic serves again |
 | J3 | 2 cases pass (text, quoted reply, voice transcript, file and a web message reach the running turn; a lost steer acknowledgement is neither duplicated nor dropped across a restart) |
-| J4 | 4 cases pass (consultation return after the initial turn closed, at the promised place; each surface and audience; an arbiter answers once; F14(b) late packet of web-only originals) |
-| J5, J7 | 4 cases pass (goals inside and outside a turn with authorship; the combined J5/J7 sequence in the stop-hook form; stop one conversation, others go on, the pause survives a restart; a stop without native interrupt) |
-| J16 | 2 cases pass (Telegram disabled, arbiter consultation, a correction while waiting, one complete answer at the promised place; again with the arbiter's outcome lost with the Gateway process) |
+| J4 | 6 cases pass (a pending consultation does not block other originals; a private consultation with mixed audiences and a recipient with no part; consultation return after the initial turn closed, at the promised place; each surface and audience; an arbiter answers once; F14(b) late packet of web-only originals) |
+| J5, J7 | 6 cases pass (a stop with a late Prepared commits nothing; "stopped" only on confirmation; goals inside and outside a turn with authorship; the combined J5/J7 sequence in the stop-hook form; stop one conversation, others go on, the pause survives a restart; a stop without native interrupt) |
+| J16 | 2 cases pass (Telegram disabled, arbiter consultation, a correction while waiting answered on its own, one complete answer to the consulted question at the promised place; again with the arbiter's outcome lost with the Gateway process) |
 | Sizes reported (A.5) | below |
 | R4 written | [runbook](runbooks/core-adapter-conformance.md) |
 
@@ -47,13 +48,13 @@ below).
 
 | Part | Lines | Budget |
 |---|---:|---:|
-| Core (`crates/daimon-core`) | 4,620 | 10,000 |
-| Adapter: reference | 999 | 1,500 |
+| Core (`crates/daimon-core`) | 4,817 | 10,000 |
+| Adapter: reference | 1,054 | 1,500 |
 | Modules | 0 (none yet) | 30,000 |
-| Test entry (test-only, reported) | 791 | — |
-| Core tests (reported) | 1,628 | — |
-| Conformance suite (reported) | 1,555 | — |
-| Core journeys (reported) | 352 | — |
+| Test entry (test-only, reported) | 793 | — |
+| Core tests (reported) | 2,076 | — |
+| Conformance suite (reported) | 1,605 | — |
+| Core journeys (reported) | 403 | — |
 
 ## Old-store reads of the J1-J4 and J7 scripts (M1 → M2)
 
@@ -102,9 +103,24 @@ only its duplicate per-harness paths are dropped).
 - `pending_human_original_goes_first` in the suite checks turn order; the
   refusal itself is proven by the core test (R4, Known limits).
 - J6, J8-J15 do not run against the new core yet; they are M3/M4 per §2.1.
-- `deny.toml` ignores four advisories in `serde_json` 1.0.149 and the bundled
-  SQLite of `rusqlite` 0.37, both shared with the old engine's lock file;
-  upgrading them changes the production build and belongs in its own pull
-  request.
+- The four advisories of rusqlite 0.37 and serde_json 1.0.149 are fixed: master's
+  #1534 upgrade is merged into this branch and the new crates use rusqlite 0.44
+  and serde_json 1.0.157; `deny.toml` ignores nothing.
 - The store keeps every document in memory (ADR 0003); measured fine for the
-  journeys, not yet for a body's full history.
+  journeys, not yet for a body's full history. A body-scale measurement is
+  due before the core serves real traffic (M4/M5), as the review recommends.
+
+## M2 review (SabioAstra, 2026-12-11) and how each point was resolved
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | A failed SQLite commit left the operation's effects queued for the host | `Core::run` takes one recovery for a failed operation and a failed commit: effects, events, dirty documents and worker links roll back and the state reloads. The host no longer stops on a core error from a worker event: it ends that worker and tells the core once it can commit again. `Store::fail_next_commits` injects write failures | core test `commit_failure_sends_nothing_and_recovers_once` (failure injected when `Prepared` is recorded: no `Commit`, the store keeps `pending`, one recovery, one exposure, one answer) |
+| 2 | A pause during `Preparing` and "Stopped" before confirmation | Durable stop at the request; `stopping` while the interrupt is requested; `stopped` (and the "Stopped" notice) only when no turn can still run: an outcome acknowledged it, the turn was withdrawn before commit, or the worker was seen to end. A `Prepared` after a stop, hold or interrupt request commits nothing and the turn is withdrawn. Native interrupt also reaches a preparing turn; the grace that ends the worker applies to it | core tests `stop_with_late_prepared_commits_nothing`, `stop_is_stopped_only_on_confirmation`; J7 `stop with a late Prepared commits nothing`, `stopped only on confirmation` |
+| 3 | An obligation "answered" with no deliverable part; a consultation return lost part audiences | An original with no authorized part is `unanswered`: obligation open, notice with a resolve action. A return carries only the consulted parts authorized for the consulted original's audience and says how many were withheld; the consultation keeps the whole result | core tests `no_authorized_part_keeps_the_obligation_open`, `consultation_return_keeps_part_audiences`; J4 `private consultation with mixed audiences; a recipient with no part` |
+| 4 | Identity not checked at open; receipts not tied to session, turn and attempt | `Opened` accepted only when asked and only as the requested identity (else `identity_mismatch`, originals queued); a descriptor for another harness is fenced (`harness_mismatch`); receipts, progress, work and recovered evidence change state only for attempts of turns of the sending session | core tests `identity_and_harness_are_checked_at_open`, `dissociated_receipts_change_nothing`; suite case `identity_mismatch_leaves_originals_queued` |
+| 5 | An open consultation blocked unrelated human originals | Only the consulted obligation waits ([ADR 0007](adr/0007-only-the-consulted-obligation-waits.md), superseding ADR 0004's rule) | core test `consultation_has_one_owner`; J4 `a pending consultation does not block other originals`; J16; suite `consultation_one_owner_one_answer` |
+| Improvements | Deterministic backend for M2; body-scale measurement before real traffic; A.4 aligned with ADR 0005; dependency exceptions tied to their fix; base | Kept; recorded above as due before M4/M5; A.4 now says the reference adapter speaks the contract directly and ACP is the later Freehand backend; exceptions removed after #1534; M1 round 2 (`6245ad77`) and master merged, results recorded on the integrated commit | this record; `docs/core-spec.md` A.4; `deny.toml` |
+
+Contract note: the reference adapter now takes `--harness NAME` from its
+launcher and declares it; a production adapter must declare the harness name
+its conversation selected (M3).
