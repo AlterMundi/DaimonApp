@@ -21,6 +21,10 @@ pub struct JAttempt {
     pub steer: bool,
     /// The harness's answer, once known.
     pub ack: Option<SteerAck>,
+    /// The native history's position when it was written: evidence for it
+    /// must come after this point.
+    #[serde(default)]
+    pub anchor: u64,
 }
 
 /// One turn.
@@ -53,10 +57,20 @@ pub struct Journal {
     pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// Goal continuations granted for the current objective.
+    /// Goal continuations granted for the current goal revision.
     pub continuations: u32,
-    /// The objective the continuations count for.
-    pub counted_objective: String,
+    /// The goal revision the continuations count for.
+    #[serde(default)]
+    pub counted_revision: u64,
+    /// The last continuation's answer (normalized).
+    #[serde(default)]
+    pub last_answer: String,
+    /// How many continuations in a row repeated it.
+    #[serde(default)]
+    pub repeats: u32,
+    /// The goal revision the brake stopped, if any.
+    #[serde(default)]
+    pub braked: Option<u64>,
     /// Test faults already used (once per original).
     pub faults: Vec<String>,
     /// A turn was running when the last adapter left.
@@ -90,21 +104,19 @@ impl Journal {
     }
 
     /// Writes the journal atomically.
-    pub fn save(&self, path: &Path) {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
-        if let Ok(body) = serde_json::to_vec_pretty(self)
-            && std::fs::write(&tmp, body).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, path)
     }
 
     /// Takes the one-writer lock of a native session, waiting for a
     /// previous worker of the same session to finish.
-    pub fn lock(state_dir: &Path, native: &str) -> Option<File> {
-        let f = File::create(state_dir.join(format!("adapter-{}.lock", safe(native)))).ok()?;
-        f.lock().ok()?;
-        Some(f)
+    pub fn lock(state_dir: &Path, native: &str) -> std::io::Result<File> {
+        let f = File::create(state_dir.join(format!("adapter-{}.lock", safe(native))))?;
+        f.lock()?;
+        Ok(f)
     }
 
     /// The turn's record.

@@ -128,3 +128,44 @@ fn f11_renewed_binding_serves_again() {
     s.complete(&sid, &turn, "served");
     assert_eq!(s.original(&id).answers, 1);
 }
+
+/// J4 (review M3-3): an adapter that cannot mark parts by audience never
+/// gets originals of different audiences in one turn, by submit or steer.
+#[test]
+fn j4_audiences_kept_apart_without_part_audiences() {
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let caps = daimon_core::contract::Capabilities {
+        part_audiences: false,
+        ..common::caps()
+    };
+    let mut s = Sim::with(
+        common::config(),
+        daimon_core::Store::memory().unwrap(),
+        caps,
+    );
+    let sid = s.conversation("c1", "alpha");
+    let public = s.say("c1", "for everyone");
+    let private = s.say_as(
+        "c1",
+        "for 7",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        Audience::Human {
+            id: daimon_core::ids::HumanId::new("7"),
+        },
+    );
+    let (t0, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1, "two audiences in one turn");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "an original of another audience was steered into the turn"
+    );
+    s.complete(&sid, &t0, "public answer");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].original, private);
+    s.complete(&sid, &t1, "private answer");
+    assert_eq!(s.original(&public).answers, 1);
+    assert_eq!(s.original(&private).answers, 1);
+}

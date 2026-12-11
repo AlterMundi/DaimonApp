@@ -148,6 +148,8 @@ class Agent:
                 break
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
+            if ev.get('method') == 'mcode/session/steer' and d.get('steer_drop'):
+                continue  # lost: no record, no answer
             if ev.get('method') == 'mcode/session/steer':
                 s = ev['params']['text']
                 steered.append(s)
@@ -160,7 +162,7 @@ class Agent:
             self.deferred.append(ev)
         soak_mark(self.state, d, 'first_text')
         soak_mark(self.state, d, 'terminal')
-        for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier)):
+        for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history'])):
             self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
             self.session['history'].append(['agent', part])
         self.save()

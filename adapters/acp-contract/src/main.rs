@@ -17,9 +17,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, JTurn, Journal, Kit, Msg, Native, OpenReq, Proc, render};
+use daimon_adapter_kit::{Backend, End, Journal, Kit, Msg, Native, OpenReq, Proc};
 use daimon_core::contract::{Capabilities, InterruptSupport};
-use daimon_core::ids::AttemptId;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -42,6 +41,7 @@ struct Acp {
     parts: Vec<String>,
     started: bool,
     history: Vec<String>,
+    user_count: u64,
 }
 
 fn quota(error: &Value) -> Option<End> {
@@ -177,7 +177,9 @@ impl Acp {
     fn load(&mut self, kit: &mut Kit, cwd: &str, timeout: Duration) -> Result<(), Value> {
         self.history.clear();
         let params = json!({ "sessionId": self.session, "cwd": cwd, "mcpServers": self.servers() });
-        self.call(kit, "session/load", &params, timeout).map(|_| ())
+        let r = self.call(kit, "session/load", &params, timeout).map(|_| ());
+        self.user_count = self.history.len() as u64;
+        r
     }
 }
 
@@ -243,6 +245,7 @@ impl Backend for Acp {
     }
 
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+        self.user_count += 1;
         let id = self.next("p");
         self.prompt = Some((id.clone(), text.to_string()));
         self.parts.clear();
@@ -262,6 +265,7 @@ impl Backend for Acp {
         let Some(method) = self.steer_method else {
             return Err("no steer".into());
         };
+        self.user_count += 1;
         let id = self.next("s");
         self.pending_steer.insert(id.clone(), text.to_string());
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": method,
@@ -407,13 +411,17 @@ impl Backend for Acp {
         }
     }
 
-    fn evidence(&mut self, _kit: &mut Kit, _journal: &Journal, t: &JTurn) -> Vec<AttemptId> {
-        let seen: Vec<String> = self.history.iter().map(|h| render::norm(h)).collect();
-        t.attempts
+    fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
+        // The replay of the latest session/load, in order.
+        self.history
             .iter()
-            .filter(|a| a.ack.is_none() && seen.iter().any(|h| h.contains(&render::norm(&a.text))))
-            .map(|a| a.attempt.clone())
+            .enumerate()
+            .map(|(n, h)| (n as u64, h.clone()))
             .collect()
+    }
+
+    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+        self.user_count
     }
 
     fn client_gone(&mut self, _kit: &mut Kit) -> bool {

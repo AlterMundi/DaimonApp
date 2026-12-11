@@ -880,6 +880,8 @@ jobs:
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
         run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
+        run: python3 -B tests/core_routes/kit_checks.py target/debug
       - name: M3 parity soak on every route, smoke (M3 gate)
         run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Size budgets (A.5, informative)

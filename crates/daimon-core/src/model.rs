@@ -713,6 +713,22 @@ pub struct Goal {
     pub updated_by: Author,
     /// When.
     pub updated_at: Timestamp,
+    /// The adapter's brake stopped continuing this revision (repetition or
+    /// spend without progress). The goal keeps its status: only an explicit
+    /// decision completes it; a new revision continues again.
+    #[serde(default)]
+    pub braked: Option<Brake>,
+}
+
+/// A brake on one goal revision (review B4, M3-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Brake {
+    /// The revision braked.
+    pub revision: u64,
+    /// Why, as the adapter saw it.
+    pub reason: String,
+    /// When.
+    pub at: Timestamp,
 }
 
 /// What a hold covers.

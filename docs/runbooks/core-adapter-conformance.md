@@ -37,11 +37,13 @@ declares them; the others are reported as skipped:
 | `declined_steer_stays_queued` | `steer` | B2 |
 | `steer_offered_for_every_input_kind` | `steer` | F13 |
 | `lost_steer_ack_across_restart` | `steer`, `resume` | B2, J3 |
+| `lost_steer_ack_identical_text_needs_its_own_evidence` | `steer`, `resume` | M3-2: two steers with the same text, native evidence of one: only one is credited, the other stays uncertain |
 | `interrupt_affects_one_turn` | `interrupt` (native or proven equivalent) | C8, F4 |
 | `relocate_settles_only_when_confirmed` | — | F8, F9 |
 | `controller_outside_turn` | `controller_tools` | F6; arbiter scope |
 | `stale_capability_after_select_harness` | `controller_tools` | A.3 Controller |
-| `goal_continues_when_allowed_then_brakes` | native goal | B4 (the brake stays in the adapter) |
+| `goal_continues_while_progressing` | native goal | M3-1: distinct answers continue (5 continuations); only the session's explicit decision completes the goal |
+| `goal_brakes_on_repetition_and_stays_open` | native goal | M3-1: two equal continuation answers brake the revision; the goal stays active with the brake and its reason recorded |
 | `hold_suppresses_continuation` | native goal | A.3 Hold |
 | `stale_or_paused_goal_never_continues` | native goal | B4 |
 | `pending_human_original_goes_first` | native goal | B4 |
@@ -122,3 +124,10 @@ harness's frames in `native-trace.jsonl` for diagnosis.
   itself is proven deterministically by the core test
   `continuation_check_and_durable_pause`, because a fixture harness does not
   fire its stop hook while a turn runs.
+
+## Kit checks outside the suite
+
+`tests/core_routes/kit_checks.py TARGET` drives the production adapters directly:
+K1 (a second worker waits on the session lock before it takes the bridge socket,
+so the owner keeps its hooks) and K2 (a journal that cannot be written before the
+prompt is sent refuses the turn before work, zero exposures). Review M3-4.

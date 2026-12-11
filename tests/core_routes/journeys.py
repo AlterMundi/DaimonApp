@@ -38,6 +38,9 @@ def entry(route, other=None, **kw):
     routes = {route, other or route}
     adapters = {r: entry_adapter(TARGET, r) for r in routes}
     first = adapters[route]
+    # Production adapters start helper processes; a slow runner must not turn
+    # a working turn into an overdue one (cases that test deadlines set theirs).
+    kw.setdefault('core', {'turn_deadline_ms': 15000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 400})
     return Entry(str(pathlib.Path(TARGET) / 'daimon-test-entry'), first['program'], profile=first['profile'],
                  adapter_args=first['args'], adapters=adapters, placeholders=[list(PLACEHOLDER)],
                  conversations=conversations(route, other), **kw)
@@ -81,10 +84,47 @@ def j4_cross(a, b):
         final = answers(obs, q['id'])
         assert len({d['turn'] for d in final}) == 1, 'more than one answer to the human original'
         assert any('conversation:peer' in d['text'] for d in final), 'the return of the consulted side is missing'
+        assert any('60/40' in d['text'] for d in final), f'the promised answer does not cover the correction: {[d["text"] for d in final]}'
         peer_turns = [t for t in obs['turns'] if t['conversation'] == 'peer']
         assert len(peer_turns) == 1, f'the consulted side answered {len(peer_turns)} times'
         assert received(e, 'Correction: the split is 60/40') == 1
-        check_j1_invariants(e, obs, replay_allowed={x['id'] for x in obs['originals']})
+        # The promised answer comes from a session that had the correction:
+        # the harness received the 60/40 before the consulted side's return
+        # (only the consulted obligation waits, ADR 0007, so the correction
+        # also has its own answer).
+        hist = [h['text'] for r in records(e) for h in r['history']]
+        at = lambda needle: next((i for i, t in enumerate(hist) if needle in t), None)  # noqa: E731
+        corr, ret = at('60/40'), at('conversation:peer')
+        assert corr is not None and ret is not None and corr < ret, f'correction {corr}, return {ret}'
+        assert answers(obs, k['id']), 'the correction got no answer'
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
+# ---- J4: audiences kept apart; an empty result answers nobody ----------------
+def j4_audiences(route):
+    e = entry(route)
+    try:
+        u0, _ = e.bot.send(*TOPIC, 'Busy for a while [fixture:slow=800]')
+        e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+        private = e.web_send('topic', 'For human 200 only', 'w1', audience='200')
+        u1, _ = e.bot.send(*TOPIC, 'A public question')
+        for u in (u0, u1):
+            tg_settled(e, u)
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w1'), 'settled', timeout=30)
+        pub = e.telegram_original(obs, u1)['id']
+        for t in obs['turns']:
+            assert not (private in t['originals'] and pub in t['originals']), 'two audiences in one turn'
+        mine = [d for d in obs['deliveries'] if private in d['covers'] and d['kind'] == 'answer']
+        assert mine and all(d['audience'] == {'kind': 'human', 'id': '200'} for d in mine), mine
+        assert not any(private in d['covers'] for d in obs['deliveries'] if d['audience'] == {'kind': 'everyone'})
+        assert not any('For human 200 only' in m.get('text', '') for m in e.bot.messages(*TOPIC)), 'private text on Telegram'
+        u2, _ = e.bot.send(*TOPIC, 'Say nothing [fixture:reply_empty]')
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u2), 'unanswered', timeout=30)
+        empty = e.telegram_original(obs, u2)['id']
+        assert not answers(obs, empty), 'an empty result was delivered as an answer'
+        assert not any('(no text)' in m.get('text', '') for m in e.bot.sent), 'a made-up answer'
     finally:
         e.close()
 
@@ -284,6 +324,9 @@ def main():
                   ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
+    for r in ('claude-sdk', 'claude-console', 'codex'):
+        if r in SELECTED:
+            cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
     for r in SELECTED:
         target = 'codex' if r != 'codex' else 'claude-sdk'
         cases += [(f'J6 {r}', lambda r=r: j6(r)),

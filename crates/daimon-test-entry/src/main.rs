@@ -59,6 +59,10 @@ struct Config {
     /// Adapters per harness name; a harness not listed uses `adapter`.
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfigFile>,
+    /// Telegram writes (replies and drafts) per chat at most once per this
+    /// many milliseconds (0: only the surface budget).
+    #[serde(default)]
+    telegram_pacing_ms: u64,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
     #[serde(default)]
     attention: Option<daimon_attention::Config>,
@@ -273,7 +277,8 @@ fn run(config: &Config) -> Result<(), String> {
             .iter()
             .filter_map(|c| Some((c.id.clone(), c.telegram?)))
             .collect();
-        std::thread::spawn(move || telegram_send(&h2, &api2, &homes));
+        let pacing = config.telegram_pacing_ms;
+        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing));
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
@@ -657,8 +662,28 @@ fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
     });
 }
 
-fn telegram_send(handle: &HostHandle, api: &str, homes: &BTreeMap<String, (i64, i64)>) {
+fn telegram_send(
+    handle: &HostHandle,
+    api: &str,
+    homes: &BTreeMap<String, (i64, i64)>,
+    pacing_ms: u64,
+) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
+    // Optional pacing per chat, as Telegram imposes on a bot (the old engine
+    // writes at most once a second to a private chat, drafts included).
+    let mut last: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+    let mut paced = move |chat: &str| {
+        let now = std::time::Instant::now();
+        if pacing_ms > 0
+            && last
+                .get(chat)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(pacing_ms))
+        {
+            return false;
+        }
+        last.insert(chat.to_string(), now);
+        true
+    };
     let mut reacted: BTreeSet<OriginalId> = BTreeSet::new();
     let mut drafted: BTreeMap<String, String> = BTreeMap::new();
     loop {
@@ -668,6 +693,16 @@ fn telegram_send(handle: &HostHandle, api: &str, homes: &BTreeMap<String, (i64, 
             return;
         };
         for d in pending {
+            let chat_of = d
+                .destination
+                .conversation
+                .split(':')
+                .next()
+                .unwrap_or("0")
+                .to_string();
+            if !paced(&chat_of) {
+                continue;
+            }
             if let Permit::NotBefore(_) = budget.request(Timestamp::now(), &WriteKind::Reply) {
                 break;
             }
@@ -736,6 +771,9 @@ fn telegram_send(handle: &HostHandle, api: &str, homes: &BTreeMap<String, (i64, 
         .unwrap_or_default();
         for (turn, chat_thread, text) in drafts {
             if drafted.get(&turn) == Some(&text) {
+                continue;
+            }
+            if !paced(chat_thread.split(':').next().unwrap_or("0")) {
                 continue;
             }
             if budget.request(

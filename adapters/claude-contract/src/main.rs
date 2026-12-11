@@ -213,13 +213,15 @@ impl Backend for Claude {
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         each!(self, kit, m => m.relocate(kit, workspace))
     }
-    fn evidence(
+    fn history(
         &mut self,
         _kit: &mut Kit,
         journal: &daimon_adapter_kit::Journal,
-        t: &daimon_adapter_kit::JTurn,
-    ) -> Vec<daimon_core::ids::AttemptId> {
-        transcript::evidence(journal, t)
+    ) -> Vec<(u64, String)> {
+        transcript::history(journal)
+    }
+    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+        transcript::lines(self.transcript().as_deref())
     }
     fn client_gone(&mut self, kit: &mut Kit) -> bool {
         match self.mode(kit) {

@@ -24,6 +24,8 @@ pub struct Profile {
 impl Profile {
     pub fn named(name: &str) -> Option<Self> {
         let minimal = Capabilities {
+            // The fixture marks each part's audience (private=HUMAN).
+            part_audiences: true,
             resume: true,
             interrupt: Some(InterruptSupport::Native),
             acceptance_receipt: true,

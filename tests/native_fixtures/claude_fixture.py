@@ -119,6 +119,10 @@ class Harness:
     # The turn ---------------------------------------------------------
     def turn(self, text, continuation=None):
         d = parse(text)
+        if d.get('repeat_continuations'):
+            self.native.record['repeat'] = True
+        if d.get('finish_after'):
+            self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
         self.entry('user', text)
@@ -148,7 +152,8 @@ class Harness:
         start = time.monotonic()
         if self.draft_visible:
             self.soak('first_text')
-        self.draft(working(d))
+        if not d.get('reply_empty'):
+            self.draft(working(d))
         while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
@@ -162,6 +167,8 @@ class Harness:
                 self.entry('user', '[Request interrupted by user]')
                 return self.interrupted()
             s = self.is_steer(ev)
+            if s is not None and d.get('steer_drop'):
+                continue  # the harness loses it: no record, no acknowledgement
             if s is not None:
                 steered.append(s)
                 self.native.received('steer', s)
@@ -178,9 +185,13 @@ class Harness:
         cont_text = None
         if continuation is not None:
             self.native.record['turns'] = self.native.record.get('turns', 0) + 1
-            cont_text = f'Continuing goal: {continuation} (step {self.native.record["turns"]})'
+            n = self.native.record['turns']
+            cont_text = f'Continuing goal: {continuation}' if self.native.record.get('repeat') \
+                else f'Continuing goal: {continuation} (step {n})'
             self.native.save()
-        parts = compose(text, d, consulted, steered, hook, earlier, cont_text)
+            if self.native.record.get('finish_after') and n >= self.native.record['finish_after']:
+                controller(self.mcp, {'goal_clear': True}, text)  # the session decides it is done
+        parts = compose(text, d, consulted, steered, hook, earlier, cont_text, self.native.record['history'])
         if hasattr(self, 'soak'):
             self.soak('first_text')
             self.soak('terminal')

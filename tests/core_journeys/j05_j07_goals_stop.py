@@ -35,9 +35,10 @@ def goals_inside_and_outside_a_turn():
         assert reply['reply'] == 'ok', reply
         obs = e.observe()
         assert goal(obs, 'topic')['updated_by'] == {'kind': 'conversation', 'id': 'topic'}
-        # Inside a turn: the session sets its goal and continues until its brake.
-        u, _ = e.bot.send(*OTHER, 'Start [fixture:goal=Draft three sections]')
-        obs = e.wait('goal completed by the brake', lambda o: (goal(o, 'other') or {}).get('status') == 'complete', timeout=20)
+        # Inside a turn: the session sets its goal, continues while it makes
+        # progress and completes it by its own decision.
+        u, _ = e.bot.send(*OTHER, 'Start [fixture:goal=Draft three sections,finish_after=3]')
+        obs = e.wait('goal completed by the session', lambda o: (goal(o, 'other') or {}).get('status') == 'complete', timeout=20)
         assert len(continuations(obs, 'other')) == 3
         assert e.telegram_original(obs, u)['answers'] == 1
         assert sum('Continuing goal' in m['text'] for m in e.bot.messages(*OTHER)) >= 1 or e.wait('continuations visible', lambda o: sum('Continuing goal' in m['text'] for m in e.bot.messages(*OTHER)) == 3)

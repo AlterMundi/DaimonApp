@@ -3,8 +3,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use daimon_adapter_kit::{JTurn, Journal, render};
-use daimon_core::ids::AttemptId;
+use daimon_adapter_kit::Journal;
 use serde_json::Value;
 
 /// The text of a message's content (a string or text blocks).
@@ -43,22 +42,28 @@ pub fn read_new(path: &str, offset: &mut u64) -> Vec<Value> {
         .collect()
 }
 
-/// Attempts of a turn whose text the transcript shows as a user prompt.
-pub fn evidence(journal: &Journal, t: &JTurn) -> Vec<AttemptId> {
+/// The user prompts of a transcript with their line numbers.
+pub fn history(journal: &Journal) -> Vec<(u64, String)> {
     let Some(path) = &journal.transcript else {
         return Vec::new();
     };
-    let mut offset = 0;
-    let prompts: Vec<String> = read_new(path, &mut offset)
-        .iter()
-        .filter(|e| e["type"] == "user")
-        .map(|e| render::norm(&text(&e["message"]["content"])))
-        .collect();
-    t.attempts
-        .iter()
-        .filter(|a| a.ack.is_none() && prompts.iter().any(|p| p.contains(&render::norm(&a.text))))
-        .map(|a| a.attempt.clone())
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    body.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let e: Value = serde_json::from_str(l).ok()?;
+            (e["type"] == "user").then(|| (i as u64, text(&e["message"]["content"])))
+        })
+        .filter(|(_, t)| !t.trim().is_empty())
         .collect()
+}
+
+/// The number of lines a transcript holds now (the anchor of a new prompt).
+pub fn lines(path: Option<&str>) -> u64 {
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or(0, |b| b.lines().count() as u64)
 }
 
 /// Moves a transcript into the project directory of another workspace

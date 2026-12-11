@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 1 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 2 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -85,6 +85,12 @@ pub struct Capabilities {
     pub quota_probe: bool,
     /// The session can make controller calls.
     pub controller_tools: bool,
+    /// The harness says which audience each part of a result is for (1.2).
+    /// Without it the core never puts originals of different audiences in
+    /// one turn, by submit or by steer, so no part can reach an audience it
+    /// was not written for (J4).
+    #[serde(default)]
+    pub part_audiences: bool,
 }
 
 /// Returned by the adapter when it starts, versioned.
@@ -157,6 +163,8 @@ pub enum ContinuationRefusal {
     Held,
     /// A turn is already running.
     Busy,
+    /// The adapter's brake stopped this revision (1.2).
+    Braked,
 }
 
 /// The core's answer to a continuation request.
@@ -473,6 +481,14 @@ pub enum AdapterEvent {
         request: RequestId,
         /// Goal revision the harness holds.
         goal_revision: u64,
+    },
+    /// The adapter's brake: it will not ask to continue this goal revision
+    /// (repetition or spend without progress). The goal is not completed (1.2).
+    ContinuationBraked {
+        /// The revision braked.
+        goal_revision: u64,
+        /// Why.
+        reason: String,
     },
     /// Input someone wrote directly into the native session.
     ExternalOriginal {

@@ -23,9 +23,11 @@ use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JTurn, Journal};
 use crate::{bridge, mcp, render};
 
-/// The brake on repetition stays in the adapter (review B4): after this many
-/// granted continuations of one objective, the adapter completes the goal.
-pub const MAX_CONTINUATIONS: u32 = 3;
+/// The brake stays in the adapter (review B4, M3-1): it stops asking to
+/// continue a goal revision when two continuations in a row gave the same
+/// answer (repetition without progress), or after this many continuations
+/// of one revision (spend without a decision). It never completes the goal.
+pub const MAX_CONTINUATIONS: u32 = 50;
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// After the core went away, the running turn has this long to end while
@@ -188,8 +190,14 @@ pub trait Backend {
     fn answer_stop(&mut self, _kit: &mut Kit, _token: &str, _prompt: Option<&str>) {}
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
-    /// Attempts of a turn the native history shows as received.
-    fn evidence(&mut self, _kit: &mut Kit, _journal: &Journal, _t: &JTurn) -> Vec<AttemptId> {
+    /// The native history's current position (a transcript line, a count of
+    /// user messages): evidence for an attempt must come after it.
+    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+        0
+    }
+    /// The prompts the native history shows as received, with their
+    /// positions (same scale as [`Backend::anchor`]).
+    fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
         Vec::new()
     }
     /// The core went away: true when the native will still report the
@@ -397,6 +405,7 @@ struct Active {
     progress_at: Option<Instant>,
     progress_pending: bool,
     recovering: bool,
+    continuation: bool,
 }
 
 impl Active {
@@ -419,6 +428,7 @@ impl Active {
             progress_at: None,
             progress_pending: false,
             recovering: false,
+            continuation,
         }
     }
 }
@@ -533,6 +543,34 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     d.run()
 }
 
+/// Late evidence from the native history: an attempt is credited only by a
+/// prompt recorded after its anchor, and one recorded prompt credits one
+/// steer (identical texts are never credited from one occurrence). A
+/// submitted prompt carries all of its turn's inputs; it is used once for
+/// that turn. Without such a prompt the attempt stays unconfirmed.
+fn credit(history: &[(u64, String)], used: &mut [bool], attempts: &mut [JAttempt]) {
+    let mut turn_prompt = None;
+    for a in attempts.iter_mut().filter(|a| a.ack.is_none()) {
+        let want = render::norm(&a.text);
+        let hit = history.iter().enumerate().position(|(i, (pos, text))| {
+            let have = render::norm(text);
+            *pos >= a.anchor
+                && if a.steer {
+                    !used[i] && have == want
+                } else {
+                    (turn_prompt == Some(i) || !used[i]) && have.contains(&want)
+                }
+        });
+        if let Some(i) = hit {
+            used[i] = true;
+            if !a.steer {
+                turn_prompt = Some(i);
+            }
+            a.ack = Some(SteerAck::Incorporated);
+        }
+    }
+}
+
 fn directive(inputs: &[TurnInput], name: &str) -> Option<String> {
     inputs
         .iter()
@@ -599,12 +637,18 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn save(&mut self) {
+    /// Persists the journal; false when it could not be written.
+    fn save(&mut self) -> bool {
         if let Some(t) = self.b.transcript() {
             self.journal.transcript = Some(t);
         }
-        if let Some(p) = &self.jpath {
-            self.journal.save(p);
+        match &self.jpath {
+            Some(p) => self
+                .journal
+                .save(p)
+                .map_err(|e| eprintln!("journal: {e}"))
+                .is_ok(),
+            None => true,
         }
     }
 
@@ -736,6 +780,19 @@ impl<B: Backend> Driver<B> {
             .clone()
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(|| req.session.0.clone());
+        // Exclusivity first: a second worker of the same native session waits
+        // here, and only then takes over the socket the hooks reach.
+        if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
+            match Journal::lock(&state, &n) {
+                Ok(f) => self.lock = Some(f),
+                Err(e) => {
+                    Kit::emit(&AdapterEvent::OpenFailed {
+                        reason: format!("lock: {e}"),
+                    });
+                    return;
+                }
+            }
+        }
         req.socket = bridge::socket_path(&state, &key);
         if let Err(e) = bridge::serve(&req.socket, self.kit.sender()) {
             Kit::emit(&AdapterEvent::OpenFailed {
@@ -752,11 +809,10 @@ impl<B: Backend> Driver<B> {
             req.mcp.push("--placeholder".into());
             req.mcp.push(format!("{k}={v}"));
         }
-        if let Some(n) = &req.native {
-            self.lock = Journal::lock(&state, n);
-            if let Some(j) = Journal::load(&Journal::path(&state, n)) {
-                self.journal = j;
-            }
+        if let Some(n) = &req.native
+            && let Some(j) = Journal::load(&Journal::path(&state, n))
+        {
+            self.journal = j;
         }
         req.started = !self.journal.turns.is_empty();
         self.identity.clone_from(&req.identity);
@@ -775,7 +831,17 @@ impl<B: Backend> Driver<B> {
             }
         };
         if req.native.is_none() {
-            self.lock = Journal::lock(&state, &native);
+            if self.lock.is_none() {
+                match Journal::lock(&state, &native) {
+                    Ok(f) => self.lock = Some(f),
+                    Err(e) => {
+                        Kit::emit(&AdapterEvent::OpenFailed {
+                            reason: format!("lock: {e}"),
+                        });
+                        return;
+                    }
+                }
+            }
             self.journal = Journal {
                 native: native.clone(),
                 workspace: req.workspace.clone(),
@@ -848,17 +914,14 @@ impl<B: Backend> Driver<B> {
             self.b.reset(&mut self.kit);
         }
         let journal = self.journal.clone();
+        let history = self.b.history(&mut self.kit, &journal);
+        let mut used = vec![false; history.len()];
         let mut out = Vec::new();
         for t in &mut self.journal.turns {
             if !(recovering.contains(&t.turn) || t.unreported) {
                 continue;
             }
-            let seen = self.b.evidence(&mut self.kit, &journal, t);
-            for a in &mut t.attempts {
-                if a.ack.is_none() && seen.contains(&a.attempt) {
-                    a.ack = Some(SteerAck::Incorporated);
-                }
-            }
+            credit(&history, &mut used, &mut t.attempts);
             t.unreported = false;
             out.push(Journal::evidence(t));
         }
@@ -912,13 +975,26 @@ impl<B: Backend> Driver<B> {
                     text: render::input(i),
                     steer: false,
                     ack: None,
+                    anchor: 0,
                 })
                 .collect(),
             outcome: None,
             unreported: false,
         });
         self.turn = Some(a);
-        self.save();
+        if !self.save() {
+            // Nothing reaches the harness without its journal entry.
+            self.turn = None;
+            self.journal.turns.pop();
+            Kit::emit(&AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Unavailable,
+                    reset: None,
+                },
+            });
+            return;
+        }
         Kit::emit(&AdapterEvent::Prepared { turn });
     }
 
@@ -933,7 +1009,18 @@ impl<B: Backend> Driver<B> {
             self.journal.identity_sent = true;
         }
         self.journal.busy = Some(turn.clone());
-        self.save();
+        let anchor = self.b.anchor(&mut self.kit);
+        if let Some(t) = self.journal.turn(turn) {
+            t.attempts.iter_mut().for_each(|a| a.anchor = anchor);
+        }
+        if !self.save() {
+            // The journal could not record the exposure: the prompt is not sent.
+            self.end_turn(TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Unavailable,
+                reset: None,
+            });
+            return;
+        }
         if let Err(e) = self.b.submit(&mut self.kit, &prompt) {
             eprintln!("submit failed: {e}");
             self.end_turn(TurnResult::Uncertain);
@@ -957,15 +1044,21 @@ impl<B: Backend> Driver<B> {
             return;
         }
         let text = render::input(&input);
+        let anchor = self.b.anchor(&mut self.kit);
         if let Some(t) = self.journal.turn(turn) {
             t.attempts.push(JAttempt {
                 attempt: input.attempt.clone(),
                 text: text.clone(),
                 steer: true,
                 ack: None,
+                anchor,
             });
         }
-        self.save();
+        if !self.save() {
+            // Not written to the journal, not written to the harness.
+            decline(input.attempt);
+            return;
+        }
         if self.b.steer(&mut self.kit, &text).is_ok() {
             if let Some(a) = self.turn.as_mut() {
                 a.steers.push(input);
@@ -1179,11 +1272,9 @@ impl<B: Backend> Driver<B> {
         let a = self.turn.as_ref();
         let mut parts: Vec<String> = a.map(|a| a.parts.clone()).unwrap_or_default();
         if parts.is_empty() {
-            parts.push(
-                a.map(|a| a.draft.clone())
-                    .filter(|d| !d.trim().is_empty())
-                    .unwrap_or_else(|| "(no text)".into()),
-            );
+            // No message: the draft, if any. Nothing at all is zero parts, and
+            // the core keeps the obligation open (no answer without a part).
+            parts.extend(a.map(|a| a.draft.clone()).filter(|d| !d.trim().is_empty()));
         }
         TurnResult::Completed {
             parts: parts
@@ -1248,6 +1339,24 @@ impl<B: Backend> Driver<B> {
             t.outcome = Some(result.clone());
             t.unreported = silent && !a.recovering;
         }
+        if a.continuation
+            && let TurnResult::Completed { parts } = &result
+        {
+            // Progress is a different answer; the same answer twice is not.
+            let answer = render::norm(
+                &parts
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            if answer == self.journal.last_answer {
+                self.journal.repeats += 1;
+            } else {
+                self.journal.repeats = 0;
+                self.journal.last_answer = answer;
+            }
+        }
         self.journal.busy = None;
         self.save();
         if !silent {
@@ -1279,21 +1388,34 @@ impl<B: Backend> Driver<B> {
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
         }
-        if self.journal.counted_objective != self.goal.objective {
-            self.journal
-                .counted_objective
-                .clone_from(&self.goal.objective);
+        if self.journal.counted_revision != self.rev_seen {
+            self.journal.counted_revision = self.rev_seen;
             self.journal.continuations = 0;
+            self.journal.repeats = 0;
+            self.journal.last_answer.clear();
         }
-        if self.journal.continuations >= MAX_CONTINUATIONS {
-            if self.caps.controller_tools {
-                let call = RequestId::new(self.kit.next_id("brake"));
-                Kit::emit(&AdapterEvent::ControllerCall {
-                    call,
-                    turn: None,
-                    op: ControllerOp::GoalClear,
-                });
-            }
+        if self.journal.braked == Some(self.rev_seen) {
+            self.b.answer_stop(&mut self.kit, &token, None);
+            return;
+        }
+        let reason = if self.journal.repeats >= 1 {
+            Some("two continuations in a row gave the same answer".to_string())
+        } else if self.journal.continuations >= MAX_CONTINUATIONS {
+            Some(format!(
+                "{MAX_CONTINUATIONS} continuations of one goal revision"
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            // Stop asking; the goal keeps its status (only an explicit
+            // decision completes it) and the core records why.
+            self.journal.braked = Some(self.rev_seen);
+            self.save();
+            Kit::emit(&AdapterEvent::ContinuationBraked {
+                goal_revision: self.rev_seen,
+                reason,
+            });
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
         }

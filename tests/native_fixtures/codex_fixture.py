@@ -204,7 +204,8 @@ class AppServer:
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         soak_mark(self.state, d, 'first_text')
-        self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
+        if not d.get('reply_empty'):
+            self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
         final = False
         while hold or time.monotonic() - start < delay:
             msg = self.get(0.02)
@@ -220,6 +221,8 @@ class AppServer:
             if m == 'turn/interrupt':
                 self.ok(msg, {})
                 return self.finish(turn, 'interrupted')
+            if m == 'turn/steer' and d.get('steer_drop'):
+                continue  # lost: no record, no answer
             if m == 'turn/steer':
                 if p.get('expectedTurnId') != tid:
                     self.fail(msg, 'expected turn mismatch')
@@ -235,10 +238,17 @@ class AppServer:
             self.deferred.append(msg)
         soak_mark(self.state, d, 'terminal')
         cont = None
+        if d.get('repeat_continuations'):
+            self.thread['repeat'] = True
+        if d.get('finish_after'):
+            self.thread['finish_after'] = int(d['finish_after'])
         if text.startswith('Continue working on the goal: '):
-            self.thread['continuations'] = self.thread.get('continuations', 0) + 1
-            cont = f"Continuing goal: {text[len('Continue working on the goal: '):]} (step {self.thread['continuations']})"
-        for part in compose(text, d, consulted, steered, hook, earlier, cont):
+            self.thread['continuations'] = n = self.thread.get('continuations', 0) + 1
+            objective = text[len('Continue working on the goal: '):]
+            cont = f'Continuing goal: {objective}' if self.thread.get('repeat') else f'Continuing goal: {objective} (step {n})'
+            if self.thread.get('finish_after') and n >= self.thread['finish_after']:
+                controller(self.mcp, {'goal_clear': True}, text)
+        for part in compose(text, d, consulted, steered, hook, earlier, cont, self.native.record['history']):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'm', 'delta': part})
             self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': part, 'phase': 'final_answer'})
         self.finish(turn, 'completed')

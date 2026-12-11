@@ -23,9 +23,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daimon_adapter_kit::{Backend, End, JTurn, Journal, Kit, Native, OpenReq, Proc, render};
+use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
-use daimon_core::ids::AttemptId;
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -49,6 +48,7 @@ struct Codex {
     after_turn: bool,
     idle: u64,
     mirrored: Option<String>,
+    user_items: u64,
 }
 
 struct OpenParams {
@@ -114,6 +114,30 @@ impl Codex {
             started: true,
             fresh: None,
         }
+    }
+
+    /// The thread's user messages in order (their index is the position).
+    fn user_messages(&mut self, kit: &mut Kit) -> Vec<(u64, String)> {
+        let Some(mut p) = self.proc.take() else {
+            return Vec::new();
+        };
+        let r = kit.rpc(
+            &mut p,
+            "thread/read",
+            &json!({ "threadId": self.thread, "includeTurns": true }),
+            START,
+        );
+        self.proc = Some(p);
+        let Ok(r) = r else { return Vec::new() };
+        r["thread"]["turns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
+            .filter(|i| i["type"] == "userMessage")
+            .enumerate()
+            .map(|(n, i)| (n as u64, user_text(&i)))
+            .collect()
     }
 
     fn pause_native(&mut self) {
@@ -223,6 +247,7 @@ impl Backend for Codex {
             self.thread.clone_from(thread);
             self.resume(kit, req, &req.workspace, START)
                 .map_err(|e| format!("thread/resume: {e}"))?;
+            self.user_items = self.user_messages(kit).len() as u64;
         } else {
             let params = Self::thread_params(kit, req, &req.workspace);
             let mut p = self.proc.take().ok_or("app-server not running")?;
@@ -391,7 +416,10 @@ impl Backend for Codex {
             "item/completed" => {
                 let item = &p["item"];
                 match item["type"].as_str().unwrap_or_default() {
-                    "userMessage" => out.push(Native::Prompted(user_text(item))),
+                    "userMessage" => {
+                        self.user_items += 1;
+                        out.push(Native::Prompted(user_text(item)));
+                    }
                     "agentMessage" => {
                         self.draft.clear();
                         let text = item["text"].as_str().unwrap_or_default().to_string();
@@ -512,33 +540,12 @@ impl Backend for Codex {
         }
     }
 
-    fn evidence(&mut self, kit: &mut Kit, _journal: &Journal, t: &JTurn) -> Vec<AttemptId> {
-        let Some(mut p) = self.proc.take() else {
-            return Vec::new();
-        };
-        let r = kit.rpc(
-            &mut p,
-            "thread/read",
-            &json!({ "threadId": self.thread, "includeTurns": true }),
-            START,
-        );
-        self.proc = Some(p);
-        let Ok(r) = r else { return Vec::new() };
-        let prompts: Vec<String> = r["thread"]["turns"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
-            .filter(|i| i["type"] == "userMessage")
-            .map(|i| render::norm(&user_text(&i)))
-            .collect();
-        t.attempts
-            .iter()
-            .filter(|a| {
-                a.ack.is_none() && prompts.iter().any(|p| p.contains(&render::norm(&a.text)))
-            })
-            .map(|a| a.attempt.clone())
-            .collect()
+    fn history(&mut self, kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
+        self.user_messages(kit)
+    }
+
+    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+        self.user_items
     }
 
     fn client_gone(&mut self, _kit: &mut Kit) -> bool {

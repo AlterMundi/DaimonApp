@@ -172,6 +172,10 @@ impl Core {
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::ContinuationBraked {
+                goal_revision,
+                reason,
+            } => self.on_continuation_braked(sid, goal_revision, &reason),
             AdapterEvent::ExternalOriginal { label, text } => {
                 self.external_original(sid, label, text);
             }

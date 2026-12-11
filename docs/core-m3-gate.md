@@ -26,30 +26,32 @@ unchanged.
 
 ### Conformance suite per adapter and declared profile (A.4, R4)
 
-`python3 -B tests/core_routes/conformance.py target/debug --jobs 1`, final run:
+`python3 -B tests/core_routes/conformance.py target/debug --jobs 1`, final run
+(after review round 3; 29 cases):
 
 | Route | Adapter, profile | Passed | Failed | Skipped (capability not declared) |
 |---|---|---:|---:|---:|
-| `claude-sdk` | claude, `sdk` | 26 | 0 | 1 (`external_writer`) |
-| `claude-console` | claude, `console` | 27 | 0 | 0 |
-| `codex` | codex, `app-server` | 26 | 0 | 1 (`external_writer`) |
-| `acp-qwen` | acp, `qwen` | 18 | 0 | 9 |
-| `acp-goose` | acp, `goose` | 18 | 0 | 9 |
-| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 9 |
-| `acp-muse` | acp, `muse` | 18 | 0 | 9 |
-| `acp-minimax` | acp, `minimax` | 21 | 0 | 6 |
+| `claude-sdk` | claude, `sdk` | 28 | 0 | 1 (`external_writer`) |
+| `claude-console` | claude, `console` | 29 | 0 | 0 |
+| `codex` | codex, `app-server` | 28 | 0 | 1 (`external_writer`) |
+| `acp-qwen` | acp, `qwen` | 18 | 0 | 11 |
+| `acp-goose` | acp, `goose` | 18 | 0 | 11 |
+| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 11 |
+| `acp-muse` | acp, `muse` | 18 | 0 | 11 |
+| `acp-minimax` | acp, `minimax` | 22 | 0 | 7 |
 
 After the merge of M2 round 2 the suite has 27 cases (the new one: a worker
 serving as another identity leaves originals queued). Codex now declares a
 native goal, so the five goal cases run on it too.
 
-The reference adapter still passes all 26 cases under its nine profiles.
+The reference adapter passes all 29 cases under its nine profiles.
 Two earlier full runs each showed one failure, in `claude-console`
 `uncertain_on_missing_outcome`: the console fixture read a pasted line feed
 as a carriage return, so its one-time directive fired twice; fixed in the
 fixture, then green.
 
-The goal cases (`goal_continues_when_allowed_then_brakes`,
+The goal cases (`goal_continues_while_progressing`,
+`goal_brakes_on_repetition_and_stays_open`,
 `hold_suppresses_continuation`, `stale_or_paused_goal_never_continues`,
 `pending_human_original_goes_first`, `goal_pause_correction_restart_sequence`)
 pass on both Claude modes and on Codex: the real stop-hook form of J5/J7
@@ -58,11 +60,12 @@ pass on both Claude modes and on Codex: the real stop-hook form of J5/J7
 
 ### Journeys on the real adapters
 
-`python3 -B tests/core_routes/journeys.py target/debug`: 77 of 77 pass.
+`python3 -B tests/core_routes/journeys.py target/debug`: 80 of 80 pass.
 
 | Journey | Routes | What is asserted (engine-neutral) |
 |---|---|---|
-| J4, consultation both ways | `claude-sdk` ↔ `codex`, `claude-console` ↔ `codex` | one answer at the promised place, covering the correction and the consulted side's return; the consulted side answers once; the harness received the correction once |
+| J4, consultation both ways | `claude-sdk` ↔ `codex`, `claude-console` ↔ `codex` | one answer at the promised place whose text covers both the consulted side's return and the 60/40 correction; the harness received the correction once and before the return; the correction has its own answer (ADR 0007); no replay exception at all |
+| J4, audiences and empty results | `claude-sdk`, `claude-console`, `codex` | a private web original (human 200) and a public Telegram original never share a turn; the private one is answered only to its human, nothing of it reaches Telegram; an empty result delivers nothing (no made-up text) and leaves the original unanswered |
 | J5 on Codex | `codex` | the model resumes its native goal behind the adapter's back while the core's goal is paused: the runner's own turn is interrupted at once, the pause holds, no continuation runs |
 | J6 | every route | heartbeats settle on schedule; an inbox item offered twice is queued once; an alert whose outcome is lost is dismissed by the module, never sent again, and heartbeats go on |
 | J8 | every route (relocate, then a harness change to Codex, or to Claude from Codex) | the conversation keeps its relocated workspace, the new native session works there and receives the continuity seed |
@@ -89,53 +92,52 @@ producers; on the new engine they call `daimon_attention::offer`.
 
 ### Parity soak on each route (new engine) against the old engine's baseline
 
-Both measured on ITACA (16 CPUs), the same day, one after the other, with
-`--interval 20` (human-paced) for 15 minutes of steady traffic.
+Both measured on ITACA (16 CPUs), the same day, with `--interval 20`
+(human-paced) for 15 minutes of steady traffic, **under the same delivery
+regime**: Telegram writes (replies and drafts) paced at 1 s per chat, four
+routes per chat, as the old engine does in a private chat.
 
 - Old engine: `scripts/parity_soak.py target/release/telecodex --hours 0.25`
-  (binary sha256 `5b383fe2…`, built from this branch; load average 1.7-2.9).
-  917 s, 172 originals, every invariant 0, faults `worker_crash`,
-  `gateway_restart`, `telegram_restart`, `acp_reconnect` held, canary as
-  expected.
-- New engine: `tests/core_routes/soak.py target/debug --minutes 15` (load
-  average 2.7-4.3). 1,065 s, 377 originals over eight routes, every invariant
-  0 (steady and with faults), all eight faults held and each fault's topic
-  served again: `worker_crash`, `gateway_restart`, `telegram_restart`,
-  `acp_reconnect`, `quota_refusal`, `expired_permits`, `deploy_rollback`,
-  `lost_outcome`. The two originals of `worker_crash` and `lost_outcome`
-  ended uncertain with a resolve notice, were never replayed, and were
-  resolved by the human before the topic served again (C4).
+  (binary sha256 `5b383fe2…`; load average 1.7-2.9). 917 s, 172 originals,
+  every invariant 0. Its per-route figures are committed as
+  [`tests/core_routes/old-engine-baseline-itaca-20261211.json`](../tests/core_routes/old-engine-baseline-itaca-20261211.json),
+  which the new soak reads.
+- New engine (review round 3): `tests/core_routes/soak.py target/debug
+  --minutes 15` (load average 6.1-11.4 at the start from other builds on the
+  host, 2.2-4.3 at the end). 357 originals over eight routes, 44 warm samples
+  per route, every invariant 0 (steady and with faults), all eight faults
+  observed and held, each fault's topic served again, exit 0.
 
-Rerun after the M2 round-2 merge, the Codex goal gate and the attention
-module (load 2.1-2.9): 377 originals, every invariant 0, all eight faults
-held, each fault's topic served again (report kept beside the receipt). The
-first run's figures are in brackets.
+The soak is now a gate, not a measurement: it exits non-zero when a route has
+fewer warm first-text samples than required (10; 2 in a smoke), when a
+route's warm p95 exceeds the old engine's baseline + 250 ms (ACP routes the
+old engine did not run use `acp-qwen`'s), when a requested fault applies to a
+selected route but is not observed, or when a fault's precondition (the turn
+started, the turn showed text) never held. Faults are assigned to any
+selected route that can carry them (`acp_reconnect` to an ACP route, the rest
+to any) and the report keeps `fault_routes` and `faults_not_applicable`.
+`acp_reconnect` is real: the ACP agent process is killed mid-turn (the
+connection drops); the original goes uncertain, is resolved by the human,
+never replayed, and the adapter starts a new agent on the same session, which
+serves the topic again.
 
 Added first-text p95, warm (ms):
 
-| Route | Old engine (baseline) | Gate: baseline + 250 | New engine | |
-|---|---:|---:|---:|---|
-| `claude-sdk` | 620.4 | 870.4 | 72.0 (75.4) | within |
-| `claude-console` | 1.0 | 251.0 | 57.6 (74.3) | within |
-| `codex` | 11.3 | 261.3 | 65.0 (80.6) | within |
-| `acp-qwen` | 17.9 | 267.9 | 59.7 (73.9) | within |
-| `acp-goose` (canary) | — (old: canary only; acp-qwen used) | 267.9 | 57.5 (71.1) | within |
-| `acp-antigravity` | — (acp-qwen used) | 267.9 | 69.5 (60.6) | within |
-| `acp-muse` | — (acp-qwen used) | 267.9 | 55.8 (63.0) | within |
-| `acp-minimax` | — (acp-qwen used) | 267.9 | 55.8 (62.1) | within |
+| Route | Old engine (baseline) | Gate: baseline + 250 | New engine |
+|---|---:|---:|---:|
+| `claude-sdk` | 620.4 | 870.4 | 72.0 |
+| `claude-console` | 1.0 | 251.0 | 54.6 |
+| `codex` | 11.3 | 261.3 | 73.4 |
+| `acp-qwen` | 17.9 | 267.9 | 57.0 |
+| `acp-goose` | — (acp-qwen used) | 267.9 | 65.4 |
+| `acp-antigravity` | — (acp-qwen used) | 267.9 | 46.8 |
+| `acp-muse` | — (acp-qwen used) | 267.9 | 61.8 |
+| `acp-minimax` | — (acp-qwen used) | 267.9 | 61.6 |
 
-Caveats, so the numbers are read for what they are:
-
-- The surfaces differ. The old engine paces Telegram at 1 s per private
-  chat and debounces drafts; the test entry's writer allows 20 writes per
-  second with drafts as projections (at most 5). The new numbers measure the
-  core and adapters, not the production surface module, which is M4 work.
-- The new soak takes the direct native baseline as zero (conservative; the
-  old soak measured 0.1-0.2 ms p95). The new engine runs as a debug build,
-  the old as release.
-- New-engine fixtures emit their first text as a draft (Claude SDK, Codex),
-  the console's first transcript entry, or the ACP agent's first message
-  chunk; each fixture timestamps that moment itself.
+Caveats: the new engine runs as a debug build, the old as release; the new
+soak takes the direct native baseline as zero (conservative). Fixtures
+timestamp their first text themselves (a draft for Claude SDK and Codex, the
+console's first transcript entry, the ACP agent's first chunk).
 
 ### Live checks against the real harnesses on ITACA
 
@@ -143,9 +145,9 @@ Through the test entry and the new core, isolated state, nothing wired:
 
 | Harness | Version | Result |
 |---|---|---|
-| Claude Code, `sdk` (model haiku) | 2.1.332 | a turn answered; a steer during a tool call incorporated (`steer`/`incorporated`, the answer covers it); with a goal set, the Stop hook asked the core three times, three continuations ran, and the adapter's brake completed the goal |
+| Claude Code, `sdk` (model haiku) | 2.1.332 | a turn answered; a steer during a tool call incorporated (`steer`/`incorporated`, the answer covers it); with a goal set, the Stop hook asked the core three times, three continuations ran, and the adapter's brake completed the goal (round 2; that brake was wrong and is replaced, see review round 3: it now records a brake and keeps the goal, checked by the suite on both Claude modes and Codex) |
 | Claude Code, `console` (model haiku, tmux) | 2.1.332-2.1.345 | the same three checks pass after three fixes found live: start-up confirmations (folder trust, bypass mode) are accepted unattended; the answer is taken from the Stop hook's `last_assistant_message` when the transcript lags; a thinking-only entry no longer ends a turn |
-| Codex app-server | 0.167.0 | a turn answered; a steer incorporated; with a goal set, the core's goal was mirrored natively as `paused`, the adapter asked the core at each idle, three continuations ran (all five native turns started by the adapter, none by Codex's runner), and the brake cleared the goal natively too |
+| Codex app-server | 0.167.0 | a turn answered; a steer incorporated; with a goal set, the core's goal was mirrored natively as `paused`, the adapter asked the core at each idle, three continuations ran (all five native turns started by the adapter, none by Codex's runner), and the brake cleared the goal natively too (round 2; now replaced by the recorded brake, see review round 3) |
 | Antigravity `agy acp` | 1.5.25 | opened, probed, a turn answered |
 | MiniMax Code `mcode acp` | 0.8.0 | opened, probed; the provider refused the prompt ("insufficient balance (1008)"), reported as `refused_before_work` (quota) |
 | Qwen Code (the production runtime `qwen-native-0.28.7`, model `qwen4-max`, the production profile's token-plan key read from its file with `--env-file`, a scratch HOME) | 0.28.7 | opened, probed; the provider refused the prompt: `403 Access to model denied. Please make sure you are eligible for using the model.` The same refusal came with the default configuration, so it is the account's model access, not the adapter. Reported as `refused_before_work` (unavailable) after a fix: it was uncertain, because Qwen sends empty message chunks before failing |
@@ -158,13 +160,13 @@ Through the test entry and the new core, isolated state, nothing wired:
 
 | Part | Lines | Budget |
 |---|---:|---:|
-| Core | 4,857 | 10,000 |
-| Adapter: reference | 1,055 | 1,500 |
-| Adapter kit (shared) | 1,739 | 2,000 (raised, see below) |
-| Adapter: claude (two modes) | 952 | 1,500 |
-| Adapter: codex | 506 | 1,500 |
-| Adapter: acp family (five agents) | 395 | 1,500 |
-| Production adapters together (kit included) | 3,592 | 4,500 |
+| Core | 4,935 | 10,000 |
+| Adapter: reference | 1,109 | 1,500 |
+| Adapter kit (shared) | 1,845 | 2,000 (raised, see below) |
+| Adapter: claude (two modes) | 957 | 1,500 |
+| Adapter: codex | 510 | 1,500 |
+| Adapter: acp family (five agents) | 401 | 1,500 |
+| Production adapters together (kit included) | 3,713 | 4,500 |
 | Module: attention | 141 | 3,000 |
 
 **Budget change for the kit (1,500 to 2,000), with a ceiling for the set.**
@@ -205,6 +207,71 @@ adapter arguments and runs in real workspace directories, and its quota case
 accepts a refusal the harness proves before any work after the prompt was
 written (the core records that attempt as declined) beside the reference's
 refusal at prepare.
+
+## Review round 3 (SabioAstra, M3 r1), point by point
+
+1. **The brake completed a goal that could still be progressing.** Fixed.
+   The kit (and the reference adapter) no longer emit `GoalClear`. The brake
+   stops asking to continue a goal *revision* when two continuations in a row
+   give the same answer, or after 50 continuations of one revision, and sends
+   the new contract event `continuation_braked {goal_revision, reason}`
+   (contract 1.2). The core records `Goal.braked {revision, reason, at}`,
+   keeps the goal's status, tells the conversation's home, and refuses any
+   further continuation of that revision (`ContinuationRefusal::Braked`); a
+   new revision continues again. `Complete` comes only from an explicit
+   decision (the session's `goal_clear`, or the human). Suite cases on
+   Claude SDK, Claude console and Codex (and the reference):
+   `goal_continues_while_progressing` (five distinct continuations, then the
+   session completes the goal; never braked) and
+   `goal_brakes_on_repetition_and_stays_open` (two equal answers: braked on
+   the current revision, goal still active, no further continuation).
+2. **Recovery could credit the wrong message.** Fixed. Backends return the
+   native history as positions (Claude: transcript line; Codex: user item
+   index from `thread/read`; ACP: replayed user message index) and the
+   position at which each attempt was sent (its anchor, kept in the journal).
+   A steer is credited only by an exact (normalized) match at or after its
+   anchor, and each native entry credits at most one attempt; otherwise the
+   attempt stays uncertain. New suite case
+   `lost_steer_ack_identical_text_needs_its_own_evidence` (two identical
+   steers, native evidence of one: one incorporated, one uncertain).
+3. **Audiences and empty results.** Fixed. Contract 1.2 adds the capability
+   `part_audiences`; production adapters do not declare it (their harnesses
+   carry no audience marks), so the core never puts originals of different
+   audiences in one turn and never offers a steer of another audience to a
+   running turn. An empty result gives zero parts (no `(no text)`); the
+   obligation stays open (`unanswered`). Core test
+   `j4_audiences_kept_apart_without_part_audiences`; journeys on
+   `claude-sdk`, `claude-console` and `codex` observe what each
+   destination received.
+4. **Exclusivity and persistence.** Fixed. `open` takes the session lock
+   before it replaces the bridge socket and fails the open if the lock fails;
+   journal writes return errors: a failure before `prepared` refuses the turn
+   before work, a failure before submit ends it refused before work without
+   sending, a failure on a steer declines it. `tests/core_routes/kit_checks.py`
+   (in CI): K1 a second worker waits while the owner's console hooks still
+   reach the owner, and opens after it leaves; K2 a read-only state directory
+   refuses the turn and the harness never sees the prompt.
+5. **The soak did not enforce its threshold.** Fixed; see the soak section:
+   missing samples, p95 over baseline + 250, a fault not observed, or a
+   precondition that never held fail the run; `acp_reconnect` kills the ACP
+   agent; faults go to any capable selected route and the report keeps the
+   route-fault relation; both engines measured under 1 s per chat pacing.
+
+Improvements:
+
+- **J4 cross.** The promised answer is now asserted to contain both the
+  consulted side's return and "60/40", and the harness is checked to have
+  received the correction before the return. `replay_allowed` is gone from
+  J4 cross: no original in it may be replayed.
+- **Scope per route.** J6 is M4's attention; on the new engine it runs
+  through `modules/attention` (M3 only proves the route). Codex: since round
+  2 the adapter gates Codex's native goal runner under the core (continuation
+  at idle, decided by the core; turns nobody asked for are interrupted), so
+  goal-dependent Codex conversations need not stay on the old engine for that
+  reason. Live status recorded above: Goose (qualified 1.60.2 build) and Muse
+  answered real turns; Qwen is refused by the provider (403, model access);
+  MiniMax refused for balance. The documented kit overrun is accepted by the
+  reviewer.
 
 ## Gaps and limits
 

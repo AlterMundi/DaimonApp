@@ -14,7 +14,7 @@ import time
 
 KEYS = {'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
-        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active'}
+        'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after'}
 
 
 def parse(text):
@@ -157,7 +157,9 @@ def controller(mcp_spec, d, prompt):
     return consulted, hook
 
 
-def compose(prompt, d, consulted, steered, hook, earlier, continuation=None):
+def compose(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
+    if d.get('reply_empty') and continuation is None:
+        return []
     if continuation is not None:
         text = continuation
     elif d.get('reply'):
@@ -168,6 +170,12 @@ def compose(prompt, d, consulted, steered, hook, earlier, continuation=None):
         text = f'Reply: {strip(prompt)} (I remember {earlier} earlier messages)'
     for s in steered:
         text += f' Also incorporated: "{strip(s)}".'
+    if strip(prompt).startswith('conversation:'):
+        # Answering a consultation's return, the session takes into account the
+        # corrections it received meanwhile (it remembers its own history).
+        for h in memory:
+            if 'Correction:' in h['text'] and h['text'] != prompt:
+                text += f' Taking into account: "{strip(h["text"])}".'
     if hook:
         text += f' [{hook}]'
     n = int(d.get('parts') or 1) if str(d.get('parts', '1')).isdigit() else 1

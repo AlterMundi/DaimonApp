@@ -26,8 +26,10 @@ cannot act out.
    of a native turn with a goal active, the adapter writes the turn's outcome
    first, then sends `continuation_request` with the goal revision the
    harness last worked under, and holds the hook until the core decides. The
-   brake on repetition (three continuations of one objective) stays in the
-   adapter. Claude's Stop hook is that point: a control callback in SDK mode,
+   brake stays in the adapter and never completes the goal: after two equal
+   continuation answers in a row (or 50 continuations of one revision) it
+   stops asking for that revision and reports `continuation_braked`; the
+   core records the brake on the revision and keeps the goal. Claude's Stop hook is that point: a control callback in SDK mode,
    a command hook through the bridge socket in console mode. Codex and the
    ACP agents declare no native goal. Codex declares one: the core's goal is
    mirrored into the thread's native goal held `paused`, so Codex's own

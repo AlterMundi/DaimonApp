@@ -24,6 +24,9 @@
 //! | `external=TEXT` | after the turn, someone types TEXT into the console |
 //! | `env_probe` | run a helper process with a stripped environment (F16) |
 //! | `steer_silent` | incorporate steers without acknowledging them |
+//! | `steer_drop` | lose steers: neither record nor acknowledge them |
+//! | `repeat_continuations` | goal continuations give the same answer (no progress) |
+//! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
 //! | `slow_interrupt=MS` | confirm an interrupt only after MS |
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
@@ -56,7 +59,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::profile::{Profile, SteerMode};
 
-const MAX_CONTINUATIONS: u32 = 3;
+const MAX_CONTINUATIONS: u32 = 50;
 
 #[derive(Debug, Clone, Default)]
 struct Directives {
@@ -83,6 +86,9 @@ struct Directives {
     slow_interrupt_ms: Option<u64>,
     consulted_private: Option<String>,
     private_only: Option<String>,
+    steer_drop: bool,
+    repeat_continuations: bool,
+    finish_after: Option<u32>,
 }
 
 fn parse(text: &str) -> Directives {
@@ -115,6 +121,9 @@ fn parse(text: &str) -> Directives {
                 "external" => d.external = Some(value),
                 "env_probe" => d.env_probe = true,
                 "steer_silent" => d.steer_silent = true,
+                "steer_drop" => d.steer_drop = true,
+                "repeat_continuations" => d.repeat_continuations = true,
+                "finish_after" => d.finish_after = value.parse().ok(),
                 "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
                 "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
                 "consulted_private" => d.consulted_private = Some(value),
@@ -173,6 +182,16 @@ struct NativeRecord {
     turns: Vec<NativeTurn>,
     once: Vec<String>,
     continuations: u32,
+    #[serde(default)]
+    repeat: bool,
+    #[serde(default)]
+    finish_after: Option<u32>,
+    #[serde(default)]
+    last_answer: String,
+    #[serde(default)]
+    repeats: u32,
+    #[serde(default)]
+    braked: Option<u64>,
 }
 
 struct Current {
@@ -516,6 +535,12 @@ impl Fixture {
             .collect::<Vec<_>>()
             .join("\n");
         let directives = parse(&text);
+        if directives.repeat_continuations {
+            self.record.repeat = true;
+        }
+        if directives.finish_after.is_some() {
+            self.record.finish_after = directives.finish_after;
+        }
         let first = inputs
             .first()
             .map(|i| i.original.0.clone())
@@ -750,6 +775,9 @@ impl Fixture {
             decline(input.attempt);
             return;
         };
+        if c.directives.steer_drop {
+            return; // the harness loses it: no record, no acknowledgement
+        }
         let silent = c.directives.steer_silent;
         c.steered.push(input.clone());
         self.record.history.push(Received {
@@ -821,7 +849,9 @@ impl Fixture {
             .iter()
             .filter(|r| r.turn != c.turn)
             .count();
-        let mut text = if c.continuation {
+        let mut text = if c.continuation && self.record.repeat {
+            format!("Continuing goal: {}", self.goal.objective)
+        } else if c.continuation {
             format!(
                 "Continuing goal: {} (step {})",
                 self.goal.objective,
@@ -896,6 +926,27 @@ impl Fixture {
         self.current = None;
         if continuation {
             self.record.continuations += 1;
+            let answer: String = parts.iter().map(|p| p.text.as_str()).collect();
+            if answer == self.record.last_answer {
+                self.record.repeats += 1;
+            } else {
+                self.record.repeats = 0;
+                self.record.last_answer = answer;
+            }
+            if self
+                .record
+                .finish_after
+                .is_some_and(|n| self.record.continuations >= n)
+                && self.profile.caps.controller_tools
+            {
+                // The session decides its goal is done (an explicit decision).
+                let call = RequestId::new(self.next("done"));
+                Self::emit(&AdapterEvent::ControllerCall {
+                    call,
+                    turn: Some(turn.clone()),
+                    op: ControllerOp::GoalClear,
+                });
+            }
         }
         let result = TurnResult::Completed { parts };
         self.record_outcome(turn, &result);
@@ -924,19 +975,26 @@ impl Fixture {
         if native.pause && self.goal.status == Some(GoalStatus::Paused) {
             return;
         }
-        if self.record.continuations >= MAX_CONTINUATIONS {
-            // The brake on repetition stays in the adapter (B4).
-            if self.profile.caps.controller_tools {
-                let call = RequestId::new(self.next("brake"));
-                Self::emit(&AdapterEvent::ControllerCall {
-                    call,
-                    turn: None,
-                    op: ControllerOp::GoalClear,
-                });
-            }
+        let revision = self.goal.revision;
+        if self.record.braked == Some(revision) {
             return;
         }
-        let revision = self.goal.revision;
+        if self.record.repeats >= 1 || self.record.continuations >= MAX_CONTINUATIONS {
+            // The brake stays in the adapter (B4, M3-1): it stops asking for
+            // this revision and says why; the goal is not completed.
+            self.record.braked = Some(revision);
+            self.persist();
+            let reason = if self.record.repeats >= 1 {
+                "two continuations in a row gave the same answer".to_string()
+            } else {
+                format!("{MAX_CONTINUATIONS} continuations of one goal revision")
+            };
+            Self::emit(&AdapterEvent::ContinuationBraked {
+                goal_revision: revision,
+                reason,
+            });
+            return;
+        }
         self.timers.push((
             Instant::now() + Duration::from_millis(delay.unwrap_or(20)),
             Timer::Hook(revision),

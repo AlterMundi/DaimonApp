@@ -205,7 +205,7 @@ class Entry:
     """The test entry running the new core with the reference adapter."""
 
     def __init__(self, binary, adapter, profile='journey', telegram=True, matrix=False, core=None, conversations=None,
-                 adapter_args=None, adapters=None, placeholders=None, attention=None):
+                 adapter_args=None, adapters=None, placeholders=None, attention=None, pacing_ms=0):
         self.binary = binary
         self.adapter = adapter
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-journey-'))
@@ -217,6 +217,7 @@ class Entry:
             'adapters': adapters or {},
             'placeholders': placeholders or [],
             'attention': attention,
+            'telegram_pacing_ms': pacing_ms,
             'telegram': self.bot.api if self.bot else None,
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,

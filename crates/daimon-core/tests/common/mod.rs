@@ -33,6 +33,7 @@ pub struct Sim {
 
 pub fn caps() -> Capabilities {
     Capabilities {
+        part_audiences: true,
         resume: true,
         steer: true,
         interrupt: Some(InterruptSupport::Native),
