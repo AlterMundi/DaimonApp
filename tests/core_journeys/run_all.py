@@ -13,8 +13,11 @@ HERE = pathlib.Path(__file__).parent
 JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j16_first_delivery.py']
 
 
+BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]
+
+
 def one(name):
-    r = subprocess.run([sys.executable, '-B', str(HERE / name), *sys.argv[1:3]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=HERE)
+    r = subprocess.run([sys.executable, '-B', str(HERE / name), *BINARIES], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=HERE)
     return name, r
 
 

@@ -3,8 +3,10 @@
 # every existing build, test and release command keeps building only the
 # old engine; the new crates are built with `-p` (see the core CI job).
 [workspace]
-members = [".", "crates/daimon-core", "crates/daimon-test-entry", "adapters/reference", "tests/adapter_conformance"]
+members = ["crates/daimon-core", "crates/daimon-test-entry", "adapters/reference", "tests/adapter_conformance"]
 default-members = ["."]
+# Other repositories CI checks out inside this tree build on their own.
+exclude = [".alerts-core", ".holodeck", ".home-core", ".matrix-sdk", ".matrix-sdk-legacy", ".matrix-sdk-membership"]
 resolver = "2"
 
 # Engineering standard §7.4: clippy pedantic for the core and adapter crates.

@@ -22,6 +22,12 @@ tested and reviewed without changing what production builds and runs (§0).
 
 ## Consequences
 
+A Cargo project checked out *inside* a DaimonApp tree now finds the workspace
+root above it. The repositories CI checks out there (`.alerts-core`,
+`.home-core`, `.holodeck`, `.matrix-sdk*`) are listed in `workspace.exclude`;
+any other nested Cargo project needs the same entry (or its own empty
+`[workspace]`).
+
 One lock file serves both engines. A dependency upgrade wanted by the new
 crates changes the old engine's build too, so such upgrades land in their own
 pull requests (see deny.toml's ignored advisories).
