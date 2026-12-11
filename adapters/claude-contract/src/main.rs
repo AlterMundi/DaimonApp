@@ -1,0 +1,263 @@
+//! # Claude adapter of the Daimon core contract (core-spec A.3, M3)
+//!
+//! One adapter, two modes, chosen by profile:
+//!
+//! - `sdk`: Claude Code in stream-JSON mode. Steers are written into the
+//!   running turn and acknowledged by their replay; interrupt is the
+//!   control request; the Stop hook is a control callback.
+//! - `console`: the interactive console in its own tmux server. Input is
+//!   pasted, the transcript is followed, and command hooks reach the
+//!   adapter through the bridge socket. Someone typing into the console is
+//!   reported as an attributed original (`external_writer`).
+//!
+//! In both modes the Stop hook asks the core before every native
+//! continuation of a goal (J5/J7): the turn's outcome is written first, then
+//! the adapter sends `continuation_request` and holds the hook until the
+//! core decides.
+
+#![forbid(unsafe_code)]
+
+mod console;
+mod sdk;
+mod transcript;
+
+use std::fmt::Write as _;
+
+use daimon_adapter_kit::{Backend, Kit, OpenReq};
+use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+
+/// Capabilities per profile.
+pub fn capabilities(profile: &str) -> Option<Capabilities> {
+    let sdk = Capabilities {
+        resume: true,
+        steer: true,
+        interrupt: Some(InterruptSupport::Native),
+        native_goal: Some(NativeGoal {
+            set: true,
+            clear: true,
+            pause: false,
+        }),
+        acceptance_receipt: true,
+        work_receipt: true,
+        controller_tools: true,
+        ..Capabilities::default()
+    };
+    match profile {
+        "sdk" => Some(sdk),
+        "console" => Some(Capabilities {
+            external_writer: true,
+            ..sdk
+        }),
+        _ => None,
+    }
+}
+
+/// A new native session id (a random UUID, as Claude Code expects).
+pub fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, &mut b);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = b.iter().fold(String::new(), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    });
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// Writes the MCP configuration with the controller helper.
+pub fn mcp_config(kit: &Kit, req: &OpenReq, native: &str) -> Result<String, String> {
+    let path = kit.args.state_dir.join(format!(
+        "mcp-{}.json",
+        daimon_adapter_kit::journal::safe(native)
+    ));
+    let body = serde_json::json!({ "mcpServers": { "daimon": {
+        "type": "stdio", "command": req.mcp[0], "args": &req.mcp[1..], "env": {} } } });
+    std::fs::write(&path, body.to_string()).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// The arguments shared by both modes.
+pub fn common_args(
+    kit: &Kit,
+    req: &OpenReq,
+    native: &str,
+    resume: bool,
+) -> Result<Vec<String>, String> {
+    let mut a = vec![
+        if resume { "--resume" } else { "--session-id" }.to_string(),
+        native.to_string(),
+        "--strict-mcp-config".into(),
+        "--mcp-config".into(),
+        mcp_config(kit, req, native)?,
+        "--permission-mode".into(),
+        kit.args
+            .option("permission-mode")
+            .unwrap_or("bypassPermissions")
+            .into(),
+    ];
+    if !req.identity.is_empty() {
+        a.push("--append-system-prompt".into());
+        a.push(req.identity.clone());
+    }
+    if let Some(m) = kit.args.option("model") {
+        a.push("--model".into());
+        a.push(m.into());
+    }
+    Ok(a)
+}
+
+enum Mode {
+    Sdk(sdk::Sdk),
+    Console(console::Console),
+}
+
+struct Claude(Option<Mode>);
+
+impl Claude {
+    fn mode(&mut self, kit: &Kit) -> &mut Mode {
+        self.0.get_or_insert_with(|| {
+            if kit.args.profile == "console" {
+                Mode::Console(console::Console::default())
+            } else {
+                Mode::Sdk(sdk::Sdk::default())
+            }
+        })
+    }
+}
+
+macro_rules! each {
+    ($self:ident, $kit:ident, $m:ident => $e:expr) => {
+        match $self.mode($kit) {
+            Mode::Sdk($m) => $e,
+            Mode::Console($m) => $e,
+        }
+    };
+}
+
+impl Backend for Claude {
+    fn harness(&self) -> &'static str {
+        "claude"
+    }
+    fn capabilities(&self, profile: &str) -> Option<Capabilities> {
+        capabilities(profile)
+    }
+    fn new_native_id(&mut self) -> Option<String> {
+        Some(new_session_id())
+    }
+    fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
+        each!(self, kit, m => m.open(kit, req))
+    }
+    fn busy(&mut self, kit: &mut Kit) -> bool {
+        match self.mode(kit) {
+            Mode::Console(m) => m.busy(kit),
+            Mode::Sdk(_) => false,
+        }
+    }
+    fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
+        each!(self, kit, m => m.revive(kit))
+    }
+    fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
+        each!(self, kit, m => m.submit(kit, text))
+    }
+    fn steer(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
+        each!(self, kit, m => m.submit(kit, text))
+    }
+    fn interrupt(&mut self, kit: &mut Kit) {
+        each!(self, kit, m => m.interrupt(kit));
+    }
+    fn translate(
+        &mut self,
+        kit: &mut Kit,
+        generation: u64,
+        value: serde_json::Value,
+    ) -> Vec<daimon_adapter_kit::Native> {
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.translate(kit, generation, &value),
+            Mode::Console(_) => Vec::new(),
+        }
+    }
+    fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.exited(generation),
+            Mode::Console(_) => Vec::new(),
+        }
+    }
+    fn hook(
+        &mut self,
+        kit: &mut Kit,
+        event: &str,
+        input: &serde_json::Value,
+        reply: std::sync::mpsc::Sender<serde_json::Value>,
+    ) -> Vec<daimon_adapter_kit::Native> {
+        match self.mode(kit) {
+            Mode::Console(m) => m.hook(event, input, reply),
+            Mode::Sdk(_) => {
+                let _ = reply.send(serde_json::json!({}));
+                Vec::new()
+            }
+        }
+    }
+    fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
+        each!(self, kit, m => m.answer_stop(token, prompt));
+    }
+    fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+        each!(self, kit, m => m.relocate(kit, workspace))
+    }
+    fn history(
+        &mut self,
+        _kit: &mut Kit,
+        journal: &daimon_adapter_kit::Journal,
+    ) -> Vec<(u64, String)> {
+        transcript::history(journal)
+    }
+    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
+        transcript::lines(self.transcript().as_deref())
+    }
+    fn client_gone(&mut self, kit: &mut Kit) -> bool {
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.client_gone(),
+            // The console outlives the worker and reports to the next one.
+            Mode::Console(_) => false,
+        }
+    }
+    fn shutdown(&mut self, kit: &mut Kit) {
+        if let Mode::Sdk(m) = self.mode(kit) {
+            m.shutdown();
+        }
+    }
+    fn kill(&mut self, kit: &mut Kit) {
+        each!(self, kit, m => m.kill(kit));
+    }
+    fn transcript(&self) -> Option<String> {
+        match &self.0 {
+            Some(Mode::Sdk(m)) => m.transcript.clone(),
+            Some(Mode::Console(m)) => m.transcript.clone(),
+            None => None,
+        }
+    }
+    fn tick(&mut self, kit: &mut Kit) -> Vec<daimon_adapter_kit::Native> {
+        match self.mode(kit) {
+            Mode::Console(m) => m.tick(kit),
+            Mode::Sdk(_) => Vec::new(),
+        }
+    }
+    fn reset(&mut self, kit: &mut Kit) {
+        if let Mode::Console(m) = self.mode(kit) {
+            m.reset(kit);
+        }
+    }
+}
+
+fn main() {
+    std::process::exit(daimon_adapter_kit::main_with(Claude(None)));
+}

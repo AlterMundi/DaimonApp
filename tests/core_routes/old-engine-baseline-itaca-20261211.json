@@ -1,0 +1,41 @@
+{
+ "source": "scripts/parity_soak.py target/release/telecodex --hours 0.25 on ITACA, 2026-12-11 (load average 1.7-2.9); binary sha256 5b383fe28e14615fb6c410718cc6688cc67f32ccec32044c6dafb820c63fb751",
+ "delivery": "one private chat, Telegram writes paced at 1 s per chat, drafts debounced by the same interval",
+ "routes": {
+  "acp-qwen": {
+   "added_first_text_p95_ms": {
+    "cold": 27.4,
+    "warm": 17.9
+   },
+   "warm_samples": 39
+  },
+  "claude-console": {
+   "added_first_text_p95_ms": {
+    "cold": 1.1,
+    "warm": 1
+   },
+   "warm_samples": 39
+  },
+  "claude-sdk": {
+   "added_first_text_p95_ms": {
+    "cold": 0.8,
+    "warm": 620.4
+   },
+   "warm_samples": 40
+  },
+  "codex": {
+   "added_first_text_p95_ms": {
+    "cold": 723.9,
+    "warm": 11.3
+   },
+   "warm_samples": 39
+  }
+ },
+ "budget_ms": 250,
+ "fallback": {
+  "acp-goose": "acp-qwen",
+  "acp-antigravity": "acp-qwen",
+  "acp-muse": "acp-qwen",
+  "acp-minimax": "acp-qwen"
+ }
+}

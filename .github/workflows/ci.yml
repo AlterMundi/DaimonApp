@@ -831,12 +831,14 @@ jobs:
               print(f'{name}: {result}')
           sys.exit(0 if all(result == 'success' for result in results.values()) else 1)
           PY
-  # The new core (docs/core-spec.md M2): core, reference adapter, conformance
-  # suite, test entry and parity journeys. Unconditional (rule 6 of §2.1):
-  # it runs on every pull request, whatever the path filter selects.
+  # The new core (docs/core-spec.md M2, M3): core, reference adapter,
+  # production adapters with their native fixture harnesses, conformance
+  # suite, test entry, parity journeys and the M3 parity soak smoke.
+  # Unconditional (rule 6 of §2.1): it runs on every pull request, whatever
+  # the path filter selects.
   core:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       CARGO_INCREMENTAL: "0"
       # Journeys share a four-CPU runner; waits return as soon as their
@@ -856,23 +858,37 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-${{ hashFiles('crates/**/*.rs', 'adapters/reference/**/*.rs', 'adapters/kit/**/*.rs', 'adapters/*-contract/**/*.rs', 'modules/**/*.rs', 'tests/adapter_conformance/**/*.rs') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --check
+        run: cargo fmt -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
-      - name: Build the reference adapter, the test entry and the suite
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance
+      - name: Build the adapters, the test entry and the suite
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: cargo test --locked -p daimon-core
       - name: Conformance suite, reference adapter under every profile (A.4)
         run: cargo test --locked -p daimon-conformance
-      - name: Parity journeys J1-J5, J7, J16 through the test entry (M2 gate)
+      - name: Parity journeys J1-J7, J16 through the test entry (M2 gate; J6 with the attention module, M3)
         run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: tmux for the Claude console route's fixture
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
+        run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
+      - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: Kit exclusivity and journal failure checks (M3 review M3-4)
+        run: python3 -B tests/core_routes/kit_checks.py target/debug
+      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
+        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
+        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
+      - name: M3 parity soak on every route, smoke (M3 gate)
+        run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Size budgets (A.5, informative)
         run: python3 -B scripts/size_budget.py | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Save core Rust build cache
@@ -898,7 +914,7 @@ jobs:
       # not blocking (§7.2): reviewers act on them.
       - name: Duplication report (informative)
         continue-on-error: true
-        run: npx --yes jscpd@4.0.5 --min-tokens 50 --reporters console --silent crates adapters/reference tests/adapter_conformance tests/core_journeys | tee -a "$GITHUB_STEP_SUMMARY"
+        run: npx --yes jscpd@4.0.5 --min-tokens 50 --reporters console --silent crates adapters/reference adapters/kit adapters/claude-contract adapters/codex-contract adapters/acp-contract tests/adapter_conformance tests/core_journeys tests/core_routes tests/native_fixtures modules | tee -a "$GITHUB_STEP_SUMMARY"
   audio:
     needs: scope
     if: needs.scope.outputs.audio == 'true'

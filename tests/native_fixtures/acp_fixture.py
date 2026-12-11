@@ -1,0 +1,171 @@
+"""Fake ACP v1 agent (JSON-RPC lines on standard input and output) for the
+conformance suite: initialize, session/new, session/load (with its history
+replay), session/prompt with session/update notifications, session/cancel
+and the MiniMax Code steer extension (mcode/session/steer). Sessions
+persist in the state directory. No model and no network."""
+import json
+import os
+import pathlib
+import queue
+import sys
+import threading
+import time
+import uuid
+
+from directives import Native, compose, controller, parse, soak_mark
+
+
+class Agent:
+    def __init__(self, state, argv):
+        self.state = pathlib.Path(state)
+        self.dir = self.state / 'acp-sessions'
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.events = queue.Queue()
+        self.deferred = []
+        self.session = None
+        self.mcp = None
+
+        def reader():
+            for line in sys.stdin:
+                try:
+                    self.events.put(json.loads(line))
+                except ValueError:
+                    pass
+            self.events.put('EOF')
+        threading.Thread(target=reader, daemon=True).start()
+
+    def emit(self, obj):
+        obj['jsonrpc'] = '2.0'
+        sys.stdout.write(json.dumps(obj) + '\n')
+        sys.stdout.flush()
+
+    def ok(self, msg, result):
+        self.emit({'id': msg['id'], 'result': result})
+
+    def fail(self, msg, message, code=-32000):
+        self.emit({'id': msg['id'], 'error': {'code': code, 'message': message}})
+
+    def update(self, **u):
+        self.emit({'method': 'session/update', 'params': {'sessionId': self.session['id'], 'update': u}})
+
+    def get(self, timeout):
+        if self.deferred:
+            return self.deferred.pop(0)
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def save(self):
+        tmp = self.dir / f"{self.session['id']}.json.tmp"
+        tmp.write_text(json.dumps(self.session))
+        tmp.replace(self.dir / f"{self.session['id']}.json")
+
+    def servers(self, p):
+        for s in p.get('mcpServers') or []:
+            if s.get('name') == 'daimon':
+                self.mcp = (s['command'], s.get('args', []))
+
+    def run(self):
+        while True:
+            msg = self.get(1.0)
+            if msg is None:
+                continue
+            if msg == 'EOF':
+                return
+            if 'id' not in msg:
+                continue
+            m, p = msg.get('method'), msg.get('params') or {}
+            if m == 'initialize':
+                self.ok(msg, {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True},
+                              'agentInfo': {'name': 'acp-fixture', 'version': '1'}})
+            elif m == 'session/new':
+                self.servers(p)
+                self.session = {'id': 'sess-' + uuid.uuid4().hex[:12], 'cwd': p.get('cwd'), 'history': []}
+                self.native = Native(self.state, self.session['id'], p.get('cwd'))
+                self.save()
+                self.ok(msg, {'sessionId': self.session['id']})
+            elif m == 'session/load':
+                cwd = p.get('cwd') or ''
+                if cwd.endswith('#silent'):
+                    continue
+                if cwd.endswith('#fail'):
+                    self.fail(msg, 'cannot load the session in that directory')
+                    continue
+                path = self.dir / f"{p['sessionId']}.json"
+                if not path.exists():
+                    self.fail(msg, 'session not found')
+                    continue
+                self.servers(p)
+                self.session = json.loads(path.read_text())
+                self.session['cwd'] = cwd
+                self.native = Native(self.state, self.session['id'], cwd)
+                for role, text in self.session['history']:
+                    self.update(sessionUpdate='user_message_chunk' if role == 'user' else 'agent_message_chunk',
+                                content={'type': 'text', 'text': text})
+                self.save()
+                self.ok(msg, {})
+            elif m == 'session/prompt':
+                text = ''.join(b.get('text', '') for b in p.get('prompt', []))
+                self.prompt(msg, text)
+            elif m == 'mcode/session/steer':
+                self.fail(msg, 'Invalid params: Steering requires an admitted, active ACP prompt Turn for this Session.', -32602)
+            else:
+                self.fail(msg, f'unknown method {m}', -32601)
+
+    def prompt(self, msg, text):
+        d = parse(text)
+        earlier = len(self.native.record['history'])
+        self.native.received('submit', text)
+        if d.get('quota_once') and self.native.once('quota', text):
+            return self.fail(msg, 'Quota exceeded: your token plan limit was reached (429)')
+        if d.get('busy_once') and self.native.once('busy', text):
+            return self.fail(msg, 'Server overloaded, try again later (529)')
+        self.session['history'].append(['user', text])
+        self.save()
+        soak_mark(self.state, d, 'committed')
+        if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
+            self.update(sessionUpdate='agent_message_chunk', content={'type': 'text', 'text': 'Draft of an answer whose outcome will be lost'})
+            while True:
+                if self.get(0.5) == 'EOF':
+                    sys.exit(0)
+        if d.get('quota_after_work') and self.native.once('quota_after_work', text):
+            self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
+            return self.fail(msg, 'Quota exceeded: your token plan limit was reached (429)')
+        consulted, hook = controller(self.mcp, d, text)
+        steered = []
+        hold = bool(d.get('hold'))
+        delay = float(d.get('slow') or 40) / 1000.0
+        start = time.monotonic()
+        self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
+        final = False
+        while hold or time.monotonic() - start < delay:
+            ev = self.get(0.02)
+            if ev is None:
+                continue
+            if ev == 'EOF':
+                final = True
+                break
+            if ev.get('method') == 'session/cancel':
+                return self.ok(msg, {'stopReason': 'cancelled'})
+            if ev.get('method') == 'mcode/session/steer' and d.get('steer_drop'):
+                continue  # lost: no record, no answer
+            if ev.get('method') == 'mcode/session/steer':
+                s = ev['params']['text']
+                steered.append(s)
+                self.native.received('steer', s)
+                self.session['history'].append(['user', s])
+                self.save()
+                if not d.get('steer_silent'):
+                    self.ok(ev, {'accepted': True})
+                continue
+            self.deferred.append(ev)
+        soak_mark(self.state, d, 'first_text')
+        soak_mark(self.state, d, 'terminal')
+        for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history'])):
+            self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
+            self.session['history'].append(['agent', part])
+        self.save()
+        self.ok(msg, {'stopReason': 'end_turn'})
+        if final:
+            sys.exit(0)

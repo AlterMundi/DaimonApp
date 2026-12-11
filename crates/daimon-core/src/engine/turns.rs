@@ -162,14 +162,20 @@ impl Core {
             } => self.on_continuation_request(sid, request, goal_revision),
             AdapterEvent::GoalSynced { .. } => {}
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
-            AdapterEvent::RelocateFailed { .. } => {
+            AdapterEvent::RelocateFailed { workspace, .. } => {
                 // Not settled: the conversation keeps its workspace (F9).
-                if let Some(mut s) = self.state.sessions.get(sid).cloned() {
+                if let Some(mut s) = self.state.sessions.get(sid).cloned()
+                    && workspace.is_none_or(|w| s.relocating_to.as_ref() == Some(&w))
+                {
                     s.relocating_to = None;
                     self.put_session(s);
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::ContinuationBraked {
+                goal_revision,
+                reason,
+            } => self.on_continuation_braked(sid, goal_revision, &reason),
             AdapterEvent::ExternalOriginal { label, text } => {
                 self.external_original(sid, label, text);
             }

@@ -1,4 +1,4 @@
-# R4: adapter conformance (core rewrite, M2)
+# R4: adapter conformance (core rewrite, M2, M3)
 
 This is the only supported way to admit an adapter to the new core
 ([core-spec](../core-spec.md) §5.1 R4, A.4). An adapter serves no conversation
@@ -6,7 +6,7 @@ through the core before it passes the suite for the profile it declares, and
 it runs the suite again whenever its harness version changes (F16).
 
 The core, the adapters and the suite live beside the old engine and are not
-wired into production (M2).
+wired into production (M2, M3).
 
 ## What the suite checks
 
@@ -37,11 +37,13 @@ declares them; the others are reported as skipped:
 | `declined_steer_stays_queued` | `steer` | B2 |
 | `steer_offered_for_every_input_kind` | `steer` | F13 |
 | `lost_steer_ack_across_restart` | `steer`, `resume` | B2, J3 |
+| `lost_steer_ack_identical_text_needs_its_own_evidence` | `steer`, `resume` | M3-2: two steers with the same text, native evidence of one: only one is credited, the other stays uncertain |
 | `interrupt_affects_one_turn` | `interrupt` (native or proven equivalent) | C8, F4 |
 | `relocate_settles_only_when_confirmed` | — | F8, F9 |
 | `controller_outside_turn` | `controller_tools` | F6; arbiter scope |
 | `stale_capability_after_select_harness` | `controller_tools` | A.3 Controller |
-| `goal_continues_when_allowed_then_brakes` | native goal | B4 (the brake stays in the adapter) |
+| `goal_continues_while_progressing` | native goal | M3-1: distinct answers continue (5 continuations); only the session's explicit decision completes the goal |
+| `goal_brakes_on_repetition_and_stays_open` | native goal | M3-1: two equal continuation answers brake the revision; the goal stays active with the brake and its reason recorded |
 | `hold_suppresses_continuation` | native goal | A.3 Hold |
 | `stale_or_paused_goal_never_continues` | native goal | B4 |
 | `pending_human_original_goes_first` | native goal | B4 |
@@ -84,12 +86,55 @@ declares them; the others are reported as skipped:
 The reference adapter passes under all nine profiles in CI (job `core`):
 `cargo test --locked -p daimon-conformance`.
 
+## Production adapters (M3)
+
+Each production adapter runs the suite with its native fixture harness
+(`tests/native_fixtures`), configured as adapter arguments
+(`--adapter-arg`). The routes are listed in
+[`tests/core_routes/routes.py`](../../tests/core_routes/routes.py):
+
+| Route | Adapter | Profile | Fixture face |
+|---|---|---|---|
+| `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
+| `claude-console` | `daimon-claude-adapter` | `console` | `claude-console` (needs tmux) |
+| `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
+| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp` |
+
+```
+python3 -B tests/core_routes/conformance.py target/debug --json conformance-routes.json
+```
+
+runs every route (or the routes named after the target directory). For a
+real harness, the adapter's arguments name the harness and its whole
+environment, for example
+`--native /path/to/claude --env HOME=... --env PATH=... --option model=haiku`
+(the adapter passes nothing else to it, F16); `--option trace=1` keeps the
+harness's frames in `native-trace.jsonl` for diagnosis.
+
 ## Known limits
 
 - The suite drives behaviour through the fixture directive vocabulary. A
   production adapter's fixture harness must implement it; the cases cannot
-  exercise a real model.
+  exercise a real model. Live checks of the real harnesses are recorded in
+  the M3 gate record (docs/core-m3-gate.md).
+- Audience-limited parts (`private=HUMAN`) are acted out only by the
+  reference: a real harness has no audience marker, so the native fixtures
+  never produce one and the case checks only that nothing private leaks.
 - `pending_human_original_goes_first` checks the order of turns; the refusal
   itself is proven deterministically by the core test
   `continuation_check_and_durable_pause`, because a fixture harness does not
   fire its stop hook while a turn runs.
+
+## Kit checks outside the suite
+
+`tests/core_routes/kit_checks.py TARGET` drives the production adapters directly:
+K1 (a second worker waits on the session lock before it takes the bridge socket,
+so the owner keeps its hooks), K2 (a journal that cannot be written before the
+prompt or a granted continuation is sent refuses the turn before work, zero
+exposures) and K3 (a Codex goal change not yet confirmed by Codex, answered late
+or refused once, is not reported as synced and grants no continuation).
+
+`tests/core_routes/soak.py TARGET --negative-control` disarms every fault and
+passes only when the evaluator reports none of them as contained;
+`tests/core_routes/soak_evaluator_test.py` checks the evaluator offline (a notice
+about another original is not evidence).

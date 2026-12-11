@@ -19,7 +19,10 @@ const PROFILES: [&str; 9] = [
 fn reference_adapter_passes_every_profile() {
     let program = sibling_executable("daimon-reference-adapter")
         .expect("build daimon-adapter-reference before this test");
-    let spec = AdapterSpec { program };
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
     let mut failures = Vec::new();
     for profile in PROFILES {
         let results =

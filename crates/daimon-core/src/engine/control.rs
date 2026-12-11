@@ -277,6 +277,7 @@ impl Core {
             native_goal_ref: previous.and_then(|g| g.native_goal_ref),
             updated_by: by,
             updated_at: self.now,
+            braked: None,
         };
         let view = goal_view(Some(&goal));
         self.put_goal(goal.clone());
@@ -416,6 +417,13 @@ impl Core {
         if goal.revision != goal_revision {
             return Err(ContinuationRefusal::StaleRevision);
         }
+        if goal
+            .braked
+            .as_ref()
+            .is_some_and(|b| b.revision == goal_revision)
+        {
+            return Err(ContinuationRefusal::Braked);
+        }
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
@@ -431,6 +439,42 @@ impl Core {
             return Err(ContinuationRefusal::Busy);
         }
         Ok(())
+    }
+
+    /// The adapter braked a goal revision: recorded on the goal (which keeps
+    /// its status) and shown at the conversation's home.
+    pub(crate) fn on_continuation_braked(
+        &mut self,
+        sid: &SessionId,
+        goal_revision: u64,
+        reason: &str,
+    ) {
+        let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
+            return;
+        };
+        let Some(mut g) = self.state.goals.get(&conv).cloned() else {
+            return;
+        };
+        if g.revision != goal_revision {
+            return; // a newer revision is not braked by an older verdict
+        }
+        g.braked = Some(crate::model::Brake {
+            revision: goal_revision,
+            reason: reason.to_string(),
+            at: self.now,
+        });
+        self.put_goal(g);
+        self.emit(EventKind::ContinuationDecided {
+            conversation: conv.clone(),
+            decision: format!("braked: {reason}"),
+        });
+        if let Some(address) = self.home_address(&conv) {
+            self.notice(
+                address,
+                Vec::new(),
+                format!("The goal stopped continuing: {reason}. It is not marked complete; change it or resume it to go on."),
+            );
+        }
     }
 
     pub(crate) fn on_continuation_request(
@@ -867,6 +911,39 @@ impl Core {
                 BindingState::Refused { at: core.now }
             };
             core.put_binding(binding_key(embodiment), state);
+            if verified {
+                // A renewed binding lifts the refusal (J2 expired_permits):
+                // the sessions served as this embodiment serve again.
+                let refused: Vec<SessionId> = core
+                    .state
+                    .conversations
+                    .values()
+                    .filter(|c| &c.embodiment == embodiment)
+                    .filter_map(|c| c.session.clone())
+                    .filter(|sid| {
+                        core.state.sessions.get(sid).is_some_and(|s| {
+                            s.state
+                                == SessionState::Fenced {
+                                    reason: crate::model::FenceReason::IdentityRefused,
+                                }
+                        })
+                    })
+                    .collect();
+                for sid in refused {
+                    if let Some(mut s) = core.state.sessions.get(&sid).cloned() {
+                        s.state = if core.link(&sid).opened {
+                            SessionState::Open
+                        } else {
+                            SessionState::Opening
+                        };
+                        core.put_session(s);
+                        core.emit(EventKind::SessionState {
+                            session: sid.clone(),
+                            state: "binding renewed".into(),
+                        });
+                    }
+                }
+            }
             if !verified {
                 let sessions: Vec<SessionId> = core
                     .state

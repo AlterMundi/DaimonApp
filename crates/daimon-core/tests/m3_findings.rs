@@ -1,0 +1,282 @@
+//! Core regressions found by the production adapters (M3). The reference
+//! adapter's timing never produced them; the native fixtures did.
+
+mod common;
+
+use common::{Sim, c};
+use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck};
+use daimon_core::ids::RequestId;
+use daimon_core::model::{ConsultScope, Visibility};
+
+/// F14: a consultation that returns before the turn that opened it ends.
+/// That turn's text ("consulting...") is not the answer; the human original
+/// is answered once, by the turn that covers the return.
+#[test]
+fn f14_consultation_returning_before_its_turn_ends() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let arb = s.conversation_as("arbiter", "alpha", true);
+    let t = s.t();
+    s.core
+        .set_reachable(t, &c("c1"), vec![c("arbiter")])
+        .unwrap();
+    let ask = s.say("c1", "is this fair?");
+    let (t0, _) = s.start(&sid);
+    s.event(
+        &sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("call-1"),
+            turn: Some(t0.clone()),
+            op: ControllerOp::Consult {
+                to: c("arbiter"),
+                question: "is this fair?".into(),
+                scope: ConsultScope::Arbiter,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    // The arbiter answers while the asking turn still runs.
+    let (ta, _) = s.start(&arb);
+    s.complete(&arb, &ta, "fair");
+    // The return may be offered to the running turn: decline it.
+    while let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        s.event(
+            &sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack: SteerAck::Declined,
+            },
+        );
+    }
+    s.complete(&sid, &t0, "consulting; I will answer when it returns");
+    assert_eq!(
+        s.original(&ask).answers,
+        0,
+        "the consulting text answered the human"
+    );
+    let (t1, inputs) = s.start(&sid);
+    assert!(!inputs.is_empty());
+    s.complete(&sid, &t1, "it is fair");
+    assert_eq!(s.original(&ask).answers, 1);
+}
+
+/// F8: the failure of an older relocation never cancels a newer one
+/// (contract 1.1 names the refused workspace).
+#[test]
+fn f8_older_relocation_failure_keeps_the_newer() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.relocate(t, &c("c1"), "/w/a".into()).unwrap();
+    let t = s.t();
+    s.core.relocate(t, &c("c1"), "/w/b".into()).unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::RelocateFailed {
+            reason: "refused".into(),
+            workspace: Some("/w/a".into()),
+        },
+    );
+    assert_eq!(
+        s.obs().conversations[0].relocating_to.as_deref(),
+        Some("/w/b")
+    );
+    s.event(
+        &sid,
+        AdapterEvent::Relocated {
+            workspace: "/w/b".into(),
+        },
+    );
+    assert_eq!(s.obs().conversations[0].workspace, "/w/b");
+}
+
+/// J2 `expired_permits` / F11: a refused identity binding fences the
+/// sessions served as that embodiment; a renewed binding lifts the fence
+/// and the original kept meanwhile is served.
+#[test]
+fn f11_renewed_binding_serves_again() {
+    let mut config = common::config();
+    config.require_binding = true;
+    let mut s = Sim::with(
+        config,
+        daimon_core::Store::memory().unwrap(),
+        common::caps(),
+    );
+    let e = daimon_core::model::Embodiment {
+        being: "b".into(),
+        embodiment: "e".into(),
+    };
+    let t = s.t();
+    s.core.record_binding(t, &e, true).unwrap();
+    s.drain();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.record_binding(t, &e, false).unwrap();
+    s.drain();
+    let id = s.say("c1", "while refused");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "served while the identity was refused"
+    );
+    let t = s.t();
+    s.core.record_binding(t, &e, true).unwrap();
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "served");
+    assert_eq!(s.original(&id).answers, 1);
+}
+
+/// J4 (review M3-3): an adapter that cannot mark parts by audience never
+/// gets originals of different audiences in one turn, by submit or steer.
+#[test]
+fn j4_audiences_kept_apart_without_part_audiences() {
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let caps = daimon_core::contract::Capabilities {
+        part_audiences: false,
+        ..common::caps()
+    };
+    let mut s = Sim::with(
+        common::config(),
+        daimon_core::Store::memory().unwrap(),
+        caps,
+    );
+    let sid = s.conversation("c1", "alpha");
+    let public = s.say("c1", "for everyone");
+    let private = s.say_as(
+        "c1",
+        "for 7",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        Audience::Human {
+            id: daimon_core::ids::HumanId::new("7"),
+        },
+    );
+    let (t0, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1, "two audiences in one turn");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "an original of another audience was steered into the turn"
+    );
+    s.complete(&sid, &t0, "public answer");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].original, private);
+    s.complete(&sid, &t1, "private answer");
+    assert_eq!(s.original(&public).answers, 1);
+    assert_eq!(s.original(&private).answers, 1);
+}
+
+/// J4 (review M3 r2, point 1): a continuation starts with no originals; its
+/// audience is fixed (everyone) before any acknowledgement, so originals of
+/// two audiences arriving before the first steer is acknowledged never share
+/// it, in drafts or answers.
+#[test]
+fn continuation_audience_fixed_before_first_ack() {
+    use daimon_core::contract::ContinuationDecision;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let caps = daimon_core::contract::Capabilities {
+        part_audiences: false,
+        ..common::caps()
+    };
+    let mut s = Sim::with(
+        common::config(),
+        daimon_core::Store::memory().unwrap(),
+        caps,
+    );
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), common::human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    let seven = Audience::Human {
+        id: daimon_core::ids::HumanId::new("7"),
+    };
+    let private = s.say_as(
+        "c1",
+        "for 7 only",
+        Surface::Web,
+        InputKind::Text,
+        common::human(),
+        seven.clone(),
+    );
+    let public = s.say("c1", "for everyone");
+    let mut steered = Vec::new();
+    while let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    {
+        steered.push(input);
+    }
+    assert_eq!(steered.len(), 1, "both audiences offered to one turn");
+    assert_eq!(steered[0].original, public);
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: steered[0].attempt.clone(),
+            ack: SteerAck::Incorporated,
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: "drafting".into(),
+        },
+    );
+    s.complete(&sid, &turn, "continued, with the public message");
+    let (t1, inputs) = s.start(&sid);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].original, private);
+    s.complete(&sid, &t1, "private answer");
+    let o = s.obs();
+    // Drafts are projected from a turn to its originals' destinations: the
+    // continuation never covered the private original.
+    let cont = o
+        .turns
+        .iter()
+        .find(|t| t.id == turn)
+        .expect("continuation turn");
+    assert!(
+        !cont.originals.contains(&private),
+        "the private original joined the continuation"
+    );
+    assert!(cont.originals.contains(&public));
+    for d in &o.deliveries {
+        if d.covers.contains(&private) {
+            assert_eq!(
+                d.audience, seven,
+                "the private original reached {:?}",
+                d.audience
+            );
+            assert_ne!(
+                d.turn.as_ref(),
+                Some(&turn),
+                "the private original was in the continuation"
+            );
+        }
+        if d.turn.as_ref() == Some(&turn) {
+            assert_eq!(d.audience, Audience::Everyone);
+        }
+    }
+    assert_eq!(s.original(&public).answers, 1);
+    assert_eq!(s.original(&private).answers, 1);
+}
