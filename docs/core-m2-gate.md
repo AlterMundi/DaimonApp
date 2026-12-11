@@ -62,12 +62,14 @@ M2 test entry or dropped with their mechanism"). The old scripts stay as they
 are: they keep gating the old engine until M4 runs every journey on both
 engines. Their outcomes are now asserted against the new core by the M2
 journeys, through engine-neutral observations; the rest are mechanism reads
-dropped with the M0 verdict of their mechanism (#1529).
+dropped with the M0 verdict of their mechanism (#1529, as revised by its
+adversarial review at `805885f4`: G17 is now *rebuild* as one admission, and
+only its duplicate per-harness paths are dropped).
 
 | Script (reads) | What the reads observed | M2 assertion through the test entry, or verdict |
 |---|---|---|
 | `session_requests_io.py` (61) | session requests 11, direct parents 3 | Consultation (G20 rebuild): `consultation.from/to/original/state`, one owner, return at the promised place (J4 `consultation_return_after_turn_closed`, J16, conformance `consultation_one_owner_one_answer`) |
-| | instructions 10 | routing instructions, per-harness entry paths: **drop** (G17) |
+| | instructions 10 | routing instructions of the per-harness paths: **drop** with the duplicate paths; G17 rebuilds admission as one admission and one adapter contract (core test `f5_one_admission`) |
 | | sessions 5, turns 4, results 4 | observation `conversations`, `turns[].result` (J1, J4) |
 | | public deliveries 5, deliveries 5 | Delivery per destination and part (J1, J4 `each_surface_and_audience`) |
 | | native messages 2, other 6 | native records: what the harness received (`Entry.received`) |
@@ -76,15 +78,15 @@ dropped with the M0 verdict of their mechanism (#1529).
 | `routed_native_returns_io.py` (9) | human interactions 4, deliveries 3 | original outcomes and deliveries (J4) |
 | | workflows 2 | **drop** (G21) |
 | `handoff_direct_work_io.py` (6) | publications, session requests | deliveries; Consultation (J4) |
-| | instructions, handoff clarifications and acknowledgements | **drop** (G17, G24) |
+| | instructions, handoff clarifications and acknowledgements | **drop**: duplicate routing paths (G17, rebuilt as one admission) and clarifications (G24) |
 | `late_originals_io.py` (8) | fixture seeding of the activation time 1 | **drop**: seeds a mechanism's clock, not an outcome |
 | | diagnostics 6 | outcome asserted by J4 `late_packet_of_web_originals` (F14(b)) |
-| `original_delivery_io.py` (7) | instruction lookup 1 | **drop** (G17) |
+| `original_delivery_io.py` (7) | instruction lookup 1 | **drop** with the duplicate routing paths (G17) |
 | | diagnostics and the human-message count 6 | J1 `kept_and_answered_once` (messages the human saw, answers per original) |
 | `ingress_io.py` (6) | sessions and turns (steer binding) | J3: attempt `via: steer`, `state: incorporated`, the running turn covers the original |
 | `stopping_io.py` (6) | fixture seeding of retained global Stop operations | **drop** with global Stop (G9, F4); J7 asserts per-conversation stop |
 | `conversation_live_response_http_io.py` (8) | native messages 3, sessions 2, inputs 2, deliveries 1 | J3 web steer: the web original reaches the running turn and is answered on the web |
-| `CanonicalRouting.instructions` (1) | routing fixture | **drop** (G17) |
+| `CanonicalRouting.instructions` (1) | routing fixture | **drop** with the duplicate routing paths (G17) |
 
 ## Gaps and limits
 
