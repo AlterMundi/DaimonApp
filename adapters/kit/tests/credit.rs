@@ -84,3 +84,28 @@ fn two_identical_attempts_with_two_entries_are_both_credited() {
     assert_eq!(a[0].ack, Some(SteerAck::Incorporated));
     assert_eq!(a[1].ack, Some(SteerAck::Incorporated));
 }
+
+#[test]
+fn an_older_duplicate_does_not_account_for_an_earlier_attempt() {
+    // Review M3 r3, point 2: "seguí" sent at 2 and at 3, an old "seguí" at 1
+    // and one entry at 4. The entry at 1 predates both; the one at 4 may be
+    // the first attempt's: neither is credited.
+    let mut a = [
+        steer("a1", "seguí", Some(2), None),
+        steer("a2", "seguí", Some(3), None),
+    ];
+    run(&[(1, "seguí"), (4, "seguí")], &mut a, &[]);
+    assert_eq!(a[0].ack, None);
+    assert_eq!(a[1].ack, None);
+}
+
+#[test]
+fn an_earlier_attempt_with_its_own_entry_leaves_the_later_one_its_entry() {
+    let mut a = [steer("a2", "seguí", Some(3), None)];
+    run(
+        &[(1, "seguí"), (2, "seguí"), (4, "seguí")],
+        &mut a,
+        &[steer("a1", "seguí", Some(2), Some(SteerAck::Incorporated))],
+    );
+    assert_eq!(a[0].ack, Some(SteerAck::Incorporated));
+}

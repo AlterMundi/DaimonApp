@@ -109,7 +109,10 @@ fn pending_stop(x: &mut Ctx) -> daimon_core::ids::SessionId {
 fn closed_output_during_a_pending_stop_waits_for_the_observed_end() {
     let program = sibling_executable("daimon-reference-adapter")
         .expect("build daimon-adapter-reference before this test");
-    let spec = AdapterSpec { program };
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
     let caps = descriptor(&spec, "minimal")
         .expect("descriptor")
         .capabilities;
@@ -148,7 +151,10 @@ fn closed_output_during_a_pending_stop_waits_for_the_observed_end() {
 fn failed_commit_after_the_observed_end_retries_only_the_notification() {
     let program = sibling_executable("daimon-reference-adapter")
         .expect("build daimon-adapter-reference before this test");
-    let spec = AdapterSpec { program };
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
     let caps = descriptor(&spec, "minimal")
         .expect("descriptor")
         .capabilities;

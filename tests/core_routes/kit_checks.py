@@ -203,6 +203,25 @@ def k3():
         assert 'goal_synced' not in [e.get('event') for e in seen], 'synced although Codex refused'
         ev = w.wait('goal_synced', 5)
         assert ev and ev['revision'] == 2, f'not synced after the retry: {ev}'
+        # Overlapping revisions (review M3 r3, point 1): C is asked while D's
+        # answer is late... C's answer arrives at 1.5 s; D, asked right after C,
+        # is refused once and its retry answered at about 3.7 s. C's answer
+        # must not sync D, and nothing is granted before D's own confirmation.
+        (state / 'goal-fault.json').write_text(json.dumps(
+            {'delay_by': {'Objective C': 1500, 'Objective D': 3000}, 'reject_by': {'Objective D': 1}}))
+        w.send(goal(3, 'Objective C'))
+        time.sleep(0.2)
+        w.send(goal(4, 'Objective D'))
+        prepare, commit = turn('t2', 'More work')
+        w.send(prepare)
+        w.send(commit)
+        start, seen = time.time(), []
+        w.wait('never', 3.0, seen)
+        early = [e for e in seen if e.get('event') in ('goal_synced', 'continuation_request')]
+        assert not early, f'before D was confirmed: {early}'
+        ev = w.wait('goal_synced', 5)
+        assert ev and ev['revision'] == 4, f'D not synced after its own retry: {ev}'
+        assert time.time() - start > 3.3, 'synced before the retry was answered'
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)

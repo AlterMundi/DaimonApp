@@ -314,6 +314,12 @@ class Soak:
                 ev['outcome'] = hit['outcome']
                 _, _, notices = self.visible(hit)
                 ev['notices'] = notices
+                obs = e.observe()
+                v = self.view(hit, obs)
+                ev['original'] = v and v['id']
+                # The results of the turns the affected original's attempts ran in.
+                mine = {a['turn'] for a in (v or {}).get('attempts', [])}
+                ev['turn_results'] = [t.get('result') for t in obs['turns'] if t['id'] in mine]
                 if name == 'acp_reconnect':
                     ev['new_agent_serves'] = self.native(follow['key']).get('pid') not in (None, ev.get('agent_pid'))
         except Exception as ex:  # noqa: BLE001 - recorded, not fatal
@@ -348,7 +354,11 @@ class Soak:
                     'exposed once, never replayed': once,
                     'a new agent serves the session': ev.get('new_agent_serves') is True}
         if name == 'quota_refusal':
-            return {'the human was told': bool(ev.get('notices')),
+            refused = [r for r in ev.get('turn_results') or []
+                       if (r or {}).get('result') == 'refused_before_work' and r.get('reason') == 'quota']
+            told = [m for m in ev.get('notices') or [] if ev.get('original') and ev['original'] in m.get('x_covers', [])]
+            return {'its own attempt refused for quota before work': bool(refused),
+                    'a notice covering that original': bool(told),
                     'settled afterwards': ev.get('outcome') == 'settled'}
         if name == 'expired_permits':
             return {'no work while the binding was refused': ev.get('held_while_refused') is True,

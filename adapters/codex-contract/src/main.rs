@@ -51,6 +51,8 @@ struct Codex {
     user_items: Option<u64>,
     /// Codex confirmed the goal state last asked for.
     synced: bool,
+    /// The core goal revision last mirrored (asked of Codex).
+    asked: u64,
 }
 
 struct OpenParams {
@@ -61,8 +63,12 @@ struct OpenParams {
 enum Pending {
     Start(String),
     Steer(String),
-    /// A native goal change (paused mirror or clear) awaiting its answer.
-    Goal,
+    /// A native goal change (paused mirror or clear) awaiting its answer,
+    /// for this thread and core goal revision.
+    Goal {
+        thread: String,
+        revision: u64,
+    },
 }
 
 fn text_input(text: &str) -> Value {
@@ -149,7 +155,11 @@ impl Codex {
         self.synced = false;
         if let Some(objective) = self.mirrored.clone() {
             let params = json!({ "threadId": self.thread, "objective": objective, "status": "paused", "origin": "user" });
-            let _ = self.send("thread/goal/set", &params, Some(Pending::Goal));
+            let pending = Pending::Goal {
+                thread: self.thread.clone(),
+                revision: self.asked,
+            };
+            let _ = self.send("thread/goal/set", &params, Some(pending));
         }
     }
 
@@ -350,12 +360,16 @@ impl Backend for Codex {
                     text,
                     incorporated: v.get("error").is_none(),
                 }),
-                Some(Pending::Goal) => {
+                // Only the answer to the latest revision asked, on this thread,
+                // counts; an older answer says nothing about it.
+                Some(Pending::Goal { thread, revision })
+                    if thread == self.thread && revision == self.asked =>
+                {
                     let ok = v.get("error").is_none();
                     self.synced = ok;
-                    out.push(Native::GoalSync(ok));
+                    out.push(Native::GoalSync { revision, ok });
                 }
-                None => {}
+                Some(Pending::Goal { .. }) | None => {}
             }
             return out;
         }
@@ -396,7 +410,10 @@ impl Backend for Codex {
                         None,
                     );
                     self.pause_native();
-                    out.push(Native::GoalSync(false));
+                    out.push(Native::GoalSync {
+                        revision: self.asked,
+                        ok: false,
+                    });
                 }
             }
             "thread/status/changed" if p["status"]["type"] == "idle" && self.after_turn => {
@@ -415,7 +432,10 @@ impl Backend for Codex {
                     }
                     Some("active") => {
                         self.pause_native();
-                        out.push(Native::GoalSync(false));
+                        out.push(Native::GoalSync {
+                            revision: self.asked,
+                            ok: false,
+                        });
                         if self.mirrored.as_deref() != Some(objective.as_str()) {
                             self.mirrored = Some(objective.clone());
                             out.push(Native::Controller(ControllerOp::GoalSet { objective }));
@@ -502,8 +522,10 @@ impl Backend for Codex {
     fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) -> bool {
         let live = matches!(goal.status, Some(GoalStatus::Active | GoalStatus::Paused))
             && !goal.objective.is_empty();
+        let same = self.asked == goal.revision;
+        self.asked = goal.revision;
         if live {
-            if self.synced && self.mirrored.as_deref() == Some(goal.objective.as_str()) {
+            if same && self.synced && self.mirrored.as_deref() == Some(goal.objective.as_str()) {
                 return true;
             }
             self.mirrored = Some(goal.objective.clone());
@@ -511,10 +533,14 @@ impl Backend for Codex {
             false
         } else if self.mirrored.take().is_some() || !self.synced {
             self.synced = false;
+            let pending = Pending::Goal {
+                thread: self.thread.clone(),
+                revision: self.asked,
+            };
             let _ = self.send(
                 "thread/goal/clear",
                 &json!({ "threadId": self.thread }),
-                Some(Pending::Goal),
+                Some(pending),
             );
             false
         } else {

@@ -113,9 +113,15 @@ pub enum Native {
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
-    /// The harness confirmed (true) or refused (false) the native goal state
-    /// last asked by [`Backend::goal_sync`] (or left it on its own).
-    GoalSync(bool),
+    /// The harness confirmed (`ok`) or refused the native goal state asked
+    /// for this core goal revision by [`Backend::goal_sync`] (or left it on
+    /// its own: not ok).
+    GoalSync {
+        /// The core goal revision the answer is for.
+        revision: u64,
+        /// Confirmed.
+        ok: bool,
+    },
 }
 
 /// What `open` gets.
@@ -582,10 +588,6 @@ pub fn credit(
                 .filter(|(_, (pos, t))| *pos >= k && same(t))
                 .map(|(i, _)| i)
                 .collect();
-            let before = history
-                .iter()
-                .filter(|(pos, t)| *pos < k && render::norm(t).contains(&want))
-                .count();
             let others = claims
                 .iter()
                 .filter(|(t, _, id)| *id != a.attempt && *t == want);
@@ -593,10 +595,27 @@ pub fn credit(
                 .clone()
                 .filter(|(_, an, _)| an.is_none_or(|x| x >= k))
                 .count();
-            let earlier = others
-                .filter(|(_, an, _)| an.is_some_and(|x| x < k))
-                .count();
-            let claimants = 1 + later + earlier.saturating_sub(before);
+            // An earlier identical attempt is accounted for only by its own
+            // entry: one after its own anchor and before this one's, each
+            // entry serving one attempt (oldest first). The rest may own an
+            // entry after this anchor.
+            let mut earlier: Vec<u64> = others
+                .filter_map(|(_, an, _)| *an)
+                .filter(|x| *x < k)
+                .collect();
+            earlier.sort_unstable();
+            let mut taken = vec![false; history.len()];
+            let mut unaccounted = 0;
+            for b in earlier {
+                let own = history.iter().enumerate().position(|(i, (pos, t))| {
+                    !taken[i] && *pos >= b && *pos < k && render::norm(t).contains(&want)
+                });
+                match own {
+                    Some(i) => taken[i] = true,
+                    None => unaccounted += 1,
+                }
+            }
+            let claimants = 1 + later + unaccounted;
             let free = after.iter().find(|&&i| !used[i]);
             if after.len() >= claimants
                 && let Some(&i) = free
@@ -1274,8 +1293,11 @@ impl<B: Backend> Driver<B> {
                     self.end_turn(TurnResult::Uncertain);
                 }
             }
-            Native::GoalSync(true) => self.goal_confirmed(),
-            Native::GoalSync(false) => {
+            // An answer for another revision than the current goal's says
+            // nothing about it: the current one stays pending.
+            Native::GoalSync { revision, .. } if revision != self.goal.revision => {}
+            Native::GoalSync { ok: true, .. } => self.goal_confirmed(),
+            Native::GoalSync { ok: false, .. } => {
                 let retry = Some(Instant::now() + Duration::from_millis(500));
                 self.sync_pending = Some((self.goal.revision, retry));
             }
