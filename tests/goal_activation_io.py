@@ -15,9 +15,7 @@ class Activation(Controls):
     lose_followup=False
     not_idle_after_edit=False
     def owner(self,*args):
-        result=subprocess.run([self.binary,'--control',str(self.config),*args],capture_output=True,text=True,timeout=20)
-        assert result.returncode==0,result.stderr
-        return json.loads(result.stdout)['result']
+        return self.web_control(*args)['result']
 
     def handle_extra_rpc(self,message,send):
         method=message.get('method');p=message.get('params',{})

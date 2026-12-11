@@ -351,13 +351,13 @@ fn isolated_restore_matches_the_originals_of_the_test() {
 
     // Round trip against the same engine and store.
     let report = verify(&bundle, &db, &db, true).unwrap();
-    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["store_restored_exactly"], true, "{report:#}");
 
     // Isolated restore into an empty scratch store.
     let scratch = root.path().join("scratch");
     let restored = restore(&bundle, &scratch).unwrap();
     let report = verify(&bundle, &restored, &restored, true).unwrap();
-    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["store_restored_exactly"], true, "{report:#}");
     let wrong = mismatches(&restored, root.path(), &o);
     assert!(
         wrong.is_empty(),
@@ -388,7 +388,7 @@ fn an_exporter_omission_is_caught_by_the_originals() {
         let restored = restore(&partial, &scratch).unwrap();
         // The bundle agrees with its own restore: only the originals catch it.
         assert_eq!(
-            verify(&partial, &restored, &restored, true).unwrap()["ok"],
+            verify(&partial, &restored, &restored, true).unwrap()["store_restored_exactly"],
             true
         );
         let wrong = mismatches(&restored, root.path(), &o);
@@ -411,7 +411,7 @@ fn an_exporter_omission_is_caught_by_the_originals() {
     );
     // The restored store itself reports the missing original file.
     assert_eq!(
-        verify(&partial, &restored, &restored, true).unwrap()["ok"],
+        verify(&partial, &restored, &restored, true).unwrap()["store_restored_exactly"],
         false
     );
 }
@@ -434,10 +434,10 @@ fn a_contractual_loss_stops_only_its_own_conversation() {
         if [first.topic.thread_id, second.topic.thread_id].contains(&topic_of(bundle)) {
             assert_eq!(losses.len(), 1, "{losses:?}");
             assert_eq!(losses[0]["item"], "attachment");
-            assert_eq!(report["ok"], false);
+            assert_eq!(report["store_restored_exactly"], false);
         } else {
             assert!(losses.is_empty());
-            assert_eq!(report["ok"], true, "{report:#}");
+            assert_eq!(report["store_restored_exactly"], true, "{report:#}");
         }
         // Rebuildable projections are only counted, never a failure.
         assert!(
@@ -455,7 +455,10 @@ fn a_contractual_loss_stops_only_its_own_conversation() {
         .unwrap()
         .execute("DELETE FROM integrator_stream", [])
         .unwrap();
-    assert_eq!(verify(&bundle, &db, &db, true).unwrap()["ok"], true);
+    assert_eq!(
+        verify(&bundle, &db, &db, true).unwrap()["store_restored_exactly"],
+        true
+    );
 }
 
 /// Every table the engine creates is classified, so none is left out silently.
@@ -488,7 +491,10 @@ fn a_tampered_bundle_is_refused() {
     let mut bundle = export_one(&db, o.topic);
     bundle["tables"]["gateway_goals"]["rows"][0][4] = json!("A different objective");
     assert!(restore(&bundle, &root.path().join("scratch")).is_err());
-    assert_eq!(verify(&bundle, &db, &db, false).unwrap()["ok"], false);
+    assert_eq!(
+        verify(&bundle, &db, &db, false).unwrap()["store_restored_exactly"],
+        false
+    );
 }
 
 // ---- Review of M0/M1 (2026-12-11): false greens that must fail ----
@@ -660,7 +666,10 @@ fn a_missing_untranscribed_voice_clip_fails_and_a_failed_read_is_inconclusive() 
     private_write(&path, CLIP);
     let clean = export_one(&db, topic);
     assert_eq!(clean["losses"], json!([]));
-    assert_eq!(verify(&clean, &db, &db, true).unwrap()["ok"], true);
+    assert_eq!(
+        verify(&clean, &db, &db, true).unwrap()["store_restored_exactly"],
+        true
+    );
     // The read fails (permission): inconclusive, never an absence or a pass.
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -673,7 +682,7 @@ fn a_missing_untranscribed_voice_clip_fails_and_a_failed_read_is_inconclusive() 
             unread["inconclusive"]
         );
         let report = verify(&clean, &db, &db, true).unwrap();
-        assert_eq!(report["ok"], false);
+        assert_eq!(report["store_restored_exactly"], false);
         assert_eq!(report["inconclusive"], true);
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -685,8 +694,14 @@ fn a_missing_untranscribed_voice_clip_fails_and_a_failed_read_is_inconclusive() 
         "{:#}",
         lost["losses"]
     );
-    assert_eq!(verify(&lost, &db, &db, true).unwrap()["ok"], false);
-    assert_eq!(verify(&clean, &db, &db, true).unwrap()["ok"], false);
+    assert_eq!(
+        verify(&lost, &db, &db, true).unwrap()["store_restored_exactly"],
+        false
+    );
+    assert_eq!(
+        verify(&clean, &db, &db, true).unwrap()["store_restored_exactly"],
+        false
+    );
 }
 
 /// The B5 fixture's committed transcript lets its clip be retired: absent,
@@ -780,8 +795,10 @@ fn a_native_goal_is_unknown_without_the_adapter_read_and_the_seed_is_carried() {
         1
     );
     let report = verify(&unread, &db, &db, true).unwrap();
-    assert_eq!(report["ok"], true, "{report:#}");
-    assert_eq!(report["unknown"].as_array().unwrap().len(), 1);
+    assert_eq!(report["store_restored_exactly"], true, "{report:#}");
+    assert_eq!(report["unknown"], 1);
+    // The store restored exactly, but nobody read the native goal: not verified.
+    assert_eq!(report["ok"], false);
     // The adapter's goal read, as Codex returns it for that thread.
     let read = json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": "paused",
         "tokenBudget": 200, "tokensUsed": 81, "timeUsedSeconds": 7}}});
@@ -811,8 +828,77 @@ fn a_native_goal_is_unknown_without_the_adapter_read_and_the_seed_is_carried() {
     );
     let restored = restore(&bundles[0], &root.path().join("scratch")).unwrap();
     assert_eq!(
-        verify(&bundles[0], &restored, &restored, true).unwrap()["ok"],
+        verify(&bundles[0], &restored, &restored, true).unwrap()["store_restored_exactly"],
         true
+    );
+    // The destination's goal is read independently through its own adapter.
+    // Same session on both sides: paused and equal verifies; active, or the
+    // same pause with different spend, fails continuity although the store
+    // restored exactly.
+    let destination = |goal: Value| json!({NATIVE: {"goal": goal}});
+    let paused = read[NATIVE]["goal"].clone();
+    let unread = verify_with(&bundles[0], &restored, &restored, true, None, &Value::Null).unwrap();
+    assert_eq!(unread["store_restored_exactly"], true);
+    assert_eq!(unread["ok"], false, "{unread:#}");
+    assert_eq!(
+        unread["native_goals"]["unverified"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let same = verify_with(
+        &bundles[0],
+        &restored,
+        &restored,
+        true,
+        None,
+        &destination(paused.clone()),
+    )
+    .unwrap();
+    assert_eq!(same["ok"], true, "{same:#}");
+    assert_eq!(
+        same["native_goals"]["verified"].as_array().unwrap().len(),
+        1
+    );
+    let mut active = paused.clone();
+    active["status"] = json!("active");
+    let resumed = verify_with(
+        &bundles[0],
+        &restored,
+        &restored,
+        true,
+        None,
+        &destination(active),
+    )
+    .unwrap();
+    assert_eq!(resumed["store_restored_exactly"], true);
+    assert_eq!(
+        resumed["ok"], false,
+        "a paused origin with an active destination must fail"
+    );
+    assert!(
+        resumed["native_goals"]["mismatched"]
+            .to_string()
+            .contains("status"),
+        "{resumed:#}"
+    );
+    let mut spent = paused;
+    spent["tokensUsed"] = json!(90);
+    let respent = verify_with(
+        &bundles[0],
+        &restored,
+        &restored,
+        true,
+        None,
+        &destination(spent),
+    )
+    .unwrap();
+    assert_eq!(respent["ok"], false, "different spend must fail");
+    assert!(
+        respent["native_goals"]["mismatched"]
+            .to_string()
+            .contains("tokens_used")
     );
     let back = Store::open(&restored, &[], &defaults(root.path())).unwrap();
     let pending = back.pending_continuity_seed(topic, session.id).unwrap();
@@ -826,7 +912,10 @@ fn a_changed_workspace_revision_fails_verify() {
     let db = root.path().join("origin.sqlite");
     let o = originals(root.path(), &db, 7);
     let bundle = export_one(&db, o.topic);
-    assert_eq!(verify(&bundle, &db, &db, true).unwrap()["ok"], true);
+    assert_eq!(
+        verify(&bundle, &db, &db, true).unwrap()["store_restored_exactly"],
+        true
+    );
     let story = o.workspace.join("story");
     std::fs::write(story.join("story.txt"), "A rewritten chapter").unwrap();
     checkpoint_fixture::git(
@@ -834,7 +923,7 @@ fn a_changed_workspace_revision_fails_verify() {
         &["-c", "commit.gpgsign=false", "commit", "-qam", "Rewrite"],
     );
     let report = verify(&bundle, &db, &db, true).unwrap();
-    assert_eq!(report["ok"], false);
+    assert_eq!(report["store_restored_exactly"], false);
     assert!(
         report["failures"]
             .to_string()
@@ -887,4 +976,158 @@ fn originals_of(bundle: &Value, reference: &str) -> Value {
         .find(|o| o["ref"] == reference)
         .cloned()
         .unwrap()
+}
+
+/// The voice-folder search by digest distinguishes found, absent and
+/// inconclusive (a file that could not be read may be the clip).
+#[test]
+fn the_voice_digest_search_reports_an_unreadable_folder_as_inconclusive() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("voice-a");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("other-name"), CLIP).unwrap();
+    assert_eq!(
+        voice_by_digest(&dir, &sha(CLIP)),
+        DigestSearch::Found(dir.join("other-name"))
+    );
+    assert_eq!(voice_by_digest(&dir, &"0".repeat(64)), DigestSearch::Absent);
+    let blocked = root.path().join("voice-b");
+    std::fs::create_dir(&blocked).unwrap();
+    let unreadable = blocked.join("unreadable");
+    std::fs::write(&unreadable, b"maybe the clip").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&unreadable).is_err() {
+        assert!(matches!(
+            voice_by_digest(&blocked, &sha(CLIP)),
+            DigestSearch::Inconclusive(_)
+        ));
+    }
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        voice_by_digest(&root.path().join("missing"), &sha(CLIP)),
+        DigestSearch::Absent
+    );
+}
+
+/// An adapter read that does not match its contract is never an observation:
+/// an empty goal object on both sides stays unverified, never ok.
+#[test]
+fn an_empty_adapter_goal_read_on_both_sides_is_not_verified() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let selector = Some(Selector::Topic {
+        chat: topic.chat_id,
+        thread: topic.thread_id,
+    });
+    for invalid in [
+        json!({NATIVE: {"goal": {}}}),
+        json!({NATIVE: {}}),
+        json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": "bogus",
+            "tokenBudget": null, "tokensUsed": 1, "timeUsedSeconds": 1}}}),
+        json!({NATIVE: {"goal": {"threadId": "another", "objective": OBJECTIVE, "status": "active",
+            "tokenBudget": null, "tokensUsed": 1, "timeUsedSeconds": 1}}}),
+    ] {
+        let mut bundles = Vec::new();
+        export_each(&db, &db, selector, &invalid, None, |b| {
+            bundles.push(b);
+            Ok(())
+        })
+        .unwrap();
+        let goal = &bundles[0]["contract"]["goals"][0];
+        assert_eq!(goal["state"], "unknown", "{invalid}: {goal:#}");
+        let report = verify_with(&bundles[0], &db, &db, true, None, &invalid).unwrap();
+        assert_eq!(report["store_restored_exactly"], true);
+        assert_eq!(report["ok"], false, "{invalid}: {report:#}");
+        assert!(
+            report["native_goals"]["verified"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            report["native_goals"]["unverified"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // The explicit "no goal" stays an observation and verifies.
+    let none = json!({NATIVE: {"goal": null}});
+    let mut bundles = Vec::new();
+    export_each(&db, &db, selector, &none, None, |b| {
+        bundles.push(b);
+        Ok(())
+    })
+    .unwrap();
+    let report = verify_with(&bundles[0], &db, &db, true, None, &none).unwrap();
+    assert_eq!(report["ok"], true, "{report:#}");
+}
+
+/// Every goal state of the Codex contract (ThreadGoalGetResponse) is an
+/// observation: equal reads verify, a change between them is a mismatch.
+#[test]
+fn every_codex_goal_state_verifies_and_a_transition_is_a_mismatch() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let selector = Some(Selector::Topic {
+        chat: topic.chat_id,
+        thread: topic.thread_id,
+    });
+    let read = |status: &str| {
+        json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": status,
+            "tokenBudget": 200, "tokensUsed": 81, "timeUsedSeconds": 7}}})
+    };
+    let export = |goals: &Value| {
+        let mut bundles = Vec::new();
+        export_each(&db, &db, selector, goals, None, |b| {
+            bundles.push(b);
+            Ok(())
+        })
+        .unwrap();
+        bundles.remove(0)
+    };
+    for status in [
+        "active",
+        "paused",
+        "blocked",
+        "usageLimited",
+        "budgetLimited",
+        "complete",
+    ] {
+        let bundle = export(&read(status));
+        assert_eq!(
+            bundle["contract"]["goals"][0]["state"], "observed",
+            "{status}"
+        );
+        let report = verify_with(&bundle, &db, &db, true, None, &read(status)).unwrap();
+        assert_eq!(report["ok"], true, "{status}: {report:#}");
+        assert_eq!(
+            report["native_goals"]["verified"].as_array().unwrap().len(),
+            1
+        );
+    }
+    let blocked = export(&read("blocked"));
+    let report = verify_with(&blocked, &db, &db, true, None, &read("usageLimited")).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["store_restored_exactly"], true);
+    assert!(
+        report["native_goals"]["mismatched"]
+            .to_string()
+            .contains("status"),
+        "{report:#}"
+    );
 }
