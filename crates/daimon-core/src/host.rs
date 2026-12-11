@@ -182,11 +182,7 @@ impl Host {
                             _ => false,
                         };
                         if failed {
-                            self.end(&session);
-                            let now = self.now();
-                            if let Err(e) = self.core.on_adapter_exit(now, &session) {
-                                self.note(format!("!! {e}"));
-                            }
+                            self.worker_down(&session);
                         }
                     }
                     Effect::End { session, restart } => {
@@ -283,10 +279,25 @@ impl Host {
         }
     }
 
+    /// Tells the core a worker's end was observed. If the core cannot
+    /// commit, only this notification is retried (each step).
     fn report_end(&mut self, session: &SessionId) {
         let now = self.now();
         if let Err(e) = self.core.on_adapter_exit(now, session) {
-            self.desync(session, &e);
+            self.note(format!("!! {session}: {e}; the end is reported again"));
+            if !self.resync.contains(session) {
+                self.resync.push(session.clone());
+            }
+        }
+    }
+
+    /// Every path that loses a worker (closed output, failed write, a core
+    /// error on its behalf, an asked end) goes through here: the core is
+    /// told, and a replacement started, only once the end of that instance
+    /// is observed (reaped). Until then the child is kept and reaped later.
+    fn worker_down(&mut self, session: &SessionId) {
+        if self.end_observed(session, true) {
+            self.report_end(session);
         }
     }
 
@@ -369,10 +380,7 @@ impl Host {
     /// and the core learns of the end once it can commit again.
     fn desync(&mut self, session: &SessionId, error: &CoreError) {
         self.note(format!("!! {session}: {error}; ending the worker"));
-        self.end(session);
-        if !self.resync.contains(session) {
-            self.resync.push(session.clone());
-        }
+        self.worker_down(session);
     }
 
     fn dispatch(&mut self, msg: Inbound) {
@@ -400,11 +408,9 @@ impl Host {
                 if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
                     return;
                 }
-                self.end(&session);
-                self.note(format!("xx {session} exited"));
-                if let Err(e) = self.core.on_adapter_exit(now, &session) {
-                    self.desync(&session, &e);
-                }
+                // A closed output is not proof the process ended: reap it.
+                self.note(format!("xx {session} output closed"));
+                self.worker_down(&session);
             }
             Inbound::Call(f) => f(self),
         }
