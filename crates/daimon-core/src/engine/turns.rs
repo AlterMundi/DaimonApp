@@ -779,6 +779,12 @@ impl Core {
     /// message where the turn already answered that destination.
     fn answer_late(&mut self, turn: &TurnId, oid: &OriginalId, parts: &[ResultPart]) {
         let Ok(o) = self.original(oid) else { return };
+        // The same audience decision as a normal finish: with no part
+        // authorized for this original, its obligation stays open.
+        if !parts.iter().any(|p| authorized(p, &o.audience)) {
+            self.unanswered(&o, turn);
+            return;
+        }
         self.answered(oid, turn);
         let existing: Vec<Delivery> = self
             .state
@@ -796,7 +802,7 @@ impl Core {
         if existing.is_empty() {
             let visible: Vec<&ResultPart> = parts
                 .iter()
-                .filter(|p| p.audience.as_ref().is_none_or(|a| a == &o.audience))
+                .filter(|p| authorized(p, &o.audience))
                 .collect();
             let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
             for (i, part) in visible.into_iter().enumerate() {

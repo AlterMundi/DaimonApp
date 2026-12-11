@@ -1089,3 +1089,53 @@ fn return_before_the_consulting_turn_ends_answers_once() {
         assert_eq!(finals[0].text, "final answer", "steer={steer}");
     }
 }
+
+/// Review M2-r2 point 2: a steer acknowledged after its turn ended, with no
+/// part of the result authorized for its audience, keeps its obligation open
+/// and gets no answer delivery.
+#[test]
+fn late_steer_ack_without_an_authorized_part_stays_open() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let steer = s.say("c1", "for everyone");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!()
+    };
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Completed {
+            parts: vec![ResultPart {
+                text: "only for 7".into(),
+                audience: Some(daimon_core::model::Audience::Human {
+                    id: daimon_core::ids::HumanId::new("7"),
+                }),
+            }],
+        },
+    );
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+        },
+    );
+    let o = s.original(&steer);
+    assert_eq!(o.outcome, "unanswered");
+    assert_eq!(o.attempts[0].state, AttemptState::Incorporated);
+    assert!(o.receipts.incorporation.is_some());
+    assert_eq!(
+        o.obligation.unwrap().state,
+        daimon_core::model::ObligationState::Open
+    );
+    assert!(
+        !s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&steer))
+    );
+}
