@@ -1818,6 +1818,10 @@ pub struct Audio {
 pub struct Voice {
     pub file_id: String,
     pub mime_type: Option<String>,
+    /// Telegram's declared clip length in seconds; absent in retained
+    /// originals from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
