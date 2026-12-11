@@ -73,3 +73,95 @@ fn stopped_only_after_the_worker_end_is_observed() {
     x.idle(300).expect("idle");
     assert_eq!(stopped_notices(&mut x), 1);
 }
+
+fn pending_stop(x: &mut Ctx) -> daimon_core::ids::SessionId {
+    // Native interrupt, slow to confirm: the stop stays pending.
+    x.say("c1", "Long work [fixture:hold,slow_interrupt=60000]")
+        .expect("say");
+    x.wait("running", Duration::from_secs(10), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })
+    .expect("running");
+    x.core()
+        .stop(
+            Timestamp::now(),
+            &ConversationId::new("c1"),
+            &Author::Human {
+                id: HumanId::new(HUMAN),
+            },
+        )
+        .expect("stop");
+    x.apply();
+    x.idle(100).expect("idle");
+    assert_eq!(stop_state(x).as_deref(), Some("stopping"));
+    x.obs()
+        .conversations
+        .into_iter()
+        .find(|c| c.id.as_str() == "c1")
+        .and_then(|c| c.session)
+        .expect("session")
+}
+
+/// Review M2-r4: a worker whose output closes during a pending stop is not
+/// taken as ended until the process is reaped: no "Stopped" and no
+/// replacement before; one "Stopped" after.
+#[test]
+fn closed_output_during_a_pending_stop_waits_for_the_observed_end() {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let spec = AdapterSpec { program };
+    let caps = descriptor(&spec, "minimal")
+        .expect("descriptor")
+        .capabilities;
+    let mut x = Ctx::new(&spec, "minimal", caps, |_| {}).expect("context");
+    let sid = pending_stop(&mut x);
+    let starts = x.host().starts.get(&sid).copied().unwrap_or(0);
+    x.host().inject_wait_failures(15);
+    x.host().crash_worker(&sid); // its output closes
+    for _ in 0..8 {
+        x.idle(20).expect("idle");
+        assert_eq!(
+            stop_state(&mut x).as_deref(),
+            Some("stopping"),
+            "stopped on a closed pipe"
+        );
+        assert_eq!(stopped_notices(&mut x), 0);
+        assert_eq!(
+            x.host().starts.get(&sid).copied().unwrap_or(0),
+            starts,
+            "replaced before the end was observed"
+        );
+    }
+    x.wait("stopped", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.stop_state.as_deref() == Some("stopped"))
+    })
+    .expect("stopped once the end is observed");
+    x.idle(400).expect("idle");
+    assert_eq!(stopped_notices(&mut x), 1);
+}
+
+/// Review M2-r4: when the store fails right after the end was observed, only
+/// the notification is retried; one "Stopped".
+#[test]
+fn failed_commit_after_the_observed_end_retries_only_the_notification() {
+    let program = sibling_executable("daimon-reference-adapter")
+        .expect("build daimon-adapter-reference before this test");
+    let spec = AdapterSpec { program };
+    let caps = descriptor(&spec, "minimal")
+        .expect("descriptor")
+        .capabilities;
+    let mut x = Ctx::new(&spec, "minimal", caps, |_| {}).expect("context");
+    let sid = pending_stop(&mut x);
+    x.core().inject_commit_failures(1);
+    x.host().crash_worker(&sid);
+    x.wait("stopped", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.stop_state.as_deref() == Some("stopped"))
+    })
+    .expect("stopped after the retried notification");
+    x.idle(400).expect("idle");
+    assert_eq!(stopped_notices(&mut x), 1);
+}
