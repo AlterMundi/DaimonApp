@@ -442,7 +442,7 @@ jobs:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35 # the M4 steps build the new crates and run the real old-engine flips
     env:
       # Journeys run up to four Gateways at once on a four-CPU runner. Every
       # bounded boundary wait of tests/questions_io.py scales by this factor;
