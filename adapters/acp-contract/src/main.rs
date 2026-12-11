@@ -300,7 +300,10 @@ impl Backend for Acp {
             if !self.started
                 && !matches!(
                     kind,
-                    "available_commands_update" | "current_mode_update" | "session_info_update"
+                    "available_commands_update"
+                        | "current_mode_update"
+                        | "session_info_update"
+                        | "usage_update"
                 )
             {
                 // The agent is working on our prompt: it reached the model.
@@ -348,7 +351,9 @@ impl Backend for Acp {
             }
             if let Some(e) = v.get("error") {
                 out.push(Native::Ended(
-                    quota(e).unwrap_or_else(|| End::Failed(e.to_string())),
+                    // Refused: the kit reports it before work only when no text or
+                    // tool came first, uncertain otherwise.
+                    quota(e).unwrap_or(End::Unavailable),
                 ));
                 return out;
             }

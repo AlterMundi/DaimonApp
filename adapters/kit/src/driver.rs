@@ -1060,7 +1060,10 @@ impl<B: Backend> Driver<B> {
             }
             Native::Text(draft) => {
                 self.seen();
-                if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
+                // An empty chunk is no evidence that the model started.
+                if !draft.trim().is_empty()
+                    && self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
+                {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.draft = draft;

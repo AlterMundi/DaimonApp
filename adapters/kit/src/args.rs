@@ -1,7 +1,7 @@
 //! Command line of an adapter and of its helper processes.
 //!
 //! `ADAPTER --profile P --state-dir D [--native PROGRAM] [--native-arg A]...
-//! [--version-arg A]... [--env K=V]... [--option K=V]... [--test-faults]`
+//! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--test-faults]`
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
@@ -99,6 +99,12 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 a.version_args.push(value()?);
             }
             "--env" => a.env.push(pair(&value()?)?),
+            // A secret read from a file, so it never appears in any argv.
+            "--env-file" => {
+                let (k, path) = pair(&value()?)?;
+                let v = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                a.env.push((k, v.trim().to_string()));
+            }
             "--option" => a.options.push(pair(&value()?)?),
             "--test-faults" => a.test_faults = true,
             "--placeholder" => placeholders.push(pair(&value()?)?),
