@@ -1,0 +1,862 @@
+//! The flag store: one SQLite file shared by both engines and the handover
+//! driver. Every change is one `BEGIN IMMEDIATE` transaction, so the reads
+//! a decision depends on and its write are one atomic step.
+//!
+//! Retention (§6.7): owner records are one row per moved conversation;
+//! handover records end at release or abort (their history is a few rows per
+//! move); journal items are deleted by [`FlagStore::compact`] once their
+//! owner has claimed them and they are older than the retention given.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
+use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+use crate::{ConversationKey, Engine, FlagError, Owner};
+
+const SCHEMA_VERSION: &str = "1";
+
+/// The flag store.
+pub struct FlagStore {
+    conn: Connection,
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner, FlagError> {
+    let row: Option<(String, i64, i64)> = conn
+        .query_row(
+            "SELECT engine, revision, position FROM owners WHERE conversation = ?1",
+            params![key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        None => Ok(Owner::DEFAULT),
+        Some((engine, revision, position)) => Ok(Owner {
+            engine: Engine::parse(&engine)?,
+            revision: u(revision),
+            position: u(position),
+        }),
+    }
+}
+
+fn cursor_in(conn: &Connection, key: &ConversationKey, engine: Engine) -> Result<u64, FlagError> {
+    Ok(conn
+        .query_row(
+            "SELECT position FROM cursors WHERE conversation = ?1 AND engine = ?2",
+            params![key.as_str(), engine.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map_or(0, u))
+}
+
+fn set_cursor(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    engine: Engine,
+    position: u64,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO cursors(conversation, engine, position) VALUES(?1, ?2, ?3)
+         ON CONFLICT(conversation, engine) DO UPDATE SET position = excluded.position",
+        params![key.as_str(), engine.as_str(), i(position)],
+    )?;
+    Ok(())
+}
+
+const HANDOVER_COLUMNS: &str = "id, conversation, from_engine, to_engine, expected_revision, step, position, bundle, writer, lease_until, started_at";
+
+fn handover_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 11]> {
+    let mut out: [Option<String>; 11] = Default::default();
+    for (n, slot) in out.iter_mut().enumerate() {
+        let v: rusqlite::types::Value = r.get(n)?;
+        *slot = match v {
+            rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => None,
+            rusqlite::types::Value::Integer(n) => Some(n.to_string()),
+            rusqlite::types::Value::Text(s) => Some(s),
+            rusqlite::types::Value::Real(f) => Some(f.to_string()),
+        };
+    }
+    Ok(out)
+}
+
+fn decode_handover(row: &[Option<String>; 11]) -> Result<Handover, FlagError> {
+    let text = |n: usize| -> Result<String, FlagError> {
+        row[n]
+            .clone()
+            .ok_or_else(|| FlagError::Corrupt(format!("handover column {n} missing")))
+    };
+    let num = |n: usize| -> Result<u64, FlagError> {
+        text(n)?
+            .parse::<u64>()
+            .map_err(|_| FlagError::Corrupt(format!("handover column {n} not a number")))
+    };
+    Ok(Handover {
+        id: text(0)?,
+        conversation: ConversationKey::new(text(1)?),
+        from: Engine::parse(&text(2)?)?,
+        to: Engine::parse(&text(3)?)?,
+        expected_revision: num(4)?,
+        step: Step::parse(&text(5)?)?,
+        position: row[6]
+            .as_ref()
+            .map(|p| p.parse::<u64>())
+            .transpose()
+            .map_err(|_| FlagError::Corrupt("handover position".into()))?,
+        bundle: row[7].clone(),
+        writer: row[8]
+            .as_deref()
+            .map(serde_json::from_str::<WriterEvidence>)
+            .transpose()?,
+        lease_until: num(9)?,
+        started_at: num(10)?,
+    })
+}
+
+fn handover_of(conn: &Connection, key: &ConversationKey) -> Result<Option<Handover>, FlagError> {
+    conn.query_row(
+        &format!("SELECT {HANDOVER_COLUMNS} FROM handovers WHERE conversation = ?1"),
+        params![key.as_str()],
+        handover_row,
+    )
+    .optional()?
+    .map(|row| decode_handover(&row))
+    .transpose()
+}
+
+fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagError> {
+    conn.query_row(
+        &format!("SELECT {HANDOVER_COLUMNS} FROM handovers WHERE id = ?1"),
+        params![id],
+        handover_row,
+    )
+    .optional()?
+    .map(|row| decode_handover(&row))
+    .transpose()
+}
+
+fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO handovers(id, conversation, from_engine, to_engine, expected_revision, step, position, bundle, writer, lease_until, started_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(conversation) DO UPDATE SET step = excluded.step, position = excluded.position,
+           bundle = excluded.bundle, writer = excluded.writer, lease_until = excluded.lease_until
+         WHERE handovers.id = excluded.id",
+        params![
+            h.id,
+            h.conversation.as_str(),
+            h.from.as_str(),
+            h.to.as_str(),
+            i(h.expected_revision),
+            h.step.as_str(),
+            h.position.map(i),
+            h.bundle,
+            h.writer.as_ref().map(serde_json::to_string).transpose()?,
+            i(h.lease_until),
+            i(h.started_at),
+        ],
+    )?;
+    Ok(())
+}
+
+fn record(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    now: u64,
+    event: &Value,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO history(conversation, at, event) VALUES(?1, ?2, ?3)",
+        params![key.as_str(), i(now), event.to_string()],
+    )?;
+    Ok(())
+}
+
+fn end_handover(
+    tx: &Transaction<'_>,
+    h: &Handover,
+    now: u64,
+    event: &Value,
+) -> Result<(), FlagError> {
+    tx.execute("DELETE FROM handovers WHERE id = ?1", params![h.id])?;
+    record(tx, &h.conversation, now, event)
+}
+
+fn abort_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Result<(), FlagError> {
+    end_handover(
+        tx,
+        h,
+        now,
+        &json!({"handover": h.id, "event": "aborted", "at_step": h.step.as_str(), "reason": reason,
+                "owner": h.from.as_str()}),
+    )
+}
+
+fn release_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Result<(), FlagError> {
+    end_handover(
+        tx,
+        h,
+        now,
+        &json!({"handover": h.id, "event": "released", "reason": reason, "owner": h.to.as_str()}),
+    )
+}
+
+/// Orphan recovery (§6.6): a handover whose lease ran out is aborted, or
+/// released if its conditional write already committed.
+fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
+    let rows: Vec<[Option<String>; 11]> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {HANDOVER_COLUMNS} FROM handovers WHERE lease_until < ?1"
+        ))?;
+        stmt.query_map(params![i(now)], handover_row)?
+            .collect::<Result<_, _>>()?
+    };
+    for row in rows {
+        let h = decode_handover(&row)?;
+        if h.step == Step::Flipped {
+            release_in(tx, &h, now, "lease expired after the flip")?;
+        } else {
+            abort_in(tx, &h, now, "lease expired")?;
+        }
+    }
+    Ok(())
+}
+
+fn unclaimed_in(
+    conn: &Connection,
+    key: &ConversationKey,
+    engine: Engine,
+) -> Result<u64, FlagError> {
+    let cursor = cursor_in(conn, key, engine)?;
+    Ok(u(conn.query_row(
+        "SELECT COUNT(*) FROM journal WHERE conversation = ?1 AND seq > ?2",
+        params![key.as_str(), i(cursor)],
+        |r| r.get::<_, i64>(0),
+    )?))
+}
+
+fn entry_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, String, String, String, String, String, i64)> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+fn decode_entry(
+    row: (i64, String, String, String, String, String, i64),
+) -> Result<JournalEntry, FlagError> {
+    let (seq, conversation, entry, kind, dedup, payload, at) = row;
+    Ok(JournalEntry {
+        seq: u(seq),
+        conversation: ConversationKey::new(conversation),
+        entry: EntryPoint::parse(&entry)?,
+        kind: IngressKind::parse(&kind)?,
+        dedup,
+        payload: serde_json::from_str(&payload)?,
+        at: u(at),
+    })
+}
+
+const ENTRY_COLUMNS: &str = "seq, conversation, entry, kind, dedup, payload, at";
+
+fn entries(
+    conn: &Connection,
+    sql: &str,
+    args: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<JournalEntry>, FlagError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(args, entry_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter().map(decode_entry).collect()
+}
+
+impl FlagStore {
+    /// Opens (or creates) the flag store file. Both engines and the driver
+    /// open the same file; writers wait for each other up to ten seconds.
+    pub fn open(path: &Path) -> Result<Self, FlagError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.busy_timeout(Duration::from_secs(10))?;
+        Self::init(conn)
+    }
+
+    /// An in-memory store for tests.
+    pub fn memory() -> Result<Self, FlagError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, FlagError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
+                revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+                entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+                UNIQUE(conversation, dedup));
+             CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY(conversation, engine));
+             CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
+                from_engine TEXT NOT NULL, to_engine TEXT NOT NULL, expected_revision INTEGER NOT NULL,
+                step TEXT NOT NULL, position INTEGER, bundle TEXT, writer TEXT,
+                lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+                at INTEGER NOT NULL, event TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(Self { conn })
+    }
+
+    fn tx(&mut self) -> Result<Transaction<'_>, FlagError> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    // ---- resolution ----------------------------------------------------
+
+    /// The owner of a conversation: the old engine at revision 0 unless it
+    /// was moved.
+    pub fn owner(&self, key: &ConversationKey) -> Result<Owner, FlagError> {
+        owner_in(&self.conn, key)
+    }
+
+    /// Every conversation with an owner record.
+    pub fn owners(&self) -> Result<Vec<(ConversationKey, Owner)>, FlagError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT conversation FROM owners ORDER BY conversation")?;
+        let keys = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        keys.into_iter()
+            .map(|k| {
+                let key = ConversationKey::new(k);
+                owner_in(&self.conn, &key).map(|o| (key, o))
+            })
+            .collect()
+    }
+
+    /// The handover in progress for a conversation, if any.
+    pub fn handover(&self, key: &ConversationKey) -> Result<Option<Handover>, FlagError> {
+        handover_of(&self.conn, key)
+    }
+
+    /// The recorded history of a conversation's handovers.
+    pub fn history(&self, key: &ConversationKey) -> Result<Vec<Value>, FlagError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT event FROM history WHERE conversation = ?1 ORDER BY seq")?;
+        let rows = stmt
+            .query_map(params![key.as_str()], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.iter()
+            .map(|s| serde_json::from_str(s).map_err(FlagError::from))
+            .collect()
+    }
+
+    /// Names the owner of a conversation that was never moved and has
+    /// nothing journaled (a conversation created on that engine). Refused
+    /// with [`FlagError::Conflict`] otherwise: a conversation with history
+    /// changes owner only through a handover. The store cannot see history
+    /// the old engine keeps in its own tables: the caller names only a
+    /// conversation that engine created itself.
+    pub fn assign(
+        &mut self,
+        key: &ConversationKey,
+        engine: Engine,
+        now: u64,
+    ) -> Result<Owner, FlagError> {
+        let tx = self.tx()?;
+        let existing = owner_in(&tx, key)?;
+        let recorded: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM journal WHERE conversation = ?1)
+                     OR EXISTS(SELECT 1 FROM handovers WHERE conversation = ?1)",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        if recorded {
+            if existing.engine == engine && existing.revision == 0 {
+                return Ok(existing);
+            }
+            return Err(FlagError::Conflict(key.clone()));
+        }
+        tx.execute(
+            "INSERT INTO owners(conversation, engine, revision, position, changed_at) VALUES(?1, ?2, 0, 0, ?3)",
+            params![key.as_str(), engine.as_str(), i(now)],
+        )?;
+        record(
+            &tx,
+            key,
+            now,
+            &json!({"event": "assigned", "owner": engine.as_str()}),
+        )?;
+        tx.commit()?;
+        Ok(Owner {
+            engine,
+            revision: 0,
+            position: 0,
+        })
+    }
+
+    // ---- ingress ---------------------------------------------------------
+
+    /// Every entry point calls this with the engine it belongs to before it
+    /// accepts an item. [`Admission::Direct`] means "accept it now, as
+    /// always"; [`Admission::Journaled`] means the item is durably in the
+    /// journal and the entry point must not accept it itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit(
+        &mut self,
+        key: &ConversationKey,
+        receiving: Engine,
+        entry: EntryPoint,
+        kind: IngressKind,
+        dedup: &str,
+        payload: &Value,
+        now: u64,
+    ) -> Result<Admission, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let handover = handover_of(&tx, key)?.is_some();
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                params![key.as_str(), dedup],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(seq) = existing {
+            tx.commit()?;
+            return Ok(Admission::Journaled {
+                seq: u(seq),
+                duplicate: true,
+                owner: owner.engine,
+                handover,
+            });
+        }
+        if !handover && owner.engine == receiving && unclaimed_in(&tx, key, owner.engine)? == 0 {
+            tx.commit()?;
+            return Ok(Admission::Direct { engine: receiving });
+        }
+        tx.execute(
+            "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],
+        )?;
+        let seq = u(tx.last_insert_rowid());
+        tx.commit()?;
+        Ok(Admission::Journaled {
+            seq,
+            duplicate: false,
+            owner: owner.engine,
+            handover,
+        })
+    }
+
+    /// The engine takes the journal items waiting for the conversations it
+    /// owns and that have no handover in progress, at most `limit`. Its
+    /// cursor moves in the same transaction: the engine accepts each item
+    /// under [`JournalEntry::dedup_key`], and after a crash it accepts
+    /// [`FlagStore::claimed`] again, which the dedup key makes harmless.
+    pub fn claim(
+        &mut self,
+        engine: Engine,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let found = entries(
+            &tx,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal j
+                 WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
+                   AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = j.conversation)
+                   AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
+                 ORDER BY j.seq LIMIT ?2"
+            ),
+            &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX)],
+        )?;
+        for e in &found {
+            set_cursor(&tx, &e.conversation, engine, e.seq)?;
+        }
+        tx.commit()?;
+        Ok(found)
+    }
+
+    /// The items the engine claimed in its current ownership of the
+    /// conversation (after the position of the flip that gave it to it).
+    /// An engine accepts them again on start.
+    pub fn claimed(
+        &self,
+        key: &ConversationKey,
+        engine: Engine,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        let owner = owner_in(&self.conn, key)?;
+        if owner.engine != engine {
+            return Ok(Vec::new());
+        }
+        let cursor = cursor_in(&self.conn, key, engine)?;
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq"
+            ),
+            &[&key.as_str(), &i(owner.position), &i(cursor)],
+        )
+    }
+
+    /// Every journal item of a conversation (observation).
+    pub fn journal(&self, key: &ConversationKey) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!("SELECT {ENTRY_COLUMNS} FROM journal WHERE conversation = ?1 ORDER BY seq"),
+            &[&key.as_str()],
+        )
+    }
+
+    /// The position up to which an engine took a conversation's items.
+    pub fn cursor(&self, key: &ConversationKey, engine: Engine) -> Result<u64, FlagError> {
+        cursor_in(&self.conn, key, engine)
+    }
+
+    /// Deletes journal items older than `keep_ms` that their owner already
+    /// claimed, outside any handover. Returns how many.
+    pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
+        let tx = self.tx()?;
+        let n = tx.execute(
+            "DELETE FROM journal WHERE at < ?1
+               AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
+               AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
+                   AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
+            params![i(now.saturating_sub(keep_ms))],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    // ---- handover (R2, R3) ---------------------------------------------
+
+    /// Begins moving a conversation to `to`. From this instant every
+    /// ingress item of the conversation is journaled and no engine takes
+    /// journal items for it. The caller then places its hold on the
+    /// outgoing engine.
+    pub fn begin(
+        &mut self,
+        key: &ConversationKey,
+        to: Engine,
+        now: u64,
+        lease_ms: u64,
+    ) -> Result<Handover, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        if owner.engine == to {
+            return Err(FlagError::AlreadyOwned(key.clone(), to));
+        }
+        if handover_of(&tx, key)?.is_some() {
+            return Err(FlagError::HandoverInProgress(key.clone()));
+        }
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
+        let h = Handover {
+            id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),
+            conversation: key.clone(),
+            from: owner.engine,
+            to,
+            expected_revision: owner.revision,
+            step: Step::Begun,
+            position: None,
+            bundle: None,
+            writer: None,
+            lease_until: now.saturating_add(lease_ms),
+            started_at: now,
+        };
+        put_handover(&tx, &h)?;
+        record(
+            &tx,
+            key,
+            now,
+            &json!({"handover": h.id, "event": "begun", "from": h.from.as_str(), "to": to.as_str(),
+                    "revision": owner.revision}),
+        )?;
+        tx.commit()?;
+        Ok(h)
+    }
+
+    /// Renews the handover's lease.
+    pub fn renew(&mut self, id: &str, now: u64, lease_ms: u64) -> Result<Handover, FlagError> {
+        self.step(id, None, now, |h, _| {
+            h.lease_until = now.saturating_add(lease_ms);
+            Ok(())
+        })
+    }
+
+    fn step(
+        &mut self,
+        id: &str,
+        to: Option<Step>,
+        now: u64,
+        f: impl FnOnce(&mut Handover, &Transaction<'_>) -> Result<(), FlagError>,
+    ) -> Result<Handover, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        if let Some(wanted) = to {
+            let needs = wanted.previous().unwrap_or(Step::Begun);
+            if h.step != needs {
+                return Err(FlagError::OutOfOrder {
+                    id: id.into(),
+                    wanted,
+                    needs,
+                    at: h.step,
+                });
+            }
+            h.step = wanted;
+        }
+        f(&mut h, &tx)?;
+        put_handover(&tx, &h)?;
+        if let Some(step) = to {
+            record(
+                &tx,
+                &h.conversation,
+                now,
+                &json!({"handover": h.id, "event": step.as_str()}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(h)
+    }
+
+    /// The outgoing engine is at rest under its hold.
+    pub fn at_rest(&mut self, id: &str, now: u64) -> Result<Handover, FlagError> {
+        self.step(id, Some(Step::AtRest), now, |_, _| Ok(()))
+    }
+
+    /// Records the external-writer evidence. Without it the handover is
+    /// aborted and the conversation stays on its engine.
+    pub fn writer_yielded(
+        &mut self,
+        id: &str,
+        evidence: Option<WriterEvidence>,
+        now: u64,
+    ) -> Result<Handover, FlagError> {
+        let Some(evidence) = evidence else {
+            let h = self.abort(id, "no evidence that the external writer yielded", now)?;
+            return Err(FlagError::WriterNotYielded(h.conversation));
+        };
+        self.step(id, Some(Step::WriterYielded), now, |h, _| {
+            h.writer = Some(evidence);
+            Ok(())
+        })
+    }
+
+    /// Records the digest of the exported bundle.
+    pub fn exported(
+        &mut self,
+        id: &str,
+        bundle_digest: &str,
+        now: u64,
+    ) -> Result<Handover, FlagError> {
+        let digest = bundle_digest.to_string();
+        self.step(id, Some(Step::Exported), now, move |h, _| {
+            h.bundle = Some(digest);
+            Ok(())
+        })
+    }
+
+    /// Records the journal position up to which the outgoing engine took
+    /// items: its cursor, which cannot move during the handover.
+    pub fn positioned(&mut self, id: &str, now: u64) -> Result<Handover, FlagError> {
+        self.step(id, Some(Step::Positioned), now, |h, tx| {
+            h.position = Some(cursor_in(tx, &h.conversation, h.from)?);
+            Ok(())
+        })
+    }
+
+    /// The incoming engine imported the bundle (held).
+    pub fn imported(&mut self, id: &str, now: u64) -> Result<Handover, FlagError> {
+        self.step(id, Some(Step::Imported), now, |_, _| Ok(()))
+    }
+
+    /// Records the verify verdict. A verify that is not clean aborts the
+    /// handover: the conversation stays on its engine.
+    pub fn verified(&mut self, id: &str, clean: bool, now: u64) -> Result<Handover, FlagError> {
+        if !clean {
+            let h = self.abort(id, "verify was not clean", now)?;
+            return Err(FlagError::VerifyNotClean(h.conversation));
+        }
+        self.step(id, Some(Step::Verified), now, |_, _| Ok(()))
+    }
+
+    /// **The conditional write.** Changes owner and revision in one
+    /// transaction that succeeds only if the owner is still the outgoing
+    /// engine at the expected revision, the outgoing engine's journal
+    /// position is still the recorded one, and the handover is still in
+    /// progress (not aborted by a stop, not expired). The incoming engine
+    /// takes items from that position on.
+    pub fn flip(&mut self, id: &str, now: u64) -> Result<Owner, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let mut h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        if h.step != Step::Verified {
+            return Err(FlagError::OutOfOrder {
+                id: id.into(),
+                wanted: Step::Flipped,
+                needs: Step::Verified,
+                at: h.step,
+            });
+        }
+        let key = h.conversation.clone();
+        let position = cursor_in(&tx, &key, h.from)?;
+        if h.position != Some(position) {
+            return Err(FlagError::Conflict(key));
+        }
+        tx.execute(
+            "INSERT INTO owners(conversation, engine, revision, position, changed_at) VALUES(?1, 'old', 0, 0, ?2)
+             ON CONFLICT(conversation) DO NOTHING",
+            params![key.as_str(), i(now)],
+        )?;
+        let changed = tx.execute(
+            "UPDATE owners SET engine = ?1, revision = revision + 1, position = ?2, changed_at = ?3
+             WHERE conversation = ?4 AND engine = ?5 AND revision = ?6",
+            params![
+                h.to.as_str(),
+                i(position),
+                i(now),
+                key.as_str(),
+                h.from.as_str(),
+                i(h.expected_revision)
+            ],
+        )?;
+        if changed != 1 {
+            return Err(FlagError::Conflict(key));
+        }
+        set_cursor(&tx, &key, h.to, position)?;
+        h.step = Step::Flipped;
+        put_handover(&tx, &h)?;
+        let owner = owner_in(&tx, &key)?;
+        record(
+            &tx,
+            &key,
+            now,
+            &json!({"handover": h.id, "event": "flipped", "owner": owner.engine.as_str(),
+                    "revision": owner.revision, "position": position}),
+        )?;
+        tx.commit()?;
+        Ok(owner)
+    }
+
+    /// Ends a flipped handover: the incoming engine takes journal items from
+    /// the recorded position and its own entry points accept directly once
+    /// nothing waits in the journal.
+    pub fn release(&mut self, id: &str, now: u64) -> Result<Owner, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        if h.step != Step::Flipped {
+            return Err(FlagError::OutOfOrder {
+                id: id.into(),
+                wanted: Step::Flipped,
+                needs: Step::Flipped,
+                at: h.step,
+            });
+        }
+        release_in(&tx, &h, now, "released")?;
+        let owner = owner_in(&tx, &h.conversation)?;
+        tx.commit()?;
+        Ok(owner)
+    }
+
+    /// Aborts a handover that has not flipped. The conversation stays with
+    /// its owner, which takes what was journaled meanwhile.
+    pub fn abort(&mut self, id: &str, reason: &str, now: u64) -> Result<Handover, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let h = handover_by_id(&tx, id)?.ok_or_else(|| FlagError::NoHandover(id.into()))?;
+        if h.step == Step::Flipped {
+            return Err(FlagError::OutOfOrder {
+                id: id.into(),
+                wanted: Step::Begun,
+                needs: Step::Verified,
+                at: h.step,
+            });
+        }
+        abort_in(&tx, &h, now, reason)?;
+        tx.commit()?;
+        Ok(h)
+    }
+
+    /// A human stop of the conversation, from any entry point: it aborts a
+    /// handover that has not flipped and tells the caller which engine must
+    /// stop the conversation (C8).
+    pub fn stop(&mut self, key: &ConversationKey, now: u64) -> Result<StopOutcome, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let outcome = match handover_of(&tx, key)? {
+            None => StopOutcome::NoHandover { owner },
+            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
+            Some(h) => {
+                abort_in(&tx, &h, now, "human stop")?;
+                StopOutcome::Aborted { handover: h, owner }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Recovery when the handover driver starts: every handover it left is
+    /// aborted, or released if it already flipped. Returns them.
+    pub fn recover(&mut self, now: u64) -> Result<Vec<Handover>, FlagError> {
+        let tx = self.tx()?;
+        let rows: Vec<[Option<String>; 11]> = {
+            let mut stmt = tx.prepare(&format!("SELECT {HANDOVER_COLUMNS} FROM handovers"))?;
+            stmt.query_map([], handover_row)?
+                .collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let h = decode_handover(&row)?;
+            if h.step == Step::Flipped {
+                release_in(&tx, &h, now, "driver restarted after the flip")?;
+            } else {
+                abort_in(&tx, &h, now, "driver restarted")?;
+            }
+            out.push(h);
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Orphan recovery on demand (also done by every write).
+    pub fn expire(&mut self, now: u64) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+}

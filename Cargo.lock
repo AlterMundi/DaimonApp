@@ -279,6 +279,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-engine-flag"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "daimon-test-entry"
 version = "0.1.0"
 dependencies = [

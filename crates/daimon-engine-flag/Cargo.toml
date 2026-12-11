@@ -1,0 +1,23 @@
+[package]
+name = "daimon-engine-flag"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "The per-conversation engine flag of the Daimon Gateway (core-spec M4): which engine owns each conversation, the durable ingress journal used during a handover, and the R2/R3 handover with its conditional owner and revision write"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# All three are already in the lock file through the old engine and the core.
+rusqlite = { version = "0.37.0", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+# Arbitrary interleavings of ingress, claims, handover steps, stops and crashes.
+proptest = "1.9"
+tempfile = "3.23.0"

@@ -1,0 +1,184 @@
+//! # daimon-engine-flag
+//!
+//! The engine flag of core-spec §5 M4: one record per conversation names the
+//! engine that owns it (the old engine or the new core) and its revision.
+//! Every entry point of either engine resolves the owner here; a conversation
+//! without a record belongs to the old engine at revision 0, so production
+//! behaviour is unchanged until a conversation is moved.
+//!
+//! It also holds the two other pieces of R2/R3 (§5.1, review B1):
+//!
+//! - **One durable ingress journal.** While a conversation is handed over,
+//!   or while its owner is an engine that reads it from here, every ingress
+//!   item (a human original, a return, a control) is appended to the journal
+//!   instead of being given to an engine. An engine takes journal items only
+//!   when it owns the conversation and no handover is in progress, by
+//!   *claiming* them (its cursor moves in the same transaction), then accepts
+//!   them idempotently under the dedup key [`JournalEntry::dedup_key`].
+//! - **The handover.** Hold, rest, external-writer evidence, export, journal
+//!   position, import, verify, then owner and revision changed by **one
+//!   conditional write** that succeeds only if owner, revision and journal
+//!   position are still the expected ones. A human stop before that write
+//!   aborts the handover and leaves the conversation where it was; a crash at
+//!   any point leaves exactly one owner, the one the record names.
+//!
+//! The crate depends on neither engine: both depend on it.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod handover;
+mod journal;
+mod store;
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
+pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+pub use store::FlagStore;
+
+/// An engine that can own a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// The current Gateway engine.
+    Old,
+    /// The new core (daimon-core).
+    New,
+}
+
+impl Engine {
+    /// The stored name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Engine::Old => "old",
+            Engine::New => "new",
+        }
+    }
+
+    /// The other engine.
+    #[must_use]
+    pub fn other(self) -> Engine {
+        match self {
+            Engine::Old => Engine::New,
+            Engine::New => Engine::Old,
+        }
+    }
+
+    /// Parses a stored or configured name.
+    pub fn parse(s: &str) -> Result<Engine, FlagError> {
+        match s {
+            "old" => Ok(Engine::Old),
+            "new" => Ok(Engine::New),
+            other => Err(FlagError::Corrupt(format!("unknown engine {other}"))),
+        }
+    }
+}
+
+impl fmt::Display for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A conversation as both engines name it: the old engine's topic key
+/// (`CHAT:THREAD`) is the new core's conversation id after a move, so one
+/// key resolves on every entry point.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ConversationKey(pub String);
+
+impl ConversationKey {
+    /// Wraps a key.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The key of an old-engine topic.
+    pub fn topic(chat: i64, thread: i64) -> Self {
+        Self(format!("{chat}:{thread}"))
+    }
+
+    /// The key as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ConversationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Who owns a conversation now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// The owning engine.
+    pub engine: Engine,
+    /// Incremented by every committed flip.
+    pub revision: u64,
+    /// The journal position recorded by the last flip: the incoming engine
+    /// took journal items after it, the outgoing engine never saw them.
+    pub position: u64,
+}
+
+impl Owner {
+    /// The owner of a conversation that was never moved.
+    pub const DEFAULT: Owner = Owner {
+        engine: Engine::Old,
+        revision: 0,
+        position: 0,
+    };
+}
+
+/// A typed error of the flag store (§7.3).
+#[derive(Debug, thiserror::Error)]
+pub enum FlagError {
+    /// The store failed.
+    #[error("flag store")]
+    Store(#[from] rusqlite::Error),
+    /// A record could not be encoded or decoded.
+    #[error("encoding")]
+    Encoding(#[from] serde_json::Error),
+    /// A stored value is not one this version writes.
+    #[error("corrupt flag store: {0}")]
+    Corrupt(String),
+    /// A handover is already in progress for the conversation.
+    #[error("conversation {0} already has a handover in progress")]
+    HandoverInProgress(ConversationKey),
+    /// The conversation is already owned by the requested engine.
+    #[error("conversation {0} is already owned by {1}")]
+    AlreadyOwned(ConversationKey, Engine),
+    /// No such handover (finished, aborted by a stop, or expired).
+    #[error("handover {0} is not in progress")]
+    NoHandover(String),
+    /// A handover step was taken out of order.
+    #[error("handover {id}: step {wanted:?} needs {needs:?}, but it is at {at:?}")]
+    OutOfOrder {
+        /// The handover.
+        id: String,
+        /// The step asked for.
+        wanted: Step,
+        /// The step it needs first.
+        needs: Step,
+        /// Where the handover is.
+        at: Step,
+    },
+    /// The conditional write found owner, revision or position changed.
+    #[error("conversation {0}: owner, revision or journal position changed; nothing was written")]
+    Conflict(ConversationKey),
+    /// The external writer gave no evidence that it yielded: the
+    /// conversation stays on its engine.
+    #[error("conversation {0}: no evidence that the external writer yielded")]
+    WriterNotYielded(ConversationKey),
+    /// Verify was not clean: the conversation stays on its engine.
+    #[error("conversation {0}: verify was not clean")]
+    VerifyNotClean(ConversationKey),
+    /// The engine does not own the conversation, or a handover is in
+    /// progress: it may not take journal items.
+    #[error("{1} does not own conversation {0} now")]
+    NotOwner(ConversationKey, Engine),
+}
