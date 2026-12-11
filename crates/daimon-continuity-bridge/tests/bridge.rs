@@ -213,6 +213,11 @@ fn everything_the_contract_names_is_carried_both_ways() {
         .unwrap()
         .get_mut("o-ret-ret-9")
         .unwrap()["phase"] = json!({"phase": "answered"});
+    // M5: the instruction carried in the bundle was answered on the new core.
+    docs.get_mut("original")
+        .unwrap()
+        .get_mut("o-instr-in1")
+        .unwrap()["phase"] = json!({"phase": "answered"});
     docs.get_mut("delivery")
         .unwrap()
         .get_mut("d-pub5-2")
@@ -269,6 +274,29 @@ fn everything_the_contract_names_is_carried_both_ways() {
             .iter()
             .any(|r| r[0] == "r1" && r[12] == 20)
     );
+    // An instruction the new engine answered is settled in the old store, so
+    // the old engine never runs it a second time.
+    // Each original the new engine answered is a turn of the history (C2):
+    // the web voice original and the instruction, as a Telegram one is.
+    let turns = rows("turns");
+    for (id, prompt) in [
+        ("core:o-web-w2", "the transcript"),
+        ("core:o-instr-in1", "please check the result"),
+    ] {
+        assert!(
+            turns
+                .iter()
+                .any(|t| t[0] == id && t[2] == prompt && t[4] == "completed"),
+            "{id} missing from {turns:?}"
+        );
+    }
+    let instr = rows("interaction_instructions");
+    assert!(
+        instr.iter().any(|r| r[0] == "in1" && r[4] == "accepted"),
+        "{instr:?}"
+    );
+    assert!(instr.iter().any(|r| r[0] == "in1"
+        && serde_json::from_str::<Value>(r[5].as_str().unwrap()).unwrap()["phase"] == "accepted"));
 }
 
 #[test]

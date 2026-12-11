@@ -160,7 +160,7 @@ impl Core {
     }
 
     /// Both kinds of engine-flag holds of a conversation.
-    fn handover_holds(&self, conversation: &ConversationId) -> Vec<HoldId> {
+    pub(crate) fn handover_holds(&self, conversation: &ConversationId) -> Vec<HoldId> {
         self.holds_owned(conversation, None)
     }
 

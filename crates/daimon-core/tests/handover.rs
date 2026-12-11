@@ -7,8 +7,10 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, IdentityCheck, ProbeResult, Request};
+use daimon_core::engine::ConversationBundle;
 use daimon_core::engine::WriterYield;
-use daimon_core::model::GoalStatus;
+use daimon_core::ids::Timestamp;
+use daimon_core::model::{GoalStatus, Phase, RefusalReason};
 use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {

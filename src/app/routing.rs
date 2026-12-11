@@ -2321,7 +2321,10 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         crate::engine_flag::EntryPoint::SessionRequest,
         crate::engine_flag::IngressKind::Return,
         &format!("instruction:{}", i.id),
-        || serde_json::json!({ "instruction": i.id, "dedup": format!("instruction:{}", i.id) }),
+        // The text travels with the item: the new engine serves it from the
+        // journal (M5 finding: without it the new engine received an empty
+        // original).
+        || serde_json::json!({ "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text }),
     )?;
     if route == crate::engine_flag::Route::Journaled {
         return Ok(());

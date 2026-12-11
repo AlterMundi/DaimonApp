@@ -595,6 +595,82 @@ pub fn stamp(bundle: &mut Value) {
     bundle["sha256"] = json!(sha(&body));
 }
 
+/// The turn of the old engine's history for an original the new engine
+/// answered (C2): its text, the new engine's answer, the native session and
+/// harness the new engine used. The id is `core:<original>`; the importing
+/// store assigns its own id, stable per source (`continuity import`).
+fn answer_turn(
+    core: &ConversationBundle,
+    bundle: &mut Value,
+    o: &Value,
+    session: &Value,
+    human: i64,
+    now: &str,
+) {
+    let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
+    let id = o["id"].as_str().unwrap_or_default();
+    let answer: Vec<String> = docs("delivery")
+        .values()
+        .filter(|d| {
+            d["kind"] == "answer"
+                && d["covers"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|x| x == id))
+        })
+        .filter_map(|d| d["text"].as_str().map(str::to_owned))
+        .collect();
+    let current_native = docs("session")
+        .values()
+        .filter(|s| s["state"]["state"] != "archived")
+        .find_map(|s| s["native_session"].as_str().map(str::to_owned));
+    let harness = docs("conversation")
+        .values()
+        .find_map(|c| c["harness"].as_str().map(str::to_owned));
+    let mut turn = Map::new();
+    for (k, v) in [
+        ("id", json!(format!("core:{id}"))),
+        ("session_id", session.clone()),
+        ("from_user_id", json!(human)),
+        ("prompt", o["text"].clone()),
+        ("review_json", json!("null")),
+        ("status", json!("completed")),
+        ("assistant_text", json!(answer.join("\n\n"))),
+        ("started_at", json!(now)),
+        ("completed_at", json!(now)),
+        ("native_thread_id", json!(current_native)),
+        ("execution_harness", json!(harness)),
+        ("private_handoff", json!(0)),
+    ] {
+        turn.insert(k.into(), v);
+    }
+    set_row(bundle, "turns", &turn, &["id"]);
+}
+
+/// Marks a carried session-request instruction settled (`accepted`) in the
+/// old engine's bundle, in its row and in its document.
+fn settle_instruction(bundle: &mut Value, id: &str) -> bool {
+    let Some(mut row) = table_rows(bundle, "interaction_instructions")
+        .into_iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+    else {
+        return false;
+    };
+    if !matches!(
+        row.get("phase").and_then(Value::as_str),
+        Some("queued" | "retained" | "retained_unsent" | "pending" | "received")
+    ) {
+        return false;
+    }
+    row.insert("phase".into(), json!("accepted"));
+    let mut doc = parsed(row.get("doc"));
+    if doc.is_object() {
+        doc["phase"] = json!("accepted");
+        row.insert("doc".into(), json!(doc.to_string()));
+    }
+    set_row(bundle, "interaction_instructions", &row, &["id"]);
+    true
+}
+
 fn set_row(bundle: &mut Value, table: &str, values: &Map<String, Value>, key: &[&str]) {
     let t = &mut bundle["tables"][table];
     // A table the base did not carry (no row of this conversation yet) is
@@ -676,14 +752,6 @@ pub fn core_to_old(
         .filter_map(|u| u.get("update_id").and_then(Value::as_i64).map(|i| (i, u)))
         .collect();
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
-    let deliveries = docs("delivery");
-    let current_native = docs("session")
-        .values()
-        .filter(|s| s["state"]["state"] != "archived")
-        .find_map(|s| s["native_session"].as_str().map(str::to_owned));
-    let harness = docs("conversation")
-        .values()
-        .find_map(|c| c["harness"].as_str().map(str::to_owned));
     let mut carry = Vec::new();
     let mut carry_web = Vec::new();
     // Stopped by the human on the new engine: still-queued originals stay
@@ -750,40 +818,7 @@ pub fn core_to_old(
         }
         // An answer the new engine gave becomes a turn of the history (C2).
         if status == "settled" && previous != Some("settled") {
-            let id = o["id"].as_str().unwrap_or_default();
-            let answer: Vec<String> = deliveries
-                .values()
-                .filter(|d| {
-                    d["kind"] == "answer"
-                        && d["covers"]
-                            .as_array()
-                            .is_some_and(|c| c.iter().any(|x| x == id))
-                })
-                .filter_map(|d| d["text"].as_str().map(str::to_owned))
-                .collect();
-            let mut turn = Map::new();
-            for (k, v) in [
-                // This store assigns the id at import, stable per source
-                // (`continuity import`); never an id chosen here.
-                (
-                    "id",
-                    json!(format!("core:{}", o["id"].as_str().unwrap_or_default())),
-                ),
-                ("session_id", session.clone()),
-                ("from_user_id", json!(human)),
-                ("prompt", o["text"].clone()),
-                ("review_json", json!("null")),
-                ("status", json!("completed")),
-                ("assistant_text", json!(answer.join("\n\n"))),
-                ("started_at", json!(now)),
-                ("completed_at", json!(now)),
-                ("native_thread_id", json!(current_native)),
-                ("execution_harness", json!(harness)),
-                ("private_handoff", json!(0)),
-            ] {
-                turn.insert(k.into(), v);
-            }
-            set_row(&mut bundle, "turns", &turn, &["id"]);
+            answer_turn(core, &mut bundle, o, &session, human, now);
         }
     }
     carry_back(core, base, &mut bundle, now, stopped, &mut carry_web)?;
@@ -1322,21 +1357,33 @@ fn carry_back(
                 }
                 r
             });
+            let previous = row.get("phase").and_then(Value::as_str).map(outcome);
             row.insert("phase".into(), json!(status));
             set_row(bundle, "conversation_inputs", &row, &["id"]);
+            // A web original the new engine answered is a turn of the
+            // history too (C2), as a Telegram one is.
+            if outcome(status) == "settled" && previous != Some("settled") {
+                answer_turn(core, bundle, o, &session, human, now);
+            }
             if status == "retained" {
                 let doc = parsed(row.get("doc"));
                 let submit = json!({"binding": doc.get("binding").cloned().unwrap_or(json!("core-m4")), "id": id, "text": o["text"]});
                 carry_web.push(json!({"id": id, "submit": submit.to_string()}));
             }
-        } else if dedup.starts_with("tg:")
-            || dedup.starts_with("instruction:")
-            || dedup.starts_with("general:")
-        {
-            // Telegram originals are carried above. Instructions and general
-            // deliveries stay retained in the old store, which retries them;
-            // one the new engine took stays journaled for good, so it never
-            // runs twice.
+        } else if let Some(id) = dedup.strip_prefix("instruction:") {
+            // An instruction carried to the new engine in the bundle (not
+            // taken from the journal) that the new engine answered is
+            // settled in the old store too, so the old engine's recovery of
+            // retained instructions never runs it a second time (C4, M5
+            // finding). Any other instruction stays as the old store has it:
+            // retained ones are retried there, and one the new engine took
+            // from the journal stays journaled for good.
+            if matches!(phase, "answered" | "resolved") && settle_instruction(bundle, id) {
+                answer_turn(core, bundle, o, &session, human, now);
+            }
+        } else if dedup.starts_with("tg:") || dedup.starts_with("general:") {
+            // Telegram originals are carried above. General deliveries stay
+            // retained in the old store, which retries them.
         } else if o["author"]["kind"] == "module" || o["author"]["kind"] == "conversation" {
             let mut row = Map::new();
             for (k, v) in [
