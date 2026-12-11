@@ -225,35 +225,38 @@ it, the inventory names who and what replaces it for them.
 writing: ITACA, Emma, Oliva, Eko, Pixin, Calipso, C-137 and Noodles. The
 inventory, the evidence per mechanism, the gaps and the open questions for the
 adversarial review are in [core-m0-inventory.md](core-m0-inventory.md). Its
-verdicts supersede the first reading below. In summary:
+verdicts, as corrected by the adversarial review of 2026-12-11 (inventory §7),
+supersede the first reading below. In summary:
 
 | Mechanism | Verdict |
 |---|---|
 | G1 Human originals, ingress order and receipts | **rebuild** (first reading said keep) |
 | G2 Answer delivery and projection to surfaces (results, delivery parts, message bindings, topic publications) | **rebuild** |
-| G3 Sessions, turns and native session binding | **rebuild** (as first reading) |
-| G4 Continuity seeds on harness change | **keep** the seed (core `open(seed?)`); **drop** codex_project_lineage and claude_model_activations (unused on 8 bodies) |
+| G3 Sessions, turns and native session binding | **rebuild** (as first reading). Until A.3 exists, the harness of a conversation is resolved from the adapter's effective binding; if that evidence disagrees with the journal, the discrepancy is recorded and the conversation is held before its move |
+| G4 Continuity seeds on harness change | **keep** the seed (core `open(seed?)`), carried with identity, state and receipts and never consumed by a provoked turn; **drop** codex_project_lineage and claude_model_activations (unused on 8 bodies) |
 | G5 Workspace and relocation | **rebuild** as the required adapter operation `relocate` |
-| G6 Project checkpoints in Gateway | **drop** the Gateway store; the checkpoint is the project revision (C11) |
+| G6 Project checkpoints in Gateway | **drop** the empty Gateway store; the checkpoint is the project revision plus the work record, and the proof that they recover where and how to continue stays (M1 B5 checkpoint case) |
 | G7 Goals | **rebuild** (as first reading) |
-| G8 Goal retries and goal delegation | **drop** |
-| G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop | **drop** the global epoch and the per-input epoch capture; **rebuild** per-conversation stop as `interrupt` plus durable pause |
+| G8 Bounded goal delegation (a scoped, revisioned grant to change another session's goal) | **rebuild** |
+| G8b Goal retries | **drop** |
+| G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop | **rebuild** per-conversation stop as `interrupt` plus durable pause; the global epoch and the per-input epoch capture are dropped |
 | G10 Heartbeat and attention returns | **rebuild small** as a module (as first reading) |
 | G11 Matrix inbox, mailbox and Tribe publication (C6) | **keep** as a module over core events; **drop** interaction_matrix_results (unused) |
-| G12 Old Tribu attention socket | **drop** |
-| G13 Nexus routes | **drop** |
+| G12 Old Tribu attention socket | **drop, conditional**: removed only after J9's Tribu outcomes run on the effective membership path and the configured callers are checked |
+| G13 Nexus execution route (requests, receipts, executions, bindings) | **drop** |
+| G13b Ingress context capture and target validation (the perspective captured with an original, rechecked against speaker and topic at dispatch) | **rebuild** as a field of the Original, set at reception |
 | G14 Static target and arbiter lists | **drop** |
 | G15 Provider fallback | **drop** (as first reading) |
 | G16 Quota refusal and provider exhaustion | **rebuild** as Result `refused_before_work` and a `probe` field |
-| G17 Codex-versus-portable paths and per-harness × surface admission | **drop** the duplicates; one adapter contract |
-| G18 Steer eligibility rules | **drop** the per-kind rules; one queue rule |
+| G17 Harness admission and routing (today: Codex-versus-portable paths and per-harness × surface admission) | **rebuild** as one admission and one adapter contract routed by declared capabilities; the duplicate paths are dropped |
+| G18 Steer of a running turn | **rebuild** as one queue rule with attempt ids; the per-kind, per-harness and per-mode rules are dropped |
 | G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck, fail closed with none |
 | G20 Session requests, consultations, handoffs and arbiter | **rebuild** as A.3 Consultation |
-| G21 Workflows (fan-out from the general to topics) | **drop** as a separate mechanism; its function is a set of Consultations |
+| G21 Workflows (fan-out from the general to topics) | **drop** as a separate mechanism for new work; its function is a set of Consultations. Before a conversation with an "active" workflow moves, its pending obligation, return recipient and what was already delivered are carried, or its closure is shown; a late return satisfies the original obligation once |
 | G22 Conversation creation, enrollment and fork | **keep** as core "create conversation" (with optional seed for a fork); tables rebuilt |
 | G23 Human tasks | **rebuild** as a module with an age bound |
-| G24 Questions and clarifications | **drop** |
-| G25 Voice originals and live context | voice original: **keep** as an Original attachment with transcript; live context: **rebuild** as a voice module with a size bound |
+| G24 Questions and clarifications | **drop** the mechanism; historical questions and answers are carried as history |
+| G25 Voice originals and live context | **rebuild** live context as a voice module with a size bound; the voice original is kept as an Original attachment with its transcript |
 | G26 Observer and activity cards | **rebuild** as a bounded projection module (as first reading) |
 | G27 Integrator stream | **rebuild** as a consumer of the core event outbox; drop the table |
 | G28 Team board | **drop** |

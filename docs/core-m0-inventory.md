@@ -1,6 +1,6 @@
 # Core rewrite M0: inventory and parity baseline
 
-Status: **M0 measured 2026-12-11; awaiting adversarial review** (exit
+Status: **M0 measured 2026-12-11; the points of the adversarial review of 2026-12-11 are adopted (§7); the reviewer re-checks before M0 exits** (exit
 criterion of M0, [core-spec §5](core-spec.md#5-milestones)). This document fills
 [core-spec §3](core-spec.md#3-evaluating-the-mechanisms) with measurements and
 records the parity baseline of [§2.1](core-spec.md#21-parity-journeys-what-gates-each-step).
@@ -96,29 +96,31 @@ and the [mailbox cutover](https://github.com/AlterMundi/daimon-matrix/blob/main/
 |---|---|---|---|---|---|
 | G1 | Human originals, ingress order and receipts | C4, C5 | F10, F13, F14 | **rebuild** (first reading said keep) | C4; A.3 Original, Queue; review B2 |
 | G2 | Answer delivery and projection to surfaces (results, delivery parts, message bindings, topic publications) | C2, C4 | F14, F15, F12 (no retention bound: 64k publication rows and 73k message-binding rows on ITACA) | **rebuild** | C2, C4; A.3 Result and Delivery (per destination and part); review B2, B3; F12 core rule |
-| G3 | Sessions, turns and native session binding | C3 | F2, F9 | **rebuild** (as first reading) | C3; A.3 Session; §4 invariant "harness never taken from a default" |
-| G4 | Continuity seeds on harness change | C3 | — | **keep** the seed (core `open(seed?)`); **drop** codex_project_lineage and claude_model_activations (unused on 8 bodies) | C3; A.3 Session ("a harness change opens a seeded new session") |
+| G3 | Sessions, turns and native session binding | C3 | F2, F9 | **rebuild** (as first reading). Until A.3 exists, the harness of a conversation is resolved from the adapter's effective binding; if that evidence disagrees with the journal, the discrepancy is recorded and the conversation is held before its move | C3; A.3 Session; §4 invariant "harness never taken from a default" |
+| G4 | Continuity seeds on harness change | C3 | — | **keep** the seed (core `open(seed?)`), carried with identity, state and receipts and never consumed by a provoked turn; **drop** codex_project_lineage and claude_model_activations (unused on 8 bodies) | C3; A.3 Session ("a harness change opens a seeded new session") |
 | G5 | Workspace and relocation | C12, C3 | F8, F9 | **rebuild** as the required adapter operation `relocate` | C12; A.3 `relocate`; F9 core rule |
-| G6 | Project checkpoints in Gateway | C2 ("its checkpoint"), C11 | — | **drop** the Gateway store; the checkpoint is the project revision (C11) | C11; C2 |
+| G6 | Project checkpoints in Gateway | C2 ("its checkpoint"), C11 | — | **drop** the empty Gateway store; the checkpoint is the project revision plus the work record, and the proof that they recover where and how to continue stays (M1 B5 checkpoint case) | C11; C2; §2 (B5) |
 | G7 | Goals | C5, C8 | F6 | **rebuild** (as first reading) | C5; A.3 Goal and `goal_sync`; review B4 |
-| G8 | Goal retries and goal delegation | none | F6 (same paths) | **drop** | A.3 Goal ("the core never schedules work for it"); a delegation is a Consultation plus `goal_sync` (B3) |
-| G9 | Stop: global admission epoch, per-input epoch capture, per-conversation stop | C8 | F1, F4 | **drop** the global epoch and the per-input epoch capture; **rebuild** per-conversation stop as `interrupt` plus durable pause | C8; A.3 `interrupt`, Goal pause; review B4; #1454 |
+| G8 | Bounded goal delegation (a scoped, revisioned grant to change another session's goal) | C5, C8 | F6 | **rebuild** | C5, C8; A.3 Goal and Controller; review B3, B4. Acceptance: the outcomes of `tests/goal_delegation_io.py` stay in J5 (grant scope and revision, revocation takes effect, pause keeps spend, the delegate gets no wider operation). `Consultation + goal_sync` qualifies only if it checks the grant's revision and scope when it executes |
+| G8b | Goal retries | none | F6 (same paths) | **drop** | A.3 Goal ("the core never schedules work for it") |
+| G9 | Stop: global admission epoch, per-input epoch capture, per-conversation stop | C8 | F1, F4 | **rebuild** per-conversation stop as `interrupt` plus durable pause; the global epoch and the per-input epoch capture are dropped | C8; A.3 `interrupt`, Goal pause; review B4; #1454 |
 | G10 | Heartbeat and attention returns | C4 (attention returns are originals of a module author) | F1, F2, F10 | **rebuild small** as a module (as first reading) | A.3 (module originals, Result written once); F10 core rule; daimon-alerts |
 | G11 | Matrix inbox, mailbox and Tribe publication (C6) | C6 | F7, F11 | **keep** as a module over core events; **drop** interaction_matrix_results (unused) | C6; tribe-conversation §14-§15; tribe-membership §6.1-§6.2; mailbox cutover runbook |
-| G12 | Old Tribu attention socket | C6 (superseded) | — | **drop** | tribe-membership §6.1 (delivery to the being through its address); G11 replaces it |
-| G13 | Nexus routes | none measured | — | **drop** | no C-item; no request in 30 days on any body |
+| G12 | Old Tribu attention socket | C6 (superseded) | — | **drop, conditional**: removed only after J9's Tribu outcomes run on the effective membership path and the configured callers are checked | tribe-membership §6.1 (delivery to the being through its address); G11 replaces it |
+| G13 | Nexus execution route (requests, receipts, executions, bindings) | none measured | — | **drop** | no C-item; no request in 30 days on any body |
+| G13b | Ingress context capture and target validation (the perspective captured with an original, rechecked against speaker and topic at dispatch) | C2, C4 | — | **rebuild** as a field of the Original, set at reception | C2, C4; A.3 Original (author, audience and return address fixed at reception); review B3. Decisive test: queue an original, change the view, dispatch, and check that the original keeps its captured perspective and its audience, and that a changed speaker or topic is refused |
 | G14 | Static target and arbiter lists | C6 | F7 | **drop** | C6; tribe-membership §6.1 ("Host configuration does not add a sibling") |
 | G15 | Provider fallback | none (breaks C3) | F3 | **drop** (as first reading) | C3; A.3 ("the adapter never chooses another provider"); #1440 |
 | G16 | Quota refusal and provider exhaustion | C3, C4 | F3 | **rebuild** as Result `refused_before_work` and a `probe` field | A.3 Result, `probe`; review I2; J12 |
-| G17 | Codex-versus-portable paths and per-harness × surface admission | none (duplicates) | F2, F5, F8, F9 | **drop** the duplicates; one adapter contract | A.3 descriptor and operations; §4 |
-| G18 | Steer eligibility rules | C4 | F5, F13 | **drop** the per-kind rules; one queue rule | C4; A.3 Turn and `steer`; review B2 |
+| G17 | Harness admission and routing (today: Codex-versus-portable paths and per-harness × surface admission) | C3, C4 | F2, F5, F8, F9 | **rebuild** as one admission and one adapter contract routed by declared capabilities; the duplicate paths are dropped | A.3 descriptor and operations; §4 |
+| G18 | Steer of a running turn | C4 | F5, F13 | **rebuild** as one queue rule with attempt ids; the per-kind, per-harness and per-mode rules are dropped | C4; A.3 Turn and `steer`; review B2 |
 | G19 | Per-turn Matrix body-status check | C1 | F11 | **rebuild**: last verified binding, asynchronous recheck, fail closed with none | C1; A.3 `open`; F11 core rule |
 | G20 | Session requests, consultations, handoffs and arbiter | C6, C4, C5 | F6, F14 | **rebuild** as A.3 Consultation | C6; foundation `/we`; tribe-membership §6.1 (encargos); review B3; J4, J16 |
-| G21 | Workflows (fan-out from the general to topics) | C4, C5 | F14 (a) | **drop** as a separate mechanism; its function is a set of Consultations | A.3 Consultation; review B3 |
+| G21 | Workflows (fan-out from the general to topics) | C4, C5 | F14 (a) | **drop** as a separate mechanism for new work; its function is a set of Consultations. Before a conversation with an "active" workflow moves, its pending obligation, return recipient and what was already delivered are carried, or its closure is shown; a late return satisfies the original obligation once | A.3 Consultation; review B3; C5 |
 | G22 | Conversation creation, enrollment and fork | C2, C12 | — | **keep** as core "create conversation" (with optional seed for a fork); tables rebuilt | C2, C12; A.3 Conversation, Session seed |
 | G23 | Human tasks | none directly (foundation `/human.tell`) | F12 (no age bound) | **rebuild** as a module with an age bound | foundation `/human`, `/human.tell`; F12 core rule |
-| G24 | Questions and clarifications | none | — | **drop** | unused in 30 days on 8 bodies |
-| G25 | Voice originals and live context | C4 (a voice original and its attributed transcript are in the bundle, §2) | F12 (b), F13 (b) | voice original: **keep** as an Original attachment with transcript; live context: **rebuild** as a voice module with a size bound | C4; §2 bundle; F12 core rule |
+| G24 | Questions and clarifications | none | — | **drop** the mechanism; historical questions and answers are carried as history | unused in 30 days on 8 bodies; no open obligation (§2.1) |
+| G25 | Voice originals and live context | C4 (a voice original and its attributed transcript are in the bundle, §2) | F12 (b), F13 (b) | **rebuild** live context as a voice module with a size bound; the voice original is kept as an Original attachment with its transcript | C4; §2 bundle; F12 core rule |
 | G26 | Observer and activity cards | C8 (visibility only) | F15 | **rebuild** as a bounded projection module (as first reading) | A.3 projections; F15 core rule; J13 |
 | G27 | Integrator stream | C2, C6 (the integrating conversation's view of its topics) | F12 (no bound: 59k rows on ITACA) | **rebuild** as a consumer of the core event outbox; drop the table | A.3 Event outbox; tribe-membership §6.1 (integrating conversation) |
 | G28 | Team board | none | — | **drop** | unused on 8 bodies |
@@ -134,26 +136,34 @@ and the [mailbox cutover](https://github.com/AlterMundi/daimon-matrix/blob/main/
 | G38 | Telegram transport and commands | C2 | F15 | **keep** as a transport (TeleDaimon absorbed, §9); command names are mechanisms | C2; §4 transports; F15 core rule |
 | G39 | Owner socket and control commands | C8, C10 | F4 | **rebuild** as typed CLI and MCP operations | C10; §7.3 |
 
-Totals: 39 mechanisms. 7 keep (G4's seed, G11, G22, G32, G36, G37, G38), 21
-rebuild (G25 counts here, although it keeps the voice original) and 11 drop
-(G6, G8, G12, G13, G14, G15, G21, G24, G28, G29, G30). G4, G9, G11 and G17 also
-drop parts of themselves.
+Totals: 41 mechanisms, each counted once by its primary verdict (the first
+bold word of its row).
+- 7 keep: G4, G11, G22, G32, G36, G37 and G38.
+- 23 rebuild: G1, G2, G3, G5, G7, G8, G9, G10, G13b, G16, G17, G18, G19, G20,
+  G23, G25, G26, G27, G31, G33, G34, G35 and G39.
+- 11 drop: G6, G8b, G12 (conditional), G13, G14, G15, G21, G24, G28, G29 and
+  G30.
+
+Inside a primary verdict, G4, G9, G11, G17 and G18 drop parts of
+themselves, and G25 keeps the voice original. After review, G8 and G13 were each split in two (§7), which is why
+the count went from 39 to 41.
 
 ### 2.1 Evidence per mechanism
 
 - **G1 Human originals, ingress order and receipts.** Store: conversation_inputs, interaction_sources, original_ingress_order, incoming_updates, general_telegram_originals, native_input_receipts, telegram_acceptance_reactions, telegram_reaction_lifecycle, telegram_reaction_settlements, telegram_turn_answers, original_status_lines, original_supervision_status; keys original_delivery, held_original_notice, stalled_queue_seen, delivery_failure_notice. Used (IT / EM / OL / EK / PX / CA / C1 / NO): conversation_inputs 30 d: 1150 / 183 / 122 / 201 / 5 / 2 / 16 / 25. Open at read time: uncertain 8 / 0 / 0 / 1 / 0 / 0 / 0 / 0; retained_unsent 19 / 0 / 0 / 1 / 0 / 0 / 0 / 0; preparation_unconfirmed 15 / 7 / 1 / 6 / 0 / 2 / 2 / 0. The function is kept and is the core. Twelve tables and four key families carry it today; none is migrated as a table. Export (M1) must carry every open `uncertain`, `retained_unsent` and `preparation_unconfirmed` original with its receipts.
 - **G2 Answer delivery and projection to surfaces (results, delivery parts, message bindings, topic publications).** Store: interaction_results, interaction_deliveries, interaction_delivery_parts, interaction_delivery_requests, interaction_message_bindings, interaction_requests, interaction_request_links, interaction_instructions, interaction_session_authors, conversation_returns, late_original_packets, general_deliveries, topic_publications, topic_publication_parts, topic_projection_turns, handoff_messages; keys private_projection*, interaction_presentation_gap, telegram_entry_projection. Used (IT / EM / OL / EK / PX / CA / C1 / NO): interaction_results 30 d: 2704 / 21 / 240 / 132 / 0 / 0 / 4 / 0; topic_publications rows: 64475 / 10 / 4191 / 3912 / 0 / 0 / 0 / 0; handoff_messages rows: 72782 / 0 / 5334 / 4589 / 0 / 0 / 0 / 0; late_original_packets rows: 26 / 0 / 0 / 2 / 0 / 0 / 0 / 0. A result is addressed from the originals it covers; projections are bounded and rebuildable (§2 proportionality).
 - **G3 Sessions, turns and native session binding.** Store: sessions, turns, conversation_entry_generations, native_collections, native_recovery_baseline, interaction_native_messages, claude_native_renewals; keys execution_root, active_session, native_recovery_warned. Used (IT / EM / OL / EK / PX / CA / C1 / NO): sessions: 73 / 4 / 62 / 109 / 1 / 1 / 3 / 1 (fleet 254); active in 30 d: 53 / 4 / 42 / 47 / 1 / 1 / 2 / 1; turns 30 d: 10042 / 173 / 894 / 559 / 20 / 17 / 36 / 31; failed turns 30 d: 1615 / 4 / 25 / 64 / 1 / 0 / 6 / 7. `selection_harness` is NULL on 254 of 254 sessions; `codex_thread_id` is set on 225. No session records its harness as a field: the harness is derived per path, which is the F9 class, measured on every body. The journal logged about 9,000 "Native output recovery remains pending" warnings in six days on Oliva and on Eko (G3 is the noisiest mechanism in the logs).
-- **G4 Continuity seeds on harness change.** Store: claude_continuity_seeds, claude_continuity_seed_deliveries, new_topic_harness, codex_project_lineage, claude_model_activations. Used (IT / EM / OL / EK / PX / CA / C1 / NO): seeds pending: 47 / 3 / 60 / 102 / 0 / 1 / 3 / 1; consumed: 17 / 1 / 1 / 4 / 1 / 0 / 0 / 0; codex_project_lineage and claude_model_activations: 0 rows on every body. 217 seeds written at the move to the Claude pool are still pending, which means those conversations have not resumed since. They are in-flight C3 state and must be in the M1 bundle.
+- **G4 Continuity seeds on harness change.** Store: claude_continuity_seeds, claude_continuity_seed_deliveries, new_topic_harness, codex_project_lineage, claude_model_activations. Used (IT / EM / OL / EK / PX / CA / C1 / NO): seeds pending: 47 / 3 / 60 / 102 / 0 / 1 / 3 / 1; consumed: 17 / 1 / 1 / 4 / 1 / 0 / 0 / 0; codex_project_lineage and claude_model_activations: 0 rows on every body. 217 seeds written at the move to the Claude pool are still pending, which means those conversations have not resumed since. They are in-flight C3 state: each is carried with its identity, state and receipts. No turn is provoked to consume one.
 - **G5 Workspace and relocation.** Store: topic_workspace_migrations, sessions.topic_folder; key topic_workspace_settled. Used (IT / EM / OL / EK / PX / CA / C1 / NO): migrations committed: 60 / 4 / 61 / 108 / 1 / 1 / 3 / 1; planned with harness codex: 5 / 1 / 1 / 3 / 1 / 1 / 3 / 1; sessions with own folder: 68 / 4 / 61 / 109 / 1 / 1 / 3 / 1 of 73 / 4 / 62 / 109 / 1 / 1 / 3 / 1. Emma (1), the four children (all 6 of their migrations), ITACA (5), Oliva (1) and Eko (3) have committed migrations planned for `codex`. The children's generals have been served by Claude since 2026-12-10, so their next relocation meets the F9 shape unless the plan reads the harness from the session record. No failure from this was observed. 5 sessions on ITACA and 1 on Oliva have no folder of their own.
-- **G6 Project checkpoints in Gateway.** Store: project_checkpoint_deltas, project_checkpoint_recovery. Used (IT / EM / OL / EK / PX / CA / C1 / NO): 0 rows on every body. Open question Q3: confirm that C2's "checkpoint" is the git revision and work record, since Gateway never stored one.
+- **G6 Project checkpoints in Gateway.** Store: project_checkpoint_deltas, project_checkpoint_recovery. Used (IT / EM / OL / EK / PX / CA / C1 / NO): 0 rows on every body. Gateway never stored a checkpoint. A git revision represents it if, together with the work record, it recovers where and how to continue; that proof is kept (M1 B5 recovers the checkpoint after restore), and the empty tables go.
 - **G7 Goals.** Store: gateway_goals, interaction_goal_controls, goal_control_attempt_receipts, interaction_goal_inputs, goal_failure_observations, goal_recovery_alert_outbox; keys goal_turn, goal_intent, goal_attribution, claude_goal_condition, goal_recovery_backend (native goal stores of each harness: not read). Used (IT / EM / OL / EK / PX / CA / C1 / NO): goal controls rows: 306 / 0 / 3 / 4 / 0 / 0 / 0 / 0; control receipts 30 d: 80 / 0 / 3 / 2 / 0 / 0 / 0 / 0; failure observations 30 d: 67 / 2 / 22 / 13 / 0 / 0 / 6 / 7; goal_turn keys: 915 / 1 / 25 / 28 / 0 / 0 / 2 / 0; gateway_goals: 0 rows on every body. Goal state is spread over six tables, five key families and each harness's native store; gateway_goals itself is empty everywhere.
-- **G8 Goal retries and goal delegation.** Store: goal_retries, goal_delegations. Used (IT / EM / OL / EK / PX / CA / C1 / NO): goal_retries rows: 10 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (0 in 30 d); goal_delegations rows: 1 / 0 / 0 / 0 / 0 / 0 / 0 / 0. Dependent: `tests/goal_delegation_io.py` in J5. Open question Q4.
+- **G8 Bounded goal delegation.** Store: goal_delegations (with interaction_goal_controls carrying the delegation revision). Used (IT / EM / OL / EK / PX / CA / C1 / NO): goal_delegations rows: 1 / 0 / 0 / 0 / 0 / 0 / 0 / 0. One row is little use, but it is the only proof of what a delegation authorizes: a consultation shows who asked for work, not a current grant to change the target's goal. `tests/goal_delegation_io.py` stays in J5 with its outcomes. M0 first said drop; corrected after review (§7).
+- **G8b Goal retries.** Store: goal_retries. Used: rows 10 / 0 / 0 / 0 / 0 / 0 / 0 / 0, 0 in 30 d.
 - **G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop.** Store: stop_operations; keys stop_admission_epoch, stop_input_epoch, stopped_turn. Used (IT / EM / OL / EK / PX / CA / C1 / NO): stop_operations rows: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0; stop_input_epoch keys: 8007 / 0 / 1448 / 1363 / 0 / 0 / 0 / 0; stopped_turn keys: 10 / 0 / 0 / 0 / 0 / 0 / 0 / 0; audit stop_order_interrupt: 3 / 0 / 0 / 0 / 0 / 0 / 0 / 0. About 10,800 originals still carry a captured stop epoch (the F1 class).
 - **G10 Heartbeat and attention returns.** Store: keys heartbeat_execution, heartbeat_control, heartbeat_producer, heartbeat_production_recovery, heartbeat_resources (+ heartbeat_sysops, heartbeat_window_renewal on ITACA); mailbox_observations. Used (IT / EM / OL / EK / PX / CA / C1 / NO): heartbeat_execution keys: 16 / 16 / 16 / 16 / 16 / 16 / 16 / 16 (a bounded ring of 16 per body); producer/control state on every body. The store keeps no heartbeat history beyond 16 executions per body, so 30-day use is not measurable from the store; it runs on all 8 bodies (receipts of 2026-12-10).
 - **G11 Matrix inbox, mailbox and Tribe publication (C6).** Store: interaction_matrix_inbox, interaction_matrix_requests, interaction_matrix_results, conversation_matrix_publications, conversation_matrix_publication_retention, mailbox_observations, distribution_jobs; key matrix-inbox-cursor. Used (IT / EM / OL / EK / PX / CA / C1 / NO): inbox 30 d: 83 / 12 / 37 / 17 / 8 / 9 / 10 / 10; matrix requests 30 d: 18 / 0 / 1 / 0 / 0 / 0 / 0 / 0; publications rows: 3 / 1 / 3 / 1 / 3 / 1 / 3 / 3; interaction_matrix_results: 0 rows everywhere. The only Gateway path between beings that is used on all 8 bodies.
-- **G12 Old Tribu attention socket.** Store: tribu_admissions; key tribu_thread; config [tribu]. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0, 0 in 30 d. Dependent: `tests/tribu_io.py` in J9. Open question Q5.
-- **G13 Nexus routes.** Store: nexus_bindings, nexus_requests, nexus_receipts, nexus_executions, nexus_input_context; config [[nexus.routes]]. Used (IT / EM / OL / EK / PX / CA / C1 / NO): requests: 3 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all time) (0 in 30 d); input captures 30 d: 20 / 0 / 0 / 0 / 0 / 0 / 0 / 0. ITACA still captures a Nexus context on some inputs without any request following.
+- **G12 Old Tribu attention socket.** Store: tribu_admissions; key tribu_thread; config [tribu]. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0, 0 in 30 d. Dependent: `tests/tribu_io.py` in J9, which also protects pause, deadline, single admission, restart without replay and the handling of an undetermined turn; receiving a message over Matrix covers only part of that. Callers (read 2026-12-11): `[tribu]` is configured only on ITACA (mode `interaction`, the Tribu human path), and its socket was listening with no connected client at read time. Beyond Gateway's own config templates, the only files that name it are daimon-matrix experiment state from October. No other body configures it.
+- **G13 Nexus routes.** Store: nexus_bindings, nexus_requests, nexus_receipts, nexus_executions, nexus_input_context; config [[nexus.routes]]. Used (IT / EM / OL / EK / PX / CA / C1 / NO): requests: 3 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all time) (0 in 30 d); input captures 30 d: 20 / 0 / 0 / 0 / 0 / 0 / 0 / 0. The 20 captures in 30 d are not orphans: `input_prompt` reads the capture when it prepares the original's text, and `validate_input_target` checks at dispatch that it still belongs to the same speaker and topic (`src/app/nexus.rs`). Both run whether or not a Nexus request follows. That function is G13b; only the execution route is dropped. M0 first dropped both; corrected after review (§7).
 - **G14 Static target and arbiter lists.** Store: config interaction.targets, matrix_targets, arbiter_topics. Used (IT / EM / OL / EK / PX / CA / C1 / NO): Journal: "interaction.matrix_targets is ignored" at every start on ITACA, Oliva and Eko. Already ignored at run time; only the config and its parser remain.
 - **G15 Provider fallback.** Store: provider_fallbacks; audit provider_fallback_*. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all returned); audit provider_fallback_started: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0.
 - **G16 Quota refusal and provider exhaustion.** Store: general_quota_refusals, provider_exhaustion. Used (IT / EM / OL / EK / PX / CA / C1 / NO): quota refusals: 4 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all time); exhaustion records: 1 / 0 / 0 / 1 / 0 / 0 / 0 / 0 (all time); Eko journal: 10 usage-limit turn failures (ERROR) in 6 days.
@@ -161,10 +171,10 @@ drop parts of themselves.
 - **G18 Steer eligibility rules.** Store: audit turn_steered. Used (IT / EM / OL / EK / PX / CA / C1 / NO): turn_steered (all time): 2348 / 0 / 212 / 541 / 0 / 0 / 0 / 0.
 - **G19 Per-turn Matrix body-status check.** Store: no table (turn start path). Used (IT / EM / OL / EK / PX / CA / C1 / NO): Every turn start. On the four children the Matrix body daemon did not answer `runtime.status` on 2026-12-10 (children receipts).
 - **G20 Session requests, consultations, handoffs and arbiter.** Store: interaction_session_requests, interaction_session_withdrawals, arbiter_consultations, interaction_handoff_acknowledgements, interaction_handoff_acknowledgement_audience, interaction_handoff_clarifications, conversation_request_order. Used (IT / EM / OL / EK / PX / CA / C1 / NO): session requests rows: 795 / 0 / 7 / 9 / 0 / 0 / 0 / 0 (open "requested": 21 / 0 / 1 / 3 / 0 / 0 / 0 / 0); withdrawals rows: 6263 / 0 / 0 / 0 / 0 / 0 / 0 / 0; arbiter consultations: 11 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all time). Withdrawals (6,263 on ITACA) outnumber requests eight to one and are never pruned (F12).
-- **G21 Workflows (fan-out from the general to topics).** Store: interaction_workflows; key workflow_return_local. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 211 / 4 / 50 / 56 / 0 / 0 / 2 / 0; still "active": 0 / 2 / 40 / 49 / 0 / 0 / 1 / 0; workflow_return_local keys: 5230 / 21 / 119 / 47 / 25 / 23 / 28 / 25. 89 workflows are still "active" on Oliva (40) and Eko (49). Q6: are they work in flight, or records that were never closed? They must be settled or carried before M5 (C5).
+- **G21 Workflows (fan-out from the general to topics).** Store: interaction_workflows; key workflow_return_local. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 211 / 4 / 50 / 56 / 0 / 0 / 2 / 0; still "active": 0 / 2 / 40 / 49 / 0 / 0 / 1 / 0; workflow_return_local keys: 5230 / 21 / 119 / 47 / 25 / 23 / 28 / 25. 89 workflows are still "active" on Oliva (40) and Eko (49). The label does not tell live work from an old record. The mechanism is retired for new work. Before each affected conversation moves (40 on Oliva, 49 on Eko, 2 on Emma, 1 on C-137), its pending obligation, the recipient of the return and what was already delivered are carried, or its closure is shown. A late return satisfies the original obligation exactly once.
 - **G22 Conversation creation, enrollment and fork.** Store: interaction_creations, interaction_creation_receipts, interaction_enrollments; audit fork_*. Used (IT / EM / OL / EK / PX / CA / C1 / NO): creations: 38 / 3 / 28 / 5 / 0 / 0 / 2 / 0 (all time); forks requested: 6 / 0 / 6 / 0 / 0 / 0 / 0 / 0.
 - **G23 Human tasks.** Store: human_interactions, human_interaction_messages. Used (IT / EM / OL / EK / PX / CA / C1 / NO): rows: 242 / 14 / 87 / 128 / 2 / 1 / 3 / 3; 30 d: 83 / 14 / 40 / 34 / 1 / 0 / 0 / 2; pending: 0 / 4 / 22 / 72 / 1 / 1 / 0 / 2. Used on every body. 102 tasks are pending with no bound, 72 of them on Eko.
-- **G24 Questions and clarifications.** Store: question_messages, question_answers, interaction_clarifications, interaction_handoff_clarifications. Used (IT / EM / OL / EK / PX / CA / C1 / NO): question rows: 7 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (0 in 30 d); clarifications: 0 everywhere. Dependent: `tests/questions_io.py` (no journey).
+- **G24 Questions and clarifications.** Store: question_messages, question_answers, interaction_clarifications, interaction_handoff_clarifications. Used (IT / EM / OL / EK / PX / CA / C1 / NO): question rows: 7 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (0 in 30 d); clarifications: 0 everywhere. Open obligations (ITACA, read-only, 2026-12-11): 3 turns asked questions, 2 were answered, and the third turn is `cancelled` (newest question 2026-10-10). No question obligation is open. The originals and the historical answers are carried as history. Dependent: `tests/questions_io.py` (no journey).
 - **G25 Voice originals and live context.** Store: interaction_voice_inputs, live_context; key foreground_context_local; sidecar <journal>.voice, .telegram-voice; ASR cache. Used (IT / EM / OL / EK / PX / CA / C1 / NO): voice inputs: 12 / 0 / 0 / 0 / 0 / 0 / 0 / 0 (all time); live_context rows: 67 / 2 / 0 / 27 / 1 / 4 / 3 / 8; voice sidecar files: 115 / 10 / 2 / 14 / 2 / 9 / 4 / 11. 30-day use of live context is not measurable from the store (no timestamp).
 - **G26 Observer and activity cards.** Store: interaction_observer_attempts, interaction_observer_checks, interaction_observer_cards, interaction_observer_activity; separate activity service. Used (IT / EM / OL / EK / PX / CA / C1 / NO): observer attempts 30 d: 69 / 1 / 5 / 5 / 0 / 0 / 0 / 0; uncertain: 9 / 0 / 0 / 1 / 0 / 0 / 0 / 0. Not used on the four children.
 - **G27 Integrator stream.** Store: integrator_stream, integrator_stream_backfills (trigger-fed from source tables). Used (IT / EM / OL / EK / PX / CA / C1 / NO): 30 d: 41047 / 635 / 3272 / 2302 / 50 / 30 / 89 / 76. Already event-shaped: a single trigger writer in the same transaction, which is the outbox pattern.
@@ -193,8 +203,9 @@ drop parts of themselves.
   Observer and live context become bounded modules. Voice originals become
   core attachments.
 - **Rows the first reading did not have:** continuity seeds (G4), project
-  checkpoints (G6), goal retries and delegation (G8), the old Tribu socket
-  (G12), Nexus (G13), human tasks (G23), the repetition guard (G30), failure
+  checkpoints (G6), goal delegation (G8) and goal retries (G8b), the old Tribu
+  socket (G12), the Nexus route (G13) and the ingress context capture (G13b),
+  human tasks (G23), the repetition guard (G30), failure
   supervision (G31), the audit log (G35) and the paired human (G36).
 - **Confirmed as read:** native session binding, goals, heartbeat, provider
   fallback, global Stop, static lists, duplicate paths, the body-status check,
@@ -204,13 +215,13 @@ drop parts of themselves.
 
 | Dropped | Who uses it | What replaces it |
 |---|---|---|
-| G8 goal retries, delegation | ITACA only (10 retries, none in 30 d; 1 delegation ever); journey J5 (`goal_delegation_io.py`) | Consultation + `goal_sync`; J5's delegation case is rewritten as a consultation or dropped under rule 4 (Q4) |
-| G12 Tribu attention socket | ITACA config `[tribu]`; journey J9 (`tribu_io.py`) | G11 Matrix inbox; J9's Tribu case moves to the fake Matrix host (Q5) |
-| G13 Nexus | ITACA config `[[nexus.routes]]` (3 requests ever, none in 30 d) | nothing (no function found) |
+| G8b goal retries | ITACA only (10 retries, none in 30 d) | nothing: the core never schedules work for a goal. Goal delegation (G8) is **not** dropped, and its J5 results stay |
+| G12 Tribu attention socket | ITACA config `[tribu]` (no client connected at read time; no other body configures it); journey J9 (`tribu_io.py`) | the effective membership path (G11). Before the socket is removed, J9's Tribu outcomes (pause, deadline, single admission, restart without replay, undetermined turn) must pass on that path and the configured callers must be checked again |
+| G13 Nexus execution route | ITACA config `[[nexus.routes]]` (3 requests ever, none in 30 d) | nothing for the route itself. The captured perspective and target check it shared are kept as G13b |
 | G14 static lists | config on ITACA, Oliva and Eko (already ignored at run time) | live signed membership (C6) |
 | G15 provider fallback | none since #1440 | quota is a refusal (G16) |
-| G21 workflows | the integrating conversations of ITACA, Oliva, Eko, Emma and C-137; 92 still "active" | Consultations; the active ones are settled or carried before M5 (Q6) |
-| G24 questions | ITACA, none in 30 d; `tests/questions_io.py` | none needed |
+| G21 workflows | the integrating conversations of ITACA, Oliva, Eko, Emma and C-137; 92 still "active" (OL 40, EK 49, EM 2, C1 1) | Consultations for new work; per affected conversation, the pending obligation, the return recipient and what was delivered are carried, or closure is shown, before it moves |
+| G24 questions | ITACA, none in 30 d (no open obligation); `tests/questions_io.py` | none; historical questions and answers are carried as history |
 | G28, G29 team board, merge | nobody (0 rows) | — |
 | G30 repetition guard | nobody (it never tripped) | the adapter's brake (review B4) |
 
@@ -246,11 +257,11 @@ exercise it today, as read from the test code.
 | J2 | C4, C5 | F1 | Parity soak faults, each once in `--smoke` | Per fault: invariants held and the topic serves again | **passes**: `worker_crash`, `gateway_restart`, `telegram_restart`, `acp_reconnect`, `quota_refusal`, `expired_permits`, `deploy_rollback` all `held=True serves_after=True` | F1 **not exercised** here: no fault advances a stop epoch. F1 is covered by J7 (global Stop refused, no epoch change) |
 | J3 | C4 | F5, F13 | `media_steer_io.py`, `conversation_live_response_http_io.py` (text-io-conversation); `ingress_io.py` steer modes (text-io-questions) | Exit 0 | **passes** | F13(a) partly (the accepted and stalled steer modes of ingress_io); F13(b), a voice clip steered into a Claude-served general, **not found** in these scripts; the lost steer acknowledgement case is M1 |
 | J4 | C2, C4 | F14 | `session_requests_io.py`, `handoff_direct_work_io.py` (text-io-interaction); `routed_native_returns_io.py`, `workflow_native_returns_io.py` (text-io-native-returns); `late_originals_io.py` (text-io-conversation) | Exit 0 | **passes** (text-io-interaction failed on attempt 1 in `semantic_routing_io.py`, which is not a J4 script, and passed on rerun; recorded as a flake) | F14(b), a late packet of web-only originals, **not exercised** (rule 5: M1 adds it); consultation in both directions: M1 |
-| J5 | C5, C8 | F6 | `goal_controls_io.py`, `goal_activation_io.py`, `goal_delegation_io.py`, `goal_recovery_io.py`, `goal_inspection_io.py`, `goal_objective_repair_io.py`, `warm_controller_io.py` (text-io-native-returns) | Exit 0 | **passes** | F6 outside a Gateway turn **not exercised**: `warm_controller_io.py` reaches the controller through a turn-local access file. The combined J5/J7 sequence is M1 |
+| J5 | C5, C8 | F6 | `goal_controls_io.py`, `goal_activation_io.py`, `goal_delegation_io.py`, `goal_recovery_io.py`, `goal_inspection_io.py`, `goal_objective_repair_io.py`, `warm_controller_io.py` (text-io-native-returns) | Exit 0 | **passes** | F6 outside a Gateway turn **not exercised**: `warm_controller_io.py` reaches the controller through a turn-local access file. The combined J5/J7 sequence is M1. The delegation outcomes of `goal_delegation_io.py` stay in J5 (G8) |
 | J6 | C4 | F1, F2, F10 | `heartbeat_io.py` plain (text-io-native-returns), `--inbox`, `--mailbox`, `--terminal-recovery` (text-io-matrix); `heartbeat_review_io.py` (text-io-native-returns) | Exit 0 | **passes** | F10 (`retained_unsent` then a generic settlement) **not exercised**: no test mentions `retained_unsent` (rule 5: M1 adds it). F2 (a general with no Codex thread) not found |
 | J7 | C8 | F4 | `stopping_io.py` (text-io-soak-lifecycle) | Exit 0 | **passes**: "global Stop refused on Telegram, terminal and owner socket with no fence, operation or epoch change; per-topic Stop still works" | F4 exercised as a refusal. Pause across restart and lease expiry: M1 |
 | J8 | C3, C12 | F8, F9 | `workspace_settle_io.py`, `topic_projection_io.py --migration` (text-io-artifacts); `session_workspace_http_io.py` (text-io-conversation); `topic_harness_migration_io.py` (activity) | Exit 0 | **passes** | F9 (migration of a Claude-served general) **not exercised** (rule 5: M1 adds it) |
-| J9 | C6 | F7, F11 | `matrix_conversation_http_io.py` plain and `--funded`, `matrix_publication_http_io.py`, `foreground_signed_io.py` (text-io-matrix); `tribu_io.py` (text-io-soak-lifecycle) | Exit 0 | **passes** (the matrix-host job was skipped by the path filter; the same scripts ran in text-io-matrix) | F11 (a stalled body-status call) **not exercised** (rule 5: M1 adds it) |
+| J9 | C6 | F7, F11 | `matrix_conversation_http_io.py` plain and `--funded`, `matrix_publication_http_io.py`, `foreground_signed_io.py` (text-io-matrix); `tribu_io.py` (text-io-soak-lifecycle) | Exit 0 | **passes** (the matrix-host job was skipped by the path filter; the same scripts ran in text-io-matrix) | F11 (a stalled body-status call) **not exercised** (rule 5: M1 adds it). `tribu_io.py`'s outcomes (pause, deadline, single admission, restart without replay, undetermined turn) move to the effective membership path before G12 is removed |
 | J10 | C1 | — | `standing_identity_parity_io.py`, `standing_identity_render_io.py` (text-build); `harness_identity_appendix.py static` (text-workers) | Exit 0 | **passes** | — |
 | J11 | C2, C7 | — | `conversation_http_io.py`, `gateway_client_conformance_io.py --holodeck` (text-io-conversation); `topic_projection_io.py` (text-io-soak-lifecycle, and `--external` in text-io-artifacts); `artifacts_io.py`, `artifact_return_io.py`, `artifact_projection_io.py` plain and `--external` (text-io-artifacts) | Exit 0 | **passes** | — |
 | J12 | C3, C4 | F3 | `provider_quota_io.py` (text-io-conversation); soak fault `quota_refusal` | Exit 0; fault held | **passes** | F3 exercised (the test asserts that no other provider is called and no fallback is recorded). Quota after acceptance (review I2): M1 |
@@ -284,34 +295,55 @@ Message shapes only: digits are folded to N and key=value fields are cut.
 | C-137 | 2026-12-10T13:52 → 2026-12-10T21:21 | 8 | 0 | 0 | — |
 | Noodles | 2026-12-05T09:19 → 2026-12-10T21:21 | 9 | 0 | 0 | — |
 
-## 6. Open questions for the adversarial reviewer
+## 6. Questions put to the adversarial reviewer, and their resolution
 
-1. **Q1 Counting by store, not by use.** Rows are evidence of use. They do not
-   show who relies on a mechanism. Are any *drop* verdicts (G6, G8, G12, G13,
-   G24, G30) relied on by a person or daimon who never writes to these tables?
-2. **Q2 Seeds pending.** 217 continuity seeds are pending since the move to the
-   Claude pool. Should M1 carry them as they are, or should each conversation's
-   next live exchange consume them before its move?
-3. **Q3 Checkpoint.** `project_checkpoint_*` is empty on every body. Is C2's
-   "its checkpoint" the project revision of C11 (git and work record)? If it
-   is, the §2 bundle's "checkpoint recovered after restore" is a C11 check.
-4. **Q4 Goal delegation.** One row ever, but J5 has a script for it. Rewrite it
-   as a consultation, or drop it under rule 4?
-5. **Q5 Tribu socket.** Unused for 30 days. `tests/tribu_io.py` is in J9. Is
-   any Tribe path still served only by it?
-6. **Q6 Active workflows.** 89 are "active" on Oliva and Eko. Is this work in
-   flight (C5) or records that were never closed (F12)? Settling them needs an
-   owner decision per body and is not an M0 action.
-7. **Q7 Harness as a field.** No session records its harness, and F9's shape is
-   present on Emma and the children: migrations were planned for `codex` while
-   Claude serves. Is this enough to add a no-default-harness check to M1's
-   export, ahead of A.3?
-8. **Q8 Baselines M0 could not give.** The 30-day journal window, the
-   owner-socket call counts and a quiet-host soak latency for M3 are missing.
-   Which of them, if any, must exist before M0 exits?
-9. **Q9 Multi-human.** None was found: one human author per body and no shared
-   conversation. Does that settle §6.4 for now, given tribe-conversation §9
-   (humans participate through their daimons)?
+The review of 2026-12-11 answered each question (§7).
+
+1. **Q1 Counting by store, not by use.** Answered: G13 and G8 had dependents
+   the store counts did not show. Both verdicts are corrected (G13 → G13 +
+   G13b, G8 → G8 + G8b). G6, G12, G24 and G30 stand, with the conditions
+   added to their rows.
+2. **Q2 Seeds pending.** Each seed is carried with its identity, state and
+   receipts. No turn is provoked to consume one (G4).
+3. **Q3 Checkpoint.** A git revision is the checkpoint if, together with the
+   work record, it recovers where and how to continue. That proof is kept and
+   the empty table goes (G6).
+4. **Q4 Goal delegation.** It is a rebuild in C5/C8, and J5 keeps its results
+   (G8).
+5. **Q5 Tribu socket.** Retired only after J9's Tribu outcomes run on the
+   effective membership path and the callers are checked (G12).
+6. **Q6 Active workflows.** The mechanism is retired for new work. Each
+   affected conversation carries its obligation or shows its closure before
+   it moves (G21).
+7. **Q7 Harness as a field.** The harness is resolved from the adapter's
+   effective binding. A discrepancy is recorded and holds that conversation
+   before its move (G3).
+8. **Q8 Baselines M0 could not give.** The functional baseline and the
+   declared gaps are accepted. Frequencies that cannot be observed stay
+   unknown: no 30-day wait and no per-call instrumentation of the owner
+   socket. Latency is measured on a quiet host for M3.
+9. **Q9 Multi-human.** One human per conversation is enough for this
+   migration. Authorship and audience stay recorded per original (G36, A.3).
+
+## 7. Adversarial review of 2026-12-11 and how each point was resolved
+
+Reviewer: SabioGPT (Astra), reading this document at `1f337583` together with
+M1. The review is a design and code reading, with no live controls exercised.
+Its verdict: the inventory of the eight bodies and the J1-J15 baseline are
+accepted, and M0 exits once the two blocking verdicts are corrected. The full
+review is kept in the maintainers' private operations record.
+
+| # | Point | Resolution | Where |
+|---|---|---|---|
+| R1 (blocking) | G13 dropped a function with a live consumer: 20 ingress captures, read by `input_prompt` and checked by `validate_input_target` even when no Nexus request follows | **Adopted.** Split into G13 (execution route, drop) and G13b (perspective captured with the original and target validation, rebuild as a field of the Original). Decisive test: queue an original, change the view, dispatch, and check that the captured perspective and audience are kept | G13, G13b; §2.3 |
+| R2 (blocking) | G8 would delete the only proof of what a goal delegation authorizes (grant scope and revision, revocation, pause keeps spend, no wider operation) | **Adopted.** G8 is a rebuild in C5/C8 and J5 keeps those outcomes; `Consultation + goal_sync` qualifies only if it checks the grant's revision and scope when it executes. Retries are split off as G8b (drop) | G8, G8b; §2.3; §4 J5 |
+| R3 | 217 pending seeds; 254 sessions with `selection_harness` NULL | **Adopted.** Each seed is carried with its identity, state and receipts, and no turn is provoked to consume it. The harness is resolved from the adapter's effective binding, and a discrepancy is recorded and holds that conversation before its move | G4, G3 |
+| R4 | 92 workflows labelled "active" | **Adopted.** Retired for new work. Per affected conversation (OL 40, EK 49, EM 2, C1 1), the pending obligation, the return recipient and what was delivered are carried, or its closure is shown. A late return satisfies the original obligation once | G21; §2.3 |
+| R5 | G12: J9 protects more than message receipt | **Adopted.** The drop is conditional: J9's Tribu outcomes run on the effective membership path first, and the callers are checked. Callers read now: configured only on ITACA, with no client connected at read time | G12; §2.3 |
+| R6 | G6 checkpoint; G24 open questions | **Adopted.** The checkpoint proof is kept; the empty table goes. Questions measured: 3 asked, 2 answered, and the third belongs to a cancelled turn, so no question obligation is open. History is carried | G6, G24 |
+| R7 | Logs, owner socket, latency, participants | **Adopted** as stated: frequencies that cannot be observed stay unknown; latency on a quiet host for M3; one human, with authorship and audience per original | §1.3, §4, G36 |
+| R8 | Keep the distinction between "journey passes" and "class exercised" | **Kept** | §4 |
+| R9 | G17 and G18 need an explicit primary verdict that matches the totals | **Adopted.** Both are **rebuild** (one admission and adapter contract; one steer rule), and the dropped duplicate paths and per-kind rules are details. Totals are recounted by primary verdict | G17, G18; §2 totals |
 
 ## Appendix A. Rows per table and body
 
