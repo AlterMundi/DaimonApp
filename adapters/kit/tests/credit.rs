@@ -109,3 +109,17 @@ fn an_earlier_attempt_with_its_own_entry_leaves_the_later_one_its_entry() {
     );
     assert_eq!(a[0].ack, Some(SteerAck::Incorporated));
 }
+
+#[test]
+fn a_partial_match_does_not_account_for_an_earlier_attempt() {
+    // Review M3 r4, point 2: "seguí" sent at 2 and at 3; the history holds
+    // "seguí esperando" at 2 and one "seguí" at 4. Only an exact entry can be
+    // a steer's own; the one at 4 may be either attempt's: neither is credited.
+    let mut a = [
+        steer("a1", "seguí", Some(2), None),
+        steer("a2", "seguí", Some(3), None),
+    ];
+    run(&[(2, "seguí esperando"), (4, "seguí")], &mut a, &[]);
+    assert_eq!(a[0].ack, None);
+    assert_eq!(a[1].ack, None);
+}

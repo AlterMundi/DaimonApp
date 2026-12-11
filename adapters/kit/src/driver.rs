@@ -607,9 +607,10 @@ pub fn credit(
             let mut taken = vec![false; history.len()];
             let mut unaccounted = 0;
             for b in earlier {
-                let own = history.iter().enumerate().position(|(i, (pos, t))| {
-                    !taken[i] && *pos >= b && *pos < k && render::norm(t).contains(&want)
-                });
+                let own = history
+                    .iter()
+                    .enumerate()
+                    .position(|(i, (pos, t))| !taken[i] && *pos >= b && *pos < k && same(t));
                 match own {
                     Some(i) => taken[i] = true,
                     None => unaccounted += 1,

@@ -222,6 +222,22 @@ def k3():
         ev = w.wait('goal_synced', 5)
         assert ev and ev['revision'] == 4, f'D not synced after its own retry: {ev}'
         assert time.time() - start > 3.3, 'synced before the retry was answered'
+        # Reversed completion (review M3 r3, round 4, point 1): E's write is
+        # answered late, F (asked after it) would be answered at once. Writes
+        # go one at a time, so F is written after E: when both are done the
+        # native goal is F, and F is synced only after its own write.
+        (state / 'goal-fault.json').write_text(json.dumps({'delay_by': {'Objective E': 2000}}))
+        w.send(goal(5, 'Objective E'))
+        time.sleep(0.2)
+        w.send(goal(6, 'Objective F'))
+        start = time.time()
+        ev = w.wait('goal_synced', 6)
+        assert ev and ev['revision'] == 6, f'F not synced: {ev}'
+        assert time.time() - start > 1.5, 'F synced before the earlier write ended'
+        time.sleep(2.5)
+        native = [json.loads(p.read_text()).get('goal') for p in (state / 'codex-threads').glob('*.json')]
+        assert native and all((g or {}).get('objective') == 'Objective F' for g in native), \
+            f'a late write restored an older goal: {native}'
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
