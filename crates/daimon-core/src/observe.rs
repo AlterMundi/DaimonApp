@@ -47,8 +47,11 @@ pub struct ConversationView {
     pub revision: u64,
     /// Session state name.
     pub session_state: String,
-    /// Stopped by the human.
+    /// Stopped by the human (durable from the request on).
     pub stopped: bool,
+    /// `stopping` while the interrupt is requested but not confirmed,
+    /// `stopped` once confirmed, `None` when not stopped.
+    pub stop_state: Option<String>,
     /// Workspace.
     pub workspace: String,
     /// A relocation the adapter has not confirmed.
@@ -136,6 +139,13 @@ impl Core {
                         SessionState::Archived => "archived".into(),
                     }),
                     stopped: c.stop.is_some(),
+                    stop_state: c.stop.as_ref().map(|s| {
+                        if s.confirmed_at.is_some() {
+                            "stopped".to_string()
+                        } else {
+                            "stopping".to_string()
+                        }
+                    }),
                     workspace: c.workspace.clone(),
                     relocating_to: session.and_then(|s| s.relocating_to.clone()),
                     native_session: session.and_then(|s| s.native_session.clone()),

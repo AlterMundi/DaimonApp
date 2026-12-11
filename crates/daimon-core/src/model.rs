@@ -811,8 +811,14 @@ pub struct Session {
 pub struct StopRecord {
     /// Who stopped it.
     pub by: Author,
-    /// When.
+    /// When the stop was requested; from then on it is durable and nothing
+    /// new starts.
     pub at: Timestamp,
+    /// When the stop was confirmed: the running turn's interrupt was
+    /// acknowledged by its outcome or its worker was seen to end. Until then
+    /// the human is told the conversation is stopping, not stopped.
+    #[serde(default)]
+    pub confirmed_at: Option<Timestamp>,
 }
 
 /// The identity the conversation is served as (a being in one embodiment).

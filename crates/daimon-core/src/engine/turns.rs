@@ -241,6 +241,19 @@ impl Core {
         if t.state != TurnState::Preparing || &t.session != sid {
             return;
         }
+        // A stop, a hold or an interrupt requested before the adapter
+        // prepared: nothing is committed. The turn is withdrawn (its originals
+        // are proven unsent and wait) and the adapter drops what it prepared.
+        let stopped = self
+            .state
+            .conversations
+            .get(&t.conversation)
+            .is_some_and(|c| c.stop.is_some());
+        if stopped || t.interrupt_requested.is_some() || self.held(&t.conversation, sid) {
+            self.finish_withdrawn(&t);
+            self.send(sid, Request::Interrupt { turn: turn.clone() });
+            return;
+        }
         // Exposure is recorded (and committed) before commit is sent.
         for mut a in self.attempts_of(turn) {
             if a.state == AttemptState::Pending {
@@ -1042,7 +1055,10 @@ impl Core {
             .state
             .turns
             .values()
-            .filter(|t| t.state == TurnState::Running)
+            .filter(|t| {
+                t.state == TurnState::Running
+                    || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())
+            })
             .cloned()
             .collect();
         for t in live {
@@ -1070,7 +1086,9 @@ impl Core {
         turn.interrupt_requested = Some((self.now, reason));
         self.put_turn(turn.clone());
         match self.link(&t.session).caps().interrupt {
-            Some(InterruptSupport::Native) if turn.state == TurnState::Running => {
+            Some(InterruptSupport::Native)
+                if matches!(turn.state, TurnState::Running | TurnState::Preparing) =>
+            {
                 self.send(&t.session, Request::Interrupt { turn: t.id.clone() });
             }
             _ => {

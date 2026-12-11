@@ -145,7 +145,37 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.confirm_stop(&id);
             self.pump_conversation(&id);
+        }
+    }
+
+    /// A requested stop is confirmed once no turn of the conversation can
+    /// still run: its interrupt was acknowledged by an outcome, the turn was
+    /// withdrawn before commit, or its worker was seen to end. Only then is
+    /// the human told it stopped.
+    fn confirm_stop(&mut self, id: &ConversationId) {
+        let Some(mut conv) = self.state.conversations.get(id).cloned() else {
+            return;
+        };
+        let Some(stop) = conv.stop.as_mut() else {
+            return;
+        };
+        if stop.confirmed_at.is_some() || self.live_turn_of(id).is_some() {
+            return;
+        }
+        stop.confirmed_at = Some(self.now);
+        self.put_conversation(conv);
+        self.emit(EventKind::StopChanged {
+            conversation: id.clone(),
+            stopped: true,
+        });
+        if let Some(home) = self.home_address(id) {
+            self.notice(
+                home,
+                Vec::new(),
+                "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+            );
         }
     }
 

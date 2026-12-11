@@ -578,3 +578,105 @@ fn commit_failure_sends_nothing_and_recovers_once() {
         1
     );
 }
+
+fn stop_state(s: &Sim, conv: &str) -> Option<String> {
+    s.obs()
+        .conversations
+        .into_iter()
+        .find(|v| v.id.as_str() == conv)
+        .and_then(|v| v.stop_state)
+}
+
+fn stopped_notices(s: &Sim) -> usize {
+    s.obs()
+        .deliveries
+        .iter()
+        .filter(|d| d.text.starts_with("Stopped"))
+        .count()
+}
+
+/// Review M2-2: a stop is durable at once, but "stopped" is said only when
+/// confirmed. A late `Prepared` after the stop commits nothing; another
+/// conversation keeps working meanwhile.
+#[test]
+fn stop_with_late_prepared_commits_nothing() {
+    let mut s = Sim::new();
+    let s1 = s.conversation("c1", "alpha");
+    let s2 = s.conversation("c2", "alpha");
+    let id = s.say("c1", "work");
+    let (turn, _) = s.take_prepare(&s1).unwrap();
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(
+        s.take_request(&s1, |r| matches!(r, Request::Interrupt { .. }))
+            .is_some()
+    );
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    assert_eq!(
+        stopped_notices(&s),
+        0,
+        "stopped announced before confirmation"
+    );
+    let other = s.say("c2", "other work");
+    s.serve(&s2, "served");
+    assert_eq!(s.outcome_of(&other), "settled");
+    s.event(&s1, AdapterEvent::Prepared { turn });
+    assert!(
+        s.take_request(&s1, |r| matches!(r, Request::Commit { .. }))
+            .is_none(),
+        "commit after the stop"
+    );
+    assert_eq!(s.outcome_of(&id), "held");
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(stopped_notices(&s), 1);
+}
+
+/// Review M2-2: with an adapter slow to confirm its interrupt, the
+/// conversation is "stopping" until the outcome arrives, or until the grace
+/// passes and its worker is ended.
+#[test]
+fn stop_is_stopped_only_on_confirmation() {
+    let mut s = Sim::new();
+    let s1 = s.conversation("c1", "alpha");
+    let s2 = s.conversation("c2", "alpha");
+    s.say("c1", "work");
+    let (turn, _) = s.start(&s1);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Stopping"))
+    );
+    let other = s.say("c2", "meanwhile");
+    s.serve(&s2, "ok");
+    assert_eq!(s.outcome_of(&other), "settled");
+    assert_eq!(stopped_notices(&s), 0);
+    s.outcome(
+        &s1,
+        &turn,
+        TurnResult::Interrupted {
+            cause: daimon_core::model::InterruptCause::Requested,
+        },
+    );
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+    assert_eq!(stopped_notices(&s), 1);
+    // A silent adapter: confirmation is the observed end of its worker.
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    s.say("c1", "again");
+    s.start(&s1);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    s.advance(500);
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopping"));
+    s.advance(1_000);
+    assert!(s.ended.contains(&s1));
+    assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
+}
