@@ -335,11 +335,38 @@ def console_socket(e, conv):
     return local if len(str(local)) < 100 else pathlib.Path(tempfile.gettempdir()) / f'daimon-adapter-{name}'
 
 
-def attach(socket):
-    """A person attaching to the console (a pseudo-terminal client)."""
-    import subprocess
-    return subprocess.Popen(['script', '-qfc', f'tmux -S {socket} attach -t main', '/dev/null'],
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+class attach:
+    """A person attaching to the console: a tmux client on its own
+    pseudo-terminal (its screen output drained so it never blocks)."""
+
+    def __init__(self, socket):
+        import os
+        import pty
+        import subprocess
+        import threading
+        self.master, slave = pty.openpty()
+        env = dict(os.environ, TERM='xterm-256color')
+        env.pop('TMUX', None)
+        self.proc = subprocess.Popen(['tmux', '-S', str(socket), 'attach', '-t', 'main'], stdin=slave, stdout=slave,
+                                     stderr=slave, env=env, start_new_session=True)
+        os.close(slave)
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        import os
+        try:
+            while os.read(self.master, 4096):
+                pass
+        except OSError:
+            pass
+
+    def kill(self):
+        import os
+        self.proc.kill()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
 
 
 def clients(socket):
@@ -364,7 +391,10 @@ def console_writer_yields():
         socket = console_socket(e, 'topic')
         assert socket.is_socket(), socket
         people.append(attach(socket))
-        e.wait('a person attached', lambda _: len(clients(socket)) == 1, timeout=10)
+        deadline = time.time() + 15
+        while time.time() < deadline and len(clients(socket)) != 1:
+            time.sleep(0.1)
+        assert len(clients(socket)) == 1, f'no person attached (tmux client exit {people[-1].proc.poll()})'
         # A version check: the person stays attached; no evidence.
         e.request('GET', '/v1/handover/probe/topic')
         time.sleep(1.0)
