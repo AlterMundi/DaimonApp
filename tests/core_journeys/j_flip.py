@@ -89,7 +89,7 @@ class Pair:
         inc = self.entries[to]
         h = self.flag('begin', conv, to, 60000)
         out.request('POST', '/v1/handover/hold', {'conversation': conv, 'handover': h['id']})
-        evidence = quiesce_new_engine(out, conv)
+        evidence = quiesce_new_engine(out, conv, h['id'])
         self.flag('at-rest', h['id'])
         self.flag('writer', h['id'], evidence)
         bundle = out.request('GET', f'/v1/handover/export/{conv}')
@@ -199,7 +199,7 @@ def stop_during_flip():
         a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
         h = p.flag('begin', 'topic', 'new', 60000)
         a.request('POST', '/v1/handover/hold', {'conversation': 'topic', 'handover': h['id']})
-        evidence = quiesce_new_engine(a, 'topic')
+        evidence = quiesce_new_engine(a, 'topic', h['id'])
         p.flag('at-rest', h['id'])
         p.flag('writer', h['id'], evidence)
         bundle = a.request('GET', '/v1/handover/export/topic')
@@ -297,7 +297,101 @@ def crash_between_reservation_and_effect():
         p.close()
 
 
+def journal_controls_once():
+    """Review r2 point 2: a control taken from the journal uses the same
+    implementation as a direct one (select_harness included); one that fails
+    before its effect stays pending and is applied later; one whose effect is
+    durable when the engine dies before the acknowledgement is not applied
+    again (one goal revision, one new session)."""
+    import os
+    p = Pair()
+    a, b = p.a, p.b
+    try:
+        p.move('topic', 'new')
+        before = next(c for c in b.observe()['conversations'] if c['id'] == 'topic')['session']
+        crashed = p.root / 'new-crashed-after-apply'
+        failed = p.root / 'new-failed-first-control'
+        os.environ['DAIMON_TEST_CRASH_AFTER_APPLY'] = str(crashed)
+        os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL'] = str(failed)
+        try:
+            b.restart()
+        finally:
+            del os.environ['DAIMON_TEST_CRASH_AFTER_APPLY']
+            del os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL']
+        b.wait('ready', lambda o: True)
+        # Received by the old engine's entry point: journaled for the owner.
+        r = a.request('POST', '/v1/conversations/topic/control', {'op': 'set_goal', 'objective': 'Ship the report'})
+        assert r.get('journaled'), r
+        deadline = time.time() + 20
+        while time.time() < deadline and not (crashed.exists() and b.proc.poll() is not None):
+            time.sleep(0.05)
+        assert failed.exists(), 'the first attempt did not fail'
+        assert crashed.exists() and b.proc.poll() == 9, 'the new engine did not stop after the effect'
+        b.start()
+        b.wait('ready', lambda o: True)
+        time.sleep(1.0)
+        goals = [g for g in b.observe()['goals'] if g['conversation'] == 'topic']
+        assert len(goals) == 1 and goals[0]['revision'] == 1, f'set_goal applied more than once: {goals}'
+        r = a.request('POST', '/v1/conversations/topic/control', {'op': 'select_harness', 'harness': 'reference-b', 'seed': 'Seed.'})
+        assert r.get('journaled'), r
+        obs = b.wait('both controls applied', lambda o: any(c['id'] == 'topic' and c['session'] != before for c in o['conversations']))
+        time.sleep(1.0)
+        obs = b.observe()
+        goals = [g for g in obs['goals'] if g['conversation'] == 'topic']
+        # The harness change moves the goal to the new session: one revision more.
+        assert len(goals) == 1 and goals[0]['revision'] == 2, f'goal: {goals}'
+        topic = next(c for c in obs['conversations'] if c['id'] == 'topic')
+        assert topic['harness'] == 'reference-b' and topic['session'] == 'topic~2', topic
+        # Each effect is recorded with its journal item, in the core's store.
+        import sqlite3
+        keys = set()
+        for f in (b.root / 'state').rglob('*.sqlite'):
+            try:
+                keys |= {k for (k,) in sqlite3.connect(str(f)).execute('SELECT key FROM meta')}
+            except sqlite3.Error:
+                pass
+        assert {'applied:journal:1', 'applied:journal:2'} <= keys, keys
+        assert not p.overlaps
+    finally:
+        p.close()
+
+
+def flag_failure_is_not_a_received_stop():
+    """Review r2 point 3: when the flag cannot record anything, a stop is
+    never reported received: the web client gets 503, and the Telegram
+    receiver keeps its offset before the update, so the stop arrives again
+    and the owner applies it once the flag works."""
+    import os
+    p = Pair()
+    a, bot = p.a, p.bot
+    try:
+        failing = p.root / 'flag-fails'
+        failing.write_text('1')
+        os.environ['DAIMON_TEST_FLAG_FAIL'] = str(failing)
+        try:
+            a.restart()
+        finally:
+            del os.environ['DAIMON_TEST_FLAG_FAIL']
+        a.wait('ready', lambda o: True)
+        r = a.request('POST', '/v1/conversations/other/control', {'op': 'stop'})
+        assert r.get('status') == 503 and not r.get('ok') and not r.get('journaled'), r
+        bot.send(*TOPIC, '/stop')
+        time.sleep(1.5)
+        obs = a.observe()
+        assert not any(c['id'] in ('topic', 'other') and c['stopped'] for c in obs['conversations']), 'stopped without the flag'
+        # The flag works again: Telegram delivers the stop again; the web
+        # client sends its stop again.
+        failing.unlink()
+        a.wait('telegram stop applied', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=10)
+        assert a.request('POST', '/v1/conversations/other/control', {'op': 'stop'}).get('ok')
+        a.wait('web stop applied', lambda o: any(c['id'] == 'other' and c['stopped'] for c in o['conversations']), timeout=10)
+    finally:
+        p.close()
+
+
 run([
+    ('M4 a flag that cannot record is never a received stop (web 503, Telegram offset kept)', flag_failure_is_not_a_received_stop),
+    ('M4 journal controls: same implementation as direct, pending after a failure, once after a crash past the effect', journal_controls_once),
     ('M4 a crash between the journal reservation and its effect loses nothing (message, return, stop)', crash_between_reservation_and_effect),
     ('M4 flip old -> new -> old: queued original, goal, retained return; late message and return at the flip; crash on each side', flip_old_new_old),
     ('M4 a human stop during the flip aborts it and leaves the conversation where it was', stop_during_flip),

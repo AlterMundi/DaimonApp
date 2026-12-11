@@ -529,17 +529,17 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
     // engine. A journaled return stays retained here (its delivery attempt
     // fails as retained_unsent and recovery retries it).
     let dedup = format!("return:{}:{}", selected.name, selected.id);
-    if app.shared.engine_flag.admit(
+    let route = app.shared.engine_flag.admit(
         selected.entry,
         crate::engine_flag::EntryPoint::Mailbox,
         crate::engine_flag::IngressKind::Return,
         &dedup,
         || serde_json::json!({ "return": selected.name, "id": selected.id, "text": selected.output, "dedup": dedup }),
-    )? == crate::engine_flag::Route::Journaled
-    {
+    )?;
+    if route == crate::engine_flag::Route::Journaled {
         anyhow::bail!("Return journaled for the conversation's owning engine");
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(selected.entry);
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if super::general::claude(&app.shared, selected.entry).is_some() {
         return super::general::deliver_claude(app, selected).await;
     }

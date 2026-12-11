@@ -2042,6 +2042,12 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// Writes every carried row of a bundle into a store in one transaction
 /// (rows with the same key are replaced). Triggers are suspended inside the
 /// transaction and restored before it commits.
+/// Rows shared with every conversation of the person (the paired human's
+/// role and permission). An import into a live store (R3) references the
+/// store's row and keeps its current values: a change made while the
+/// conversation was away is never reverted.
+const SHARED_ON_LIVE_IMPORT: &[&str] = &["users"];
+
 fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     // A table this engine creates on first use (core M4) may be carried
@@ -2084,8 +2090,13 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
                 "This engine's {name} has no column {column}"
             );
         }
+        let verb = if live && SHARED_ON_LIVE_IMPORT.contains(&name.as_str()) {
+            "INSERT OR IGNORE"
+        } else {
+            "INSERT OR REPLACE"
+        };
         let sql = format!(
-            "INSERT OR REPLACE INTO \"{name}\"({}) VALUES({})",
+            "{verb} INTO \"{name}\"({}) VALUES({})",
             columns
                 .iter()
                 .map(|c| format!("\"{c}\""))
@@ -2315,22 +2326,41 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
             .flatten()
             .filter_map(|c| c.as_str().map(str::to_owned))
             .collect();
-        let condition = columns
+        // A shared row is referenced, not replaced: only its key is checked.
+        let shared = SHARED_ON_LIVE_IMPORT.contains(&name.as_str());
+        let keys = if shared {
+            let conn_tables = store_tables(&conn)?;
+            conn_tables
+                .get(name)
+                .map(|t| t.pk.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let checked: Vec<usize> = (0..columns.len())
+            .filter(|i| !shared || keys.contains(&columns[*i]))
+            .collect();
+        let condition = checked
             .iter()
             .enumerate()
             // A null the store filled with its column's default (a NOT NULL
             // column under INSERT OR REPLACE) is not a difference.
-            .map(|(i, c)| format!("(?{n} IS NULL OR \"{c}\" IS ?{n})", n = i + 1))
+            .map(|(n, i)| {
+                format!(
+                    "(?{n} IS NULL OR \"{c}\" IS ?{n})",
+                    n = n + 1,
+                    c = columns[*i]
+                )
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("SELECT COUNT(*) FROM \"{name}\" WHERE {condition}");
         for row in table["rows"].as_array().into_iter().flatten() {
             rows += 1;
-            let values = row
-                .as_array()
-                .context("row")?
+            let all = row.as_array().context("row")?;
+            let values = checked
                 .iter()
-                .map(sql_of)
+                .map(|i| sql_of(&all[*i]))
                 .collect::<Result<Vec<_>>>()?;
             let found: i64 =
                 conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?;

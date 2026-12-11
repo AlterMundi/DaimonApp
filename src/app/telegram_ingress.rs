@@ -432,7 +432,7 @@ pub(super) async fn engine_flag_loop(app: App) {
 fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
     let flag = &app.shared.engine_flag;
     if !flag.enabled() {
-        return Ok(Route::Here);
+        return Ok(Route::Here(None));
     }
     let message = update.message.as_ref().or_else(|| {
         update
@@ -441,7 +441,7 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
             .and_then(|callback| callback.message.as_ref())
     });
     let Some(message) = message else {
-        return Ok(Route::Here);
+        return Ok(Route::Here(None));
     };
     let key = SessionKey {
         chat_id: message.chat.id,
@@ -473,8 +473,8 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
 }
 
 async fn run_journaled_update(app: &App, update: Update) {
-    match engine_flag_route(app, &update) {
-        Ok(Route::Here) => {}
+    let route = match engine_flag_route(app, &update) {
+        Ok(route @ Route::Here(_)) => route,
         // In the ingress journal for the owning engine: not accepted here.
         Ok(Route::Journaled) => {
             if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
@@ -488,21 +488,8 @@ async fn run_journaled_update(app: &App, update: Update) {
             tracing::error!("Engine flag unavailable for a Telegram update: {error:#}");
             return;
         }
-    }
-    let key = update
-        .message
-        .as_ref()
-        .or_else(|| {
-            update
-                .callback_query
-                .as_ref()
-                .and_then(|c| c.message.as_ref())
-        })
-        .map(|m| SessionKey {
-            chat_id: m.chat.id,
-            thread_id: m.message_thread_id.unwrap_or(0),
-        });
-    let _confirm = key.map(|k| app.shared.engine_flag.confirm_on_drop(k));
+    };
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     run_update_here(app, update).await;
 }
 

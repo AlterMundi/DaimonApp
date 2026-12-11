@@ -359,3 +359,81 @@ fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_an
         Err(daimon_continuity_bridge::BridgeError::Unrepresented(_))
     ));
 }
+
+/// Review r2 point 4 (R2): a native goal M1 observed (paused) is reconciled
+/// with the Gateway's row, or the translation stops before the owner changes.
+#[test]
+fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
+    let native = |status: &str, objective: &str| {
+        use sha2::Digest;
+        json!({"kind": "native", "harness": "codex", "native_session": "native-7", "state": "observed",
+            "status": status, "paused": status == "paused",
+            "objective_sha256": format!("{:x}", sha2::Sha256::digest(objective.as_bytes())),
+            "token_budget": 900, "tokens_used": 120, "time_used_seconds": 30})
+    };
+    // With the Gateway's row: the native status and spend win.
+    let mut b = m1();
+    b["contract"] = json!({"goals": [native("paused", "Keep the report current")]});
+    stamp(&mut b);
+    let core = old_to_core(&b, &target()).unwrap();
+    let goal = &core.docs["goal"]["100:7"];
+    assert_eq!(goal["status"], "paused");
+    assert_eq!(goal["accounting"]["tokens"], 120);
+    assert_eq!(goal["budget"]["tokens"], 900);
+    // Without a row: only the objective's digest; stops.
+    let mut b = m1();
+    b["tables"].as_object_mut().unwrap().remove("gateway_goals");
+    b["contract"] = json!({"goals": [native("paused", "Keep the report current")]});
+    stamp(&mut b);
+    assert!(
+        old_to_core(&b, &target()).is_err(),
+        "zero goals would be a loss"
+    );
+    // Another objective, or a goal nobody read: stops.
+    let mut b = m1();
+    b["contract"] = json!({"goals": [native("active", "Something else")]});
+    stamp(&mut b);
+    assert!(old_to_core(&b, &target()).is_err());
+    let mut b = m1();
+    b["contract"] = json!({"goals": [{"kind": "native", "harness": "codex", "native_session": "native-7", "state": "unknown"}]});
+    stamp(&mut b);
+    assert!(old_to_core(&b, &target()).is_err());
+}
+
+/// Review r2 point 4 (R3): an original whose result had nothing for its
+/// audience keeps its open obligation on the old engine and is never carried
+/// to run again; nor is one already exposed to the harness.
+#[test]
+fn an_unanswered_or_exposed_original_is_never_carried_to_run_again() {
+    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
+    let originals = core_bundle.docs.get_mut("original").unwrap();
+    originals.get_mut("o-tg2").unwrap()["phase"] = json!({"phase": "unanswered", "turn": "t-1"});
+    let mut exposed = originals["o-tg2"].clone();
+    exposed["id"] = json!("o-tg9");
+    exposed["dedup"] = json!("tg:9");
+    exposed["phase"] = json!({"phase": "accepted"});
+    originals.insert("o-tg9".into(), exposed);
+    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
+    assert!(back.carry.is_empty(), "{:?}", back.carry);
+    let rows = &back.bundle["tables"]["incoming_updates"];
+    let cols: Vec<&str> = rows["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let status = |id: i64| {
+        rows["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == id)
+            .map(|r| r[cols.iter().position(|c| *c == "status").unwrap()].clone())
+    };
+    assert_eq!(status(2), Some(json!("undetermined")));
+    assert_eq!(status(9), Some(json!("undetermined")));
+    // A phase this translation does not know stops it.
+    let originals = core_bundle.docs.get_mut("original").unwrap();
+    originals.get_mut("o-tg2").unwrap()["phase"] = json!({"phase": "invented"});
+    assert!(core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").is_err());
+}

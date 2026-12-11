@@ -34,7 +34,7 @@ pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, bad, call, control, ok, receive, telegram_item, web_incoming};
+use crate::{Config, bad, call, ok, receive, telegram_item, web_incoming};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
@@ -56,6 +56,29 @@ pub(crate) struct FlagConfig {
     assign: bool,
 }
 
+/// What the flag says about one ingress item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Admit {
+    /// Accept it here now, then [`Flag::confirm`] (the direct admission's
+    /// id, none for a stop this engine owns).
+    Here(Option<u64>),
+    /// Durably in the ingress journal for the owner.
+    Journaled,
+    /// Nobody can tell the owner and nothing was recorded: not received,
+    /// the transport or the client must deliver it again.
+    Failed(String),
+}
+
+/// Fault injection for journeys: while the file named by
+/// `DAIMON_TEST_FLAG_FAIL` exists, every flag write of an entry point fails
+/// as a store write would.
+fn injected_failure() -> Option<String> {
+    let path = std::env::var_os("DAIMON_TEST_FLAG_FAIL")?;
+    std::path::Path::new(&path)
+        .exists()
+        .then(|| "engine flag store write failed (injected)".to_string())
+}
+
 /// The flag as this entry uses it.
 pub(crate) struct Flag {
     store: Mutex<FlagStore>,
@@ -75,6 +98,11 @@ impl Flag {
     pub(crate) fn open(cfg: &FlagConfig, config: &Config) -> Result<Self, String> {
         let mut store = FlagStore::open(&cfg.store).map_err(|e| e.to_string())?;
         let me = Engine::parse(&cfg.engine).map_err(|e| e.to_string())?;
+        // This process starts: the handlers of an earlier one are gone, so
+        // their direct admissions stop holding rest.
+        store
+            .release_engine_admissions(me)
+            .map_err(|e| e.to_string())?;
         if cfg.assign {
             for c in &config.conversations {
                 // A conversation that already has an owner keeps it.
@@ -105,10 +133,7 @@ impl Flag {
             .unwrap_or(false)
     }
 
-    /// Admits one ingress item: Ok(true) means "accept it here now, then
-    /// [`Flag::confirm`]"; Ok(false) means it is durably in the journal; an
-    /// error means nobody can tell the owner and nothing was recorded (the
-    /// caller reports the error, the transport delivers the item again).
+    /// Admits one ingress item.
     pub(crate) fn try_admit(
         &self,
         conv: &str,
@@ -116,59 +141,45 @@ impl Flag {
         kind: IngressKind,
         dedup: &str,
         payload: &Value,
-    ) -> Result<bool, String> {
+    ) -> Admit {
+        if let Some(e) = injected_failure() {
+            return Admit::Failed(e);
+        }
         match self.with(|s| s.admit(&key(conv), self.me, entry, kind, dedup, payload, now())) {
-            Some(Ok(Admission::Direct { .. })) => Ok(true),
-            Some(Ok(Admission::Journaled { .. })) => Ok(false),
-            Some(Err(e)) => Err(e.to_string()),
-            None => Err("engine flag store unavailable".into()),
+            Some(Ok(Admission::Direct { id, .. })) => Admit::Here(Some(id)),
+            Some(Ok(Admission::Journaled { .. })) => Admit::Journaled,
+            Some(Err(e)) => Admit::Failed(e.to_string()),
+            None => Admit::Failed("engine flag store unavailable".into()),
         }
     }
 
-    /// As [`Flag::try_admit`], for entry points whose transport delivers
-    /// again what was not accepted (an error is logged and nothing accepted).
-    pub(crate) fn admit(
-        &self,
-        conv: &str,
-        entry: EntryPoint,
-        kind: IngressKind,
-        dedup: &str,
-        payload: &Value,
-    ) -> bool {
-        self.try_admit(conv, entry, kind, dedup, payload)
-            .unwrap_or_else(|e| {
-                eprintln!("engine flag: admit failed: {e}");
-                false
-            })
-    }
-
     /// The entry point accepted (or refused) an item admitted directly: a
-    /// handover stops waiting for it.
-    pub(crate) fn confirm(&self, conv: &str) {
-        let _ = self.with(|s| s.release_direct(&key(conv), self.me));
+    /// handover stops waiting for exactly this admission.
+    pub(crate) fn confirm(&self, admitted: &Admit) {
+        if let Admit::Here(Some(id)) = admitted {
+            let _ = self.with(|s| s.release_direct(*id));
+        }
     }
 
     /// A human stop: first the flag (a handover that has not flipped is
-    /// aborted), then the owner. True when this engine must stop it now;
-    /// otherwise the stop was journaled for the owner.
+    /// aborted), then the owner: `Here` when this engine must stop it now,
+    /// `Journaled` when it is durably journaled for the owner, `Failed`
+    /// when neither could be recorded (never reported as received).
     pub(crate) fn stop_first(
         &self,
         conv: &str,
         entry: EntryPoint,
         dedup: &str,
         payload: &Value,
-    ) -> bool {
+    ) -> Admit {
+        if let Some(e) = injected_failure() {
+            return Admit::Failed(e);
+        }
         match self.with(|s| s.stop(&key(conv), now())) {
-            Some(Ok(outcome)) if outcome.owner().engine == self.me => true,
-            Some(Ok(_)) => {
-                let _ = self.admit(conv, entry, IngressKind::Control, dedup, payload);
-                false
-            }
-            Some(Err(e)) => {
-                eprintln!("engine flag: stop failed: {e}");
-                false
-            }
-            None => false,
+            Some(Ok(outcome)) if outcome.owner().engine == self.me => Admit::Here(None),
+            Some(Ok(_)) => self.try_admit(conv, entry, IngressKind::Control, dedup, payload),
+            Some(Err(e)) => Admit::Failed(e.to_string()),
+            None => Admit::Failed("engine flag store unavailable".into()),
         }
     }
 }
@@ -209,6 +220,11 @@ pub(crate) fn apply_return(
     receive(handle, incoming).map(|o| Some(o.0))
 }
 
+/// The key an ingress journal item's effect is recorded under.
+fn once(e: &JournalEntry) -> String {
+    format!("journal:{}", e.seq)
+}
+
 /// Applies one journal item; true when its effect is durable here (an
 /// original accepted, a control done) or it is refused for good (an item
 /// with no content). A transient failure returns false: the item stays
@@ -235,7 +251,7 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
             match item {
                 crate::TelegramItem::Command(_) if originals_only => true,
                 crate::TelegramItem::Command(command) => {
-                    crate::telegram_command_applied(handle, &c, &command)
+                    crate::telegram_command_applied(handle, &c, &command, Some(once(e)))
                 }
                 crate::TelegramItem::Original(incoming) => receive(handle, *incoming).is_ok(),
             }
@@ -253,18 +269,35 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
         }
         (_, IngressKind::Return) => apply_return(handle, conv, &e.payload).is_ok(),
         (_, IngressKind::Control) if !originals_only => {
+            // The same implementation as a control accepted directly, its
+            // effect recorded with the item's key: once, also after a crash
+            // between the effect and the acknowledgement.
             let id = ConversationId::new(conv);
-            let op = e.payload["op"].as_str().unwrap_or_default().to_string();
-            let objective = e.payload["objective"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            matches!(
-                call(handle, move |core, now| control(
-                    core, now, &id, &op, objective
-                )),
-                Some(Ok(()))
-            )
+            let (op, arg, seed) = crate::control_request(&e.payload);
+            let key = once(e);
+            // Test hook (journeys): the first control taken from the journal
+            // fails before its effect, as a store write would.
+            let fail = std::env::var_os("DAIMON_TEST_FAIL_FIRST_CONTROL")
+                .map(std::path::PathBuf::from)
+                .filter(|m| !m.exists());
+            let done = call(handle, move |core, now| {
+                if let Some(marker) = fail {
+                    let _ = std::fs::write(marker, b"failed once");
+                    core.inject_commit_failures(1);
+                }
+                core.apply_once(now, &key, |core, now| {
+                    crate::control_core(core, now, &id, &op, arg, seed)
+                })
+            });
+            match done {
+                Some(Ok(_)) => true,
+                // Refused for good (an unknown control): kept out of the way.
+                Some(Err(daimon_core::CoreError::Rejected(reason))) => {
+                    eprintln!("engine flag: journal item {} refused: {reason}", e.seq);
+                    true
+                }
+                _ => false,
+            }
         }
         (_, IngressKind::Control) => true,
     }
@@ -336,6 +369,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     }
     let crash_marker =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
+    let crash_after_apply =
+        std::env::var_os("DAIMON_TEST_CRASH_AFTER_APPLY").map(std::path::PathBuf::from);
     let mut forwarded: BTreeSet<String> = BTreeSet::new();
     loop {
         std::thread::sleep(Duration::from_millis(40));
@@ -366,6 +401,12 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             .chain(&taken)
         {
             if apply(handle, config, e, false) {
+                // Test hook (journeys): die once after a durable effect,
+                // before its acknowledgement.
+                if let Some(marker) = crash_after_apply.as_ref().filter(|m| !m.exists()) {
+                    let _ = std::fs::write(marker, b"crashed after apply");
+                    std::process::exit(9);
+                }
                 let _ = flag.with(|s| s.ack(flag.me, e.seq));
             }
         }
@@ -376,14 +417,21 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 continue;
             }
             let payload = json!({ "consultation": r.consultation, "text": r.text, "dedup": dedup });
-            if !flag.admit(
+            match flag.try_admit(
                 r.conversation.as_str(),
                 EntryPoint::SessionRequest,
                 IngressKind::Return,
                 &dedup,
                 &payload,
             ) {
-                forwarded.insert(dedup);
+                // Durably journaled for the owner: forwarded.
+                Admit::Journaled => {
+                    forwarded.insert(dedup);
+                }
+                // Owned here again: the core keeps it; nothing to forward.
+                here @ Admit::Here(_) => flag.confirm(&here),
+                // Not recorded: tried again on the next pass.
+                Admit::Failed(e) => eprintln!("engine flag: return {dedup} not forwarded yet: {e}"),
             }
         }
     }
@@ -418,6 +466,22 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
                 .map_err(|e| e.to_string())
                 .and_then(|w| serde_json::to_value(w).map_err(|e| e.to_string()))
         }),
+        // An aborted handover, on the engine that keeps the conversation:
+        // holds released, the writer reclaimed or the worker back.
+        "release" => call(handle, move |core, now| {
+            core.release_handover(now, &conv)
+                .map(|()| json!({ "released": true }))
+                .map_err(|e| e.to_string())
+        }),
+        // R2: the external writer yields for this handover (contract 1.3).
+        "yield-writer" => {
+            let handover = body["handover"].as_str().unwrap_or_default().to_string();
+            call(handle, move |core, now| {
+                core.yield_writer(now, &conv, &handover)
+                    .map(|()| json!({ "asked": true }))
+                    .map_err(|e| e.to_string())
+            })
+        }
         "probe" => call(handle, move |core, now| {
             core.probe(now, &conv)
                 .map(|()| json!({}))

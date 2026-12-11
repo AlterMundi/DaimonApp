@@ -74,11 +74,11 @@ proptest! {
                     let before = s.owner(&key).unwrap();
                     let in_handover = s.handover(&key).unwrap().is_some();
                     match s.admit(&key, engine(by_new), EntryPoint::Telegram, kind, &dedup, &json!({}), now).unwrap() {
-                        Admission::Direct { engine: e } => {
+                        Admission::Direct { engine: e, id: admission } => {
                             prop_assert_eq!(e, before.engine);
                             prop_assert!(!in_handover);
                             direct.push((dedup, e));
-                            s.release_direct(&key, e).unwrap();
+                            s.release_direct(admission).unwrap();
                         }
                         Admission::Journaled { .. } => { journaled.insert(dedup); }
                     }

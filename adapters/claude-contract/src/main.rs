@@ -166,9 +166,9 @@ impl Backend for Claude {
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         each!(self, kit, m => m.revive(kit))
     }
-    fn writer_yielded(&mut self, kit: &mut Kit) -> Option<String> {
+    fn yield_writer(&mut self, kit: &mut Kit, handover: Option<&str>) -> Option<String> {
         match self.mode(kit) {
-            Mode::Console(m) => m.writer_yielded(),
+            Mode::Console(m) => m.yield_writer(handover),
             Mode::Sdk(_) => None,
         }
     }

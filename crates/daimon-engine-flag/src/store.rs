@@ -233,31 +233,28 @@ fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
     Ok(())
 }
 
-/// How long a direct admission may stay unconfirmed before a handover
-/// stops waiting for it (an entry point that never confirms is bounded).
-pub const DIRECT_LEASE_MS: u64 = 10_000;
-
+/// Grants a direct admission and returns its id. It holds the
+/// conversation's rest until the entry point releases exactly this id
+/// ([`FlagStore::release_direct`]) or the engine that holds it restarts
+/// ([`FlagStore::release_engine_admissions`]): a handler that still runs
+/// keeps the right to write, so no time limit ends it.
 fn grant_direct(
     tx: &Transaction<'_>,
     key: &ConversationKey,
     engine: Engine,
     now: u64,
-) -> Result<(), FlagError> {
+) -> Result<u64, FlagError> {
     tx.execute(
         "INSERT INTO admissions(conversation, engine, until) VALUES(?1, ?2, ?3)",
-        params![
-            key.as_str(),
-            engine.as_str(),
-            i(now.saturating_add(DIRECT_LEASE_MS))
-        ],
+        params![key.as_str(), engine.as_str(), i(now)],
     )?;
-    Ok(())
+    Ok(u(tx.last_insert_rowid()))
 }
 
-fn pending_direct(conn: &Connection, key: &ConversationKey, now: u64) -> Result<u64, FlagError> {
+fn pending_direct(conn: &Connection, key: &ConversationKey) -> Result<u64, FlagError> {
     Ok(u(conn.query_row(
-        "SELECT COUNT(*) FROM admissions WHERE conversation = ?1 AND until >= ?2",
-        params![key.as_str(), i(now)],
+        "SELECT COUNT(*) FROM admissions WHERE conversation = ?1",
+        params![key.as_str()],
         |r| r.get::<_, i64>(0),
     )?))
 }
@@ -497,18 +494,20 @@ impl FlagStore {
             let own = !handover
                 && owner.engine == receiving
                 && taken_by.as_deref() == Some(receiving.as_str());
-            if own {
-                grant_direct(&tx, key, receiving, now)?;
-            }
+            let admission = if own {
+                Some(grant_direct(&tx, key, receiving, now)?)
+            } else {
+                None
+            };
             tx.commit()?;
             // The receiving engine owns the conversation and took this very
             // item from the journal: it is its own, and its own dedup decides
             // (an entry point that retains items retries them from its store).
-            if !handover
-                && owner.engine == receiving
-                && taken_by.as_deref() == Some(receiving.as_str())
-            {
-                return Ok(Admission::Direct { engine: receiving });
+            if let Some(admission) = admission {
+                return Ok(Admission::Direct {
+                    engine: receiving,
+                    id: admission,
+                });
             }
             return Ok(Admission::Journaled {
                 seq: u(seq),
@@ -518,9 +517,12 @@ impl FlagStore {
             });
         }
         if !handover && owner.engine == receiving && unclaimed_in(&tx, key, owner.engine)? == 0 {
-            grant_direct(&tx, key, receiving, now)?;
+            let admission = grant_direct(&tx, key, receiving, now)?;
             tx.commit()?;
-            return Ok(Admission::Direct { engine: receiving });
+            return Ok(Admission::Direct {
+                engine: receiving,
+                id: admission,
+            });
         }
         tx.execute(
             "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
@@ -599,18 +601,27 @@ impl FlagStore {
 
     /// The entry point accepted (or refused) the item it was admitted
     /// directly: a handover no longer waits for it.
-    pub fn release_direct(
-        &mut self,
-        key: &ConversationKey,
-        engine: Engine,
-    ) -> Result<(), FlagError> {
+    pub fn release_direct(&mut self, admission: u64) -> Result<(), FlagError> {
         let tx = self.tx()?;
         tx.execute(
-            "DELETE FROM admissions WHERE id = (SELECT MIN(id) FROM admissions WHERE conversation = ?1 AND engine = ?2)",
-            params![key.as_str(), engine.as_str()],
+            "DELETE FROM admissions WHERE id = ?1",
+            params![i(admission)],
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// An engine (re)starting: the handlers of its earlier process are gone
+    /// and can no longer write, so their direct admissions stop holding
+    /// rest. Returns how many were released.
+    pub fn release_engine_admissions(&mut self, engine: Engine) -> Result<u64, FlagError> {
+        let tx = self.tx()?;
+        let n = tx.execute(
+            "DELETE FROM admissions WHERE engine = ?1",
+            params![engine.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
     }
 
     /// Every journal item of a conversation (observation).
@@ -740,7 +751,7 @@ impl FlagStore {
     /// it has not applied: the position must cover everything it accepted.
     pub fn at_rest(&mut self, id: &str, now: u64) -> Result<Handover, FlagError> {
         self.step(id, Some(Step::AtRest), now, |h, tx| {
-            if pending_direct(tx, &h.conversation, now)? > 0 {
+            if pending_direct(tx, &h.conversation)? > 0 {
                 return Err(FlagError::AdmissionsPending(h.conversation.clone()));
             }
             if unapplied_in(tx, &h.conversation, h.from)? > 0 {

@@ -2316,17 +2316,17 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // input resolve the owning engine. A journaled instruction stays queued
     // in this store; queue recovery retries it and it runs here only once
     // this engine owns the conversation again and took the journal item.
-    if app.shared.engine_flag.admit(
+    let route = app.shared.engine_flag.admit(
         i.target,
         crate::engine_flag::EntryPoint::SessionRequest,
         crate::engine_flag::IngressKind::Return,
         &format!("instruction:{}", i.id),
         || serde_json::json!({ "instruction": i.id, "dedup": format!("instruction:{}", i.id) }),
-    )? == crate::engine_flag::Route::Journaled
-    {
+    )?;
+    if route == crate::engine_flag::Route::Journaled {
         return Ok(());
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(i.target);
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     let epoch = match i.admission_epoch.clone() {
         Some(epoch) => epoch,
         None => stopping::input_epoch(&app.shared, i.target)?,

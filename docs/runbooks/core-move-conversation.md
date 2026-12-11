@@ -38,17 +38,20 @@ step taken out of order is refused.
    continuation is suppressed; a running turn finishes first (C5).
 3. **Rest and one writer.** On the new core, wait until `rest` shows the
    conversation quiet under the hold: no running turn, nothing submitting,
-   no delivery in flight. Then ask the adapter for a probe under the hold
-   (`probe`) and call `end-writer`. It takes the external writer's
-   evidence and ends the session's worker, so no writer of the native
-   session is left on the outgoing side. Without evidence it is refused and
-   the worker stays. `rest.at_rest` is true only once the worker is gone.
-   A restart under the hold does not bring the worker back; an aborted
-   handover does (`release_handover`).
+   no delivery in flight. Then ask the external writer to yield for this
+   handover (`yield-writer` with the handover id; contract 1.3: a console
+   detaches its clients and refuses new attachments until the handover
+   ends; a health probe never does this) and call `end-writer`. It takes
+   the evidence given for this handover and ends the session's worker, so
+   no writer of the native session is left on the outgoing side. Without
+   evidence it is refused and the worker stays. `rest.at_rest` is true only
+   once the worker is gone. A restart under the hold does not bring the
+   worker back; an aborted handover does (`release`: holds released, the
+   writer reclaimed, people may attach again).
    On the old engine: no native turn running (the old engine writes the
    native session only inside a turn) and no active goal.
    Then `at-rest ID`. It is refused in two cases; wait and retry:
-   - while a direct admission granted before step 1 is unconfirmed (at most `DIRECT_LEASE_MS`);
+   - while a direct admission granted before step 1 is unreleased (its handler is still running; no time limit: a handler that never finishes keeps the conversation where it is until the lease aborts the handover, and a restarted engine releases what its earlier process held);
    - while the outgoing engine has reserved journal items it has not applied.
 4. **External writer.** Record the evidence `end-writer` returned:
    - `not_declared`: `writer ID not-declared`;
@@ -58,7 +61,7 @@ step taken out of order is refused.
      console is not evidence.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
    bundle's digest. From the old engine: `telecodex continuity export --store
-   DB --topic KEY --out BASE.json.gz` (R1); keep `BASE.json.gz`, R3 completes
+   DB --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest); keep `BASE.json.gz`, R3 completes
    it. Translate it for the new core: `daimon-continuity-bridge to-core
    BASE.json.gz KEY HARNESS BEING EMBODIMENT > CORE.json` (the harness is named
    by the operator, never taken from a default).

@@ -29,8 +29,8 @@ fn human(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) -> Adm
             now,
         )
         .unwrap();
-    if matches!(a, Admission::Direct { .. }) {
-        store.release_direct(&key(), receiving).unwrap();
+    if let Admission::Direct { id: admission, .. } = a {
+        store.release_direct(admission).unwrap();
     }
     a
 }
@@ -47,8 +47,8 @@ fn late_return(store: &mut FlagStore, receiving: Engine, dedup: &str, now: u64) 
             now,
         )
         .unwrap();
-    if matches!(a, Admission::Direct { .. }) {
-        store.release_direct(&key(), receiving).unwrap();
+    if let Admission::Direct { id: admission, .. } = a {
+        store.release_direct(admission).unwrap();
     }
     a
 }
@@ -80,12 +80,13 @@ fn claimed_dedups(store: &mut FlagStore, engine: Engine, now: u64) -> Vec<String
 fn default_owner_is_the_old_engine_and_ingress_is_direct() {
     let mut s = FlagStore::memory().unwrap();
     assert_eq!(s.owner(&key()).unwrap(), Owner::DEFAULT);
-    assert_eq!(
+    assert!(matches!(
         human(&mut s, Engine::Old, "tg:1", 1),
         Admission::Direct {
-            engine: Engine::Old
+            engine: Engine::Old,
+            ..
         }
-    );
+    ));
     // An entry point of the new engine that receives an item of an old-owned
     // conversation journals it for the owner.
     assert!(matches!(
@@ -106,12 +107,13 @@ fn default_owner_is_the_old_engine_and_ingress_is_direct() {
         claimed_dedups(&mut s, Engine::Old, 4),
         vec!["web:1", "tg:2"]
     );
-    assert_eq!(
+    assert!(matches!(
         human(&mut s, Engine::Old, "tg:3", 5),
         Admission::Direct {
-            engine: Engine::Old
+            engine: Engine::Old,
+            ..
         }
-    );
+    ));
 }
 
 #[test]
@@ -428,12 +430,13 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
             .collect::<Vec<_>>(),
         vec!["tg:2", "tg:3", "ret:late"]
     );
-    assert_eq!(
+    assert!(matches!(
         human(&mut s, Engine::Old, "tg:4", 11),
         Admission::Direct {
-            engine: Engine::Old
+            engine: Engine::Old,
+            ..
         }
-    );
+    ));
     // A crash after the reservation and before the effect: the old engine
     // applies again exactly what it reserved and did not confirm.
     let again: Vec<String> = s
@@ -457,12 +460,13 @@ fn an_item_the_owner_took_is_its_own_when_its_entry_point_retries_it() {
     assert!(matches!(s.flip(&h.id, 3), Err(FlagError::NoHandover(_))));
     // The old engine takes it; its own store retries the instruction later.
     assert_eq!(claimed_dedups(&mut s, Engine::Old, 4), vec!["instr:1"]);
-    assert_eq!(
+    assert!(matches!(
         late_return(&mut s, Engine::Old, "instr:1", 5),
         Admission::Direct {
-            engine: Engine::Old
+            engine: Engine::Old,
+            ..
         }
-    );
+    ));
     // An item the other engine took stays journaled for good.
     let id = prepare(&mut s, Engine::New, 6);
     late_return(&mut s, Engine::Old, "instr:2", 7);
@@ -563,7 +567,9 @@ fn a_direct_admission_granted_before_the_handover_holds_rest_until_confirmed() {
             1,
         )
         .unwrap();
-    assert!(matches!(a, Admission::Direct { .. }));
+    let Admission::Direct { id: admission, .. } = a else {
+        panic!("{a:?}")
+    };
     // ...when the handover begins: from now on everything is journaled.
     let h = s.begin(&key(), Engine::New, 2, LEASE).unwrap();
     assert!(matches!(
@@ -574,28 +580,57 @@ fn a_direct_admission_granted_before_the_handover_holds_rest_until_confirmed() {
         s.at_rest(&h.id, 3),
         Err(FlagError::AdmissionsPending(_))
     ));
-    s.release_direct(&key(), Engine::Old).unwrap();
+    s.release_direct(admission).unwrap();
     s.at_rest(&h.id, 4).unwrap();
-    // An entry point that never confirms is bounded by the lease.
     s.abort(&h.id, "test", 5).unwrap();
-    claimed_dedups(&mut s, Engine::Old, 5);
-    let a = s
+}
+
+/// Review r2 point 1: two admissions open; the second ends first; the
+/// first runs on far past any lease. Rest stays refused until exactly the
+/// first is released (or its engine restarts).
+#[test]
+fn rest_waits_for_each_admission_by_id_with_no_time_limit() {
+    let mut s = FlagStore::memory().unwrap();
+    let admit = |s: &mut FlagStore, dedup: &str, at: u64| match s
         .admit(
             &key(),
             Engine::Old,
             EntryPoint::Telegram,
             IngressKind::Human,
-            "tg:3",
+            dedup,
             &json!({}),
-            6,
+            at,
         )
-        .unwrap();
-    assert!(matches!(a, Admission::Direct { .. }));
-    let h = s.begin(&key(), Engine::New, 7, LEASE).unwrap();
+        .unwrap()
+    {
+        Admission::Direct { id: admission, .. } => admission,
+        other @ Admission::Journaled { .. } => panic!("{other:?}"),
+    };
+    let first = admit(&mut s, "tg:1", 1);
+    let second = admit(&mut s, "tg:2", 2);
+    assert_ne!(first, second);
+    let h = s.begin(&key(), Engine::New, 3, 3_600_000).unwrap();
+    s.release_direct(second).unwrap();
+    // The first handler is slow: an hour later it may still write.
     assert!(matches!(
-        s.at_rest(&h.id, 8),
+        s.at_rest(&h.id, 3_000_000),
         Err(FlagError::AdmissionsPending(_))
     ));
-    s.at_rest(&h.id, 7 + daimon_engine_flag::DIRECT_LEASE_MS)
-        .unwrap();
+    // Releasing the second again does not release the first.
+    s.release_direct(second).unwrap();
+    assert!(matches!(
+        s.at_rest(&h.id, 3_000_001),
+        Err(FlagError::AdmissionsPending(_))
+    ));
+    s.release_direct(first).unwrap();
+    s.at_rest(&h.id, 3_000_002).unwrap();
+    s.abort(&h.id, "test", 3_000_003).unwrap();
+    // An engine whose process restarted lost every handler it had: its
+    // admissions are released when it starts again.
+    claimed_dedups(&mut s, Engine::Old, 3_000_004);
+    let _ = admit(&mut s, "tg:3", 3_000_005);
+    let h = s.begin(&key(), Engine::New, 3_000_006, 3_600_000).unwrap();
+    assert!(s.at_rest(&h.id, 3_000_007).is_err());
+    assert_eq!(s.release_engine_admissions(Engine::Old).unwrap(), 1);
+    s.at_rest(&h.id, 3_000_008).unwrap();
 }

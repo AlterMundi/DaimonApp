@@ -81,12 +81,26 @@ impl Console {
         )
     }
 
-    /// Evidence for a handover (core M4) that no one else writes into the
-    /// native session: every attached client is detached by the adapter and
-    /// the console then reports none attached. Without a running console, or
-    /// if a client stays attached, there is no evidence.
-    pub fn writer_yielded(&mut self) -> Option<String> {
+    /// For one handover (core M4, contract 1.3): no one else may write into
+    /// the native session until the handover ends. The console refuses new
+    /// attachments (a tmux hook detaches any client that attaches, with a
+    /// message naming the handover), every attached client is detached, and
+    /// the evidence is that none is attached now. `None` reclaims: people
+    /// may attach again. Without a running console, or if a client stays
+    /// attached, there is no evidence.
+    pub fn yield_writer(&mut self, handover: Option<&str>) -> Option<String> {
+        let Some(handover) = handover else {
+            self.reclaim_writer();
+            return None;
+        };
         if !self.alive() {
+            return None;
+        }
+        let refuse = format!(
+            "display-message 'This conversation is moving to another engine (handover {}); try again later.' ; detach-client",
+            handover.replace('\'', "")
+        );
+        if !self.tmux(&["set-hook", "-t", "main", "client-attached", &refuse]) {
             return None;
         }
         let attached = self.clients()?;
@@ -96,10 +110,17 @@ impl Console {
         let after = self.clients()?;
         after.is_empty().then(|| {
             format!(
-                "console: {} attached client(s) detached by the adapter, none attached now",
+                "console: {} attached client(s) detached and new attachments refused for handover {handover}; none attached now",
                 attached.len()
             )
         })
+    }
+
+    /// People may attach to the console again.
+    fn reclaim_writer(&mut self) {
+        if self.alive() {
+            self.tmux(&["set-hook", "-u", "-t", "main", "client-attached"]);
+        }
     }
 
     fn launch(
@@ -221,8 +242,11 @@ impl Console {
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);
         if self.alive() {
-            // The console outlived the previous worker: take it over.
+            // The console outlived the previous worker: take it over, and
+            // let people attach again (a handover that ended with this
+            // worker's start no longer holds the writer).
             self.survived = true;
+            self.reclaim_writer();
         } else {
             let ws = self.workspace.clone();
             self.launch(kit, &ws, req.started, Self::timeout(kit))?;

@@ -59,6 +59,20 @@ owner.
   attached; its SDK mode has no external writer. Adapters at 1.0 stay
   compatible (the core checks the major only); without the field their
   conversations do not move.
+- **Contract 1.3** (review r2) makes `Probe` read-only and moves the yield
+  to its own request, `YieldWriter { handover }`, answered by
+  `WriterYielded { handover, evidence }`. The core asks it only under the
+  handover hold and counts evidence only for the handover it asked. The
+  writer stays yielded until the handover ends: the console refuses new
+  attachments (a tmux hook), an abort reclaims (`handover: None`), and a new
+  worker reclaims when it opens. Rest additionally requires the session's
+  worker ended (`end_writer`).
+- **Direct admissions** carry an id and are released by it; rest waits for
+  every one with no time limit, and an engine releases its own when it
+  starts (its earlier handlers can no longer write).
+- **A journal item's effect and its key are one commit** in the new core
+  (`Core::apply_once`): applied once even after a crash between the effect
+  and the acknowledgement.
 - **The core** gains the engine-side steps (`hold_for_handover`, `rest`,
   `writer_yield`, `export_conversation`, `import_conversation`,
   `verify_conversation`, `activate_conversation`, `retire_conversation`,

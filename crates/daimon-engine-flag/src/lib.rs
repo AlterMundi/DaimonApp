@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use store::{DIRECT_LEASE_MS, FlagStore};
+pub use store::FlagStore;
 
 /// An engine that can own a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

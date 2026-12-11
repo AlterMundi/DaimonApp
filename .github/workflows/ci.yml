@@ -696,7 +696,7 @@ jobs:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 28
     env:
       # Journeys run up to four Gateways at once on a four-CPU runner. Every
       # bounded boundary wait of tests/questions_io.py scales by this factor;
@@ -747,6 +747,13 @@ jobs:
         run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --report parity-soak-smoke.json
       - name: Run the deploy canary twice through a storeless Goose slot (isolated, fixtures only)
         run: timeout 300s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --faults= --canary-slot goose --report parity-soak-goose-canary.json
+      # Core M4 (§2.1): J2, the soak, with the engine flag configured and
+      # naming the old engine (every conversation), faults included.
+      - name: J2 soak smoke with the engine flag set to the old engine
+        run: |
+          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
+          chmod +x "$RUNNER_TEMP/flagged-telecodex"
+          timeout 420s python3 -B scripts/parity_soak.py "$RUNNER_TEMP/flagged-telecodex" --smoke --strict --report parity-soak-smoke-flagged.json
       - name: Qualify independent lifecycle and presentation journeys
         run: |
           python3 - <<'PYTHON'

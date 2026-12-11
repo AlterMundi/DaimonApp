@@ -405,14 +405,16 @@ impl Fixture {
                     version: self.version.clone(),
                     identity: self.identity_check(),
                     quota: None,
-                    // Contract 1.1: the fixture's external writer is
-                    // simulated by directives; between them it is detached.
-                    writer_yielded: self
-                        .profile
-                        .caps
-                        .external_writer
-                        .then(|| "fixture: no external writer attached".to_string()),
+                    // Contract 1.3: a probe is read-only.
+                    writer_yielded: None,
                 },
+            }),
+            // The fixture's external writer is simulated by directives;
+            // between them it is detached.
+            Request::YieldWriter { handover } => Self::emit(&AdapterEvent::WriterYielded {
+                evidence: (handover.is_some() && self.profile.caps.external_writer)
+                    .then(|| "fixture: no external writer attached".to_string()),
+                handover,
             }),
             Request::Continuation {
                 request: _,

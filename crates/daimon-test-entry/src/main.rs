@@ -34,6 +34,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use daimon_core::CoreError;
 use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::contract::ControllerOp;
 use daimon_core::engine::{Incoming, NewConversation};
@@ -402,24 +403,28 @@ fn web(
                 return bad("unknown conversation");
             }
             let incoming = web_incoming(id, &body);
+            let mut admitted = flag::Admit::Here(None);
             if let Some(f) = flag {
                 let dedup = incoming.dedup.clone().unwrap_or_else(|| f.unique("web"));
-                match f.try_admit(
+                admitted = f.try_admit(
                     id,
                     flag::EntryPoint::Web,
                     flag::IngressKind::Human,
                     &dedup,
                     &body,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ok(&json!({ "original": null, "journaled": true })),
+                );
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => {
+                        return ok(&json!({ "original": null, "journaled": true }));
+                    }
                     // Nothing was recorded: the client must send it again.
-                    Err(e) => return (503, json!({ "error": e }).to_string()),
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
                 }
             }
             let received = receive(handle, incoming);
             if let Some(f) = flag {
-                f.confirm(id);
+                f.confirm(&admitted);
             }
             match received {
                 Ok(original) => ok(&json!({ "original": original })),
@@ -431,22 +436,26 @@ fn web(
             // session request's result, a consultation answered on the
             // other engine): the session-request entry point.
             let dedup = body["dedup"].as_str().unwrap_or_default().to_string();
+            let mut admitted = flag::Admit::Here(None);
             if let Some(f) = flag {
-                match f.try_admit(
+                admitted = f.try_admit(
                     id,
                     flag::EntryPoint::SessionRequest,
                     flag::IngressKind::Return,
                     &dedup,
                     &body,
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return ok(&json!({ "original": null, "journaled": true })),
-                    Err(e) => return (503, json!({ "error": e }).to_string()),
+                );
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => {
+                        return ok(&json!({ "original": null, "journaled": true }));
+                    }
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
                 }
             }
             let applied = flag::apply_return(handle, id, &body);
             if let Some(f) = flag {
-                f.confirm(id);
+                f.confirm(&admitted);
             }
             match applied {
                 Ok(original) => ok(&json!({ "original": original })),
@@ -470,13 +479,15 @@ fn web(
             ok(&json!({ "messages": list }))
         }
         ("POST", ["v1", "conversations", id, "control"]) => {
+            let (op, arg, seed) = control_request(&body);
+            let stop = op == "stop";
+            let mut admitted = flag::Admit::Here(None);
             if let Some(f) = flag {
-                let op = body["op"].as_str().unwrap_or_default();
                 let dedup = f.unique("control");
-                let direct = if op == "stop" {
+                admitted = if stop {
                     f.stop_first(id, flag::EntryPoint::Web, &dedup, &body)
                 } else {
-                    f.admit(
+                    f.try_admit(
                         id,
                         flag::EntryPoint::Web,
                         flag::IngressKind::Control,
@@ -484,31 +495,19 @@ fn web(
                         &body,
                     )
                 };
-                if !direct {
-                    return ok(&json!({ "ok": true, "journaled": true }));
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => return ok(&json!({ "ok": true, "journaled": true })),
+                    // Nothing was recorded: not received, the client sends it again.
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
                 }
             }
-            let conv = (*id).to_string();
             let id = ConversationId::new(*id);
-            let op = body["op"].as_str().unwrap_or_default().to_string();
-            let stop = op == "stop";
-            let arg = ["objective", "workspace", "harness"]
-                .iter()
-                .find_map(|k| body[*k].as_str())
-                .unwrap_or_default()
-                .to_string();
-            let seed = body["seed"].as_str().map(str::to_string);
             let r = call(handle, move |core, now| {
-                if op == "select_harness" {
-                    return core
-                        .select_harness(now, &id, HarnessName::new(&arg), human(), seed)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
-                }
-                control(core, now, &id, &op, arg)
+                control_core(core, now, &id, &op, arg, seed).map_err(|e| e.to_string())
             });
-            if let Some(f) = flag.filter(|_| !stop) {
-                f.confirm(&conv);
+            if let Some(f) = flag {
+                f.confirm(&admitted);
             }
             match r {
                 Some(Ok(())) => ok(&json!({ "ok": true })),
@@ -619,23 +618,39 @@ fn web_incoming(id: &str, body: &Value) -> Incoming {
     }
 }
 
-fn control(
+/// One implementation of a conversation control, for a request accepted
+/// directly and for one taken from the ingress journal.
+pub(crate) fn control_core(
     core: &mut Core,
     now: Timestamp,
     id: &ConversationId,
     op: &str,
-    objective: String,
-) -> Result<(), String> {
+    arg: String,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
     match op {
         "stop" => core.stop(now, id, &human()),
         "resume" => core.resume(now, id),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),
-        "set_goal" | "goal" => core.set_goal(now, id, objective, human()).map(|_| ()),
-        "relocate" => core.relocate(now, id, objective),
-        other => return Err(format!("unknown op {other}")),
+        "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
+        "relocate" => core.relocate(now, id, arg),
+        "select_harness" => core
+            .select_harness(now, id, HarnessName::new(&arg), human(), seed)
+            .map(|_| ()),
+        other => Err(CoreError::Rejected(format!("unknown op {other}"))),
     }
-    .map_err(|e| e.to_string())
+}
+
+/// A web control request's operation, argument and seed.
+pub(crate) fn control_request(body: &Value) -> (String, String, Option<String>) {
+    let op = body["op"].as_str().unwrap_or_default().to_string();
+    let arg = ["objective", "workspace", "harness"]
+        .iter()
+        .find_map(|k| body[*k].as_str())
+        .unwrap_or_default()
+        .to_string();
+    (op, arg, body["seed"].as_str().map(str::to_string))
 }
 
 fn web_delivery_loop(handle: &HostHandle, history: &Mutex<Vec<WebMessage>>, dir: &std::path::Path) {
@@ -786,13 +801,13 @@ fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>
         };
         for u in updates {
             let update_id = u["update_id"].as_i64().unwrap_or(0);
-            offset = offset.max(update_id + 1);
             let Some((conv, item)) = telegram_item(config, u) else {
+                offset = offset.max(update_id + 1);
                 continue;
             };
             // Every entry point resolves the owner from the engine flag.
-            let direct = match (&item, flag) {
-                (_, None) => true,
+            let admitted = match (&item, flag) {
+                (_, None) => flag::Admit::Here(None),
                 (TelegramItem::Command(c), Some(f)) if c.split(' ').next() == Some("stop") => f
                     .stop_first(
                         &conv,
@@ -800,7 +815,7 @@ fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>
                         &format!("tg:{update_id}"),
                         u,
                     ),
-                (item, Some(f)) => f.admit(
+                (item, Some(f)) => f.try_admit(
                     &conv,
                     flag::EntryPoint::Telegram,
                     if matches!(item, TelegramItem::Command(_)) {
@@ -812,27 +827,45 @@ fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>
                     u,
                 ),
             };
-            if direct {
-                apply_telegram(handle, &conv, item);
-                if let Some(f) = flag {
-                    f.confirm(&conv);
+            match &admitted {
+                flag::Admit::Here(_) => {
+                    apply_telegram(handle, &conv, item);
+                    if let Some(f) = flag {
+                        f.confirm(&admitted);
+                    }
+                }
+                flag::Admit::Journaled => {}
+                // Not kept anywhere: the offset stays before this update, so
+                // Telegram delivers it again (and the ones after it).
+                flag::Admit::Failed(e) => {
+                    eprintln!("engine flag: Telegram update {update_id} not admitted: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                    break;
                 }
             }
+            offset = offset.max(update_id + 1);
         }
     }
 }
 
 fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
-    let _ = telegram_command_applied(handle, conv, command);
+    let _ = telegram_command_applied(handle, conv, command, None);
 }
 
-/// A Telegram command for the conversation; true when it was done.
-pub(crate) fn telegram_command_applied(handle: &HostHandle, conv: &str, command: &str) -> bool {
+/// A Telegram command for the conversation; true when it was done (or,
+/// with `once`, had already been done under that key: an item of the
+/// ingress journal is applied with its effect exactly once).
+pub(crate) fn telegram_command_applied(
+    handle: &HostHandle,
+    conv: &str,
+    command: &str,
+    once: Option<String>,
+) -> bool {
     let id = ConversationId::new(conv);
     let (name, arg) = command.split_once(' ').unwrap_or((command, ""));
     let name = name.to_string();
     let arg = arg.trim().to_string();
-    let done = call(handle, move |core, now| match name.as_str() {
+    let apply = move |core: &mut Core, now: Timestamp| match name.as_str() {
         "resolve" => {
             let (target, action) = arg.split_once(' ').unwrap_or((arg.as_str(), "settled"));
             let action = match action {
@@ -842,13 +875,15 @@ pub(crate) fn telegram_command_applied(handle: &HostHandle, conv: &str, command:
             };
             if target.starts_with("d-") {
                 core.resolve_delivery(now, &DeliveryId::new(target), action)
-                    .map_err(|e| e.to_string())
             } else {
                 core.resolve(now, &OriginalId::new(target), action)
-                    .map_err(|e| e.to_string())
             }
         }
-        other => control(core, now, &id, other, arg),
+        other => control_core(core, now, &id, other, arg.clone(), None),
+    };
+    let done = call(handle, move |core, now| match once {
+        Some(key) => core.apply_once(now, &key, apply).map(|_| ()),
+        None => apply(core, now),
     });
     matches!(done, Some(Ok(())))
 }

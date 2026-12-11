@@ -108,7 +108,7 @@ fn a_running_turn_is_not_rest_and_a_bundle_that_changed_is_not_verified() {
 }
 
 #[test]
-fn an_external_writer_without_current_evidence_keeps_the_conversation() {
+fn an_external_writer_yields_only_for_the_current_handover_and_a_probe_is_never_evidence() {
     let mut cap = caps();
     cap.external_writer = true;
     let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), cap);
@@ -124,30 +124,64 @@ fn an_external_writer_without_current_evidence_keeps_the_conversation() {
             writer_yielded: writer.map(str::to_string),
         },
     };
-    // Evidence given before the handover is not evidence for it.
+    let yielded = |handover: &str, evidence: Option<&str>| AdapterEvent::WriterYielded {
+        handover: Some(handover.into()),
+        evidence: evidence.map(str::to_string),
+    };
+    // A health probe (a version check) never yields the writer and is
+    // never evidence, before or during a handover.
+    let t = a.t();
+    a.core.probe(t, &c("t")).unwrap();
+    a.drain();
+    assert!(
+        !a.sent
+            .iter()
+            .any(|(_, r)| matches!(r, Request::YieldWriter { .. }))
+    );
     a.event(&sid, probe(Some("console lock released")));
     assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    // A yield is asked only under the handover hold.
     let t = a.t();
-    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    assert!(a.core.yield_writer(t, &c("t"), "h1").is_err());
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "handover h1").unwrap();
+    a.event(&sid, probe(Some("console lock released")));
     assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
     a.advance(5);
-    a.event(&sid, probe(None));
+    let t = a.t();
+    a.core.yield_writer(t, &c("t"), "h1").unwrap();
+    a.drain();
+    assert!(
+        a.sent
+            .iter()
+            .any(|(_, r)| matches!(r, Request::YieldWriter { handover: Some(h) } if h == "h1"))
+    );
+    // Another handover's answer, or one without evidence, is not evidence.
+    a.event(&sid, yielded("h0", Some("console: none attached")));
+    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
+    a.event(&sid, yielded("h1", None));
     assert_eq!(
         a.core.writer_yield(&c("t")).unwrap(),
         None,
         "a quiet console is not evidence"
     );
-    a.event(&sid, probe(Some("console lock released")));
+    a.event(&sid, yielded("h1", Some("console: none attached")));
     assert_eq!(
         a.core.writer_yield(&c("t")).unwrap(),
         Some(WriterYield::Yielded {
-            evidence: "console lock released".into()
+            evidence: "console: none attached".into()
         })
     );
+    // Aborted: the writer is reclaimed (people may attach again).
     let t = a.t();
-    a.core.probe(t, &c("t")).unwrap();
+    a.core.release_handover(t, &c("t")).unwrap();
     a.drain();
-    assert!(a.sent.iter().any(|(_, r)| matches!(r, Request::Probe)));
+    assert!(
+        a.sent
+            .iter()
+            .any(|(_, r)| matches!(r, Request::YieldWriter { handover: None }))
+    );
+    assert_eq!(a.core.writer_yield(&c("t")).unwrap(), None);
     // A session whose worker never described itself gives no evidence.
     let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
     let bundle = a.core.export_conversation(&c("t")).unwrap();

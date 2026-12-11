@@ -1045,7 +1045,7 @@ pub(super) async fn command_input(app: &App, human: i64, args: &str) -> Result<V
     let request: Submit = serde_json::from_str(raw)?;
     // Core M4: the web client and the Gateway client API resolve the owning
     // engine of the entry conversation before anything is captured.
-    if app.shared.engine_flag.admit(
+    let route = app.shared.engine_flag.admit(
         cfg.entry(),
         crate::engine_flag::EntryPoint::Web,
         crate::engine_flag::IngressKind::Human,
@@ -1060,11 +1060,11 @@ pub(super) async fn command_input(app: &App, human: i64, args: &str) -> Result<V
                 "submit": raw, "private_host_access": private_host_access,
             })
         },
-    )? == crate::engine_flag::Route::Journaled
-    {
+    )?;
+    if route == crate::engine_flag::Route::Journaled {
         return Ok(serde_json::json!({ "id": request.id, "phase": "journaled" }));
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(cfg.entry());
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     // A Claude-served general takes every original through its Claude route,
     // files and a visual selection included (the routed Claude attachments
     // contract), except the deploy canary's explicit #target probe (see

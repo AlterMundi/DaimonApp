@@ -5,7 +5,9 @@
 //!
 //! - [`Core::rest`]: is the conversation at rest under its hold (no running
 //!   turn, nothing submitting, no delivery in flight)?
-//! - [`Core::writer_yield`]: the adapter's evidence about an external writer.
+//! - [`Core::yield_writer`] / [`Core::writer_yield`] / [`Core::end_writer`]:
+//!   the external writer yields for this handover (and stays yielded until
+//!   it ends), its evidence, then the worker ends.
 //! - [`Core::export_conversation`] / [`Core::import_conversation`] /
 //!   [`Core::verify_conversation`]: the conversation's documents as one
 //!   self-checking bundle, imported held (nothing runs until activation).
@@ -231,11 +233,27 @@ impl Core {
         conversation: &ConversationId,
     ) -> Result<(), CoreError> {
         self.release_handover_holds(now, conversation)?;
-        // The conversation stays here: its worker comes back.
+        // The conversation stays here: its worker comes back, and a writer
+        // that yielded for the handover may write again.
         self.handover_evidence.remove(conversation);
+        let reclaim = self.yield_requested.remove(conversation).is_some();
         let conversation = conversation.clone();
         self.run(now, |core| {
-            core.restart_worker(&conversation);
+            let live = core
+                .state
+                .conversations
+                .get(&conversation)
+                .and_then(|c| c.session.clone())
+                .filter(|s| core.links.contains_key(s));
+            match live {
+                Some(sid) if reclaim => core.send(
+                    &sid,
+                    crate::contract::Request::YieldWriter { handover: None },
+                ),
+                Some(_) => {}
+                // A new worker reclaims the writer when it opens.
+                None => core.restart_worker(&conversation),
+            }
             Ok(())
         })
     }
@@ -369,8 +387,12 @@ impl Core {
         if !descriptor.capabilities.external_writer {
             return Ok(Some(WriterYield::NotDeclared));
         }
-        // The evidence must be current for this handover: a probe answered
-        // after the handover hold was placed.
+        // The evidence must be for this handover: the adapter's answer to
+        // the yield asked for it, after its hold was placed. A health probe
+        // is never evidence (contract 1.3).
+        let Some(requested) = self.yield_requested.get(conversation) else {
+            return Ok(None);
+        };
         let held_since = self
             .state
             .holds
@@ -381,16 +403,58 @@ impl Core {
             })
             .map(|h| h.expires_at.0.saturating_sub(FOREVER_MS))
             .min();
-        let (Some(since), Some(at)) = (held_since, link.probe_at) else {
+        let (Some(since), Some((Some(handover), evidence, at))) = (held_since, link.writer_yield)
+        else {
             return Ok(None);
         };
-        if at.0 < since {
+        if at.0 < since || &handover != requested {
             return Ok(None);
         }
-        Ok(link
-            .probe
-            .and_then(|p| p.writer_yielded)
-            .map(|evidence| WriterYield::Yielded { evidence }))
+        Ok(evidence.map(|evidence| WriterYield::Yielded { evidence }))
+    }
+
+    /// Asks the session's adapter to make its external writer yield the
+    /// native session for this handover, and keep it from writing until the
+    /// handover ends (contract 1.3). Only under the handover hold; nothing
+    /// to ask where no external writer is declared.
+    pub fn yield_writer(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        handover: &str,
+    ) -> Result<(), CoreError> {
+        let conv = self.conversation(conversation)?;
+        if self
+            .holds_owned(conversation, Some(HANDOVER_HOLD))
+            .is_empty()
+        {
+            return Err(CoreError::Rejected(format!(
+                "{conversation}: a writer yields only under a handover hold"
+            )));
+        }
+        self.yield_requested
+            .insert(conversation.clone(), handover.to_string());
+        let Some(sid) = conv.session else {
+            return Ok(());
+        };
+        let declared = self
+            .links
+            .get(&sid)
+            .and_then(|l| l.descriptor.as_ref())
+            .is_some_and(|d| d.capabilities.external_writer);
+        if declared {
+            let handover = handover.to_string();
+            self.run(now, |core| {
+                core.send(
+                    &sid,
+                    crate::contract::Request::YieldWriter {
+                        handover: Some(handover),
+                    },
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn conversation_docs(
@@ -632,6 +696,7 @@ impl Core {
     /// The evidence taken for a handover that ended (activation or retirement).
     fn forget_evidence(&mut self, conversation: &ConversationId) {
         self.handover_evidence.remove(conversation);
+        self.yield_requested.remove(conversation);
     }
 
     /// After the flip, on the incoming engine: releases the handover holds

@@ -95,9 +95,7 @@ class Flip:
                 or p.get('reply_to_message_id') == message]
 
     def old_export(self, out):
-        cli(OLD, 'continuity', 'export', '--store', self.old.root / 'state.sqlite', '--topic', KEY, '--out', out, '--floor-gb', '0')
-        with gzip.open(out) as f:
-            return json.load(f)
+        return export_old(self.old.root / 'state.sqlite', KEY, out)
 
     def old_outcomes(self):
         b = self.old_export(self.root / f'observe-{time.time()}.json.gz')
@@ -124,6 +122,25 @@ class Flip:
         self.new.close()
         self.old.close()
         self.tmp.cleanup()
+
+
+def export_old(store, key, out):
+    """The old engine's M1 export of one topic, with the native goal read
+    through the adapter (R2 step 5): the fixture harness runs no native goal,
+    which is what its read says. An unread native goal is unknown, and the
+    bridge refuses to translate it."""
+    out = pathlib.Path(out)
+    probe = out.with_name(out.name + '.probe.json.gz')
+    cli(OLD, 'continuity', 'export', '--store', store, '--topic', key, '--out', probe, '--floor-gb', '0')
+    with gzip.open(probe) as f:
+        b = json.load(f)
+    probe.unlink()
+    sessions = sorted({g['native_session'] for g in b['contract']['goals'] if g.get('kind') == 'native'})
+    reads = out.with_name(out.name + '.native-goals.json')
+    reads.write_text(json.dumps({s: {'goal': None} for s in sessions}))
+    cli(OLD, 'continuity', 'export', '--store', store, '--topic', key, '--out', out, '--floor-gb', '0', '--native-goals', reads)
+    with gzip.open(out) as f:
+        return json.load(f)
 
 
 def wait(what, pred, timeout=30):
@@ -206,7 +223,7 @@ def real_old_engine_flip():
         new.request('POST', '/v1/handover/hold', {'conversation': KEY, 'handover': h['id']})
         # No writer of the native session left on the new core: evidence
         # taken under the hold, then its worker ended.
-        evidence = quiesce_new_engine(new, KEY)
+        evidence = quiesce_new_engine(new, KEY, h['id'])
         f.flag('at-rest', h['id'])
         f.flag('writer', h['id'], evidence)
         core = new.request('GET', f'/v1/handover/export/{KEY}')
@@ -346,7 +363,7 @@ def real_daimonapp_send():
         flag('at-rest', h['id'])
         flag('writer', h['id'], 'not-declared')
         base = root / 'base.json.gz'
-        cli(OLD, 'continuity', 'export', '--store', old.root / 'state.sqlite', '--topic', key, '--out', base, '--floor-gb', '0')
+        export_old(old.root / 'state.sqlite', key, base)
         with gzip.open(base) as fh:
             flag('exported', h['id'], json.load(fh)['sha256'])
         flag('positioned', h['id'])
@@ -373,7 +390,7 @@ def real_daimonapp_send():
         # R3 back: the old engine has the input settled, never runs it.
         h = flag('begin', key, 'old', 600000)
         new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
-        evidence = quiesce_new_engine(new, key)
+        evidence = quiesce_new_engine(new, key, h['id'])
         flag('at-rest', h['id'])
         flag('writer', h['id'], evidence)
         core = new.request('GET', f'/v1/handover/export/{key}')
@@ -388,7 +405,7 @@ def real_daimonapp_send():
         flag('flip', h['id'])
         flag('release', h['id'])
         out = root / 'after.json.gz'
-        cli(OLD, 'continuity', 'export', '--store', old.root / 'state.sqlite', '--topic', key, '--out', out, '--floor-gb', '0')
+        export_old(old.root / 'state.sqlite', key, out)
         with gzip.open(out) as fh:
             view = {x['ref']: x['outcome'] for x in json.load(fh)['contract']['originals']}
         assert view.get(f'conversation:{original["id"]}') == 'settled', view

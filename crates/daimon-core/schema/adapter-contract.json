@@ -363,6 +363,33 @@
           "type": "object"
         },
         {
+          "description": "Answer to [`Request::YieldWriter`] (contract 1.3).",
+          "properties": {
+            "event": {
+              "const": "writer_yielded",
+              "type": "string"
+            },
+            "evidence": {
+              "description": "The evidence that no external writer can write now, if so; a\nquiet console is not evidence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "handover": {
+              "description": "The handover it answers (`None` for a reclaim).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The harness is ready to continue its goal (for example from a stop\nhook); the core decides.",
           "properties": {
             "event": {
@@ -1228,7 +1255,7 @@
           "type": "string"
         },
         "writer_yielded": {
-          "description": "Where `external_writer` is declared: the adapter's evidence that the\nexternal writer yielded the native session (for example the console\nlock released), if it did. A quiet console is not evidence. Read by a\nhandover (R2/R3); contract 1.1, absent in 1.0 messages.",
+          "description": "Contract 1.1-1.2: evidence that the external writer yielded, given\nwith a probe. From 1.3 a probe is read-only and never yields the\nwriter: the evidence comes from [`Request::YieldWriter`] for one\nhandover ([`AdapterEvent::WriterYielded`]); the core ignores this\nfield.",
           "type": [
             "string",
             "null"
@@ -1513,10 +1540,30 @@
           "type": "object"
         },
         {
-          "description": "Model-free health and identity check.",
+          "description": "Model-free health and identity check. Read-only: it never changes\nwho can write into the native session (contract 1.3).",
           "properties": {
             "op": {
               "const": "probe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contract 1.3 (core M4): where `external_writer` is declared. With a\nhandover id, the adapter makes the external writer yield the native\nsession (a console detaches its clients) and keeps it from writing\nagain (refusing new attachments) until it is reclaimed: `None`, or a\nnew worker of the session. Answered by [`AdapterEvent::WriterYielded`].",
+          "properties": {
+            "handover": {
+              "description": "The handover the writer yields for; `None` reclaims it (the\nhandover was aborted and the conversation stays).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "yield_writer",
               "type": "string"
             }
           },

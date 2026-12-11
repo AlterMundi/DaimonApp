@@ -1187,6 +1187,28 @@ fn a_live_import_never_touches_another_conversation_and_is_idempotent() {
     restamp(&mut colliding);
     assert!(import(&colliding, &db).is_err());
     assert_eq!(turns_of(b.topic), b_before);
+    // The person's shared row changes while the conversation is away (role
+    // and permission count for every conversation of the person).
+    let user = |db: &Path| -> (String, i64) {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(
+                "SELECT role, allowed FROM users WHERE tg_user_id = ?1",
+                [HUMAN],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let before_user = user(&db);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE users SET role = 'changed-while-away', allowed = 1 - allowed WHERE tg_user_id = ?1",
+            [HUMAN],
+        )
+        .unwrap();
+    let changed_user = user(&db);
+    assert_ne!(before_user, changed_user);
     // A turn the other engine added: this store's id, stable across retries.
     let mut added = base.clone();
     added["tables"]["turns"]["rows"]
@@ -1213,4 +1235,9 @@ fn a_live_import_never_touches_another_conversation_and_is_idempotent() {
         1
     );
     assert_eq!(turns_of(b.topic), b_before, "another conversation changed");
+    assert_eq!(
+        user(&db),
+        changed_user,
+        "the import reverted the person's shared row"
+    );
 }

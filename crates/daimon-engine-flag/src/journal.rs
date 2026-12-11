@@ -142,6 +142,9 @@ pub enum Admission {
     Direct {
         /// The engine (always the receiving one).
         engine: Engine,
+        /// This admission's id: the entry point releases exactly it once
+        /// its handler is done ([`crate::FlagStore::release_direct`]).
+        id: u64,
     },
     /// The item is in the journal. The owner takes it from there; during a
     /// handover nobody does until the conditional write names the owner.

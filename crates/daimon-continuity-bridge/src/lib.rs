@@ -433,15 +433,68 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             })?;
         }
     }
-    if let Some(g) = table_rows(m1, "gateway_goals").into_iter().next() {
+    // The native goal as M1 observed it through the adapter's read, beside
+    // the Gateway's own goal row: reconciled, or the translation stops.
+    let native = native_goal_of(m1)?;
+    let gateway = table_rows(m1, "gateway_goals").into_iter().next();
+    if gateway.is_none() {
+        if let Some(n) = &native {
+            return Err(BridgeError::Unrepresented(format!(
+                "a native goal ({}) with no Gateway goal row: the bundle has only its objective's digest",
+                n["status"]
+            )));
+        }
+    }
+    if let Some(g) = gateway {
         let status = match g.get("status").and_then(Value::as_str) {
             Some("paused") => GoalStatus::Paused,
             Some("complete" | "completed" | "done") => GoalStatus::Complete,
             Some("active") => GoalStatus::Active,
             other => return Err(BridgeError::Unrepresented(format!("goal status {other:?}"))),
         };
+        // An observed native goal is what runs: its status, spend and budget
+        // win over the row's; its objective must be the row's.
+        let status = match &native {
+            Some(n) => {
+                let objective = g
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if n["objective_sha256"].is_string()
+                    && n["objective_sha256"] != json!(text_sha(objective))
+                {
+                    return Err(BridgeError::Unrepresented(
+                        "a native goal whose objective is not the Gateway goal's".into(),
+                    ));
+                }
+                match n["status"].as_str() {
+                    Some("active") => GoalStatus::Active,
+                    Some("paused") => GoalStatus::Paused,
+                    Some("complete") => GoalStatus::Complete,
+                    other => {
+                        return Err(BridgeError::Unrepresented(format!(
+                            "native goal status {other:?}"
+                        )));
+                    }
+                }
+            }
+            None => status,
+        };
         // Spend and budget as the old engine recorded them (its detail).
-        let detail = parsed(g.get("detail"));
+        let mut detail = parsed(g.get("detail"));
+        if let (Some(n), Some(d)) = (&native, detail.as_object_mut()) {
+            for (from, to) in [
+                ("token_budget", "tokenBudget"),
+                ("tokens_used", "tokensUsed"),
+                ("time_used_seconds", "timeUsedSeconds"),
+            ] {
+                if n[from].is_u64() {
+                    d.insert(to.into(), n[from].clone());
+                }
+            }
+        } else if let Some(n) = &native {
+            detail = json!({"tokenBudget": n["token_budget"], "tokensUsed": n["tokens_used"], "timeUsedSeconds": n["time_used_seconds"]});
+        }
         let num = |keys: &[&str]| {
             keys.iter()
                 .find_map(|k| detail.get(*k).and_then(Value::as_u64))
@@ -480,6 +533,36 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
         )?;
     }
     Ok(ConversationBundle::new(conv, docs))
+}
+
+/// The native goal M1 recorded for the effective native session: `None`
+/// when the adapter's read found none; an error when it was not read (an
+/// unread native goal is unknown, never "no goal") or when M1 recorded it in
+/// a form this translation does not know.
+fn native_goal_of(m1: &Value) -> Result<Option<Value>, BridgeError> {
+    let goals = m1["contract"]["goals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut found = None;
+    for g in goals.into_iter().filter(|g| g["kind"] == "native") {
+        match (g["state"].as_str(), g["status"].as_str()) {
+            (Some("observed"), Some("none")) => {}
+            (Some("observed"), Some(_)) => found = Some(g),
+            _ => {
+                return Err(BridgeError::Unrepresented(format!(
+                    "the native goal of {} was not read (export with --native-goals)",
+                    g["native_session"]
+                )));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The digest M1 gives an objective text.
+fn text_sha(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 fn sha(v: &Value) -> String {
@@ -593,12 +676,21 @@ pub fn core_to_old(
             continue;
         };
         let phase = o["phase"]["phase"].as_str().unwrap_or_default();
+        // Every phase named; only an original proven never sent runs on
+        // arrival (C4). One exposed to the harness, or covered by a result
+        // that had nothing for its audience (unanswered), keeps its open
+        // obligation and is never run again automatically.
         let status = match phase {
             "answered" | "resolved" => "settled",
-            "uncertain" => "uncertain",
+            "uncertain" | "submitting" | "accepted" | "unanswered" => "undetermined",
             "interrupted" | "reconciliation" => "interruption",
-            _ if stopped => "stop_held",
-            _ => "received",
+            "queued" | "retained_unsent" if stopped => "stop_held",
+            "queued" | "retained_unsent" => "received",
+            other => {
+                return Err(BridgeError::Unrepresented(format!(
+                    "original phase {other}"
+                )));
+            }
         };
         let message = o["return_address"]["message"]
             .as_str()

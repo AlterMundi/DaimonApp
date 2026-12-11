@@ -172,6 +172,12 @@ impl Core {
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::WriterYielded { handover, evidence } => {
+                let now = self.now;
+                if let Some(link) = self.links.get_mut(sid) {
+                    link.writer_yield = Some((handover, evidence, now));
+                }
+            }
             AdapterEvent::ContinuationBraked {
                 goal_revision,
                 reason,

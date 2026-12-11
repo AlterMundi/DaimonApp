@@ -359,12 +359,12 @@ class Entry:
             shutil.rmtree(self.root, ignore_errors=True)
 
 
-def quiesce_new_engine(e, conv, timeout=15):
+def quiesce_new_engine(e, conv, handover, timeout=15):
     """R2/R3 on the new core: wait until the conversation is quiet under the
-    handover hold, take the external writer's evidence from a probe answered
-    after the hold, end the worker, and wait until it is at rest with no
-    writer left. Returns the evidence for the flag, or 'none' (then the
-    conversation stays on its engine)."""
+    handover hold, ask the external writer to yield for this handover (it
+    stays yielded until the handover ends), end the worker, and wait until it
+    is at rest with no writer left. Returns the evidence for the flag, or
+    'none' (then the conversation stays on its engine)."""
     def rest():
         return e.request('GET', f'/v1/handover/rest/{conv}')
 
@@ -373,7 +373,7 @@ def quiesce_new_engine(e, conv, timeout=15):
         return x.get('held') and not x.get('running_turn') and not x.get('in_flight') and not x.get('delivering')
 
     e.wait('quiet under the hold', lambda _: quiet(rest()), timeout)
-    e.request('GET', f'/v1/handover/probe/{conv}')
+    e.request('POST', '/v1/handover/yield-writer', {'conversation': conv, 'handover': handover})
     deadline = time.time() + 3 * WAIT_SCALE
     while rest()['writer'] is None and time.time() < deadline:
         time.sleep(0.05)

@@ -31,13 +31,13 @@ use crate::models::SessionKey;
 /// Confirms a direct admission when dropped (see `EngineFlag::confirm`).
 pub(crate) struct ConfirmGuard<'a> {
     flag: &'a EngineFlag,
-    key: SessionKey,
+    admission: Option<u64>,
 }
 
 impl Drop for ConfirmGuard<'_> {
     fn drop(&mut self) {
-        if self.flag.enabled() {
-            self.flag.confirm(self.key);
+        if let Some(admission) = self.admission {
+            self.flag.confirm(admission);
         }
     }
 }
@@ -53,8 +53,9 @@ pub struct EngineFlagConfig {
 /// Where an entry point hands an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Accept it here, as always.
-    Here,
+    /// Accept it here, as always. With the flag configured, the direct
+    /// admission's id: the entry point releases exactly it when done.
+    Here(Option<u64>),
     /// It is in the ingress journal for the owner; do not accept it here.
     Journaled,
 }
@@ -83,8 +84,13 @@ impl EngineFlag {
         let Some(config) = config else {
             return Ok(Self::disabled());
         };
-        let store =
+        let mut store =
             FlagStore::open(&config.store).context("Could not open the engine flag store")?;
+        // This process starts: the handlers of an earlier one are gone and
+        // can no longer write, so their direct admissions stop holding rest.
+        store
+            .release_engine_admissions(Engine::Old)
+            .context("Could not release the earlier process's admissions")?;
         Ok(Self {
             store: Some(Mutex::new(store)),
         })
@@ -118,13 +124,14 @@ impl EngineFlag {
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
         if !self.enabled() {
-            return Ok(Route::Here);
+            return Ok(Route::Here(None));
         }
         let payload = payload();
         let admission =
             self.with(|s| s.admit(&key(k), Engine::Old, entry, kind, dedup, &payload, now()))?;
         Ok(match admission {
-            None | Some(Admission::Direct { .. }) => Route::Here,
+            None => Route::Here(None),
+            Some(Admission::Direct { id: admission, .. }) => Route::Here(Some(admission)),
             Some(Admission::Journaled {
                 seq,
                 owner,
@@ -149,10 +156,10 @@ impl EngineFlag {
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
         let Some(outcome) = self.with(|s| s.stop(&key(k), now()))? else {
-            return Ok(Route::Here);
+            return Ok(Route::Here(None));
         };
         if outcome.owner().engine == Engine::Old {
-            return Ok(Route::Here);
+            return Ok(Route::Here(None));
         }
         self.admit(k, entry, IngressKind::Control, dedup, payload)
     }
@@ -179,15 +186,22 @@ impl EngineFlag {
     /// The entry point is done with an item it was admitted directly: a
     /// handover stops waiting for it. Returned by [`EngineFlag::confirm_on_drop`]
     /// so every path out of the entry point confirms.
-    pub(crate) fn confirm(&self, k: SessionKey) {
-        if let Err(error) = self.with(|s| s.release_direct(&key(k), Engine::Old)) {
+    pub(crate) fn confirm(&self, admission: u64) {
+        if let Err(error) = self.with(|s| s.release_direct(admission)) {
             tracing::warn!("Engine flag confirmation failed: {error:#}");
         }
     }
 
     /// Confirms the direct admission when the returned guard is dropped.
-    pub(crate) fn confirm_on_drop(&self, k: SessionKey) -> ConfirmGuard<'_> {
-        ConfirmGuard { flag: self, key: k }
+    pub(crate) fn confirm_on_drop(&self, route: Route) -> ConfirmGuard<'_> {
+        let admission = match route {
+            Route::Here(admission) => admission,
+            Route::Journaled => None,
+        };
+        ConfirmGuard {
+            flag: self,
+            admission,
+        }
     }
 
     /// The journal items waiting for this engine (after an aborted handover
@@ -220,12 +234,12 @@ mod tests {
                 || unreachable!(),
             )
             .unwrap();
-        assert_eq!(route, Route::Here);
+        assert_eq!(route, Route::Here(None));
         assert!(f.owns(K).unwrap());
         assert_eq!(
             f.stop_first(K, EntryPoint::Telegram, "tg:2", || unreachable!())
                 .unwrap(),
-            Route::Here
+            Route::Here(None)
         );
     }
 
@@ -246,7 +260,7 @@ mod tests {
                 || serde_json::json!({})
             )
             .unwrap(),
-            Route::Here
+            Route::Here(Some(1))
         );
         // The driver begins moving it: from now on it is journaled.
         let mut driver = FlagStore::open(&path).unwrap();
@@ -267,7 +281,7 @@ mod tests {
         assert_eq!(
             f.stop_first(K, EntryPoint::Telegram, "tg:2", || serde_json::json!({}))
                 .unwrap(),
-            Route::Here
+            Route::Here(None)
         );
         assert!(driver.handover(&key(K)).unwrap().is_none(), "{}", h.id);
         let taken = f.claim(10).unwrap();
@@ -283,7 +297,7 @@ mod tests {
                 || serde_json::json!({})
             )
             .unwrap(),
-            Route::Here
+            Route::Here(Some(2))
         );
         assert!(f.owns(K).unwrap());
     }
