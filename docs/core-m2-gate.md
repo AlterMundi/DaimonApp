@@ -1,7 +1,7 @@
 # Core rewrite M2: core, reference adapter, conformance suite
 
-Status: **M2 gate green, locally and in CI (run 48761721090 and its re-run
-at `4a2fd776`), 2026-12-11; awaiting adversarial review (§7.11).** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
+Status: **M2 gate green, locally and in CI at `4a2fd776`, 2026-12-11;
+awaiting adversarial review (§7.11).** Milestone M2 of [core-spec](core-spec.md) §5. Built on M1 (PR #1530)
 and the M0 inventory (PR #1529). Nothing here is wired into production
 ([ADR 0001](adr/0001-core-beside-the-old-engine.md)).
 
