@@ -1,0 +1,20 @@
+[package]
+name = "daimon-adapter-acp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "daimon-adapter-acp — production adapter of the Daimon core contract (core-spec A.3, M3)"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-acp-adapter"
+path = "src/main.rs"
+
+[dependencies]
+daimon-adapter-kit = { path = "../kit" }
+daimon-core = { path = "../../crates/daimon-core" }
+serde_json = "1.0.145"

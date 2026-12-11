@@ -1,4 +1,4 @@
-//! `daimon-conformance --adapter <executable> --profile <profile> [--case <filter>] [--json <file>]`
+//! `daimon-conformance --adapter <executable> [--adapter-arg A]... --profile <profile> [--case <filter>] [--json <file>]`
 //!
 //! Runs the A.4 suite against an adapter under one profile and prints one
 //! line per case. Exit status 0 only when every applicable case passed (R4).
@@ -10,6 +10,7 @@ use daimon_conformance::{AdapterSpec, run_profile};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut adapter = None;
+    let mut adapter_args = Vec::new();
     let mut profiles = Vec::new();
     let mut filter = None;
     let mut json = None;
@@ -17,12 +18,13 @@ fn main() {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--adapter" => adapter = it.next().map(PathBuf::from),
+            "--adapter-arg" => adapter_args.extend(it.next().cloned()),
             "--profile" => profiles.extend(it.next().cloned()),
             "--case" => filter = it.next().cloned(),
             "--json" => json = it.next().map(PathBuf::from),
             _ => {
                 eprintln!(
-                    "usage: daimon-conformance --adapter <executable> --profile <profile>... [--case <filter>] [--json <file>]"
+                    "usage: daimon-conformance --adapter <executable> [--adapter-arg A]... --profile <profile>... [--case <filter>] [--json <file>]"
                 );
                 std::process::exit(2);
             }
@@ -32,7 +34,10 @@ fn main() {
         eprintln!("--adapter is required");
         std::process::exit(2);
     };
-    let spec = AdapterSpec { program };
+    let spec = AdapterSpec {
+        program,
+        args: adapter_args,
+    };
     let mut all = Vec::new();
     let mut failed = false;
     for profile in &profiles {

@@ -204,7 +204,8 @@ impl Core {
         if conv.stop.is_some() || self.held(&conv.id, &sid) {
             return;
         }
-        let batch = self.next_batch(&conv.id);
+        let separate = !self.link(&sid).caps().part_audiences;
+        let batch = self.next_batch(&conv.id, separate);
         if !batch.is_empty() {
             self.start_turn(&sid, &conv.id, &batch);
         }
@@ -326,13 +327,23 @@ impl Core {
         })
     }
 
-    fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
-        let queued: Vec<&Original> = self
+    /// The next turn's originals. `separate`: the adapter cannot mark parts
+    /// by audience, so only originals of the first one's audience go together.
+    fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
+        let mut queued: Vec<&Original> = self
             .state
             .originals
             .values()
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
+        if separate {
+            let lead = queued
+                .iter()
+                .find(|o| first_class(o))
+                .or_else(|| queued.first())
+                .map(|o| o.audience.clone());
+            queued.retain(|o| Some(&o.audience) == lead.as_ref());
+        }
         // A consultation makes only the obligation it was made for wait
         // (AwaitingConsultation); every other human original progresses.
         let first: Vec<&&Original> = queued.iter().filter(|o| first_class(o)).collect();

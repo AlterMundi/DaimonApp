@@ -108,6 +108,11 @@ pub fn all_cases() -> Vec<Case> {
             run: lost_steer_ack,
         },
         Case {
+            name: "lost_steer_ack_identical_text_needs_its_own_evidence",
+            needs: |c| c.steer && c.resume,
+            run: lost_steer_identical,
+        },
+        Case {
             name: "interrupt_affects_one_turn",
             needs: |c| c.interrupt.is_some(),
             run: interrupt_one,
@@ -128,9 +133,14 @@ pub fn all_cases() -> Vec<Case> {
             run: stale_capability,
         },
         Case {
-            name: "goal_continues_when_allowed_then_brakes",
+            name: "goal_continues_while_progressing",
             needs: native_goal,
             run: goal_continues,
+        },
+        Case {
+            name: "goal_brakes_on_repetition_and_stays_open",
+            needs: native_goal,
+            run: goal_brakes,
         },
         Case {
             name: "hold_suppresses_continuation",
@@ -373,7 +383,26 @@ fn quota_refused(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         "provider or session changed: {before:?} -> {after:?}"
     );
     ensure!(x.original(&id).answers == 1, "answers");
-    ensure!(x.exposures(&id) == 1, "the refused attempt was exposed");
+    // The refusal is proven before work: either the prompt never reached
+    // the harness (an adapter that knows the quota at prepare, like the
+    // reference), or the harness refused it before any work and the core
+    // recorded the attempt as declined. Either way it is sent once more and
+    // never counted as work.
+    let o = x.original(&id);
+    let refused: Vec<_> = o
+        .attempts
+        .iter()
+        .filter(|a| a.state == AttemptState::NotSent)
+        .collect();
+    ensure!(refused.len() == 1, "refused attempts {:?}", o.attempts);
+    ensure!(
+        x.exposures(&id) == 1
+            || refused[0]
+                .evidence
+                .iter()
+                .any(|e| e.kind == daimon_core::model::EvidenceKind::Declined),
+        "the refused attempt was exposed and not declined"
+    );
     Ok(())
 }
 
@@ -534,6 +563,43 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
+/// The same text sent twice: native evidence of the first never confirms the
+/// second, which the harness lost (review M3-2).
+fn lost_steer_identical(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    if p == "steer-declines" {
+        return Ok(());
+    }
+    let mut x = ctx(a, p, c)?;
+    let first = x.say("c1", "seguí")?;
+    x.wait_outcome(&first, "settled")?;
+    let hold = x.say("c1", "Holding [fixture:hold,steer_drop]")?;
+    x.wait("turn running", Duration::from_secs(5), |o| {
+        o.turns.iter().any(|t| t.state == "running")
+    })?;
+    let again = x.say("c1", "seguí")?;
+    x.wait("steer exposed", Duration::from_secs(5), |o| {
+        o.originals
+            .iter()
+            .any(|v| v.id == again && v.attempts.iter().any(|a| a.via == AttemptVia::Steer))
+    })?;
+    x.idle(200)?;
+    x.restart()?;
+    x.wait_outcome(&hold, "settled")?;
+    x.idle(800)?;
+    let o = x.original(&again);
+    let steer = o
+        .attempts
+        .iter()
+        .find(|a| a.via == AttemptVia::Steer)
+        .ok_or("no steer attempt")?;
+    ensure!(
+        steer.state != AttemptState::Incorporated,
+        "a lost steer was credited from another prompt with the same text: {:?}",
+        o.attempts
+    );
+    Ok(())
+}
+
 fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let one = x.say("c1", "Long one [fixture:hold]")?;
@@ -595,8 +661,14 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let c1 = ConversationId::new("c1");
+    let (home, silent, refused, moved) = (
+        x.workspace("c1"),
+        x.workspace("moved#silent"),
+        x.workspace("refused#fail"),
+        x.workspace("moved"),
+    );
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/moved#silent".into())
+        .relocate(Timestamp::now(), &c1, silent)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.idle(500)?;
@@ -607,12 +679,12 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .find(|c| c.id == c1)
         .ok_or("c1")?;
     ensure!(
-        v.workspace == "/workspaces/c1",
+        v.workspace == home,
         "settled without confirmation: {}",
         v.workspace
     );
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/refused#fail".into())
+        .relocate(Timestamp::now(), &c1, refused)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.idle(300)?;
@@ -622,15 +694,15 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .into_iter()
         .find(|c| c.id == c1)
         .ok_or("c1")?;
-    ensure!(v.workspace == "/workspaces/c1", "settled on failure");
+    ensure!(v.workspace == home, "settled on failure");
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/moved".into())
+        .relocate(Timestamp::now(), &c1, moved.clone())
         .map_err(|e| e.to_string())?;
     x.apply();
     x.wait("relocated", Duration::from_secs(5), |o| {
-        o.conversations.iter().any(|c| {
-            c.id.as_str() == "c1" && c.workspace == "/workspaces/moved" && c.relocating_to.is_none()
-        })
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.workspace == moved && c.relocating_to.is_none())
     })?;
     Ok(())
 }
@@ -746,23 +818,75 @@ fn continuation_turns(o: &Observation, conv: &str) -> usize {
         .count()
 }
 
+/// Continuations that make progress go on past any fixed count; the goal is
+/// completed only by the session's explicit decision (review M3-1).
 fn goal_continues(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
-    let id = x.say("c1", "Start a goal [fixture:goal=Draft three sections]")?;
+    let id = x.say(
+        "c1",
+        "Start a goal [fixture:goal=Draft five sections,finish_after=5]",
+    )?;
     x.wait_outcome(&id, "settled")?;
     x.wait(
-        "goal completed by the adapter's brake",
-        Duration::from_secs(10),
+        "goal completed by the session",
+        Duration::from_secs(15),
         |o| o.goals.iter().any(|g| g.status == GoalStatus::Complete),
     )?;
+    x.idle(300)?;
     let o = x.obs();
     let n = continuation_turns(&o, "c1");
-    ensure!(n == 3, "{n} continuations before the brake");
+    ensure!(n >= 5, "{n} continuations: progress was braked");
+    ensure!(
+        o.goals.iter().all(|g| g.braked.is_none()),
+        "a progressing goal was braked"
+    );
     let shown = answers(&o, "c1", DeliveryKind::Answer)
         .iter()
         .filter(|t| t.contains("Continuing goal"))
         .count();
     ensure!(shown == n, "continuations shown {shown} of {n}");
+    Ok(())
+}
+
+/// The same answer twice without progress: the adapter's brake stops asking
+/// for this revision and says why; the goal stays as it was, not complete.
+fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let id = x.say(
+        "c1",
+        "Start a goal [fixture:goal=Polish the intro,repeat_continuations]",
+    )?;
+    x.wait_outcome(&id, "settled")?;
+    x.wait("brake recorded", Duration::from_secs(10), |o| {
+        o.goals.iter().any(|g| g.braked.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    x.idle(1_000)?;
+    let o = x.obs();
+    let goal = o
+        .goals
+        .iter()
+        .find(|g| g.conversation.as_str() == "c1")
+        .ok_or("goal")?;
+    ensure!(
+        goal.status == GoalStatus::Active,
+        "the brake changed the goal: {:?}",
+        goal.status
+    );
+    ensure!(
+        goal.braked
+            .as_ref()
+            .is_some_and(|b| b.revision == goal.revision),
+        "the brake is not on the current revision"
+    );
+    ensure!(
+        n == 2,
+        "{n} continuations before the brake (expected two equal answers)"
+    );
+    ensure!(
+        continuation_turns(&o, "c1") == n,
+        "continued after the brake"
+    );
     Ok(())
 }
 

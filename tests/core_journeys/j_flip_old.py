@@ -316,4 +316,92 @@ def real_old_engine_flip():
         f.close()
 
 
-run([('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])
+def real_daimonapp_send():
+    """Point 5 of review r1: a real DaimonApp send (the old engine's owner
+    socket, `input submit`) to the entry conversation while the new core owns
+    it arrives there with its text, author and audience, is answered once at
+    its place, and comes back to the old engine as settled."""
+    from conversation_input_control_io import Inputs  # the old engine with an interaction profile
+    tmp = tempfile.TemporaryDirectory(prefix='core-flip-app-')
+    root = pathlib.Path(tmp.name)
+    store = str(root / 'flag.sqlite')
+    key = '100:1'
+    old = Inputs(OLD)
+    with open(old.config, 'a') as fh:
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
+    new = None
+    try:
+        old.start()
+        old.admit('Seed the entry conversation', topic=1)
+        old.wait(lambda: old.has(ANSWER, 1))
+        old.idle()
+        old.wait_control_socket(old.socket)
+        binding = old.read('presentation', 'list', '0', '0')['result']['binding']
+        new = Entry(ENTRY, ADAPTER, bot=ApiOnly(old.telegram.server_port), telegram_poll=False,
+                    conversations=[{'id': key, 'harness': 'reference', 'telegram': [100, 1]}],
+                    core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
+                    flag={'store': store, 'engine': 'new'})
+        flag = lambda *a: cli(FLAG, store, *a)
+        # R2 for the entry conversation.
+        h = flag('begin', key, 'new', 600000)
+        flag('at-rest', h['id'])
+        flag('writer', h['id'], 'not-declared')
+        base = root / 'base.json.gz'
+        cli(OLD, 'continuity', 'export', '--store', old.root / 'state.sqlite', '--topic', key, '--out', base, '--floor-gb', '0')
+        with gzip.open(base) as fh:
+            flag('exported', h['id'], json.load(fh)['sha256'])
+        flag('positioned', h['id'])
+        core = cli(BRIDGE, 'to-core', base, key, 'reference', 'test-being', 'test-body')
+        assert new.request('POST', '/v1/handover/import', core).get('hold')
+        flag('imported', h['id'])
+        assert new.request('POST', '/v1/handover/verify', core)['clean']
+        flag('verified', h['id'], 'clean')
+        flag('flip', h['id'])
+        flag('release', h['id'])
+        # The human writes in DaimonApp: the old engine's entry point journals it.
+        text = 'A DaimonApp message while the new core owns this conversation'
+        original, result = old.submit(binding, text)
+        assert result['result']['phase'] == 'journaled', result
+        obs = new.wait('answered on the new core', lambda o: (new.web_original(o, original['id']) or {}).get('outcome') == 'settled', timeout=30)
+        o = new.web_original(obs, original['id'])
+        assert o['text'] == text, o['text']
+        assert o['author'] == {'kind': 'human', 'id': '100'}, o['author']
+        assert o['answers'] == 1 and new.received(o['id']) == 1
+        shown = [m for m in new.web_messages(key) if m['kind'] == 'answer' and o['id'] in m['covers']]
+        assert len({m['delivery'] for m in shown}) == 1 and shown[0]['reply_to'] == original['id'], shown
+        # R3 back: the old engine has the input settled, never runs it.
+        h = flag('begin', key, 'old', 600000)
+        new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
+        new.wait('rest', lambda _: new.request('GET', f'/v1/handover/rest/{key}').get('at_rest'))
+        flag('at-rest', h['id'])
+        new.request('GET', f'/v1/handover/probe/{key}')
+        wait('writer evidence', lambda: new.request('GET', f'/v1/handover/rest/{key}')['writer'] is not None, 5)
+        w = new.request('GET', f'/v1/handover/rest/{key}')['writer']
+        flag('writer', h['id'], 'not-declared' if w['writer'] == 'not_declared' else w['evidence'])
+        core = new.request('GET', f'/v1/handover/export/{key}')
+        flag('exported', h['id'], core['digest'])
+        flag('positioned', h['id'])
+        (root / 'core.json').write_text(json.dumps(core))
+        back = root / 'back.json.gz'
+        cli(BRIDGE, 'to-old', root / 'core.json', base, back)
+        assert cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')['ok']
+        flag('imported', h['id'])
+        flag('verified', h['id'], 'clean')
+        flag('flip', h['id'])
+        flag('release', h['id'])
+        out = root / 'after.json.gz'
+        cli(OLD, 'continuity', 'export', '--store', old.root / 'state.sqlite', '--topic', key, '--out', out, '--floor-gb', '0')
+        with gzip.open(out) as fh:
+            view = {x['ref']: x['outcome'] for x in json.load(fh)['contract']['originals']}
+        assert view.get(f'conversation:{original["id"]}') == 'settled', view
+        time.sleep(1)
+        assert not any(p[1].get('input', [{}])[0].get('text', '').find(text) >= 0 for p in old.packets), 'the old engine ran it again'
+    finally:
+        if new:
+            new.close()
+        old.close()
+        tmp.cleanup()
+
+
+run([('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
+     ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

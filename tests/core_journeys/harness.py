@@ -43,6 +43,7 @@ class FakeBot:
         self.next_update = 1
         self.next_message = 1000
         self.sent = []            # messages the bot published (what the human saw)
+        self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
@@ -70,7 +71,7 @@ class FakeBot:
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1
-                        record = dict(body, message_id=message_id)
+                        record = dict(body, message_id=message_id, t=time.monotonic())
                         bot.sent.append(record)
                         drop = bool(bot.drop_when and bot.drop_when(body))
                         hold = bool(bot.hold_when and bot.hold_when(body))
@@ -92,6 +93,10 @@ class FakeBot:
                             pass
                         return
                     return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method == 'sendMessageDraft':
+                    with bot.lock:
+                        bot.drafts.append(dict(body, t=time.monotonic()))
+                    return self.reply({'ok': True, 'result': True})
                 if method == 'setMessageReaction':
                     bot.reactions.append(body)
                     return self.reply({'ok': True, 'result': True})
@@ -108,10 +113,21 @@ class FakeBot:
                 except OSError:
                     pass
 
+        self.handler = Handler
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.api = f'http://127.0.0.1:{self.server.server_address[1]}/bot{TOKEN}'
+
+    def restart(self, down_seconds):
+        """The Bot API goes away (connection refused) and comes back on the same port."""
+        port = self.server.server_address[1]
+        self.server.shutdown()
+        self.server.server_close()
+        time.sleep(down_seconds)
+        self.server = ThreadingHTTPServer(('127.0.0.1', port), self.handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def send(self, chat, thread, text=None, **extra):
         """The human writes in Telegram. Returns (update_id, message_id)."""
@@ -192,7 +208,8 @@ class Entry:
     """The test entry running the new core with the reference adapter."""
 
     def __init__(self, binary, adapter, profile='journey', telegram=True, matrix=False, core=None, conversations=None,
-                 flag=None, bot=None, telegram_poll=True, adapter_state=None):
+                 flag=None, bot=None, telegram_poll=True, adapter_state=None,
+                 adapter_args=None, adapters=None, placeholders=None, attention=None, pacing_ms=0):
         self.binary = binary
         self.adapter = adapter
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-journey-'))
@@ -204,7 +221,11 @@ class Entry:
             flag = {'store': str(self.root / 'flag.sqlite'), 'engine': ENGINE, 'assign': True}
         self.config = {
             'dir': str(self.root / 'state'),
-            'adapter': {'program': adapter, 'profile': profile},
+            'adapter': {'program': adapter, 'profile': profile, 'args': adapter_args or []},
+            'adapters': adapters or {},
+            'placeholders': placeholders or [],
+            'attention': attention,
+            'telegram_pacing_ms': pacing_ms,
             'telegram': self.bot.api if self.bot else None,
             'web': '127.0.0.1:0',
             'matrix': self.matrix.url if self.matrix else None,
@@ -273,6 +294,10 @@ class Entry:
 
     def resolve(self, original=None, delivery=None, action='settled'):
         return self.request('POST', '/v1/resolve', {'original': original, 'delivery': delivery, 'action': action})
+
+    def attention(self, conv, kind, key, text):
+        """A producer offers an attention return (alert, inbox, mailbox)."""
+        return self.request('POST', '/v1/attention', {'conversation': conv, 'kind': kind, 'key': key, 'text': text})
 
     def controller(self, conv, op):
         return self.request('POST', '/v1/controller', {'conversation': conv, 'op': op})

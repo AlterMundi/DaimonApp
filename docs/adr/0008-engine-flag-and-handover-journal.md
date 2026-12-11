@@ -1,7 +1,7 @@
 # ADR 0008: One engine flag, one ingress journal, one conditional write
 
-Status: accepted (M4, 2026-12-11). Number 0007 is the M3 adapters' record
-(branch `feat/m3-adapters`). Amends [ADR 0001](0001-core-beside-the-old-engine.md)
+Status: accepted (M4, 2026-12-11). Number 0007 is M2's (the consulted obligation waits) and
+0009 is the M3 adapters' record. Amends [ADR 0001](0001-core-beside-the-old-engine.md)
 (the old engine may depend on one new crate, `daimon-engine-flag`) and
 [ADR 0002](0002-adapter-contract-v1.md) (contract 1.1, an addition).
 
@@ -53,8 +53,10 @@ owner.
   owner as a return; the owner closes its copy of the consultation with it.
 - **Contract 1.1** adds `ProbeResult.writer_yielded`: an adapter that declares
   `external_writer` reports there its evidence that the writer yielded the
-  native session. A quiet console is not evidence. (M3 adds another 1.1
-  field, `RelocateFailed.workspace`; both are additions under 1.1.) Adapters at 1.0 stay
+  native session. A quiet console is not evidence. (M3's additions take the
+  contract to 1.2; all are additions.) The Claude console adapter gives the
+  evidence by detaching every client of its console and confirming none is
+  attached; its SDK mode has no external writer. Adapters at 1.0 stay
   compatible (the core checks the major only); without the field their
   conversations do not move.
 - **The core** gains the engine-side steps (`hold_for_handover`, `rest`,

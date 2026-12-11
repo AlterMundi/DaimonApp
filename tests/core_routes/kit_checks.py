@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Checks of the adapter kit's exclusivity and journal (review M3-4), on
+the production adapters driven directly over the contract:
+
+K1  A second worker opening a native session that a live worker owns waits
+    for it before it takes the bridge socket: the console's hooks keep
+    reaching the owner, and the second worker opens once the owner leaves.
+K2  A journal that cannot be written before the prompt is sent leaves zero
+    exposures: the turn is refused before work and the harness never saw it.
+
+usage: kit_checks.py TARGET_DIR
+"""
+import json
+import os
+import pathlib
+import queue
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from routes import adapter_args, program
+
+TARGET = sys.argv[1]
+
+
+class Worker:
+    def __init__(self, route, state, harness):
+        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTE_PROFILE[route],
+                                   '--state-dir', state, *adapter_args(route)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+        self.q = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.p.stdout:
+            try:
+                self.q.put(json.loads(line))
+            except ValueError:
+                pass
+
+    def send(self, obj):
+        self.p.stdin.write(json.dumps(obj) + '\n')
+        self.p.stdin.flush()
+
+    def wait(self, event, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                ev = self.q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if ev.get('event') == event:
+                return ev
+        return None
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(10)
+        except Exception:  # noqa: BLE001
+            self.p.kill()
+
+
+ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server'}
+
+
+def open_req(ws, native=None):
+    return {'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': ws, 'identity': 'k@body',
+            'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
+
+
+def turn(tid, text):
+    return [{'op': 'prepare', 'turn': tid, 'inputs': [{'original': 'o-' + tid, 'attempt': 'a-' + tid, 'author': 'human:1',
+                                                       'kind': {'kind': 'text'}, 'text': text, 'attachments': []}]},
+            {'op': 'commit', 'turn': tid}]
+
+
+def k1():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k1-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    a = Worker('claude-console', state, 'claude-console')
+    b = None
+    try:
+        a.send(open_req(str(ws)))
+        opened = a.wait('opened', 30)
+        assert opened, 'the first worker did not open'
+        native = opened['native_session']
+        b = Worker('claude-console', state, 'claude-console')
+        b.send(open_req(str(ws), native))
+        assert b.wait('opened', 2) is None, 'a second worker opened a session another worker owns'
+        prepare, commit = turn('t1', 'Hello while a second worker waits')
+        a.send(prepare)
+        assert a.wait('prepared', 10)
+        a.send(commit)
+        out = a.wait('outcome', 20)
+        assert out and out['result']['result'] == 'completed', f'the owner lost its hooks: {out}'
+        a.close()
+        assert b.wait('opened', 20), 'the second worker never opened after the owner left'
+    finally:
+        a.close()
+        if b:
+            b.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k2():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k2-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        os.chmod(state, stat.S_IRUSR | stat.S_IXUSR)  # nothing can be written there now
+        prepare, commit = turn('t1', 'Must never reach the harness')
+        w.send(prepare)
+        out = w.wait('outcome', 10)
+        assert out and out['result']['result'] == 'refused_before_work', f'expected a refusal before work: {out}'
+        os.chmod(state, stat.S_IRWXU)
+        seen = [h for p in state.glob('native-*.json') for h in json.loads(p.read_text())['history']]
+        assert not any('Must never reach the harness' in h['text'] for h in seen), 'the harness saw it'
+    finally:
+        os.chmod(state, stat.S_IRWXU)
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def main():
+    failed = []
+    for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
+                     ('K2 a journal write failure before sending exposes nothing', k2)]:
+        try:
+            fn()
+            print('PASS', name, flush=True)
+        except Exception as ex:  # noqa: BLE001
+            failed.append(name)
+            print('FAIL', name + ':', ex, flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

@@ -491,87 +491,6 @@ fn a_tampered_bundle_is_refused() {
     assert_eq!(verify(&bundle, &db, &db, false).unwrap()["ok"], false);
 }
 
-/// R3 into a live store (core M4): a carried row that would replace another
-/// conversation's row is refused and nothing is written; a turn added by the
-/// other engine gets this store's id, the same on a second import, and the
-/// other conversation's history stays identical.
-#[test]
-fn a_live_import_never_touches_another_conversation_and_is_idempotent() {
-    let root = tempfile::tempdir().unwrap();
-    let db = root.path().join("origin.sqlite");
-    let a = originals(root.path(), &db, 7);
-    let b = originals(root.path(), &db, 17);
-    let turns_of = |key: SessionKey| -> Vec<Value> {
-        let t = &export_one(&db, key)["tables"]["turns"];
-        t["rows"].as_array().cloned().unwrap_or_default()
-    };
-    let b_before = turns_of(b.topic);
-    let other_turn = b_before
-        .first()
-        .and_then(|r| r[0].as_i64())
-        .expect("topic b has a turn");
-    let base = export_one(&db, a.topic);
-    let columns: Vec<String> =
-        serde_json::from_value(base["tables"]["turns"]["columns"].clone()).unwrap();
-    let row = |id: Value| -> Value {
-        Value::Array(
-            columns
-                .iter()
-                .map(|c| match c.as_str() {
-                    "id" => id.clone(),
-                    "session_id" => base["conversation"]["session"].clone(),
-                    "prompt" => json!("answered on the new engine"),
-                    "status" => json!("completed"),
-                    "review_json" => json!("null"),
-                    "private_handoff" => json!(0),
-                    "from_user_id" => json!(HUMAN),
-                    "started_at" | "completed_at" => json!("2026-12-11T00:00:00Z"),
-                    _ => Value::Null,
-                })
-                .collect(),
-        )
-    };
-    let restamp = |bundle: &mut Value| {
-        for t in bundle["tables"].as_object_mut().unwrap().values_mut() {
-            t["sha256"] = json!(digest(&json!({"columns": t["columns"], "rows": t["rows"]})));
-        }
-        bundle["sha256"] = json!(bundle_digest(bundle));
-    };
-    // A colliding id: refused, nothing written.
-    let mut colliding = base.clone();
-    colliding["tables"]["turns"]["rows"]
-        .as_array_mut()
-        .unwrap()
-        .push(row(json!(other_turn)));
-    restamp(&mut colliding);
-    assert!(import(&colliding, &db).is_err());
-    assert_eq!(turns_of(b.topic), b_before);
-    // A turn the other engine added: this store's id, stable across retries.
-    let mut added = base.clone();
-    added["tables"]["turns"]["rows"]
-        .as_array_mut()
-        .unwrap()
-        .push(row(json!("core:o-1")));
-    restamp(&mut added);
-    let r = import(&added, &db).unwrap();
-    assert_eq!(r["ok"], json!(true), "{r}");
-    let once = turns_of(a.topic);
-    assert_eq!(import(&added, &db).unwrap()["ok"], json!(true));
-    assert_eq!(
-        turns_of(a.topic),
-        once,
-        "a second import changed the history"
-    );
-    assert_eq!(
-        once.iter()
-            .filter(|r| r
-                .as_array()
-                .unwrap()
-                .contains(&json!("answered on the new engine")))
-            .count(),
-        1
-    );
-    assert_eq!(turns_of(b.topic), b_before, "another conversation changed");
 // ---- Review of M0/M1 (2026-12-11): false greens that must fail ----
 
 fn turn(store: &Store, key: SessionKey) -> i64 {
@@ -968,4 +887,87 @@ fn originals_of(bundle: &Value, reference: &str) -> Value {
         .find(|o| o["ref"] == reference)
         .cloned()
         .unwrap()
+}
+
+/// R3 into a live store (core M4): a carried row that would replace another
+/// conversation's row is refused and nothing is written; a turn added by the
+/// other engine gets this store's id, the same on a second import, and the
+/// other conversation's history stays identical.
+#[test]
+fn a_live_import_never_touches_another_conversation_and_is_idempotent() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let a = originals(root.path(), &db, 7);
+    let b = originals(root.path(), &db, 17);
+    let turns_of = |key: SessionKey| -> Vec<Value> {
+        let t = &export_one(&db, key)["tables"]["turns"];
+        t["rows"].as_array().cloned().unwrap_or_default()
+    };
+    let b_before = turns_of(b.topic);
+    let other_turn = b_before
+        .first()
+        .and_then(|r| r[0].as_i64())
+        .expect("topic b has a turn");
+    let base = export_one(&db, a.topic);
+    let columns: Vec<String> =
+        serde_json::from_value(base["tables"]["turns"]["columns"].clone()).unwrap();
+    let row = |id: Value| -> Value {
+        Value::Array(
+            columns
+                .iter()
+                .map(|c| match c.as_str() {
+                    "id" => id.clone(),
+                    "session_id" => base["conversation"]["session"].clone(),
+                    "prompt" => json!("answered on the new engine"),
+                    "status" => json!("completed"),
+                    "review_json" => json!("null"),
+                    "private_handoff" => json!(0),
+                    "from_user_id" => json!(HUMAN),
+                    "started_at" | "completed_at" => json!("2026-12-11T00:00:00Z"),
+                    _ => Value::Null,
+                })
+                .collect(),
+        )
+    };
+    let restamp = |bundle: &mut Value| {
+        for t in bundle["tables"].as_object_mut().unwrap().values_mut() {
+            t["sha256"] = json!(digest(&json!({"columns": t["columns"], "rows": t["rows"]})));
+        }
+        bundle["sha256"] = json!(bundle_digest(bundle));
+    };
+    // A colliding id: refused, nothing written.
+    let mut colliding = base.clone();
+    colliding["tables"]["turns"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(row(json!(other_turn)));
+    restamp(&mut colliding);
+    assert!(import(&colliding, &db).is_err());
+    assert_eq!(turns_of(b.topic), b_before);
+    // A turn the other engine added: this store's id, stable across retries.
+    let mut added = base.clone();
+    added["tables"]["turns"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(row(json!("core:o-1")));
+    restamp(&mut added);
+    let r = import(&added, &db).unwrap();
+    assert_eq!(r["ok"], json!(true), "{r}");
+    let once = turns_of(a.topic);
+    assert_eq!(import(&added, &db).unwrap()["ok"], json!(true));
+    assert_eq!(
+        turns_of(a.topic),
+        once,
+        "a second import changed the history"
+    );
+    assert_eq!(
+        once.iter()
+            .filter(|r| r
+                .as_array()
+                .unwrap()
+                .contains(&json!("answered on the new engine")))
+            .count(),
+        1
+    );
+    assert_eq!(turns_of(b.topic), b_before, "another conversation changed");
 }

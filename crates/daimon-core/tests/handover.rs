@@ -84,9 +84,10 @@ fn a_running_turn_is_not_rest_and_a_bundle_that_changed_is_not_verified() {
     let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
     let sid = a.conversation("t", "alpha");
     a.say("t", "hello");
+    // A turn already running when the hold is placed finishes first (C5).
+    let (turn, _) = a.start(&sid);
     let t = a.t();
     a.core.hold_for_handover(t, &c("t"), "test").unwrap();
-    let (turn, _) = a.start(&sid);
     assert!(!a.core.rest(&c("t")).unwrap().at_rest());
     a.complete(&sid, &turn, "hi");
     assert!(!a.core.rest(&c("t")).unwrap().running_turn);

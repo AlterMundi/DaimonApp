@@ -1,6 +1,6 @@
 # Core rewrite M4: the engine flag
 
-Status: **M4 is open.** The Telegram flip of a real old-engine conversation passes, and so do the protocol tests. The §2.1 parity matrix does not yet run every engine-dependent journey on the new engine (see the matrix below). Adversarial review r1 (SabioAstra, at `77b12e38`) is answered point by point below. Milestone M4 of
+Status: **all M4 gate items are green locally; awaiting CI and the adversarial review of this round.** The real old-engine flips (Telegram, DaimonApp) pass, and every engine-dependent journey runs with the flag on each engine (matrix below). M3's routes are verified on the new engine with their fixture harnesses.
 [core-spec](core-spec.md) §5, with R2/R3 (§5.1) as amended by review B1.
 Built on M2 (PR #1533). Production is unchanged: without an `[engine_flag]`
 section the old engine opens no flag store and owns every conversation, and
@@ -112,12 +112,23 @@ old engine), `scripts/core_boundaries.py` 0 findings.
 | J2 | (soak, not engine-flag-specific) | core journeys |
 | J4 | `routed_native_returns_io` | core journeys |
 | J5, J7 | `stopping_io` | core journeys |
-| J6 | `heartbeat_io --inbox/--mailbox` | **open** |
-| J8 | `session_workspace_http_io`, `workspace_settle_io`, `topic_projection_io --migration` | **open** |
-| J9 | `matrix_conversation_http_io` | **open** |
+| J6 | `heartbeat_io --inbox/--mailbox` | `j06_attention.py` (attention module); `core_routes/journeys.py` J6 on every M3 route |
+| J8 | `session_workspace_http_io`, `workspace_settle_io`, `topic_projection_io --migration` | `core_routes/journeys.py` J8 on every route (relocation, harness change) |
+| J9 | `matrix_conversation_http_io` | `core_routes/journeys.py` J9 on every route |
 | J10 static, J15 | excluded by §2.1 | excluded |
-| J11 | `conversation_http_io` | **open** |
-| J12 | `provider_quota_io` | **open** |
-| J13, J14 | engine-independent scripts (no Gateway binary) | — |
+| J11 | `conversation_http_io` | `core_routes/journeys.py` J11 on every route |
+| J12 | `provider_quota_io` | `core_routes/journeys.py` J12 on every route |
+| J13, J14 | engine-independent scripts (no Gateway binary) | `core_routes/journeys.py` J13, J14 on every route |
 | J16 | (new in M2) | core journeys, and `j_flip.py` with a flip at the correction |
 | Flip | — | `j_flip.py` (core ↔ core), `j_flip_old.py` (real old engine ↔ core) |
+
+## Exit round (after review r1)
+
+- **Merges.**
+  - `feat/m2-core` at 2a0ecaba (the J16 double-answer race fixed, one audience per turn, host reap).
+  - `feat/m3-adapters` at 6f20af95 and later (the real Claude, Codex and ACP adapters, the kit, the attention module, contract 1.2).
+
+  Conflicts were resolved in the contract version (1.2), `core_boundaries.py`, CI, the test entry, the harness and the ADR numbering (0007 M2, 0008 M4, 0009 M3). M3's part-audience steering yields to M2's one-audience-per-turn rule in `offer_steers`; that is for the M2/M3 owners to confirm.
+- **Parity on the new engine.** The M3 route journeys (J4 both ways, J5, J6, J8-J15 on every route: claude-sdk, claude-console, codex and five ACP routes) pass with `CORE_JOURNEY_ENGINE=new`, so every entry point resolves the owner from the flag. CI runs them that way. J4 `j4_cross` now counts the correction's own delivery, not the context the return carries (M2 r3).
+- **Point 5 closed.** `j_flip_old.py` adds a real DaimonApp send through the old engine with an interaction profile (`conversation_input_control_io.Inputs`). The send is made while the new core owns the entry conversation. It is journaled by the old engine and answered once on the new core at its place, with its text and author. After R3 it is `settled` in the old engine, and the old engine does not run it again.
+- **Console conversations can move.** The Claude console adapter gives the evidence that its writer yielded: it detaches every tmux client and confirms none is attached. There is no evidence without the handover hold or without a probe after it. Checked in `core_routes/journeys.py` ("M4 claude-console: the console yields its writer for a handover").

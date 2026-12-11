@@ -1,0 +1,15 @@
+[package]
+name = "daimon-attention"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Attention module of the Daimon core: heartbeat, alerts, inbox and mailbox returns offered as module originals (core-spec §2.1 J6, M3)"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+daimon-core = { path = "../../crates/daimon-core" }
+serde = { version = "1.0.228", features = ["derive"] }

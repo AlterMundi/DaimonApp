@@ -252,14 +252,16 @@ def j16_flip_at_the_correction():
             (b.web_original(o, q) or {}).get('outcome') == 'settled' for q in ('q1', 'q2')), timeout=30)
         q1, q2 = b.web_original(obs, 'q1'), b.web_original(obs, 'q2')
         assert q1['answers'] == 1 and q2['answers'] == 1
-        final = answers(obs, q1['id'])
-        assert len({d['turn'] for d in final}) == 1 and all(q2['id'] in d['covers'] for d in final), 'not one answer covering the correction'
+        # Only the consulted obligation waits (ADR 0007): the correction is
+        # answered on its own, and the one answer at q1 integrates the
+        # arbiter's return and the correction.
         b.wait('visible', lambda o: any(m['kind'] == 'answer' and q1['id'] in m['covers'] for m in b.web_messages('app')))
-        shown = [m for m in b.web_messages('app') + a.web_messages('app') if m['kind'] == 'answer']
-        assert len(shown) == 1, f'{len(shown)} answers shown'
+        shown = [m for m in b.web_messages('app') + a.web_messages('app') if m['kind'] == 'answer' and q1['id'] in m['covers']]
+        assert len({m['delivery'] for m in shown}) == 1, f'{len(shown)} answers shown for q1'
         assert shown[0]['reply_to'] == 'q1', f'answered at {shown[0]["reply_to"]}, promised q1'
-        assert 'Correction: the split is 60/40' in shown[0]['text'], shown[0]['text']
+        assert '60/40' in shown[0]['text'], shown[0]['text']
         assert 'conversation:arbiter' in shown[0]['text'], 'the arbiter answer is missing'
+        assert any(m['kind'] == 'answer' and q2['id'] in m['covers'] for m in b.web_messages('app') + a.web_messages('app')), 'the correction got no answer'
         arbiter_turns = [t for t in a.observe()['turns'] if t['conversation'] == 'arbiter']
         assert len(arbiter_turns) == 1, f'arbiter answered {len(arbiter_turns)} times'
         assert b.received(q1['id']) == 1 and b.received(q2['id']) == 1

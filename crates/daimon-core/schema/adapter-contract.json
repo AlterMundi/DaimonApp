@@ -329,6 +329,13 @@
             "reason": {
               "description": "Why.",
               "type": "string"
+            },
+            "workspace": {
+              "description": "The workspace that was refused (contract 1.1). A failure of an\nolder relocation never cancels a newer one.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -377,6 +384,31 @@
             "event",
             "request",
             "goal_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The adapter's brake: it will not ask to continue this goal revision\n(repetition or spend without progress). The goal is not completed (1.2).",
+          "properties": {
+            "event": {
+              "const": "continuation_braked",
+              "type": "string"
+            },
+            "goal_revision": {
+              "description": "The revision braked.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "goal_revision",
+            "reason"
           ],
           "type": "object"
         },
@@ -541,6 +573,11 @@
           ],
           "description": "Native goal support, if any."
         },
+        "part_audiences": {
+          "default": false,
+          "description": "The harness says which audience each part of a result is for (1.2).\nWithout it the core never puts originals of different audiences in\none turn, by submit or by steer, so no part can reach an audience it\nwas not written for (J4).",
+          "type": "boolean"
+        },
         "quota_probe": {
           "description": "`probe` reports quota state.",
           "type": "boolean"
@@ -662,6 +699,11 @@
         {
           "const": "busy",
           "description": "A turn is already running.",
+          "type": "string"
+        },
+        {
+          "const": "braked",
+          "description": "The adapter's brake stopped this revision (1.2).",
           "type": "string"
         }
       ]

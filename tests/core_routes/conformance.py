@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""R4 for every M3 route: the conformance suite (A.4) on each production
+adapter under its declared profile, with its native fixture harness.
+
+usage: conformance.py TARGET_DIR [--json OUT] [--jobs N] [route...]
+Exit 0 only when every applicable case passed on every route.
+"""
+import concurrent.futures
+import json
+import pathlib
+import subprocess
+import sys
+
+from routes import ROUTES, adapter_args, program
+
+
+def run(target, route):
+    out = pathlib.Path(f'/tmp/conformance-{route}-{pathlib.Path(target).name}.json')
+    cmd = [str(pathlib.Path(target) / 'daimon-conformance'), '--adapter', program(target, route),
+           '--profile', ROUTES[route][1], '--json', str(out)]
+    for a in adapter_args(route):
+        cmd += ['--adapter-arg', a]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    results = json.loads(out.read_text()) if out.exists() else []
+    out.unlink(missing_ok=True)
+    return route, r.returncode, results, r.stdout
+
+
+def main():
+    args = sys.argv[1:]
+    target = args.pop(0)
+    report = None
+    if '--json' in args:
+        i = args.index('--json')
+        report = args[i + 1]
+        del args[i:i + 2]
+    jobs = 2
+    if '--jobs' in args:
+        i = args.index('--jobs')
+        jobs = int(args[i + 1])
+        del args[i:i + 2]
+    routes = args or list(ROUTES)
+    summary, failed = {}, False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        for route, code, results, text in pool.map(lambda r: run(target, r), routes):
+            counts = {s: sum(1 for x in results if x['status'] == s) for s in ('passed', 'failed', 'skipped')}
+            summary[route] = {'profile': ROUTES[route][1], **counts,
+                              'failures': {x['case']: (x.get('detail') or '')[:400] for x in results if x['status'] == 'failed'}}
+            bad = code != 0 or counts['failed'] or not results
+            failed |= bool(bad)
+            print(f"{'FAIL' if bad else 'PASS'} {route:16} passed {counts['passed']:2} failed {counts['failed']:2} skipped {counts['skipped']:2}", flush=True)
+            if bad:
+                print(text[-4000:])
+    if report:
+        pathlib.Path(report).write_text(json.dumps(summary, indent=1))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

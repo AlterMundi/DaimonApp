@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).parent
-JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j16_first_delivery.py', 'j_flip.py']
+JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j_flip.py']
 
 
 BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]
