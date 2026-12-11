@@ -48,10 +48,10 @@ fn entry_inputs_query(
 use crate::interaction::{InputReference, ReturnRoute, SourceInput};
 
 impl rusqlite::ToSql for InputReference {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+    fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
         match self {
-            Self::Telegram(id) => id.to_sql(),
-            Self::Conversation(id) => id.to_sql(),
+            Self::Telegram(id) => id.to_sql(a),
+            Self::Conversation(id) => id.to_sql(a),
         }
     }
 }
