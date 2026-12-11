@@ -1045,6 +1045,16 @@ impl Core {
                 Some(result) => self.finish(&t.id, result),
                 // The stop or hold asked for this turn to end; the worker
                 // that ran it is gone (a new one just opened): interrupted.
+                // Every attempt proven not sent (the harness never committed
+                // the turn): withdrawn, its originals wait again.
+                None if self
+                    .attempts_of(&t.id)
+                    .iter()
+                    .all(|a| matches!(a.state, AttemptState::NotSent | AttemptState::Pending)) =>
+                {
+                    let current = self.state.turns.get(&t.id).cloned().unwrap_or(t.clone());
+                    self.finish_withdrawn(&current);
+                }
                 None => match t.interrupt_requested {
                     Some((_, InterruptReason::Human)) => self.finish(
                         &t.id,

@@ -164,6 +164,14 @@ struct NativeTurn {
     outcome: Option<TurnResult>,
     /// Acknowledgements never sent to the core.
     unreported: bool,
+    /// False while the turn is only prepared: nothing reached the model, so
+    /// its attempts are proven not sent.
+    #[serde(default = "committed_default")]
+    committed: bool,
+}
+
+fn committed_default() -> bool {
+    true
 }
 
 /// The native record of one native session.
@@ -402,6 +410,7 @@ impl Fixture {
                         attempts: Vec::new(),
                         outcome: None,
                         unreported: false,
+                        committed: true,
                     });
                     self.persist();
                     self.timers.push((
@@ -547,6 +556,19 @@ impl Fixture {
             });
             return;
         }
+        // The native record knows the turn was only prepared: if the core
+        // goes away before commit, the recovery proves its inputs unsent.
+        self.record.turns.push(NativeTurn {
+            turn: turn.clone(),
+            attempts: inputs
+                .iter()
+                .map(|i| (i.attempt.clone(), SteerAck::Declined))
+                .collect(),
+            outcome: None,
+            unreported: false,
+            committed: false,
+        });
+        self.persist();
         self.current = Some(Current {
             turn: turn.clone(),
             inputs,
@@ -590,11 +612,13 @@ impl Fixture {
             });
             attempts.push((input.attempt.clone(), SteerAck::Incorporated));
         }
+        self.record.turns.retain(|t| &t.turn != turn);
         self.record.turns.push(NativeTurn {
             turn: turn.clone(),
             attempts,
             outcome: None,
             unreported: false,
+            committed: true,
         });
         self.persist();
         if self.profile.caps.acceptance_receipt {

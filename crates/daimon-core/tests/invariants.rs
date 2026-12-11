@@ -1214,3 +1214,61 @@ fn late_steer_ack_without_an_authorized_part_stays_open() {
             .any(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&steer))
     );
 }
+
+/// Found by J16 under CI load: the core recorded the exposure and the
+/// process died before `commit` reached the adapter. The adapter's native
+/// record proves the turn was only prepared, so its originals are proven
+/// unsent: the turn is withdrawn and nothing is fenced as uncertain.
+#[test]
+fn recovered_prepared_only_turn_is_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    let (turn, inputs) = s.take_prepare(&sid).unwrap();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    let now = s.now + 10;
+    drop(s); // the commit never reached the adapter
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.event(
+        &sid,
+        AdapterEvent::Descriptor {
+            descriptor: daimon_core::contract::Descriptor {
+                contract: daimon_core::contract::CONTRACT_VERSION,
+                harness: "alpha".into(),
+                version: "v1".into(),
+                profile: "sim".into(),
+                capabilities: caps(),
+            },
+        },
+    );
+    assert!(s.take_open(&sid));
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: "n".into(),
+            identity: daimon_core::contract::IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: vec![RecoveredTurn {
+                turn: turn.clone(),
+                attempts: vec![(inputs[0].attempt.clone(), SteerAck::Declined)],
+                outcome: None,
+            }],
+        },
+    );
+    assert!(
+        !s.obs().conversations[0].session_state.starts_with("fenced"),
+        "fenced as uncertain"
+    );
+    s.serve(&sid, "once");
+    let o = s.original(&id);
+    assert_eq!(o.outcome, "settled");
+    assert_eq!(o.answers, 1);
+    assert_eq!(o.attempts[0].state, AttemptState::NotSent);
+}
