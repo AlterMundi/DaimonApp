@@ -98,7 +98,39 @@ def late_packet_of_web_originals():
         e.close()
 
 
+def private_consultation_and_missing_audience():
+    """Review M2-3: a private consultation with mixed audiences, and a
+    recipient for whom no part exists. What reaches each surface, and which
+    obligation stays open."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        e.web_send('topic', 'Ask privately [fixture:consult=other,consulted_private=200]', 'w200', audience='200')
+        e.wait_outcome(lambda o: e.web_original(o, 'w200'), 'settled')
+        u, _ = e.bot.send(*TOPIC, 'Ask publicly [fixture:consult=other,consulted_private=200]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u), 'settled')
+        e.web_send('topic', 'Answer only someone else [fixture:private_only=200]', 'w300', audience='300')
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w300'), 'unanswered')
+        w200, w300, tg = e.web_original(obs, 'w200'), e.web_original(obs, 'w300'), e.telegram_original(obs, u)
+        e.wait('web answers', lambda o: any(w200['id'] in m['covers'] and m['kind'] == 'answer' for m in e.web_messages('topic'))
+               and any(w300['id'] in m['covers'] and m['kind'] == 'notice' for m in e.web_messages('topic')))
+        web = e.web_messages('topic')
+        private_answer = [m['text'] for m in web if w200['id'] in m['covers'] and m['kind'] == 'answer']
+        assert any('Private note for 200' in t for t in private_answer), private_answer
+        e.wait('telegram answer', lambda o: any(tg['id'] in m.get('x_covers', []) and m['x_kind'] == 'answer' for m in e.bot.messages(*TOPIC)))
+        public_answer = [m['text'] for m in e.bot.messages(*TOPIC) if tg['id'] in m.get('x_covers', []) and m['x_kind'] == 'answer']
+        assert public_answer and not any('Private note' in t for t in public_answer), public_answer
+        assert any('withheld' in t for t in public_answer), public_answer
+        # Nobody else saw the part restricted to 200 that w300 produced.
+        assert not any('Answer only someone else' in m['text'] for m in e.bot.messages(*TOPIC))
+        assert not any(w300['id'] in m['covers'] and m['kind'] == 'answer' for m in web), 'w300 got a part not authorized for it'
+        assert w300['answers'] == 0 and w300['obligation']['state']['state'] == 'open', w300['obligation']
+        assert w200['answers'] == 1 and tg['answers'] == 1
+    finally:
+        e.close()
+
+
 run([
+    ('J4 private consultation with mixed audiences; a recipient with no part', private_consultation_and_missing_audience),
     ('J4 consultation return after the initial turn closed', consultation_return_after_turn_closed),
     ('J4 each surface and audience', each_surface_and_audience),
     ('J4 arbiter limited to one answer', arbiter_answers_once),

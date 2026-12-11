@@ -680,3 +680,136 @@ fn stop_is_stopped_only_on_confirmation() {
     assert!(s.ended.contains(&s1));
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
 }
+
+/// Review M2-3: an original for whose audience no part of the result is
+/// authorized is not "answered": its obligation stays open and visible.
+#[test]
+fn no_authorized_part_keeps_the_obligation_open() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say_as(
+        "c1",
+        "for nine",
+        daimon_core::model::Surface::Web,
+        daimon_core::model::InputKind::Text,
+        human(),
+        daimon_core::model::Audience::Human {
+            id: daimon_core::ids::HumanId::new("9"),
+        },
+    );
+    let (turn, _) = s.start(&sid);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Completed {
+            parts: vec![ResultPart {
+                text: "only for seven".into(),
+                audience: Some(daimon_core::model::Audience::Human {
+                    id: daimon_core::ids::HumanId::new("7"),
+                }),
+            }],
+        },
+    );
+    let o = s.original(&id);
+    assert_eq!(o.outcome, "unanswered");
+    assert_eq!(o.answers, 0);
+    assert_eq!(
+        o.obligation.as_ref().unwrap().state,
+        daimon_core::model::ObligationState::Open
+    );
+    let obs = s.obs();
+    assert!(
+        !obs.deliveries.iter().any(|d| d.text == "only for seven"),
+        "a restricted part reached another audience"
+    );
+    assert!(
+        obs.deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Notice && d.covers.contains(&id)),
+        "the open obligation is not visible"
+    );
+    let t = s.t();
+    s.core
+        .resolve(t, &id, daimon_core::model::ResolveAction::Dismissed)
+        .unwrap();
+}
+
+/// Review M2-3: a consultation's parts keep their audience: the return
+/// carries only what the human original's audience may see.
+#[test]
+fn consultation_return_keeps_part_audiences() {
+    for (audience, expect_private) in [
+        (daimon_core::model::Audience::Everyone, false),
+        (
+            daimon_core::model::Audience::Human {
+                id: daimon_core::ids::HumanId::new("200"),
+            },
+            true,
+        ),
+    ] {
+        let mut s = Sim::new();
+        let owner = s.conversation("c1", "alpha");
+        let other = s.conversation("c2", "alpha");
+        let t = s.t();
+        s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+        s.say_as(
+            "c1",
+            "ask",
+            daimon_core::model::Surface::Web,
+            daimon_core::model::InputKind::Text,
+            human(),
+            audience.clone(),
+        );
+        let (turn, _) = s.start(&owner);
+        s.event(
+            &owner,
+            AdapterEvent::ControllerCall {
+                call: RequestId::new("k"),
+                turn: Some(turn.clone()),
+                op: ControllerOp::Consult {
+                    to: c("c2"),
+                    question: "q".into(),
+                    scope: ConsultScope::Conversation,
+                    visibility: Visibility::Private,
+                },
+            },
+        );
+        s.complete(&owner, &turn, "consulting");
+        let (ct, _) = s.start(&other);
+        s.outcome(
+            &other,
+            &ct,
+            TurnResult::Completed {
+                parts: vec![
+                    ResultPart {
+                        text: "public part".into(),
+                        audience: None,
+                    },
+                    ResultPart {
+                        text: "private for 200".into(),
+                        audience: Some(daimon_core::model::Audience::Human {
+                            id: daimon_core::ids::HumanId::new("200"),
+                        }),
+                    },
+                ],
+            },
+        );
+        let (_, inputs) = s.take_prepare(&owner).unwrap();
+        let ret = inputs
+            .iter()
+            .find(|i| i.author.starts_with("conversation:"))
+            .unwrap();
+        assert!(ret.text.contains("public part"));
+        assert_eq!(
+            ret.text.contains("private for 200"),
+            expect_private,
+            "{audience:?}: {}",
+            ret.text
+        );
+        assert_eq!(
+            s.obs().consultations[0].result.len(),
+            2,
+            "the consulted result was not kept"
+        );
+    }
+}

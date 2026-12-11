@@ -602,6 +602,18 @@ impl Core {
                         if self.state.consultations.get(consultation).is_some_and(|c| c.state == ConsultationState::Open)
                 )
             });
+            if !awaiting && !parts.iter().any(|p| authorized(p, &o.audience)) {
+                // Nothing in this result may be shown to this original's
+                // audience: its obligation stays open and visible.
+                self.unanswered(&o, &turn.id);
+                if target != *oid {
+                    if let Ok(h) = self.original(&target) {
+                        self.unanswered(&h, &turn.id);
+                    }
+                    self.answered(oid, &turn.id);
+                }
+                continue;
+            }
             let key = (
                 o.return_address.surface,
                 o.return_address.conversation.clone(),
@@ -659,10 +671,8 @@ impl Core {
                 .get(&(surface, conversation.clone(), audience.clone(), progress))
                 .cloned()
                 .flatten();
-            let visible: Vec<&ResultPart> = parts
-                .iter()
-                .filter(|p| p.audience.as_ref().is_none_or(|a| a == &audience))
-                .collect();
+            let visible: Vec<&ResultPart> =
+                parts.iter().filter(|p| authorized(p, &audience)).collect();
             let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
             for (i, part) in visible.into_iter().enumerate() {
                 self.create_delivery(
@@ -797,17 +807,48 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        let text = parts
+        // Each part keeps its audience: the return carries only the parts
+        // authorized for the human original's audience (public parts when
+        // there is none); the whole result is kept on the consultation.
+        let audience = c
+            .original
+            .as_ref()
+            .and_then(|h| self.original(h).ok())
+            .map_or(Audience::Everyone, |h| h.audience);
+        let shown: Vec<&str> = parts
             .iter()
+            .filter(|p| authorized(p, &audience))
             .map(|p| p.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .collect();
+        let withheld = parts.len() - shown.len();
+        let mut text = shown.join("\n\n");
+        if withheld > 0 {
+            text = format!(
+                "{text}\n\n({withheld} part(s) of the consulted answer are not authorized for this audience and were withheld.)"
+            );
+        }
         let rid = self.queue_return(&c, text);
+        c.result = parts.to_vec();
         c.state = ConsultationState::Returned { original: rid };
         self.put_consultation(c);
         self.emit(EventKind::ConsultationClosed {
             consultation: cid.clone(),
         });
+    }
+
+    /// No part of a result is authorized for this original's audience.
+    fn unanswered(&mut self, o: &Original, turn: &TurnId) {
+        self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
+        if o.author.is_human() {
+            self.notice(
+                o.return_address.clone(),
+                vec![o.id.clone()],
+                format!(
+                    "No part of the answer is authorized for you, so this message stays open. Resolve {}: settled, send again or dismiss.",
+                    o.id
+                ),
+            );
+        }
     }
 
     pub(crate) fn queue_return(
@@ -1100,6 +1141,11 @@ impl Core {
             }
         }
     }
+}
+
+/// A part is shown to an audience when it is public or addressed to it.
+fn authorized(part: &ResultPart, audience: &Audience) -> bool {
+    part.audience.as_ref().is_none_or(|a| a == audience)
 }
 
 fn result_name(r: &TurnResult) -> &'static str {

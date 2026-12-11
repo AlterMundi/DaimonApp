@@ -689,6 +689,7 @@ impl Core {
             request,
             state: ConsultationState::Open,
             deadline: self.now.plus(self.config.consultation_deadline_ms),
+            result: Vec::new(),
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -954,7 +955,7 @@ impl Core {
             let o = core.original(original)?;
             if !matches!(
                 o.phase,
-                Phase::Uncertain { .. } | Phase::Reconciliation { .. }
+                Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
             ) {
                 return Err(CoreError::NotUncertain(original.0.clone()));
             }

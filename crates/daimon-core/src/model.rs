@@ -174,6 +174,12 @@ pub enum Phase {
     },
     /// Its turn was interrupted by the human or a hold.
     Interrupted,
+    /// A result covered it but no part of it was authorized for its
+    /// audience: the obligation stays open and visible (resolve action).
+    Unanswered {
+        /// The turn whose result had nothing for it.
+        turn: TurnId,
+    },
     /// Settled by an explicit human resolve action.
     Resolved {
         /// The action taken.
@@ -204,6 +210,7 @@ impl Phase {
             Phase::Uncertain { .. } => "uncertain",
             Phase::Reconciliation { .. } => "reconciliation",
             Phase::Interrupted => "interrupted",
+            Phase::Unanswered { .. } => "unanswered",
             Phase::Resolved { .. } => "resolved",
         }
     }
@@ -652,6 +659,11 @@ pub struct Consultation {
     pub state: ConsultationState,
     /// When the owner stops waiting.
     pub deadline: Timestamp,
+    /// The consulted side's result, part by part with its audience, kept
+    /// for audit; the return carries only the parts authorized for the
+    /// human original's audience.
+    #[serde(default)]
+    pub result: Vec<ResultPart>,
 }
 
 /// Goal status.
