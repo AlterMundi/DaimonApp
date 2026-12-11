@@ -250,8 +250,15 @@ fn continuation_audience_fixed_before_first_ack() {
     let o = s.obs();
     // Drafts are projected from a turn to its originals' destinations: the
     // continuation never covered the private original.
-    let cont = o.turns.iter().find(|t| t.id == turn).expect("continuation turn");
-    assert!(!cont.originals.contains(&private), "the private original joined the continuation");
+    let cont = o
+        .turns
+        .iter()
+        .find(|t| t.id == turn)
+        .expect("continuation turn");
+    assert!(
+        !cont.originals.contains(&private),
+        "the private original joined the continuation"
+    );
     assert!(cont.originals.contains(&public));
     for d in &o.deliveries {
         if d.covers.contains(&private) {
