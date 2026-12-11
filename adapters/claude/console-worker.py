@@ -543,7 +543,15 @@ class Console:
         inner = " ".join(shlex.quote(part) for part in
                          ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command])
         # Keep the pane after an unexpected exit so the reason is visible.
-        launch = "/bin/sh -c " + shlex.quote(inner + "; echo CLAUDE_EXITED=$?; sleep 300")
+        # The launch goes through a private script: tmux refuses commands
+        # longer than its message limit ("command too long"), which a long
+        # standing identity passed as --system-prompt exceeds (Cuevanico,
+        # 2026-12-11).
+        script = self.state / "launch.sh"
+        fd = os.open(script, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o700)
+        with os.fdopen(fd, "w") as out:
+            out.write(inner + "\necho CLAUDE_EXITED=$?\nsleep 300\n")
+        launch = "/bin/sh " + shlex.quote(str(script))
         self.tmux("new-session", "-d", "-s", "main", "-x", "160", "-y", "45", "-c", workspace, launch)
         if not (self.owned_server() and self.server_alive()):
             raise ValueError("Console session did not start inside its systemd unit")
