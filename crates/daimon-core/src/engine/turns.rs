@@ -940,20 +940,31 @@ impl Core {
         mut text: String,
     ) -> OriginalId {
         // The human may have corrected the question while it was consulted:
-        // the return carries those messages as context, so the one answer to
-        // the consulted original integrates both (ADR 0007).
-        let since: Vec<String> = self
-            .state
-            .originals
-            .values()
-            .filter(|o| {
-                o.conversation == c.from
-                    && o.author.is_human()
-                    && Some(&o.id) != c.original.as_ref()
-                    && o.receipts.reception >= c.opened_at
+        // the return carries those corrections as context, so the one answer
+        // to the consulted original integrates both (ADR 0007). A correction
+        // is a message of the same author in the same place as the question
+        // whose own audience may see everything the question's answer shows;
+        // a private or unrelated message never enters the return.
+        let question = c.original.as_ref().and_then(|h| self.original(h).ok());
+        let since: Vec<String> = question
+            .as_ref()
+            .map(|q| {
+                self.state
+                    .originals
+                    .values()
+                    .filter(|o| {
+                        o.conversation == c.from
+                            && o.id != q.id
+                            && o.author == q.author
+                            && o.return_address.surface == q.return_address.surface
+                            && o.return_address.conversation == q.return_address.conversation
+                            && (o.audience == Audience::Everyone || o.audience == q.audience)
+                            && o.receipts.reception >= c.opened_at
+                    })
+                    .map(|o| format!("«{}»", o.text))
+                    .collect()
             })
-            .map(|o| format!("«{}»", o.text))
-            .collect();
+            .unwrap_or_default();
         if !since.is_empty() {
             text = format!(
                 "{text}\n\nSince the question, the human also wrote: {}",
@@ -1047,10 +1058,14 @@ impl Core {
                 // that ran it is gone (a new one just opened): interrupted.
                 // Every attempt proven not sent (the harness never committed
                 // the turn): withdrawn, its originals wait again.
-                None if self
-                    .attempts_of(&t.id)
-                    .iter()
-                    .all(|a| matches!(a.state, AttemptState::NotSent | AttemptState::Pending)) =>
+                // Positive evidence only: the turn had attempts and every one
+                // is proven not sent. A turn without attempts (a goal
+                // continuation) that started natively stays uncertain.
+                None if {
+                    let attempts = self.attempts_of(&t.id);
+                    !attempts.is_empty()
+                        && attempts.iter().all(|a| a.state == AttemptState::NotSent)
+                } =>
                 {
                     let current = self.state.turns.get(&t.id).cloned().unwrap_or(t.clone());
                     self.finish_withdrawn(&current);

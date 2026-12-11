@@ -1272,3 +1272,144 @@ fn recovered_prepared_only_turn_is_withdrawn() {
     assert_eq!(o.answers, 1);
     assert_eq!(o.attempts[0].state, AttemptState::NotSent);
 }
+
+/// Review M2-r3 point 1: the return carries the corrections of the consulted
+/// question (same author, same place, an audience that may see the answer),
+/// never a private or unrelated message received during the wait.
+#[test]
+fn return_carries_corrections_but_no_private_message() {
+    use daimon_core::ids::HumanId;
+    use daimon_core::model::{Audience, InputKind, Surface};
+    let mut s = Sim::new();
+    let owner = s.conversation("c1", "alpha");
+    let other = s.conversation("c2", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.caps.insert(
+        owner.clone(),
+        daimon_core::contract::Capabilities {
+            steer: false,
+            ..caps()
+        },
+    );
+    s.exit(&owner);
+    s.boot(&owner);
+    s.say_as(
+        "c1",
+        "is it fair?",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    let (turn, _) = s.start(&owner);
+    s.event(
+        &owner,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("c2"),
+                question: "q".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    s.complete(&owner, &turn, "consulting");
+    s.say_as(
+        "c1",
+        "public correction 60/40",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    s.serve(&owner, "noted");
+    s.say_as(
+        "c1",
+        "private secret for 300",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("300"),
+        },
+    );
+    s.serve(&owner, "private noted");
+    s.say_as(
+        "c1",
+        "from another place",
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Everyone,
+    );
+    s.serve(&owner, "other place noted");
+    s.serve(&other, "the consulted answer");
+    let (_, inputs) = s.take_prepare(&owner).unwrap();
+    let ret = inputs
+        .iter()
+        .find(|i| i.author == "conversation:c2")
+        .unwrap();
+    assert!(ret.text.contains("public correction 60/40"), "{}", ret.text);
+    assert!(
+        !ret.text.contains("private secret"),
+        "a private message entered the return: {}",
+        ret.text
+    );
+    assert!(
+        !ret.text.contains("another place"),
+        "an unrelated message entered the return: {}",
+        ret.text
+    );
+}
+
+/// Review M2-r3 point 2: a goal continuation that started natively and is
+/// recovered without a terminal outcome is uncertain, not withdrawn: an empty
+/// list of attempts is no evidence that nothing ran.
+#[test]
+fn recovered_continuation_without_outcome_is_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r"),
+            goal_revision: goal.revision,
+        },
+    );
+    let Some(Request::Continuation {
+        decision: ContinuationDecision::Continue { turn },
+        ..
+    }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!("continuation not granted");
+    };
+    s.event(
+        &sid,
+        AdapterEvent::Progress {
+            turn: turn.clone(),
+            text: "native start".into(),
+        },
+    );
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    let t = s.obs().turns.into_iter().find(|x| x.id == turn).unwrap();
+    assert_eq!(t.state, "finished");
+    assert_eq!(
+        t.result,
+        Some(TurnResult::Uncertain),
+        "no evidence was taken as proof that nothing ran"
+    );
+}
