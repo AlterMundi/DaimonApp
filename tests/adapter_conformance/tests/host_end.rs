@@ -29,7 +29,10 @@ fn stopped_notices(x: &mut Ctx) -> usize {
 fn stopped_only_after_the_worker_end_is_observed() {
     let program = sibling_executable("daimon-reference-adapter")
         .expect("build daimon-adapter-reference before this test");
-    let spec = AdapterSpec { program };
+    let spec = AdapterSpec {
+        program,
+        args: Vec::new(),
+    };
     // No native interrupt: the core asks the host to end the worker.
     let caps = descriptor(&spec, "end-worker")
         .expect("descriptor")

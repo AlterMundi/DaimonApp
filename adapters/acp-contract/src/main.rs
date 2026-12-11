@@ -420,8 +420,8 @@ impl Backend for Acp {
             .collect()
     }
 
-    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
-        self.user_count
+    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
+        Some(self.user_count)
     }
 
     fn client_gone(&mut self, _kit: &mut Kit) -> bool {

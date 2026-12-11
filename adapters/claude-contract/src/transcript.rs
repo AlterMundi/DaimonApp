@@ -61,9 +61,16 @@ pub fn history(journal: &Journal) -> Vec<(u64, String)> {
 }
 
 /// The number of lines a transcript holds now (the anchor of a new prompt).
-pub fn lines(path: Option<&str>) -> u64 {
-    path.and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or(0, |b| b.lines().count() as u64)
+/// None when it cannot be read: the position is unknown, not zero.
+pub fn lines(path: Option<&str>) -> Option<u64> {
+    match path {
+        // A session with no transcript yet starts at its beginning.
+        None => Some(0),
+        Some(p) if !std::path::Path::new(p).exists() => Some(0),
+        Some(p) => std::fs::read_to_string(p)
+            .ok()
+            .map(|b| b.lines().count() as u64),
+    }
 }
 
 /// Moves a transcript into the project directory of another workspace
@@ -80,4 +87,17 @@ pub fn relocate(path: &str, workspace: &str) -> Option<String> {
     let new = dir.join(old.file_name()?);
     std::fs::rename(old, &new).ok()?;
     Some(new.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_unreadable_transcript_has_no_position() {
+        let dir = std::env::temp_dir().join(format!("transcript-test-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        // A directory where the transcript should be: it exists, it cannot be read.
+        assert_eq!(super::lines(dir.to_str()), None);
+        assert_eq!(super::lines(None), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

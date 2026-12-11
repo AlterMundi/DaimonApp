@@ -113,6 +113,9 @@ pub enum Native {
     /// The harness changed its own goal (a model tool): the session's
     /// controller call for it.
     Controller(ControllerOp),
+    /// The harness confirmed (true) or refused (false) the native goal state
+    /// last asked by [`Backend::goal_sync`] (or left it on its own).
+    GoalSync(bool),
 }
 
 /// What `open` gets.
@@ -191,9 +194,10 @@ pub trait Backend {
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
     /// The native history's current position (a transcript line, a count of
-    /// user messages): evidence for an attempt must come after it.
-    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
-        0
+    /// user messages): evidence for an attempt must come after it. None when
+    /// the history cannot be read now.
+    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
+        Some(0)
     }
     /// The prompts the native history shows as received, with their
     /// positions (same scale as [`Backend::anchor`]).
@@ -213,7 +217,11 @@ pub trait Backend {
         None
     }
     /// Mirrors the core's goal into the harness (`goal_sync`).
-    fn goal_sync(&mut self, _kit: &mut Kit, _goal: &GoalView) {}
+    /// Mirrors the core goal natively. True when it is in effect now; false
+    /// when the harness must confirm it first ([`Native::GoalSync`]).
+    fn goal_sync(&mut self, _kit: &mut Kit, _goal: &GoalView) -> bool {
+        true
+    }
     /// Called about every 100 ms (harnesses observed by polling).
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
         Vec::new()
@@ -445,6 +453,9 @@ struct Driver<B: Backend> {
     goal: GoalView,
     rev_seen: u64,
     active_seen: bool,
+    /// A goal revision the harness has not confirmed yet, and when to ask
+    /// again: no `goal_synced` and no continuation until it confirms.
+    sync_pending: Option<(u64, Option<Instant>)>,
     turn: Option<Active>,
     calls: HashMap<RequestId, Sender<Value>>,
     hook: Option<(String, RequestId)>,
@@ -534,6 +545,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         },
         rev_seen: 0,
         active_seen: false,
+        sync_pending: None,
         turn: None,
         calls: HashMap::new(),
         hook: None,
@@ -543,29 +555,63 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     d.run()
 }
 
-/// Late evidence from the native history: an attempt is credited only by a
-/// prompt recorded after its anchor, and one recorded prompt credits one
-/// steer (identical texts are never credited from one occurrence). A
+/// Credits unacknowledged attempts from the native history. An entry counts
+/// only after the attempt's anchor (an unknown anchor never counts). A steer
+/// needs an entry with exactly its text, and is credited only when the
+/// entries after its anchor are enough for every attempt that could claim
+/// them: identical attempts sent later, attempts with an unknown anchor, and
+/// earlier identical attempts with no entry before this anchor (confirmed or
+/// not). Anything ambiguous stays unconfirmed, for reconciliation. A
 /// submitted prompt carries all of its turn's inputs; it is used once for
-/// that turn. Without such a prompt the attempt stays unconfirmed.
-fn credit(history: &[(u64, String)], used: &mut [bool], attempts: &mut [JAttempt]) {
+/// that turn.
+pub fn credit(
+    history: &[(u64, String)],
+    used: &mut [bool],
+    claims: &[(String, Option<u64>, AttemptId)],
+    attempts: &mut [JAttempt],
+) {
     let mut turn_prompt = None;
     for a in attempts.iter_mut().filter(|a| a.ack.is_none()) {
+        let Some(k) = a.anchor else { continue };
         let want = render::norm(&a.text);
+        let same = |t: &str| render::norm(t) == want;
+        if a.steer {
+            let after: Vec<usize> = history
+                .iter()
+                .enumerate()
+                .filter(|(_, (pos, t))| *pos >= k && same(t))
+                .map(|(i, _)| i)
+                .collect();
+            let before = history
+                .iter()
+                .filter(|(pos, t)| *pos < k && render::norm(t).contains(&want))
+                .count();
+            let others = claims
+                .iter()
+                .filter(|(t, _, id)| *id != a.attempt && *t == want);
+            let later = others
+                .clone()
+                .filter(|(_, an, _)| an.is_none_or(|x| x >= k))
+                .count();
+            let earlier = others
+                .filter(|(_, an, _)| an.is_some_and(|x| x < k))
+                .count();
+            let claimants = 1 + later + earlier.saturating_sub(before);
+            let free = after.iter().find(|&&i| !used[i]);
+            if after.len() >= claimants
+                && let Some(&i) = free
+            {
+                used[i] = true;
+                a.ack = Some(SteerAck::Incorporated);
+            }
+            continue;
+        }
         let hit = history.iter().enumerate().position(|(i, (pos, text))| {
-            let have = render::norm(text);
-            *pos >= a.anchor
-                && if a.steer {
-                    !used[i] && have == want
-                } else {
-                    (turn_prompt == Some(i) || !used[i]) && have.contains(&want)
-                }
+            *pos >= k && (turn_prompt == Some(i) || !used[i]) && render::norm(text).contains(&want)
         });
         if let Some(i) = hit {
             used[i] = true;
-            if !a.steer {
-                turn_prompt = Some(i);
-            }
+            turn_prompt = Some(i);
             a.ack = Some(SteerAck::Incorporated);
         }
     }
@@ -619,6 +665,16 @@ impl<B: Backend> Driver<B> {
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
+            if let Some((_, Some(at))) = self.sync_pending
+                && Instant::now() >= at
+            {
+                // Ask the harness again for the goal state it refused.
+                let goal = self.goal.clone();
+                self.sync_pending = Some((goal.revision, None));
+                if self.b.goal_sync(&mut self.kit, &goal) {
+                    self.goal_confirmed();
+                }
+            }
             self.flush_progress(false);
         }
     }
@@ -718,9 +774,14 @@ impl<B: Backend> Driver<B> {
             }
             Request::GoalSync { goal } => {
                 let revision = goal.revision;
-                self.b.goal_sync(&mut self.kit, &goal);
+                let now = self.b.goal_sync(&mut self.kit, &goal);
                 self.goal = goal;
-                Kit::emit(&AdapterEvent::GoalSynced { revision });
+                if now {
+                    self.sync_pending = None;
+                    Kit::emit(&AdapterEvent::GoalSynced { revision });
+                } else {
+                    self.sync_pending = Some((revision, None));
+                }
             }
             Request::Relocate { workspace } => match self.b.relocate(&mut self.kit, &workspace) {
                 Ok(()) => {
@@ -916,12 +977,20 @@ impl<B: Backend> Driver<B> {
         let journal = self.journal.clone();
         let history = self.b.history(&mut self.kit, &journal);
         let mut used = vec![false; history.len()];
+        let claims: Vec<(String, Option<u64>, AttemptId)> = self
+            .journal
+            .turns
+            .iter()
+            .flat_map(|t| &t.attempts)
+            .filter(|a| a.steer && a.ack != Some(SteerAck::Declined))
+            .map(|a| (render::norm(&a.text), a.anchor, a.attempt.clone()))
+            .collect();
         let mut out = Vec::new();
         for t in &mut self.journal.turns {
             if !(recovering.contains(&t.turn) || t.unreported) {
                 continue;
             }
-            credit(&history, &mut used, &mut t.attempts);
+            credit(&history, &mut used, &claims, &mut t.attempts);
             t.unreported = false;
             out.push(Journal::evidence(t));
         }
@@ -975,7 +1044,7 @@ impl<B: Backend> Driver<B> {
                     text: render::input(i),
                     steer: false,
                     ack: None,
-                    anchor: 0,
+                    anchor: None,
                 })
                 .collect(),
             outcome: None,
@@ -1120,6 +1189,12 @@ impl<B: Backend> Driver<B> {
             self.goal.status == Some(GoalStatus::Active) && !self.goal.objective.is_empty();
     }
 
+    fn goal_confirmed(&mut self) {
+        if let Some((revision, _)) = self.sync_pending.take() {
+            Kit::emit(&AdapterEvent::GoalSynced { revision });
+        }
+    }
+
     fn natives(&mut self, events: Vec<Native>) {
         for e in events {
             self.native(e);
@@ -1198,6 +1273,11 @@ impl<B: Backend> Driver<B> {
                 if self.turn.as_ref().is_some_and(|a| a.committed) {
                     self.end_turn(TurnResult::Uncertain);
                 }
+            }
+            Native::GoalSync(true) => self.goal_confirmed(),
+            Native::GoalSync(false) => {
+                let retry = Some(Instant::now() + Duration::from_millis(500));
+                self.sync_pending = Some((self.goal.revision, retry));
             }
             Native::Controller(op) => {
                 let call = RequestId::new(self.kit.next_id("native"));
@@ -1384,7 +1464,12 @@ impl<B: Backend> Driver<B> {
             let r = self.completed();
             self.end_turn(r);
         }
-        if self.closing.is_some() || self.caps.native_goal.is_none() || !self.active_seen {
+        if self.closing.is_some()
+            || self.caps.native_goal.is_none()
+            || !self.active_seen
+            || self.sync_pending.is_some()
+        {
+            // An unconfirmed native goal state grants no continuation.
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
         }
@@ -1453,8 +1538,24 @@ impl<B: Backend> Driver<B> {
                     unreported: false,
                 });
                 self.journal.busy = Some(turn.clone());
-                self.turn = Some(Active::new(turn, true));
-                self.save();
+                self.turn = Some(Active::new(turn.clone(), true));
+                if !self.save() {
+                    // No continuation reaches the harness without its journal
+                    // entry: the hook is released without a prompt.
+                    self.turn = None;
+                    self.journal.turns.pop();
+                    self.journal.busy = None;
+                    self.journal.continuations -= 1;
+                    self.b.answer_stop(&mut self.kit, &token, None);
+                    Kit::emit(&AdapterEvent::Outcome {
+                        turn,
+                        result: TurnResult::RefusedBeforeWork {
+                            reason: RefusalReason::Unavailable,
+                            reset: None,
+                        },
+                    });
+                    return;
+                }
                 let prompt = render::continuation(&self.goal.objective);
                 self.b.answer_stop(&mut self.kit, &token, Some(&prompt));
             }

@@ -220,7 +220,7 @@ impl Backend for Claude {
     ) -> Vec<(u64, String)> {
         transcript::history(journal)
     }
-    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
         transcript::lines(self.transcript().as_deref())
     }
     fn client_gone(&mut self, kit: &mut Kit) -> bool {

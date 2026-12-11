@@ -87,7 +87,11 @@ def j4_cross(a, b):
         assert any('60/40' in d['text'] for d in final), f'the promised answer does not cover the correction: {[d["text"] for d in final]}'
         peer_turns = [t for t in obs['turns'] if t['conversation'] == 'peer']
         assert len(peer_turns) == 1, f'the consulted side answered {len(peer_turns)} times'
-        assert received(e, 'Correction: the split is 60/40') == 1
+        # Received once as an input; the return's prompt may also quote it as
+        # context ("Since the question, the human also wrote", M2 round 3).
+        n = sum(1 for r in records(e) for h in r['history']
+                if h['text'].split(': ', 1)[-1].startswith('Correction: the split is 60/40'))
+        assert n == 1, f'the harness received the correction {n} times'
         # The promised answer comes from a session that had the correction:
         # the harness received the 60/40 before the consulted side's return
         # (only the consulted obligation waits, ADR 0007, so the correction

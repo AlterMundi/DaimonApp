@@ -248,10 +248,23 @@ fn continuation_audience_fixed_before_first_ack() {
     assert_eq!(inputs[0].original, private);
     s.complete(&sid, &t1, "private answer");
     let o = s.obs();
+    // Drafts are projected from a turn to its originals' destinations: the
+    // continuation never covered the private original.
+    let cont = o.turns.iter().find(|t| t.id == turn).expect("continuation turn");
+    assert!(!cont.originals.contains(&private), "the private original joined the continuation");
+    assert!(cont.originals.contains(&public));
     for d in &o.deliveries {
         if d.covers.contains(&private) {
-            assert_eq!(d.audience, seven, "the private original reached {:?}", d.audience);
-            assert_ne!(d.turn.as_ref(), Some(&turn), "the private original was in the continuation");
+            assert_eq!(
+                d.audience, seven,
+                "the private original reached {:?}",
+                d.audience
+            );
+            assert_ne!(
+                d.turn.as_ref(),
+                Some(&turn),
+                "the private original was in the continuation"
+            );
         }
         if d.turn.as_ref() == Some(&turn) {
             assert_eq!(d.audience, Audience::Everyone);
