@@ -144,6 +144,8 @@ def decide(event, events=None, marker=None):
         if decision["stop"]:
             module.spool_alert(state["dir"], event.get("session_id"), decision["decision"], decision)
             return {"continue": False, "stopReason": decision["reason"]}
+        # The same failure repeating is a stuck loop for the pool, even before the stop.
+        module.pool_loop_verdict(state["dir"], event.get("session_id"), decision["decision"])
         return {"decision": "block", "reason": decision["reason"]}
     if name != "Stop":
         return None

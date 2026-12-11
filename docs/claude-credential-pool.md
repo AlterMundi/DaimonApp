@@ -20,9 +20,10 @@ for example `ai003`.
   host calls it and serializes on one immediate SQLite transaction.
   Operations: `select`, `handoff`, `decide`, `begin-transfer`, `transfers`,
   `capacity`, `observe`, `limit`, `report`, `prepare-slot`, `enroll`,
-  `sync-profile`, `release`, `breaker-alerts` and `breaker-drain`. The
-  [pool breaker](#pool-breaker) never moves automatic sessions to another
-  seat and holds only on sustained request velocity.
+  `sync-profile`, `release`, `loop-verdict`, `breaker-alerts` and
+  `breaker-drain`. The [pool breaker](#pool-breaker) never moves a session
+  the loop guard judged stuck to another seat (a valid loop rotates) and holds
+  only on sustained request velocity.
 - **One profile for every slot.** Which account serves a session must not
   change its skills, plugins or MCP servers. See
   [Canonical slot profile](#canonical-slot-profile).
@@ -181,9 +182,11 @@ it), so the proxy's per-request readings never crowd out the rate.
 4. When no slot is above the floor (the reserve), a session moves
    (`reserve`) only to a slot with at least 5 more points, so two slots near
    the floor never trade a session back and forth.
-5. An automatic session (the [pool breaker](#pool-breaker)) keeps its seat
-   below the floor and is not moved: that is how a runaway session would burn
-   the pool seat by seat. A human message in the session lets it float again.
+5. A session the loop guard judged stuck or repeating (the
+   [pool breaker](#pool-breaker)) keeps its seat below the floor and is not
+   moved: that is how a runaway session would burn the pool seat by seat. A
+   valid loop floats like any session. A human message, a progress verdict
+   or the owner's release lets a stuck session float again.
 
 The request that triggers a move is the one sent to the new seat, so the
 running turn continues there. Its earlier requests were complete answers;
@@ -305,10 +308,16 @@ session (the seat proxy's key is `<body>:<native session>`) from what the
 pool itself sees. Big tasks are legitimate: volume and spend only raise
 alerts. Two rules act on a session:
 
-1. **No seat move for automatic work.** A session is automatic after
-   `continuations` (3) consecutive automatic continuations or `turns` (8)
-   turns since the last human message. Its current seat keeps serving every
-   request. It is never moved to another seat: a limit move, a broker
+1. **No seat move for a stuck loop.** Long automatic work is legitimate: a
+   session in a valid loop (an active goal that progresses, tool results that
+   do not repeat) rotates like any session, so every seat stays above the
+   floor. Only a session the console's loop guard judged stuck or repeating
+   since its last human message keeps its seat (see
+   [Loop verdicts](#loop-verdicts)). With `"loopAware": false` in the
+   `breaker` object the older rule applies instead: a session is automatic
+   after `continuations` (3) consecutive automatic continuations or `turns`
+   (8) turns since the last human message. Its current seat keeps serving
+   every request. It is never moved to another seat: a limit move, a broker
    `handoff`, an early (headroom or separate) move and a proxy `moved`
    lease are all refused. When a move is refused, a `failover` alert opens
    and the session waits for its own seat:
@@ -318,8 +327,9 @@ alerts. Two rules act on a session:
    - the seat proxy answers `429` with `claude_pool_failover_refused` and
      the seat's reset.
 
-   A fresh human message in the session, or the owner's release, allows the
-   move again. An optional early move is simply skipped.
+   A fresh human message in the session, a later progress verdict, or the
+   owner's release allows the move again. An optional early move is simply
+   skipped.
 2. **Velocity hold.** More than `perMinute` (60) model requests in a minute
    holds the session. This also catches loops inside one turn, where no Stop
    event fires. The proxy answers `403 permission_error` with
@@ -327,13 +337,34 @@ alerts. Two rules act on a session:
    fresh human message or the owner's release ends the hold. This is the only
    rule that refuses requests on the current seat.
 
+### Loop verdicts
+
+The loop guard (`human-waiting-hook.py`, `console-hook.py`) tells the pool
+what it judged about a session; the latest verdict counts until the next
+human message or the owner's release:
+
+- **stuck**: a goal paused for repeating near-identical replies
+  (`goal_repeating`), a decider's loop verdict (`goal_loop`,
+  `tool_loop_stop`), the same tool failure coming back three times in a row
+  (`tool_loop_feedback`, before any stop), or the repetition guard's velocity
+  breaker (`velocity`);
+- **valid**: the decider saw progress (`decider_progress`).
+
+A pooled console's hook writes its pool directly (`account-pool.py
+loop-verdict POOL KEY stuck|valid [DECISION]` does the same by hand). A
+seat-proxied console sends `POST /daimon/loop-verdict` (`session`,
+`verdict`, `decision`; nothing else) over its body channel, and the proxy
+keys it `<body>:<session>`. A session nobody judged stuck rotates; the
+velocity hold stays the backstop for loops the guard never judged. `report`
+lists `stuckSessions`.
+
 ### Alerts
 
 | Tier | Severity | Opens when | Resolves |
 |---|---|---|---|
 | `spend` | warning | `alertRequests` (60) requests or `alertTokens` (5,000,000) weighted tokens in the `alertWindow` (600 s), counted from the last human message | by itself when the window falls below half of both, or on a human message |
 | `volume` | error | `requests` (300) requests or `tokens` (25,000,000) weighted tokens since the last human message | human message or owner release |
-| `failover` | error | a seat move of an automatic session was refused | human message or owner release |
+| `failover` | error | a seat move of a stuck session was refused | human message or owner release |
 | `hold` | error | the velocity hold | human message or owner release |
 
 Weighted tokens count input, cache writes and output in full, and cache reads
@@ -738,6 +769,17 @@ directory with no credential, through a local proxy socket.
 5. **Check.** `report` shows the proxied sessions as leases on their slots
    (`activeSessions`), `journal` shows their seat moves, and the console's
    `claude auth status` reports the `oauth_token` route.
+
+**Code Mode does not cross the proxy.** Claude Code (2.1.325 to 2.1.333,
+observed 2026-12-10/11 on ITACA) refuses Code Mode through any proxy route:
+with `ANTHROPIC_UNIX_SOCKET` a Code Mode session "can't be resumed here"
+(reason `entrypoint`), and a fresh session on a loopback
+`ANTHROPIC_BASE_URL` starts with ordinary tools ("isn't offered yet through a
+gateway or proxy"). This is the product's own gate, not a proxy defect. A
+console goes through the proxy only with `"codeMode": false` and a native
+session that started with ordinary tools: a session started in Code Mode
+keeps it (`session_code_mode`), so it stays on its slot route until its next
+fresh native session.
 
 Rollback is the previous profile: the slot still holds the transcript up to
 the move, and the body directory holds the rest. Copy the body's transcript

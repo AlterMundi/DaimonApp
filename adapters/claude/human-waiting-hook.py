@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1101,11 +1102,51 @@ ALERTED = {"goal_loop", "goal_repeating", "tool_loop_stop", "velocity", "decider
 ALERT_FACTS = {"cause": str, "verdict": str, "repeats": int, "calls": int, "continuations": int}
 
 
+# The loop guard's judgments the Claude pool acts on (account-pool.py
+# loop_verdict): a stuck or repeating session keeps its seat; a valid loop
+# (the decider saw progress) changes seats like any session.
+LOOP_STUCK = {"goal_loop", "goal_repeating", "tool_loop_stop", "tool_loop_feedback", "velocity"}
+LOOP_VALID = {"decider_progress"}
+
+
+def pool_loop_verdict(state_dir, session, decision, environ=None):
+    """Tell the console's Claude pool what the loop guard judged: 'stuck', 'valid' or nothing.
+
+    A seat-proxied console (its ANTHROPIC_UNIX_SOCKET route) tells the seat
+    proxy, which keys the session by its body; a pooled console writes its
+    pool directly. Only the session, the verdict and the decision label leave
+    the hook. Best effort: it never fails the hook, and an unrecorded verdict
+    leaves the session free to change seats (the velocity hold stays the
+    backstop)."""
+    verdict = "stuck" if decision in LOOP_STUCK else "valid" if decision in LOOP_VALID else None
+    if verdict is None or not isinstance(session, str) or not session:
+        return None
+    environ = os.environ if environ is None else environ
+    try:
+        route = seat_proxy_env(environ)
+        if route.get("ANTHROPIC_UNIX_SOCKET"):
+            body = json.dumps({"session": session, "verdict": verdict, "decision": decision}).encode()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.settimeout(3)
+                channel.connect(route["ANTHROPIC_UNIX_SOCKET"])
+                channel.sendall(b"POST /daimon/loop-verdict HTTP/1.1\r\nHost: localhost\r\n"
+                                b"Content-Type: application/json\r\nConnection: close\r\n"
+                                b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                return verdict if channel.recv(64).startswith(b"HTTP/1.1 204") else None
+        pooler = _sibling("claude_account_pool", "account-pool.py")
+        return pooler.loop_verdict(pooler.load_pool(pool_path(state_dir)), key=session, verdict=verdict,
+                                   decision=decision)
+    except Exception:  # noqa: BLE001 - a hook never fails the turn
+        return None
+
+
 def spool_alert(state_dir, session, decision, facts=None):
     """Queue a pause, stop or decider failure for CompAII's alerts;
     loop-guard-alerts.py raises the incident later. No network here, and no
     transcript text: only the decision label, counts and cause (the detail
-    stays in the local decisions log)."""
+    stays in the local decisions log). The pool hears the loop verdict
+    (pool_loop_verdict) first."""
+    pool_loop_verdict(state_dir, session, decision)
     if decision not in ALERTED:
         return
     safe = {key: value for key, value in (facts or {}).items()

@@ -241,8 +241,17 @@ class SeatProxyTest(unittest.TestCase):
             {"seatProxy": {"socket": str(self.root / "absent.sock"), "subscriptionType": "team"}}, native, "x", True))
         self.assertEqual(Provider.seen, [])
 
-    def test_an_automatic_session_keeps_its_seat_but_is_not_moved_and_a_human_message_moves_it(self):
-        self.breaker(continuations=2)
+    def verdict(self, session, verdict, decision=None, socket_path=None):
+        connection = UnixHTTPConnection(str(socket_path or self.socket))
+        connection.request("POST", "/daimon/loop-verdict", body=json.dumps(
+            {"session": session, "verdict": verdict, **({"decision": decision} if decision else {})}).encode(),
+            headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        return response.status
+
+    def test_a_valid_loop_moves_and_only_a_session_judged_stuck_keeps_its_seat(self):
         session = "22222222-2222-3333-4444-555555555555"
         # body-a uses the text heuristic explicitly ("humanSignal": "heuristic").
         self.assertEqual(self.send(session, body=self.turn(1, "please work on it"))[0], 200)
@@ -250,16 +259,63 @@ class SeatProxyTest(unittest.TestCase):
         for count in (3, 5):
             self.assertEqual(self.send(session, body=self.turn(count, "Stop hook feedback:\ngo on"))[0], 200)
         self.assertEqual(Provider.seen[-1]["auth"], pinned)  # the current seat keeps serving it
+        # The body's loop guard judged the loop stuck: it keeps its seat and is never moved.
+        self.assertEqual(self.verdict(session, "stuck", "goal_repeating"), 204)
         Provider.limited.add(pinned)
         seen = len(Provider.seen)
         status, body = self.send(session, body=self.turn(7, "result", tool=True))
         self.assertEqual(status, 429)
         self.assertIn(b"claude_pool_failover_refused", body)
+        self.assertIn(b"stuck or repeating", body)
         # The refused seat answered once; the session never reached another seat.
         self.assertEqual([s["auth"] for s in Provider.seen[seen:]], [pinned])
+        # The loop guard saw progress: a valid loop moves to the next seat, no human needed.
+        self.assertEqual(self.verdict(session, "valid", "decider_progress"), 204)
+        status, _ = self.send(session, body=self.turn(9, "result", tool=True))
+        self.assertEqual(status, 200)
+        self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+        # Verdicts are closed: anything else is refused and never forwarded.
+        served = len(Provider.seen)
+        for args in ((session, "loop"), ("not a session!", "stuck"), (session, "stuck", "Free text")):
+            self.assertEqual(self.verdict(*args), 400)
+        self.assertEqual(len(Provider.seen), served)
+
+    def test_an_automatic_session_keeps_its_seat_when_the_owner_turns_loop_awareness_off(self):
+        self.breaker(continuations=2, loopAware=False)
+        session = "22222222-2222-3333-4444-555555555556"
+        self.assertEqual(self.send(session, body=self.turn(1, "please work on it"))[0], 200)
+        pinned = Provider.seen[-1]["auth"]
+        for count in (3, 5):
+            self.assertEqual(self.send(session, body=self.turn(count, "Stop hook feedback:\ngo on"))[0], 200)
+        Provider.limited.add(pinned)
+        status, body = self.send(session, body=self.turn(7, "result", tool=True))
+        self.assertEqual(status, 429)
+        self.assertIn(b"claude_pool_failover_refused", body)
         status, _ = self.send(session, body=self.turn(9, "what happened? continue please"))
         self.assertEqual(status, 200)
         self.assertNotEqual(Provider.seen[-1]["auth"], pinned)
+
+    def test_the_loop_guard_tells_the_proxy_its_verdict_over_the_body_channel(self):
+        spec = importlib.util.spec_from_file_location("human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        native = "66666666-2222-3333-4444-555555555555"
+        route = {"ANTHROPIC_UNIX_SOCKET": str(self.other), "ANTHROPIC_BASE_URL": "http://localhost"}
+        key = "body-b:" + native
+        pool = pooler.load_pool(str(self.pool))
+        self.assertEqual(hook.pool_loop_verdict(str(self.root), native, "tool_loop_stop", route), "stuck")
+        with pooler.closing(pooler.database(pool)) as db:
+            self.assertEqual(pooler.loop_state(db, key), "stuck")
+        self.assertEqual(hook.pool_loop_verdict(str(self.root), native, "decider_progress", route), "valid")
+        with pooler.closing(pooler.database(pool)) as db:
+            self.assertEqual(pooler.loop_state(db, key), "valid")
+        # Not a loop judgment, no session, or no proxy listening: nothing is sent and nothing fails.
+        self.assertIsNone(hook.pool_loop_verdict(str(self.root), native, "goal_yield", route))
+        self.assertIsNone(hook.pool_loop_verdict(str(self.root), None, "goal_loop", route))
+        self.assertIsNone(hook.pool_loop_verdict(str(self.root), native, "goal_loop", {
+            "ANTHROPIC_UNIX_SOCKET": str(self.root / "absent.sock"), "ANTHROPIC_BASE_URL": "http://localhost"}))
+        self.assertEqual(Provider.seen, [])
+
 
     def test_a_running_turn_and_its_subagents_float_to_another_seat_between_requests(self):
         session = "33333333-2222-3333-4444-555555555555"
@@ -355,7 +411,7 @@ class SeatProxyTest(unittest.TestCase):
                          "claude_continuation_history_unverified")
 
     def test_only_a_declared_human_turn_counts_as_human_for_a_declaring_body(self):
-        self.breaker(turns=2)
+        self.breaker(turns=2, loopAware=False)  # the counters decide here
         session = "44444444-2222-3333-4444-555555555555"
         other = dict(socket_path=self.other)
         # body-b declares turns (the default): undeclared typed text, such as a peer

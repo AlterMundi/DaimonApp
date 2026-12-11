@@ -803,6 +803,39 @@ class Guard(unittest.TestCase):
         self.assertIsNone(drain.probe(self.root, "/unused", now=20_000, guard=fake))
         fake.ask_decider.assert_not_called()
 
+    def test_the_pool_hears_the_loop_guards_stuck_and_valid_verdicts(self):
+        pooler = hook._sibling("claude_account_pool", "account-pool.py")
+        rotation = self.root / "rotation"
+        rotation.mkdir(mode=0o700)
+        pool_file = self.root / "pool.json"
+        pool_file.write_text(json.dumps({"binary": "/claude", "stateDirectory": str(rotation), "accounts": [
+            {"email": "a@example.invalid", "configurationDirectory": str(self.root / "cfg")}]}))
+        pool_file.chmod(0o600)
+        (self.state / "settings.json").write_text(json.dumps(
+            {"statusLine": {"type": "command", "command": f"python3 -B statusline.py {pool_file}"}}))
+        native = str(uuid4())
+        pool = pooler.load_pool(str(pool_file))
+
+        def state():
+            with pooler.closing(pooler.database(pool)) as db:
+                return pooler.loop_state(db, native)
+        with mock.patch.dict(os.environ, {"ANTHROPIC_UNIX_SOCKET": "", "ANTHROPIC_BASE_URL": ""}):
+            # A pause or stop of the loop guard tells the pool the session is stuck...
+            hook.spool_alert(str(self.state), native, "goal_repeating")
+            self.assertEqual(state(), "stuck")
+            # ...a progress verdict that it is a valid loop again...
+            hook.spool_alert(str(self.state), native, "decider_progress")
+            self.assertEqual(state(), "valid")
+            # ...and the same failure repeating (feedback, before any stop) is stuck too.
+            self.assertEqual(hook.pool_loop_verdict(str(self.state), native, "tool_loop_feedback"), "stuck")
+            # Reviews, yields and decider health say nothing about the loop.
+            for decision in ("goal_review", "goal_yield", "decider_failure", "human_prompt"):
+                self.assertIsNone(hook.pool_loop_verdict(str(self.state), native, decision))
+            self.assertEqual(state(), "stuck")
+        # An unpooled console: nothing is recorded and nothing fails.
+        (self.state / "settings.json").write_text("{}")
+        self.assertIsNone(hook.pool_loop_verdict(str(self.state), native, "goal_loop", {}))
+
     def test_a_heartbeat_or_goal_round_is_fail_closed(self):
         # A Gateway turn without the human mark (heartbeat, goal round).
         (self.state / "turn-active").write_text("heartbeat-1")
