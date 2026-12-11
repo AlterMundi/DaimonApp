@@ -41,9 +41,7 @@ class Inputs(Goals):
         self.config.write_text(config+'\n[interaction]\nhuman_id=100\nchat_id=100\ntopic_id=1\n')
 
     def read(self,*arguments,ok=True):
-        run=subprocess.run([self.binary,'--control',str(self.config),*arguments],capture_output=True,text=True,timeout=15)
-        assert (run.returncode==0)==ok,run.stderr
-        return json.loads(run.stdout)
+        return self.web_control(*arguments,ok=ok)
 
     def submit(self,binding,text,ident=None,ok=True):
         body={'id':ident or str(uuid.uuid4()),'binding':binding,'text':text}

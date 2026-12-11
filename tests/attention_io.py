@@ -24,10 +24,7 @@ class Load(Routing):
             f'[session_control]\nsocket_path="{self.socket}"\nhuman_id=100\n[telegram]'))
 
     def read(self,*arguments):
-        run=subprocess.run([self.binary,'--control',str(self.config),*map(str,arguments)],
-            capture_output=True,text=True,timeout=15)
-        assert run.returncode==0,run.stderr
-        return json.loads(run.stdout)['result']
+        return self.web_control(*arguments)['result']
 
     def prepare_load(self,stop=27):
         self.prepare()
