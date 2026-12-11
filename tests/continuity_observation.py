@@ -129,21 +129,18 @@ def check_expected(restored, sent, expected, web=()):
     `restored` maps (chat, thread) to the Counter of original refs read back
     from that conversation's restored store; `sent` lists the test's own
     Telegram originals as (chat, thread, update_id); `web` the originals its
-    web client had accepted, as (chat, thread, input_id), with chat and thread
-    None when the client chose another destination than its entry
-    conversation; `expected` lists the conversations the test created. A
-    missing conversation fails, and so does an original found anywhere but
-    exactly once in its own conversation (exactly once overall when the
-    conversation is not known to the client)."""
+    web clients had accepted, as (chat, thread, input_id) of the conversation
+    the client selected; `expected` lists the conversations the test
+    created. A missing conversation fails, and so does an original found
+    anywhere but exactly once in its own conversation, or whose conversation
+    the client could not name."""
     for conversation in expected:
         assert conversation in restored, ('expected conversation missing after restore', conversation, sorted(restored))
     originals = [(chat, thread, f'telegram:{update}') for chat, thread, update in sent]
     originals += [(chat, thread, f'conversation:{ident}') for chat, thread, ident in web]
     for chat, thread, ref in originals:
         total = sum(c[ref] for c in restored.values())
-        if chat is None:
-            assert total == 1, ('web original lost or duplicated', ref, total)
-            continue
+        assert chat is not None and thread is not None, ('original without its expected conversation', ref)
         assert (chat, thread) in restored, ('conversation of a sent original missing', chat, thread, ref)
         here = restored[(chat, thread)][ref]
         assert here == 1 and total == 1, ('original lost, duplicated or in another conversation',

@@ -1303,13 +1303,15 @@ fn native_goal(
         "kind": "native", "harness": native["effective"]["harness"], "native_session": session,
         "store_evidence": {"families": evidence, "goal_controls": controls.len()},
     });
-    match native_goals.get(session) {
-        Some(read) if read.is_null() || read == &json!({"goal": null}) => {
+    match native_goals
+        .get(session)
+        .map(|read| adapter_goal(read, session, &native["effective"]["harness"]))
+    {
+        Some(Ok(None)) => {
             goal["state"] = json!("observed");
             goal["status"] = json!("none");
         }
-        Some(read) => {
-            let read = read.get("goal").unwrap_or(read);
+        Some(Ok(Some(read))) => {
             goal["state"] = json!("observed");
             goal["status"] = read["status"].clone();
             goal["paused"] = json!(read["status"] == "paused");
@@ -1317,6 +1319,11 @@ fn native_goal(
             goal["token_budget"] = read["tokenBudget"].clone();
             goal["tokens_used"] = read["tokensUsed"].clone();
             goal["time_used_seconds"] = read["timeUsedSeconds"].clone();
+        }
+        // A read that does not match the adapter's contract is no observation.
+        Some(Err(reason)) => {
+            goal["state"] = json!("unknown");
+            goal["reason"] = json!(format!("invalid adapter goal read: {reason}"));
         }
         None => {
             goal["state"] = json!("unknown");
@@ -1326,6 +1333,62 @@ fn native_goal(
         }
     }
     Some(goal)
+}
+
+/// An adapter goal read checked against its contract: Ok(None) only for the
+/// explicit "no goal" ({"goal": null}), Ok(Some(goal)) for a goal with a
+/// recognised status, an objective and its accounting fields, Err otherwise.
+fn adapter_goal<'a>(
+    read: &'a Value,
+    session: &str,
+    harness: &Value,
+) -> Result<Option<&'a Value>, String> {
+    let Some(goal) = read.as_object().and_then(|r| r.get("goal")) else {
+        return Err("no goal field".into());
+    };
+    if goal.is_null() {
+        return Ok(None);
+    }
+    let fields = goal.as_object().ok_or("the goal is not an object")?;
+    let status = fields
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let claude = harness == "claude";
+    let known: &[&str] = if claude {
+        &["active", "paused", "complete", "cleared", "failed"]
+    } else {
+        &["active", "paused", "complete", "budgetLimited"]
+    };
+    if !known.contains(&status) {
+        return Err(format!("unrecognised status {status:?}"));
+    }
+    if fields
+        .get("objective")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err("no objective".into());
+    }
+    let integer = |key: &str| fields.get(key).is_some_and(Value::is_i64);
+    let integer_or_null = |key: &str| fields.get(key).is_some_and(|v| v.is_i64() || v.is_null());
+    if claude {
+        // Claude's transcript read: no budget, accounting when recorded.
+        if fields.get("source").and_then(Value::as_str) != Some("claude-transcript")
+            || !["tokenBudget", "tokensUsed", "timeUsedSeconds"]
+                .iter()
+                .all(|k| integer_or_null(k))
+        {
+            return Err("not a Claude transcript goal read".into());
+        }
+    } else if fields.get("threadId").and_then(Value::as_str) != Some(session)
+        || !integer("tokensUsed")
+        || !integer("timeUsedSeconds")
+        || !integer_or_null("tokenBudget")
+    {
+        return Err("not a goal read of this thread with its accounting".into());
+    }
+    Ok(Some(goal))
 }
 
 type Files = (BTreeMap<String, Value>, Vec<Value>, Vec<Value>, Vec<Value>);

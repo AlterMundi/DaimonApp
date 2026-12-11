@@ -361,7 +361,23 @@ import_desktop_history=false
         return (chat, thread) if type(chat) is int and type(thread) is int else (None, None)
 
     def record_web_input(self, command, result):
-        if not any(command.startswith(prefix) for prefix in self.WEB_SUBMIT) or not isinstance(result, dict):
+        """Register what a web client selected and what the receiver accepted.
+
+        A presentation read gives the client the binding of a conversation
+        (entry_binding names it); a submission carries the binding it selected.
+        The expected conversation of an accepted original is the one its
+        binding was read for, else the fixture's configured entry; with neither
+        it is recorded as unknown, which fails the close."""
+        if not isinstance(result, dict):
+            return
+        binding, entry = result.get('binding'), result.get('entry_binding')
+        if (not any(command.startswith(prefix) for prefix in self.WEB_SUBMIT) and isinstance(binding, str)
+                and isinstance(entry, list) and len(entry) > 1 and isinstance(entry[1], dict)
+                and type(entry[1].get('chat_id')) is int and type(entry[1].get('thread_id')) is int):
+            with self.lock:
+                self.__dict__.setdefault('web_bindings', {})[binding] = (entry[1]['chat_id'], entry[1]['thread_id'])
+            return
+        if not any(command.startswith(prefix) for prefix in self.WEB_SUBMIT):
             return
         try:
             body = json.loads(command[command.index('{'):])
@@ -369,7 +385,8 @@ import_desktop_history=false
             return
         if not isinstance(body, dict) or result.get('id') != body.get('id'):
             return
-        chat, thread = (None, None) if 'target' in body else self.web_entry()
+        selected = getattr(self, 'web_bindings', {}).get(body.get('binding'))
+        chat, thread = selected or self.web_entry()
         with self.lock:
             originals = self.__dict__.setdefault('web_originals', [])
             if not any(i == body['id'] for _, _, i in originals):

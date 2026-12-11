@@ -37,7 +37,17 @@ class GoalRead(unittest.TestCase):
         return path
 
     def read(self, state=None):
-        return goal_read.read(self.projects, SESSION, state)["goal"]
+        consoles = Path(self.tmp.name) / "consoles"
+        consoles.mkdir(exist_ok=True)
+        return goal_read.read(self.projects, SESSION, state, consoles)["goal"]
+
+    def console(self, hold=None):
+        state = Path(self.tmp.name) / "consoles" / "7"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "native-session").write_text(SESSION + "\n")
+        if hold is not None:
+            (state / "own-goal.json").write_text(json.dumps(hold))
+        return state
 
     def test_no_goal_only_from_a_complete_transcript_of_the_session(self):
         self.write([{"type": "user", "sessionId": SESSION, "message": {"content": "hi"}}])
@@ -54,6 +64,7 @@ class GoalRead(unittest.TestCase):
             self.read()
 
     def test_set_evaluated_and_completed(self):
+        self.console()
         self.write([status("a", met=False, sentinel=True)])
         self.assertEqual(self.read()["status"], "active")
         self.write([status("a", met=False, sentinel=True), status("b", met=False, reason="not yet")])
@@ -65,6 +76,7 @@ class GoalRead(unittest.TestCase):
         self.assertEqual((goal["status"], goal["tokensUsed"], goal["timeUsedSeconds"]), ("complete", 2674, 28))
 
     def test_cleared_failed_and_sidechain(self):
+        self.console()
         self.write([status("a", met=False, sentinel=True), status("b", met=True, sentinel=True)])
         self.assertEqual(self.read()["status"], "cleared")
         self.write([status("a", met=False, sentinel=True), status("b", met=False, failed=True)])
@@ -75,16 +87,41 @@ class GoalRead(unittest.TestCase):
         self.assertEqual(self.read()["status"], "active")
 
     def test_the_sessions_own_pause_hold(self):
-        self.write([status("a", met=False, sentinel=True)])
-        state = Path(self.tmp.name) / "state"
-        state.mkdir()
-        (state / "own-goal.json").write_text(json.dumps({"action": "pause", "goalId": "a"}))
+        rows = [status("a", met=False, sentinel=True)]
+        path = self.write(rows)
+        hold = {"action": "pause", "goalId": "a", "offset": path.stat().st_size, "operation": "op"}
+        state = self.console(hold)
+        before = (state / "own-goal.json").read_bytes()
+        self.assertEqual(self.read()["status"], "paused")  # Located by native-session.
         self.assertEqual(self.read(state)["status"], "paused")
-        (state / "own-goal.json").write_text(json.dumps({"action": "pause", "goalId": "other"}))
-        self.assertEqual(self.read(state)["status"], "active")
-        (state / "own-goal.json").write_text("{")
+        (state / "own-goal.json").write_text(json.dumps({**hold, "goalId": "other"}))
+        self.assertEqual(self.read()["status"], "active")
+        (state / "own-goal.json").write_bytes(before)
+        (state / "own-goal.json").chmod(0o000)
+        if not __import__("os").access(state / "own-goal.json", __import__("os").R_OK):
+            with self.assertRaises(goal_read.Unreadable):
+                self.read()
+        (state / "own-goal.json").chmod(0o600)
+        self.assertEqual((state / "own-goal.json").read_bytes(), before, "the read never rewrites the hold")
+
+    def test_a_human_message_after_the_pause_ends_it_as_in_the_hook(self):
+        path = self.write([status("a", met=False, sentinel=True)])
+        hold = {"action": "pause", "goalId": "a", "offset": path.stat().st_size, "operation": "op"}
+        state = self.console(hold)
+        before = (state / "own-goal.json").read_bytes()
+        self.write([status("a", met=False, sentinel=True),
+                    {"type": "user", "sessionId": SESSION, "message": {"content": "Next, please"}}])
+        goal = {"id": "a"}
+        self.assertFalse(goal_read.HOOK.hold_current(hold, goal, str(path)))
+        self.assertEqual(self.read()["status"], "active")
+        self.assertEqual((state / "own-goal.json").read_bytes(), before, "the read never removes the hold")
+
+    def test_an_active_goal_without_its_console_state_is_unknown(self):
+        self.write([status("a", met=False, sentinel=True)])
         with self.assertRaises(goal_read.Unreadable):
-            self.read(state)
+            self.read()
+        self.write([status("a", met=False, sentinel=True), status("b", met=True)])
+        self.assertEqual(self.read()["status"], "complete")  # Ended: no pause to rule out.
 
 
 if __name__ == "__main__":

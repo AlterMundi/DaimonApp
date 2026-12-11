@@ -1009,3 +1009,64 @@ fn the_voice_digest_search_reports_an_unreadable_folder_as_inconclusive() {
         DigestSearch::Absent
     );
 }
+
+/// An adapter read that does not match its contract is never an observation:
+/// an empty goal object on both sides stays unverified, never ok.
+#[test]
+fn an_empty_adapter_goal_read_on_both_sides_is_not_verified() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let selector = Some(Selector::Topic {
+        chat: topic.chat_id,
+        thread: topic.thread_id,
+    });
+    for invalid in [
+        json!({NATIVE: {"goal": {}}}),
+        json!({NATIVE: {}}),
+        json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": "bogus",
+            "tokenBudget": null, "tokensUsed": 1, "timeUsedSeconds": 1}}}),
+        json!({NATIVE: {"goal": {"threadId": "another", "objective": OBJECTIVE, "status": "active",
+            "tokenBudget": null, "tokensUsed": 1, "timeUsedSeconds": 1}}}),
+    ] {
+        let mut bundles = Vec::new();
+        export_each(&db, &db, selector, &invalid, None, |b| {
+            bundles.push(b);
+            Ok(())
+        })
+        .unwrap();
+        let goal = &bundles[0]["contract"]["goals"][0];
+        assert_eq!(goal["state"], "unknown", "{invalid}: {goal:#}");
+        let report = verify_with(&bundles[0], &db, &db, true, None, &invalid).unwrap();
+        assert_eq!(report["store_restored_exactly"], true);
+        assert_eq!(report["ok"], false, "{invalid}: {report:#}");
+        assert!(
+            report["native_goals"]["verified"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            report["native_goals"]["unverified"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // The explicit "no goal" stays an observation and verifies.
+    let none = json!({NATIVE: {"goal": null}});
+    let mut bundles = Vec::new();
+    export_each(&db, &db, selector, &none, None, |b| {
+        bundles.push(b);
+        Ok(())
+    })
+    .unwrap();
+    let report = verify_with(&bundles[0], &db, &db, true, None, &none).unwrap();
+    assert_eq!(report["ok"], true, "{report:#}");
+}

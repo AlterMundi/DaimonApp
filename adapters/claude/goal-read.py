@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Read a Claude session's native goal from its local records, read-only.
 
-  goal-read.py --projects CLAUDE_CONFIG_DIR/projects [--state SESSION=STATE_DIR ...] SESSION...
+  goal-read.py --projects CLAUDE_CONFIG_DIR/projects [--consoles CONSOLE_STATE_ROOT]
+               [--state SESSION=STATE_DIR ...] SESSION...
 
 Claude Code keeps a native /goal in the session transcript: every change is
 a goal_status attachment on the main thread. A sentinel row with met=false
 sets the goal; an unmet evaluation keeps it active; met=true (a completed
 goal, or a sentinel for /goal clear) or failed ends it. The session's own
 hold (own-goal.json in the console state directory, written by
-human-waiting-hook.py) marks the active goal paused or resumed.
+human-waiting-hook.py) marks the active goal paused; whether a hold still
+applies is the hook's own rule (hold_current), so the hook and this read never
+disagree. The console state directory is the one under the console root
+(default ~/.local/state/dm-claude-console) whose native-session names the
+session, or the one given with --state. An active goal whose console state
+directory cannot be located is unknown: its pause cannot be ruled out.
 
 The output is the continuity read for 'continuity export --native-goals' and
 'continuity verify --destination-goals', by session:
@@ -18,11 +24,24 @@ A session whose transcript is missing, ambiguous, not fully readable or not
 attributed to it is left out and named on stderr (exit 1): unknown, never
 "no goal". Nothing is written, no turn is started, no hook is run.
 """
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 HOLD = "own-goal.json"
+CONSOLES = Path.home() / ".local/state/dm-claude-console"
+
+
+def _hook():
+    spec = importlib.util.spec_from_file_location("human_waiting_hook", HERE / "human-waiting-hook.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+HOOK = _hook()
 
 
 class Unreadable(Exception):
@@ -57,7 +76,7 @@ def rows_of(path, session):
     return rows
 
 
-def goal_of(rows, session, hold=None):
+def goal_of(rows, session):
     goal = None
     for row in rows:
         status = row.get("attachment")
@@ -94,17 +113,26 @@ def goal_of(rows, session, hold=None):
             goal["iterations"] = status["iterations"]
     if goal is None:
         return None
-    if goal["status"] == "active" and isinstance(hold, dict) and hold.get("goalId") == goal["id"]:
-        if hold.get("action") == "pause":
-            goal["status"] = "paused"
     goal["tokenBudget"] = None  # A Claude goal has no token budget.
     goal["source"] = "claude-transcript"
     return goal
 
 
+def console_state(session, consoles):
+    """The console state directory whose native-session names this session."""
+    try:
+        found = [d for d in sorted(Path(consoles).iterdir())
+                 if (d / "native-session").is_file()
+                 and (d / "native-session").read_text().strip() == session]
+    except OSError as error:
+        raise Unreadable(f"console states unreadable: {error}") from None
+    if len(found) > 1:
+        raise Unreadable(f"{len(found)} consoles name the session")
+    return found[0] if found else None
+
+
 def hold_of(state_dir):
-    if state_dir is None:
-        return None
+    """The hold file as written, read only: never removed or rewritten here."""
     path = Path(state_dir) / HOLD
     try:
         return json.loads(path.read_text())
@@ -114,17 +142,27 @@ def hold_of(state_dir):
         raise Unreadable(f"own goal hold unreadable: {error}") from None
 
 
-def read(projects, session, state_dir=None):
+def read(projects, session, state_dir=None, consoles=CONSOLES):
     path = transcript_of(projects, session)
-    return {"goal": goal_of(rows_of(path, session), session, hold_of(state_dir))}
+    goal = goal_of(rows_of(path, session), session)
+    if goal is not None and goal["status"] == "active":
+        state_dir = state_dir or console_state(session, consoles)
+        if state_dir is None:
+            raise Unreadable("active goal: its console state directory was not located, so a pause cannot be ruled out")
+        hold = hold_of(state_dir)
+        if HOOK.hold_current(hold, goal, str(path)) and hold.get("action") == "pause":
+            goal["status"] = "paused"
+    return {"goal": goal}
 
 
 def main(argv):
-    projects, states, sessions = None, {}, []
+    projects, states, sessions, consoles = None, {}, [], CONSOLES
     args = iter(argv)
     for arg in args:
         if arg == "--projects":
             projects = next(args)
+        elif arg == "--consoles":
+            consoles = next(args)
         elif arg == "--state":
             session, _, directory = next(args).partition("=")
             states[session] = directory
@@ -136,7 +174,7 @@ def main(argv):
     reads, failed = {}, {}
     for session in sessions:
         try:
-            reads[session] = read(projects, session, states.get(session))
+            reads[session] = read(projects, session, states.get(session), consoles)
         except (Unreadable, OSError) as error:
             failed[session] = str(error)
     json.dump(reads, sys.stdout, sort_keys=True)

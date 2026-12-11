@@ -354,6 +354,16 @@ def prompt_since(transcript, offset):
     return any(here >= offset and typed_prompt(row) for here, row in rows)
 
 
+def hold_current(hold, goal, transcript):
+    """Whether a read hold still applies to this exact goal: it names the goal
+    and no typed prompt (the human's next message) followed it. Pure: shared by
+    own_hold and the read-only goal read (goal-read.py)."""
+    if not isinstance(hold, dict) or hold.get("action") not in HOLDING:
+        return False
+    return not (hold.get("goalId") != goal["id"]
+                or (isinstance(hold.get("offset"), int) and prompt_since(transcript, hold["offset"])))
+
+
 def own_hold(state_dir, goal, transcript):
     """The session's own hold on this exact goal. A hold on another goal (a new
     /goal, also the human's with the same text) or one followed by a typed
@@ -365,9 +375,7 @@ def own_hold(state_dir, goal, transcript):
         return None
     if not isinstance(hold, dict) or hold.get("action") not in HOLDING:
         return None
-    stale = (hold.get("goalId") != goal["id"]
-             or (isinstance(hold.get("offset"), int) and prompt_since(transcript, hold["offset"])))
-    if stale:
+    if not hold_current(hold, goal, transcript):
         if hold.get("action") in ("pause", "resume") or hold.get("goalId") != goal["id"]:
             remove_if(path, hold.get("operation"))
         return None

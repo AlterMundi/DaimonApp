@@ -188,9 +188,12 @@ parity soak call the same close explicitly. The steps:
 3. read every conversation back from its **restored** store;
 4. compare with what the fixture handed to Gateway, by (chat, thread,
    original). The fake Bot API records each update Gateway fetched. The
-   test web clients register each original the receiver accepted, with its
-   conversation (the entry conversation of `[interaction]`, or "any" when
-   the client chose another target): the in-process dashboard Provider
+   test web clients register each original the receiver accepted, with the
+   conversation the client selected: the one whose binding it read in a
+   presentation reply (`entry_binding`), else the fixture's configured
+   `[interaction]` entry. An explicit `target` does not loosen it; an
+   original without a known conversation fails the close. The clients are
+   the in-process dashboard Provider
    through `dashboard.provider.control`, and the owner CLI through
    `Journey.web_control`. Every expected conversation must exist, and each
    original must be found once, in its own conversation and nowhere else.
@@ -305,9 +308,18 @@ standard in CI (§7), from M2.
   read is `adapters/claude/goal-read.py` (read-only): the session
   transcript's main-thread `goal_status` records (set, evaluated, met,
   cleared, failed) and the session's own hold (`own-goal.json`, paused).
-  It reports "no goal" only from a complete transcript attributed to the
-  session with no goal record; a missing, partial or foreign transcript is
-  unknown.
+  Whether a hold still applies is the hook's own rule (`hold_current` in
+  `human-waiting-hook.py`), so the hook and the read never disagree; the
+  read never removes or rewrites the hold. The console state directory is
+  found by its `native-session`; an active goal whose console state cannot
+  be located is unknown. It reports "no goal" only from a complete
+  transcript attributed to the session with no goal record; a missing,
+  partial or foreign transcript is unknown.
+- An adapter read is an observation only when it matches the adapter's
+  contract: `{"goal": null}` is "no goal"; a goal needs a recognised
+  status, an objective and its accounting fields (Codex: its own thread,
+  tokens and time used; Claude: the transcript read). Anything else, an
+  empty object included, is unknown, so it can never verify.
 - The voice folder is searched by digest for a clip kept under another
   name. A folder or file that could not be read makes that clip
   inconclusive, never absent.
