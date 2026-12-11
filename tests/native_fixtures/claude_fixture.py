@@ -387,7 +387,8 @@ class Console(Harness):
                     end = buf.find(b'\x1b[201~')
                     if end < 0:
                         break
-                    line += buf[:end]
+                    # tmux sends a pasted line feed as a carriage return
+                    line += buf[:end].replace(b'\r', b'\n')
                     buf, paste = buf[end + 6:], None
                     continue
                 if buf.startswith(b'\x1b[200~'):

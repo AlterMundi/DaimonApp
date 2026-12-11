@@ -197,7 +197,12 @@ class Soak:
         os_ = []
         try:
             if name == 'worker_crash':
-                os_.append(self.send(route, topic, 'crash_after_accept_once', name))
+                o = self.send(route, topic, 'crash_after_accept_once', name)
+                os_.append(o)
+                # Uncertain: never replayed; the human resolves it (C4).
+                v = self.wait(o, ('uncertain',), 60)
+                if v:
+                    e.resolve(original=v['id'], action='settled')
             elif name == 'quota_refusal':
                 os_.append(self.send(route, topic, 'quota_once', name))
             elif name == 'lost_outcome':
@@ -253,10 +258,20 @@ class Soak:
         except Exception as ex:  # noqa: BLE001 - recorded, not fatal
             rec['injection_error'] = str(ex)
         rec['originals'] = [{k: o.get(k) for k in ('key', 'fault', 'outcome', 'violations')} for o in os_]
+        if not all(not o['violations'] for o in os_) or not rec.get('topic_serves_after'):
+            try:
+                obs = e.observe()
+                rec['observed'] = [{k: x[k] for k in ('text', 'outcome')} for x in obs['originals']
+                                   if x['conversation'] == f'f-{name}']
+                rec['session'] = [c['session_state'] for c in obs['conversations'] if c['id'] == f'f-{name}']
+            except OSError as ex:
+                rec['observed'] = str(ex)
         rec['invariants_held'] = 'injection_error' not in rec and rec.get('topic_serves_after', False) and \
             all(not o['violations'] for o in os_)
         self.faults.append(rec)
         print(f"fault {name}: held={rec['invariants_held']} serves_after={rec.get('topic_serves_after')}", flush=True)
+        if not rec['invariants_held']:
+            print(json.dumps(rec, default=str)[:3000], flush=True)
 
     def until(self, pred, seconds=20):
         end = time.monotonic() + seconds
@@ -277,7 +292,7 @@ class Soak:
             warm = gw['warm']['first_text_ms']['p95_ms']
             routes[r] = {'adapter': ROUTES[r][0], 'profile': ROUTES[r][1], 'originals': len(mine),
                          'fault_originals': len(mine) - len(clean),
-                         'outcomes': {k: sum(1 for o in mine if o['outcome'] == k) for k in ('settled', 'uncertain', 'reconciliation', None)},
+                         'outcomes': {str(k).lower(): sum(1 for o in mine if o['outcome'] == k) for k in ('settled', 'uncertain', 'reconciliation', None)},
                          'gateway': gw, 'added_first_text_p95_ms': {'cold': gw['cold']['first_text_ms']['p95_ms'], 'warm': warm},
                          'first_text_budget_ms': BUDGET_MS}
         totals = {k: 0 for k in ('lost_original', 'unsafe_replay', 'partial_marked_complete',

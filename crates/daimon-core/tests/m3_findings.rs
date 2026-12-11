@@ -143,3 +143,39 @@ fn f14_correction_waits_for_the_return() {
     assert_eq!(s.original(&ask).answers, 1);
     assert_eq!(s.original(&correction).answers, 1);
 }
+
+/// J2 `expired_permits` / F11: a refused identity binding fences the
+/// sessions served as that embodiment; a renewed binding lifts the fence
+/// and the original kept meanwhile is served.
+#[test]
+fn f11_renewed_binding_serves_again() {
+    let mut config = common::config();
+    config.require_binding = true;
+    let mut s = Sim::with(
+        config,
+        daimon_core::Store::memory().unwrap(),
+        common::caps(),
+    );
+    let e = daimon_core::model::Embodiment {
+        being: "b".into(),
+        embodiment: "e".into(),
+    };
+    let t = s.t();
+    s.core.record_binding(t, &e, true).unwrap();
+    s.drain();
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.record_binding(t, &e, false).unwrap();
+    s.drain();
+    let id = s.say("c1", "while refused");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "served while the identity was refused"
+    );
+    let t = s.t();
+    s.core.record_binding(t, &e, true).unwrap();
+    s.drain();
+    let (turn, _) = s.start(&sid);
+    s.complete(&sid, &turn, "served");
+    assert_eq!(s.original(&id).answers, 1);
+}

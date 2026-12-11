@@ -855,6 +855,39 @@ impl Core {
                 BindingState::Refused { at: core.now }
             };
             core.put_binding(binding_key(embodiment), state);
+            if verified {
+                // A renewed binding lifts the refusal (J2 expired_permits):
+                // the sessions served as this embodiment serve again.
+                let refused: Vec<SessionId> = core
+                    .state
+                    .conversations
+                    .values()
+                    .filter(|c| &c.embodiment == embodiment)
+                    .filter_map(|c| c.session.clone())
+                    .filter(|sid| {
+                        core.state.sessions.get(sid).is_some_and(|s| {
+                            s.state
+                                == SessionState::Fenced {
+                                    reason: crate::model::FenceReason::IdentityRefused,
+                                }
+                        })
+                    })
+                    .collect();
+                for sid in refused {
+                    if let Some(mut s) = core.state.sessions.get(&sid).cloned() {
+                        s.state = if core.link(&sid).opened {
+                            SessionState::Open
+                        } else {
+                            SessionState::Opening
+                        };
+                        core.put_session(s);
+                        core.emit(EventKind::SessionState {
+                            session: sid.clone(),
+                            state: "binding renewed".into(),
+                        });
+                    }
+                }
+            }
             if !verified {
                 let sessions: Vec<SessionId> = core
                     .state
