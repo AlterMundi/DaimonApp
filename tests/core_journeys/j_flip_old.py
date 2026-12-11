@@ -367,6 +367,8 @@ def real_daimonapp_send():
         assert o['text'] == text, o['text']
         assert o['author'] == {'kind': 'human', 'id': '100'}, o['author']
         assert o['answers'] == 1 and new.received(o['id']) == 1
+        # The answer is published after the result is recorded: wait for it.
+        new.wait('answer shown', lambda _: any(m['kind'] == 'answer' and o['id'] in m['covers'] for m in new.web_messages(key)))
         shown = [m for m in new.web_messages(key) if m['kind'] == 'answer' and o['id'] in m['covers']]
         assert len({m['delivery'] for m in shown}) == 1 and shown[0]['reply_to'] == original['id'], shown
         # R3 back: the old engine has the input settled, never runs it.
