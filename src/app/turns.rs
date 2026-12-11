@@ -1756,7 +1756,12 @@ pub(super) async fn process_turn(
                 super::routing::retained_artifacts(shared.clone(), id, queued.request.from_user_id);
             }
         } else if !declaration_retained && !files_retained {
-            let _ = finish_turn_cleanup::<()>(&[], &turn_workspace.root, Ok(()));
+            let _ = finish_turn_cleanup::<()>(
+                &shared.config.db_path,
+                &[],
+                &turn_workspace.root,
+                Ok(()),
+            );
         }
         return run_result.map(|_| ());
     }
@@ -1850,10 +1855,16 @@ pub(super) async fn process_turn(
         return final_result;
     }
     if files_retained || shared.store.conversation_turn_return(turn_id)? {
-        cleanup_paths(&queued.request.attachments, &turn_workspace.root, false);
+        cleanup_paths(
+            &shared.config.db_path,
+            &queued.request.attachments,
+            &turn_workspace.root,
+            false,
+        );
         return final_result;
     }
     finish_turn_cleanup(
+        &shared.config.db_path,
         &queued.request.attachments,
         &turn_workspace.root,
         final_result,
@@ -1922,6 +1933,7 @@ async fn create_preview_sink_or_fail(
             }
             finish_pre_codex_turn_failure(&shared, session, turn_id, &error)?;
             return finish_turn_cleanup(
+                &shared.config.db_path,
                 &queued.request.attachments,
                 &turn_workspace.root,
                 Err(error),
@@ -1940,8 +1952,20 @@ async fn create_preview_sink_or_fail(
     ))))
 }
 
-fn cleanup_paths(attachments: &[LocalAttachment], turn_root: &Path, remove_turn_root: bool) {
-    for path in attachments.iter().map(|attachment| &attachment.path) {
+/// Remove the turn's temporary downloads. Attachments of conversation inputs
+/// and relayed originals point into the retained original stores; those are
+/// kept, whichever finishing path the turn takes.
+fn cleanup_paths(
+    db: &Path,
+    attachments: &[LocalAttachment],
+    turn_root: &Path,
+    remove_turn_root: bool,
+) {
+    for path in attachments
+        .iter()
+        .map(|attachment| &attachment.path)
+        .filter(|path| !crate::files::is_retained_original(db, path))
+    {
         if let Err(error) = fs::remove_file(path) {
             tracing::warn!(
                 "failed to remove temp attachment {}: {error}",
@@ -1961,6 +1985,7 @@ fn cleanup_paths(attachments: &[LocalAttachment], turn_root: &Path, remove_turn_
 }
 
 pub(super) fn finish_turn_cleanup<T>(
+    db: &Path,
     attachments: &[LocalAttachment],
     turn_root: &Path,
     result: Result<T>,
@@ -1972,6 +1997,7 @@ pub(super) fn finish_turn_cleanup<T>(
     };
     let declaration_exists = fs::symlink_metadata(turn_root.join(interactions::MANIFEST)).is_ok();
     cleanup_paths(
+        db,
         attachments,
         turn_root,
         result.is_ok() || !(output_exists || declaration_exists),
