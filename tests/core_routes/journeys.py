@@ -330,7 +330,9 @@ def console_writer_yields():
         tg_settled(e, u)
         rest = e.request('GET', '/v1/handover/rest/topic')
         assert rest['writer'] is None, f'evidence without a handover: {rest}'
-        e.request('POST', '/v1/handover/hold', {'conversation': 'topic', 'handover': 'hv-test'})
+        # A hold that names no handover (with the flag on, a hold naming a
+        # handover that is not in progress is released as an orphan).
+        e.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
         e.request('GET', '/v1/handover/probe/topic')
         deadline = time.time() + 10
         while time.time() < deadline and e.request('GET', '/v1/handover/rest/topic')['writer'] is None:
