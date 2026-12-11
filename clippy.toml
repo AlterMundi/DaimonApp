@@ -1,0 +1,2 @@
+# Identifiers that are product names, not code (clippy::doc_markdown).
+doc-valid-idents = ["SQLite", "DaimonApp", "JSON", ".."]

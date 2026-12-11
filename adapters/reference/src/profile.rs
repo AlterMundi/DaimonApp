@@ -1,0 +1,108 @@
+//! Capability profiles of the reference adapter (A.4).
+
+use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+
+/// How the fixture answers a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerMode {
+    /// Not declared.
+    None,
+    /// Incorporates.
+    Incorporate,
+    /// Always declines.
+    Decline,
+}
+
+/// A named capability profile.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    pub name: String,
+    pub caps: Capabilities,
+    pub steer: SteerMode,
+}
+
+impl Profile {
+    pub fn named(name: &str) -> Option<Self> {
+        let minimal = Capabilities {
+            resume: true,
+            interrupt: Some(InterruptSupport::Native),
+            acceptance_receipt: true,
+            ..Capabilities::default()
+        };
+        let stop_hook = Capabilities {
+            steer: true,
+            controller_tools: true,
+            native_goal: Some(NativeGoal {
+                set: true,
+                clear: true,
+                pause: false,
+            }),
+            ..minimal.clone()
+        };
+        let (caps, steer) = match name {
+            "minimal" => (minimal, SteerMode::None),
+            "steer" => (
+                Capabilities {
+                    steer: true,
+                    ..minimal
+                },
+                SteerMode::Incorporate,
+            ),
+            "steer-declines" => (
+                Capabilities {
+                    steer: true,
+                    ..minimal
+                },
+                SteerMode::Decline,
+            ),
+            "controller" => (
+                Capabilities {
+                    controller_tools: true,
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
+            "external-writer" => (
+                Capabilities {
+                    external_writer: true,
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
+            "stop-hook" => (stop_hook, SteerMode::Incorporate),
+            "native-goal" => (
+                Capabilities {
+                    controller_tools: true,
+                    native_goal: Some(NativeGoal {
+                        set: true,
+                        clear: true,
+                        pause: true,
+                    }),
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
+            "end-worker" => (
+                Capabilities {
+                    interrupt: Some(InterruptSupport::EndWorker),
+                    ..minimal
+                },
+                SteerMode::None,
+            ),
+            "journey" => (
+                Capabilities {
+                    external_writer: true,
+                    attachments: vec!["*/*".into()],
+                    ..stop_hook
+                },
+                SteerMode::Incorporate,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            name: name.to_string(),
+            caps,
+            steer,
+        })
+    }
+}

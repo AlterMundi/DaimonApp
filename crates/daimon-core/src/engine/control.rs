@@ -1,0 +1,1155 @@
+//! Human controls and the per-session controller: conversations, harness
+//! selection, stop and resume, goals and the pre-continuation check, holds,
+//! consultations, relocation, identity bindings, resolve actions and the
+//! delivery receipts of transports.
+
+use serde::{Deserialize, Serialize};
+
+use super::{ConformanceRecord, Core, Effect, binding_key, conformance_key};
+use crate::contract::{
+    ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerRefusal, ControllerReply,
+    GoalView, Request,
+};
+use crate::error::CoreError;
+use crate::events::EventKind;
+use crate::ids::{
+    ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId, OriginalId,
+    RequestId, SessionId, Timestamp, TurnId,
+};
+use crate::model::{
+    Author, BindingState, ConsultScope, Consultation, ConsultationState, Conversation, Delivery,
+    DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, Hold, HoldScope, InputKind,
+    InterruptReason, Obligation, ObligationState, Original, Phase, Receipts, ResolveAction,
+    Session, SessionState, Spend, StopRecord, Surface, Turn, TurnKind, TurnState,
+};
+
+/// A per-session controller capability, valid outside turns and refused
+/// once the session's revision changes (A.3 Controller).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerToken {
+    /// Session.
+    pub session: SessionId,
+    /// Revision it was issued at.
+    pub revision: u64,
+}
+
+/// A new conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewConversation {
+    /// Identifier.
+    pub id: ConversationId,
+    /// Owning engine or body.
+    pub owner: String,
+    /// Human participants.
+    pub participants: Vec<HumanId>,
+    /// Workspace.
+    pub workspace: String,
+    /// Identity it is served as.
+    pub embodiment: Embodiment,
+    /// True for an arbiter.
+    pub arbiter: bool,
+}
+
+impl Core {
+    /// Creates a conversation. It serves nothing until a harness is
+    /// selected: there is no default harness (F9).
+    pub fn create_conversation(
+        &mut self,
+        now: Timestamp,
+        new: NewConversation,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            if core.state.conversations.contains_key(&new.id) {
+                return Err(CoreError::ConversationExists(new.id));
+            }
+            core.put_conversation(Conversation {
+                id: new.id,
+                owner: new.owner,
+                participants: new.participants,
+                workspace: new.workspace,
+                embodiment: new.embodiment,
+                harness: None,
+                session: None,
+                revision: 0,
+                stop: None,
+                reachable: Vec::new(),
+                arbiter: new.arbiter,
+            });
+            Ok(())
+        })
+    }
+
+    /// Selects the harness by an explicit, attributed decision. A change
+    /// opens a new session at a new revision, seeded, and archives the old
+    /// one read-only. Needs the conversation at rest.
+    pub fn select_harness(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        harness: HarnessName,
+        _by: Author,
+        seed: Option<String>,
+    ) -> Result<SessionId, CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if core.live_turn_of(conversation).is_some() {
+                return Err(CoreError::Busy(conversation.clone()));
+            }
+            if let (Some(current), Some(sid)) = (&conv.harness, &conv.session) {
+                if current == &harness {
+                    return Ok(sid.clone());
+                }
+            }
+            let previous = conv.session.clone().and_then(|s| core.state.sessions.get(&s).cloned());
+            if let Some(mut old) = previous.clone() {
+                old.state = SessionState::Archived;
+                core.put_session(old.clone());
+                core.effect(Effect::End {
+                    session: old.id.clone(),
+                    restart: false,
+                });
+                core.links.remove(&old.id);
+            }
+            conv.revision += 1;
+            let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
+            let seed = seed.or_else(|| {
+                previous.map(|p| {
+                    format!(
+                        "Continuity seed: this conversation continues from native session {} (archived read-only).",
+                        p.native_session.unwrap_or_else(|| "unknown".into())
+                    )
+                })
+            });
+            core.put_session(Session {
+                id: sid.clone(),
+                conversation: conv.id.clone(),
+                harness: harness.clone(),
+                native_session: None,
+                revision: conv.revision,
+                state: SessionState::Opening,
+                seed,
+                harness_version: None,
+                identity: None,
+                external_writes: false,
+                relocating_to: None,
+            });
+            conv.harness = Some(harness.clone());
+            conv.session = Some(sid.clone());
+            core.put_conversation(conv.clone());
+            if let Some(mut g) = core.state.goals.get(conversation).cloned() {
+                g.session = sid.clone();
+                g.revision += 1;
+                g.updated_at = core.now;
+                core.put_goal(g);
+            }
+            core.emit(EventKind::HarnessSelected {
+                conversation: conversation.clone(),
+                session: sid.clone(),
+            });
+            core.effect(Effect::Start {
+                session: sid.clone(),
+                harness,
+            });
+            Ok(sid)
+        })
+    }
+
+    /// Sets the conversations this one may consult, from signed membership
+    /// (F7: never a static list).
+    pub fn set_reachable(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        reachable: Vec<ConversationId>,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            conv.reachable = reachable;
+            core.put_conversation(conv);
+            Ok(())
+        })
+    }
+
+    // ---- stop (C8) ------------------------------------------------------
+
+    /// The human stops one conversation: its running turn is interrupted
+    /// (natively or by the proven equivalent), its goal is paused durably,
+    /// nothing new starts until [`Core::resume`], and the human is told.
+    /// Other conversations are untouched.
+    pub fn stop(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.stop.is_none() {
+                conv.stop = Some(StopRecord {
+                    by: by.clone(),
+                    at: core.now,
+                });
+                core.put_conversation(conv.clone());
+                core.emit(EventKind::StopChanged {
+                    conversation: conversation.clone(),
+                    stopped: true,
+                });
+            }
+            core.pause_goal_inner(conversation, by);
+            if let Some(t) = core.live_turn_of(conversation) {
+                core.request_interrupt(&t, InterruptReason::Human);
+            }
+            if let Some(home) = core.home_address(conversation) {
+                core.notice(
+                    home,
+                    Vec::new(),
+                    "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// The human resumes a stopped conversation. The goal stays paused until
+    /// the human resumes it too.
+    pub fn resume(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut conv = core.conversation(conversation)?;
+            if conv.stop.take().is_some() {
+                core.put_conversation(conv);
+                core.emit(EventKind::StopChanged {
+                    conversation: conversation.clone(),
+                    stopped: false,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    // ---- goals ----------------------------------------------------------
+
+    /// Sets the goal of a conversation's current session.
+    pub fn set_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        objective: String,
+        by: Author,
+    ) -> Result<GoalView, CoreError> {
+        self.run(now, |core| core.set_goal_inner(conversation, objective, by))
+    }
+
+    fn set_goal_inner(
+        &mut self,
+        conversation: &ConversationId,
+        objective: String,
+        by: Author,
+    ) -> Result<GoalView, CoreError> {
+        let conv = core_conv(self, conversation)?;
+        let session = conv
+            .session
+            .clone()
+            .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
+        let previous = self.state.goals.get(conversation).cloned();
+        let goal = Goal {
+            conversation: conversation.clone(),
+            session,
+            objective,
+            revision: previous.as_ref().map_or(1, |g| g.revision + 1),
+            status: GoalStatus::Active,
+            paused_by: None,
+            budget: previous.as_ref().and_then(|g| g.budget),
+            accounting: previous.as_ref().map_or(Spend::default(), |g| g.accounting),
+            native_goal_ref: previous.and_then(|g| g.native_goal_ref),
+            updated_by: by,
+            updated_at: self.now,
+        };
+        let view = goal_view(Some(&goal));
+        self.put_goal(goal.clone());
+        self.emit(EventKind::GoalChanged {
+            conversation: conversation.clone(),
+            revision: goal.revision,
+        });
+        self.sync_goal(&goal.session);
+        Ok(view)
+    }
+
+    /// Pauses the goal. The pause is durable: it survives restart and the
+    /// expiry of any lease.
+    pub fn pause_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: &Author,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.conversation(conversation)?;
+            core.pause_goal_inner(conversation, by);
+            Ok(())
+        })
+    }
+
+    fn pause_goal_inner(&mut self, conversation: &ConversationId, by: &Author) {
+        if let Some(mut g) = self.state.goals.get(conversation).cloned() {
+            if g.status == GoalStatus::Active {
+                g.status = GoalStatus::Paused;
+                g.paused_by = Some(by.clone());
+                g.revision += 1;
+                g.updated_by = by.clone();
+                g.updated_at = self.now;
+                let (session, revision) = (g.session.clone(), g.revision);
+                self.put_goal(g);
+                self.emit(EventKind::GoalChanged {
+                    conversation: conversation.clone(),
+                    revision,
+                });
+                self.sync_goal(&session);
+            }
+        }
+    }
+
+    /// Resumes a paused goal.
+    pub fn resume_goal(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        by: Author,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            if let Some(mut g) = core.state.goals.get(conversation).cloned() {
+                if g.status == GoalStatus::Paused {
+                    g.status = GoalStatus::Active;
+                    g.paused_by = None;
+                    g.revision += 1;
+                    g.updated_by = by;
+                    g.updated_at = core.now;
+                    let (session, revision) = (g.session.clone(), g.revision);
+                    core.put_goal(g);
+                    core.emit(EventKind::GoalChanged {
+                        conversation: conversation.clone(),
+                        revision,
+                    });
+                    core.sync_goal(&session);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn clear_goal_inner(&mut self, conversation: &ConversationId, by: Author) -> GoalView {
+        if let Some(mut g) = self.state.goals.get(conversation).cloned() {
+            g.status = GoalStatus::Complete;
+            g.revision += 1;
+            g.updated_by = by;
+            g.updated_at = self.now;
+            let (session, revision) = (g.session.clone(), g.revision);
+            self.put_goal(g);
+            self.emit(EventKind::GoalChanged {
+                conversation: conversation.clone(),
+                revision,
+            });
+            self.sync_goal(&session);
+        }
+        goal_view(self.state.goals.get(conversation))
+    }
+
+    /// Mirrors the goal into a harness that declares a native goal.
+    pub(crate) fn sync_goal(&mut self, sid: &SessionId) {
+        let link = self.link(sid);
+        if !link.opened || link.caps().native_goal.is_none() {
+            return;
+        }
+        let Some(s) = self.state.sessions.get(sid) else {
+            return;
+        };
+        let goal = goal_view(self.state.goals.get(&s.conversation));
+        self.send(sid, Request::GoalSync { goal });
+    }
+
+    /// The pre-continuation check (B4): continue only with the current goal
+    /// revision, no pause, nothing stopped, held or fenced, no turn running
+    /// and no human original pending — which goes first.
+    pub(crate) fn continuation_check(
+        &self,
+        sid: &SessionId,
+        goal_revision: u64,
+    ) -> Result<(), ContinuationRefusal> {
+        let session = self
+            .state
+            .sessions
+            .get(sid)
+            .ok_or(ContinuationRefusal::Held)?;
+        let conv = self
+            .state
+            .conversations
+            .get(&session.conversation)
+            .ok_or(ContinuationRefusal::Held)?;
+        if conv.stop.is_some()
+            || session.state != SessionState::Open
+            || conv.session.as_ref() != Some(sid)
+            || self.held(&conv.id, sid)
+        {
+            return Err(ContinuationRefusal::Held);
+        }
+        let goal = self
+            .state
+            .goals
+            .get(&conv.id)
+            .ok_or(ContinuationRefusal::NoGoal)?;
+        if goal.status != GoalStatus::Active {
+            return Err(ContinuationRefusal::NotActive);
+        }
+        if goal.revision != goal_revision {
+            return Err(ContinuationRefusal::StaleRevision);
+        }
+        let pending = self.state.originals.values().any(|o| {
+            o.conversation == conv.id
+                && (o.author.is_human() || o.refers_to.is_some())
+                && matches!(
+                    o.phase,
+                    Phase::Queued | Phase::Submitting | Phase::RetainedUnsent { .. }
+                )
+        });
+        if pending {
+            return Err(ContinuationRefusal::PendingHumanOriginal);
+        }
+        if self.live_turn(sid).is_some() {
+            return Err(ContinuationRefusal::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_continuation_request(
+        &mut self,
+        sid: &SessionId,
+        request: RequestId,
+        goal_revision: u64,
+    ) {
+        let decision = match self.continuation_check(sid, goal_revision) {
+            Ok(()) => {
+                let Some(session) = self.state.sessions.get(sid).cloned() else {
+                    return;
+                };
+                let turn = TurnId::new(self.next_id("t"));
+                self.put_turn(Turn {
+                    id: turn.clone(),
+                    session: sid.clone(),
+                    conversation: session.conversation.clone(),
+                    kind: TurnKind::Continuation { goal_revision },
+                    originals: Vec::new(),
+                    state: TurnState::Running,
+                    started_at: self.now,
+                    deadline: self.now.plus(self.config.turn_deadline_ms),
+                    interrupt_requested: None,
+                    progress: Vec::new(),
+                    consultations: Vec::new(),
+                });
+                self.emit(EventKind::TurnStarted {
+                    turn: turn.clone(),
+                    conversation: session.conversation,
+                });
+                ContinuationDecision::Continue { turn }
+            }
+            Err(reason) => ContinuationDecision::Refuse { reason },
+        };
+        if let Some(s) = self.state.sessions.get(sid) {
+            let conversation = s.conversation.clone();
+            self.emit(EventKind::ContinuationDecided {
+                conversation,
+                decision: match &decision {
+                    ContinuationDecision::Continue { .. } => "continue".into(),
+                    ContinuationDecision::Refuse { reason } => format!("{reason:?}"),
+                },
+            });
+        }
+        self.send(sid, Request::Continuation { request, decision });
+    }
+
+    // ---- controller -----------------------------------------------------
+
+    /// A controller capability for the conversation's current session.
+    pub fn controller_token(&self, conversation: &ConversationId) -> Option<ControllerToken> {
+        let conv = self.state.conversations.get(conversation)?;
+        Some(ControllerToken {
+            session: conv.session.clone()?,
+            revision: conv.revision,
+        })
+    }
+
+    /// A controller call from outside any turn, within the caller's scope.
+    pub fn controller(
+        &mut self,
+        now: Timestamp,
+        token: &ControllerToken,
+        op: ControllerOp,
+    ) -> Result<ControllerReply, CoreError> {
+        self.run(now, |core| {
+            let current =
+                core.state.sessions.get(&token.session).is_some_and(|s| {
+                    s.revision == token.revision && s.state != SessionState::Archived
+                });
+            if !current {
+                return Ok(ControllerReply::Refused {
+                    reason: ControllerRefusal::StaleCapability,
+                });
+            }
+            Ok(core.controller_op(&token.session, None, op))
+        })
+    }
+
+    pub(crate) fn controller_op(
+        &mut self,
+        sid: &SessionId,
+        turn: Option<&TurnId>,
+        op: ControllerOp,
+    ) -> ControllerReply {
+        let refused = |reason| ControllerReply::Refused { reason };
+        let Some(session) = self.state.sessions.get(sid).cloned() else {
+            return refused(ControllerRefusal::StaleCapability);
+        };
+        if session.state == SessionState::Archived {
+            return refused(ControllerRefusal::StaleCapability);
+        }
+        let Some(conv) = self.state.conversations.get(&session.conversation).cloned() else {
+            return refused(ControllerRefusal::StaleCapability);
+        };
+        let turn = turn
+            .and_then(|t| self.state.turns.get(t).cloned())
+            .filter(|t| t.session == *sid);
+        // An arbiter (or a turn answering an arbiter consultation) answers
+        // once: no goal and no forwarding.
+        let arbiter_turn = conv.arbiter
+            || turn.as_ref().is_some_and(|t| {
+                t.originals.iter().any(|o| {
+                    self.state
+                        .originals
+                        .get(o)
+                        .and_then(|o| o.consultation.as_ref())
+                        .and_then(|c| self.state.consultations.get(c))
+                        .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
+                })
+            });
+        let ok = |goal: Option<GoalView>, consultation: Option<ConsultationId>| {
+            ControllerReply::Ok { goal, consultation }
+        };
+        match op {
+            ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
+            ControllerOp::GoalSet { objective } => {
+                if arbiter_turn {
+                    return refused(ControllerRefusal::OutOfScope);
+                }
+                match self.set_goal_inner(
+                    &conv.id,
+                    objective,
+                    Author::Conversation {
+                        id: conv.id.clone(),
+                    },
+                ) {
+                    Ok(view) => ok(Some(view), None),
+                    Err(_) => refused(ControllerRefusal::StaleCapability),
+                }
+            }
+            ControllerOp::GoalClear => {
+                if arbiter_turn {
+                    return refused(ControllerRefusal::OutOfScope);
+                }
+                let view = self.clear_goal_inner(
+                    &conv.id,
+                    Author::Conversation {
+                        id: conv.id.clone(),
+                    },
+                );
+                ok(Some(view), None)
+            }
+            ControllerOp::Consult {
+                to,
+                question,
+                scope,
+                visibility,
+            } => {
+                if arbiter_turn {
+                    return refused(ControllerRefusal::OutOfScope);
+                }
+                if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
+                    return refused(ControllerRefusal::Unreachable);
+                }
+                let original = turn.as_ref().and_then(|t| {
+                    t.originals.iter().find_map(|o| {
+                        let o = self.state.originals.get(o)?;
+                        if o.author.is_human() {
+                            Some(o.id.clone())
+                        } else {
+                            o.refers_to.clone()
+                        }
+                    })
+                });
+                if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals)
+                    && original.is_none()
+                {
+                    return refused(ControllerRefusal::NoOriginal);
+                }
+                let cid = self.open_consultation(
+                    &conv,
+                    turn.as_ref(),
+                    original,
+                    to,
+                    question,
+                    scope,
+                    visibility,
+                );
+                ok(None, Some(cid))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_consultation(
+        &mut self,
+        conv: &Conversation,
+        turn: Option<&Turn>,
+        original: Option<OriginalId>,
+        to: ConversationId,
+        question: String,
+        scope: ConsultScope,
+        visibility: crate::model::Visibility,
+    ) -> ConsultationId {
+        let cid = ConsultationId::new(self.next_id("c"));
+        let effective_author = original
+            .as_ref()
+            .and_then(|o| self.state.originals.get(o))
+            .map_or(
+                Author::Conversation {
+                    id: conv.id.clone(),
+                },
+                |o| o.author.clone(),
+            );
+        let request = OriginalId::new(self.next_id("o"));
+        self.put_original(Original {
+            id: request.clone(),
+            conversation: to.clone(),
+            author: Author::Conversation {
+                id: conv.id.clone(),
+            },
+            surface: Surface::Internal,
+            kind: InputKind::Text,
+            text: question.clone(),
+            attachments: Vec::new(),
+            return_address: crate::model::ReturnAddress {
+                surface: Surface::Internal,
+                conversation: conv.id.0.clone(),
+                message: None,
+            },
+            audience: crate::model::Audience::Conversation {
+                id: conv.id.clone(),
+            },
+            receipts: Receipts {
+                reception: self.now,
+                incorporation: None,
+                publication: None,
+            },
+            obligation: Some(Obligation {
+                owner: to.clone(),
+                state: ObligationState::Open,
+            }),
+            refers_to: None,
+            consultation: Some(cid.clone()),
+            phase: Phase::Queued,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            dedup: None,
+        });
+        self.emit(EventKind::OriginalReceived {
+            original: request.clone(),
+            conversation: to.clone(),
+        });
+        self.put_consultation(Consultation {
+            id: cid.clone(),
+            from: conv.id.clone(),
+            to,
+            original: original.clone(),
+            effective_author,
+            return_to: conv.id.clone(),
+            visibility,
+            scope,
+            question,
+            request,
+            state: ConsultationState::Open,
+            deadline: self.now.plus(self.config.consultation_deadline_ms),
+        });
+        if let Some(h) = original {
+            if let Some(mut o) = self.state.originals.get(&h).cloned() {
+                if let Some(ob) = o.obligation.as_mut() {
+                    ob.state = ObligationState::AwaitingConsultation {
+                        consultation: cid.clone(),
+                    };
+                }
+                self.put_original(o);
+            }
+        }
+        if let Some(t) = turn {
+            let mut t = t.clone();
+            t.consultations.push(cid.clone());
+            self.put_turn(t);
+        }
+        self.emit(EventKind::ConsultationOpened {
+            consultation: cid.clone(),
+        });
+        cid
+    }
+
+    // ---- holds ----------------------------------------------------------
+
+    /// Places a renewable hold. With `interrupt`, a running turn in its scope
+    /// is asked to stop.
+    pub fn place_hold(
+        &mut self,
+        now: Timestamp,
+        scope: &HoldScope,
+        owner: String,
+        reason: String,
+        ttl_ms: u64,
+        interrupt: bool,
+    ) -> Result<HoldId, CoreError> {
+        self.run(now, |core| {
+            let id = HoldId::new(core.next_id("h"));
+            core.put_hold(Hold {
+                id: id.clone(),
+                scope: scope.clone(),
+                owner,
+                reason,
+                expires_at: core.now.plus(ttl_ms),
+            });
+            core.emit(EventKind::Hold {
+                hold: id.clone(),
+                change: "placed".into(),
+            });
+            if interrupt {
+                let live: Vec<Turn> = core
+                    .state
+                    .turns
+                    .values()
+                    .filter(|t| {
+                        t.is_live()
+                            && match scope {
+                                HoldScope::Conversation { id } => &t.conversation == id,
+                                HoldScope::Session { id } => &t.session == id,
+                            }
+                    })
+                    .cloned()
+                    .collect();
+                for t in live {
+                    core.request_interrupt(&t, InterruptReason::Hold);
+                }
+            }
+            Ok(id)
+        })
+    }
+
+    /// Renews a hold.
+    pub fn renew_hold(
+        &mut self,
+        now: Timestamp,
+        id: &HoldId,
+        ttl_ms: u64,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut h = core
+                .state
+                .holds
+                .get(id)
+                .cloned()
+                .ok_or_else(|| CoreError::UnknownHold(id.clone()))?;
+            h.expires_at = core.now.plus(ttl_ms);
+            core.put_hold(h);
+            core.emit(EventKind::Hold {
+                hold: id.clone(),
+                change: "renewed".into(),
+            });
+            Ok(())
+        })
+    }
+
+    /// Releases a hold.
+    pub fn release_hold(&mut self, now: Timestamp, id: &HoldId) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            if !core.state.holds.contains_key(id) {
+                return Err(CoreError::UnknownHold(id.clone()));
+            }
+            core.drop_hold(id);
+            core.emit(EventKind::Hold {
+                hold: id.clone(),
+                change: "released".into(),
+            });
+            Ok(())
+        })
+    }
+
+    // ---- relocation -----------------------------------------------------
+
+    /// Asks the adapter to move the session's working state. The
+    /// conversation's workspace changes only when the adapter confirms (F9).
+    pub fn relocate(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+        workspace: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let conv = core.conversation(conversation)?;
+            let sid = conv
+                .session
+                .clone()
+                .ok_or_else(|| CoreError::NoHarness(conversation.clone()))?;
+            if core.live_turn(&sid).is_some() {
+                return Err(CoreError::Busy(conversation.clone()));
+            }
+            if let Some(mut s) = core.state.sessions.get(&sid).cloned() {
+                s.relocating_to = Some(workspace.clone());
+                core.put_session(s);
+            }
+            if core.link(&sid).opened {
+                core.send(&sid, Request::Relocate { workspace });
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn on_relocated(&mut self, sid: &SessionId, workspace: String) {
+        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
+            return;
+        };
+        if s.relocating_to.as_ref() != Some(&workspace) {
+            return;
+        }
+        s.relocating_to = None;
+        let conversation = s.conversation.clone();
+        self.put_session(s);
+        if let Some(mut c) = self.state.conversations.get(&conversation).cloned() {
+            c.workspace.clone_from(&workspace);
+            self.put_conversation(c);
+        }
+        self.emit(EventKind::Relocated {
+            conversation,
+            workspace,
+        });
+    }
+
+    // ---- identity bindings (F11) ----------------------------------------
+
+    /// Records the result of an identity check, made asynchronously by the
+    /// identity module. A refusal fences the conversations served as it.
+    pub fn record_binding(
+        &mut self,
+        now: Timestamp,
+        embodiment: &Embodiment,
+        verified: bool,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let state = if verified {
+                BindingState::Verified { at: core.now }
+            } else {
+                BindingState::Refused { at: core.now }
+            };
+            core.put_binding(binding_key(embodiment), state);
+            if !verified {
+                let sessions: Vec<SessionId> = core
+                    .state
+                    .conversations
+                    .values()
+                    .filter(|c| &c.embodiment == embodiment)
+                    .filter_map(|c| c.session.clone())
+                    .collect();
+                for sid in sessions {
+                    core.fence(&sid, crate::model::FenceReason::IdentityRefused);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Records a passing conformance run for a harness version and profile.
+    pub fn record_conformance(
+        &mut self,
+        now: Timestamp,
+        harness: &str,
+        version: &str,
+        profile: &str,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.put_conformance(
+                conformance_key(harness, version, profile),
+                ConformanceRecord {
+                    harness: harness.into(),
+                    version: version.into(),
+                    profile: profile.into(),
+                    passed_at: core.now,
+                },
+            );
+            let waiting: Vec<Session> = core
+                .state
+                .sessions
+                .values()
+                .filter(|s| {
+                    s.state
+                        == SessionState::Fenced {
+                            reason: crate::model::FenceReason::NeedsConformance,
+                        }
+                })
+                .cloned()
+                .collect();
+            for mut s in waiting {
+                let matches = core.link(&s.id).descriptor.is_some_and(|d| {
+                    d.harness == harness && d.version == version && d.profile == profile
+                });
+                if matches {
+                    s.state = SessionState::Opening;
+                    core.put_session(s);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Asks the session's adapter for a model-free probe.
+    pub fn probe(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let conv = core.conversation(conversation)?;
+            if let Some(sid) = conv.session {
+                core.send(&sid, Request::Probe);
+            }
+            Ok(())
+        })
+    }
+
+    // ---- resolve actions ------------------------------------------------
+
+    /// The human resolves an uncertain original. `send_again` queues it
+    /// again by the human's explicit decision; nothing is ever replayed
+    /// automatically.
+    pub fn resolve(
+        &mut self,
+        now: Timestamp,
+        original: &OriginalId,
+        action: ResolveAction,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let o = core.original(original)?;
+            if !matches!(
+                o.phase,
+                Phase::Uncertain { .. } | Phase::Reconciliation { .. }
+            ) {
+                return Err(CoreError::NotUncertain(original.0.clone()));
+            }
+            let phase = if action == ResolveAction::SendAgain {
+                Phase::Queued
+            } else {
+                Phase::Resolved { action }
+            };
+            core.force_phase(original, phase);
+            let session = core
+                .state
+                .conversations
+                .get(&o.conversation)
+                .and_then(|c| c.session.clone());
+            if let Some(sid) = session {
+                core.refresh_fence(&sid);
+            }
+            Ok(())
+        })
+    }
+
+    /// The human resolves an uncertain delivery.
+    pub fn resolve_delivery(
+        &mut self,
+        now: Timestamp,
+        id: &DeliveryId,
+        action: ResolveAction,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut d = delivery(core, id)?;
+            if !matches!(d.state, DeliveryState::Uncertain { .. }) {
+                return Err(CoreError::NotUncertain(id.0.clone()));
+            }
+            d.state = if action == ResolveAction::SendAgain {
+                DeliveryState::Pending
+            } else {
+                DeliveryState::Resolved { action }
+            };
+            core.put_delivery(d);
+            Ok(())
+        })
+    }
+
+    // ---- delivery receipts (transports) ----------------------------------
+
+    /// Deliveries a surface should publish, oldest first.
+    pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
+        let mut out: Vec<Delivery> = self
+            .state
+            .deliveries
+            .values()
+            .filter(|d| d.destination.surface == surface && d.state == DeliveryState::Pending)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        out
+    }
+
+    /// Records that a delivery is being handed to the surface. Must be
+    /// committed before the surface call.
+    pub fn delivery_sending(&mut self, now: Timestamp, id: &DeliveryId) -> Result<(), CoreError> {
+        self.delivery_transition(now, id, |d, now| match d.state {
+            DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
+            _ => None,
+        })
+    }
+
+    /// The surface acknowledged the delivery.
+    pub fn delivery_published(
+        &mut self,
+        now: Timestamp,
+        id: &DeliveryId,
+        message: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.delivery_transition(now, id, move |d, now| match d.state {
+            DeliveryState::Sending { .. } | DeliveryState::Uncertain { .. } => {
+                Some(DeliveryState::Published { message, at: now })
+            }
+            _ => None,
+        })?;
+        self.run(now, |core| {
+            let d = delivery(core, id)?;
+            if d.kind == DeliveryKind::Answer {
+                for oid in &d.covers {
+                    core.publication_receipt(oid);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The surface proved the delivery was not published (refused before
+    /// accepting it); it is retried.
+    pub fn delivery_unsent(&mut self, now: Timestamp, id: &DeliveryId) -> Result<(), CoreError> {
+        self.delivery_transition(now, id, |d, _| match d.state {
+            DeliveryState::Sending { .. } => Some(DeliveryState::Pending),
+            _ => None,
+        })
+    }
+
+    /// The delivery was handed over and its acknowledgement was lost: it
+    /// stays uncertain. The turn's result and the conversation are untouched.
+    pub fn delivery_unacknowledged(
+        &mut self,
+        now: Timestamp,
+        id: &DeliveryId,
+    ) -> Result<(), CoreError> {
+        self.delivery_transition(now, id, |d, now| match d.state {
+            DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+            _ => None,
+        })
+    }
+
+    fn delivery_transition(
+        &mut self,
+        now: Timestamp,
+        id: &DeliveryId,
+        f: impl FnOnce(&Delivery, Timestamp) -> Option<DeliveryState>,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            let mut d = delivery(core, id)?;
+            let next = f(&d, core.now).ok_or_else(|| CoreError::DeliveryTransition(id.clone()))?;
+            d.state = next;
+            let name = match &d.state {
+                DeliveryState::Pending => "pending",
+                DeliveryState::Sending { .. } => "sending",
+                DeliveryState::Published { .. } => "published",
+                DeliveryState::Uncertain { .. } => "uncertain",
+                DeliveryState::Resolved { .. } => "resolved",
+            };
+            core.put_delivery(d);
+            core.emit(EventKind::Delivery {
+                delivery: id.clone(),
+                state: name.into(),
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn external_original(&mut self, sid: &SessionId, label: String, text: String) {
+        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
+            return;
+        };
+        s.external_writes = true;
+        let conversation = s.conversation.clone();
+        self.put_session(s);
+        let id = OriginalId::new(self.next_id("o"));
+        self.put_original(Original {
+            id: id.clone(),
+            conversation: conversation.clone(),
+            author: Author::ExternalWriter { label },
+            surface: Surface::Internal,
+            kind: InputKind::Text,
+            text,
+            attachments: Vec::new(),
+            return_address: crate::model::ReturnAddress {
+                surface: Surface::Internal,
+                conversation: conversation.0.clone(),
+                message: None,
+            },
+            audience: crate::model::Audience::Everyone,
+            receipts: Receipts {
+                reception: self.now,
+                incorporation: Some(self.now),
+                publication: None,
+            },
+            obligation: None,
+            refers_to: None,
+            consultation: None,
+            phase: Phase::Answered,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            dedup: None,
+        });
+        self.emit(EventKind::OriginalReceived {
+            original: id,
+            conversation,
+        });
+    }
+}
+
+fn core_conv(core: &Core, id: &ConversationId) -> Result<Conversation, CoreError> {
+    core.conversation(id)
+}
+
+fn delivery(core: &Core, id: &DeliveryId) -> Result<Delivery, CoreError> {
+    core.state
+        .deliveries
+        .get(id)
+        .cloned()
+        .ok_or_else(|| CoreError::UnknownDelivery(id.clone()))
+}
+
+/// The goal as the adapter sees it.
+pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
+    match goal {
+        Some(g) => GoalView {
+            objective: g.objective.clone(),
+            revision: g.revision,
+            status: Some(g.status),
+        },
+        None => GoalView {
+            objective: String::new(),
+            revision: 0,
+            status: None,
+        },
+    }
+}

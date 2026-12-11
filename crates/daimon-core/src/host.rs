@@ -1,0 +1,387 @@
+//! The host: runs the core on one thread, starts one adapter worker per
+//! session, and carries out the core's effects.
+//!
+//! Workers are processes speaking the contract over standard input and
+//! output (one JSON frame per line). Each worker has a generation number;
+//! frames from a worker the core already ended are ignored. Other threads
+//! (transports, the test entry's HTTP server) reach the core through a
+//! [`HostHandle`], so the core keeps a single writer.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use crate::contract::AdapterEvent;
+use crate::engine::{Core, Effect};
+use crate::error::CoreError;
+use crate::ids::{Clock, HarnessName, SessionId, Timestamp};
+
+/// Builds the command of a session's adapter worker. The command gets an
+/// explicit environment only: nothing ambient reaches the adapter (F16).
+pub trait Launcher: Send {
+    /// The worker command for this harness, or `None` if it cannot start.
+    fn command(&self, session: &SessionId, harness: &HarnessName) -> Option<Command>;
+}
+
+/// A message to the host thread.
+pub enum Inbound {
+    /// A frame from a worker.
+    Event {
+        /// Session.
+        session: SessionId,
+        /// Worker generation.
+        generation: u64,
+        /// The frame.
+        event: AdapterEvent,
+    },
+    /// A worker's output closed.
+    Exited {
+        /// Session.
+        session: SessionId,
+        /// Worker generation.
+        generation: u64,
+    },
+    /// Run a closure on the host thread.
+    Call(Box<dyn FnOnce(&mut Host) + Send>),
+}
+
+struct Worker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    generation: u64,
+}
+
+/// The host.
+pub struct Host {
+    /// The core.
+    pub core: Core,
+    launcher: Box<dyn Launcher>,
+    clock: Box<dyn Clock>,
+    workers: HashMap<SessionId, Worker>,
+    generation: u64,
+    tx: Sender<Inbound>,
+    rx: Receiver<Inbound>,
+    restarts: Vec<(Timestamp, SessionId, HarnessName)>,
+    /// Frames exchanged, newest last (bounded), for diagnostics.
+    pub trace: Vec<String>,
+    /// Workers started so far, per session.
+    pub starts: HashMap<SessionId, u32>,
+}
+
+/// A cloneable handle to the host thread.
+#[derive(Clone)]
+pub struct HostHandle {
+    tx: Sender<Inbound>,
+}
+
+impl HostHandle {
+    /// Runs `f` on the host thread and returns its result; `None` if the
+    /// host is gone.
+    pub fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Host) -> R + Send + 'static,
+    ) -> Option<R> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(Inbound::Call(Box::new(move |host| {
+                let _ = rtx.send(f(host));
+            })))
+            .ok()?;
+        rrx.recv().ok()
+    }
+}
+
+const TRACE_KEEP: usize = 400;
+const RESTART_DELAY_MS: u64 = 100;
+
+impl Host {
+    /// A host around a core.
+    pub fn new(core: Core, launcher: Box<dyn Launcher>, clock: Box<dyn Clock>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let mut host = Self {
+            core,
+            launcher,
+            clock,
+            workers: HashMap::new(),
+            generation: 0,
+            tx,
+            rx,
+            restarts: Vec::new(),
+            trace: Vec::new(),
+            starts: HashMap::new(),
+        };
+        host.apply();
+        host
+    }
+
+    /// A handle for other threads.
+    pub fn handle(&self) -> HostHandle {
+        HostHandle {
+            tx: self.tx.clone(),
+        }
+    }
+
+    /// The host clock.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn note(&mut self, line: String) {
+        self.trace.push(line);
+        if self.trace.len() > TRACE_KEEP {
+            let cut = self.trace.len() - TRACE_KEEP;
+            self.trace.drain(..cut);
+        }
+    }
+
+    /// Carries out the core's effects.
+    pub fn apply(&mut self) {
+        loop {
+            let effects = self.core.take_effects();
+            if effects.is_empty() {
+                break;
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Start { session, harness } => {
+                        if self.workers.contains_key(&session) {
+                            continue;
+                        }
+                        let delayed = self.starts.get(&session).copied().unwrap_or(0) > 0;
+                        if delayed {
+                            let at = self.now().plus(RESTART_DELAY_MS);
+                            self.restarts.push((at, session, harness));
+                        } else {
+                            self.start(&session, &harness);
+                        }
+                    }
+                    Effect::Send { session, request } => {
+                        let Ok(line) = serde_json::to_string(&request) else {
+                            continue;
+                        };
+                        self.note(format!("-> {session} {line}"));
+                        let failed = match self.workers.get_mut(&session) {
+                            Some(Worker {
+                                stdin: Some(stdin), ..
+                            }) => writeln!(stdin, "{line}")
+                                .and_then(|()| stdin.flush())
+                                .is_err(),
+                            _ => false,
+                        };
+                        if failed {
+                            self.end(&session);
+                            let now = self.now();
+                            if let Err(e) = self.core.on_adapter_exit(now, &session) {
+                                self.note(format!("!! {e}"));
+                            }
+                        }
+                    }
+                    Effect::End { session, restart } => {
+                        self.end(&session);
+                        if restart {
+                            let harness = self
+                                .core
+                                .observe()
+                                .conversations
+                                .iter()
+                                .find(|c| c.session.as_ref() == Some(&session))
+                                .and_then(|c| c.harness.clone());
+                            if let Some(h) = harness {
+                                let at = self.now().plus(RESTART_DELAY_MS);
+                                self.restarts.push((at, session, HarnessName::new(h)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, session: &SessionId, harness: &HarnessName) {
+        let Some(mut cmd) = self.launcher.command(session, harness) else {
+            self.note(format!("!! no adapter for {session}"));
+            return;
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                self.note(format!("!! spawn {session}: {e}"));
+                return;
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            return;
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        *self.starts.entry(session.clone()).or_default() += 1;
+        let tx = self.tx.clone();
+        let sid = session.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(event) = serde_json::from_str::<AdapterEvent>(&line) {
+                    if tx
+                        .send(Inbound::Event {
+                            session: sid.clone(),
+                            generation,
+                            event,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Inbound::Exited {
+                session: sid,
+                generation,
+            });
+        });
+        self.workers.insert(
+            session.clone(),
+            Worker {
+                child,
+                stdin: Some(stdin),
+                generation,
+            },
+        );
+    }
+
+    fn end(&mut self, session: &SessionId) {
+        if let Some(mut w) = self.workers.remove(session) {
+            let _ = w.child.kill();
+            let _ = w.child.wait();
+        }
+    }
+
+    /// Kills a worker without telling the core (a crash, for tests and
+    /// fault injection). The core learns of it from the closed output.
+    pub fn crash_worker(&mut self, session: &SessionId) {
+        if let Some(w) = self.workers.get_mut(session) {
+            let _ = w.child.kill();
+        }
+    }
+
+    /// Processes one inbound message (waiting at most `wait`), the restarts
+    /// due, and a tick.
+    pub fn step(&mut self, wait: Duration) -> Result<(), CoreError> {
+        match self.rx.recv_timeout(wait) {
+            Ok(msg) => self.dispatch(msg)?,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            self.dispatch(msg)?;
+        }
+        let now = self.now();
+        let due: Vec<(Timestamp, SessionId, HarnessName)> = {
+            let (due, later) = std::mem::take(&mut self.restarts)
+                .into_iter()
+                .partition(|(at, _, _)| *at <= now);
+            self.restarts = later;
+            due
+        };
+        for (_, session, harness) in due {
+            if !self.workers.contains_key(&session) {
+                self.start(&session, &harness);
+            }
+        }
+        self.core.tick(now)?;
+        self.apply();
+        Ok(())
+    }
+
+    fn dispatch(&mut self, msg: Inbound) -> Result<(), CoreError> {
+        let now = self.now();
+        match msg {
+            Inbound::Event {
+                session,
+                generation,
+                event,
+            } => {
+                if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
+                    return Ok(());
+                }
+                if let Ok(line) = serde_json::to_string(&event) {
+                    self.note(format!("<- {session} {line}"));
+                }
+                self.core.on_adapter(now, &session, event)?;
+            }
+            Inbound::Exited {
+                session,
+                generation,
+            } => {
+                if self.workers.get(&session).map(|w| w.generation) != Some(generation) {
+                    return Ok(());
+                }
+                self.end(&session);
+                self.note(format!("xx {session} exited"));
+                self.core.on_adapter_exit(now, &session)?;
+            }
+            Inbound::Call(f) => f(self),
+        }
+        self.apply();
+        Ok(())
+    }
+
+    /// Steps until `done` holds or `timeout` passes. Returns whether it held.
+    pub fn run_until(
+        &mut self,
+        timeout: Duration,
+        mut done: impl FnMut(&Core) -> bool,
+    ) -> Result<bool, CoreError> {
+        let start = Instant::now();
+        loop {
+            if done(&self.core) {
+                return Ok(true);
+            }
+            if start.elapsed() >= timeout {
+                return Ok(false);
+            }
+            self.step(Duration::from_millis(20))?;
+        }
+    }
+
+    /// Runs until `stop` returns true, checked between steps.
+    pub fn run(&mut self, stop: impl Fn() -> bool) -> Result<(), CoreError> {
+        while !stop() {
+            self.step(Duration::from_millis(25))?;
+        }
+        self.shutdown();
+        Ok(())
+    }
+
+    /// Ends every worker the way a stopping process does: their input
+    /// closes, they get a moment to keep what they finished, then they end.
+    pub fn shutdown(&mut self) {
+        for w in self.workers.values_mut() {
+            w.stdin.take();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for w in self.workers.values_mut() {
+            while Instant::now() < deadline {
+                if matches!(w.child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let sessions: Vec<SessionId> = self.workers.keys().cloned().collect();
+        for s in sessions {
+            self.end(&s);
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

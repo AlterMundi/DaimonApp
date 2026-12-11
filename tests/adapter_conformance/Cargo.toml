@@ -1,0 +1,21 @@
+[package]
+name = "daimon-conformance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Adapter conformance suite of the Daimon core contract (core-spec A.4)"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-conformance"
+path = "src/main.rs"
+
+[dependencies]
+daimon-core = { path = "../../crates/daimon-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tempfile = "3.23.0"

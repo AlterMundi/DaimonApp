@@ -1,0 +1,873 @@
+//! The core objects of A.3: conversation, session, original, attempt, turn,
+//! result, delivery, consultation, goal and hold.
+//!
+//! These are plain data. The rules that change them live in
+//! [`crate::engine`]; this module only says what each object is.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, HumanId,
+    OriginalId, SessionId, Timestamp, TurnId,
+};
+
+/// Where an original came from and where its answer goes.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    /// A Telegram chat or topic.
+    Telegram,
+    /// The web client (DaimonApp).
+    Web,
+    /// A Matrix (Tribe) conversation.
+    Matrix,
+    /// Inside the core: module returns and consultations between conversations.
+    Internal,
+}
+
+/// The return address of an original: the place its answer is promised to.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct ReturnAddress {
+    /// The surface that carries the answer.
+    pub surface: Surface,
+    /// The surface's own conversation key (for example `chat:thread`).
+    pub conversation: String,
+    /// The surface message the answer replies to, when the surface has one.
+    pub message: Option<String>,
+}
+
+/// Who wrote an original.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Author {
+    /// A human participant.
+    Human {
+        /// The human.
+        id: HumanId,
+    },
+    /// A module of this core (heartbeat, alerts, mailbox).
+    Module {
+        /// Module name.
+        name: String,
+    },
+    /// Another conversation (a consultation request or its return).
+    Conversation {
+        /// The conversation.
+        id: ConversationId,
+    },
+    /// Someone who wrote into the native session directly (`external_writer`).
+    ExternalWriter {
+        /// How the adapter attributes the writer.
+        label: String,
+    },
+    /// The core itself (notices, resolve actions).
+    Core,
+}
+
+impl Author {
+    /// True for a human author: human originals go first.
+    pub fn is_human(&self) -> bool {
+        matches!(self, Author::Human { .. })
+    }
+}
+
+/// Who may see an answer, or a part of one.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Audience {
+    /// Everyone on the destination surface.
+    Everyone,
+    /// One human only.
+    Human {
+        /// The human.
+        id: HumanId,
+    },
+    /// One conversation only (internal returns).
+    Conversation {
+        /// The conversation.
+        id: ConversationId,
+    },
+}
+
+/// What kind of input an original is. Once it has text, the kind never
+/// changes how it is queued or steered (F13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputKind {
+    /// Plain text.
+    Text,
+    /// A reply quoting an earlier message.
+    QuotedReply {
+        /// The quoted text.
+        quoted: String,
+    },
+    /// The attributed transcript of a voice clip.
+    VoiceTranscript,
+    /// A file, with its caption as text.
+    File,
+}
+
+/// A file carried with an original.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Attachment {
+    /// File name as given by the surface.
+    pub name: String,
+    /// Media type.
+    pub media_type: String,
+    /// Size in bytes; charged to the attachment reservation until the
+    /// original reaches a terminal phase (F12).
+    pub bytes: u64,
+    /// Content digest.
+    pub digest: String,
+}
+
+/// The three receipts of an original.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Receipts {
+    /// When the core received it.
+    pub reception: Timestamp,
+    /// When the harness acknowledged it (submit accepted or steer incorporated).
+    pub incorporation: Option<Timestamp>,
+    /// When the last part of its answer was published.
+    pub publication: Option<Timestamp>,
+}
+
+/// The queue phase of an original (A.3 Queue).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Phase {
+    /// Waiting for a turn.
+    Queued,
+    /// Handed to the harness under an attempt that is not yet acknowledged.
+    Submitting,
+    /// Acknowledged by the harness.
+    Accepted,
+    /// Covered by a result; its answer deliveries exist.
+    Answered,
+    /// Proven not sent; the core delivery loop retries it at `retry_at`.
+    RetainedUnsent {
+        /// When the core retries.
+        retry_at: Timestamp,
+        /// Why it was not sent.
+        reason: RefusalReason,
+    },
+    /// Exposed to the harness with no outcome. Fences its session and is shown
+    /// to the human with a resolve action; never replayed automatically.
+    Uncertain {
+        /// When it became uncertain.
+        since: Timestamp,
+    },
+    /// Work happened but could not finish (quota after acceptance); kept with
+    /// its spend for reconciliation, never re-entered as a first attempt.
+    Reconciliation {
+        /// What the adapter observed.
+        cause: InterruptCause,
+    },
+    /// Its turn was interrupted by the human or a hold.
+    Interrupted,
+    /// Settled by an explicit human resolve action.
+    Resolved {
+        /// The action taken.
+        action: ResolveAction,
+    },
+}
+
+impl Phase {
+    /// True when no automatic step will change the phase again.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Phase::Answered
+                | Phase::Uncertain { .. }
+                | Phase::Reconciliation { .. }
+                | Phase::Interrupted
+                | Phase::Resolved { .. }
+        )
+    }
+
+    /// A short engine-neutral name (the vocabulary of the M1 bundle).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Phase::Queued => "queued",
+            Phase::Submitting | Phase::Accepted => "in_flight",
+            Phase::Answered => "settled",
+            Phase::RetainedUnsent { .. } => "retained_unsent",
+            Phase::Uncertain { .. } => "uncertain",
+            Phase::Reconciliation { .. } => "reconciliation",
+            Phase::Interrupted => "interrupted",
+            Phase::Resolved { .. } => "resolved",
+        }
+    }
+}
+
+/// What a human chose for an uncertain original.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveAction {
+    /// The human saw the answer; nothing more to do.
+    Settled,
+    /// The human asks for it to be sent again (an explicit human decision,
+    /// never automatic).
+    SendAgain,
+    /// The human drops it.
+    Dismissed,
+}
+
+/// The answer obligation of an original: exactly one owner (A.3, B3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Obligation {
+    /// The conversation that owes the answer.
+    pub owner: ConversationId,
+    /// Where the obligation stands.
+    pub state: ObligationState,
+}
+
+/// Progress of an answer obligation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ObligationState {
+    /// Not answered yet.
+    Open,
+    /// Waiting for the return of a consultation made on its behalf.
+    AwaitingConsultation {
+        /// The consultation.
+        consultation: ConsultationId,
+    },
+    /// Answered by a result; the deliveries carry their own receipts.
+    Answered {
+        /// The turn whose result answered it.
+        turn: TurnId,
+    },
+    /// Released without an answer (resolve action or interruption).
+    Released,
+}
+
+/// An immutable input with its receipts and answer obligation (A.3 Original).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Original {
+    /// Identifier.
+    pub id: OriginalId,
+    /// The conversation whose queue holds it.
+    pub conversation: ConversationId,
+    /// Who wrote it.
+    pub author: Author,
+    /// The surface it arrived on.
+    pub surface: Surface,
+    /// Input kind.
+    pub kind: InputKind,
+    /// Text (for voice, the attributed transcript).
+    pub text: String,
+    /// Files.
+    pub attachments: Vec<Attachment>,
+    /// Where its answer goes.
+    pub return_address: ReturnAddress,
+    /// Who may see its answer.
+    pub audience: Audience,
+    /// Receipts.
+    pub receipts: Receipts,
+    /// Its answer obligation; `None` for internal returns, which carry a
+    /// reference instead (`refers_to`).
+    pub obligation: Option<Obligation>,
+    /// The original this one refers to (a consultation return refers to the
+    /// human original it was made for). A reference, never a copy.
+    pub refers_to: Option<OriginalId>,
+    /// The consultation this original requests or returns, if any.
+    pub consultation: Option<ConsultationId>,
+    /// Queue phase.
+    pub phase: Phase,
+    /// Every attempt made to hand it to the harness.
+    pub attempts: Vec<AttemptId>,
+    /// Turns that declined a steer of it (it is not offered to them again).
+    pub declined_by: Vec<TurnId>,
+    /// Surface-side deduplication key.
+    pub dedup: Option<String>,
+}
+
+/// How an attempt reached the harness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptVia {
+    /// Two-phase submit opening a turn.
+    Submit,
+    /// Steer into a running turn.
+    Steer,
+}
+
+/// The states of an attempt, the same for submit and steer (B2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    /// Created; nothing has been exposed to the harness yet.
+    Pending,
+    /// Proven not sent.
+    NotSent,
+    /// Acknowledged by the harness.
+    Incorporated,
+    /// Exposed to the harness without an acknowledgement.
+    ExposedUnconfirmed,
+}
+
+/// One piece of evidence about an attempt. A late acknowledgement adds
+/// evidence to the same attempt; it never opens a new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Evidence {
+    /// When it was recorded.
+    pub at: Timestamp,
+    /// What was observed.
+    pub kind: EvidenceKind,
+}
+
+/// Kinds of attempt evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    /// The adapter prepared the turn; exposure recorded before commit.
+    Exposed,
+    /// The adapter acknowledged it.
+    Acknowledged,
+    /// The adapter declined it before sending.
+    Declined,
+    /// The acknowledgement arrived after a restart or after the turn ended.
+    LateAcknowledged,
+    /// The adapter went away before any exposure.
+    WithdrawnBeforeExposure,
+    /// The turn ended without an acknowledgement.
+    NoAcknowledgement,
+}
+
+/// One attempt to hand an original to the harness, with a stable id (B2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Attempt {
+    /// Identifier, stable across restarts.
+    pub id: AttemptId,
+    /// The original.
+    pub original: OriginalId,
+    /// The turn it targets.
+    pub turn: TurnId,
+    /// Submit or steer.
+    pub via: AttemptVia,
+    /// Current state.
+    pub state: AttemptState,
+    /// Everything observed about it.
+    pub evidence: Vec<Evidence>,
+}
+
+/// Why a turn was opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnKind {
+    /// Originals from the queue.
+    Originals,
+    /// A goal continuation, checked against this goal revision.
+    Continuation {
+        /// Goal revision the continuation was checked against.
+        goal_revision: u64,
+    },
+}
+
+/// Where a turn stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TurnState {
+    /// `prepare` sent; waiting for the adapter to prepare.
+    Preparing,
+    /// Committed; the harness is working.
+    Running,
+    /// The core restarted or the adapter went away; waiting for the adapter's
+    /// recovered evidence before writing an outcome.
+    Recovering,
+    /// Never committed; every attempt proven not sent.
+    Withdrawn,
+    /// Finished with its one result.
+    Finished {
+        /// The result, written once.
+        result: TurnResult,
+        /// When.
+        at: Timestamp,
+    },
+}
+
+/// One adapter execution; at most one per session (A.3 Turn).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Turn {
+    /// Identifier.
+    pub id: TurnId,
+    /// The session.
+    pub session: SessionId,
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// Why it was opened.
+    pub kind: TurnKind,
+    /// Originals it covers: submitted ones and incorporated steers.
+    pub originals: Vec<OriginalId>,
+    /// State.
+    pub state: TurnState,
+    /// When it started.
+    pub started_at: Timestamp,
+    /// When the core stops waiting for its outcome.
+    pub deadline: Timestamp,
+    /// When an interrupt was requested and why, if one was.
+    pub interrupt_requested: Option<(Timestamp, InterruptReason)>,
+    /// Latest progress drafts (bounded).
+    pub progress: Vec<String>,
+    /// Consultations opened from this turn.
+    pub consultations: Vec<ConsultationId>,
+}
+
+impl Turn {
+    /// True while the turn may still produce an outcome.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.state,
+            TurnState::Preparing | TurnState::Running | TurnState::Recovering
+        )
+    }
+}
+
+/// Why a harness refused before doing any work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// A quota limit; never answered by changing provider.
+    Quota,
+    /// The harness was busy.
+    Busy,
+    /// The harness was unavailable.
+    Unavailable,
+}
+
+/// Why a turn was interrupted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum InterruptCause {
+    /// The adapter stopped the turn on the core's `interrupt` request.
+    Requested,
+    /// A hold was placed.
+    Hold,
+    /// The adapter has no native interrupt and its proven equivalent (ending
+    /// its worker) was used.
+    WorkerEnded,
+    /// The quota ran out after the harness accepted the work or ran a tool.
+    QuotaAfterWork {
+        /// Observed spend, in the adapter's unit.
+        observed_spend: u64,
+    },
+}
+
+/// Why the core asked a turn to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptReason {
+    /// The human stopped the conversation.
+    Human,
+    /// A hold asked for it.
+    Hold,
+    /// The turn passed its deadline without an outcome.
+    Deadline,
+}
+
+/// The harness-side result of a turn, written once (A.3 Result).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum TurnResult {
+    /// The harness finished.
+    Completed {
+        /// The answer, in parts.
+        parts: Vec<ResultPart>,
+    },
+    /// The harness refused before any work.
+    RefusedBeforeWork {
+        /// Why.
+        reason: RefusalReason,
+        /// When the refusal is expected to lift.
+        reset: Option<Timestamp>,
+    },
+    /// The turn was stopped.
+    Interrupted {
+        /// Why.
+        cause: InterruptCause,
+    },
+    /// Exposed with no outcome.
+    Uncertain,
+}
+
+impl TurnResult {
+    /// True for every result except `uncertain`: a proven fact.
+    pub fn is_proven(&self) -> bool {
+        !matches!(self, TurnResult::Uncertain)
+    }
+}
+
+/// One part of a result, optionally restricted to one audience.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResultPart {
+    /// Text.
+    pub text: String,
+    /// When set, only originals with this audience are shown this part.
+    pub audience: Option<Audience>,
+}
+
+/// What a delivery carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryKind {
+    /// The answer to the covered originals.
+    Answer,
+    /// Interim text while the answer waits (for example on a consultation).
+    Progress,
+    /// A core notice (quota, uncertain with resolve action, stop).
+    Notice,
+}
+
+/// Where a delivery stands. A partially published answer is a delivery
+/// state, never a result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DeliveryState {
+    /// Not yet handed to the surface.
+    Pending,
+    /// Handed to the surface; no acknowledgement yet.
+    Sending {
+        /// Since when.
+        since: Timestamp,
+    },
+    /// Acknowledged by the surface.
+    Published {
+        /// The surface's message id.
+        message: Option<String>,
+        /// When.
+        at: Timestamp,
+    },
+    /// Handed to the surface and the acknowledgement was lost. Never resent
+    /// automatically.
+    Uncertain {
+        /// Since when.
+        since: Timestamp,
+    },
+    /// An uncertain delivery the human settled or dismissed.
+    Resolved {
+        /// The action.
+        action: ResolveAction,
+    },
+}
+
+/// One destination and one published part, with its own receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Delivery {
+    /// Identifier.
+    pub id: DeliveryId,
+    /// The turn whose result it publishes, if any.
+    pub turn: Option<TurnId>,
+    /// Originals this delivery answers.
+    pub covers: Vec<OriginalId>,
+    /// Destination.
+    pub destination: ReturnAddress,
+    /// Audience.
+    pub audience: Audience,
+    /// Part index, from 0.
+    pub part: u32,
+    /// Number of parts of this answer to this destination.
+    pub parts: u32,
+    /// Kind.
+    pub kind: DeliveryKind,
+    /// Text.
+    pub text: String,
+    /// State.
+    pub state: DeliveryState,
+    /// When it was created.
+    pub created_at: Timestamp,
+}
+
+/// The consulted side's scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsultScope {
+    /// An arbiter: one answer, no goal, no forwarding.
+    Arbiter,
+    /// Another conversation, working normally.
+    Conversation,
+}
+
+/// Agreed visibility of a consultation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    /// Only the two conversations see it.
+    Private,
+    /// The human of the owner may see the consulted text.
+    Shared,
+}
+
+/// Where a consultation stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ConsultationState {
+    /// Waiting for the consulted side.
+    Open,
+    /// The consulted side answered; the return is an original of the owner.
+    Returned {
+        /// The return original.
+        original: OriginalId,
+    },
+    /// It expired; a return saying so was queued for the owner.
+    Expired {
+        /// The return original.
+        original: OriginalId,
+    },
+}
+
+/// A request from one conversation to another (A.3 Consultation, B3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Consultation {
+    /// Identifier.
+    pub id: ConsultationId,
+    /// The consulting conversation; it keeps the human obligation.
+    pub from: ConversationId,
+    /// The consulted conversation.
+    pub to: ConversationId,
+    /// Reference to the original it is made for.
+    pub original: Option<OriginalId>,
+    /// The effective author (the human behind the request).
+    pub effective_author: Author,
+    /// Where the return goes.
+    pub return_to: ConversationId,
+    /// Agreed visibility.
+    pub visibility: Visibility,
+    /// Consulted side's scope.
+    pub scope: ConsultScope,
+    /// The question.
+    pub question: String,
+    /// The request original queued on the consulted side.
+    pub request: OriginalId,
+    /// State.
+    pub state: ConsultationState,
+    /// When the owner stops waiting.
+    pub deadline: Timestamp,
+}
+
+/// Goal status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    /// Being worked on.
+    Active,
+    /// Paused; durable across restart and lease expiry.
+    Paused,
+    /// Done.
+    Complete,
+}
+
+/// Budget and accounting of a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Spend {
+    /// Tokens.
+    pub tokens: u64,
+    /// Seconds.
+    pub seconds: u64,
+}
+
+/// A per-session goal (A.3 Goal). The core stores and mirrors it and never
+/// schedules work for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Goal {
+    /// The conversation.
+    pub conversation: ConversationId,
+    /// The session it is mirrored into.
+    pub session: SessionId,
+    /// Objective.
+    pub objective: String,
+    /// Revision; every change increments it.
+    pub revision: u64,
+    /// Status.
+    pub status: GoalStatus,
+    /// Who paused it.
+    pub paused_by: Option<Author>,
+    /// Budget.
+    pub budget: Option<Spend>,
+    /// Accounting.
+    pub accounting: Spend,
+    /// The native goal it is mirrored to, when the adapter has one.
+    pub native_goal_ref: Option<String>,
+    /// Who changed it last.
+    pub updated_by: Author,
+    /// When.
+    pub updated_at: Timestamp,
+}
+
+/// What a hold covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldScope {
+    /// A whole conversation.
+    Conversation {
+        /// The conversation.
+        id: ConversationId,
+    },
+    /// One session.
+    Session {
+        /// The session.
+        id: SessionId,
+    },
+}
+
+/// A renewable lease (A.3 Hold). It never retires standing records; an
+/// expired hold is released by orphan recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Hold {
+    /// Identifier.
+    pub id: HoldId,
+    /// What it covers.
+    pub scope: HoldScope,
+    /// Who holds it.
+    pub owner: String,
+    /// Why.
+    pub reason: String,
+    /// When it lapses unless renewed.
+    pub expires_at: Timestamp,
+}
+
+/// Why a session is fenced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "fence", rename_all = "snake_case")]
+pub enum FenceReason {
+    /// An original is uncertain; the human resolves it.
+    Uncertain {
+        /// The original.
+        original: OriginalId,
+    },
+    /// The identity binding was refused.
+    IdentityRefused,
+    /// The adapter's harness version changed; `probe` and its conformance
+    /// profile must run before it serves again (F16).
+    NeedsProbe,
+    /// The adapter implements an incompatible contract major version, or
+    /// declares no way to interrupt a turn.
+    IncompatibleContract,
+    /// No passing conformance record exists for this harness version and
+    /// profile (R4).
+    NeedsConformance,
+    /// The adapter could not open the session.
+    OpenFailed {
+        /// The adapter's reason.
+        reason: String,
+    },
+}
+
+/// Lifecycle of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionState {
+    /// Waiting for the adapter (or the identity binding) before `open`.
+    Opening,
+    /// Open and serving.
+    Open,
+    /// Not serving until the reason is cleared.
+    Fenced {
+        /// Why.
+        reason: FenceReason,
+    },
+    /// Replaced by a newer session; read-only.
+    Archived,
+}
+
+/// `{conversation, harness, native_session, revision}` (A.3 Session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Session {
+    /// Identifier.
+    pub id: SessionId,
+    /// Conversation.
+    pub conversation: ConversationId,
+    /// Harness; set only by `select_harness`, never from a default.
+    pub harness: HarnessName,
+    /// Native session reference returned by `open`.
+    pub native_session: Option<String>,
+    /// Revision; controller capabilities of older revisions are refused.
+    pub revision: u64,
+    /// State.
+    pub state: SessionState,
+    /// Continuity seed for a new native session after a harness change.
+    pub seed: Option<String>,
+    /// The adapter descriptor's harness version last seen for this session.
+    pub harness_version: Option<String>,
+    /// Identity readback or attestation recorded at open.
+    pub identity: Option<String>,
+    /// Whether another writer may have written between turns.
+    pub external_writes: bool,
+    /// A relocation the adapter has not confirmed yet.
+    pub relocating_to: Option<String>,
+}
+
+/// A conversation stop requested by the human (C8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StopRecord {
+    /// Who stopped it.
+    pub by: Author,
+    /// When.
+    pub at: Timestamp,
+}
+
+/// The identity the conversation is served as (a being in one embodiment).
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct Embodiment {
+    /// The being.
+    pub being: String,
+    /// The embodiment (body).
+    pub embodiment: String,
+}
+
+/// A conversation (A.3 Conversation; today a topic).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Conversation {
+    /// Identifier.
+    pub id: ConversationId,
+    /// The engine or body that owns it.
+    pub owner: String,
+    /// Human participants.
+    pub participants: Vec<HumanId>,
+    /// Its own workspace (C12).
+    pub workspace: String,
+    /// The identity it is served as.
+    pub embodiment: Embodiment,
+    /// The selected harness; `None` until `select_harness`.
+    pub harness: Option<HarnessName>,
+    /// The current session.
+    pub session: Option<SessionId>,
+    /// Session revision.
+    pub revision: u64,
+    /// The human's stop, when stopped.
+    pub stop: Option<StopRecord>,
+    /// Conversations it may consult (from signed membership, never a static
+    /// list; F7). Updated by the membership module.
+    pub reachable: Vec<ConversationId>,
+    /// True for an arbiter conversation: it answers each consultation once.
+    pub arbiter: bool,
+}
+
+/// Verification state of an identity binding (F11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BindingState {
+    /// Never checked.
+    Unknown,
+    /// Last verified at.
+    Verified {
+        /// When.
+        at: Timestamp,
+    },
+    /// The host refused it.
+    Refused {
+        /// When.
+        at: Timestamp,
+    },
+}

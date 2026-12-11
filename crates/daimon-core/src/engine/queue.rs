@@ -1,0 +1,512 @@
+//! Originals and the queue: reception, the one scheduling rule, the one
+//! steer rule, and the phase guard that keeps proven facts.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Core, Effect, binding_key};
+use crate::contract::{Request, TurnInput};
+use crate::error::CoreError;
+use crate::events::EventKind;
+use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
+use crate::model::{
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState,
+    ConsultationState, Delivery, DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason,
+    InputKind, Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session,
+    SessionState, Surface, Turn, TurnKind, TurnState,
+};
+
+/// An original as a transport hands it to the core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incoming {
+    /// The conversation it belongs to.
+    pub conversation: ConversationId,
+    /// Who wrote it.
+    pub author: Author,
+    /// Surface.
+    pub surface: Surface,
+    /// Kind.
+    pub kind: InputKind,
+    /// Text.
+    pub text: String,
+    /// Files.
+    pub attachments: Vec<Attachment>,
+    /// Where its answer goes.
+    pub return_address: ReturnAddress,
+    /// Who may see its answer.
+    pub audience: Audience,
+    /// Surface-side deduplication key (for example the update id).
+    pub dedup: Option<String>,
+}
+
+/// The result of receiving an original.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Received {
+    /// The original (the existing one for a duplicate).
+    pub original: OriginalId,
+    /// True when the surface delivered it again; nothing new was queued.
+    pub duplicate: bool,
+}
+
+/// Scheduling class: human originals and consultation returns (which carry
+/// a human obligation) go first.
+fn first_class(o: &Original) -> bool {
+    o.author.is_human() || o.refers_to.is_some()
+}
+
+impl Core {
+    /// Receives an original. Its answer obligation is set here, with exactly
+    /// one owner: the conversation that received it.
+    pub fn receive(
+        &mut self,
+        now: crate::ids::Timestamp,
+        incoming: Incoming,
+    ) -> Result<Received, CoreError> {
+        self.run(now, |core| core.receive_inner(incoming))
+    }
+
+    fn receive_inner(&mut self, incoming: Incoming) -> Result<Received, CoreError> {
+        self.conversation(&incoming.conversation)?;
+        if let Some(key) = &incoming.dedup {
+            if let Some(existing) = self
+                .state
+                .dedup
+                .get(&(incoming.conversation.clone(), key.clone()))
+            {
+                return Ok(Received {
+                    original: existing.clone(),
+                    duplicate: true,
+                });
+            }
+        }
+        let id = OriginalId::new(self.next_id("o"));
+        let original = Original {
+            id: id.clone(),
+            conversation: incoming.conversation.clone(),
+            author: incoming.author,
+            surface: incoming.surface,
+            kind: incoming.kind,
+            text: incoming.text,
+            attachments: incoming.attachments,
+            return_address: incoming.return_address,
+            audience: incoming.audience,
+            receipts: Receipts {
+                reception: self.now,
+                incorporation: None,
+                publication: None,
+            },
+            obligation: Some(Obligation {
+                owner: incoming.conversation.clone(),
+                state: ObligationState::Open,
+            }),
+            refers_to: None,
+            consultation: None,
+            phase: Phase::Queued,
+            attempts: Vec::new(),
+            declined_by: Vec::new(),
+            dedup: incoming.dedup,
+        };
+        self.put_original(original);
+        self.emit(EventKind::OriginalReceived {
+            original: id.clone(),
+            conversation: incoming.conversation,
+        });
+        Ok(Received {
+            original: id,
+            duplicate: false,
+        })
+    }
+
+    /// Sets an original's phase. A proven fact is never relabeled
+    /// `uncertain` (F10): `uncertain` is only reachable from an exposed
+    /// attempt (`submitting` or `accepted`). Returns whether it changed.
+    pub(crate) fn set_phase(&mut self, id: &OriginalId, phase: Phase) -> bool {
+        let Some(mut o) = self.state.originals.get(id).cloned() else {
+            return false;
+        };
+        if matches!(phase, Phase::Uncertain { .. })
+            && !matches!(o.phase, Phase::Submitting | Phase::Accepted)
+        {
+            return false;
+        }
+        if o.phase == phase {
+            return false;
+        }
+        o.phase = phase;
+        let name = o.phase.name().to_string();
+        self.put_original(o);
+        self.emit(EventKind::PhaseChanged {
+            original: id.clone(),
+            phase: name,
+        });
+        true
+    }
+
+    /// Makes every scheduling decision the current state allows. Idempotent.
+    pub(crate) fn pump(&mut self) {
+        let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
+        for id in ids {
+            self.pump_conversation(&id);
+        }
+    }
+
+    fn pump_conversation(&mut self, id: &ConversationId) {
+        let Some(conv) = self.state.conversations.get(id).cloned() else {
+            return;
+        };
+        let Some(sid) = conv.session.clone() else {
+            return; // No harness selected: originals wait (no default, F9).
+        };
+        let Some(session) = self.state.sessions.get(&sid).cloned() else {
+            return;
+        };
+        if !self.ensure_open(&conv, &session) {
+            return;
+        }
+        if session.state != SessionState::Open || !self.link(&sid).opened {
+            return;
+        }
+        if let Some(turn) = self.live_turn(&sid) {
+            if turn.state == TurnState::Running {
+                self.offer_steers(&conv.id, &sid, &turn);
+            }
+            return;
+        }
+        if conv.stop.is_some() || self.held(&conv.id, &sid) {
+            return;
+        }
+        let batch = self.next_batch(&conv.id);
+        if !batch.is_empty() {
+            self.start_turn(&sid, &conv.id, &batch);
+        }
+    }
+
+    /// Sends `open` when the worker is up. Returns false while the session
+    /// cannot serve at all.
+    fn ensure_open(&mut self, conv: &crate::model::Conversation, session: &Session) -> bool {
+        let link = self.link(&session.id);
+        match &session.state {
+            SessionState::Archived => return false,
+            SessionState::Fenced { reason } => match reason {
+                FenceReason::Uncertain { .. } => {}
+                _ => return false,
+            },
+            SessionState::Opening | SessionState::Open => {}
+        }
+        if link.descriptor.is_none() || link.open_sent {
+            return true;
+        }
+        if self.config.require_binding {
+            match self
+                .state
+                .bindings
+                .get(&binding_key(&conv.embodiment))
+                .cloned()
+                .unwrap_or(BindingState::Unknown)
+            {
+                BindingState::Verified { .. } => {}
+                BindingState::Unknown => return false,
+                BindingState::Refused { .. } => {
+                    self.fence(&session.id, FenceReason::IdentityRefused);
+                    return false;
+                }
+            }
+        }
+        let recovering: Vec<TurnId> = self
+            .state
+            .turns
+            .values()
+            .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
+            .map(|t| t.id.clone())
+            .collect();
+        self.send(
+            &session.id,
+            Request::Open {
+                session: session.id.clone(),
+                conversation: conv.id.clone(),
+                workspace: conv.workspace.clone(),
+                identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
+                native_session: session.native_session.clone(),
+                seed: session.seed.clone(),
+                config: self.config.adapter.clone(),
+                recovering,
+            },
+        );
+        if let Some(link) = self.links.get_mut(&session.id) {
+            link.open_sent = true;
+        }
+        true
+    }
+
+    pub(crate) fn fence(&mut self, sid: &SessionId, reason: FenceReason) {
+        if let Some(mut s) = self.state.sessions.get(sid).cloned() {
+            if s.state == SessionState::Archived {
+                return;
+            }
+            s.state = SessionState::Fenced { reason };
+            self.put_session(s);
+            self.emit(EventKind::SessionState {
+                session: sid.clone(),
+                state: "fenced".into(),
+            });
+        }
+    }
+
+    /// Lifts an `uncertain` fence once no original of the conversation is
+    /// uncertain any more.
+    pub(crate) fn refresh_fence(&mut self, sid: &SessionId) {
+        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
+            return;
+        };
+        if !matches!(
+            s.state,
+            SessionState::Fenced {
+                reason: FenceReason::Uncertain { .. }
+            }
+        ) {
+            return;
+        }
+        let still = self
+            .state
+            .originals
+            .values()
+            .find(|o| {
+                o.conversation == s.conversation && matches!(o.phase, Phase::Uncertain { .. })
+            })
+            .map(|o| o.id.clone());
+        s.state = match still {
+            Some(original) => SessionState::Fenced {
+                reason: FenceReason::Uncertain { original },
+            },
+            None => SessionState::Open,
+        };
+        self.put_session(s);
+        self.emit(EventKind::SessionState {
+            session: sid.clone(),
+            state: "refreshed".into(),
+        });
+    }
+
+    pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
+        self.state.holds.values().any(|h| {
+            h.expires_at > self.now
+                && match &h.scope {
+                    crate::model::HoldScope::Conversation { id } => id == conv,
+                    crate::model::HoldScope::Session { id } => id == sid,
+                }
+        })
+    }
+
+    /// True while a consultation made by this conversation is open: its
+    /// first-class originals (the human's and the returns) wait, so the
+    /// answer that follows covers the correction too (J16).
+    pub(crate) fn awaiting_consultation(&self, conv: &ConversationId) -> bool {
+        self.state
+            .consultations
+            .values()
+            .any(|c| &c.from == conv && c.state == ConsultationState::Open)
+    }
+
+    fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
+        let queued: Vec<&Original> = self
+            .state
+            .originals
+            .values()
+            .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
+            .collect();
+        let awaiting = self.awaiting_consultation(conv);
+        let first: Vec<OriginalId> = queued
+            .iter()
+            .filter(|o| first_class(o))
+            .map(|o| o.id.clone())
+            .collect();
+        if !first.is_empty() && !awaiting {
+            return first;
+        }
+        queued
+            .iter()
+            .filter(|o| !first_class(o))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn input_for(o: &Original, attempt: &AttemptId) -> TurnInput {
+        let author = match &o.author {
+            Author::Human { id } => format!("human:{id}"),
+            Author::Module { name } => format!("module:{name}"),
+            Author::Conversation { id } => format!("conversation:{id}"),
+            Author::ExternalWriter { label } => format!("external:{label}"),
+            Author::Core => "core".into(),
+        };
+        TurnInput {
+            original: o.id.clone(),
+            attempt: attempt.clone(),
+            author,
+            kind: o.kind.clone(),
+            text: o.text.clone(),
+            attachments: o.attachments.clone(),
+        }
+    }
+
+    fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        let turn_id = TurnId::new(self.next_id("t"));
+        let mut inputs = Vec::new();
+        for oid in batch {
+            let Some(mut o) = self.state.originals.get(oid).cloned() else {
+                continue;
+            };
+            let aid = AttemptId::new(self.next_id("a"));
+            self.put_attempt(Attempt {
+                id: aid.clone(),
+                original: oid.clone(),
+                turn: turn_id.clone(),
+                via: AttemptVia::Submit,
+                state: AttemptState::Pending,
+                evidence: Vec::new(),
+            });
+            inputs.push(Self::input_for(&o, &aid));
+            o.attempts.push(aid);
+            self.put_original(o);
+            self.set_phase(oid, Phase::Submitting);
+        }
+        self.put_turn(Turn {
+            id: turn_id.clone(),
+            session: sid.clone(),
+            conversation: conv.clone(),
+            kind: TurnKind::Originals,
+            originals: batch.to_vec(),
+            state: TurnState::Preparing,
+            started_at: self.now,
+            deadline: self.now.plus(self.config.turn_deadline_ms),
+            interrupt_requested: None,
+            progress: Vec::new(),
+            consultations: Vec::new(),
+        });
+        self.emit(EventKind::TurnStarted {
+            turn: turn_id.clone(),
+            conversation: conv.clone(),
+        });
+        self.send(
+            sid,
+            Request::Prepare {
+                turn: turn_id,
+                inputs,
+            },
+        );
+    }
+
+    /// The one steer rule (F13): a first-class original for a session with a
+    /// running turn is offered through `steer` when the adapter declares it,
+    /// whatever its kind or surface. Exposure is recorded before the offer.
+    fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
+        if !self.link(sid).caps().steer || self.awaiting_consultation(conv) {
+            return;
+        }
+        if self
+            .state
+            .conversations
+            .get(conv)
+            .is_some_and(|c| c.stop.is_some())
+        {
+            return;
+        }
+        let candidates: Vec<Original> = self
+            .state
+            .originals
+            .values()
+            .filter(|o| {
+                &o.conversation == conv
+                    && o.phase == Phase::Queued
+                    && first_class(o)
+                    && !o.declined_by.contains(&turn.id)
+            })
+            .cloned()
+            .collect();
+        for mut o in candidates {
+            let aid = AttemptId::new(self.next_id("a"));
+            self.put_attempt(Attempt {
+                id: aid.clone(),
+                original: o.id.clone(),
+                turn: turn.id.clone(),
+                via: AttemptVia::Steer,
+                state: AttemptState::ExposedUnconfirmed,
+                evidence: vec![Evidence {
+                    at: self.now,
+                    kind: EvidenceKind::Exposed,
+                }],
+            });
+            let input = Self::input_for(&o, &aid);
+            o.attempts.push(aid);
+            let oid = o.id.clone();
+            self.put_original(o);
+            self.set_phase(&oid, Phase::Submitting);
+            self.send(
+                sid,
+                Request::Steer {
+                    turn: turn.id.clone(),
+                    input,
+                },
+            );
+        }
+    }
+
+    /// The address a conversation's own notices and continuations go to: the
+    /// surface of its latest human original.
+    pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
+        self.state
+            .originals
+            .values()
+            .rev()
+            .find(|o| &o.conversation == conv && o.author.is_human())
+            .map(|o| ReturnAddress {
+                message: None,
+                ..o.return_address.clone()
+            })
+    }
+
+    /// Queues a core notice to an address.
+    pub(crate) fn notice(&mut self, address: ReturnAddress, covers: Vec<OriginalId>, text: String) {
+        let id = crate::ids::DeliveryId::new(self.next_id("d"));
+        let internal = address.surface == Surface::Internal;
+        self.put_delivery(Delivery {
+            id: id.clone(),
+            turn: None,
+            covers,
+            destination: address,
+            audience: Audience::Everyone,
+            part: 0,
+            parts: 1,
+            kind: DeliveryKind::Notice,
+            text,
+            state: if internal {
+                DeliveryState::Published {
+                    message: None,
+                    at: self.now,
+                }
+            } else {
+                DeliveryState::Pending
+            },
+            created_at: self.now,
+        });
+        self.emit(EventKind::Delivery {
+            delivery: id,
+            state: "pending".into(),
+        });
+    }
+
+    /// Starts every worker the stored sessions need (called at open).
+    pub(crate) fn start_workers(&mut self) {
+        let sessions: Vec<Session> = self
+            .state
+            .sessions
+            .values()
+            .filter(|s| s.state != SessionState::Archived)
+            .cloned()
+            .collect();
+        for s in sessions {
+            self.effect(Effect::Start {
+                session: s.id.clone(),
+                harness: s.harness.clone(),
+            });
+        }
+    }
+}

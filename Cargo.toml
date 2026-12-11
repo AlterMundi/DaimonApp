@@ -1,3 +1,41 @@
+# The new core (docs/core-spec.md, M2) lives beside the old engine as
+# separate crates. They are workspace members but not default members, so
+# every existing build, test and release command keeps building only the
+# old engine; the new crates are built with `-p` (see the core CI job).
+[workspace]
+members = [".", "crates/daimon-core", "adapters/reference", "tests/adapter_conformance"]
+default-members = ["."]
+resolver = "2"
+
+# Engineering standard §7.4: clippy pedantic for the core and adapter crates.
+# Every allowed lint is listed here, once, with its reason.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+# Errors are typed enums documented where they are defined (§7.3); repeating
+# "# Errors" on every fallible method restates the enum.
+missing_errors_doc = "allow"
+# Callers of the state machine inspect effects through the observation view;
+# marking every pure accessor #[must_use] adds noise without catching misuse.
+must_use_candidate = "allow"
+# Core types are named after the A.3 objects (CoreError, CoreEvent) on purpose.
+module_name_repetitions = "allow"
+# Millisecond timestamps and counters are u64 on the wire and never exceed
+# i64 in SQLite; conversions are checked where they can fail.
+cast_possible_wrap = "allow"
+# Capability declarations and configuration mirror the contract's declared
+# booleans (A.3 Descriptor); a bitflag type would hide them from JSON Schema.
+struct_excessive_bools = "allow"
+# Event handlers of the state machine match every contract event in one
+# place; splitting them by line count scatters one rule over several files.
+too_many_lines = "allow"
+# Conformance cases use short conventional names (a adapter, p profile,
+# c capabilities, x context, o observation) in every case.
+many_single_char_names = "allow"
+
 [package]
 name = "telecodex"
 version = "0.1.0"

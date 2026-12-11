@@ -1,0 +1,77 @@
+//! Reference adapter of the Daimon core contract (core-spec A.4).
+//!
+//! Reads [`daimon_core::contract::Request`] frames on standard input and
+//! writes [`daimon_core::contract::AdapterEvent`] frames on standard output.
+//! The fixture backend ([`fixture`]) is deterministic: no model, no network.
+
+#![forbid(unsafe_code)]
+
+mod fixture;
+mod profile;
+
+use std::io::BufRead;
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--hook") {
+        // A helper process the harness launches with a stripped environment
+        // (F16): it gets its placeholder as an argument, never from the
+        // environment.
+        let placeholder = args.get(2).cloned().unwrap_or_default();
+        if placeholder.is_empty() {
+            eprintln!("hook refused: no placeholder");
+            std::process::exit(2);
+        }
+        println!("hook ok {placeholder}");
+        return;
+    }
+    let mut profile = "minimal".to_string();
+    let mut state_dir = PathBuf::from(".");
+    let mut version: Option<String> = None;
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--profile" => profile = it.next().cloned().unwrap_or_default(),
+            "--state-dir" => state_dir = PathBuf::from(it.next().cloned().unwrap_or_default()),
+            "--version" => version = it.next().cloned(),
+            other => {
+                eprintln!("unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(profile) = profile::Profile::named(&profile) else {
+        eprintln!("unknown profile");
+        std::process::exit(2);
+    };
+    let version = version
+        .or_else(|| {
+            std::fs::read_to_string(state_dir.join("harness-version"))
+                .ok()
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "fixture-1".into());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(&line) {
+                Ok(request) => {
+                    if tx.send(Some(request)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => eprintln!("malformed request: {e}"),
+            }
+        }
+        let _ = tx.send(None);
+    });
+    let mut backend = fixture::Fixture::new(profile, state_dir, version);
+    backend.run(&rx);
+}

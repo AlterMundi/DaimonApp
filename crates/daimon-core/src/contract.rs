@@ -1,0 +1,492 @@
+//! The adapter contract (A.3): one contract for every harness.
+//!
+//! An adapter is a process that reads [`Request`] frames on its standard
+//! input and writes [`AdapterEvent`] frames on its standard output, one JSON
+//! object per line. Its first frame is its [`Descriptor`]. The core routes on
+//! the declared [`Capabilities`], never on the harness name, and refuses an
+//! adapter whose contract major version differs from [`CONTRACT_VERSION`]
+//! (§7.7). The JSON Schema for non-Rust adapters is generated from these types
+//! (`schema/adapter-contract.json`).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
+use crate::model::{
+    Attachment, ConsultScope, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+};
+
+/// A semantic version of the contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ContractVersion {
+    /// Incompatible changes.
+    pub major: u32,
+    /// Compatible additions.
+    pub minor: u32,
+}
+
+/// The contract version this core implements.
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 0 };
+
+impl ContractVersion {
+    /// True when an adapter declaring `self` can serve this core.
+    pub fn compatible_with(self, core: ContractVersion) -> bool {
+        self.major == core.major
+    }
+}
+
+/// How an adapter stops a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptSupport {
+    /// The harness stops the turn natively.
+    Native,
+    /// The proven equivalent: the core ends the session's worker and writes
+    /// `interrupted`. Proven by the conformance profile (A.4).
+    EndWorker,
+}
+
+/// Native goal support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NativeGoal {
+    /// The harness can set a goal.
+    pub set: bool,
+    /// The harness can clear a goal.
+    pub clear: bool,
+    /// The harness can pause a goal itself; otherwise the core enforces the
+    /// pause by refusing continuations.
+    pub pause: bool,
+}
+
+/// Declared capabilities (A.3 Descriptor).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Capabilities {
+    /// The native session can be resumed after a restart.
+    pub resume: bool,
+    /// Originals can be delivered into a running turn.
+    pub steer: bool,
+    /// How a turn is stopped. Required: an adapter without it is refused.
+    pub interrupt: Option<InterruptSupport>,
+    /// Another writer can type into the native session; the adapter reports
+    /// such input as an attributed original after the fact.
+    pub external_writer: bool,
+    /// Native goal support, if any.
+    pub native_goal: Option<NativeGoal>,
+    /// Attachment media types the harness accepts.
+    pub attachments: Vec<String>,
+    /// The adapter acknowledges acceptance of each original.
+    pub acceptance_receipt: bool,
+    /// The adapter reports work evidence (tools ran) before the outcome.
+    pub work_receipt: bool,
+    /// The harness can read back its standing identity; otherwise the adapter
+    /// attests it.
+    pub identity_readback: bool,
+    /// `probe` reports quota state.
+    pub quota_probe: bool,
+    /// The session can make controller calls.
+    pub controller_tools: bool,
+}
+
+/// Returned by the adapter when it starts, versioned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Descriptor {
+    /// Contract version implemented.
+    pub contract: ContractVersion,
+    /// Harness name (informative; never used for routing).
+    pub harness: String,
+    /// Harness version; a change re-runs `probe` and the conformance profile.
+    pub version: String,
+    /// The capability profile name the adapter runs under.
+    pub profile: String,
+    /// Capabilities.
+    pub capabilities: Capabilities,
+}
+
+/// Everything the adapter needs to reach its own services, given explicitly
+/// (never taken from the harness's ambient environment; F16).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AdapterConfig {
+    /// Named service routes.
+    pub routes: Vec<(String, String)>,
+    /// Placeholders the adapter's helper processes need (for example a seat
+    /// proxy placeholder).
+    pub placeholders: Vec<(String, String)>,
+}
+
+/// One original as handed to the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnInput {
+    /// The original.
+    pub original: crate::ids::OriginalId,
+    /// The attempt carrying it.
+    pub attempt: AttemptId,
+    /// Author label for the prompt.
+    pub author: String,
+    /// Input kind.
+    pub kind: InputKind,
+    /// Text.
+    pub text: String,
+    /// Files.
+    pub attachments: Vec<Attachment>,
+}
+
+/// The goal as mirrored into the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalView {
+    /// Objective; empty when cleared.
+    pub objective: String,
+    /// Revision.
+    pub revision: u64,
+    /// Status; `None` when there is no goal.
+    pub status: Option<GoalStatus>,
+}
+
+/// Why a continuation was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationRefusal {
+    /// No goal.
+    NoGoal,
+    /// The request carried an older goal revision.
+    StaleRevision,
+    /// The goal is paused or complete.
+    NotActive,
+    /// A human original is pending; it goes first.
+    PendingHumanOriginal,
+    /// The conversation is stopped or held, or the session is fenced.
+    Held,
+    /// A turn is already running.
+    Busy,
+}
+
+/// The core's answer to a continuation request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ContinuationDecision {
+    /// Continue as this turn.
+    Continue {
+        /// The continuation turn.
+        turn: TurnId,
+    },
+    /// Do not continue.
+    Refuse {
+        /// Why.
+        reason: ContinuationRefusal,
+    },
+}
+
+/// A controller operation (A.3 Controller). Valid inside and outside turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControllerOp {
+    /// Set or replace the session's goal.
+    GoalSet {
+        /// Objective.
+        objective: String,
+    },
+    /// Clear (complete) the session's goal.
+    GoalClear,
+    /// Read the goal.
+    GoalGet,
+    /// Consult another conversation on behalf of the turn's original.
+    Consult {
+        /// The consulted conversation.
+        to: ConversationId,
+        /// The question.
+        question: String,
+        /// Its scope.
+        scope: ConsultScope,
+        /// Agreed visibility.
+        visibility: Visibility,
+    },
+}
+
+/// Reply to a controller call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum ControllerReply {
+    /// Done; the goal as it stands after the call, if any.
+    Ok {
+        /// The goal after the call.
+        goal: Option<GoalView>,
+        /// A consultation opened by the call.
+        consultation: Option<crate::ids::ConsultationId>,
+    },
+    /// Refused, with a typed reason.
+    Refused {
+        /// Why.
+        reason: ControllerRefusal,
+    },
+}
+
+/// Why a controller call was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ControllerRefusal {
+    /// The capability belongs to an older session revision.
+    StaleCapability,
+    /// The adapter did not declare `controller_tools`.
+    NotDeclared,
+    /// Outside the caller's scope (for example an arbiter forwarding or
+    /// setting a goal).
+    OutOfScope,
+    /// The target is not reachable from this conversation.
+    Unreachable,
+    /// A consultation needs a turn covering an original.
+    NoOriginal,
+}
+
+/// How the harness answered a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerAck {
+    /// Proven not sent; it stays queued.
+    Declined,
+    /// Delivered into the running turn.
+    Incorporated,
+}
+
+/// Standing identity as checked at `open`, once per session revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IdentityCheck {
+    /// Read back from the harness.
+    Readback {
+        /// What the harness reports.
+        identity: String,
+    },
+    /// Attested by the adapter where no readback exists.
+    Attestation {
+        /// What the adapter attests.
+        identity: String,
+    },
+}
+
+/// What an adapter found about one turn after reopening (late evidence).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecoveredTurn {
+    /// The turn.
+    pub turn: TurnId,
+    /// Acknowledgements the native record holds, per attempt.
+    pub attempts: Vec<(AttemptId, SteerAck)>,
+    /// The outcome the native record holds, if any.
+    pub outcome: Option<TurnResult>,
+}
+
+/// Quota state reported by `probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuotaState {
+    /// Work can start now.
+    pub available: bool,
+    /// When it is expected to reset.
+    pub reset: Option<Timestamp>,
+}
+
+/// Result of `probe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProbeResult {
+    /// Model-free health.
+    pub healthy: bool,
+    /// Harness version.
+    pub version: String,
+    /// Identity check.
+    pub identity: IdentityCheck,
+    /// Quota state, where `quota_probe` is declared.
+    pub quota: Option<QuotaState>,
+}
+
+/// Gateway → adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// Create or resume the native session in that workspace.
+    Open {
+        /// Session.
+        session: SessionId,
+        /// Conversation.
+        conversation: ConversationId,
+        /// Workspace.
+        workspace: String,
+        /// Identity the session is served as.
+        identity: String,
+        /// Native session to resume.
+        native_session: Option<String>,
+        /// Continuity seed for a new native session.
+        seed: Option<String>,
+        /// Explicit configuration (F16).
+        config: AdapterConfig,
+        /// Turns the core is waiting to recover.
+        recovering: Vec<TurnId>,
+    },
+    /// First phase of submit: prepare; nothing reaches the model yet.
+    Prepare {
+        /// Turn.
+        turn: TurnId,
+        /// Originals.
+        inputs: Vec<TurnInput>,
+    },
+    /// Second phase of submit: exposure is recorded; send to the model.
+    Commit {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// Deliver an original into the running turn.
+    Steer {
+        /// Turn.
+        turn: TurnId,
+        /// The original.
+        input: TurnInput,
+    },
+    /// Stop that turn at the next safe boundary.
+    Interrupt {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// Mirror the core goal.
+    GoalSync {
+        /// Goal.
+        goal: GoalView,
+    },
+    /// Move working state.
+    Relocate {
+        /// New workspace.
+        workspace: String,
+    },
+    /// Model-free health and identity check.
+    Probe,
+    /// Answer to a continuation request.
+    Continuation {
+        /// Request.
+        request: RequestId,
+        /// Decision.
+        decision: ContinuationDecision,
+    },
+    /// Answer to a controller call.
+    Controller {
+        /// Call.
+        call: RequestId,
+        /// Reply.
+        reply: ControllerReply,
+    },
+}
+
+/// Adapter → Gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AdapterEvent {
+    /// First frame.
+    Descriptor {
+        /// The descriptor.
+        descriptor: Descriptor,
+    },
+    /// The session is open.
+    Opened {
+        /// Native session reference.
+        native_session: String,
+        /// Identity check.
+        identity: IdentityCheck,
+        /// Late evidence about turns the core is recovering.
+        recovered: Vec<RecoveredTurn>,
+    },
+    /// The session could not be opened.
+    OpenFailed {
+        /// Why.
+        reason: String,
+    },
+    /// The turn is prepared; nothing has reached the model.
+    Prepared {
+        /// Turn.
+        turn: TurnId,
+    },
+    /// The harness accepted an original.
+    Accepted {
+        /// Turn.
+        turn: TurnId,
+        /// Attempt.
+        attempt: AttemptId,
+    },
+    /// A draft of the answer.
+    Progress {
+        /// Turn.
+        turn: TurnId,
+        /// Text.
+        text: String,
+    },
+    /// Work happened (a tool ran) with this spend.
+    Work {
+        /// Turn.
+        turn: TurnId,
+        /// Spend so far.
+        spend: Spend,
+    },
+    /// A controller call.
+    ControllerCall {
+        /// Call id.
+        call: RequestId,
+        /// The turn it was made from, if any.
+        turn: Option<TurnId>,
+        /// Operation.
+        op: ControllerOp,
+    },
+    /// The only terminal event of a turn.
+    Outcome {
+        /// Turn.
+        turn: TurnId,
+        /// Result.
+        result: TurnResult,
+    },
+    /// Answer to a steer.
+    Steered {
+        /// Attempt.
+        attempt: AttemptId,
+        /// Answer.
+        ack: SteerAck,
+    },
+    /// The goal was mirrored.
+    GoalSynced {
+        /// Revision mirrored.
+        revision: u64,
+    },
+    /// The relocation is settled.
+    Relocated {
+        /// Workspace.
+        workspace: String,
+    },
+    /// The relocation failed; nothing moved.
+    RelocateFailed {
+        /// Why.
+        reason: String,
+    },
+    /// Result of `probe`.
+    Probed {
+        /// Result.
+        result: ProbeResult,
+    },
+    /// The harness is ready to continue its goal (for example from a stop
+    /// hook); the core decides.
+    ContinuationRequest {
+        /// Request id.
+        request: RequestId,
+        /// Goal revision the harness holds.
+        goal_revision: u64,
+    },
+    /// Input someone wrote directly into the native session.
+    ExternalOriginal {
+        /// Attribution.
+        label: String,
+        /// Text.
+        text: String,
+    },
+}
+
+/// The JSON Schema of both directions of the contract.
+pub fn schema() -> serde_json::Value {
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct AdapterContract {
+        version: ContractVersion,
+        request: Request,
+        event: AdapterEvent,
+    }
+    serde_json::to_value(schemars::schema_for!(AdapterContract)).unwrap_or_default()
+}
