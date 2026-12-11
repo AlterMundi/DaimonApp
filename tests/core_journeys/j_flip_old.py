@@ -107,8 +107,11 @@ class Flip:
         out = self.root / f'other-{time.time()}.json.gz'
         cli(OLD, 'continuity', 'export', '--store', self.old.root / 'state.sqlite', '--topic', '100:8', '--out', out, '--floor-gb', '0')
         with gzip.open(out) as fh:
-            t = json.load(fh)['tables'].get('turns') or {'rows': []}
-        return t['rows']
+            t = json.load(fh)['tables'].get('turns') or {'columns': [], 'rows': []}
+        # What the conversation's history is: each turn's id, prompt, status
+        # and answer (fields the engine refreshes on its own are left out).
+        keep = ('id', 'prompt', 'status', 'assistant_text')
+        return [{k: dict(zip(t['columns'], r)).get(k) for k in keep} for r in t['rows']]
 
     def restart_old(self):
         # A crash: the process dies without a clean shutdown.
@@ -217,6 +220,7 @@ def real_old_engine_flip():
             f.flag('admit', KEY, 'new', 'telegram', 'human', f'carry:tg:{update["update_id"]}', json.dumps(update))
         for web in carried['carry_web']:
             f.flag('admit', KEY, 'new', 'web', 'human', f'carry:web:{web["id"]}', json.dumps({'submit': web['submit']}))
+        other_before = f.other_turns()
         report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
         assert report['ok'] and not report['discrepancies'], report
         # Importing the same bundle again changes nothing (stable ids), and

@@ -1619,7 +1619,17 @@ fn write_files(bundle: &Value, db: &Path) -> Result<()> {
         let dir = sidecar(db, kind);
         private_dir(&dir)?;
         let bytes = B64.decode(file["data"].as_str().context("file data")?)?;
-        private_file(&dir.join(name), &bytes)?;
+        let path = dir.join(name);
+        // Files are content-addressed: one already there with the same
+        // bytes is the same file (a retried import), different bytes stop it.
+        if let Ok(existing) = std::fs::read(&path) {
+            ensure!(
+                Sha256::digest(&existing) == Sha256::digest(&bytes),
+                "{key} exists with other bytes"
+            );
+            continue;
+        }
+        private_file(&path, &bytes)?;
     }
     Ok(())
 }
@@ -1649,7 +1659,9 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
         let condition = columns
             .iter()
             .enumerate()
-            .map(|(i, c)| format!("\"{c}\" IS ?{}", i + 1))
+            // A null the store filled with its column's default (a NOT NULL
+            // column under INSERT OR REPLACE) is not a difference.
+            .map(|(i, c)| format!("(?{n} IS NULL OR \"{c}\" IS ?{n})", n = i + 1))
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("SELECT COUNT(*) FROM \"{name}\" WHERE {condition}");
