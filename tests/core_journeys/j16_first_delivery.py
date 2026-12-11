@@ -21,6 +21,10 @@ def first_delivery(restart):
         e.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
         e.web_send('app', 'Correction: the split is 60/40', 'q2')
         if restart:
+            # The correction is answered on its own (ADR 0007); the restart
+            # hits the arbiter's turn, not a correction still in flight (which
+            # would rightly end uncertain, C4).
+            e.wait('correction answered', lambda o: (e.web_original(o, 'q2') or {}).get('outcome') == 'settled')
             e.wait('arbiter working', lambda o: any(t['conversation'] == 'arbiter' and t['state'] == 'running' for t in o['turns']))
             e.kill()
             e.start()
