@@ -1,0 +1,522 @@
+//! One test per core invariant (§4) and per continuity item the core can
+//! check in code (C1-C12; §7.5).
+
+mod common;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, ContinuationDecision, ContinuationRefusal, ControllerOp, ControllerReply,
+    RecoveredTurn, Request, SteerAck,
+};
+use daimon_core::ids::{HarnessName, RequestId, Timestamp};
+use daimon_core::model::{
+    AttemptState, ConsultScope, DeliveryKind, EvidenceKind, GoalStatus, HoldScope, ResultPart,
+    TurnResult, Visibility,
+};
+use daimon_core::{CoreConfig, Store};
+
+/// Exposure is durable before `commit` is sent: a store reopened at that
+/// instant shows the attempt exposed, so a crash cannot replay it as unsent.
+#[test]
+fn exposure_recorded_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    let (turn, _) = s.take_prepare(&sid).unwrap();
+    s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    drop(s);
+    let s = Sim::reopen(&path, config(), caps(), 100_000);
+    let o = s.original(&id);
+    assert_eq!(o.attempts[0].state, AttemptState::ExposedUnconfirmed);
+}
+
+/// An outcome is written once: a second outcome for a turn changes nothing.
+#[test]
+fn outcome_written_once() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    let turn = s.serve(&sid, "first");
+    s.outcome(&sid, &turn, TurnResult::Uncertain);
+    s.complete(&sid, &turn, "second");
+    assert_eq!(s.original(&id).answers, 1);
+    let t = s.obs().turns.into_iter().find(|t| t.id == turn).unwrap();
+    assert!(matches!(t.result, Some(TurnResult::Completed { parts }) if parts[0].text == "first"));
+}
+
+/// At most one turn per session; human originals go ahead of module work.
+#[test]
+fn one_turn_per_session_and_humans_first() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.caps.insert(
+        sid.clone(),
+        daimon_core::contract::Capabilities {
+            steer: false,
+            ..caps()
+        },
+    );
+    s.exit(&sid);
+    s.boot(&sid);
+    let m = s.module("c1", "module work");
+    let (t0, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].original, m);
+    let m2 = s.module("c1", "more module work");
+    let h = s.say("c1", "human");
+    assert!(
+        s.take_prepare(&sid).is_none(),
+        "a second turn started on the session"
+    );
+    s.complete(&sid, &t0, "ok");
+    let (_, inputs) = s.take_prepare(&sid).unwrap();
+    assert_eq!(
+        inputs
+            .iter()
+            .map(|i| i.original.clone())
+            .collect::<Vec<_>>(),
+        vec![h]
+    );
+    let _ = m2;
+}
+
+/// The same attempt states for steer as for submit, and a late
+/// acknowledgement adds evidence to the same attempt (B2).
+#[test]
+fn steer_attempt_states_and_late_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let steer = s.say("c1", "steer me");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    assert_eq!(
+        s.original(&steer).attempts[0].state,
+        AttemptState::ExposedUnconfirmed
+    );
+    drop(s);
+    // Restart: the adapter reports the turn finished and the steer incorporated.
+    let mut s = Sim::reopen(&path, config(), caps(), 100_000);
+    let descriptor_caps = caps();
+    s.caps.insert(sid.clone(), descriptor_caps);
+    s.event(
+        &sid,
+        AdapterEvent::Descriptor {
+            descriptor: daimon_core::contract::Descriptor {
+                contract: daimon_core::contract::CONTRACT_VERSION,
+                harness: "sim".into(),
+                version: "v1".into(),
+                profile: "sim".into(),
+                capabilities: caps(),
+            },
+        },
+    );
+    let open = s
+        .take_request(&sid, |r| matches!(r, Request::Open { .. }))
+        .unwrap();
+    assert!(matches!(&open, Request::Open { recovering, .. } if recovering.contains(&turn)));
+    s.event(
+        &sid,
+        AdapterEvent::Opened {
+            native_session: "n".into(),
+            identity: daimon_core::contract::IdentityCheck::Attestation {
+                identity: "x".into(),
+            },
+            recovered: vec![RecoveredTurn {
+                turn: turn.clone(),
+                attempts: vec![(input.attempt.clone(), SteerAck::Incorporated)],
+                outcome: Some(TurnResult::Completed {
+                    parts: vec![ResultPart {
+                        text: "both".into(),
+                        audience: None,
+                    }],
+                }),
+            }],
+        },
+    );
+    let o = s.original(&steer);
+    assert_eq!(o.attempts.len(), 1, "a new attempt was opened");
+    assert_eq!(o.attempts[0].state, AttemptState::Incorporated);
+    assert!(
+        o.attempts[0]
+            .evidence
+            .iter()
+            .any(|e| e.kind == EvidenceKind::LateAcknowledged)
+    );
+    assert_eq!(o.answers, 1);
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "re-offered after restart"
+    );
+}
+
+/// A declined steer stays queued and goes into the next turn.
+#[test]
+fn declined_steer_stays_queued() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "start");
+    let (turn, _) = s.start(&sid);
+    let steer = s.say("c1", "later");
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!()
+    };
+    s.event(
+        &sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Declined,
+        },
+    );
+    assert_eq!(s.outcome_of(&steer), "queued");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "re-offered to the same turn"
+    );
+    s.complete(&sid, &turn, "first");
+    s.serve(&sid, "second");
+    assert_eq!(s.outcome_of(&steer), "settled");
+}
+
+/// The pre-continuation check (B4): stale revision, pause, a pending human
+/// original and a hold each refuse; the pause is durable across restart.
+#[test]
+fn continuation_check_and_durable_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    let ask = |s: &mut Sim, rev: u64| -> ContinuationDecision {
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision: rev,
+            },
+        );
+        match s.take_request(&sid, |r| matches!(r, Request::Continuation { .. })) {
+            Some(Request::Continuation { decision, .. }) => decision,
+            _ => panic!("no decision"),
+        }
+    };
+    assert_eq!(
+        ask(&mut s, goal.revision + 7),
+        ContinuationDecision::Refuse {
+            reason: ContinuationRefusal::StaleRevision
+        }
+    );
+    let h = s.say("c1", "human first");
+    // The human original is being prepared; a continuation now is refused.
+    assert_eq!(
+        ask(&mut s, goal.revision),
+        ContinuationDecision::Refuse {
+            reason: ContinuationRefusal::PendingHumanOriginal
+        }
+    );
+    s.serve(&sid, "answered");
+    assert_eq!(s.outcome_of(&h), "settled");
+    let t = s.t();
+    let hold = s
+        .core
+        .place_hold(
+            t,
+            &HoldScope::Conversation { id: c("c1") },
+            "m".into(),
+            "maint".into(),
+            60_000,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        ask(&mut s, goal.revision),
+        ContinuationDecision::Refuse {
+            reason: ContinuationRefusal::Held
+        }
+    );
+    let t = s.t();
+    s.core.release_hold(t, &hold).unwrap();
+    assert!(matches!(
+        ask(&mut s, goal.revision),
+        ContinuationDecision::Continue { .. }
+    ));
+    let cont = s.obs().turns.into_iter().find(|t| t.continuation).unwrap();
+    s.complete(&sid, &cont.id, "continued");
+    let t = s.t();
+    s.core.pause_goal(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let paused_rev = s.obs().goals[0].revision;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), 1_000_000);
+    s.boot(&sid);
+    assert_eq!(
+        s.obs().goals[0].status,
+        GoalStatus::Paused,
+        "the pause did not survive restart"
+    );
+    s.advance(10 * 60 * 1000); // every lease expires
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationRequest {
+            request: RequestId::new("r2"),
+            goal_revision: paused_rev,
+        },
+    );
+    let Some(Request::Continuation { decision, .. }) =
+        s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+    else {
+        panic!()
+    };
+    assert_eq!(
+        decision,
+        ContinuationDecision::Refuse {
+            reason: ContinuationRefusal::NotActive
+        }
+    );
+}
+
+/// C4: a lost acknowledgement of the last published part leaves that
+/// delivery uncertain, not the turn; the conversation keeps admitting.
+#[test]
+fn delivery_is_separate_from_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "long answer");
+    let (turn, _) = s.start(&sid);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::Completed {
+            parts: vec![
+                ResultPart {
+                    text: "1".into(),
+                    audience: None,
+                },
+                ResultPart {
+                    text: "2".into(),
+                    audience: None,
+                },
+            ],
+        },
+    );
+    let ds = s
+        .core
+        .pending_deliveries(daimon_core::model::Surface::Telegram);
+    assert_eq!(ds.len(), 2);
+    let t = s.t();
+    s.core.delivery_sending(t, &ds[0].id).unwrap();
+    s.core
+        .delivery_published(t, &ds[0].id, Some("1".into()))
+        .unwrap();
+    s.core.delivery_sending(t, &ds[1].id).unwrap();
+    drop(s); // the acknowledgement of the last part is lost with the process
+    let mut s = Sim::reopen(&path, config(), caps(), 100_000);
+    s.boot(&sid);
+    let o = s.obs();
+    let last = o.deliveries.iter().find(|d| d.id == ds[1].id).unwrap();
+    assert!(matches!(
+        last.state,
+        daimon_core::model::DeliveryState::Uncertain { .. }
+    ));
+    assert!(
+        matches!(o.turns[0].result, Some(TurnResult::Completed { .. })),
+        "the turn was relabeled"
+    );
+    assert_eq!(s.outcome_of(&id), "settled");
+    assert!(
+        s.core
+            .pending_deliveries(daimon_core::model::Surface::Telegram)
+            .is_empty(),
+        "resent automatically"
+    );
+    let next = s.say("c1", "still admitted");
+    s.serve(&sid, "yes");
+    assert_eq!(s.outcome_of(&next), "settled");
+}
+
+/// B3: a consultation carries a reference to the human original; one owner
+/// answers it once, at the original's place; an arbiter answers once and
+/// cannot forward; a correction while waiting is covered by that answer.
+#[test]
+fn consultation_has_one_owner() {
+    let mut s = Sim::new();
+    let owner = s.conversation("c1", "alpha");
+    let arbiter = s.conversation_as("arb", "beta", true);
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("arb")]).unwrap();
+    let h = s.say("c1", "is it fair?");
+    let (turn, _) = s.start(&owner);
+    s.event(
+        &owner,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("arb"),
+                question: "fair?".into(),
+                scope: ConsultScope::Arbiter,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    assert!(matches!(
+        s.take_request(&owner, |r| matches!(r, Request::Controller { .. })),
+        Some(Request::Controller {
+            reply: ControllerReply::Ok { .. },
+            ..
+        })
+    ));
+    s.complete(&owner, &turn, "asking the arbiter");
+    let correction = s.say("c1", "correction");
+    assert!(
+        s.take_prepare(&owner).is_none(),
+        "the correction ran before the consultation returned"
+    );
+    let (at, _) = s.start(&arbiter);
+    // The arbiter cannot forward.
+    s.event(
+        &arbiter,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("f"),
+            turn: Some(at.clone()),
+            op: ControllerOp::Consult {
+                to: c("c1"),
+                question: "x".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    assert!(matches!(
+        s.take_request(&arbiter, |r| matches!(r, Request::Controller { .. })),
+        Some(Request::Controller {
+            reply: ControllerReply::Refused { .. },
+            ..
+        })
+    ));
+    s.complete(&arbiter, &at, "it is fair");
+    let (ft, inputs) = s.start(&owner);
+    assert_eq!(inputs.len(), 2, "return and correction in one turn");
+    s.complete(&owner, &ft, "final answer");
+    let o = s.obs();
+    let answers: Vec<_> = o
+        .deliveries
+        .iter()
+        .filter(|d| d.kind == DeliveryKind::Answer && d.destination.conversation.starts_with("c1"))
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].covers.contains(&h) && answers[0].covers.contains(&correction));
+    let h_msg = o.originals.iter().find(|x| x.id == h).unwrap();
+    assert_eq!(h_msg.answers, 1);
+    assert_eq!(
+        answers[0].destination.message.as_deref(),
+        Some("m1"),
+        "not at the promised place"
+    );
+    assert!(
+        o.deliveries
+            .iter()
+            .any(|d| d.kind == DeliveryKind::Progress),
+        "interim text not marked progress"
+    );
+}
+
+/// C3, C5: a harness change opens a seeded new session at a new revision,
+/// archives the old one, and keeps the goal's objective and authorship.
+#[test]
+fn harness_change_keeps_continuity() {
+    let mut s = Sim::new();
+    s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "the objective".into(), human())
+        .unwrap();
+    let t = s.t();
+    let new = s
+        .core
+        .select_harness(t, &c("c1"), HarnessName::new("beta"), human(), None)
+        .unwrap();
+    s.drain();
+    let open = {
+        s.boot(&new);
+        s.obs()
+    };
+    assert_eq!(open.conversations[0].revision, 2);
+    assert_eq!(open.goals[0].objective, "the objective");
+    assert_eq!(open.goals[0].session, new);
+    assert_eq!(open.goals[0].updated_by, human());
+}
+
+/// C8: the human stops a conversation; the turn is interrupted, the human
+/// is told, nothing starts until resume; an adapter without native
+/// interrupt is stopped by ending its worker.
+#[test]
+fn human_keeps_the_brake() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Interrupt { .. }))
+            .is_some()
+    );
+    s.advance(1_500); // no outcome: the grace passes, the worker is ended
+    assert!(s.ended.contains(&sid));
+    assert_eq!(s.outcome_of(&id), "interrupted");
+    let _ = turn;
+    assert!(
+        s.obs()
+            .deliveries
+            .iter()
+            .any(|d| d.text.starts_with("Stopped"))
+    );
+    s.boot(&sid);
+    let held = s.say("c1", "while stopped");
+    assert!(s.take_prepare(&sid).is_none());
+    assert_eq!(s.outcome_of(&held), "held");
+}
+
+/// Recovery: a turn never committed is withdrawn (proven not sent) and its
+/// originals are queued again, once.
+#[test]
+fn recovery_withdraws_uncommitted_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let id = s.say("c1", "hello");
+    assert!(s.take_prepare(&sid).is_some());
+    drop(s);
+    let mut s = Sim::reopen(&path, CoreConfig { ..config() }, caps(), 100_000);
+    s.boot(&sid);
+    s.serve(&sid, "once");
+    let o = s.original(&id);
+    assert_eq!(o.answers, 1);
+    assert_eq!(o.attempts[0].state, AttemptState::NotSent);
+    let _ = Timestamp(0);
+}

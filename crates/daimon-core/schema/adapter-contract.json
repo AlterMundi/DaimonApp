@@ -1,0 +1,1768 @@
+{
+  "$defs": {
+    "AdapterConfig": {
+      "description": "Everything the adapter needs to reach its own services, given explicitly\n(never taken from the harness's ambient environment; F16).",
+      "properties": {
+        "placeholders": {
+          "description": "Placeholders the adapter's helper processes need (for example a seat\nproxy placeholder).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "routes": {
+          "description": "Named service routes.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "routes",
+        "placeholders"
+      ],
+      "type": "object"
+    },
+    "AdapterEvent": {
+      "description": "Adapter → Gateway.",
+      "oneOf": [
+        {
+          "description": "First frame.",
+          "properties": {
+            "descriptor": {
+              "$ref": "#/$defs/Descriptor",
+              "description": "The descriptor."
+            },
+            "event": {
+              "const": "descriptor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "descriptor"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session is open.",
+          "properties": {
+            "event": {
+              "const": "opened",
+              "type": "string"
+            },
+            "identity": {
+              "$ref": "#/$defs/IdentityCheck",
+              "description": "Identity check."
+            },
+            "native_session": {
+              "description": "Native session reference.",
+              "type": "string"
+            },
+            "recovered": {
+              "description": "Late evidence about turns the core is recovering.",
+              "items": {
+                "$ref": "#/$defs/RecoveredTurn"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "event",
+            "native_session",
+            "identity",
+            "recovered"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session could not be opened.",
+          "properties": {
+            "event": {
+              "const": "open_failed",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn is prepared; nothing has reached the model.",
+          "properties": {
+            "event": {
+              "const": "prepared",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness accepted an original.",
+          "properties": {
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "accepted",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "attempt"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A draft of the answer.",
+          "properties": {
+            "event": {
+              "const": "progress",
+              "type": "string"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Work happened (a tool ran) with this spend.",
+          "properties": {
+            "event": {
+              "const": "work",
+              "type": "string"
+            },
+            "spend": {
+              "$ref": "#/$defs/Spend",
+              "description": "Spend so far."
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "spend"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A controller call.",
+          "properties": {
+            "call": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Call id."
+            },
+            "event": {
+              "const": "controller_call",
+              "type": "string"
+            },
+            "op": {
+              "$ref": "#/$defs/ControllerOp",
+              "description": "Operation."
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn it was made from, if any."
+            }
+          },
+          "required": [
+            "event",
+            "call",
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The only terminal event of a turn.",
+          "properties": {
+            "event": {
+              "const": "outcome",
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/TurnResult",
+              "description": "Result."
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "event",
+            "turn",
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to a steer.",
+          "properties": {
+            "ack": {
+              "$ref": "#/$defs/SteerAck",
+              "description": "Answer."
+            },
+            "attempt": {
+              "$ref": "#/$defs/AttemptId",
+              "description": "Attempt."
+            },
+            "event": {
+              "const": "steered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "attempt",
+            "ack"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The goal was mirrored.",
+          "properties": {
+            "event": {
+              "const": "goal_synced",
+              "type": "string"
+            },
+            "revision": {
+              "description": "Revision mirrored.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "event",
+            "revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The relocation is settled.",
+          "properties": {
+            "event": {
+              "const": "relocated",
+              "type": "string"
+            },
+            "workspace": {
+              "description": "Workspace.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "workspace"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The relocation failed; nothing moved.",
+          "properties": {
+            "event": {
+              "const": "relocate_failed",
+              "type": "string"
+            },
+            "reason": {
+              "description": "Why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Result of `probe`.",
+          "properties": {
+            "event": {
+              "const": "probed",
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/ProbeResult",
+              "description": "Result."
+            }
+          },
+          "required": [
+            "event",
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness is ready to continue its goal (for example from a stop\nhook); the core decides.",
+          "properties": {
+            "event": {
+              "const": "continuation_request",
+              "type": "string"
+            },
+            "goal_revision": {
+              "description": "Goal revision the harness holds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Request id."
+            }
+          },
+          "required": [
+            "event",
+            "request",
+            "goal_revision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Input someone wrote directly into the native session.",
+          "properties": {
+            "event": {
+              "const": "external_original",
+              "type": "string"
+            },
+            "label": {
+              "description": "Attribution.",
+              "type": "string"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event",
+            "label",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Attachment": {
+      "description": "A file carried with an original.",
+      "properties": {
+        "bytes": {
+          "description": "Size in bytes; charged to the attachment reservation until the\noriginal reaches a terminal phase (F12).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digest": {
+          "description": "Content digest.",
+          "type": "string"
+        },
+        "media_type": {
+          "description": "Media type.",
+          "type": "string"
+        },
+        "name": {
+          "description": "File name as given by the surface.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "media_type",
+        "bytes",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "AttemptId": {
+      "description": "One attempt to hand an original to the harness, by submit or by steer.",
+      "type": "string"
+    },
+    "Audience": {
+      "description": "Who may see an answer, or a part of one.",
+      "oneOf": [
+        {
+          "description": "Everyone on the destination surface.",
+          "properties": {
+            "kind": {
+              "const": "everyone",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One human only.",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/HumanId",
+              "description": "The human."
+            },
+            "kind": {
+              "const": "human",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One conversation only (internal returns).",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The conversation."
+            },
+            "kind": {
+              "const": "conversation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Capabilities": {
+      "description": "Declared capabilities (A.3 Descriptor).",
+      "properties": {
+        "acceptance_receipt": {
+          "description": "The adapter acknowledges acceptance of each original.",
+          "type": "boolean"
+        },
+        "attachments": {
+          "description": "Attachment media types the harness accepts.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "controller_tools": {
+          "description": "The session can make controller calls.",
+          "type": "boolean"
+        },
+        "external_writer": {
+          "description": "Another writer can type into the native session; the adapter reports\nsuch input as an attributed original after the fact.",
+          "type": "boolean"
+        },
+        "identity_readback": {
+          "description": "The harness can read back its standing identity; otherwise the adapter\nattests it.",
+          "type": "boolean"
+        },
+        "interrupt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InterruptSupport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How a turn is stopped. Required: an adapter without it is refused."
+        },
+        "native_goal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeGoal"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Native goal support, if any."
+        },
+        "quota_probe": {
+          "description": "`probe` reports quota state.",
+          "type": "boolean"
+        },
+        "resume": {
+          "description": "The native session can be resumed after a restart.",
+          "type": "boolean"
+        },
+        "steer": {
+          "description": "Originals can be delivered into a running turn.",
+          "type": "boolean"
+        },
+        "work_receipt": {
+          "description": "The adapter reports work evidence (tools ran) before the outcome.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "resume",
+        "steer",
+        "external_writer",
+        "attachments",
+        "acceptance_receipt",
+        "work_receipt",
+        "identity_readback",
+        "quota_probe",
+        "controller_tools"
+      ],
+      "type": "object"
+    },
+    "ConsultScope": {
+      "description": "The consulted side's scope.",
+      "oneOf": [
+        {
+          "const": "arbiter",
+          "description": "An arbiter: one answer, no goal, no forwarding.",
+          "type": "string"
+        },
+        {
+          "const": "conversation",
+          "description": "Another conversation, working normally.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConsultationId": {
+      "description": "A request from one conversation to another.",
+      "type": "string"
+    },
+    "ContinuationDecision": {
+      "description": "The core's answer to a continuation request.",
+      "oneOf": [
+        {
+          "description": "Continue as this turn.",
+          "properties": {
+            "decision": {
+              "const": "continue",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "The continuation turn."
+            }
+          },
+          "required": [
+            "decision",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Do not continue.",
+          "properties": {
+            "decision": {
+              "const": "refuse",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ContinuationRefusal",
+              "description": "Why."
+            }
+          },
+          "required": [
+            "decision",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ContinuationRefusal": {
+      "description": "Why a continuation was refused.",
+      "oneOf": [
+        {
+          "const": "no_goal",
+          "description": "No goal.",
+          "type": "string"
+        },
+        {
+          "const": "stale_revision",
+          "description": "The request carried an older goal revision.",
+          "type": "string"
+        },
+        {
+          "const": "not_active",
+          "description": "The goal is paused or complete.",
+          "type": "string"
+        },
+        {
+          "const": "pending_human_original",
+          "description": "A human original is pending; it goes first.",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "The conversation is stopped or held, or the session is fenced.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A turn is already running.",
+          "type": "string"
+        }
+      ]
+    },
+    "ContractVersion": {
+      "description": "A semantic version of the contract.",
+      "properties": {
+        "major": {
+          "description": "Incompatible changes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minor": {
+          "description": "Compatible additions.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "major",
+        "minor"
+      ],
+      "type": "object"
+    },
+    "ControllerOp": {
+      "description": "A controller operation (A.3 Controller). Valid inside and outside turns.",
+      "oneOf": [
+        {
+          "description": "Set or replace the session's goal.",
+          "properties": {
+            "objective": {
+              "description": "Objective.",
+              "type": "string"
+            },
+            "op": {
+              "const": "goal_set",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "objective"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Clear (complete) the session's goal.",
+          "properties": {
+            "op": {
+              "const": "goal_clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read the goal.",
+          "properties": {
+            "op": {
+              "const": "goal_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Consult another conversation on behalf of the turn's original.",
+          "properties": {
+            "op": {
+              "const": "consult",
+              "type": "string"
+            },
+            "question": {
+              "description": "The question.",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/ConsultScope",
+              "description": "Its scope."
+            },
+            "to": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "The consulted conversation."
+            },
+            "visibility": {
+              "$ref": "#/$defs/Visibility",
+              "description": "Agreed visibility."
+            }
+          },
+          "required": [
+            "op",
+            "to",
+            "question",
+            "scope",
+            "visibility"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ControllerRefusal": {
+      "description": "Why a controller call was refused.",
+      "oneOf": [
+        {
+          "const": "stale_capability",
+          "description": "The capability belongs to an older session revision.",
+          "type": "string"
+        },
+        {
+          "const": "not_declared",
+          "description": "The adapter did not declare `controller_tools`.",
+          "type": "string"
+        },
+        {
+          "const": "out_of_scope",
+          "description": "Outside the caller's scope (for example an arbiter forwarding or\nsetting a goal).",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "The target is not reachable from this conversation.",
+          "type": "string"
+        },
+        {
+          "const": "no_original",
+          "description": "A consultation needs a turn covering an original.",
+          "type": "string"
+        }
+      ]
+    },
+    "ControllerReply": {
+      "description": "Reply to a controller call.",
+      "oneOf": [
+        {
+          "description": "Done; the goal as it stands after the call, if any.",
+          "properties": {
+            "consultation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ConsultationId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A consultation opened by the call."
+            },
+            "goal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GoalView"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The goal after the call."
+            },
+            "reply": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refused, with a typed reason.",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/ControllerRefusal",
+              "description": "Why."
+            },
+            "reply": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reply",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConversationId": {
+      "description": "A conversation (today: a topic). Stable across harness changes (C2).",
+      "type": "string"
+    },
+    "Descriptor": {
+      "description": "Returned by the adapter when it starts, versioned.",
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/Capabilities",
+          "description": "Capabilities."
+        },
+        "contract": {
+          "$ref": "#/$defs/ContractVersion",
+          "description": "Contract version implemented."
+        },
+        "harness": {
+          "description": "Harness name (informative; never used for routing).",
+          "type": "string"
+        },
+        "profile": {
+          "description": "The capability profile name the adapter runs under.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Harness version; a change re-runs `probe` and the conformance profile.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "contract",
+        "harness",
+        "version",
+        "profile",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "GoalStatus": {
+      "description": "Goal status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Being worked on.",
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "Paused; durable across restart and lease expiry.",
+          "type": "string"
+        },
+        {
+          "const": "complete",
+          "description": "Done.",
+          "type": "string"
+        }
+      ]
+    },
+    "GoalView": {
+      "description": "The goal as mirrored into the harness.",
+      "properties": {
+        "objective": {
+          "description": "Objective; empty when cleared.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Revision.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GoalStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Status; `None` when there is no goal."
+        }
+      },
+      "required": [
+        "objective",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "HumanId": {
+      "description": "A human participant as known to the transport that admitted them.",
+      "type": "string"
+    },
+    "IdentityCheck": {
+      "description": "Standing identity as checked at `open`, once per session revision.",
+      "oneOf": [
+        {
+          "description": "Read back from the harness.",
+          "properties": {
+            "identity": {
+              "description": "What the harness reports.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "readback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "identity"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Attested by the adapter where no readback exists.",
+          "properties": {
+            "identity": {
+              "description": "What the adapter attests.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "attestation",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "identity"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InputKind": {
+      "description": "What kind of input an original is. Once it has text, the kind never\nchanges how it is queued or steered (F13).",
+      "oneOf": [
+        {
+          "description": "Plain text.",
+          "properties": {
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A reply quoting an earlier message.",
+          "properties": {
+            "kind": {
+              "const": "quoted_reply",
+              "type": "string"
+            },
+            "quoted": {
+              "description": "The quoted text.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "quoted"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The attributed transcript of a voice clip.",
+          "properties": {
+            "kind": {
+              "const": "voice_transcript",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A file, with its caption as text.",
+          "properties": {
+            "kind": {
+              "const": "file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InterruptCause": {
+      "description": "Why a turn was interrupted.",
+      "oneOf": [
+        {
+          "description": "The adapter stopped the turn on the core's `interrupt` request.",
+          "properties": {
+            "cause": {
+              "const": "requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A hold was placed.",
+          "properties": {
+            "cause": {
+              "const": "hold",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The adapter has no native interrupt and its proven equivalent (ending\nits worker) was used.",
+          "properties": {
+            "cause": {
+              "const": "worker_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The quota ran out after the harness accepted the work or ran a tool.",
+          "properties": {
+            "cause": {
+              "const": "quota_after_work",
+              "type": "string"
+            },
+            "observed_spend": {
+              "description": "Observed spend, in the adapter's unit.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cause",
+            "observed_spend"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InterruptSupport": {
+      "description": "How an adapter stops a turn.",
+      "oneOf": [
+        {
+          "const": "native",
+          "description": "The harness stops the turn natively.",
+          "type": "string"
+        },
+        {
+          "const": "end_worker",
+          "description": "The proven equivalent: the core ends the session's worker and writes\n`interrupted`. Proven by the conformance profile (A.4).",
+          "type": "string"
+        }
+      ]
+    },
+    "NativeGoal": {
+      "description": "Native goal support.",
+      "properties": {
+        "clear": {
+          "description": "The harness can clear a goal.",
+          "type": "boolean"
+        },
+        "pause": {
+          "description": "The harness can pause a goal itself; otherwise the core enforces the\npause by refusing continuations.",
+          "type": "boolean"
+        },
+        "set": {
+          "description": "The harness can set a goal.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "set",
+        "clear",
+        "pause"
+      ],
+      "type": "object"
+    },
+    "OriginalId": {
+      "description": "An immutable input: a human message, a module return, a consultation.",
+      "type": "string"
+    },
+    "ProbeResult": {
+      "description": "Result of `probe`.",
+      "properties": {
+        "healthy": {
+          "description": "Model-free health.",
+          "type": "boolean"
+        },
+        "identity": {
+          "$ref": "#/$defs/IdentityCheck",
+          "description": "Identity check."
+        },
+        "quota": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuotaState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Quota state, where `quota_probe` is declared."
+        },
+        "version": {
+          "description": "Harness version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "healthy",
+        "version",
+        "identity"
+      ],
+      "type": "object"
+    },
+    "QuotaState": {
+      "description": "Quota state reported by `probe`.",
+      "properties": {
+        "available": {
+          "description": "Work can start now.",
+          "type": "boolean"
+        },
+        "reset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When it is expected to reset."
+        }
+      },
+      "required": [
+        "available"
+      ],
+      "type": "object"
+    },
+    "RecoveredTurn": {
+      "description": "What an adapter found about one turn after reopening (late evidence).",
+      "properties": {
+        "attempts": {
+          "description": "Acknowledgements the native record holds, per attempt.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "$ref": "#/$defs/AttemptId"
+              },
+              {
+                "$ref": "#/$defs/SteerAck"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The outcome the native record holds, if any."
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId",
+          "description": "The turn."
+        }
+      },
+      "required": [
+        "turn",
+        "attempts"
+      ],
+      "type": "object"
+    },
+    "RefusalReason": {
+      "description": "Why a harness refused before doing any work.",
+      "oneOf": [
+        {
+          "const": "quota",
+          "description": "A quota limit; never answered by changing provider.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "The harness was busy.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The harness was unavailable.",
+          "type": "string"
+        }
+      ]
+    },
+    "Request": {
+      "description": "Gateway → adapter.",
+      "oneOf": [
+        {
+          "description": "Create or resume the native session in that workspace.",
+          "properties": {
+            "config": {
+              "$ref": "#/$defs/AdapterConfig",
+              "description": "Explicit configuration (F16)."
+            },
+            "conversation": {
+              "$ref": "#/$defs/ConversationId",
+              "description": "Conversation."
+            },
+            "identity": {
+              "description": "Identity the session is served as.",
+              "type": "string"
+            },
+            "native_session": {
+              "description": "Native session to resume.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "op": {
+              "const": "open",
+              "type": "string"
+            },
+            "recovering": {
+              "description": "Turns the core is waiting to recover.",
+              "items": {
+                "$ref": "#/$defs/TurnId"
+              },
+              "type": "array"
+            },
+            "seed": {
+              "description": "Continuity seed for a new native session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "session": {
+              "$ref": "#/$defs/SessionId",
+              "description": "Session."
+            },
+            "workspace": {
+              "description": "Workspace.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "session",
+            "conversation",
+            "workspace",
+            "identity",
+            "config",
+            "recovering"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "First phase of submit: prepare; nothing reaches the model yet.",
+          "properties": {
+            "inputs": {
+              "description": "Originals.",
+              "items": {
+                "$ref": "#/$defs/TurnInput"
+              },
+              "type": "array"
+            },
+            "op": {
+              "const": "prepare",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn",
+            "inputs"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Second phase of submit: exposure is recorded; send to the model.",
+          "properties": {
+            "op": {
+              "const": "commit",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Deliver an original into the running turn.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/TurnInput",
+              "description": "The original."
+            },
+            "op": {
+              "const": "steer",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stop that turn at the next safe boundary.",
+          "properties": {
+            "op": {
+              "const": "interrupt",
+              "type": "string"
+            },
+            "turn": {
+              "$ref": "#/$defs/TurnId",
+              "description": "Turn."
+            }
+          },
+          "required": [
+            "op",
+            "turn"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Mirror the core goal.",
+          "properties": {
+            "goal": {
+              "$ref": "#/$defs/GoalView",
+              "description": "Goal."
+            },
+            "op": {
+              "const": "goal_sync",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "goal"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Move working state.",
+          "properties": {
+            "op": {
+              "const": "relocate",
+              "type": "string"
+            },
+            "workspace": {
+              "description": "New workspace.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "workspace"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Model-free health and identity check.",
+          "properties": {
+            "op": {
+              "const": "probe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to a continuation request.",
+          "properties": {
+            "decision": {
+              "$ref": "#/$defs/ContinuationDecision",
+              "description": "Decision."
+            },
+            "op": {
+              "const": "continuation",
+              "type": "string"
+            },
+            "request": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Request."
+            }
+          },
+          "required": [
+            "op",
+            "request",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer to a controller call.",
+          "properties": {
+            "call": {
+              "$ref": "#/$defs/RequestId",
+              "description": "Call."
+            },
+            "op": {
+              "const": "controller",
+              "type": "string"
+            },
+            "reply": {
+              "$ref": "#/$defs/ControllerReply",
+              "description": "Reply."
+            }
+          },
+          "required": [
+            "op",
+            "call",
+            "reply"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RequestId": {
+      "description": "A controller call or continuation request issued by an adapter.",
+      "type": "string"
+    },
+    "ResultPart": {
+      "description": "One part of a result, optionally restricted to one audience.",
+      "properties": {
+        "audience": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Audience"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "When set, only originals with this audience are shown this part."
+        },
+        "text": {
+          "description": "Text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "One native session of a conversation at one revision.",
+      "type": "string"
+    },
+    "Spend": {
+      "description": "Budget and accounting of a goal.",
+      "properties": {
+        "seconds": {
+          "description": "Seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens": {
+          "description": "Tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tokens",
+        "seconds"
+      ],
+      "type": "object"
+    },
+    "SteerAck": {
+      "description": "How the harness answered a steer.",
+      "oneOf": [
+        {
+          "const": "declined",
+          "description": "Proven not sent; it stays queued.",
+          "type": "string"
+        },
+        {
+          "const": "incorporated",
+          "description": "Delivered into the running turn.",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "Milliseconds since the Unix epoch.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "TurnId": {
+      "description": "One adapter execution.",
+      "type": "string"
+    },
+    "TurnInput": {
+      "description": "One original as handed to the harness.",
+      "properties": {
+        "attachments": {
+          "description": "Files.",
+          "items": {
+            "$ref": "#/$defs/Attachment"
+          },
+          "type": "array"
+        },
+        "attempt": {
+          "$ref": "#/$defs/AttemptId",
+          "description": "The attempt carrying it."
+        },
+        "author": {
+          "description": "Author label for the prompt.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/InputKind",
+          "description": "Input kind."
+        },
+        "original": {
+          "$ref": "#/$defs/OriginalId",
+          "description": "The original."
+        },
+        "text": {
+          "description": "Text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "original",
+        "attempt",
+        "author",
+        "kind",
+        "text",
+        "attachments"
+      ],
+      "type": "object"
+    },
+    "TurnResult": {
+      "description": "The harness-side result of a turn, written once (A.3 Result).",
+      "oneOf": [
+        {
+          "description": "The harness finished.",
+          "properties": {
+            "parts": {
+              "description": "The answer, in parts.",
+              "items": {
+                "$ref": "#/$defs/ResultPart"
+              },
+              "type": "array"
+            },
+            "result": {
+              "const": "completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "parts"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The harness refused before any work.",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/RefusalReason",
+              "description": "Why."
+            },
+            "reset": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When the refusal is expected to lift."
+            },
+            "result": {
+              "const": "refused_before_work",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn was stopped.",
+          "properties": {
+            "cause": {
+              "$ref": "#/$defs/InterruptCause",
+              "description": "Why."
+            },
+            "result": {
+              "const": "interrupted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result",
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Exposed with no outcome.",
+          "properties": {
+            "result": {
+              "const": "uncertain",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Visibility": {
+      "description": "Agreed visibility of a consultation.",
+      "oneOf": [
+        {
+          "const": "private",
+          "description": "Only the two conversations see it.",
+          "type": "string"
+        },
+        {
+          "const": "shared",
+          "description": "The human of the owner may see the consulted text.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "event": {
+      "$ref": "#/$defs/AdapterEvent"
+    },
+    "request": {
+      "$ref": "#/$defs/Request"
+    },
+    "version": {
+      "$ref": "#/$defs/ContractVersion"
+    }
+  },
+  "required": [
+    "version",
+    "request",
+    "event"
+  ],
+  "title": "AdapterContract",
+  "type": "object"
+}

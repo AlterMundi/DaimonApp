@@ -1,0 +1,363 @@
+//! A simulated adapter driving the core in process, deterministically.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use daimon_core::contract::{
+    AdapterEvent, CONTRACT_VERSION, Capabilities, Descriptor, IdentityCheck, InterruptSupport,
+    NativeGoal, Request, TurnInput,
+};
+use daimon_core::engine::{Incoming, NewConversation};
+use daimon_core::ids::{
+    ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
+};
+use daimon_core::model::{
+    Audience, Author, Embodiment, InputKind, ResultPart, ReturnAddress, Surface, TurnResult,
+};
+use daimon_core::observe::{Observation, OriginalView};
+use daimon_core::{Core, CoreConfig, Effect, Store};
+
+pub struct Sim {
+    pub core: Core,
+    pub now: u64,
+    pub sent: Vec<(SessionId, Request)>,
+    pub ended: Vec<SessionId>,
+    pub started: Vec<(SessionId, HarnessName)>,
+    pub caps: BTreeMap<SessionId, Capabilities>,
+    pub default_caps: Capabilities,
+    pub version: String,
+    seq: u32,
+}
+
+pub fn caps() -> Capabilities {
+    Capabilities {
+        resume: true,
+        steer: true,
+        interrupt: Some(InterruptSupport::Native),
+        acceptance_receipt: true,
+        controller_tools: true,
+        native_goal: Some(NativeGoal {
+            set: true,
+            clear: true,
+            pause: false,
+        }),
+        ..Capabilities::default()
+    }
+}
+
+pub fn config() -> CoreConfig {
+    CoreConfig {
+        turn_deadline_ms: 10_000,
+        interrupt_grace_ms: 1_000,
+        retry_backoff_ms: 500,
+        consultation_deadline_ms: 60_000,
+        ..CoreConfig::default()
+    }
+}
+
+pub fn human() -> Author {
+    Author::Human {
+        id: HumanId::new("100"),
+    }
+}
+
+pub fn c(id: &str) -> ConversationId {
+    ConversationId::new(id)
+}
+
+impl Sim {
+    pub fn new() -> Self {
+        Self::with(config(), Store::memory().unwrap(), caps())
+    }
+
+    pub fn with(config: CoreConfig, store: Store, caps: Capabilities) -> Self {
+        let core = Core::open(store, config, Timestamp(1_000)).unwrap();
+        let mut sim = Self {
+            core,
+            now: 1_000,
+            sent: Vec::new(),
+            ended: Vec::new(),
+            started: Vec::new(),
+            caps: BTreeMap::new(),
+            default_caps: caps,
+            version: "v1".into(),
+            seq: 0,
+        };
+        sim.drain();
+        sim
+    }
+
+    pub fn reopen(path: &Path, config: CoreConfig, caps: Capabilities, now: u64) -> Self {
+        let core = Core::open(Store::open(path).unwrap(), config, Timestamp(now)).unwrap();
+        let mut sim = Self {
+            core,
+            now,
+            sent: Vec::new(),
+            ended: Vec::new(),
+            started: Vec::new(),
+            caps: BTreeMap::new(),
+            default_caps: caps,
+            version: "v1".into(),
+            seq: 1_000,
+        };
+        sim.drain();
+        sim
+    }
+
+    pub fn t(&mut self) -> Timestamp {
+        self.now += 10;
+        Timestamp(self.now)
+    }
+
+    pub fn advance(&mut self, ms: u64) {
+        self.now += ms;
+        self.core.tick(Timestamp(self.now)).unwrap();
+        self.drain();
+    }
+
+    pub fn drain(&mut self) {
+        for e in self.core.take_effects() {
+            match e {
+                Effect::Start { session, harness } => self.started.push((session, harness)),
+                Effect::Send { session, request } => self.sent.push((session, request)),
+                Effect::End { session, .. } => self.ended.push(session),
+            }
+        }
+    }
+
+    /// Creates a conversation served by `harness`, with its worker up and open.
+    pub fn conversation(&mut self, id: &str, harness: &str) -> SessionId {
+        self.conversation_as(id, harness, false)
+    }
+
+    pub fn conversation_as(&mut self, id: &str, harness: &str, arbiter: bool) -> SessionId {
+        let t = self.t();
+        self.core
+            .create_conversation(
+                t,
+                NewConversation {
+                    id: c(id),
+                    owner: "test".into(),
+                    participants: vec![HumanId::new("100")],
+                    workspace: format!("/w/{id}"),
+                    embodiment: Embodiment {
+                        being: "b".into(),
+                        embodiment: "e".into(),
+                    },
+                    arbiter,
+                },
+            )
+            .unwrap();
+        let t = self.t();
+        let sid = self
+            .core
+            .select_harness(t, &c(id), HarnessName::new(harness), human(), None)
+            .unwrap();
+        self.drain();
+        self.boot(&sid);
+        sid
+    }
+
+    /// The worker of a session announces itself and opens.
+    pub fn boot(&mut self, sid: &SessionId) {
+        let caps = self
+            .caps
+            .get(sid)
+            .cloned()
+            .unwrap_or_else(|| self.default_caps.clone());
+        self.event(
+            sid,
+            AdapterEvent::Descriptor {
+                descriptor: Descriptor {
+                    contract: CONTRACT_VERSION,
+                    harness: "sim".into(),
+                    version: self.version.clone(),
+                    profile: "sim".into(),
+                    capabilities: caps,
+                },
+            },
+        );
+        if self.take_open(sid) {
+            self.event(
+                sid,
+                AdapterEvent::Opened {
+                    native_session: format!("native-{sid}"),
+                    identity: IdentityCheck::Attestation {
+                        identity: "b@e".into(),
+                    },
+                    recovered: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub fn take_open(&mut self, sid: &SessionId) -> bool {
+        let pos = self
+            .sent
+            .iter()
+            .position(|(s, r)| s == sid && matches!(r, Request::Open { .. }));
+        pos.map(|p| self.sent.remove(p)).is_some()
+    }
+
+    pub fn event(&mut self, sid: &SessionId, event: AdapterEvent) {
+        let t = self.t();
+        self.core.on_adapter(t, sid, event).unwrap();
+        self.drain();
+    }
+
+    pub fn exit(&mut self, sid: &SessionId) {
+        let t = self.t();
+        self.core.on_adapter_exit(t, sid).unwrap();
+        self.drain();
+    }
+
+    pub fn say(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.say_as(
+            conv,
+            text,
+            Surface::Telegram,
+            InputKind::Text,
+            human(),
+            Audience::Everyone,
+        )
+    }
+
+    pub fn say_as(
+        &mut self,
+        conv: &str,
+        text: &str,
+        surface: Surface,
+        kind: InputKind,
+        author: Author,
+        audience: Audience,
+    ) -> OriginalId {
+        self.seq += 1;
+        let t = self.t();
+        let r = self
+            .core
+            .receive(
+                t,
+                Incoming {
+                    conversation: c(conv),
+                    author,
+                    surface,
+                    kind,
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    return_address: ReturnAddress {
+                        surface,
+                        conversation: format!("{conv}@{surface:?}"),
+                        message: Some(format!("m{}", self.seq)),
+                    },
+                    audience,
+                    dedup: Some(format!("u{}", self.seq)),
+                },
+            )
+            .unwrap();
+        self.drain();
+        r.original
+    }
+
+    pub fn module(&mut self, conv: &str, text: &str) -> OriginalId {
+        self.say_as(
+            conv,
+            text,
+            Surface::Internal,
+            InputKind::Text,
+            Author::Module {
+                name: "heartbeat".into(),
+            },
+            Audience::Everyone,
+        )
+    }
+
+    /// The last prepare sent to a session that is not yet answered.
+    pub fn take_prepare(&mut self, sid: &SessionId) -> Option<(TurnId, Vec<TurnInput>)> {
+        let pos = self
+            .sent
+            .iter()
+            .position(|(s, r)| s == sid && matches!(r, Request::Prepare { .. }))?;
+        match self.sent.remove(pos).1 {
+            Request::Prepare { turn, inputs } => Some((turn, inputs)),
+            _ => None,
+        }
+    }
+
+    pub fn take_request(
+        &mut self,
+        sid: &SessionId,
+        pred: impl Fn(&Request) -> bool,
+    ) -> Option<Request> {
+        let pos = self.sent.iter().position(|(s, r)| s == sid && pred(r))?;
+        Some(self.sent.remove(pos).1)
+    }
+
+    /// Prepares and commits the pending turn of a session; returns it.
+    pub fn start(&mut self, sid: &SessionId) -> (TurnId, Vec<TurnInput>) {
+        let (turn, inputs) = self.take_prepare(sid).expect("a prepare was sent");
+        self.event(sid, AdapterEvent::Prepared { turn: turn.clone() });
+        assert!(
+            self.take_request(sid, |r| matches!(r, Request::Commit { .. }))
+                .is_some(),
+            "commit after prepared"
+        );
+        for i in &inputs {
+            self.event(
+                sid,
+                AdapterEvent::Accepted {
+                    turn: turn.clone(),
+                    attempt: i.attempt.clone(),
+                },
+            );
+        }
+        (turn, inputs)
+    }
+
+    pub fn complete(&mut self, sid: &SessionId, turn: &TurnId, text: &str) {
+        self.outcome(
+            sid,
+            turn,
+            TurnResult::Completed {
+                parts: vec![ResultPart {
+                    text: text.into(),
+                    audience: None,
+                }],
+            },
+        );
+    }
+
+    pub fn outcome(&mut self, sid: &SessionId, turn: &TurnId, result: TurnResult) {
+        self.event(
+            sid,
+            AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result,
+            },
+        );
+    }
+
+    /// Runs the pending turn of a session to completion.
+    pub fn serve(&mut self, sid: &SessionId, text: &str) -> TurnId {
+        let (turn, _) = self.start(sid);
+        self.complete(sid, &turn, text);
+        turn
+    }
+
+    pub fn obs(&self) -> Observation {
+        self.core.observe()
+    }
+
+    pub fn original(&self, id: &OriginalId) -> OriginalView {
+        self.obs()
+            .originals
+            .into_iter()
+            .find(|o| &o.id == id)
+            .unwrap()
+    }
+
+    pub fn outcome_of(&self, id: &OriginalId) -> String {
+        self.original(id).outcome
+    }
+}
