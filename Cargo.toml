@@ -3,7 +3,7 @@
 # every existing build, test and release command keeps building only the
 # old engine; the new crates are built with `-p` (see the core CI job).
 [workspace]
-members = [".", "crates/daimon-core", "adapters/reference", "tests/adapter_conformance"]
+members = [".", "crates/daimon-core", "crates/daimon-test-entry", "adapters/reference", "tests/adapter_conformance"]
 default-members = ["."]
 resolver = "2"
 

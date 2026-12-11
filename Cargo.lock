@@ -279,6 +279,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-test-entry"
+version = "0.1.0"
+dependencies = [
+ "daimon-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

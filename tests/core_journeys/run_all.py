@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Runs every M2 journey against the test entry (core-spec §2.1, M2 gate).
+
+usage: run_all.py <daimon-test-entry> <daimon-reference-adapter>
+Each journey is a separate process; all run, every failure is reported.
+"""
+import concurrent.futures
+import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).parent
+JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j16_first_delivery.py']
+
+
+def one(name):
+    r = subprocess.run([sys.executable, '-B', str(HERE / name), *sys.argv[1:3]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=HERE)
+    return name, r
+
+
+failed = False
+with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    for name, r in pool.map(one, JOURNEYS):
+        print(f'== {name}: exit {r.returncode}')
+        print(r.stdout, end='')
+        failed |= r.returncode != 0
+sys.exit(1 if failed else 0)

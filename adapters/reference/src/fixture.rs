@@ -17,6 +17,7 @@
 //! | `crash_after_accept_once` | the worker dies after accepting, the first time |
 //! | `lost_outcome_once` | accept, draft, then never send an outcome (and ignore interrupts), the first time |
 //! | `consult=CONV` / `arbiter=CONV` | consult another conversation, then say so |
+//! | `consulted_slow=MS` | the consulted side answers after MS |
 //! | `goal=OBJECTIVE` | set the session goal through the controller |
 //! | `goal_clear` | clear it |
 //! | `hook_delay=MS` | the stop hook asks to continue only after MS |
@@ -67,6 +68,7 @@ struct Directives {
     crash_after_accept_once: bool,
     lost_outcome_once: bool,
     consult: Option<(String, ConsultScope)>,
+    consulted_slow: Option<u64>,
     goal: Option<String>,
     goal_clear: bool,
     hook_delay_ms: Option<u64>,
@@ -98,6 +100,7 @@ fn parse(text: &str) -> Directives {
                 "lost_outcome_once" => d.lost_outcome_once = true,
                 "consult" => d.consult = Some((value, ConsultScope::Conversation)),
                 "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
+                "consulted_slow" => d.consulted_slow = value.parse().ok(),
                 "goal" => d.goal = Some(value),
                 "goal_clear" => d.goal_clear = true,
                 "hook_delay" => d.hook_delay_ms = value.parse().ok(),
@@ -603,12 +606,15 @@ impl Fixture {
             let call = RequestId::new(self.next("call"));
             self.calls.insert(call.clone(), turn.clone());
             c.waiting += 1;
-            let question = c
+            let mut question = c
                 .inputs
                 .iter()
                 .map(|i| strip(&i.text))
                 .collect::<Vec<_>>()
                 .join(" / ");
+            if let Some(ms) = c.directives.consulted_slow {
+                let _ = write!(question, " [fixture:slow={ms}]");
+            }
             Self::emit(&AdapterEvent::ControllerCall {
                 call,
                 turn: Some(turn.clone()),

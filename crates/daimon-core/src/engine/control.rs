@@ -92,13 +92,13 @@ impl Core {
     ) -> Result<SessionId, CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
-            if core.live_turn_of(conversation).is_some() {
-                return Err(CoreError::Busy(conversation.clone()));
-            }
             if let (Some(current), Some(sid)) = (&conv.harness, &conv.session) {
                 if current == &harness {
                     return Ok(sid.clone());
                 }
+            }
+            if core.live_turn_of(conversation).is_some() {
+                return Err(CoreError::Busy(conversation.clone()));
             }
             let previous = conv.session.clone().and_then(|s| core.state.sessions.get(&s).cloned());
             if let Some(mut old) = previous.clone() {
