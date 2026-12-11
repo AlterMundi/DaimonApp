@@ -616,6 +616,8 @@ jobs:
           python3 -B tests/matrix_conversation_http_io.py "$RUNNER_TEMP/flagged-telecodex"
           python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --inbox
           python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --mailbox
+        env:
+          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
       - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
       - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex
       - run: python3 -B tests/worker_release_selection_io.py
