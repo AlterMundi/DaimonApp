@@ -299,6 +299,12 @@ standard in CI (§7), from M2.
   supplied, at the origin (`--native-goals`) and at the destination
   (`--destination-goals`). Reading it from a live harness is the owner's
   operation, not R1's; without both reads the native goal is not verified.
+  For Codex the read is the app-server's `thread/goal/get` (read-only),
+  through `codex app-server proxy` (WebSocket frames over the daemon
+  socket), taken once before export and once after restore. Claude has no
+  read-only native goal read: Gateway's `session_goal status` asks Claude in
+  a turn. A Claude-served conversation's native goal therefore stays
+  unverified, and its move is recorded with `--store-only` and that reason.
 - The voice folder is searched by digest for a clip kept under another
   name. A folder or file that could not be read makes that clip
   inconclusive, never absent.
