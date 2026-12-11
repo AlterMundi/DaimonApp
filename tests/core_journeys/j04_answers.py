@@ -129,7 +129,36 @@ def private_consultation_and_missing_audience():
         e.close()
 
 
+def pending_consultation_does_not_block():
+    """Review M2-5: with a consultation still pending, another human original
+    progresses, a correction is incorporated into the work running then,
+    and the late return answers the consulted original once, at its place."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        u1, m1 = e.bot.send(*TOPIC, 'Ask the arbiter [fixture:arbiter=arbiter,consulted_slow=2000]')
+        e.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
+        e.wait('consulting turn closed', lambda o: not any(t['state'] == 'running' and t['conversation'] == 'topic' for t in o['turns']))
+        u2, _ = e.bot.send(*TOPIC, 'Another subject [fixture:slow=700]')
+        e.wait('other subject running', lambda o: any(t['state'] == 'running' and (e.telegram_original(o, u2) or {}).get('id') in t['originals'] for t in o['turns']))
+        u3, _ = e.bot.send(*TOPIC, 'Correction for the running work')
+        obs = e.wait('both settled while pending', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u2, u3)))
+        assert any(c['state']['state'] == 'open' for c in obs['consultations']), 'the arbiter returned first; the case proved nothing'
+        o3 = e.telegram_original(obs, u3)
+        assert o3['attempts'][0]['via'] == 'steer' and o3['attempts'][0]['state'] == 'incorporated', o3['attempts']
+        assert e.telegram_original(obs, u1)['outcome'] == 'in_flight'
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'settled', timeout=20)
+        o1 = e.telegram_original(obs, u1)
+        assert o1['answers'] == 1
+        final = answers(obs, o1['id'])
+        assert final and all(d['destination']['message'] == str(m1) for d in final), 'not at the promised place'
+        assert all(e.telegram_original(obs, u)['answers'] == 1 for u in (u2, u3))
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
 run([
+    ('J4 a pending consultation does not block other originals', pending_consultation_does_not_block),
     ('J4 private consultation with mixed audiences; a recipient with no part', private_consultation_and_missing_audience),
     ('J4 consultation return after the initial turn closed', consultation_return_after_turn_closed),
     ('J4 each surface and audience', each_surface_and_audience),

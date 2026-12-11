@@ -8,6 +8,7 @@ marked superseded.
 | [0001](0001-core-beside-the-old-engine.md) | The core is its own crate beside the old engine | accepted |
 | [0002](0002-adapter-contract-v1.md) | Adapter contract v1: typed JSON lines over standard I/O | accepted |
 | [0003](0003-store-documents-and-outbox.md) | Store: SQLite documents and a transactional outbox | accepted |
-| [0004](0004-answers-from-originals.md) | Answers are addressed from the originals; consultations carry references | accepted |
+| [0004](0004-answers-from-originals.md) | Answers are addressed from the originals; consultations carry references | accepted; waiting rule superseded by 0007 |
 | [0005](0005-reference-adapter.md) | The reference adapter is a Rust process with a fixture backend | accepted |
 | [0006](0006-plan-decisions.md) | Decisions the core plan already makes | accepted |
+| [0007](0007-only-the-consulted-obligation-waits.md) | Only the consulted obligation waits for a consultation | accepted |

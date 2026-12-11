@@ -977,13 +977,23 @@ fn answer_each_surface(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 
 fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
-    let ask = x.say("c1", "Is this fair? [fixture:arbiter=arbiter]")?;
+    let ask = x.say(
+        "c1",
+        "Is this fair? [fixture:arbiter=arbiter,consulted_slow=800]",
+    )?;
     x.wait("consultation opened", Duration::from_secs(5), |o| {
         !o.consultations.is_empty()
     })?;
+    // Only the consulted obligation waits: a correction and another
+    // question progress while the arbiter works.
     let correction = x.say("c1", "Correction while waiting")?;
-    x.wait_outcome(&ask, "settled")?;
     x.wait_outcome(&correction, "settled")?;
+    let o = x.obs();
+    ensure!(
+        matches!(o.consultations[0].state, ConsultationState::Open),
+        "the arbiter returned before the correction was served; the case proved nothing"
+    );
+    x.wait_outcome(&ask, "settled")?;
     x.idle(300)?;
     let o = x.obs();
     let cons = &o.consultations[0];
@@ -996,21 +1006,27 @@ fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         cons.original.as_ref() == Some(&ask),
         "the consultation does not refer to the human original"
     );
-    ensure!(
-        x.original(&ask).answers == 1,
-        "human original answered {} times",
-        x.original(&ask).answers
-    );
-    let finals = answers(&o, "c1", DeliveryKind::Answer);
+    for id in [&ask, &correction] {
+        ensure!(
+            x.original(id).answers == 1,
+            "{id} answered {} times",
+            x.original(id).answers
+        );
+    }
+    let finals: Vec<_> = o
+        .deliveries
+        .iter()
+        .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&ask))
+        .collect();
     ensure!(
         finals.len() == 1,
-        "{} answers delivered: {finals:?}",
+        "{} answers to the consulted original",
         finals.len()
     );
     ensure!(
-        finals[0].contains("Correction while waiting"),
-        "the answer ignored the correction: {}",
-        finals[0]
+        finals[0].text.contains("conversation:arbiter"),
+        "the answer does not carry the arbiter's return: {}",
+        finals[0].text
     );
     let arbiter_answers = o
         .turns

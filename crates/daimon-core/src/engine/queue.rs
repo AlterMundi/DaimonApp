@@ -9,10 +9,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState,
-    ConsultationState, Delivery, DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason,
-    InputKind, Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session,
-    SessionState, Surface, Turn, TurnKind, TurnState,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
+    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
+    Turn, TurnKind, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -326,16 +326,6 @@ impl Core {
         })
     }
 
-    /// True while a consultation made by this conversation is open: its
-    /// first-class originals (the human's and the returns) wait, so the
-    /// answer that follows covers the correction too (J16).
-    pub(crate) fn awaiting_consultation(&self, conv: &ConversationId) -> bool {
-        self.state
-            .consultations
-            .values()
-            .any(|c| &c.from == conv && c.state == ConsultationState::Open)
-    }
-
     fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let queued: Vec<&Original> = self
             .state
@@ -343,13 +333,14 @@ impl Core {
             .values()
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
-        let awaiting = self.awaiting_consultation(conv);
+        // A consultation makes only the obligation it was made for wait
+        // (AwaitingConsultation); every other human original progresses.
         let first: Vec<OriginalId> = queued
             .iter()
             .filter(|o| first_class(o))
             .map(|o| o.id.clone())
             .collect();
-        if !first.is_empty() && !awaiting {
+        if !first.is_empty() {
             return first;
         }
         queued
@@ -428,7 +419,7 @@ impl Core {
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
-        if !self.link(sid).caps().steer || self.awaiting_consultation(conv) {
+        if !self.link(sid).caps().steer {
             return;
         }
         if self

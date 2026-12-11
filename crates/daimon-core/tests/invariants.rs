@@ -356,9 +356,11 @@ fn delivery_is_separate_from_result() {
     assert_eq!(s.outcome_of(&next), "settled");
 }
 
-/// B3: a consultation carries a reference to the human original; one owner
-/// answers it once, at the original's place; an arbiter answers once and
-/// cannot forward; a correction while waiting is covered by that answer.
+/// B3 and review M2-5: a consultation carries a reference to the human
+/// original and only that obligation waits for it. While the arbiter works,
+/// a correction is incorporated into the running work, another human
+/// original progresses, and the late return answers the consulted original
+/// once, at its place. An arbiter answers once and cannot forward.
 #[test]
 fn consultation_has_one_owner() {
     let mut s = Sim::new();
@@ -388,14 +390,36 @@ fn consultation_has_one_owner() {
             ..
         })
     ));
-    s.complete(&owner, &turn, "asking the arbiter");
+    // A correction while the turn still runs is steered into it.
     let correction = s.say("c1", "correction");
-    assert!(
-        s.take_prepare(&owner).is_none(),
-        "the correction ran before the consultation returned"
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(&owner, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("the correction was not offered to the running work");
+    };
+    s.event(
+        &owner,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+        },
     );
+    s.complete(&owner, &turn, "asking the arbiter");
+    assert_eq!(
+        s.outcome_of(&correction),
+        "settled",
+        "the correction waited for the arbiter"
+    );
+    assert_eq!(
+        s.outcome_of(&h),
+        "in_flight",
+        "the consulted original was answered before the return"
+    );
+    // Another human original progresses while the consultation is open.
+    let other = s.say("c1", "something else");
+    s.serve(&owner, "about something else");
+    assert_eq!(s.outcome_of(&other), "settled");
     let (at, _) = s.start(&arbiter);
-    // The arbiter cannot forward.
     s.event(
         &arbiter,
         AdapterEvent::ControllerCall {
@@ -418,27 +442,32 @@ fn consultation_has_one_owner() {
     ));
     s.complete(&arbiter, &at, "it is fair");
     let (ft, inputs) = s.start(&owner);
-    assert_eq!(inputs.len(), 2, "return and correction in one turn");
+    assert_eq!(inputs.len(), 1, "only the return");
     s.complete(&owner, &ft, "final answer");
     let o = s.obs();
-    let answers: Vec<_> = o
+    let finals: Vec<_> = o
         .deliveries
         .iter()
-        .filter(|d| d.kind == DeliveryKind::Answer && d.destination.conversation.starts_with("c1"))
+        .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&h))
         .collect();
-    assert_eq!(answers.len(), 1);
-    assert!(answers[0].covers.contains(&h) && answers[0].covers.contains(&correction));
-    let h_msg = o.originals.iter().find(|x| x.id == h).unwrap();
-    assert_eq!(h_msg.answers, 1);
+    assert_eq!(finals.len(), 1);
+    assert_eq!(finals[0].text, "final answer");
     assert_eq!(
-        answers[0].destination.message.as_deref(),
+        finals[0].destination.message.as_deref(),
         Some("m1"),
         "not at the promised place"
     );
+    for id in [&h, &correction, &other] {
+        assert_eq!(
+            o.originals.iter().find(|x| &x.id == id).unwrap().answers,
+            1,
+            "{id}"
+        );
+    }
     assert!(
         o.deliveries
             .iter()
-            .any(|d| d.kind == DeliveryKind::Progress),
+            .any(|d| d.kind == DeliveryKind::Progress && d.covers.contains(&h)),
         "interim text not marked progress"
     );
 }
