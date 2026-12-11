@@ -822,6 +822,7 @@ class PoolBreakerTest(unittest.TestCase):
     def test_an_automatic_session_keeps_its_seat_but_is_never_moved_until_a_human_or_the_owner(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
+            slots.pool["breaker"] = {"loopAware": False}  # the counters decide (owner opt-out)
             now = int(time.time())
             observe = lambda kind, fp=None: pooler.breaker_observe(
                 slots.pool, key=self.KEY, kind=kind, fingerprint=fp, now=now)
@@ -921,7 +922,7 @@ class PoolBreakerTest(unittest.TestCase):
     def test_broker_refuses_the_move_of_an_automatic_session_but_never_its_turns_on_its_seat(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
-            slots.pool["breaker"] = {"tokens": 3_000}
+            slots.pool["breaker"] = {"tokens": 3_000, "loopAware": False}
             native = str(uuid4())
             # The human's turn starts before its transcript rows (written a minute ago).
             first = slots.select(native, humanOriginal=True, now=int(time.time()) - 100)
@@ -1003,7 +1004,7 @@ class PoolBreakerTest(unittest.TestCase):
     def test_pool_file_breaker_bounds_are_validated(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory)
-            for bad in ({"turns": 0}, {"unknown": 1}, {"tokens": "many"}, []):
+            for bad in ({"turns": 0}, {"unknown": 1}, {"tokens": "many"}, [], {"loopAware": 1}, {"turns": True}):
                 slots.pool["breaker"] = bad
                 with self.assertRaises(ValueError):
                     pooler.load_pool(str(self.pool_file(slots)))
@@ -1013,6 +1014,85 @@ class PoolBreakerTest(unittest.TestCase):
                 pooler.load_pool(str(self.pool_file(slots)))
             del slots.pool["breakerAlerts"]
             self.assertEqual(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["turns"], 4)
+            self.assertIs(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["loopAware"], True)
+            slots.pool["breaker"] = {"loopAware": False}
+            self.assertIs(pooler.breaker_settings(pooler.load_pool(str(self.pool_file(slots))))["loopAware"], False)
+
+    def test_a_valid_loop_rotates_and_only_a_stuck_one_keeps_its_seat(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            now = int(time.time())
+            observe = lambda kind, fp=None: pooler.breaker_observe(
+                slots.pool, key=self.KEY, kind=kind, fingerprint=fp, now=now)
+            lease = lambda **extra: pooler.lease(slots.pool, key=self.KEY, now=now, guard=True, **extra)
+            observe("human", "h1")
+            first = lease()
+            # A long automatic loop (goal continuations, tool calls) nobody judged stuck.
+            for index in range(12):
+                observe("continuation", f"c{index}")
+                observe("tool")
+            self.assertEqual(observe("tool"), {"held": False})
+            second = lease(exclude=[first["slot"]])
+            self.assertTrue(second["moved"])
+            # The loop guard's progress verdict: still a valid loop, it still moves.
+            self.assertEqual(pooler.loop_verdict(slots.pool, key=self.KEY, verdict="valid",
+                                                 decision="decider_progress", now=now), "valid")
+            third = lease(exclude=[second["slot"]])
+            self.assertTrue(third["moved"])
+            # Judged stuck (the same failure repeating): it keeps its seat and is never moved.
+            pooler.loop_verdict(slots.pool, key=self.KEY, verdict="stuck", decision="tool_loop_feedback", now=now)
+            self.assertEqual(observe("tool"), {"held": False, "runaway": "loop_stuck"})
+            self.assertEqual(lease()["slot"], third["slot"])
+            refused = lease(exclude=[third["slot"]])
+            self.assertEqual((refused["reason"], refused["refused"]), (pooler.FAILOVER_REFUSED, "loop_stuck"))
+            report = pooler.report(slots.pool, now=now)
+            self.assertEqual([(s["key"], s["decision"]) for s in report["stuckSessions"]],
+                             [(self.KEY, "tool_loop_feedback")])
+            self.assertEqual(report["openBreakerAlerts"], [{"key": self.KEY, "tier": "failover", "since": now}])
+            # A later progress verdict lets it rotate again.
+            pooler.loop_verdict(slots.pool, key=self.KEY, verdict="valid", decision="decider_progress", now=now)
+            self.assertTrue(lease(exclude=[third["slot"]])["moved"])
+            # Stuck again, then a human message: the judgment ends with the human's turn.
+            pooler.loop_verdict(slots.pool, key=self.KEY, verdict="stuck", decision="goal_repeating", now=now)
+            observe("human", "h2")
+            self.assertEqual(pooler.report(slots.pool, now=now)["stuckSessions"], [])
+            self.assertIn("moved", lease(exclude=[third["slot"]]))
+            records = pooler.breaker_alerts(slots.pool, **self.BINDING)
+            self.assertEqual([(r["tier"], r["state"], r["reason"]) for r in records],
+                             [("failover", "open", "failover_loop_stuck"), ("failover", "resolved", "human")])
+            self.assertIn("stuck or repeating", records[0]["incident"]["summary"])
+            for bad in ({"verdict": "loop"}, {"verdict": "stuck", "decision": "Free text"}):
+                with self.assertRaises(ValueError):
+                    pooler.loop_verdict(slots.pool, key=self.KEY, **bad)
+            with self.assertRaises(ValueError):
+                pooler.loop_verdict(slots.pool, key="not a key", verdict="stuck")
+
+    def test_broker_moves_a_valid_loop_and_refuses_a_stuck_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory)
+            native = str(uuid4())
+            first = slots.select(native, humanOriginal=True, now=int(time.time()) - 100)
+            _, path, _ = slots.transcript(0, native)
+            rows = [user_text("Please fix the test"), answer("m1")]
+            for index in range(5):
+                rows += [user_text("Stop hook feedback:\nkeep going", meta=True), answer(f"m{index + 2}")]
+            private_write(path, transcript_rows(*rows))
+            for _ in range(9):  # more automatic turns than the counters' bound
+                slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            pooler.record_limit(slots.pool, native, int(time.time()) + 600)
+            # Its seat ran out: an automatic loop nobody judged stuck is offered the next seat.
+            moved = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertIn("handoff", moved)
+            self.assertNotEqual(moved["handoff"]["to"]["email"], first["email"])
+            # The loop guard judged it stuck: it waits for its own seat instead.
+            subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("account-pool.py")), "loop-verdict",
+                            str(self.pool_file(slots)), native, "stuck", "goal_loop"], check=True,
+                           capture_output=True)
+            waiting = slots.select(native, resumed=True, scope="a" * 64, humanOriginal=False)
+            self.assertEqual(waiting["failoverRefused"], "loop_stuck")
+            self.assertNotIn("handoff", waiting)
+            # A human original ends the judgment and moves it.
+            self.assertIn("handoff", slots.select(native, resumed=True, scope="a" * 64, humanOriginal=True))
 
 
 class FloatingFloorTest(unittest.TestCase):
@@ -1110,6 +1190,20 @@ class FloatingFloorTest(unittest.TestCase):
             entry = pooler.report(slots.pool, now=now + 30)["recentJournal"][-1]
             self.assertEqual((entry["agents"], entry["originHeadroom"]), (10, 15.0))
 
+    def test_a_valid_loop_floats_below_the_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            slots = FakeSlots(directory, count=2)
+            now = int(time.time())
+            key = "body:goal-loop"
+            pooler.breaker_observe(slots.pool, key=key, kind="human", fingerprint="h", now=now)
+            first = pooler.lease(slots.pool, key=key, now=now, guard=True)
+            for index in range(10):
+                pooler.breaker_observe(slots.pool, key=key, kind="continuation", fingerprint=f"c{index}", now=now)
+            pooler.loop_verdict(slots.pool, key=key, verdict="valid", decision="decider_progress", now=now)
+            self.level(slots, 0 if first["slot"] == "ai001" else 1, 95, now)
+            # A progressing loop floats to the seat above the floor before its own runs out.
+            self.assertEqual(pooler.lease(slots.pool, key=key, now=now, guard=True)["move"], "floor")
+
     def test_an_automatic_session_rides_its_own_seat_below_the_floor(self):
         with tempfile.TemporaryDirectory() as directory:
             slots = FakeSlots(directory, count=2)
@@ -1119,9 +1213,10 @@ class FloatingFloorTest(unittest.TestCase):
             first = pooler.lease(slots.pool, key=key, now=now, guard=True)
             for index in range(3):
                 pooler.breaker_observe(slots.pool, key=key, kind="continuation", fingerprint=f"c{index}", now=now)
+            pooler.loop_verdict(slots.pool, key=key, verdict="stuck", decision="goal_repeating", now=now)
             index = 0 if first["slot"] == "ai001" else 1
             self.level(slots, index, 95, now)
-            # Below the floor, but automatic: the breaker keeps it on its seat, with no refusal.
+            # Below the floor, but stuck: the breaker keeps it on its seat, with no refusal.
             kept = pooler.lease(slots.pool, key=key, now=now, guard=True)
             self.assertEqual((kept["slot"], kept["moved"]), (first["slot"], False))
             # A human message lets it float again.

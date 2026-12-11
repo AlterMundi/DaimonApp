@@ -87,9 +87,9 @@ VERDICTS = ("viable", "unverified", "invalid_login", "limited", "expired")
 # The transcript copy and the pin move are one host transaction (`committed`).
 TRANSFER_STEPS = ("decided", "writer_retired", "committed", "resumed")
 TRANSFER_ENDS = ("refused", "interrupted")
-# Pool breaker (docs/claude-credential-pool.md#pool-breaker). A session whose
-# recent work runs without a human message is never moved to another seat;
-# its current seat keeps serving it. Spend and volume raise alerts and never
+# Pool breaker (docs/claude-credential-pool.md#pool-breaker). A session the
+# loop guard judged stuck or repeating is never moved to another seat (a valid
+# loop is); its current seat keeps serving it. Spend and volume raise alerts and never
 # stop a session; only sustained request velocity holds it. Every bound is
 # per session and owner-configurable in the pool file's "breaker" object.
 BREAKER_DEFAULTS = {
@@ -111,7 +111,16 @@ BREAKER_DEFAULTS = {
     "alertRequests": 60,
     "alertTokens": 5_000_000,
     "alertWindow": 600,
+    # Loop-aware pinning (docs/claude-credential-pool.md#pool-breaker): only a
+    # session the loop guard judged stuck or repeating keeps its seat; a valid
+    # loop changes seats like any session. False restores the counters above
+    # (`continuations`, `turns`) as the rule for keeping a seat.
+    "loopAware": True,
 }
+# Breaker keys that are switches, not bounds.
+BREAKER_FLAGS = {"loopAware"}
+# The loop guard's verdicts on a session (human-waiting-hook.py pool_loop_verdict).
+LOOP_VERDICTS = ("stuck", "valid")
 BREAKER_HELD = "claude_pool_session_held"
 FAILOVER_REFUSED = "claude_pool_failover_refused"
 BREAKER_ALERT_SCHEMA = "claude-pool-breaker-alert/v1"
@@ -161,7 +170,8 @@ def load_pool(path):
         raise ValueError("Invalid Claude account pool")
     breaker = pool.get("breaker", {})
     if (not isinstance(breaker, dict) or not breaker.keys() <= BREAKER_DEFAULTS.keys()
-            or any(type(value) is not int or value < 1 for value in breaker.values())):
+            or any(type(value) is not bool if key in BREAKER_FLAGS else (type(value) is not int or value < 1)
+                   for key, value in breaker.items())):
         raise ValueError("Invalid Claude pool breaker")
     pool["stateDirectory"] = private_directory(pool["stateDirectory"])
     seen_emails, seen_dirs, seen_slots = set(), set(), set()
@@ -272,6 +282,8 @@ def database(pool):
             CREATE TABLE IF NOT EXISTS breaker_alerts(id INTEGER PRIMARY KEY, key TEXT NOT NULL,
                 tier TEXT NOT NULL, hold INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
                 detail TEXT NOT NULL, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS breaker_loops(key TEXT PRIMARY KEY, verdict TEXT NOT NULL, decision TEXT,
+                at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
                 key TEXT, origin TEXT, target TEXT, detail TEXT NOT NULL);
         """)
@@ -815,7 +827,7 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
                            (seen["continuations"], seen["requests"], seen["tokens"], native))
                 # Volume only alerts; it never refuses a turn.
                 spend_alerts_on(db, native, settings, now)
-                automatic = runaway(breaker_row(db, native, now), settings)
+                automatic = runaway(breaker_row(db, native, now), settings, loop_state(db, native))
         limits = dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
         # Owner-selected moves are exact native bindings. The active writer
         # must have retired and its local transcript must already be staged
@@ -882,8 +894,8 @@ def select_account(pool, *, home, workspace, native, resumed, original, scope=No
             if email in limits:
                 result["resetsAt"] = limits[email]
             if pool.get("failover") and allowHandoff and resumed and automatic:
-                # Pool breaker: an automatic session is never moved to another seat. It
-                # waits for its own seat (or a human message, or the owner's release).
+                # Pool breaker: a stuck session is never moved to another seat. It waits
+                # for its own seat (or a human message, a progress verdict, the owner's release).
                 refused = refuse_move(db, native, automatic, now, breaker_settings(pool), limits.get(email))
                 return {**result, "failoverRefused": refused["refused"]}
             if pool.get("failover") and allowHandoff and resumed:
@@ -1066,8 +1078,18 @@ def breaker_row(db, key, now):
                                                (key,)).fetchone()))
 
 
-def runaway(row, settings):
-    """Why a session's recent work is too automatic to change seats; None when it is not."""
+def runaway(row, settings, loop=None):
+    """Why a session must keep its seat; None when it may change seats.
+
+    Loop-aware (the default): only a session the loop guard judged stuck or
+    repeating since its last human message (`loop` == "stuck") keeps its seat.
+    A valid loop (an active goal that progresses, tool results that do not
+    repeat) and automatic work nobody judged stuck change seats like any
+    session; the velocity hold stays the backstop for loops nobody judged.
+    With "loopAware": false the automatic counters decide, as before.
+    """
+    if settings.get("loopAware", True):
+        return "loop_stuck" if loop == "stuck" else None
     if row["streak"] >= settings["continuations"]:
         return "continuations"
     if row["turns"] >= settings["turns"]:
@@ -1179,6 +1201,7 @@ def breaker_sweep(pool, now=None):
         # Idle sessions are forgotten after 30 days; a hold or open alert stays until resolved.
         db.execute("""DELETE FROM breaker WHERE updated<? AND held_at IS NULL
                       AND key NOT IN (SELECT key FROM breaker_open)""", (now - 30 * 86400,))
+        db.execute("DELETE FROM breaker_loops WHERE at<?", (now - 30 * 86400,))
 
 
 def reset_on(db, key, now, by, fingerprint=None):
@@ -1196,6 +1219,8 @@ def reset_on(db, key, now, by, fingerprint=None):
                   fingerprint=coalesce(?, fingerprint), updated=? WHERE key=?""",
                (by, now, now, fingerprint, now, key))
     db.execute("DELETE FROM breaker_requests WHERE key=?", (key,))
+    # A human message or the owner's release ends the loop guard's judgment too.
+    db.execute("DELETE FROM breaker_loops WHERE key=?", (key,))
     return stopped
 
 
@@ -1208,6 +1233,33 @@ def breaker_key(key):
 def turn_digest(text):
     """The hash a body declares for a typed turn and the proxy compares; never the text."""
     return hashlib.sha256(REMINDER.sub("", text if isinstance(text, str) else "").strip().encode()).hexdigest()
+
+
+def loop_state(db, key):
+    """The loop guard's latest verdict on a session since its last reset ('stuck' or 'valid'), or None."""
+    found = db.execute("SELECT verdict FROM breaker_loops WHERE key=?", (key,)).fetchone()
+    return found[0] if found else None
+
+
+def loop_verdict(pool, *, key, verdict, decision=None, now=None):
+    """Record the loop guard's verdict on a session; the latest one counts.
+
+    'stuck' (a paused or stopped loop: repeated replies, the same failure over
+    and over, a decider's loop verdict, the velocity breaker) keeps the session
+    on its seat (`runaway`); 'valid' (the decider saw progress) lets it change
+    seats again. A human message or the owner's release clears it. `decision`
+    is the loop guard's label (no conversation content). Returns the verdict.
+    """
+    breaker_key(key)
+    if verdict not in LOOP_VERDICTS or not (decision is None or (
+            isinstance(decision, str) and re.fullmatch(r"[a-z_]{1,32}", decision))):
+        raise ValueError("Invalid loop verdict")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        db.execute("""INSERT INTO breaker_loops VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                      verdict=excluded.verdict, decision=excluded.decision, at=excluded.at""",
+                   (key, verdict, decision, now))
+    return verdict
 
 
 def declare_origin(pool, *, key, digest, origin, now=None):
@@ -1264,7 +1316,7 @@ def breaker_observe(pool, *, key, kind, fingerprint=None, context=None, now=None
                 row = hold_on(db, key, "velocity", now, settings)
         if row["held_at"] is not None:
             return held_refusal(row)
-        reason = runaway(row, settings)
+        reason = runaway(row, settings, loop_state(db, key))
         return {"held": False, **({"runaway": reason} if reason else {})}
 
 
@@ -1366,10 +1418,10 @@ ALERT_TEXT = {
     "hold": ("Claude pool breaker held session {key} on sustained request velocity ({counts}).",
              "Inspect the session's loop. A human message in it, or the owner's account-pool.py release, "
              "resumes it."),
-    "failover": ("Claude pool breaker refused to move automatic session {key} to another seat ({counts}); "
-                 "it keeps its seat until that seat runs out.",
-                 "Judge whether this automatic work should continue; a human message in the session or the "
-                 "owner's account-pool.py release allows the move."),
+    "failover": ("Claude pool breaker refused to move session {key} to another seat ({counts}): its loop was "
+                 "judged stuck or repeating; it keeps its seat until that seat runs out.",
+                 "Judge whether this loop should continue; a human message in the session, a progress verdict "
+                 "of the loop guard or the owner's account-pool.py release allows the move."),
     "volume": ("High Claude volume without a human message in session {key} ({counts}).",
                "Judge whether this session's work is useful; volume never stops it."),
     "spend": ("High Claude spend rate without a human message in session {key} ({counts}).",
@@ -1432,7 +1484,7 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     the proxy reads that slot's credential in place and never returns it.
 
     With `guard` (the pool breaker), a held session is refused, and a session
-    whose recent work is automatic (see `runaway`) is held instead of being
+    the loop guard judged stuck (see `runaway`) is refused instead of being
     moved to another slot.
 
     Floating floor: a usable pinned slot whose projected headroom (the next
@@ -1440,8 +1492,8 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
     below FLOAT_FLOOR gives the session to a slot above the floor; with none
     above it, to one with RESERVE_STEP more points. The move happens at this
     request: nothing restarts and nothing is copied, and the request in
-    flight, the turn and its subagents continue on the new seat. An automatic
-    session (the breaker) keeps its seat. Every move is journaled.
+    flight, the turn and its subagents continue on the new seat. A stuck
+    session (the breaker) keeps its seat; a valid loop floats like any session. Every move is journaled.
     """
     if not isinstance(key, str) or not LEASE_KEY.fullmatch(key):
         raise ValueError("Invalid lease key")
@@ -1468,10 +1520,10 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
             row = breaker_row(db, key, now)
             if row["held_at"] is not None:
                 return held_refusal(row)
-            automatic = runaway(row, breaker_settings(pool))
+            automatic = runaway(row, breaker_settings(pool), loop_state(db, key))
             reason = automatic if moved else None
             if reason:
-                # Never move an automatic session: that is how it would burn the next seat.
+                # Never move a stuck session: that is how it would burn the next seat.
                 # The pin stays; the request waits for its own seat's reset.
                 return refuse_move(db, key, reason, now, breaker_settings(pool),
                                    dict(db.execute("SELECT email,resets FROM limits WHERE resets>?", (now,)))
@@ -1941,6 +1993,9 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
                      for row in db.execute("""SELECT origin,target,decision,step,detail,started,updated
                                               FROM transfers ORDER BY id DESC LIMIT 20""")]
         held = held_sessions(db)
+        # Sessions the loop guard judged stuck: they keep their seats (the pool breaker).
+        stuck = [{"key": key, "decision": decision, "since": at} for key, decision, at in db.execute(
+            "SELECT key, decision, at FROM breaker_loops WHERE verdict='stuck' ORDER BY at")]
         alerting = [{"key": key, "tier": tier, "since": at} for key, tier, at in db.execute(
             "SELECT key, tier, opened FROM breaker_open ORDER BY opened")]
         entries = journal_entries(db, limit=20)
@@ -1955,7 +2010,7 @@ def report(pool, *, now=None, verify=False, home=None, authenticate=auth_status,
               "floor": floor, "recentJournal": entries,
               "recentTransitions": transitions, "recentTransfers": transfers,
               "decisionSchema": DECISION_SCHEMA, "breaker": breaker_settings(pool),
-              "heldSessions": held, "openBreakerAlerts": alerting}
+              "heldSessions": held, "openBreakerAlerts": alerting, "stuckSessions": stuck}
     if profile is not None:
         result["profileConsistent"] = all(s.get("profile") != "drift" for s in slots)
     return result
@@ -2314,7 +2369,7 @@ def session_plugins(pool_path, directory):
 def main(argv):
     if len(argv) >= 3 and argv[1] in {"report", "prepare-slot", "enroll", "sync-profile", "limit-waste",
                                        "refresh-idle", "release", "breaker-alerts", "breaker-drain", "journal",
-                                       "adopt-proxy"}:
+                                       "adopt-proxy", "loop-verdict"}:
         operation, path = argv[1], argv[2]
         if operation == "journal":
             # Floor moves, reserve changes and limit moves, oldest first.
@@ -2333,6 +2388,11 @@ def main(argv):
             parsed = parser.parse_args(argv[3:])
             print(json.dumps(adopt_proxy(load_pool(path), body_config=parsed.body_config,
                                          workspace=parsed.workspace, native=parsed.native)))
+            return
+        if operation == "loop-verdict":
+            # The loop guard's verdict on one session: loop-verdict POOL KEY stuck|valid [DECISION].
+            print(json.dumps({"key": argv[3], "verdict": loop_verdict(
+                load_pool(path), key=argv[3], verdict=argv[4], decision=argv[5] if len(argv) > 5 else None)}))
             return
         if operation == "release":
             # Owner command: end a breaker hold on one session (native UUID or body:session).
