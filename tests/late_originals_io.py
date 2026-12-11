@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import uuid
 
 from conversation_routing_io import CanonicalRouting
 
@@ -57,7 +58,11 @@ if text.startswith("From: ") and "\n" in text:
 plan = json.loads(plan_path.read_text())
 attempts = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 # A voice original reaches the worker inside its transcription envelope.
-key = next((k for k in plan if text == k or text.endswith("\n\n" + k)), text)
+# A routed web original arrives inside the controller envelope; a late packet
+# is matched as a whole, never as one of the originals it carries.
+late = "[Paquete de mensajes atrasados" in text
+key = text if late else next((k for k in plan if text == k or text.endswith("\n\n" + k)
+                               or (k.startswith("LATE-W") and k in text)), text)
 attempt = sum(1 for entry in attempts if entry["key"] == key and entry["step"] != "committed")
 steps = plan.get(key, ["ok"])
 step = steps[min(attempt, len(steps) - 1)]
@@ -86,7 +91,7 @@ if step == "hold":
     while not release.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
 if "[Paquete de mensajes atrasados" in text:
-    found = [token for token in ("LATE-A", "LATE-B", "LATE-C") if token in text]
+    found = [token for token in ("LATE-A", "LATE-B", "LATE-C", "LATE-W") if token in text]
     reply = "Late packet reply: " + ",".join(found)
 else:
     reply = "Reply to: " + text
@@ -251,6 +256,36 @@ timeout_seconds=5
         assert len([e for e in packets() if e["step"] == "committed"]) == 2
         assert all(e["step"] != "committed" for key in (first, second, third) for e in entries(key))
         print("PASS restart: nothing replayed")
+
+        # 4. J4 class F14(b) (core-spec §2.1 rule 5): a late packet that carries
+        # only web originals is answered in the web conversation the human
+        # wrote in, once, and never as a Telegram reply to a missing message.
+        web = "LATE-W escrito en la app"
+        plan.write_text(json.dumps({**json.loads(plan.read_text()), web: DEAD}))
+        binding = journey.read("presentation", "list", "0", "0")["result"]["binding"]
+        original = str(uuid.uuid4())
+        journey.read("input", "submit-human", json.dumps({"id": original, "binding": binding, "text": web}))
+        journey.wait(lambda: journey.read("input", "status", original)["result"]["phase"] == "accepted", seconds=30)
+        routed = journey.call("route-late-web", "dispatch", {
+            "input_ref": original, "destinations": [{"selector": "Alpha", "relation": "new", "requests": []}]})
+        assert routed["results"][0]["new_admission"], routed
+
+        def web_answers():
+            page = journey.read("presentation", "list", "0", "0")["result"]
+            return [i for i in page["items"] if "Late packet reply: LATE-W" in json.dumps(i)]
+
+        try:
+            journey.wait(lambda: web_answers(), seconds=120)
+        except AssertionError:
+            diagnose()
+            raise
+        time.sleep(8)
+        assert len(web_answers()) == 1, "answered once in the web conversation"
+        assert entries(web), "the routed web original reached the dead receiver"
+        assert all(e["step"] != "committed" for e in entries(web)), "never submitted live after the threshold"
+        assert not [m for m, _ in journey.messages if "Late packet reply: LATE-W" in m.get("text", "")
+                    and m.get("message_thread_id") == 7], "not a Telegram reply in the topic"
+        print("PASS web-only late packet: answered once in the web conversation the human wrote in")
     finally:
         journey.close()
 

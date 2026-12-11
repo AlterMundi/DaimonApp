@@ -60,6 +60,29 @@ def stop_operations(binary, store, topic, chat=100):
     return export(binary, store, topic, chat)['contract']['stop']
 
 
+def running(binary, store, topic, chat=100):
+    """A turn of this conversation is running (the session is busy)."""
+    return export(binary, store, topic, chat)['contract']['native']['running']
+
+
+def outcome(binary, store, ref, topic, chat=100):
+    """The engine-neutral outcome of any original of a conversation, by its
+    reference: 'conversation:<id>' for a web original, 'telegram:<update>'."""
+    found = originals(export(binary, store, topic, chat)).get(ref)
+    return found and found['outcome']
+
+
+def original_refs(binary, store):
+    """Every original of every conversation, counted: nothing fabricated or lost."""
+    with tempfile.TemporaryDirectory(prefix='continuity-observe-') as tmp:
+        out = pathlib.Path(tmp) / 'bundles'
+        _run(binary, 'export', '--store', store, '--all', '--out', out, '--floor-gb', '0')
+        refs = collections.Counter()
+        for path in out.glob('*.json.gz'):
+            refs.update(o['ref'] for o in _bundle(path)['contract']['originals'])
+        return refs
+
+
 def round_trip(binary, store, sent=()):
     """Export, verify, restore and compare every conversation of a journey store.
 

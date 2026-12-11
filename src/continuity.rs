@@ -990,6 +990,8 @@ fn contract_view(
             "last_turn": turns.iter().max_by_key(|r| r.get("id").and_then(Value::as_i64)).map(|r| json!({
                 "harness": r.get("execution_harness"), "native_thread": r.get("native_thread_id")})),
             "continuity_seeds": rows_of(t, "claude_continuity_seeds").len(),
+            // A turn of this conversation is running now (C8: the human can see it stop).
+            "running": session.get("busy").and_then(Value::as_i64) == Some(1),
         },
         "originals": originals,
         "duplicated_telegram_messages": duplicated,

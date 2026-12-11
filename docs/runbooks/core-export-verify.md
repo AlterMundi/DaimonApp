@@ -102,17 +102,52 @@ build storage, owned by the operator and not shared.
 The exit status is the verdict: `verify` and `restore` exit non-zero when the
 check fails, and print the failures.
 
-## Journeys (M1 port, §2.1 rule 3)
+## Journeys (M1 gate, §2.1)
+
+### Round trip at the end of every run
 
 J1-J4 and J7 end every run with `continuity_observation.round_trip`
-(`tests/continuity_observation.py`): the journey store is snapshotted,
-every conversation exports, verifies exactly, restores into an empty store
-that verifies exactly, and each Telegram original the test sent to a
-conversation is found in exactly one bundle. The journeys' stores are the
-first export/verify fixtures. The parity soak reports the same check as
-`continuity` in its report and fails when it fails.
+(`tests/continuity_observation.py`):
 
-Assertions moved from the old store to engine-neutral observation:
+1. snapshot the journey store;
+2. export every conversation, verify it exactly and restore it into an empty
+   store that also verifies exactly;
+3. check that each Telegram original the test sent to a conversation is in
+   exactly one bundle.
+
+The journeys' stores are the first export/verify fixtures. The parity soak
+reports the same check as `continuity` in its report and fails when it fails.
+
+### Class cases (rule 5) and review cases added in M1
+
+| Journey | Case | Script, function or step | Result on the old engine |
+|---|---|---|---|
+| J1 | The acknowledgement of the last published part is lost, then Gateway restarts. The delivery stays uncertain, no part is repeated, the turn is not rerun and the topic serves again | `original_delivery_io.py`, "last part unconfirmed across a restart" | passes |
+| J3 | The acknowledgement of a steer (a file) is lost, then Gateway restarts. The original stays uncertain: it is not offered again, not replayed as a turn and not dropped | `media_steer_io.py`, mode `uncertain` | passes |
+| J4 | Consultation Codex → Claude with the return after the caller's turn closed; one consulted run, one return, one answer on the human original's web surface | `consultation_directions_io.py`, `codex_to_claude` | passes |
+| J4 | Consultation Claude → Codex, same outcome | `consultation_directions_io.py`, `claude_to_codex` | passes |
+| J4, F14(b) | A late packet that carries only web originals is answered once in the web conversation, never as a Telegram reply in the topic | `late_originals_io.py`, step 4 | passes |
+| J5/J7 | Sequence: goal ready to continue, a human correction, the human pauses, a stale native continuation arrives late, Gateway restarts. The pause holds, no continuation reaches the human or starts, and the correction is answered once | `stopping_io.py`, `combined_goal_pause_sequence` (Codex native goal) | passes |
+| J8, F9 | A workspace migration of the Claude-served general names Claude and is refused before any change; the conversation keeps its workspace | `workspace_settle_io.py`, last step | passes |
+| J9, F11 | The Matrix host stalls on the body-status call at turn start. The turn starts after the host's deadline and answers with the last authenticated body | `original_delivery_io.py`, "stalled Matrix host" | passes |
+| J12 | Claude's quota runs out after the original was accepted and work was seen. The original stays on Claude and its session, no other provider is called, no fallback is recorded, and it is not resubmitted as a first attempt | `provider_quota_io.py`, "Claude limited after acceptance" | passes |
+
+Not added in M1:
+
+- **J6, F10** (a heartbeat return settled `retained_unsent`, then a generic
+  settlement, then an owner resume). The failure happens only on the
+  Claude-served general's heartbeat delivery path. No journey has a fixture
+  for that path today: `heartbeat_io.py` drives a Codex general through
+  bounded idle turns, and its controller calls come from the Codex thread.
+  The case needs a Claude-general heartbeat fixture whose controller calls
+  come from the worker. It remains an open M1 item; the core-level
+  regression test for F10 is M2 (A.2.1).
+- **The Claude stop-hook form of J5/J7.** In the target contract, the adapter
+  asks the core before each continuation (A.3). It is exercised against the
+  reference adapter by the conformance suite in M2 (A.4). On the old engine
+  the same sequence runs on the Codex native goal (row above).
+
+### Assertions moved to engine-neutral observation (rule 3)
 
 | Journey | Before | Now |
 |---|---|---|
@@ -121,18 +156,46 @@ Assertions moved from the old store to engine-neutral observation:
 | J7 | global admission epoch unchanged (`bot_state`) | dropped: it observes the global Stop epoch, a mechanism of class F4; the outcome (no stop, both turns still running, no interrupt) is still asserted |
 | J3 `media_steer_io.py` | `count(turns)` over the store | the topic's turns in its bundle |
 | J3 | `incoming_updates.status` `undetermined` / `started` | bundle outcome `uncertain` / `in_flight` |
+| J4 `routed_native_returns_io.py`, `workflow_native_returns_io.py`, `handoff_direct_work_io.py`, `consultation_directions_io.py` | `conversation_inputs.phase == 'accepted'` | bundle outcome `settled` of `conversation:<id>` |
+| J4 | `sessions.busy == 0` | bundle `native.running` is false |
+| J4 | `count(conversation_inputs) == 1` and `count(incoming_updates)` unchanged | the only new original in every bundle is the human's web original (nothing fabricated) |
+| J4 | `sessions.codex_thread_id` (fixture plumbing) | bundle `native.session` |
 
-The other reads of the old store in these scripts (fixture seeding of retained
-global Stop operations, diagnostics printed on failure, and the J4 scripts'
-reads of routing tables) remain. They are converted in the second pass of rule
-3, before the first gate that runs them against the new engine, or dropped with
-the mechanism they observe once its M0 verdict is *drop*.
+### Old-store reads that remain
 
-Still to add for the M1 gate (§2.1): the rule 5 class cases (J8 F9, J6 F10,
-J9 F11, J4 F14(b)) and the review cases (J1 lost last-part acknowledgement
-with a restart, J3 lost steer acknowledgement with a restart, J4 consultation
-Claude → Codex and Codex → Claude, the combined J5/J7 sequence, J12 quota after
-acceptance).
+Most remaining reads are of the old engine's consultation, routing, workflow
+and delivery records. They count as **mechanism** reads: their engine-neutral
+forms are the A.3 *Consultation* and *Delivery* objects, which M2 defines and
+which the test entry will expose. Each file's reads are rewritten against the
+test entry before the M2 gate runs that journey on the new engine. A read is
+instead dropped with its mechanism if M0 gives that mechanism a *drop* verdict
+(#1529).
+
+| Script | Reads | Tables read |
+|---|---:|---|
+| `session_requests_io.py` (J4) | 61 | session requests 11, instructions 10, sessions 5, public deliveries 5, turns 4, results 4, deliveries 5, direct parents 3, native messages 2, other 6 |
+| `workflow_native_returns_io.py` (J4) | 12 | workflows 5, native collections 4, turns 2 (diagnostics) |
+| `routed_native_returns_io.py` (J4) | 9 | human interactions 4, deliveries 3, workflows 2 |
+| `handoff_direct_work_io.py` (J4) | 6 | publications, session requests, instructions, handoff clarifications and acknowledgements |
+| `late_originals_io.py` (J1/J4) | 8 | fixture seeding of the activation time 1; diagnostics 6 |
+| `original_delivery_io.py` (J1) | 7 | instruction lookup 1; diagnostics and the human-message count 6 |
+| `ingress_io.py` (J1/J3) | 6 | sessions and turns (steer binding) |
+| `stopping_io.py` (J7) | 6 | fixture seeding of retained global Stop operations, a mechanism of class F4 |
+| `conversation_live_response_http_io.py` (J3) | 8 | native messages 3, sessions 2, inputs 2, deliveries 1 |
+| `CanonicalRouting.instructions` (shared helper) | 1 | instructions (routing fixture) |
+
+## CI (rule 6)
+
+The journeys run on every pull request to the core, an adapter or a module:
+
+- a change to the Matrix operator alone now runs the text journeys beside
+  matrix-host;
+- the activity job, which carries J8 (`topic_harness_migration_io.py`) and
+  J13 (`activity_io.py`), runs whenever the text journeys run;
+- `tests/ci_matrix_host_scope.py` checks both.
+
+Making every job unconditional, crate by crate, belongs to the engineering
+standard in CI (§7), from M2.
 
 ## Known limits
 

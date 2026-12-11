@@ -4,6 +4,7 @@ import base64
 import hashlib
 import pathlib
 import sys
+import time
 import continuity_observation
 from routing_io import Routing
 
@@ -76,7 +77,17 @@ def qualify(binary,mode):
             # Native completion is deliberately absent; disconnect retains input.
             j.stop()
             assert path.exists(),'Unknown native completion deleted input'
-            print('PASS uncertain media retained without replay or file deletion')
+            # J3 (core-spec §2.1, review B2): the steer's acknowledgement was
+            # lost. After a restart it is neither offered again nor dropped: it
+            # stays uncertain for the human, and no turn replays it.
+            steers=len(j.media_packets)
+            j.start()
+            j.wait(lambda:j.outcome(update)=='uncertain')
+            time.sleep(3)
+            assert len(j.media_packets)==steers,'The unacknowledged steer was offered again'
+            assert not any(r.get('method')=='turn/start' and any(p.get('type')=='localImage' for p in r.get('params',{}).get('input',[])) for r in j.rpc),'The unacknowledged steer was replayed as a turn'
+            assert j.outcome(update)=='uncertain','The unacknowledged steer was dropped'
+            print('PASS uncertain media retained without replay or file deletion, also across a restart')
             return
         else:
             j.wait(lambda:j.outcome(update)=='in_flight')

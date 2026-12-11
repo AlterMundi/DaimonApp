@@ -276,9 +276,46 @@ def global_stop_disabled(binary):
         print('PASS global Stop refused on Telegram, terminal and owner socket with no fence, operation or epoch change; per-topic Stop still works')
     finally:j.close()
 
+def combined_goal_pause_sequence(binary):
+    """J5/J7 (core-spec §2.1, review B4): the native session is ready to
+    continue its goal, a human correction arrives, the human pauses, a stale
+    continuation arrives late, Gateway restarts. The pause holds, no later
+    continuation reaches the human, and the correction is answered once."""
+    j=Goals(binary,'hold')
+    j.continuity_round_trip=True
+    try:
+        j.start();j.admit('/goal Finish the synthetic two-step work')
+        j.wait(lambda:bool(j.holding))
+        thread,turn=next(iter(j.holding.items()))
+        j.wait(lambda:j.goals.get(thread,{}).get('status')=='active')
+        correction=j.admit('Correction: use the second synthetic dataset.')
+        j.wait(lambda:any(x.get('method')=='turn/steer' for x in j.rpc))
+        j.command('/goal pause','Goal: paused')
+        assert j.goals[thread]['status']=='paused'
+        starts=sum(x.get('method')=='turn/start' for x in j.rpc);paused_at=len(j.rpc)
+        j.holding.clear();j.finish(thread,turn)
+        # The stale continuation the native loop had already begun.
+        stale=turn+'-stale-continuation'
+        j.broadcast(thread,'turn/started',{'turn':{'id':stale,'status':'inProgress'}})
+        j.broadcast(thread,'item/completed',{'turnId':stale,'item':{'id':stale+'-answer','type':'agentMessage','phase':'final_answer','text':'Stale continuation output.'}})
+        j.broadcast(thread,'turn/completed',{'turn':{'id':stale,'status':'completed'}})
+        time.sleep(1.5)
+        j.stop();j.start();time.sleep(4)
+        assert j.goals[thread]['status']=='paused','the pause holds across the restart'
+        assert sum(x.get('method')=='turn/start' for x in j.rpc)==starts,'no later continuation is started'
+        assert not any(x.get('method')=='thread/goal/set' and x['params'].get('status')=='active' for x in j.rpc[paused_at:]),'nothing resumes the goal'
+        published=[m['text'] for m,_ in j.messages if m.get('message_thread_id')==7]
+        assert not any('Stale continuation output.' in t for t in published),('a stale continuation reached the human',published)
+        assert sum('Initial goal turn delivered.' in t for t in published)==1,('one answer to the correction',published)
+        outcome=continuity_observation.telegram_outcome(j.binary,j.root/'state.sqlite',correction,7)
+        assert outcome=='settled',outcome
+        print('PASS goal ready to continue, correction, pause, stale continuation and restart: pause held, no continuation reached the human, one answer to the correction')
+    finally:j.close()
+
 if __name__=='__main__':
     binary=str(pathlib.Path(sys.argv[1]).resolve())
     global_stop_disabled(binary)
+    combined_goal_pause_sequence(binary)
     retained_operation_resume_and_release(binary)
     retained_operation_restart(binary)
     # The coordinator journeys below (stop_restart_resume, changed_goal_and_other_hold,

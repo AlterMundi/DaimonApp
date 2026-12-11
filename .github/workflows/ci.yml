@@ -62,13 +62,19 @@ jobs:
                   for p in paths)
           matrix_only = matrix_host_only(files) and not text_ci_changed
           matrix_host = matrix_only or workflow_job(current,'matrix-host') != workflow_job(previous,'matrix-host')
-          text = text and not matrix_only
+          # Rule 6 of the core plan's parity gate (docs/core-spec.md §2.1): the
+          # journeys run on every pull request to the core, an adapter or a
+          # module. The Matrix operator is a module the Gateway runs, so a
+          # change to it alone runs the text journeys too, beside matrix-host.
           # Python/browser voice belongs to the always-run speech/dashboard gates.
           # The optional implementation lives in transcribe.rs and consumes
           # AttachmentTranscript from models.rs. Generic voice.rs envelopes
           # are covered by text; they do not change the optional recognizer.
           audio = common or header_changed or workflow_job(current,'audio') != workflow_job(previous,'audio') or any(p in {'src/transcribe.rs','src/models.rs'} or p.startswith('tests/') and p.endswith('.rs') and 'transcrib' in p for p in files)
           activity = common or header_changed or workflow_job(current,'activity') != workflow_job(previous,'activity') or bool(model_migration.intersection(files)) or any(p.startswith(('activity/','tests/activity','scripts/activity_indicator.py')) for p in files)
+          # The activity job carries journeys J8 and J13 (core-spec §2.1), so it
+          # runs whenever the text journeys run (rule 6).
+          activity = activity or text
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               for key, value in [('text',text),('audio',audio),('activity',activity),('matrix_host',matrix_host)]:
                   out.write(f'{key}={str(value).lower()}\n')
@@ -796,7 +802,7 @@ jobs:
           # Bound the existing isolated fixture concurrency at four; retain every
           # case, log and nonzero exit result.
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
+              jobs = [pool.submit(qualify, suite) for suite in ('routing_io.py', 'observer_io.py', 'observer_tool_io.py', 'observer_interview_io.py', 'semantic_routing_io.py', 'creation_io.py', 'creation_recovery_io.py', 'attention_io.py', 'session_requests_io.py', 'team_board_io.py', 'workflow_io.py', 'presentation_control_io.py', 'conversation_input_control_io.py', 'conversation_routing_io.py', 'handoff_direct_work_io.py', 'consultation_directions_io.py', 'project_checkpoint_shadow_io.py', 'conversation_clarification_io.py')]
               for job in concurrent.futures.as_completed(jobs):
                   suite, result = job.result()
                   print(f'{suite}: exit {result.returncode}', flush=True)

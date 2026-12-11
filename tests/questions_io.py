@@ -268,6 +268,20 @@ import_desktop_history=false
     # each original the test sent exactly once.
     continuity_round_trip = False
 
+    # Engine-neutral observation (core-spec §2.1 rule 3), read from the
+    # conversation's continuity bundle rather than from the engine's tables.
+    def observe_outcome(self, ref, topic):
+        import continuity_observation
+        return continuity_observation.outcome(self.binary, self.root / 'state.sqlite', ref, topic)
+
+    def observe_running(self, topic):
+        import continuity_observation
+        return continuity_observation.running(self.binary, self.root / 'state.sqlite', topic)
+
+    def observe_originals(self):
+        import continuity_observation
+        return continuity_observation.original_refs(self.binary, self.root / 'state.sqlite')
+
     def continuity_check(self):
         import continuity_observation
         sent = [(u, t) for u, t, user in getattr(self, 'sent_originals', ()) if user == 100]

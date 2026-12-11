@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sys
 
+import continuity_observation
 from conversation_routing_io import CanonicalRouting
 
 BEING = "dm:being:v1:" + "A" * 43
@@ -96,9 +97,10 @@ def run(binary):
     journey = CanonicalRouting(binary)
     try:
         journey.start()
-        journey.admit("Seed the synthetic topic.", topic=7)
-        journey.wait(lambda: journey.has("Initial goal turn delivered.", 7))
-        journey.idle()
+        for topic in (1, 7):
+            journey.admit("Seed the synthetic topic.", topic=topic)
+            journey.wait(lambda: journey.has("Initial goal turn delivered.", topic))
+            journey.idle()
         journey.stop()
         root = journey.root
         worker, log, config_dir = root / "settle-worker.py", root / "claude.jsonl", root / "claude-config"
@@ -195,6 +197,28 @@ timeout_seconds=5
                            "topic_workspace_migrations WHERE id=?)", (session, native, MIGRATION))
         assert done[0][0] >= 1, done
         print("PASS the routed turn resumed the same native session from the moved transcript")
+
+        # J8 class F9 (core-spec §2.1 rule 5): the general conversation served
+        # by Claude. A workspace migration names Claude, not a default Codex,
+        # and is refused before any change, so the console is never stranded
+        # in the old directory; the conversation keeps its own workspace.
+        journey.stop()
+        journey.config.write_text(journey.config.read_text().replace(
+            "\n[interaction]\n", '\n[interaction]\ngeneral_harness="claude"\n', 1))
+        journey.start()
+        journey.wait_control_socket(journey.socket)
+        store = journey.root / "state.sqlite"
+        before = continuity_observation.export(journey.binary, store, 1)["contract"]["workspace"]
+        (general,), = journey.row("SELECT id FROM sessions WHERE thread_id=1")
+        plan = owner("plan", "1", str(general))["result"]
+        assert plan["harness"] == "claude", plan
+        general_migration = "018f0c7e-0000-7000-8000-0000000000f9"
+        refused = owner("prepare", "1", str(general), general_migration, ok=False)
+        assert "general conversation" in json.dumps(refused), refused
+        bundle = continuity_observation.export(journey.binary, store, 1)
+        assert bundle["contract"]["workspace"]["path"] == before["path"], (before, bundle["contract"]["workspace"])
+        assert not bundle["tables"].get("topic_workspace_migrations", {}).get("rows"), "no migration record"
+        print("PASS the Claude-served general's workspace migration names Claude and is refused before any change")
     finally:
         journey.close()
 
