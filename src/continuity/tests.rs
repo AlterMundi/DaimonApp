@@ -1070,3 +1070,64 @@ fn an_empty_adapter_goal_read_on_both_sides_is_not_verified() {
     let report = verify_with(&bundles[0], &db, &db, true, None, &none).unwrap();
     assert_eq!(report["ok"], true, "{report:#}");
 }
+
+/// Every goal state of the Codex contract (ThreadGoalGetResponse) is an
+/// observation: equal reads verify, a change between them is a mismatch.
+#[test]
+fn every_codex_goal_state_verifies_and_a_transition_is_a_mismatch() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let store = Store::open(&db, &[HUMAN], &defaults(root.path())).unwrap();
+    let topic = SessionKey::new(HUMAN, Some(7));
+    store
+        .ensure_session(topic, HUMAN, &defaults(root.path()))
+        .unwrap();
+    store.set_session_codex_thread(topic, NATIVE).unwrap();
+    let selector = Some(Selector::Topic {
+        chat: topic.chat_id,
+        thread: topic.thread_id,
+    });
+    let read = |status: &str| {
+        json!({NATIVE: {"goal": {"threadId": NATIVE, "objective": OBJECTIVE, "status": status,
+            "tokenBudget": 200, "tokensUsed": 81, "timeUsedSeconds": 7}}})
+    };
+    let export = |goals: &Value| {
+        let mut bundles = Vec::new();
+        export_each(&db, &db, selector, goals, None, |b| {
+            bundles.push(b);
+            Ok(())
+        })
+        .unwrap();
+        bundles.remove(0)
+    };
+    for status in [
+        "active",
+        "paused",
+        "blocked",
+        "usageLimited",
+        "budgetLimited",
+        "complete",
+    ] {
+        let bundle = export(&read(status));
+        assert_eq!(
+            bundle["contract"]["goals"][0]["state"], "observed",
+            "{status}"
+        );
+        let report = verify_with(&bundle, &db, &db, true, None, &read(status)).unwrap();
+        assert_eq!(report["ok"], true, "{status}: {report:#}");
+        assert_eq!(
+            report["native_goals"]["verified"].as_array().unwrap().len(),
+            1
+        );
+    }
+    let blocked = export(&read("blocked"));
+    let report = verify_with(&blocked, &db, &db, true, None, &read("usageLimited")).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["store_restored_exactly"], true);
+    assert!(
+        report["native_goals"]["mismatched"]
+            .to_string()
+            .contains("status"),
+        "{report:#}"
+    );
+}

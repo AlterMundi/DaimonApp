@@ -131,6 +131,20 @@ def console_state(session, consoles):
     return found[0] if found else None
 
 
+def checked_state(state_dir, session):
+    """An explicit console state directory, only if it is this session's: it
+    exists and its native-session names the session. A wrong directory would
+    make a missing hold look like no pause."""
+    state = Path(state_dir)
+    try:
+        named = (state / "native-session").read_text().strip()
+    except OSError as error:
+        raise Unreadable(f"console state {state} unreadable: {error}") from None
+    if named != session:
+        raise Unreadable(f"console state {state} belongs to another session")
+    return state
+
+
 def hold_of(state_dir):
     """The hold file as written, read only: never removed or rewritten here."""
     path = Path(state_dir) / HOLD
@@ -146,7 +160,10 @@ def read(projects, session, state_dir=None, consoles=CONSOLES):
     path = transcript_of(projects, session)
     goal = goal_of(rows_of(path, session), session)
     if goal is not None and goal["status"] == "active":
-        state_dir = state_dir or console_state(session, consoles)
+        if state_dir is not None:
+            state_dir = checked_state(state_dir, session)
+        else:
+            state_dir = console_state(session, consoles)
         if state_dir is None:
             raise Unreadable("active goal: its console state directory was not located, so a pause cannot be ruled out")
         hold = hold_of(state_dir)

@@ -104,6 +104,19 @@ class GoalRead(unittest.TestCase):
         (state / "own-goal.json").chmod(0o600)
         self.assertEqual((state / "own-goal.json").read_bytes(), before, "the read never rewrites the hold")
 
+    def test_an_explicit_state_directory_must_be_this_sessions(self):
+        path = self.write([status("a", met=False, sentinel=True)])
+        state = self.console({"action": "pause", "goalId": "a", "offset": path.stat().st_size})
+        self.assertEqual(self.read()["status"], "paused")
+        with self.assertRaises(goal_read.Unreadable):
+            self.read(Path(self.tmp.name) / "nowhere")
+        other = Path(self.tmp.name) / "other-console"
+        other.mkdir()
+        (other / "native-session").write_text("another-session\n")
+        with self.assertRaises(goal_read.Unreadable):
+            self.read(other)
+        self.assertEqual(self.read(state)["status"], "paused")
+
     def test_a_human_message_after_the_pause_ends_it_as_in_the_hook(self):
         path = self.write([status("a", met=False, sentinel=True)])
         hold = {"action": "pause", "goalId": "a", "offset": path.stat().st_size, "operation": "op"}

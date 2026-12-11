@@ -1358,7 +1358,15 @@ fn adapter_goal<'a>(
     let known: &[&str] = if claude {
         &["active", "paused", "complete", "cleared", "failed"]
     } else {
-        &["active", "paused", "complete", "budgetLimited"]
+        // ThreadGoalGetResponse (codex app-server): its six goal states.
+        &[
+            "active",
+            "paused",
+            "blocked",
+            "usageLimited",
+            "budgetLimited",
+            "complete",
+        ]
     };
     if !known.contains(&status) {
         return Err(format!("unrecognised status {status:?}"));
