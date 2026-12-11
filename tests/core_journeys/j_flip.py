@@ -32,7 +32,7 @@ import threading
 import time
 import urllib.request
 
-from harness import TOPIC, Entry, FakeBot, answers, run
+from harness import TOPIC, Entry, FakeBot, answers, quiesce_new_engine, run
 
 ENTRY, ADAPTER = sys.argv[1], sys.argv[2]
 FLAG = sys.argv[3] if len(sys.argv) > 3 else str(pathlib.Path(ENTRY).with_name('daimon-engine-flag'))
@@ -89,18 +89,8 @@ class Pair:
         inc = self.entries[to]
         h = self.flag('begin', conv, to, 60000)
         out.request('POST', '/v1/handover/hold', {'conversation': conv, 'handover': h['id']})
-        out.wait('rest', lambda _: out.request('GET', f'/v1/handover/rest/{conv}').get('at_rest'))
-        # The adapter's evidence about an external writer comes from a probe
-        # made under the hold; without it the conversation stays.
-        out.request('GET', f'/v1/handover/probe/{conv}')
-        deadline = time.time() + 3
-        rest = out.request('GET', f'/v1/handover/rest/{conv}')
-        while rest['writer'] is None and time.time() < deadline:
-            time.sleep(0.05)
-            rest = out.request('GET', f'/v1/handover/rest/{conv}')
+        evidence = quiesce_new_engine(out, conv)
         self.flag('at-rest', h['id'])
-        writer = rest['writer']
-        evidence = 'none' if writer is None else ('not-declared' if writer['writer'] == 'not_declared' else writer['evidence'])
         self.flag('writer', h['id'], evidence)
         bundle = out.request('GET', f'/v1/handover/export/{conv}')
         self.flag('exported', h['id'], bundle['digest'])
@@ -209,9 +199,9 @@ def stop_during_flip():
         a.wait_outcome(lambda o: a.telegram_original(o, u1), 'settled')
         h = p.flag('begin', 'topic', 'new', 60000)
         a.request('POST', '/v1/handover/hold', {'conversation': 'topic', 'handover': h['id']})
-        a.wait('rest', lambda _: a.request('GET', '/v1/handover/rest/topic').get('at_rest'))
+        evidence = quiesce_new_engine(a, 'topic')
         p.flag('at-rest', h['id'])
-        p.flag('writer', h['id'], 'not-declared')
+        p.flag('writer', h['id'], evidence)
         bundle = a.request('GET', '/v1/handover/export/topic')
         p.flag('exported', h['id'], bundle['digest'])
         p.flag('positioned', h['id'])

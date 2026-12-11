@@ -823,11 +823,16 @@ fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>
 }
 
 fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
+    let _ = telegram_command_applied(handle, conv, command);
+}
+
+/// A Telegram command for the conversation; true when it was done.
+pub(crate) fn telegram_command_applied(handle: &HostHandle, conv: &str, command: &str) -> bool {
     let id = ConversationId::new(conv);
     let (name, arg) = command.split_once(' ').unwrap_or((command, ""));
     let name = name.to_string();
     let arg = arg.trim().to_string();
-    let _ = call(handle, move |core, now| match name.as_str() {
+    let done = call(handle, move |core, now| match name.as_str() {
         "resolve" => {
             let (target, action) = arg.split_once(' ').unwrap_or((arg.as_str(), "settled"));
             let action = match action {
@@ -845,6 +850,7 @@ fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
         }
         other => control(core, now, &id, other, arg),
     });
+    matches!(done, Some(Ok(())))
 }
 
 fn telegram_send(

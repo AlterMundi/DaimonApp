@@ -38,6 +38,10 @@ pub enum CoreError {
     /// Only an uncertain original (or delivery) can be resolved.
     #[error("{0} is not uncertain")]
     NotUncertain(String),
+    /// The external writer gave no evidence that it yielded (M4 handover):
+    /// the conversation stays on its engine.
+    #[error("conversation {0}: no evidence that the external writer yielded")]
+    NoWriterEvidence(ConversationId),
     /// A conversation bundle could not be imported (M4 handover).
     #[error("import refused: {0}")]
     Import(String),

@@ -91,11 +91,21 @@ pub struct Rest {
     pub delivering: bool,
     /// A handover hold is in place (no new turn, no native continuation).
     pub held: bool,
+    /// The session's worker (a writer of the native session) is still alive
+    /// here; [`Core::end_writer`] ends it once the evidence is taken.
+    #[serde(default)]
+    pub worker: bool,
 }
 
 impl Rest {
     /// At rest: held, and nothing running, in flight or delivering.
     pub fn at_rest(&self) -> bool {
+        self.quiet() && !self.worker
+    }
+
+    /// Held, and nothing running, in flight or delivering: the moment to
+    /// take the writer's evidence and end the worker.
+    pub fn quiet(&self) -> bool {
         self.held && !self.running_turn && !self.in_flight && !self.delivering
     }
 }
@@ -130,7 +140,11 @@ pub struct OutboundReturn {
 const FOREVER_MS: u64 = u64::MAX / 4;
 
 impl Core {
-    fn holds_owned(&self, conversation: &ConversationId, owner: Option<&str>) -> Vec<HoldId> {
+    pub(crate) fn holds_owned(
+        &self,
+        conversation: &ConversationId,
+        owner: Option<&str>,
+    ) -> Vec<HoldId> {
         self.state
             .holds
             .values()
@@ -216,10 +230,82 @@ impl Core {
         now: Timestamp,
         conversation: &ConversationId,
     ) -> Result<(), CoreError> {
+        self.release_handover_holds(now, conversation)?;
+        // The conversation stays here: its worker comes back.
+        self.handover_evidence.remove(conversation);
+        let conversation = conversation.clone();
+        self.run(now, |core| {
+            core.restart_worker(&conversation);
+            Ok(())
+        })
+    }
+
+    fn release_handover_holds(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<(), CoreError> {
         for id in self.holds_owned(conversation, Some(HANDOVER_HOLD)) {
             self.release_hold(now, &id)?;
         }
         Ok(())
+    }
+
+    fn restart_worker(&mut self, conversation: &ConversationId) {
+        let session = self
+            .state
+            .conversations
+            .get(conversation)
+            .and_then(|c| c.session.clone());
+        if let Some(sid) = session {
+            if let Some(s) = self.state.sessions.get(&sid).cloned() {
+                if s.state != SessionState::Archived && !self.links.contains_key(&sid) {
+                    self.effect(super::Effect::Start {
+                        session: sid,
+                        harness: s.harness,
+                    });
+                }
+            }
+        }
+    }
+
+    /// R2/R3 "one writer": once the conversation is quiet under the handover
+    /// hold, takes the external writer's evidence (refused without it: the
+    /// conversation stays) and ends the session's worker, so no writer of the
+    /// native session is left here while the owner changes. The evidence is
+    /// kept for the handover; an aborted handover restarts the worker.
+    pub fn end_writer(
+        &mut self,
+        now: Timestamp,
+        conversation: &ConversationId,
+    ) -> Result<WriterYield, CoreError> {
+        let rest = self.rest(conversation)?;
+        if !rest.quiet() {
+            return Err(CoreError::Busy(conversation.clone()));
+        }
+        let evidence = self
+            .writer_yield(conversation)?
+            .ok_or_else(|| CoreError::NoWriterEvidence(conversation.clone()))?;
+        let conv = conversation.clone();
+        let kept = evidence.clone();
+        self.run(now, |core| {
+            if let Some(sid) = core
+                .state
+                .conversations
+                .get(&conv)
+                .and_then(|c| c.session.clone())
+            {
+                if core.links.remove(&sid).is_some() {
+                    core.effect(super::Effect::End {
+                        session: sid,
+                        restart: false,
+                    });
+                }
+            }
+            core.handover_evidence.insert(conv, kept);
+            Ok(())
+        })?;
+        Ok(evidence)
     }
 
     /// Whether the conversation is at rest.
@@ -243,11 +329,18 @@ impl Core {
                     .get(d.covers.first().unwrap_or(&OriginalId::new("")))
                     .is_some_and(|o| &o.conversation == conversation)
         } && matches!(d.state, DeliveryState::Pending | DeliveryState::Sending { .. }));
+        let worker = self
+            .state
+            .conversations
+            .get(conversation)
+            .and_then(|c| c.session.as_ref())
+            .is_some_and(|s| self.links.contains_key(s));
         Ok(Rest {
             running_turn,
             in_flight,
             delivering,
             held,
+            worker,
         })
     }
 
@@ -261,6 +354,9 @@ impl Core {
         conversation: &ConversationId,
     ) -> Result<Option<WriterYield>, CoreError> {
         let conv = self.conversation(conversation)?;
+        if let Some(ev) = self.handover_evidence.get(conversation) {
+            return Ok(Some(ev.clone()));
+        }
         let Some(sid) = conv.session else {
             return Ok(Some(WriterYield::NotDeclared));
         };
@@ -533,6 +629,11 @@ impl Core {
         Ok(out)
     }
 
+    /// The evidence taken for a handover that ended (activation or retirement).
+    fn forget_evidence(&mut self, conversation: &ConversationId) {
+        self.handover_evidence.remove(conversation);
+    }
+
     /// After the flip, on the incoming engine: releases the handover holds
     /// and starts the session's worker; the conversation runs here now.
     pub fn activate_conversation(
@@ -542,6 +643,7 @@ impl Core {
         owner: &str,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
+            core.forget_evidence(conversation);
             let mut conv = core.conversation(conversation)?;
             conv.owner = owner.to_string();
             let session = conv.session.clone();
@@ -578,8 +680,9 @@ impl Core {
         owner: &str,
     ) -> Result<(), CoreError> {
         self.place_dormant(now, conversation, "moved to another engine")?;
-        self.release_handover(now, conversation)?;
+        self.release_handover_holds(now, conversation)?;
         self.run(now, |core| {
+            core.forget_evidence(conversation);
             let mut conv = core.conversation(conversation)?;
             conv.owner = owner.to_string();
             let session = conv.session.clone();

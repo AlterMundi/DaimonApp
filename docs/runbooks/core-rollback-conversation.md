@@ -13,7 +13,7 @@ land.
    item is journaled from now on.
 2. **Hold** on the engine that owns the conversation now (the new one),
    naming the handover.
-3. **Rest**, then `at-rest ID`.
+3. **Rest and one writer**, exactly as in R2 step 3 (`end-writer` on the new core ends its worker once the evidence is taken), then `at-rest ID`.
 4. **External writer** evidence, exactly as in R2 step 4; without it the
    conversation stays on the new engine.
 5. **Export** from the engine that owns it now, **including everything it

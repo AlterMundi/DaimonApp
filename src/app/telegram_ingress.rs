@@ -284,31 +284,53 @@ pub(super) async fn engine_flag_loop(app: App) {
         taken.extend(fresh);
         for item in taken {
             let seq = item.seq;
-            match item.entry {
+            // True when the effect is durable here, or the item is refused
+            // for good; a transient failure leaves it reserved and
+            // unconfirmed, applied again on the next pass.
+            let applied = match item.entry {
                 // This engine owns the conversation and took the item: it
                 // runs here (also an original carried back by R3, which the
                 // driver journals under a carry key).
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
                     Ok(update) => match app.shared.store.take_journaled_update(&update) {
-                        Ok(true) => run_update_here(&app, update).await,
+                        Ok(true) => {
+                            run_update_here(&app, update).await;
+                            true
+                        }
                         // Already ran here, or exposed and uncertain after a
                         // crash: never run again (C4).
-                        Ok(false) => {}
-                        Err(error) => tracing::error!(
-                            seq = item.seq,
-                            "Journaled Telegram update not taken: {error:#}"
-                        ),
+                        Ok(false) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled Telegram update not taken: {error:#}"
+                            );
+                            false
+                        }
                     },
-                    Err(error) => tracing::error!(
-                        seq = item.seq,
-                        "Journaled Telegram update unreadable: {error:#}"
-                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            seq = item.seq,
+                            "Journaled Telegram update unreadable, refused: {error:#}"
+                        );
+                        true
+                    }
                 },
                 // A web or Gateway client submission journaled during an
                 // aborted handover: submitted again, now accepted here (the
                 // client's id keeps it one original).
                 EntryPoint::Web => {
                     let Some(raw) = item.payload["submit"].as_str() else {
+                        tracing::error!(
+                            seq = item.seq,
+                            "Journaled web input without this engine's request, refused"
+                        );
+                        if let Err(error) = app.shared.engine_flag.ack(seq) {
+                            tracing::warn!(
+                                seq,
+                                "Engine flag journal item not confirmed: {error:#}"
+                            );
+                        }
                         continue;
                     };
                     let verb = if item.payload["private_host_access"].as_bool() == Some(true) {
@@ -323,14 +345,20 @@ pub(super) async fn engine_flag_loop(app: App) {
                                 seq = item.seq,
                                 "Journaled web input has no entry profile: {error:#}"
                             );
-                            continue;
+                            continue; // not confirmed: tried again
                         }
                     };
-                    if let Err(error) =
-                        conversation_inputs::command_input(&app, human, &format!("{verb} {raw}"))
-                            .await
+                    match conversation_inputs::command_input(&app, human, &format!("{verb} {raw}"))
+                        .await
                     {
-                        tracing::error!(seq = item.seq, "Journaled web input refused: {error:#}");
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input not accepted yet: {error:#}"
+                            );
+                            false
+                        }
                     }
                 }
                 // A return from outside this engine (another engine's
@@ -354,24 +382,40 @@ pub(super) async fn engine_flag_loop(app: App) {
                     let human = routing::profile(&app.shared)
                         .map(|p| p.human_id)
                         .unwrap_or(0);
-                    if let Some(key) = key {
-                        let text = item.payload["text"].as_str().unwrap_or_default();
-                        if let Err(error) = app.shared.store.engine_flag_return_retain(
-                            key,
-                            human,
-                            &item.dedup,
-                            text,
-                        ) {
+                    match key {
+                        Some(key) => {
+                            let text = item.payload["text"].as_str().unwrap_or_default();
+                            match app.shared.store.engine_flag_return_retain(
+                                key,
+                                human,
+                                &item.dedup,
+                                text,
+                            ) {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    tracing::error!(
+                                        seq = item.seq,
+                                        "Journaled return not retained yet: {error:#}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        None => {
                             tracing::error!(
                                 seq = item.seq,
-                                "Journaled return not retained: {error:#}"
+                                "Journaled return for an unknown conversation, refused"
                             );
+                            true
                         }
                     }
                 }
                 // Instructions, this engine's own returns and alerts stay
                 // retained in its store, which retries them.
-                _ => {}
+                _ => true,
+            };
+            if !applied {
+                continue;
             }
             if let Err(error) = app.shared.engine_flag.ack(seq) {
                 tracing::warn!(seq, "Engine flag journal item not confirmed: {error:#}");

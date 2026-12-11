@@ -34,7 +34,7 @@ pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, apply_telegram, bad, call, control, ok, receive, telegram_item, web_incoming};
+use crate::{Config, bad, call, control, ok, receive, telegram_item, web_incoming};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
@@ -209,31 +209,49 @@ pub(crate) fn apply_return(
     receive(handle, incoming).map(|o| Some(o.0))
 }
 
-fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only: bool) {
+/// Applies one journal item; true when its effect is durable here (an
+/// original accepted, a control done) or it is refused for good (an item
+/// with no content). A transient failure returns false: the item stays
+/// reserved and unconfirmed, and is applied again.
+fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only: bool) -> bool {
     let conv = e.conversation.as_str();
     match (e.entry, e.kind) {
         (EntryPoint::Telegram, kind) => {
-            if let Some((c, item)) = telegram_item(config, &e.payload) {
-                // The old engine journals a typed stop order inside a message
-                // as a control: it is the human's stop of the conversation.
-                let item = match item {
-                    crate::TelegramItem::Original(_) if kind == IngressKind::Control => {
-                        crate::TelegramItem::Command("stop".into())
-                    }
-                    other => other,
-                };
-                let command = matches!(item, crate::TelegramItem::Command(_));
-                if !(originals_only && command) {
-                    apply_telegram(handle, &c, item);
+            let Some((c, item)) = telegram_item(config, &e.payload) else {
+                eprintln!(
+                    "engine flag: journal item {} is not a Telegram update of a known conversation; refused",
+                    e.seq
+                );
+                return true;
+            };
+            // The old engine journals a typed stop order inside a message
+            // as a control: it is the human's stop of the conversation.
+            let item = match item {
+                crate::TelegramItem::Original(_) if kind == IngressKind::Control => {
+                    crate::TelegramItem::Command("stop".into())
                 }
+                other => other,
+            };
+            match item {
+                crate::TelegramItem::Command(_) if originals_only => true,
+                crate::TelegramItem::Command(command) => {
+                    crate::telegram_command_applied(handle, &c, &command)
+                }
+                crate::TelegramItem::Original(incoming) => receive(handle, *incoming).is_ok(),
             }
         }
         (_, IngressKind::Human) => {
-            let _ = receive(handle, web_incoming(conv, &e.payload));
+            let incoming = web_incoming(conv, &e.payload);
+            if incoming.text.trim().is_empty() && incoming.attachments.is_empty() {
+                eprintln!(
+                    "engine flag: journal item {} carries no content; refused",
+                    e.seq
+                );
+                return true;
+            }
+            receive(handle, incoming).is_ok()
         }
-        (_, IngressKind::Return) => {
-            let _ = apply_return(handle, conv, &e.payload);
-        }
+        (_, IngressKind::Return) => apply_return(handle, conv, &e.payload).is_ok(),
         (_, IngressKind::Control) if !originals_only => {
             let id = ConversationId::new(conv);
             let op = e.payload["op"].as_str().unwrap_or_default().to_string();
@@ -241,11 +259,14 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            let _ = call(handle, move |core, now| {
-                control(core, now, &id, &op, objective)
-            });
+            matches!(
+                call(handle, move |core, now| control(
+                    core, now, &id, &op, objective
+                )),
+                Some(Ok(()))
+            )
         }
-        (_, IngressKind::Control) => {}
+        (_, IngressKind::Control) => true,
     }
 }
 
@@ -283,7 +304,9 @@ fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
                 // Ours and settled: a copy left dormant by the flip is
                 // activated; a hold left by an aborted handover is released.
                 None if dormant || retired => core.activate_conversation(now, &id, LOCAL),
-                _ => orphans.iter().try_for_each(|h| core.release_hold(now, h)),
+                // The holds go, and the worker ended for the handover comes back.
+                _ if !orphans.is_empty() => core.release_handover(now, &id),
+                _ => Ok(()),
             }
         } else {
             match handover {
@@ -307,8 +330,9 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         .and_then(Result::ok)
         .unwrap_or_default();
     for e in &pending {
-        apply(handle, config, e, false);
-        let _ = flag.with(|s| s.ack(flag.me, e.seq));
+        if apply(handle, config, e, false) {
+            let _ = flag.with(|s| s.ack(flag.me, e.seq));
+        }
     }
     let crash_marker =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
@@ -331,9 +355,19 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             let _ = std::fs::write(marker, b"crashed after claim");
             std::process::exit(9);
         }
-        for e in &taken {
-            apply(handle, config, e, false);
-            let _ = flag.with(|s| s.ack(flag.me, e.seq));
+        // Items an earlier pass could not apply are tried again first.
+        let retry = flag
+            .with(|s| s.unapplied(flag.me))
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        for e in retry
+            .iter()
+            .filter(|r| !taken.iter().any(|t| t.seq == r.seq))
+            .chain(&taken)
+        {
+            if apply(handle, config, e, false) {
+                let _ = flag.with(|s| s.ack(flag.me, e.seq));
+            }
         }
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
         for r in returns {
@@ -376,6 +410,13 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
             let rest = core.rest(&conv).map_err(|e| e.to_string())?;
             let writer = core.writer_yield(&conv).map_err(|e| e.to_string())?;
             Ok(json!({ "rest": rest, "at_rest": rest.at_rest(), "writer": writer }))
+        }),
+        // R2: take the writer's evidence and end the worker (refused without
+        // evidence: the conversation stays).
+        "end-writer" => call(handle, move |core, now| {
+            core.end_writer(now, &conv)
+                .map_err(|e| e.to_string())
+                .and_then(|w| serde_json::to_value(w).map_err(|e| e.to_string()))
         }),
         "probe" => call(handle, move |core, now| {
             core.probe(now, &conv)

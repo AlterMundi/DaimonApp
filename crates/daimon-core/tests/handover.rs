@@ -218,3 +218,75 @@ fn a_round_trip_replaces_the_dormant_copy() {
     assert_eq!(a.outcome_of(&second), "settled");
     assert_eq!(a.original(&second).answers, 1);
 }
+
+#[test]
+fn rest_needs_the_worker_ended_after_the_writer_evidence_and_an_abort_brings_it_back() {
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let rest = a.core.rest(&c("t")).unwrap();
+    assert!(
+        rest.quiet() && rest.worker && !rest.at_rest(),
+        "a live writer is not rest: {rest:?}"
+    );
+    let t = a.t();
+    assert_eq!(
+        a.core.end_writer(t, &c("t")).unwrap(),
+        WriterYield::NotDeclared
+    );
+    a.drain();
+    assert_eq!(a.ended, vec![sid.clone()], "the worker is ended");
+    assert!(a.core.rest(&c("t")).unwrap().at_rest());
+    // The evidence stays for the handover.
+    assert_eq!(
+        a.core.writer_yield(&c("t")).unwrap(),
+        Some(WriterYield::NotDeclared)
+    );
+    // Aborted: the conversation stays here and its worker comes back.
+    let t = a.t();
+    a.core.release_handover(t, &c("t")).unwrap();
+    a.drain();
+    assert!(a.started.iter().any(|(s, _)| s == &sid));
+}
+
+#[test]
+fn without_writer_evidence_the_worker_is_not_ended() {
+    let mut cap = caps();
+    cap.external_writer = true;
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), cap);
+    let sid = a.conversation("t", "alpha");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let t = a.t();
+    assert!(matches!(
+        a.core.end_writer(t, &c("t")),
+        Err(CoreError::NoWriterEvidence(_))
+    ));
+    a.drain();
+    assert!(!a.ended.contains(&sid));
+    assert!(a.core.rest(&c("t")).unwrap().worker);
+}
+
+#[test]
+fn a_restart_under_the_handover_hold_does_not_bring_the_writer_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut a = Sim::with(spaced("a"), Store::open(&path).unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let t = a.t();
+    a.core.end_writer(t, &c("t")).unwrap();
+    a.drain();
+    let now = a.now + 10;
+    drop(a);
+    let mut a = Sim::reopen(&path, spaced("a"), caps(), now);
+    assert!(!a.started.iter().any(|(s, _)| s == &sid), "{:?}", a.started);
+    // Without a worker there is no evidence until the handover resolves:
+    // aborted, the worker comes back.
+    let t = a.t();
+    a.core.release_handover(t, &c("t")).unwrap();
+    a.drain();
+    assert!(a.started.iter().any(|(s, _)| s == &sid));
+}

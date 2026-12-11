@@ -36,15 +36,26 @@ step taken out of order is refused.
    Place the hold on the outgoing engine, naming the handover
    (`hold {conversation, handover: ID}`). No new turn starts; native goal
    continuation is suppressed; a running turn finishes first (C5).
-3. **Rest.** Wait until the outgoing engine is at rest. For the new core, `rest` reports `at_rest`: no running turn, nothing submitting, no delivery in flight. For the old engine: no native turn running and no active goal. Then `at-rest ID`. It is refused in two cases; wait and retry:
+3. **Rest and one writer.** On the new core, wait until `rest` shows the
+   conversation quiet under the hold: no running turn, nothing submitting,
+   no delivery in flight. Then ask the adapter for a probe under the hold
+   (`probe`) and call `end-writer`. It takes the external writer's
+   evidence and ends the session's worker, so no writer of the native
+   session is left on the outgoing side. Without evidence it is refused and
+   the worker stays. `rest.at_rest` is true only once the worker is gone.
+   A restart under the hold does not bring the worker back; an aborted
+   handover does (`release_handover`).
+   On the old engine: no native turn running (the old engine writes the
+   native session only inside a turn) and no active goal.
+   Then `at-rest ID`. It is refused in two cases; wait and retry:
    - while a direct admission granted before step 1 is unconfirmed (at most `DIRECT_LEASE_MS`);
    - while the outgoing engine has reserved journal items it has not applied.
-4. **External writer.** Ask the adapter for a probe under the hold
-   (`probe`), then read `rest.writer`:
+4. **External writer.** Record the evidence `end-writer` returned:
    - `not_declared`: `writer ID not-declared`;
    - `yielded` with evidence: `writer ID 'EVIDENCE'`;
-   - nothing: `writer ID none`. The handover is aborted and the conversation
-     **stays** on its engine. A quiet console is not evidence.
+   - refused (no evidence): `writer ID none`. The handover is aborted and
+     the conversation **stays** on its engine, with its worker back. A quiet
+     console is not evidence.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
    bundle's digest. From the old engine: `telecodex continuity export --store
    DB --topic KEY --out BASE.json.gz` (R1); keep `BASE.json.gz`, R3 completes

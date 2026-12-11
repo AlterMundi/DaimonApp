@@ -38,7 +38,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from goals_io import Goals  # noqa: E402  the old engine's journey fixture
-from harness import Entry, run  # noqa: E402
+from harness import Entry, quiesce_new_engine, run  # noqa: E402
 
 ENTRY, ADAPTER, OLD, FLAG, BRIDGE = (str(pathlib.Path(p).resolve()) for p in sys.argv[1:6])
 KEY = '100:7'
@@ -204,12 +204,11 @@ def real_old_engine_flip():
         # ---- R3: new -> old ------------------------------------------
         h = f.flag('begin', KEY, 'old', 600000)
         new.request('POST', '/v1/handover/hold', {'conversation': KEY, 'handover': h['id']})
-        new.wait('new at rest', lambda _: new.request('GET', f'/v1/handover/rest/{KEY}').get('at_rest'))
+        # No writer of the native session left on the new core: evidence
+        # taken under the hold, then its worker ended.
+        evidence = quiesce_new_engine(new, KEY)
         f.flag('at-rest', h['id'])
-        new.request('GET', f'/v1/handover/probe/{KEY}')
-        wait('writer evidence', lambda: new.request('GET', f'/v1/handover/rest/{KEY}')['writer'] is not None, 5)
-        writer = new.request('GET', f'/v1/handover/rest/{KEY}')['writer']
-        f.flag('writer', h['id'], 'not-declared' if writer['writer'] == 'not_declared' else writer['evidence'])
+        f.flag('writer', h['id'], evidence)
         core = new.request('GET', f'/v1/handover/export/{KEY}')
         f.flag('exported', h['id'], core['digest'])
         f.flag('positioned', h['id'])
@@ -374,12 +373,9 @@ def real_daimonapp_send():
         # R3 back: the old engine has the input settled, never runs it.
         h = flag('begin', key, 'old', 600000)
         new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
-        new.wait('rest', lambda _: new.request('GET', f'/v1/handover/rest/{key}').get('at_rest'))
+        evidence = quiesce_new_engine(new, key)
         flag('at-rest', h['id'])
-        new.request('GET', f'/v1/handover/probe/{key}')
-        wait('writer evidence', lambda: new.request('GET', f'/v1/handover/rest/{key}')['writer'] is not None, 5)
-        w = new.request('GET', f'/v1/handover/rest/{key}')['writer']
-        flag('writer', h['id'], 'not-declared' if w['writer'] == 'not_declared' else w['evidence'])
+        flag('writer', h['id'], evidence)
         core = new.request('GET', f'/v1/handover/export/{key}')
         flag('exported', h['id'], core['digest'])
         flag('positioned', h['id'])

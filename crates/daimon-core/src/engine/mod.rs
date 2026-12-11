@@ -179,6 +179,9 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// Writer evidence taken by [`Core::end_writer`] for a handover in
+    /// progress (not stored: a restart takes it again).
+    pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
@@ -295,6 +298,7 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            handover_evidence: BTreeMap::new(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),

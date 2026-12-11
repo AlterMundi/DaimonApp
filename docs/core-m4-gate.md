@@ -104,6 +104,18 @@ old engine), `scripts/core_boundaries.py` 0 findings.
 | Improvement | Report status and R2/R3 | Status above; R2 says what the hold is in each direction | runbooks |
 | Improvement | Deterministic sync points | Crash points right after the reservation in both engines. A direct admission is held open across `begin` in the flag tests. The import → activation window is covered by `j_flip.py`, where the new process is killed right after the flip, before activation | as above |
 
+## Adversarial review r2 (SabioAstra), how each point is resolved
+
+The saved review file holds only its opening line (the review's focus: when
+each engine may write during both directions of the handover, and what
+happens to a message if the process falls before confirming its
+application). The points below are the ones the coordinator named from it.
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | Rest could be declared with a writer still present: `at_rest` looked at turns, submissions and deliveries, while the session's worker (a writer of the native session, and the console's link) stayed alive on the outgoing core until the flip | `Rest` now carries `worker`; `at_rest` requires it gone. `Core::end_writer` (entry: `POST /v1/handover/end-writer`) runs only when the conversation is quiet under the hold, takes the writer evidence (refused without it, `NoWriterEvidence`: the worker stays) and ends the worker. The evidence is kept for the handover. A restart under a handover hold starts no worker (`start_workers` skips it). An aborted handover (stop, lease expiry, orphan hold) releases the hold through `release_handover`, which brings the worker back. Retirement releases the holds without that restart. The journeys take rest only through `quiesce_new_engine` (quiet → probe → end-writer → at rest) | Core tests `rest_needs_the_worker_ended_after_the_writer_evidence_and_an_abort_brings_it_back`, `without_writer_evidence_the_worker_is_not_ended`, `a_restart_under_the_handover_hold_does_not_bring_the_writer_back`. `j_flip.py` (4 cases, including J16 and the stop during the flip) and `j_flip_old.py` in both directions |
+| 2 | A failed action was confirmed: both engines acknowledged a journal item after applying it whatever the result, so a transient failure (store busy, core call refused) lost it | Each apply now returns whether its effect is durable, or whether the item is refused for good (unreadable, no content, an unknown conversation). Only then is it acknowledged; otherwise it stays reserved and unconfirmed. Before taking new items, the next pass applies it again from `unapplied`, and `at-rest` stays refused while it is pending. The old engine does the same: a Telegram update whose take failed, a web submission not accepted, or a return not retained is not confirmed | `crates/daimon-test-entry/src/flag.rs` `apply`/`drain`, `src/app/telegram_ingress.rs` `engine_flag_loop`; the existing crash journeys (reserve without confirm, then restart) still pass |
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |
