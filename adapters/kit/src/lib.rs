@@ -1,0 +1,29 @@
+//! # daimon-adapter-kit
+//!
+//! The shared runtime of the production adapters (core-spec A.3, M3): the
+//! contract loop, two-phase submit, steering, interrupts, the stop-hook
+//! continuation that asks the core before every native continuation, the
+//! controller bridge (an MCP helper the harness launches), the adapter's own
+//! journal of each native session and recovery after a restart.
+//!
+//! A harness adapter implements [`Backend`]: it translates between the
+//! harness's native protocol and the normalized [`Native`] events. Everything
+//! the adapter and its helpers need comes from its arguments and the
+//! contract's explicit configuration, never from the ambient environment
+//! (F16). See ADR 0007.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod args;
+pub mod bridge;
+pub mod child;
+pub mod driver;
+pub mod journal;
+pub mod mcp;
+pub mod render;
+
+pub use args::{Args, Mode};
+pub use child::Proc;
+pub use driver::{Backend, End, Kit, Msg, Native, OpenReq, main_with};
+pub use journal::{JTurn, Journal};

@@ -1,0 +1,361 @@
+//! Console mode: the interactive Claude Code console in its own tmux
+//! server, which outlives any one worker. Hooks reach the adapter through
+//! the bridge socket; the transcript is followed for drafts and answers.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
+use daimon_core::model::Spend;
+use serde_json::{Value, json};
+
+use crate::transcript;
+
+#[derive(Default)]
+pub struct Console {
+    tmux: String,
+    socket: PathBuf,
+    workspace: PathBuf,
+    args: Vec<String>,
+    survived: bool,
+    pub transcript: Option<String>,
+    offset: u64,
+    stops: HashMap<String, Sender<Value>>,
+    seq: u64,
+    ticks: u32,
+}
+
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+impl Console {
+    fn tmux(&self, args: &[&str]) -> bool {
+        Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(args)
+            .env_clear()
+            .env("TERM", "xterm-256color")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    fn alive(&self) -> bool {
+        self.tmux(&["has-session", "-t", "main"])
+    }
+
+    fn launch(
+        &mut self,
+        kit: &mut Kit,
+        workspace: &PathBuf,
+        resume: bool,
+        timeout_ms: u64,
+    ) -> Result<(), String> {
+        let program = kit.args.native.clone().ok_or("no --native program")?;
+        let mut argv: Vec<String> = kit.args.native_args.clone();
+        argv.extend(self.args.iter().cloned());
+        if let Some(i) = argv
+            .iter()
+            .position(|a| a == "--session-id" || a == "--resume")
+        {
+            argv[i] = if resume { "--resume" } else { "--session-id" }.into();
+        }
+        let env: Vec<String> = kit
+            .args
+            .env
+            .iter()
+            .map(|(k, v)| quote(&format!("{k}={v}")))
+            .collect();
+        let cmd = format!(
+            "exec /usr/bin/env -i {} {} {}",
+            env.join(" "),
+            quote(&program),
+            argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+        );
+        let ws = workspace.display().to_string();
+        if !self.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "main",
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "-c",
+            &ws,
+            &cmd,
+        ]) {
+            return Err("tmux could not start the console".into());
+        }
+        let started = kit.wait_msg(Duration::from_millis(timeout_ms), |m| {
+            matches!(m, Msg::Bridge { request, .. } if request["kind"] == "hook" && request["event"] == "SessionStart")
+        });
+        match started {
+            Some(Msg::Bridge { request, reply }) => {
+                if let Some(t) = request["input"]["transcript_path"].as_str() {
+                    self.transcript = Some(t.into());
+                }
+                let _ = reply.send(json!({}));
+                self.workspace.clone_from(workspace);
+                Ok(())
+            }
+            _ if self.alive() => {
+                self.tmux(&["kill-server"]);
+                Err("unconfirmed".into())
+            }
+            _ => Err("the console did not start in the workspace".into()),
+        }
+    }
+
+    fn timeout(kit: &Kit) -> u64 {
+        kit.args
+            .option("start-timeout-ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30_000)
+    }
+
+    pub fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
+        let native = req
+            .native
+            .clone()
+            .or_else(|| req.fresh.clone())
+            .unwrap_or_else(crate::new_session_id);
+        self.tmux = kit.args.option("tmux").unwrap_or("tmux").into();
+        self.socket = bridge::socket_path(&kit.args.state_dir, &format!("tmux:{native}"));
+        let hook = |event: &str| {
+            let command = [
+                req.helper.as_str(),
+                "--hook",
+                &req.socket.display().to_string(),
+                event,
+            ]
+            .iter()
+            .map(|a| quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+            json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 3600 }] }])
+        };
+        let settings = json!({ "hooks": {
+            "SessionStart": hook("SessionStart"), "UserPromptSubmit": hook("UserPromptSubmit"), "Stop": hook("Stop") } });
+        let path = kit.args.state_dir.join(format!(
+            "console-{}.json",
+            daimon_adapter_kit::journal::safe(&native)
+        ));
+        std::fs::write(&path, settings.to_string()).map_err(|e| e.to_string())?;
+        self.args = crate::common_args(kit, req, &native, req.started)?;
+        self.args.push("--settings".into());
+        self.args.push(path.display().to_string());
+        self.workspace = PathBuf::from(&req.workspace);
+        if self.alive() {
+            // The console outlived the previous worker: take it over.
+            self.survived = true;
+        } else {
+            let ws = self.workspace.clone();
+            self.launch(kit, &ws, req.started, Self::timeout(kit))?;
+        }
+        Ok(native)
+    }
+
+    pub fn busy(&mut self, _kit: &mut Kit) -> bool {
+        self.survived && self.alive()
+    }
+
+    pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
+        if self.alive() {
+            return Ok(());
+        }
+        let ws = self.workspace.clone();
+        let resume = self.transcript.is_some();
+        self.launch(kit, &ws, resume, Self::timeout(kit))
+    }
+
+    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
+        let buffer = kit
+            .args
+            .state_dir
+            .join(format!("paste-{}", std::process::id()));
+        std::fs::write(&buffer, text).map_err(|e| e.to_string())?;
+        let b = buffer.display().to_string();
+        let ok = self.tmux(&["load-buffer", "-b", "gw", &b])
+            && self.tmux(&["paste-buffer", "-p", "-d", "-b", "gw", "-t", "main"]);
+        let _ = std::fs::remove_file(&buffer);
+        if !ok {
+            return Err("the console did not take the paste".into());
+        }
+        let settle = kit
+            .args
+            .option("paste-settle-ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(150);
+        std::thread::sleep(Duration::from_millis(settle));
+        if self.tmux(&["send-keys", "-t", "main", "Enter"]) {
+            Ok(())
+        } else {
+            Err("the console did not take Enter".into())
+        }
+    }
+
+    pub fn interrupt(&mut self, _kit: &mut Kit) {
+        self.tmux(&["send-keys", "-t", "main", "Escape"]);
+    }
+
+    /// New transcript entries as native events.
+    fn drain(&mut self) -> Vec<Native> {
+        let Some(path) = self.transcript.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for e in transcript::read_new(&path, &mut self.offset) {
+            let text = transcript::text(&e["message"]["content"]);
+            match e["type"].as_str() {
+                Some("user") if text.starts_with("[Request interrupted") => {
+                    out.push(Native::Ended(End::Interrupted));
+                }
+                Some("user") if !text.trim().is_empty() => out.push(Native::Prompted(text)),
+                Some("assistant") if e["isApiErrorMessage"] == true => {
+                    let low = text.to_lowercase();
+                    out.push(Native::Ended(if low.contains("limit") {
+                        End::Quota {
+                            reset: None,
+                            worked: false,
+                        }
+                    } else if low.contains("overload") {
+                        End::Busy
+                    } else {
+                        End::Failed(text)
+                    }));
+                }
+                Some("assistant") => {
+                    let content = &e["message"]["content"];
+                    if content
+                        .as_array()
+                        .is_some_and(|b| b.iter().any(|x| x["type"] == "tool_use"))
+                    {
+                        let tokens = e["message"]["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                        out.push(Native::Work(Spend { tokens, seconds: 0 }));
+                    }
+                    if !text.trim().is_empty() {
+                        out.push(Native::Part(text));
+                    }
+                    if e["message"]["stop_reason"] == "end_turn" {
+                        out.push(Native::Ended(End::Completed));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+        let mut out = self.drain();
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(20) && !self.workspace.as_os_str().is_empty() && !self.alive()
+        {
+            out.push(Native::Gone);
+        }
+        out
+    }
+
+    pub fn hook(&mut self, event: &str, input: &Value, reply: Sender<Value>) -> Vec<Native> {
+        if let Some(t) = input["transcript_path"].as_str() {
+            if self.transcript.as_deref() != Some(t) {
+                self.offset = 0;
+            }
+            self.transcript = Some(t.into());
+        }
+        let mut out = self.drain();
+        match event {
+            "UserPromptSubmit" => {
+                out.push(Native::Prompted(
+                    input["prompt"].as_str().unwrap_or_default().into(),
+                ));
+                let _ = reply.send(json!({}));
+            }
+            "Stop" => {
+                self.seq += 1;
+                let token = format!("stop-{}", self.seq);
+                self.stops.insert(token.clone(), reply);
+                out.push(Native::StopHook(token));
+            }
+            _ => {
+                let _ = reply.send(json!({}));
+            }
+        }
+        out
+    }
+
+    pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
+        if let Some(reply) = self.stops.remove(token) {
+            let output =
+                prompt.map_or(Value::Null, |p| json!({ "decision": "block", "reason": p }));
+            let _ = reply.send(json!({ "output": output }));
+        }
+    }
+
+    pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
+        let target = PathBuf::from(workspace);
+        if !target.is_dir() {
+            return Err(format!("{workspace} is not a directory"));
+        }
+        let old = self.workspace.clone();
+        self.tmux(&["kill-server"]);
+        let moved = self
+            .transcript
+            .as_deref()
+            .and_then(|t| transcript::relocate(t, workspace));
+        let resume = moved.is_some();
+        if let Some(t) = moved {
+            self.transcript = Some(t);
+            self.offset = u64::MAX;
+        }
+        match self.launch(kit, &target, resume, 1_500) {
+            Ok(()) => {
+                self.skip_to_end();
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(t) = self
+                    .transcript
+                    .as_deref()
+                    .and_then(|t| transcript::relocate(t, &old.display().to_string()))
+                {
+                    self.transcript = Some(t);
+                }
+                let _ = self.launch(kit, &old, resume, Self::timeout(kit));
+                self.skip_to_end();
+                Err(if e == "unconfirmed" {
+                    "silent".into()
+                } else {
+                    e
+                })
+            }
+        }
+    }
+
+    fn skip_to_end(&mut self) {
+        self.offset = self
+            .transcript
+            .as_deref()
+            .and_then(|t| std::fs::metadata(t).ok())
+            .map_or(0, |m| m.len());
+    }
+
+    pub fn kill(&mut self, _kit: &mut Kit) {
+        self.tmux(&["kill-server"]);
+    }
+
+    pub fn reset(&mut self, kit: &mut Kit) {
+        self.tmux(&["kill-server"]);
+        self.survived = false;
+        let ws = self.workspace.clone();
+        let resume = self.transcript.is_some();
+        let _ = self.launch(kit, &ws, resume, Self::timeout(kit));
+        self.skip_to_end();
+    }
+}

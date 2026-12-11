@@ -37,10 +37,14 @@ pub use cases::{Case, all_cases};
 pub struct AdapterSpec {
     /// Executable.
     pub program: PathBuf,
+    /// Arguments after `--profile P --state-dir D` (an adapter's own
+    /// configuration, for example its native harness).
+    pub args: Vec<String>,
 }
 
 struct SuiteLauncher {
     program: PathBuf,
+    args: Vec<String>,
     profile: String,
     state_dir: PathBuf,
 }
@@ -52,6 +56,7 @@ impl Launcher for SuiteLauncher {
             .arg(&self.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)
+            .args(&self.args)
             .env_clear();
         Some(cmd)
     }
@@ -118,6 +123,10 @@ impl Ctx {
         };
         ctx.boot()?;
         let now = Timestamp::now();
+        let workspaces: std::collections::HashMap<&str, String> = ["c1", "c2", "arbiter"]
+            .iter()
+            .map(|id| (*id, ctx.workspace(id)))
+            .collect();
         let core = ctx.core();
         for (id, arbiter) in [("c1", false), ("c2", false), ("arbiter", true)] {
             core.create_conversation(
@@ -126,7 +135,7 @@ impl Ctx {
                     id: ConversationId::new(id),
                     owner: "suite".into(),
                     participants: vec![HumanId::new(HUMAN)],
-                    workspace: format!("/workspaces/{id}"),
+                    workspace: workspaces[id].clone(),
                     embodiment: Embodiment {
                         being: "suite-being".into(),
                         embodiment: "suite-body".into(),
@@ -168,12 +177,23 @@ impl Ctx {
         self.dir.path().join("adapter")
     }
 
+    /// A workspace directory of this context, created (real harnesses run
+    /// in their workspace). Names ending in `#silent` or `#fail` are the
+    /// relocation directives: a fixture harness never confirms, or refuses,
+    /// that workspace.
+    pub fn workspace(&self, name: &str) -> String {
+        let p = self.dir.path().join("workspaces").join(name);
+        let _ = std::fs::create_dir_all(&p);
+        p.display().to_string()
+    }
+
     fn boot(&mut self) -> Result<(), String> {
         let store = Store::open(&self.store_path()).map_err(|e| e.to_string())?;
         let core =
             Core::open(store, self.config.clone(), Timestamp::now()).map_err(|e| e.to_string())?;
         let launcher = SuiteLauncher {
             program: self.adapter.program.clone(),
+            args: self.adapter.args.clone(),
             profile: self.profile.clone(),
             state_dir: self.state_dir(),
         };
@@ -393,6 +413,7 @@ pub fn descriptor(
         .arg(profile)
         .arg("--state-dir")
         .arg(dir.path())
+        .args(&adapter.args)
         .env_clear()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

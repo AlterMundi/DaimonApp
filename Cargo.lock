@@ -247,6 +247,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-adapter-acp"
+version = "0.1.0"
+dependencies = [
+ "daimon-adapter-kit",
+ "daimon-core",
+ "serde_json",
+]
+
+[[package]]
+name = "daimon-adapter-claude"
+version = "0.1.0"
+dependencies = [
+ "daimon-adapter-kit",
+ "daimon-core",
+ "serde_json",
+]
+
+[[package]]
+name = "daimon-adapter-codex"
+version = "0.1.0"
+dependencies = [
+ "daimon-adapter-kit",
+ "daimon-core",
+ "serde_json",
+]
+
+[[package]]
+name = "daimon-adapter-kit"
+version = "0.1.0"
+dependencies = [
+ "daimon-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "daimon-adapter-reference"
 version = "0.1.0"
 dependencies = [

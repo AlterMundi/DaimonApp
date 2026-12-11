@@ -138,9 +138,11 @@ impl Core {
             } => self.on_continuation_request(sid, request, goal_revision),
             AdapterEvent::GoalSynced { .. } => {}
             AdapterEvent::Relocated { workspace } => self.on_relocated(sid, workspace),
-            AdapterEvent::RelocateFailed { .. } => {
+            AdapterEvent::RelocateFailed { workspace, .. } => {
                 // Not settled: the conversation keeps its workspace (F9).
-                if let Some(mut s) = self.state.sessions.get(sid).cloned() {
+                if let Some(mut s) = self.state.sessions.get(sid).cloned()
+                    && workspace.is_none_or(|w| s.relocating_to.as_ref() == Some(&w))
+                {
                     s.relocating_to = None;
                     self.put_session(s);
                 }
@@ -582,11 +584,19 @@ impl Core {
                 }
             }
             let target = o.refers_to.clone().unwrap_or_else(|| oid.clone());
+            // Still waiting while the consultation is open, and also when it
+            // returned (or expired) before this turn ended but its return is
+            // not part of this turn: the return's own turn answers (F14).
             let awaiting = self.original(&target).is_ok_and(|t| {
                 matches!(
                     t.obligation.as_ref().map(|ob| &ob.state),
                     Some(ObligationState::AwaitingConsultation { consultation })
-                        if self.state.consultations.get(consultation).is_some_and(|c| c.state == ConsultationState::Open)
+                        if self.state.consultations.get(consultation).is_some_and(|c| match &c.state {
+                            ConsultationState::Open => true,
+                            ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+                                !turn.originals.contains(original)
+                            }
+                        })
                 )
             });
             let key = (

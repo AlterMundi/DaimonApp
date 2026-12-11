@@ -17,11 +17,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
+    ('adapter kit (shared by the production adapters)', ['adapters/kit/src'], 1_500, 'adapter'),
+    ('adapter: claude (sdk and console modes)', ['adapters/claude-contract/src'], 1_500, 'adapter'),
+    ('adapter: codex', ['adapters/codex-contract/src'], 1_500, 'adapter'),
+    ('adapter: acp family (qwen, goose, antigravity, muse, minimax)', ['adapters/acp-contract/src'], 1_500, 'adapter'),
     ('modules (none yet)', [], 30_000, 'modules'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
     ('core tests', ['crates/daimon-core/tests'], None, 'test'),
     ('conformance suite', ['tests/adapter_conformance/src', 'tests/adapter_conformance/tests'], None, 'test'),
     ('core journeys', ['tests/core_journeys'], None, 'test'),
+    ('native fixture harnesses', ['tests/native_fixtures'], None, 'test'),
+    ('M3 routes, journeys and soak', ['tests/core_routes'], None, 'test'),
 ]
 
 # Today's engine, for comparison (A.5 "Today").

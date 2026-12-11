@@ -329,6 +329,13 @@
             "reason": {
               "description": "Why.",
               "type": "string"
+            },
+            "workspace": {
+              "description": "The workspace that was refused (contract 1.1). A failure of an\nolder relocation never cancels a newer one.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

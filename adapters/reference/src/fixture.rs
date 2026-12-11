@@ -338,6 +338,7 @@ impl Fixture {
                 if workspace.ends_with("#fail") {
                     Self::emit(&AdapterEvent::RelocateFailed {
                         reason: "fixture refused the move".into(),
+                        workspace: Some(workspace),
                     });
                     return;
                 }

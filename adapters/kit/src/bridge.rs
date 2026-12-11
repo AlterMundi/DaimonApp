@@ -1,0 +1,110 @@
+//! The bridge between the adapter and the helpers the harness launches (the
+//! MCP helper and hook helpers): a Unix socket, one JSON request and one
+//! JSON reply per connection. A helper finds the adapter only through the
+//! socket path in its own arguments (F16).
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::driver::Msg;
+
+/// A socket path for a native session under the state directory, or under
+/// the temporary directory when that path would be too long for a socket.
+pub fn socket_path(state_dir: &Path, key: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.bytes().chain(state_dir.display().to_string().bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let name = format!("b-{h:016x}.sock");
+    let local = state_dir.join(&name);
+    if local.as_os_str().len() < 100 {
+        local
+    } else {
+        std::env::temp_dir().join(format!("daimon-adapter-{name}"))
+    }
+}
+
+/// Binds the socket (replacing a stale one) and forwards each request to
+/// the adapter loop as [`Msg::Bridge`].
+pub fn serve(path: &Path, tx: Sender<Msg>) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let tx = tx.clone();
+            std::thread::spawn(move || handle(stream, &tx));
+        }
+    });
+    Ok(())
+}
+
+fn handle(stream: UnixStream, tx: &Sender<Msg>) {
+    let mut line = String::new();
+    let Ok(read) = stream.try_clone() else { return };
+    if BufReader::new(read).read_line(&mut line).is_err() {
+        return;
+    }
+    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+        return;
+    };
+    let (rtx, rrx) = mpsc::channel();
+    if tx
+        .send(Msg::Bridge {
+            request,
+            reply: rtx,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let reply = rrx
+        .recv_timeout(Duration::from_secs(3_600))
+        .unwrap_or_else(|_| json!({ "ok": false, "text": "the adapter did not answer" }));
+    let mut out = stream;
+    let _ = writeln!(out, "{reply}");
+    let _ = out.flush();
+}
+
+/// A helper's call: connects (retrying for `connect_ms`, so a restarting
+/// adapter can take the socket over), sends `request` and waits for the reply.
+pub fn call(path: &Path, request: &Value, connect_ms: u64) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_millis(connect_ms);
+    let stream = loop {
+        match UnixStream::connect(path) {
+            Ok(s) => break s,
+            Err(e) if Instant::now() >= deadline => return Err(e.to_string()),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let mut out = stream.try_clone().map_err(|e| e.to_string())?;
+    writeln!(out, "{request}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&line).map_err(|e| e.to_string())
+}
+
+/// The hook helper: reads the hook input on standard input, asks the
+/// adapter and prints its answer for the harness. A hook that cannot reach
+/// the adapter prints nothing: the harness goes on as if no hook ran.
+pub fn hook_main(socket: &Path, event: &str) -> i32 {
+    let mut input = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+    let input: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+    let request = json!({ "kind": "hook", "event": event, "input": input });
+    if let Ok(reply) = call(socket, &request, 20_000)
+        && let Some(out) = reply.get("output").filter(|o| !o.is_null())
+    {
+        println!("{out}");
+    }
+    0
+}

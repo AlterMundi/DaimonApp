@@ -1,0 +1,203 @@
+"""Fake `codex app-server` (JSON-RPC lines on standard input and output) for
+the conformance suite. It implements the v2 methods the adapter uses:
+initialize, thread/start, thread/resume, thread/read, turn/start, turn/steer
+and turn/interrupt, with turn/started, item/completed, agentMessage deltas,
+error and turn/completed notifications. Threads persist in the state
+directory. No model and no network."""
+import json
+import os
+import pathlib
+import queue
+import sys
+import threading
+import time
+import uuid
+
+from directives import Native, compose, controller, parse, strip
+
+
+class AppServer:
+    def __init__(self, state, argv):
+        self.state = pathlib.Path(state)
+        self.dir = self.state / 'codex-threads'
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.events = queue.Queue()
+        self.deferred = []
+        self.thread = None
+        self.mcp = None
+        self.cwd = os.getcwd()
+
+        def reader():
+            for line in sys.stdin:
+                try:
+                    self.events.put(json.loads(line))
+                except ValueError:
+                    pass
+            self.events.put('EOF')
+        threading.Thread(target=reader, daemon=True).start()
+
+    # ---- plumbing -----------------------------------------------------
+    def emit(self, obj):
+        obj.setdefault('jsonrpc', '2.0')
+        sys.stdout.write(json.dumps(obj) + '\n')
+        sys.stdout.flush()
+
+    def note(self, method, params):
+        self.emit({'method': method, 'params': {'threadId': self.thread['id'] if self.thread else None, **params}})
+
+    def ok(self, msg, result):
+        self.emit({'id': msg['id'], 'result': result})
+
+    def fail(self, msg, message, info=None):
+        self.emit({'id': msg['id'], 'error': {'code': -32000, 'message': message,
+                                              **({'data': {'codexErrorInfo': info}} if info else {})}})
+
+    def get(self, timeout):
+        if self.deferred:
+            return self.deferred.pop(0)
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def save(self):
+        (self.dir / f"{self.thread['id']}.json").write_text(json.dumps(self.thread))
+
+    def load(self, tid):
+        p = self.dir / f'{tid}.json'
+        return json.loads(p.read_text()) if p.exists() else None
+
+    def configure(self, params):
+        servers = ((params.get('config') or {}).get('mcp_servers') or {})
+        spec = servers.get('daimon')
+        if spec:
+            self.mcp = (spec['command'], spec.get('args', []))
+        if params.get('cwd'):
+            self.cwd = params['cwd']
+
+    # ---- the session --------------------------------------------------
+    def run(self):
+        while True:
+            msg = self.get(1.0)
+            if msg is None:
+                continue
+            if msg == 'EOF':
+                return
+            method = msg.get('method')
+            if 'id' not in msg:
+                continue
+            p = msg.get('params') or {}
+            if method == 'initialize':
+                self.ok(msg, {'userAgent': 'codex-fixture'})
+            elif method == 'thread/start':
+                self.configure(p)
+                self.thread = {'id': str(uuid.uuid4()), 'cwd': self.cwd, 'instructions': p.get('developerInstructions'),
+                               'turns': []}
+                self.native = Native(self.state, self.thread['id'], self.cwd)
+                self.native.record['identity'] = p.get('developerInstructions')
+                self.native.save()
+                self.save()
+                self.ok(msg, {'thread': {'id': self.thread['id']}, 'cwd': self.cwd, 'model': 'fixture'})
+            elif method == 'thread/resume':
+                cwd = p.get('cwd') or ''
+                if cwd.endswith('#silent'):
+                    continue
+                if cwd.endswith('#fail'):
+                    self.fail(msg, 'cannot resume in that directory')
+                    continue
+                t = self.load(p['threadId'])
+                if not t:
+                    self.fail(msg, 'no rollout found for thread id')
+                    continue
+                self.configure(p)
+                self.thread = t
+                self.thread['cwd'] = self.cwd
+                self.native = Native(self.state, t['id'], self.cwd)
+                self.save()
+                self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
+            elif method == 'thread/read':
+                t = self.load(p['threadId']) or {'id': p['threadId'], 'turns': []}
+                self.ok(msg, {'thread': t})
+            elif method == 'turn/start':
+                text = ''.join(i.get('text', '') for i in p.get('input', []))
+                tid = str(uuid.uuid4())
+                self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+                self.turn(tid, text)
+            elif method in ('turn/steer', 'turn/interrupt'):
+                self.fail(msg, 'no active turn')
+            else:
+                self.fail(msg, f'unknown method {method}')
+
+    def item(self, turn, item):
+        turn['items'].append(item)
+        self.save()
+        self.note('item/completed', {'turnId': turn['id'], 'item': item, 'completedAtMs': int(time.time() * 1000)})
+
+    def finish(self, turn, status, error=None):
+        turn['status'] = status
+        if error:
+            turn['error'] = error
+        self.save()
+        self.note('turn/completed', {'turn': {'id': turn['id'], 'status': status, 'items': [], 'error': error}})
+
+    def turn(self, tid, text):
+        turn = {'id': tid, 'status': 'inProgress', 'items': []}
+        self.thread['turns'].append(turn)
+        d = parse(text)
+        earlier = len(self.native.record['history'])
+        self.native.received('submit', text)
+        self.note('turn/started', {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+        for kind, info in (('quota_once', 'usageLimitExceeded'), ('busy_once', 'serverOverloaded')):
+            if d.get(kind) and self.native.once(kind, text):
+                err = {'message': 'refused', 'codexErrorInfo': info}
+                self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
+                return self.finish(turn, 'failed', err)
+        self.item(turn, {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': text}]})
+        if d.get('lost_outcome_once') and self.native.once('lost_outcome', text):
+            self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'x', 'delta': 'Draft of an answer whose outcome will be lost'})
+            while True:
+                if self.get(0.5) == 'EOF':
+                    sys.exit(0)
+        if d.get('quota_after_work') and self.native.once('quota_after_work', text):
+            self.item(turn, {'type': 'commandExecution', 'id': str(uuid.uuid4()), 'command': 'true', 'status': 'completed'})
+            err = {'message': 'usage limit', 'codexErrorInfo': 'usageLimitExceeded'}
+            self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
+            return self.finish(turn, 'failed', err)
+        consulted, hook = controller(self.mcp, d, text)
+        steered = []
+        hold = bool(d.get('hold'))
+        delay = float(d.get('slow') or 40) / 1000.0
+        start = time.monotonic()
+        self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': 'Working'})
+        final = False
+        while hold or time.monotonic() - start < delay:
+            msg = self.get(0.02)
+            if msg is None:
+                continue
+            if msg == 'EOF':
+                final = True
+                break
+            m = msg.get('method')
+            p = msg.get('params') or {}
+            if m == 'turn/interrupt':
+                self.ok(msg, {})
+                return self.finish(turn, 'interrupted')
+            if m == 'turn/steer':
+                if p.get('expectedTurnId') != tid:
+                    self.fail(msg, 'expected turn mismatch')
+                    continue
+                s = ''.join(i.get('text', '') for i in p.get('input', []))
+                steered.append(s)
+                self.native.received('steer', s)
+                turn['items'].append({'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]})
+                self.save()
+                if not d.get('steer_silent'):
+                    self.ok(msg, {'turnId': tid})
+                continue
+            self.deferred.append(msg)
+        for part in compose(text, d, consulted, steered, hook, earlier):
+            self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'm', 'delta': part})
+            self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': part, 'phase': 'final_answer'})
+        self.finish(turn, 'completed')
+        if final:
+            sys.exit(0)

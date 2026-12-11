@@ -368,7 +368,26 @@ fn quota_refused(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         "provider or session changed: {before:?} -> {after:?}"
     );
     ensure!(x.original(&id).answers == 1, "answers");
-    ensure!(x.exposures(&id) == 1, "the refused attempt was exposed");
+    // The refusal is proven before work: either the prompt never reached
+    // the harness (an adapter that knows the quota at prepare, like the
+    // reference), or the harness refused it before any work and the core
+    // recorded the attempt as declined. Either way it is sent once more and
+    // never counted as work.
+    let o = x.original(&id);
+    let refused: Vec<_> = o
+        .attempts
+        .iter()
+        .filter(|a| a.state == AttemptState::NotSent)
+        .collect();
+    ensure!(refused.len() == 1, "refused attempts {:?}", o.attempts);
+    ensure!(
+        x.exposures(&id) == 1
+            || refused[0]
+                .evidence
+                .iter()
+                .any(|e| e.kind == daimon_core::model::EvidenceKind::Declined),
+        "the refused attempt was exposed and not declined"
+    );
     Ok(())
 }
 
@@ -590,8 +609,14 @@ fn interrupt_one(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let c1 = ConversationId::new("c1");
+    let (home, silent, refused, moved) = (
+        x.workspace("c1"),
+        x.workspace("moved#silent"),
+        x.workspace("refused#fail"),
+        x.workspace("moved"),
+    );
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/moved#silent".into())
+        .relocate(Timestamp::now(), &c1, silent)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.idle(500)?;
@@ -602,12 +627,12 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .find(|c| c.id == c1)
         .ok_or("c1")?;
     ensure!(
-        v.workspace == "/workspaces/c1",
+        v.workspace == home,
         "settled without confirmation: {}",
         v.workspace
     );
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/refused#fail".into())
+        .relocate(Timestamp::now(), &c1, refused)
         .map_err(|e| e.to_string())?;
     x.apply();
     x.idle(300)?;
@@ -617,15 +642,15 @@ fn relocate(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .into_iter()
         .find(|c| c.id == c1)
         .ok_or("c1")?;
-    ensure!(v.workspace == "/workspaces/c1", "settled on failure");
+    ensure!(v.workspace == home, "settled on failure");
     x.core()
-        .relocate(Timestamp::now(), &c1, "/workspaces/moved".into())
+        .relocate(Timestamp::now(), &c1, moved.clone())
         .map_err(|e| e.to_string())?;
     x.apply();
     x.wait("relocated", Duration::from_secs(5), |o| {
-        o.conversations.iter().any(|c| {
-            c.id.as_str() == "c1" && c.workspace == "/workspaces/moved" && c.relocating_to.is_none()
-        })
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.workspace == moved && c.relocating_to.is_none())
     })?;
     Ok(())
 }
@@ -981,6 +1006,9 @@ fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.wait_outcome(&correction, "settled")?;
     x.idle(300)?;
     let o = x.obs();
+    if std::env::var_os("SUITE_TRACE").is_some() {
+        eprintln!("{}", x.host().trace.join("\n"));
+    }
     let cons = &o.consultations[0];
     ensure!(
         matches!(cons.state, ConsultationState::Returned { .. }),
@@ -993,9 +1021,14 @@ fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     );
     ensure!(
         x.original(&ask).answers == 1,
-        "human original answered {} times",
-        x.original(&ask).answers
+        "human original answered {} times: {:?}",
+        x.original(&ask).answers,
+        o.deliveries
+            .iter()
+            .map(|d| (d.turn.clone(), d.kind, d.covers.clone(), d.text.clone()))
+            .collect::<Vec<_>>(),
     );
+
     let finals = answers(&o, "c1", DeliveryKind::Answer);
     ensure!(
         finals.len() == 1,

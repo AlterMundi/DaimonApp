@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 0 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 1 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -456,6 +456,10 @@ pub enum AdapterEvent {
     RelocateFailed {
         /// Why.
         reason: String,
+        /// The workspace that was refused (contract 1.1). A failure of an
+        /// older relocation never cancels a newer one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
     /// Result of `probe`.
     Probed {
