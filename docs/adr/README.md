@@ -11,4 +11,4 @@ marked superseded.
 | [0004](0004-answers-from-originals.md) | Answers are addressed from the originals; consultations carry references | accepted |
 | [0005](0005-reference-adapter.md) | The reference adapter is a Rust process with a fixture backend | accepted |
 | [0006](0006-plan-decisions.md) | Decisions the core plan already makes | accepted |
-| [0007](0007-engine-flag-and-handover-journal.md) | One engine flag, one ingress journal, one conditional write (M4) | accepted |
+| [0008](0008-engine-flag-and-handover-journal.md) | One engine flag, one ingress journal, one conditional write (M4) | accepted |

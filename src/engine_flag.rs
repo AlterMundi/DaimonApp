@@ -1,4 +1,4 @@
-//! The engine flag in the old engine (core-spec §5 M4, ADR 0007).
+//! The engine flag in the old engine (core-spec §5 M4, ADR 0008).
 //!
 //! Every entry point of this engine (Telegram and TeleDaimon's owner-socket
 //! admission, the web client's input submission, Matrix, mailbox and

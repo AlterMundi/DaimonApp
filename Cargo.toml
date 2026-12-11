@@ -50,7 +50,7 @@ repository = "https://github.com/AlterMundi/telecodex"
 description = "Telegram bridge for a local Codex CLI instance"
 
 [dependencies]
-# The engine flag (core M4, ADR 0007): the only new crate the old engine uses.
+# The engine flag (core M4, ADR 0008): the only new crate the old engine uses.
 daimon-engine-flag = { path = "crates/daimon-engine-flag" }
 daimon-a2a = { git = "https://github.com/AlterMundi/daimon-a2a", rev = "b4f8e81c5fb13d9e19bcef46280fde875c6cd508" }
 anyhow = "1.0.98"

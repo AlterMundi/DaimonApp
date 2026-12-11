@@ -1,7 +1,7 @@
 # R2: Move a conversation to the new engine
 
 Core plan [§5.1 R2](../core-spec.md), as amended by review B1; mechanism in
-[ADR 0007](../adr/0007-engine-flag-and-handover-journal.md). This is the
+[ADR 0008](../adr/0008-engine-flag-and-handover-journal.md). This is the
 only supported way to change which engine serves a conversation. The way
 back is [R3](core-rollback-conversation.md).
 
