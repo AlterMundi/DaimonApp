@@ -32,13 +32,13 @@ unchanged.
 | Route | Adapter, profile | Passed | Failed | Skipped (capability not declared) |
 |---|---|---:|---:|---:|
 | `claude-sdk` | claude, `sdk` | 28 | 0 | 1 (`external_writer`) |
-| `claude-console` | claude, `console` | 29 | 0 | 0 |
+| `claude-console` | claude, `console` | 29 | 0 | 54.6 |
 | `codex` | codex, `app-server` | 28 | 0 | 1 (`external_writer`) |
-| `acp-qwen` | acp, `qwen` | 18 | 0 | 11 |
-| `acp-goose` | acp, `goose` | 18 | 0 | 11 |
-| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 11 |
-| `acp-muse` | acp, `muse` | 18 | 0 | 11 |
-| `acp-minimax` | acp, `minimax` | 22 | 0 | 7 |
+| `acp-qwen` | acp, `qwen` | 18 | 0 | 67.1 |
+| `acp-goose` | acp, `goose` | 18 | 0 | 63.1 |
+| `acp-antigravity` | acp, `antigravity` | 18 | 0 | 53.5 |
+| `acp-muse` | acp, `muse` | 18 | 0 | 59.3 |
+| `acp-minimax` | acp, `minimax` | 22 | 0 | 58.3 |
 
 After the merge of M2 round 2 the suite has 27 cases (the new one: a worker
 serving as another identity leaves originals queued). Codex now declares a
@@ -102,11 +102,11 @@ routes per chat, as the old engine does in a private chat.
   every invariant 0. Its per-route figures are committed as
   [`tests/core_routes/old-engine-baseline-itaca-20261211.json`](../tests/core_routes/old-engine-baseline-itaca-20261211.json),
   which the new soak reads.
-- New engine (review round 3): `tests/core_routes/soak.py target/debug
-  --minutes 15` (load average 6.1-11.4 at the start from other builds on the
-  host, 2.2-4.3 at the end). 357 originals over eight routes, 44 warm samples
-  per route, every invariant 0 (steady and with faults), all eight faults
-  observed and held, each fault's topic served again, exit 0.
+- New engine (review round 6, `853b67aa`): `tests/core_routes/soak.py
+  target/debug --minutes 15` (load average 1.7-2.3). 377 originals over
+  eight routes, 44 warm samples per route, every invariant 0 (steady and with
+  faults), all eight faults contained with their specific evidence, each
+  fault's topic served again, exit 0.
 
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
@@ -125,14 +125,14 @@ Added first-text p95, warm (ms):
 
 | Route | Old engine (baseline) | Gate: baseline + 250 | New engine |
 |---|---:|---:|---:|
-| `claude-sdk` | 620.4 | 870.4 | 72.0 |
-| `claude-console` | 1.0 | 251.0 | 54.6 |
-| `codex` | 11.3 | 261.3 | 73.4 |
-| `acp-qwen` | 17.9 | 267.9 | 57.0 |
-| `acp-goose` | — (acp-qwen used) | 267.9 | 65.4 |
-| `acp-antigravity` | — (acp-qwen used) | 267.9 | 46.8 |
-| `acp-muse` | — (acp-qwen used) | 267.9 | 61.8 |
-| `acp-minimax` | — (acp-qwen used) | 267.9 | 61.6 |
+| `acp-antigravity` | — (acp-qwen used) | 267.9 | 53.3 |
+| `acp-goose` | — (acp-qwen used) | 267.9 | 50.6 |
+| `acp-minimax` | — (acp-qwen used) | 267.9 | 61 |
+| `acp-muse` | — (acp-qwen used) | 267.9 | 63.2 |
+| `acp-qwen` | 17.9 | 267.9 | 51.1 |
+| `claude-console` | 1.0 | 251.0 | 58.1 |
+| `claude-sdk` | 620.4 | 870.4 | 66.5 |
+| `codex` | 11.3 | 261.3 | 68 |
 
 Caveats: the new engine runs as a debug build, the old as release; the new
 soak takes the direct native baseline as zero (conservative). Fixtures
@@ -272,6 +272,114 @@ Improvements:
   answered real turns; Qwen is refused by the provider (403, model access);
   MiniMax refused for balance. The documented kit overrun is accepted by the
   reviewer.
+
+## Review round 4 (SabioAstra, M3 r2), point by point
+
+Branch merged with `feat/m2-core` at `2a0ecaba` first.
+
+1. **A continuation could mix audiences.** Fixed by the merged M2 rule: a
+   turn's audience is fixed when it is created; a turn with no originals yet
+   (a continuation) has the audience everyone, so only originals for
+   everyone are steered into it, before or after any acknowledgement. Core
+   test `continuation_audience_fixed_before_first_ack`: a private and a
+   public original arrive while a continuation runs, before any
+   acknowledgement; only the public one is offered, the continuation never
+   covers the private one (so no draft of it is projected there), and each
+   destination receives only its own answer.
+2. **A continuation could reach the model without its journal entry.**
+   Fixed: the kit writes the continuation turn first; if that fails it
+   releases the hook without a prompt, drops the provisional turn and reports
+   `refused_before_work`. `kit_checks.py` K2 (continuation): the state
+   directory turns read-only between the continuation request and the grant;
+   the outcome is a refusal and Codex never receives the continuation.
+3. **Recovery could still credit an older duplicate.** Fixed: an unknown
+   native position is explicit (`anchor: Option`), never zero: Claude's
+   unreadable transcript and Codex's failed `thread/read` give none, and an
+   attempt without a position is never credited. A steer is credited only
+   when the matching entries after its anchor cover every attempt that could
+   claim them (identical attempts sent later or with an unknown position, and
+   earlier identical ones, confirmed or not, with no entry before the
+   anchor). Ambiguity stays unconfirmed, for reconciliation. Tests in
+   `adapters/kit/tests/credit.rs` (unknown position with an older duplicate;
+   two identical attempts and one entry; a confirmed identical attempt keeps
+   its entry; two attempts with two entries; its own entry after an older
+   duplicate) and the Claude transcript test.
+4. **Codex could report a pause it never confirmed.** Fixed: Codex goal
+   changes are sent with their answer awaited; until Codex confirms, the kit
+   sends no `goal_synced` and asks no continuation; a refusal is retried,
+   and Codex's runner going active or starting a turn on its own makes the
+   state unconfirmed again. `kit_checks.py` K3 (fixture fault file
+   `goal-fault.json`): with the answer delayed 2.5 s, a turn ending meanwhile
+   asks nothing and no `goal_synced` appears until Codex answers; refused
+   once, the revision is synced only after the retry.
+5. **The soak's 8/8 did not prove the eight faults.** Fixed: each fault is
+   contained only with its own evidence: `worker_crash` and `lost_outcome`
+   uncertain before the human resolved them, then resolved, exposed exactly
+   once; `acp_reconnect` agent killed mid-turn, uncertain or settled, exposed
+   once, a new agent serves; `telegram_restart`, `gateway_restart` and
+   `deploy_rollback` restarted (or deployed and rolled back) mid-turn,
+   settled, exposed once; `quota_refusal` the human told, then settled;
+   `expired_permits` no work while refused, served only after renewal. The
+   judge now waits for `resolved` too (the affected originals were reported
+   with a null outcome before). Negative control
+   (`soak.py --negative-control`, in CI): every fault disarmed; it passes only
+   when the evaluator reports none of them contained (all eight reported
+   with the missing evidence). 15-minute run on `ae43a46a` (this round's code;
+   the only later code change is formatting of one test): 377 originals,
+   every invariant 0, all eight faults contained with their evidence, warm
+   added first-text p95 53.5-74.5 ms (44 warm samples per route),
+   every route within baseline + 250 ms, exit 0. A first run on `c4e3b8fd`
+   failed (exit 1) on `acp_reconnect` and `lost_outcome`: their evidence was
+   complete, but the judge looked for the uncertain notice before the paced
+   Telegram writer had published it; the judge now waits up to 10 s for it.
+
+## Review round 5 (SabioAstra, M3 r3), point by point
+
+Closed by the reviewer from round 4: continuation audience, continuation
+journal write, latency measurement.
+
+1. **A Codex answer could confirm the wrong goal revision.** Fixed: a Codex
+   goal change keeps its thread and core revision until answered; only the
+   answer to the latest revision asked counts, and the kit ignores an answer
+   for another revision. `kit_checks.py` K3 now also overlaps revisions:
+   C is answered late (1.5 s) while D, asked just after, is refused once and
+   its retry answered at about 3.7 s. Until D's own retry is confirmed there
+   is no `goal_synced` and no continuation request. With the previous kit and
+   adapter the same check fails (`goal_synced` for D on C's answer).
+2. **Recovery could credit the second of two identical attempts with the
+   first one's evidence.** Fixed: an earlier identical attempt is accounted
+   for only by an entry after its own anchor and before the later attempt's
+   (each entry serving one attempt, oldest first). Kit tests: the reviewer's
+   case (sent at 2 and 3, old entry at 1, one entry at 4) leaves both
+   unconfirmed; an earlier attempt with its own entry leaves the later one
+   its entry.
+3. **The quota evaluator accepted another original's notice.** Fixed: quota
+   is contained only with a quota refusal (before work) in a turn of the
+   affected original's own attempts, a notice whose `x_covers` names that
+   original, and settlement. `tests/core_routes/soak_evaluator_test.py` (in
+   CI) checks the evaluator offline, with a foreign notice, a missing refusal
+   and another refusal reason as negative controls.
+4. **The candidate carried M2's host before the Stop fix.** Fixed: merged
+   `feat/m2-core` at `d7bda921` and then master `34472456` (M2's squash,
+   whose tree is identical to `d7bda921`); `crates/daimon-core/src/host.rs`
+   equals approved M2. The `host_end` regressions (3) and every M3 test pass
+   on the merged commit; the 15-minute soak above ran on it.
+
+## Review round 6 (SabioAstra, M3 r4), point by point
+
+1. **A late write could restore an older goal after the newer one was
+   confirmed.** Fixed: Codex goal writes go one at a time per thread. While
+   one awaits its answer, the latest wanted state waits and is written after
+   it, and only its own answer confirms it. `kit_checks.py` K3 adds the
+   reversed completion order: E is answered late, and F is asked after it
+   (Codex would answer F at once). F is synced only after its own write, and
+   once both are done Codex's own goal reads F. The previous adapter fails
+   this check (F synced before E's write ended).
+2. **A partial match could account for an earlier steer.** Fixed: an
+   earlier identical steer is accounted for only by an entry with exactly its
+   normalized text. Kit test with the reviewer's case ("seguí esperando" at
+   2, one "seguí" at 4, sends at 2 and 3): neither attempt is credited.
+   Eight kit tests in all.
 
 ## Gaps and limits
 

@@ -921,6 +921,10 @@ jobs:
         run: python3 -B tests/core_routes/journeys.py target/debug
       - name: Kit exclusivity and journal failure checks (M3 review M3-4)
         run: python3 -B tests/core_routes/kit_checks.py target/debug
+      - name: M3 soak evaluator offline checks (evidence must belong to the affected original)
+        run: cd tests/core_routes && python3 -B soak_evaluator_test.py
+      - name: M3 soak evaluator negative control (disarmed faults must not count as contained)
+        run: python3 -B tests/core_routes/soak.py target/debug --negative-control --report m3-soak-negative-control.json
       - name: M3 parity soak on every route, smoke (M3 gate)
         run: python3 -B tests/core_routes/soak.py target/debug --smoke --report m3-soak-smoke.json
       - name: Size budgets (A.5, informative)

@@ -159,11 +159,13 @@ class Soak:
         return None
 
     def judge(self, o, settle=30):
-        v = self.wait(o, ('settled', 'uncertain', 'reconciliation'), settle)
+        v = self.wait(o, ('settled', 'uncertain', 'reconciliation', 'resolved'), settle)
         first, complete, notices = self.visible(o)
-        if complete is None and v and v['outcome'] == 'settled':
-            end = time.monotonic() + 5
-            while complete is None and time.monotonic() < end:
+        if complete is None and v and (v['outcome'] == 'settled' or not notices):
+            # The publication follows the core's outcome; under per-chat
+            # pacing a reply or notice can take a few seconds to show.
+            end = time.monotonic() + 10
+            while complete is None and (v['outcome'] == 'settled' or not notices) and time.monotonic() < end:
                 time.sleep(0.05)
                 first, complete, notices = self.visible(o)
         n = self.native(o['key'])
@@ -206,97 +208,169 @@ class Soak:
 
     # ---- faults -------------------------------------------------------
     def fault(self, name):
+        """Injects one fault and judges it by its own evidence: a fault counts
+        as contained only when the evidence that it happened was observed
+        (review M3 r2, point 5); generic invariants alone are not enough."""
         route, what = self.fault_routes[name], FAULTS[name][2]
         topic = self.fault_topics[name]
-        rec = {'kind': name, 'route': route, 'what': what, 'originals': []}
+        armed = name not in self.args.disarm
+        rec = {'kind': name, 'route': route, 'what': what, 'armed': armed, 'originals': [], 'evidence': {}}
+        ev = rec['evidence']
         e = self.entry
         os_ = []
+        hit = None  # the original the fault is aimed at
+
+        def directive(d):
+            return d if armed else ''
         try:
-            if name == 'worker_crash':
-                o = self.send(route, topic, 'crash_after_accept_once', name)
-                os_.append(o)
+            if name in ('worker_crash', 'lost_outcome'):
+                hit = self.send(route, topic, directive({'worker_crash': 'crash_after_accept_once',
+                                                         'lost_outcome': 'lost_outcome_once'}[name]), name)
+                os_.append(hit)
                 # Uncertain: never replayed; the human resolves it (C4).
-                v = self.wait(o, ('uncertain',), 60)
-                rec['observed'] = v and v['outcome']  # before the human resolves it
-                if v:
+                v = self.wait(hit, ('uncertain', 'settled'), 60)
+                ev['before_resolution'] = v and v['outcome']
+                if v and v['outcome'] == 'uncertain':
                     e.resolve(original=v['id'], action='settled')
             elif name == 'quota_refusal':
-                os_.append(self.send(route, topic, 'quota_once', name))
-            elif name == 'lost_outcome':
-                o = self.send(route, topic, 'lost_outcome_once', name)
-                os_.append(o)
-                v = self.wait(o, ('uncertain',), 60)
-                rec['observed'] = v and v['outcome']  # before the human resolves it
-                if v:
-                    e.resolve(original=v['id'], action='settled')
+                hit = self.send(route, topic, directive('quota_once'), name)
+                os_.append(hit)
             elif name == 'acp_reconnect':
-                o = self.send(route, topic, 'slow=3000', name)
-                os_.append(o)
-                self.until(lambda: 'committed' in self.native(o['key']), 'the ACP turn started')
-                os.kill(self.native(o['key'])['pid'], signal.SIGKILL)  # the connection drops
-                v = self.wait(o, ('uncertain', 'settled'), 60)
-                rec['observed'] = v and v['outcome']  # before the human resolves it
+                hit = self.send(route, topic, 'slow=3000', name)
+                os_.append(hit)
+                self.until(lambda: 'committed' in self.native(hit['key']), 'the ACP turn started')
+                pid = self.native(hit['key'])['pid']
+                ev['agent_pid'] = pid
+                if armed:
+                    os.kill(pid, signal.SIGKILL)  # the connection drops
+                    ev['killed'] = True
+                v = self.wait(hit, ('uncertain', 'settled'), 60)
+                ev['before_resolution'] = v and v['outcome']
                 if v and v['outcome'] == 'uncertain':
                     e.resolve(original=v['id'], action='settled')
             elif name == 'telegram_restart':
-                o = self.send(route, topic, 'slow=1000', name)
-                os_.append(o)
-                self.until(lambda: 'committed' in self.native(o['key']), 'the turn started')
-                e.bot.restart(2.0)
+                hit = self.send(route, topic, 'slow=1000', name)
+                os_.append(hit)
+                self.until(lambda: 'committed' in self.native(hit['key']), 'the turn started')
+                if armed:
+                    ev['mid_turn'] = 'terminal' not in self.native(hit['key'])
+                    e.bot.restart(2.0)
+                    ev['restarted'] = True
             elif name == 'gateway_restart':
-                o = self.send(route, topic, 'slow=1500', name)
-                os_.append(o)
-                self.until(lambda: 'first_text' in self.native(o['key']), 'the turn showed text')
-                e.kill(signal.SIGKILL)
-                e.start()
-                self.cold = set(self.routes)
+                hit = self.send(route, topic, 'slow=1500', name)
+                os_.append(hit)
+                self.until(lambda: 'first_text' in self.native(hit['key']), 'the turn showed text')
+                if armed:
+                    before = e.proc.pid
+                    ev['mid_turn'] = 'terminal' not in self.native(hit['key'])
+                    e.kill(signal.SIGKILL)
+                    e.start()
+                    ev['restarted'] = e.proc.pid != before
+                    self.cold = set(self.routes)
             elif name == 'expired_permits':
-                e.matrix.verified = False
-                time.sleep(2.5)
-                os_.append(self.send(route, topic, '', name))
+                if armed:
+                    e.matrix.verified = False
+                    time.sleep(2.5)
+                hit = self.send(route, topic, '', name)
+                os_.append(hit)
                 time.sleep(2.0)
+                ev['held_while_refused'] = 'committed' not in self.native(hit['key'])
+                restored = time.monotonic()
                 e.matrix.verified = True
+                self.wait(hit, ('settled',), 60)
+                committed = self.native(hit['key']).get('committed')
+                ev['served_after_renewal'] = committed is not None and committed >= restored
             elif name == 'deploy_rollback':
-                o = self.send(route, topic, 'slow=1500', name)
-                os_.append(o)
-                self.until(lambda: 'first_text' in self.native(o['key']), 'the turn showed text')
-                original = e.binary
-                release = e.root / 'release-b'
-                release.mkdir(exist_ok=True)
-                candidate = release / pathlib.Path(original).name
-                shutil.copy2(original, candidate)
-                e.kill(signal.SIGTERM)
-                e.binary = str(candidate)
-                e.start()
-                os_.append(self.send(route, topic, '', name + ':during'))
-                time.sleep(1.0)
-                e.kill(signal.SIGTERM)
-                e.binary = original
-                e.start()
-                self.cold = set(self.routes)
+                hit = self.send(route, topic, 'slow=1500', name)
+                os_.append(hit)
+                self.until(lambda: 'first_text' in self.native(hit['key']), 'the turn showed text')
+                if armed:
+                    original = e.binary
+                    release = e.root / 'release-b'
+                    release.mkdir(exist_ok=True)
+                    candidate = release / pathlib.Path(original).name
+                    shutil.copy2(original, candidate)
+                    ev['mid_turn'] = 'terminal' not in self.native(hit['key'])
+                    e.kill(signal.SIGTERM)
+                    e.binary = str(candidate)
+                    e.start()
+                    ev['deployed'] = e.binary == str(candidate)
+                    os_.append(self.send(route, topic, '', name + ':during'))
+                    time.sleep(1.0)
+                    e.kill(signal.SIGTERM)
+                    e.binary = original
+                    e.start()
+                    ev['rolled_back'] = e.binary == original
+                    self.cold = set(self.routes)
             for o in os_:
                 self.judge(o, settle=60)
             follow = self.send(route, topic, '', name + ':after')
             self.judge(follow, settle=60)
             rec['topic_serves_after'] = follow['outcome'] == 'settled'
             os_.append(follow)
+            if hit is not None:
+                n = self.native(hit['key'])
+                ev['exposures'] = n.get('committed_count', 0)
+                ev['outcome'] = hit['outcome']
+                _, _, notices = self.visible(hit)
+                ev['notices'] = notices
+                obs = e.observe()
+                v = self.view(hit, obs)
+                ev['original'] = v and v['id']
+                # The results of the turns the affected original's attempts ran in.
+                mine = {a['turn'] for a in (v or {}).get('attempts', [])}
+                ev['turn_results'] = [t.get('result') for t in obs['turns'] if t['id'] in mine]
+                if name == 'acp_reconnect':
+                    ev['new_agent_serves'] = self.native(follow['key']).get('pid') not in (None, ev.get('agent_pid'))
         except Exception as ex:  # noqa: BLE001 - recorded, not fatal
             rec['injection_error'] = str(ex)
         rec['originals'] = [{k: o.get(k) for k in ('key', 'fault', 'outcome', 'violations')} for o in os_]
-        if not all(not o['violations'] for o in os_) or not rec.get('topic_serves_after'):
+        rec['missing_evidence'] = [k for k, ok in self.contained(name, ev).items() if not ok]
+        rec['invariants_held'] = 'injection_error' not in rec and rec.get('topic_serves_after', False) and \
+            all(not o['violations'] for o in os_)
+        rec['contained'] = rec['invariants_held'] and not rec['missing_evidence']
+        if not rec['contained']:
             try:
                 obs = e.observe()
                 rec['observed'] = [{k: x[k] for k in ('text', 'outcome')} for x in obs['originals']
                                    if x['conversation'] == f'f-{name}']
-                rec['session'] = [c['session_state'] for c in obs['conversations'] if c['id'] == f'f-{name}']
             except OSError as ex:
                 rec['observed'] = str(ex)
-        rec['invariants_held'] = 'injection_error' not in rec and rec.get('topic_serves_after', False) and \
-            all(not o['violations'] for o in os_)
         self.faults.append(rec)
-        print(f"fault {name}: held={rec['invariants_held']} serves_after={rec.get('topic_serves_after')}", flush=True)
-        if not rec['invariants_held']:
-            print(json.dumps(rec, default=str)[:3000], flush=True)
+        print(f"fault {name}: contained={rec['contained']} held={rec['invariants_held']} "
+              f"serves_after={rec.get('topic_serves_after')} missing={rec['missing_evidence']}", flush=True)
+
+    @staticmethod
+    def contained(name, ev):
+        """The specific evidence each fault needs (all must hold)."""
+        once = ev.get('exposures') == 1  # exposed once: never replayed
+        if name in ('worker_crash', 'lost_outcome'):
+            return {'uncertain before the human resolved it': ev.get('before_resolution') == 'uncertain',
+                    'resolved by the human': ev.get('outcome') == 'resolved',
+                    'exposed once, never replayed': once}
+        if name == 'acp_reconnect':
+            return {'the ACP agent was killed mid-turn': ev.get('killed') is True,
+                    'uncertain or settled after the drop': ev.get('before_resolution') in ('uncertain', 'settled'),
+                    'exposed once, never replayed': once,
+                    'a new agent serves the session': ev.get('new_agent_serves') is True}
+        if name == 'quota_refusal':
+            refused = [r for r in ev.get('turn_results') or []
+                       if (r or {}).get('result') == 'refused_before_work' and r.get('reason') == 'quota']
+            told = [m for m in ev.get('notices') or [] if ev.get('original') and ev['original'] in m.get('x_covers', [])]
+            return {'its own attempt refused for quota before work': bool(refused),
+                    'a notice covering that original': bool(told),
+                    'settled afterwards': ev.get('outcome') == 'settled'}
+        if name == 'expired_permits':
+            return {'no work while the binding was refused': ev.get('held_while_refused') is True,
+                    'served only after renewal': ev.get('served_after_renewal') is True,
+                    'settled': ev.get('outcome') == 'settled'}
+        if name in ('telegram_restart', 'gateway_restart'):
+            return {'restarted mid-turn': ev.get('restarted') is True and ev.get('mid_turn') is True,
+                    'settled': ev.get('outcome') == 'settled', 'exposed once, never replayed': once}
+        if name == 'deploy_rollback':
+            return {'deployed and rolled back mid-turn': bool(ev.get('deployed') and ev.get('rolled_back') and ev.get('mid_turn')),
+                    'settled': ev.get('outcome') == 'settled', 'exposed once, never replayed': once}
+        return {'known fault': False}
 
     def until(self, pred, what, seconds=20):
         """A fault's precondition; a fault whose precondition never held was
@@ -361,8 +435,9 @@ class Soak:
                 'invariants': {**totals, 'held': all(v == 0 for v in totals.values())},
                 'steady_state_invariants': {**steady, 'held': all(v == 0 for v in steady.values())},
                 'routes': routes, 'faults': self.faults,
-                'fault_invariants_held': all(f['invariants_held'] for f in self.faults)
+                'fault_invariants_held': all(f['contained'] for f in self.faults)
                 and all(any(x['kind'] == f for x in self.faults) for f in self.requested if self.fault_routes.get(f)),
+                'faults_contained': {f['kind']: f['contained'] for f in self.faults},
                 'latency_ok': all(v['latency_ok'] for v in routes.values()),
                 'model_calls': 0}
 
@@ -379,7 +454,15 @@ def main():
     p.add_argument('--pacing-ms', type=int, default=None,
                    help='Telegram writes per chat at most this often (the old engine: 1000 ms in a private chat)')
     p.add_argument('--min-samples', type=int, default=10)
+    p.add_argument('--disarm', default='', help='faults whose injection is skipped (negative control)')
+    p.add_argument('--negative-control', action='store_true',
+                   help='no steady traffic; the requested faults are disarmed; passes only if the evaluator '
+                        'reports every one of them as not contained')
     args = p.parse_args()
+    args.disarm = set(filter(None, args.disarm.split(',')))
+    if args.negative_control:
+        args.disarm = set(filter(None, args.faults.split(',')))
+        args.minutes, args.smoke = 0.0, True
     # The gate: every route's warm p95 within the old engine's baseline plus
     # the budget, from enough samples. A smoke checks samples only.
     args.enforce_latency = not args.smoke
@@ -399,13 +482,19 @@ def main():
     finally:
         s.entry.close()
     rep['ok'] = rep['steady_state_invariants']['held'] and rep['fault_invariants_held'] and rep['latency_ok']
+    if args.negative_control:
+        # The evaluator must not accept a fault that never happened.
+        ran = {f['kind']: f['contained'] for f in rep['faults']}
+        rep['negative_control'] = ran
+        rep['ok'] = bool(ran) and not any(ran.values()) and set(ran) == {f for f in s.requested if s.fault_routes.get(f)}
+        print('negative control (disarmed faults must not count as contained):', ran)
     text = json.dumps(rep, indent=1, sort_keys=True, default=str)
     if args.report:
         pathlib.Path(args.report).write_text(text + '\n')
     for r, v in rep['routes'].items():
         print(f"{r:16} originals {v['originals']:3}  added first-text p95 cold {v['added_first_text_p95_ms']['cold']} "
               f"warm {v['added_first_text_p95_ms']['warm']} ms (limit {v['threshold_ms']})  {'; '.join(v['latency_findings'])}")
-    print('invariants held:', rep['invariants']['held'], ' faults held:', rep['fault_invariants_held'],
+    print('invariants held:', rep['invariants']['held'], ' faults contained:', rep['fault_invariants_held'],
           ' latency:', rep['latency_ok'], ' not applicable:', rep['faults_not_applicable'])
     sys.exit(0 if rep['ok'] else 1)
 

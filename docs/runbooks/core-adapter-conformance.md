@@ -129,5 +129,12 @@ harness's frames in `native-trace.jsonl` for diagnosis.
 
 `tests/core_routes/kit_checks.py TARGET` drives the production adapters directly:
 K1 (a second worker waits on the session lock before it takes the bridge socket,
-so the owner keeps its hooks) and K2 (a journal that cannot be written before the
-prompt is sent refuses the turn before work, zero exposures). Review M3-4.
+so the owner keeps its hooks), K2 (a journal that cannot be written before the
+prompt or a granted continuation is sent refuses the turn before work, zero
+exposures) and K3 (a Codex goal change not yet confirmed by Codex, answered late
+or refused once, is not reported as synced and grants no continuation).
+
+`tests/core_routes/soak.py TARGET --negative-control` disarms every fault and
+passes only when the evaluator reports none of them as contained;
+`tests/core_routes/soak_evaluator_test.py` checks the evaluator offline (a notice
+about another original is not evidence).

@@ -87,10 +87,10 @@ struct Directives {
     slow_interrupt_ms: Option<u64>,
     consulted_private: Option<String>,
     private_only: Option<String>,
-    steer_ack_late: bool,
     steer_drop: bool,
     repeat_continuations: bool,
     finish_after: Option<u32>,
+    steer_ack_late: bool,
 }
 
 fn parse(text: &str) -> Directives {

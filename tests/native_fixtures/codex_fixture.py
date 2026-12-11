@@ -145,6 +145,29 @@ class AppServer:
         """thread/goal/set and thread/goal/clear, answered at once (also
         while a turn runs)."""
         method, p = msg.get('method'), msg.get('params') or {}
+        # A test fault (goal-fault.json in the state directory): goal changes
+        # answered late, or refused a number of times.
+        fault_file = self.state / 'goal-fault.json'
+        fault = json.loads(fault_file.read_text()) if fault_file.exists() else {}
+        # Per objective too: {"reject": {"B": 1}, "delay": {"A": 1500}}.
+        objective = p.get('objective') or ''
+        reject, delay = fault.get('reject', 0), fault.get('delay_ms')
+        if isinstance(fault.get('reject_by'), dict):
+            reject = fault['reject_by'].get(objective, 0)
+        if isinstance(fault.get('delay_by'), dict):
+            delay = fault['delay_by'].get(objective)
+        if method in ('thread/goal/set', 'thread/goal/clear') and reject > 0 and not msg.get('_late'):
+            if isinstance(fault.get('reject_by'), dict):
+                fault['reject_by'][objective] -= 1
+            else:
+                fault['reject'] -= 1
+            fault_file.write_text(json.dumps(fault))
+            self.fail(msg, 'goal update refused')
+            return True
+        if method in ('thread/goal/set', 'thread/goal/clear') and delay and not msg.get('_late'):
+            late = dict(msg, _late=True)
+            threading.Timer(delay / 1000, lambda: self.events.put(late)).start()
+            return True
         if method == 'thread/goal/set':
             g = self.thread.get('goal') or {}
             g.update({k: p[k] for k in ('objective', 'status') if p.get(k) is not None})

@@ -48,7 +48,15 @@ struct Codex {
     after_turn: bool,
     idle: u64,
     mirrored: Option<String>,
-    user_items: u64,
+    user_items: Option<u64>,
+    /// Codex confirmed the goal state last asked for.
+    synced: bool,
+    /// The core goal revision last mirrored (asked of Codex).
+    asked: u64,
+    /// A goal write awaits Codex's answer.
+    goal_inflight: bool,
+    /// A newer goal state waits for that answer.
+    goal_dirty: bool,
 }
 
 struct OpenParams {
@@ -59,6 +67,12 @@ struct OpenParams {
 enum Pending {
     Start(String),
     Steer(String),
+    /// A native goal change (paused mirror or clear) awaiting its answer,
+    /// for this thread and core goal revision.
+    Goal {
+        thread: String,
+        revision: u64,
+    },
 }
 
 fn text_input(text: &str) -> Value {
@@ -117,10 +131,8 @@ impl Codex {
     }
 
     /// The thread's user messages in order (their index is the position).
-    fn user_messages(&mut self, kit: &mut Kit) -> Vec<(u64, String)> {
-        let Some(mut p) = self.proc.take() else {
-            return Vec::new();
-        };
+    fn user_messages(&mut self, kit: &mut Kit) -> Option<Vec<(u64, String)>> {
+        let mut p = self.proc.take()?;
         let r = kit.rpc(
             &mut p,
             "thread/read",
@@ -128,23 +140,50 @@ impl Codex {
             START,
         );
         self.proc = Some(p);
-        let Ok(r) = r else { return Vec::new() };
-        r["thread"]["turns"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
-            .filter(|i| i["type"] == "userMessage")
-            .enumerate()
-            .map(|(n, i)| (n as u64, user_text(&i)))
-            .collect()
+        let r = r.ok()?;
+        let turns = r["thread"]["turns"].as_array()?.clone();
+        Some(
+            turns
+                .iter()
+                .flat_map(|turn| turn["items"].as_array().cloned().unwrap_or_default())
+                .filter(|i| i["type"] == "userMessage")
+                .enumerate()
+                .map(|(n, i)| (n as u64, user_text(&i)))
+                .collect(),
+        )
     }
 
+    /// Asks Codex to hold the mirrored goal paused; in effect only once its
+    /// answer arrives (`Native::GoalSync`).
     fn pause_native(&mut self) {
-        if let Some(objective) = self.mirrored.clone() {
-            let params = json!({ "threadId": self.thread, "objective": objective, "status": "paused", "origin": "user" });
-            let _ = self.send("thread/goal/set", &params, None);
+        self.write_goal();
+    }
+
+    /// Writes the wanted native goal (the mirror held paused, or cleared).
+    /// Goal writes go one at a time per thread: while one is in flight the
+    /// latest wanted state waits and is written after it, so a late write
+    /// can never restore an older goal after a newer one was confirmed.
+    fn write_goal(&mut self) {
+        self.synced = false;
+        if self.goal_inflight {
+            self.goal_dirty = true;
+            return;
         }
+        let pending = Pending::Goal {
+            thread: self.thread.clone(),
+            revision: self.asked,
+        };
+        let sent = if let Some(objective) = self.mirrored.clone() {
+            let params = json!({ "threadId": self.thread, "objective": objective, "status": "paused", "origin": "user" });
+            self.send("thread/goal/set", &params, Some(pending))
+        } else {
+            self.send(
+                "thread/goal/clear",
+                &json!({ "threadId": self.thread }),
+                Some(pending),
+            )
+        };
+        self.goal_inflight = sent.is_ok();
     }
 
     fn proc(&mut self) -> Result<&mut Proc, String> {
@@ -194,6 +233,8 @@ impl Codex {
             .map_err(|e| format!("initialize: {e}"))?;
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
         self.proc = Some(p);
+        // A goal write to an earlier process will never be answered.
+        self.goal_inflight = false;
         Ok(())
     }
 
@@ -247,8 +288,10 @@ impl Backend for Codex {
             self.thread.clone_from(thread);
             self.resume(kit, req, &req.workspace, START)
                 .map_err(|e| format!("thread/resume: {e}"))?;
-            self.user_items = self.user_messages(kit).len() as u64;
+            // Unknown (not zero) when the thread cannot be read now.
+            self.user_items = self.user_messages(kit).map(|m| m.len() as u64);
         } else {
+            self.user_items = Some(0);
             let params = Self::thread_params(kit, req, &req.workspace);
             let mut p = self.proc.take().ok_or("app-server not running")?;
             let r = kit.rpc(&mut p, "thread/start", &params, START);
@@ -342,6 +385,18 @@ impl Backend for Codex {
                     text,
                     incorporated: v.get("error").is_none(),
                 }),
+                Some(Pending::Goal { thread, revision }) => {
+                    self.goal_inflight = false;
+                    if std::mem::take(&mut self.goal_dirty) {
+                        // A newer state was asked meanwhile: write it now;
+                        // only its own answer confirms it.
+                        self.write_goal();
+                    } else if thread == self.thread && revision == self.asked {
+                        let ok = v.get("error").is_none();
+                        self.synced = ok;
+                        out.push(Native::GoalSync { revision, ok });
+                    }
+                }
                 None => {}
             }
             return out;
@@ -383,6 +438,10 @@ impl Backend for Codex {
                         None,
                     );
                     self.pause_native();
+                    out.push(Native::GoalSync {
+                        revision: self.asked,
+                        ok: false,
+                    });
                 }
             }
             "thread/status/changed" if p["status"]["type"] == "idle" && self.after_turn => {
@@ -401,6 +460,10 @@ impl Backend for Codex {
                     }
                     Some("active") => {
                         self.pause_native();
+                        out.push(Native::GoalSync {
+                            revision: self.asked,
+                            ok: false,
+                        });
                         if self.mirrored.as_deref() != Some(objective.as_str()) {
                             self.mirrored = Some(objective.clone());
                             out.push(Native::Controller(ControllerOp::GoalSet { objective }));
@@ -417,7 +480,7 @@ impl Backend for Codex {
                 let item = &p["item"];
                 match item["type"].as_str().unwrap_or_default() {
                     "userMessage" => {
-                        self.user_items += 1;
+                        self.user_items = self.user_items.map(|n| n + 1);
                         out.push(Native::Prompted(user_text(item)));
                     }
                     "agentMessage" => {
@@ -484,20 +547,23 @@ impl Backend for Codex {
         out
     }
 
-    fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) {
+    fn goal_sync(&mut self, _kit: &mut Kit, goal: &GoalView) -> bool {
         let live = matches!(goal.status, Some(GoalStatus::Active | GoalStatus::Paused))
             && !goal.objective.is_empty();
+        let same = self.asked == goal.revision;
+        self.asked = goal.revision;
         if live {
-            if self.mirrored.as_deref() != Some(goal.objective.as_str()) {
-                self.mirrored = Some(goal.objective.clone());
-                self.pause_native();
+            if same && self.synced && self.mirrored.as_deref() == Some(goal.objective.as_str()) {
+                return true;
             }
-        } else if self.mirrored.take().is_some() {
-            let _ = self.send(
-                "thread/goal/clear",
-                &json!({ "threadId": self.thread }),
-                None,
-            );
+            self.mirrored = Some(goal.objective.clone());
+            self.pause_native();
+            false
+        } else if self.mirrored.take().is_some() || !self.synced {
+            self.write_goal();
+            false
+        } else {
+            true
         }
     }
 
@@ -541,10 +607,10 @@ impl Backend for Codex {
     }
 
     fn history(&mut self, kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
-        self.user_messages(kit)
+        self.user_messages(kit).unwrap_or_default()
     }
 
-    fn anchor(&mut self, _kit: &mut Kit) -> u64 {
+    fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
         self.user_items
     }
 

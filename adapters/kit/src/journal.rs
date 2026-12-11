@@ -22,9 +22,10 @@ pub struct JAttempt {
     /// The harness's answer, once known.
     pub ack: Option<SteerAck>,
     /// The native history's position when it was written: evidence for it
-    /// must come after this point.
+    /// must come after this point. None: the position was unknown (history
+    /// unreadable), so no native entry can be attributed to it.
     #[serde(default)]
-    pub anchor: u64,
+    pub anchor: Option<u64>,
 }
 
 /// One turn.
