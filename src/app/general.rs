@@ -746,6 +746,18 @@ pub(super) async fn deliver_alert(
     source: &str,
     body: &str,
 ) -> Result<bool> {
+    // Core M4: alert producers resolve the owning engine; a journaled alert
+    // stays pending here and is retried.
+    if app.shared.engine_flag.admit(
+        entry,
+        crate::engine_flag::EntryPoint::Alert,
+        crate::engine_flag::IngressKind::Return,
+        &format!("alert:{kind}:{source}"),
+        || serde_json::json!({ "kind": kind, "source": source, "text": body }),
+    )? == crate::engine_flag::Route::Journaled
+    {
+        return Ok(false);
+    }
     let store = &app.shared.store;
     let (record, _) = store.general_delivery_capture(
         human,

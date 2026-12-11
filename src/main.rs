@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod continuity;
 mod control_client;
+mod engine_flag;
 mod execution;
 mod files;
 mod home_publisher;

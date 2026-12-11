@@ -432,6 +432,42 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
 }
 
 #[test]
+fn an_item_the_owner_took_is_its_own_when_its_entry_point_retries_it() {
+    let mut s = FlagStore::memory().unwrap();
+    let h = s.begin(&key(), Engine::New, 1, LEASE).unwrap();
+    assert!(matches!(
+        late_return(&mut s, Engine::Old, "instr:1", 2),
+        Admission::Journaled { handover: true, .. }
+    ));
+    s.stop(&key(), 3).unwrap();
+    assert!(matches!(s.flip(&h.id, 3), Err(FlagError::NoHandover(_))));
+    // The old engine takes it; its own store retries the instruction later.
+    assert_eq!(claimed_dedups(&mut s, Engine::Old, 4), vec!["instr:1"]);
+    assert_eq!(
+        late_return(&mut s, Engine::Old, "instr:1", 5),
+        Admission::Direct {
+            engine: Engine::Old
+        }
+    );
+    // An item the other engine took stays journaled for good.
+    let id = prepare(&mut s, Engine::New, 6);
+    late_return(&mut s, Engine::Old, "instr:2", 7);
+    s.flip(&id, 7).unwrap();
+    s.release(&id, 7).unwrap();
+    assert_eq!(claimed_dedups(&mut s, Engine::New, 8), vec!["instr:2"]);
+    let back = prepare(&mut s, Engine::Old, 9);
+    s.flip(&back, 9).unwrap();
+    s.release(&back, 9).unwrap();
+    assert!(matches!(
+        late_return(&mut s, Engine::Old, "instr:2", 10),
+        Admission::Journaled {
+            duplicate: true,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn assign_names_the_owner_of_a_new_conversation_only() {
     let mut s = FlagStore::memory().unwrap();
     let k = ConversationKey::new("app");

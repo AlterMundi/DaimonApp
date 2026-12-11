@@ -86,6 +86,22 @@ fn rollout_args(selected: &str) -> Result<(&str, Uuid, Option<i64>)> {
     Ok((verb, Uuid::parse_str(id)?, window))
 }
 
+/// The conversation an owner-socket command names by `CHAT THREAD`.
+fn owner_socket_conversation(args: &str) -> Option<SessionKey> {
+    let rest = [
+        "topics own-goal-allowed ",
+        "topics own-goal-withdraw ",
+        "topics console-output ",
+        "attach-active ",
+    ]
+    .iter()
+    .find_map(|prefix| args.strip_prefix(prefix))?;
+    let mut parts = rest.split_whitespace();
+    let chat_id = parts.next()?.parse().ok()?;
+    let thread_id = parts.next()?.parse().ok()?;
+    Some(SessionKey { chat_id, thread_id })
+}
+
 pub(super) async fn command(
     app: &App,
     human: i64,
@@ -97,6 +113,13 @@ pub(super) async fn command(
     // through any of them) can reach `stop_begin` while it is disabled.
     if is_global_stop(args) && !GLOBAL_STOP_ENABLED {
         bail!("{GLOBAL_STOP_DISABLED}");
+    }
+    // Core M4: owner-socket commands that name one conversation are served
+    // only by the engine that owns it.
+    if let Some(key) = owner_socket_conversation(args) {
+        if !app.shared.engine_flag.owns(key)? {
+            bail!("This conversation is served by the other engine");
+        }
     }
     if let Some(selected) = args.strip_prefix("rollout ") {
         let cfg = routing::profile(&app.shared)?;

@@ -158,6 +158,10 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
     if human != lease.human || lease.closed.is_cancelled() {
         bail!("Live controller access closed");
     }
+    // Core M4: a controller call belongs to the session of the owning engine.
+    if !app.shared.engine_flag.owns(lease.key)? {
+        bail!("This conversation is served by the other engine");
+    }
     let execution = app
         .shared
         .store

@@ -1,0 +1,77 @@
+# ADR 0007: One engine flag, one ingress journal, one conditional write
+
+Status: accepted (M4, 2026-12-11). Amends [ADR 0001](0001-core-beside-the-old-engine.md)
+(the old engine may depend on one new crate, `daimon-engine-flag`) and
+[ADR 0002](0002-adapter-contract-v1.md) (contract 1.1, an addition).
+
+## Context
+
+M4 (core-spec §5) routes every entry point of both engines by one
+per-conversation flag, and R2/R3 (§5.1, as amended by review B1) move a
+conversation between engines without a moment with no owner or two writers:
+one durable ingress journal during the handover, the journal position
+recorded, owner and revision changed by one conditional write, the external
+writer's evidence, and a stop or a crash at any point leaving exactly one
+owner.
+
+## Decision
+
+- **A crate both engines use, depending on neither:** `crates/daimon-engine-flag`.
+  One SQLite file holds, per conversation, the owner record (engine,
+  revision, journal position), the ingress journal, each engine's journal
+  cursor, the handover in progress and its history. Every change is one
+  `BEGIN IMMEDIATE` transaction.
+- **Default owner is the old engine** at revision 0 for every conversation
+  without a record. The old engine opens no flag store unless its
+  configuration has an `[engine_flag]` section, so production is unchanged
+  until a body is configured for M5.
+- **Admission.** Every entry point calls `admit(conversation, receiving
+  engine, entry point, kind, dedup, payload)`. *Direct* (accept as always)
+  only when the receiving engine owns the conversation, no handover is in
+  progress and nothing waits in the journal for it; otherwise the item is
+  journaled once per dedup key and the entry point does not accept it.
+  Engines take journal items by *claiming* them (cursor and `taken_by` move
+  in the same transaction) and accept them under the transport's own dedup
+  key, so taking them again after a crash makes no second original.
+- **Handover.** `begin` (from now every item is journaled and nobody claims)
+  → the outgoing engine's hold → `at_rest` → `writer_yielded` (no evidence:
+  aborted, the conversation stays) → `exported` (bundle digest) →
+  `positioned` (the outgoing cursor, which cannot move during a handover) →
+  `imported` (held, dormant) → `verified` (not clean: aborted) → `flip`:
+  one conditional write that succeeds only if owner, revision and position
+  are still the expected ones and the handover is still the same one; the
+  incoming cursor is set to the position → `release`. A human stop before
+  the flip aborts; after it, it belongs to the new owner. A lease past its
+  end aborts an orphan (§6.6); a restarted driver aborts or releases what it
+  left. Each engine converges on the owner the record names: activate a
+  dormant copy it now owns, retire one it gave away (its worker ends, the
+  copy stays held until a later import replaces it), release a hold left by
+  an aborted handover.
+- **Consultation returns cross engines through the journal**: a consultation
+  answered on one engine for a conversation that moved is admitted for the
+  owner as a return; the owner closes its copy of the consultation with it.
+- **Contract 1.1** adds `ProbeResult.writer_yielded`: an adapter that declares
+  `external_writer` reports there its evidence that the writer yielded the
+  native session. A quiet console is not evidence. Adapters at 1.0 stay
+  compatible (the core checks the major only); without the field their
+  conversations do not move.
+- **The core** gains the engine-side steps (`hold_for_handover`, `rest`,
+  `writer_yield`, `export_conversation`, `import_conversation`,
+  `verify_conversation`, `activate_conversation`, `retire_conversation`,
+  `outbound_returns`, `receive_consultation_return`) and `CoreConfig.id_space`,
+  so two cores that exchange conversations never issue the same id.
+
+## Consequences
+
+- The old engine's dependency boundary changes from "none of the new
+  crates" to "only `daimon-engine-flag`"; `scripts/core_boundaries.py`
+  enforces it.
+- Entry points of the old engine that retain their items in its own store
+  (session-request instructions, returns, alerts) leave them retained when
+  they are journaled and retry them; the retry is accepted only once the old
+  engine owns the conversation again and took that journal item itself. An
+  item the other engine took stays journaled for good, so it never runs twice.
+- Translating the old engine's store into the new core's documents (and
+  back) is the remaining part of R2/R3 for the old engine: until it exists,
+  the flip journeys run between two engines of the new core, the old engine
+  routes and journals, and no real conversation moves (§0 still blocks M5).

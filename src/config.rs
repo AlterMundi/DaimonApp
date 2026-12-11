@@ -33,6 +33,10 @@ pub struct Config {
     pub activity_projection_state: Option<PathBuf>,
     pub interaction: Option<crate::interaction::InteractionConfig>,
     pub identity_prompt: Option<crate::identity_prompt::IdentityPromptConfig>,
+    /// The engine flag (core M4). Absent: every conversation is this
+    /// engine's and no flag store is opened.
+    #[serde(default)]
+    pub engine_flag: Option<crate::engine_flag::EngineFlagConfig>,
 }
 
 /// Configuration consumed by the polling process. The same file may also

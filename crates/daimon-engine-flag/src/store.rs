@@ -311,7 +311,7 @@ impl FlagStore {
                 revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
                 entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
-                UNIQUE(conversation, dedup));
+                taken_by TEXT, UNIQUE(conversation, dedup));
              CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
                 PRIMARY KEY(conversation, engine));
              CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
@@ -443,15 +443,24 @@ impl FlagStore {
         expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
         let handover = handover_of(&tx, key)?.is_some();
-        let existing: Option<i64> = tx
+        let existing: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT seq FROM journal WHERE conversation = ?1 AND dedup = ?2",
+                "SELECT seq, taken_by FROM journal WHERE conversation = ?1 AND dedup = ?2",
                 params![key.as_str(), dedup],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(seq) = existing {
+        if let Some((seq, taken_by)) = existing {
             tx.commit()?;
+            // The receiving engine owns the conversation and took this very
+            // item from the journal: it is its own, and its own dedup decides
+            // (an entry point that retains items retries them from its store).
+            if !handover
+                && owner.engine == receiving
+                && taken_by.as_deref() == Some(receiving.as_str())
+            {
+                return Ok(Admission::Direct { engine: receiving });
+            }
             return Ok(Admission::Journaled {
                 seq: u(seq),
                 duplicate: true,
@@ -503,6 +512,10 @@ impl FlagStore {
         )?;
         for e in &found {
             set_cursor(&tx, &e.conversation, engine, e.seq)?;
+            tx.execute(
+                "UPDATE journal SET taken_by = ?1 WHERE seq = ?2",
+                params![engine.as_str(), i(e.seq)],
+            )?;
         }
         tx.commit()?;
         Ok(found)

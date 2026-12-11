@@ -2148,6 +2148,7 @@ dependencies = [
  "base64",
  "chrono",
  "daimon-a2a",
+ "daimon-engine-flag",
  "dotenvy",
  "flate2",
  "futures-util",

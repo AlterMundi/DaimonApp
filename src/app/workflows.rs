@@ -525,6 +525,20 @@ pub(super) async fn foreground(app: &App, human: i64, dialogue: &str) -> Result<
     Ok(())
 }
 pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -> Result<()> {
+    // Core M4: Matrix, mailbox and heartbeat returns resolve the owning
+    // engine. A journaled return stays retained here (its delivery attempt
+    // fails as retained_unsent and recovery retries it).
+    let dedup = format!("return:{}:{}", selected.name, selected.id);
+    if app.shared.engine_flag.admit(
+        selected.entry,
+        crate::engine_flag::EntryPoint::Mailbox,
+        crate::engine_flag::IngressKind::Return,
+        &dedup,
+        || serde_json::json!({ "return": selected.name, "id": selected.id, "text": selected.output, "dedup": dedup }),
+    )? == crate::engine_flag::Route::Journaled
+    {
+        anyhow::bail!("Return journaled for the conversation's owning engine");
+    }
     if super::general::claude(&app.shared, selected.entry).is_some() {
         return super::general::deliver_claude(app, selected).await;
     }

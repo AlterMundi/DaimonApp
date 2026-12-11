@@ -194,6 +194,9 @@ struct AppShared {
     matrix_foreground_runs:
         StdMutex<HashMap<String, (crate::interaction::ForegroundEngine, CancellationToken)>>,
     worker_budget: Arc<attention::WorkerBudget>,
+    /// The engine flag (core M4): every entry point resolves the owning
+    /// engine of a conversation here before it accepts anything.
+    engine_flag: crate::engine_flag::EngineFlag,
     shutdown: CancellationToken,
 }
 
@@ -640,6 +643,7 @@ impl App {
             me.as_ref().map(|bot| bot.id)
         }
         .unwrap_or(0);
+        let engine_flag = crate::engine_flag::EngineFlag::open(config.engine_flag.as_ref())?;
         Ok(Self {
             shared: Arc::new(AppShared {
                 heartbeat_loop: StdMutex::new(None),
@@ -667,6 +671,7 @@ impl App {
                 pending_questions: Mutex::new(HashMap::new()),
                 pending_task_text: Mutex::new(HashMap::new()),
                 conversation_ingress: Mutex::new(()),
+                engine_flag,
                 controller_leases: StdMutex::new(HashMap::new()),
                 pending_goal_controls: Mutex::new(HashMap::new()),
                 pending_icon_pickers: Mutex::new(HashMap::new()),
@@ -750,6 +755,9 @@ impl App {
             inherited_owner,
         )
         .await?;
+        if self.shared.engine_flag.enabled() {
+            tokio::spawn(telegram_ingress::engine_flag_loop(self.clone()));
+        }
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if scoped_maintenance::recover(maintenance_app, maintenance_pending)

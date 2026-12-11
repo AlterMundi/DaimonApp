@@ -1,5 +1,6 @@
 //! Gateway admission and dispatch for the optional Telegram adapter.
 use super::*;
+use crate::engine_flag::{EntryPoint, IngressKind, Route};
 use crate::{
     commands::default_bot_commands,
     store::TelegramUpdateAdmission,
@@ -249,7 +250,123 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
     Ok(())
 }
 
+/// Takes this engine's journal items (after an aborted handover or a
+/// rollback): Telegram updates run as they would have; items of entry
+/// points that retain them in this engine's store (instructions, returns,
+/// alerts, inputs) are retried from that store, where they now resolve here.
+pub(super) async fn engine_flag_loop(app: App) {
+    loop {
+        tokio::select! {
+            () = app.shared.shutdown.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+        let taken = match app.shared.engine_flag.claim(50) {
+            Ok(taken) => taken,
+            Err(error) => {
+                tracing::warn!("Engine flag journal unavailable: {error:#}");
+                continue;
+            }
+        };
+        for item in taken {
+            match item.entry {
+                EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
+                    Ok(update) => run_journaled_update(&app, update).await,
+                    Err(error) => tracing::error!(
+                        seq = item.seq,
+                        "Journaled Telegram update unreadable: {error:#}"
+                    ),
+                },
+                // A web or Gateway client submission journaled during an
+                // aborted handover: submitted again, now accepted here (the
+                // client's id keeps it one original).
+                EntryPoint::Web => {
+                    let Some(raw) = item.payload["submit"].as_str() else {
+                        continue;
+                    };
+                    let verb = if item.payload["private_host_access"].as_bool() == Some(true) {
+                        "submit-human"
+                    } else {
+                        "submit"
+                    };
+                    let human = match routing::profile(&app.shared) {
+                        Ok(profile) => profile.human_id,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input has no entry profile: {error:#}"
+                            );
+                            continue;
+                        }
+                    };
+                    if let Err(error) =
+                        conversation_inputs::command_input(&app, human, &format!("{verb} {raw}"))
+                            .await
+                    {
+                        tracing::error!(seq = item.seq, "Journaled web input refused: {error:#}");
+                    }
+                }
+                // Instructions, returns and alerts stay retained in this
+                // engine's store, which retries them.
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Core M4: the owning engine of the update's conversation, resolved from
+/// the engine flag before anything is accepted (every Telegram update, also
+/// one held for a topic's creation or a rollout window, runs through here).
+/// A human stop goes to the flag first: it aborts a handover that has not
+/// flipped, then belongs to the owner.
+fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
+    let flag = &app.shared.engine_flag;
+    if !flag.enabled() {
+        return Ok(Route::Here);
+    }
+    let message = update.message.as_ref().or_else(|| {
+        update
+            .callback_query
+            .as_ref()
+            .and_then(|callback| callback.message.as_ref())
+    });
+    let Some(message) = message else {
+        return Ok(Route::Here);
+    };
+    let key = SessionKey {
+        chat_id: message.chat.id,
+        thread_id: message.message_thread_id.unwrap_or(0),
+    };
+    let stop = update
+        .message
+        .as_ref()
+        .and_then(|message| message.text.as_deref())
+        .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"));
+    let dedup = format!("tg:{}", update.update_id);
+    let payload = || serde_json::to_value(update).unwrap_or_default();
+    if stop {
+        return flag.stop_first(key, EntryPoint::Telegram, &dedup, payload);
+    }
+    let kind = if rollout_holdable(update) {
+        IngressKind::Human
+    } else {
+        IngressKind::Control
+    };
+    flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
+}
+
 async fn run_journaled_update(app: &App, update: Update) {
+    match engine_flag_route(app, &update) {
+        Ok(Route::Here) => {}
+        // In the ingress journal for the owning engine: not accepted here.
+        Ok(Route::Journaled) => return,
+        Err(error) => {
+            // Nobody can tell the owner: nothing is accepted; the update
+            // stays admitted and undispatched in this engine's journal.
+            tracing::error!("Engine flag unavailable for a Telegram update: {error:#}");
+            return;
+        }
+    }
     let id = update.update_id;
     let result = HUMAN_UPDATE_ID
         .scope(id, Box::pin(app.process_update(update)))

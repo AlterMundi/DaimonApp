@@ -1,0 +1,89 @@
+# R2: Move a conversation to the new engine
+
+Core plan [§5.1 R2](../core-spec.md), as amended by review B1; mechanism in
+[ADR 0007](../adr/0007-engine-flag-and-handover-journal.md). This is the
+only supported way to change which engine serves a conversation. The way
+back is [R3](core-rollback-conversation.md).
+
+Start conditions (§0): every item of the agreements ledger done and verified
+live, the body on the shared Claude pool, no open P0 incident on the
+conversation or its body. Record the move in one line of the move record.
+
+## Parts
+
+- **Flag store**: the SQLite file named by both engines' configuration
+  (`[engine_flag] store` for the old engine, `flag.store` for the new one).
+- **Driver**: the `daimon-engine-flag STORE ...` command for the flag steps;
+  the engines' handover operations for the engine steps (in the test entry:
+  `/v1/handover/{hold,rest,probe,export,import,verify}`).
+- **Key**: the conversation as both engines name it: `CHAT:THREAD` of its
+  Telegram topic.
+
+## Steps
+
+Each step is recorded in the flag store before the next one may be taken; a
+step taken out of order is refused.
+
+1. **Begin.** `daimon-engine-flag STORE begin KEY new 600000`. From this
+   instant every ingress item of the conversation, on every entry point of
+   either engine, goes to the durable ingress journal; neither engine accepts
+   an original except from it. Note the handover `id`. Renew the lease
+   (`renew ID 600000`) if a step takes long; an expired lease aborts.
+2. **Hold** the conversation on the outgoing engine, naming the handover
+   (`hold {conversation, handover: ID}`). No new turn starts; native goal
+   continuation is suppressed; a running turn finishes first (C5).
+3. **Rest.** Wait until `rest` reports `at_rest`: no running turn, nothing
+   submitting, no delivery in flight. Then `at-rest ID`.
+4. **External writer.** Ask the adapter for a probe under the hold
+   (`probe`), then read `rest.writer`:
+   - `not_declared`: `writer ID not-declared`;
+   - `yielded` with evidence: `writer ID 'EVIDENCE'`;
+   - nothing: `writer ID none`. The handover is aborted and the conversation
+     **stays** on its engine. A quiet console is not evidence.
+5. **Export** from the outgoing engine; `exported ID DIGEST` with the
+   bundle's digest. Run R1 (export/verify) as well while the old engine owns
+   the conversation.
+6. **Position.** `positioned ID` records the journal position up to which the
+   outgoing engine received items. Anything after it is never seen by the
+   outgoing engine.
+7. **Import** into the incoming engine (held: nothing runs there yet);
+   `imported ID`. An import that would reuse an id of another conversation is
+   refused: stop here, abort (`abort ID REASON`) and report.
+8. **Verify** on the incoming engine against the bundle. Clean:
+   `verified ID clean`. Not clean: `verified ID discrepancies` aborts; the
+   conversation stays.
+9. **Flip.** `flip ID`: owner and session revision change in one
+   conditional write, which succeeds only if owner, revision and journal
+   position are still the expected ones and the handover was not aborted.
+   On `Conflict` or `NoHandover` nothing changed: start again from step 1.
+10. **Release.** `release ID`. The incoming engine activates the
+    conversation and takes the journal from the recorded position; the
+    outgoing engine retires its copy (its worker ends; the copy stays
+    dormant).
+11. **Live exchange** (§2): the human writes, the daimon answers in the same
+    thread remembering the previous turns, and the human can stop it and
+    see it stop.
+
+## Stops and crashes
+
+- **A human stop at any point before step 9** aborts the handover
+  (`/stop` on any entry point goes to the flag first). The conversation
+  stays where it was, stopped; the outgoing engine releases its hold and
+  takes what was journaled meanwhile. After step 9 the stop belongs to the
+  new owner.
+- **A crash at any point** leaves exactly one owner: the one the owner record
+  names. A restarted driver runs `daimon-engine-flag STORE recover`: a
+  handover that had not flipped is aborted, one that had is released. A
+  crashed engine restarts, takes again the journal items it claimed (their
+  dedup keys make that harmless) and converges on the owner record.
+- **Check** `owner KEY`, `handover KEY` and `history KEY` at any time.
+
+## Verified by
+
+`tests/core_journeys/j_flip.py` (M4 gate): the move with a queued original,
+an active goal and a retained return, a human message and a late return at
+the flip, the outgoing process crashing just before it and the incoming one
+just after it; a stop during the handover; J16 with a flip at the
+correction. `cargo test -p daimon-engine-flag` covers every step's stop, a
+crash on each side of the flip, stale drivers, expired leases and arbitrary
+interleavings.

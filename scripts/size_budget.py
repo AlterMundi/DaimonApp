@@ -16,6 +16,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # (part, paths, budget or None for reported-only, kind)
 PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
+    # M4: the entry flag shared by both engines (A.5: added within budget).
+    ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_500, 'core'),
+    ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     ('modules (none yet)', [], 30_000, 'modules'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
