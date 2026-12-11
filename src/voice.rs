@@ -53,7 +53,7 @@ impl VoiceFailureDiagnostic {
 }
 
 pub const MAX_BYTES: usize = 20 * 1024 * 1024;
-const MAX_SECONDS: usize = 120;
+pub const MAX_SECONDS: usize = 120;
 
 /// Provider language for a group of retained acoustic originals. This is not
 /// an utterance boundary or a transcript assigned to any individual audio clip.
