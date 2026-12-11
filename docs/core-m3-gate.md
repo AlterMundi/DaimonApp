@@ -273,6 +273,60 @@ Improvements:
   MiniMax refused for balance. The documented kit overrun is accepted by the
   reviewer.
 
+## Review round 4 (SabioAstra, M3 r2), point by point
+
+Branch merged with `feat/m2-core` at `2a0ecaba` first.
+
+1. **A continuation could mix audiences.** Fixed by the merged M2 rule: a
+   turn's audience is fixed when it is created; a turn with no originals yet
+   (a continuation) has the audience everyone, so only originals for
+   everyone are steered into it, before or after any acknowledgement. Core
+   test `continuation_audience_fixed_before_first_ack`: a private and a
+   public original arrive while a continuation runs, before any
+   acknowledgement; only the public one is offered, the continuation never
+   covers the private one (so no draft of it is projected there), and each
+   destination receives only its own answer.
+2. **A continuation could reach the model without its journal entry.**
+   Fixed: the kit writes the continuation turn first; if that fails it
+   releases the hook without a prompt, drops the provisional turn and reports
+   `refused_before_work`. `kit_checks.py` K2 (continuation): the state
+   directory turns read-only between the continuation request and the grant;
+   the outcome is a refusal and Codex never receives the continuation.
+3. **Recovery could still credit an older duplicate.** Fixed: an unknown
+   native position is explicit (`anchor: Option`), never zero: Claude's
+   unreadable transcript and Codex's failed `thread/read` give none, and an
+   attempt without a position is never credited. A steer is credited only
+   when the matching entries after its anchor cover every attempt that could
+   claim them (identical attempts sent later or with an unknown position, and
+   earlier identical ones, confirmed or not, with no entry before the
+   anchor). Ambiguity stays unconfirmed, for reconciliation. Tests in
+   `adapters/kit/tests/credit.rs` (unknown position with an older duplicate;
+   two identical attempts and one entry; a confirmed identical attempt keeps
+   its entry; two attempts with two entries; its own entry after an older
+   duplicate) and the Claude transcript test.
+4. **Codex could report a pause it never confirmed.** Fixed: Codex goal
+   changes are sent with their answer awaited; until Codex confirms, the kit
+   sends no `goal_synced` and asks no continuation; a refusal is retried,
+   and Codex's runner going active or starting a turn on its own makes the
+   state unconfirmed again. `kit_checks.py` K3 (fixture fault file
+   `goal-fault.json`): with the answer delayed 2.5 s, a turn ending meanwhile
+   asks nothing and no `goal_synced` appears until Codex answers; refused
+   once, the revision is synced only after the retry.
+5. **The soak's 8/8 did not prove the eight faults.** Fixed: each fault is
+   contained only with its own evidence: `worker_crash` and `lost_outcome`
+   uncertain before the human resolved them, then resolved, exposed exactly
+   once; `acp_reconnect` agent killed mid-turn, uncertain or settled, exposed
+   once, a new agent serves; `telegram_restart`, `gateway_restart` and
+   `deploy_rollback` restarted (or deployed and rolled back) mid-turn,
+   settled, exposed once; `quota_refusal` the human told, then settled;
+   `expired_permits` no work while refused, served only after renewal. The
+   judge now waits for `resolved` too (the affected originals were reported
+   with a null outcome before). Negative control
+   (`soak.py --negative-control`, in CI): every fault disarmed; it passes only
+   when the evaluator reports none of them contained (all eight reported
+   with the missing evidence). The 15-minute run on the candidate commit is
+   below.
+
 ## Gaps and limits
 
 - Audience-limited parts (`private=HUMAN`) are produced only by the

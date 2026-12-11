@@ -161,9 +161,11 @@ class Soak:
     def judge(self, o, settle=30):
         v = self.wait(o, ('settled', 'uncertain', 'reconciliation', 'resolved'), settle)
         first, complete, notices = self.visible(o)
-        if complete is None and v and v['outcome'] == 'settled':
-            end = time.monotonic() + 5
-            while complete is None and time.monotonic() < end:
+        if complete is None and v and (v['outcome'] == 'settled' or not notices):
+            # The publication follows the core's outcome; under per-chat
+            # pacing a reply or notice can take a few seconds to show.
+            end = time.monotonic() + 10
+            while complete is None and (v['outcome'] == 'settled' or not notices) and time.monotonic() < end:
                 time.sleep(0.05)
                 first, complete, notices = self.visible(o)
         n = self.native(o['key'])
