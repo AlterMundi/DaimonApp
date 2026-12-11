@@ -188,6 +188,7 @@ impl Core {
                 conv.stop = Some(StopRecord {
                     by: by.clone(),
                     at: core.now,
+                    confirmed_at: None,
                 });
                 core.put_conversation(conv.clone());
                 core.emit(EventKind::StopChanged {
@@ -199,12 +200,21 @@ impl Core {
             if let Some(t) = core.live_turn_of(conversation) {
                 core.request_interrupt(&t, InterruptReason::Human);
             }
-            if let Some(home) = core.home_address(conversation) {
-                core.notice(
-                    home,
-                    Vec::new(),
-                    "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-                );
+            // "Stopped" is said only once the stop is confirmed (pump).
+            let unconfirmed = core
+                .state
+                .conversations
+                .get(conversation)
+                .and_then(|c| c.stop.as_ref())
+                .is_some_and(|s| s.confirmed_at.is_none());
+            if unconfirmed && core.live_turn_of(conversation).is_some() {
+                if let Some(home) = core.home_address(conversation) {
+                    core.notice(
+                        home,
+                        Vec::new(),
+                        "Stopping: the current turn has been asked to stop.".into(),
+                    );
+                }
             }
             Ok(())
         })
@@ -679,6 +689,7 @@ impl Core {
             request,
             state: ConsultationState::Open,
             deadline: self.now.plus(self.config.consultation_deadline_ms),
+            result: Vec::new(),
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -977,7 +988,7 @@ impl Core {
             let o = core.original(original)?;
             if !matches!(
                 o.phase,
-                Phase::Uncertain { .. } | Phase::Reconciliation { .. }
+                Phase::Uncertain { .. } | Phase::Reconciliation { .. } | Phase::Unanswered { .. }
             ) {
                 return Err(CoreError::NotUncertain(original.0.clone()));
             }

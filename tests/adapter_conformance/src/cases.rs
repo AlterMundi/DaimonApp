@@ -177,6 +177,11 @@ pub fn all_cases() -> Vec<Case> {
             needs: external,
             run: external_writer,
         },
+        Case {
+            name: "identity_mismatch_leaves_originals_queued",
+            needs: any,
+            run: identity_mismatch,
+        },
     ]
 }
 
@@ -997,18 +1002,25 @@ fn answer_each_surface(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 
 fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
-    let ask = x.say("c1", "Is this fair? [fixture:arbiter=arbiter]")?;
+    let ask = x.say(
+        "c1",
+        "Is this fair? [fixture:arbiter=arbiter,consulted_slow=800]",
+    )?;
     x.wait("consultation opened", Duration::from_secs(5), |o| {
         !o.consultations.is_empty()
     })?;
+    // Only the consulted obligation waits: a correction and another
+    // question progress while the arbiter works.
     let correction = x.say("c1", "Correction while waiting")?;
-    x.wait_outcome(&ask, "settled")?;
     x.wait_outcome(&correction, "settled")?;
+    let o = x.obs();
+    ensure!(
+        matches!(o.consultations[0].state, ConsultationState::Open),
+        "the arbiter returned before the correction was served; the case proved nothing"
+    );
+    x.wait_outcome(&ask, "settled")?;
     x.idle(300)?;
     let o = x.obs();
-    if std::env::var_os("SUITE_TRACE").is_some() {
-        eprintln!("{}", x.host().trace.join("\n"));
-    }
     let cons = &o.consultations[0];
     ensure!(
         matches!(cons.state, ConsultationState::Returned { .. }),
@@ -1019,26 +1031,27 @@ fn consultation(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         cons.original.as_ref() == Some(&ask),
         "the consultation does not refer to the human original"
     );
-    ensure!(
-        x.original(&ask).answers == 1,
-        "human original answered {} times: {:?}",
-        x.original(&ask).answers,
-        o.deliveries
-            .iter()
-            .map(|d| (d.turn.clone(), d.kind, d.covers.clone(), d.text.clone()))
-            .collect::<Vec<_>>(),
-    );
-
-    let finals = answers(&o, "c1", DeliveryKind::Answer);
+    for id in [&ask, &correction] {
+        ensure!(
+            x.original(id).answers == 1,
+            "{id} answered {} times",
+            x.original(id).answers
+        );
+    }
+    let finals: Vec<_> = o
+        .deliveries
+        .iter()
+        .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&ask))
+        .collect();
     ensure!(
         finals.len() == 1,
-        "{} answers delivered: {finals:?}",
+        "{} answers to the consulted original",
         finals.len()
     );
     ensure!(
-        finals[0].contains("Correction while waiting"),
-        "the answer ignored the correction: {}",
-        finals[0]
+        finals[0].text.contains("conversation:arbiter"),
+        "the answer does not carry the arbiter's return: {}",
+        finals[0].text
     );
     let arbiter_answers = o
         .turns
@@ -1135,5 +1148,37 @@ fn external_writer(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
             .any(|c| c.id.as_str() == "c1" && c.external_writes),
         "session not marked as externally written"
     );
+    Ok(())
+}
+
+/// Review M2-4: a worker that opens as another identity serves nothing; its
+/// originals stay queued until a worker opens as the right one.
+fn identity_mismatch(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    std::fs::create_dir_all(x.state_dir()).map_err(|e| e.to_string())?;
+    std::fs::write(
+        x.state_dir().join("identity-override"),
+        "someone-else@suite-body",
+    )
+    .map_err(|e| e.to_string())?;
+    x.restart()?;
+    x.wait("identity refused", Duration::from_secs(10), |o| {
+        o.conversations
+            .iter()
+            .any(|c| c.id.as_str() == "c1" && c.session_state.contains("IdentityMismatch"))
+    })?;
+    let id = x.say("c1", "Who are you?")?;
+    x.idle(500)?;
+    ensure!(
+        x.original(&id).outcome == "queued",
+        "served as another identity"
+    );
+    ensure!(
+        x.exposures(&id) == 0,
+        "exposed to a worker with another identity"
+    );
+    std::fs::remove_file(x.state_dir().join("identity-override")).map_err(|e| e.to_string())?;
+    x.restart()?;
+    x.wait_outcome(&id, "settled")?;
     Ok(())
 }

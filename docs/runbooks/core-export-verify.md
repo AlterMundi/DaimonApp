@@ -22,11 +22,20 @@ bundle):
   outcome (settled, held, in_flight, retained_unsent, uncertain, refused,
   interrupted), history digest, goals, consultations, project revision,
   workspace path and Git heads, stop operations;
-- `losses`: contractual items the store refers to but does not hold (a missing
-  attachment). Any loss stops the move of **that** conversation (§2);
-- `absent`: items deliberately not kept (a voice clip retired after its
-  transcript was committed; artifact bytes, which live in the configured
-  artifact store and are carried as links and digests);
+- `losses`: contractual items the store refers to but does not hold. Two
+  examples are a missing attachment and a voice capture whose clip is missing
+  without an attributed transcript. Any loss stops the move of **that**
+  conversation (§2);
+- `absent`: items deliberately not kept, each with the rule that allows it:
+  - a voice clip retired after its attributed transcript was committed (the
+    engine's own retirement rule);
+  - a preserved clip found in the media-retention archive under its digest
+    (`--media-archive DIR`);
+  - artifact bytes, which live in the configured artifact store and are
+    carried as links and digests;
+- `inconclusive`: reads that failed for another reason than a missing file,
+  and preserved clips whose archive was not given. These make `verify` fail as
+  inconclusive; they are never counted as absences or passes;
 - `rebuildable`: row counts of caches and projections that are not carried
   (status cards, the integrator stream, failure observations). This is the
   proportional loss of §2, named in the report.
@@ -34,11 +43,55 @@ bundle):
 Every store table is classified in `src/continuity.rs` (`RULES`) as
 carried, rebuildable or global. An unclassified table stops the export.
 
-`continuity verify` checks a bundle against a store: the bundle is intact, no
-recorded loss, every carried row is present and unchanged, no original is lost
-or duplicated, and the surface address, native session, workspace and files are
-the same. Rows the store accepted after the export are reported as newer; with
-`--exact` they fail.
+Every `bot_state` family is classified too (`BOT_STATE`). A key is selected
+for a conversation only through the identifier its writer puts in the key:
+
+- local turn ids, update ids, instruction ids, the conversation's native
+  sessions or its workspace migrations and stop operations;
+- the exact `chat:thread` address;
+- `human:session`;
+- a scoped maintenance plan whose entry or targets name the conversation.
+
+A family that is not owned by one conversation is global, and a family the
+engine clears at start is ephemeral. A key of an unclassified family stops the
+export. A test covers two chats with the same topic number, the general topic
+`0`, and turn ids that differ from the topic numbers; each bundle contains
+exactly its own state.
+
+**Native session and goals.**
+- `contract.native.effective` is the native session the conversation's
+  latest turn with a native receipt ran on, with that turn's harness. The
+  recorded Codex thread and selected harness are kept beside it. Any
+  disagreement is listed in `native.discrepancies`; M0 holds such a
+  conversation before it moves.
+- A native goal lives in the harness. It is read through the adapter's goal
+  read and passed to export as `--native-goals FILE` (by native session).
+- Without that read, the goal is `unknown`, never "no goal".
+- `verify` compares the native goal's reference (harness and native
+  session) with the source and lists unknown goals in its report.
+- Pending continuity seeds are carried and compared.
+
+`continuity verify` checks a bundle against a store:
+
+- the bundle is intact and has no recorded loss;
+- every carried row is present and unchanged, and no original is lost or
+  duplicated;
+- the surface address, effective native session, continuity seeds, goals and
+  files are the same;
+- the workspace path, and the Git revision of the folder and of its
+  checkouts, are the same.
+
+Rows the store accepted after the export are reported as newer; with
+`--exact` they fail. A failed read makes the result inconclusive, which is a
+failure.
+
+`continuity check` runs R1 for a whole store: export, exact verify, restore
+and exact verify of the restore for every conversation, one at a time. It
+reports `expected = exported = verified_exactly =
+restored_and_verified_exactly` and fails otherwise. `export --all` also
+writes one bundle at a time. It exits non-zero when any conversation has a
+loss or is inconclusive, after printing the report and keeping the sound
+bundles.
 
 `continuity restore` writes a bundle into an empty directory as a scratch
 store created by this engine, then verifies it exactly. It is the isolated
@@ -104,16 +157,37 @@ check fails, and print the failures.
 
 ## Journeys (M1 gate, §2.1)
 
-### Round trip at the end of every run
+### Common close at the end of every journey run
 
-J1-J4 and J7 end every run with `continuity_observation.round_trip`
-(`tests/continuity_observation.py`):
+Every journey that leaves a store ends with
+`continuity_observation.round_trip` (`tests/continuity_observation.py`):
+`Journey.continuity_round_trip` is on by default for every journey built on
+`tests/questions_io.py`. The ingress probes (`ingress_io.py`) and the
+parity soak call the same close explicitly. The steps:
 
 1. snapshot the journey store;
 2. export every conversation, verify it exactly and restore it into an empty
    store that also verifies exactly;
-3. check that each Telegram original the test sent to a conversation is in
-   exactly one bundle.
+3. read every conversation back from its **restored** store;
+4. compare with what the fixture handed to Gateway, by (chat, thread,
+   original). The fake Bot API records each update Gateway fetched. Every
+   expected conversation must exist, and each original must be found once,
+   in its own conversation and nowhere else.
+
+`tests/continuity_observation_test.py` (run in CI) makes the two negative
+cases fail: an expected topic missing after restore, and an original found
+once in the wrong topic. A conversation the fixture itself deletes with raw
+SQL (`observer_io.py`, `conversation_requests_http_io.py`) is declared
+with `continuity_removed`.
+
+Not closed, because they leave no Gateway store:
+- the unittest-only scripts `activity_io.py`, `model_migration_io.py`,
+  `topic_harness_migration_io.py`, `fleet_body_check_io.py`,
+  `integrator_claude_qualification_io.py`,
+  `daimon_boot_qualification_io.py`, `session_brief_io.py`,
+  `resident_worker_io.py` and `worker_release_selection_io.py`;
+- the static identity checks (`standing_identity_parity_io.py`,
+  `standing_identity_render_io.py`, `harness_identity_appendix.py static`).
 
 The journeys' stores are the first export/verify fixtures. The parity soak
 reports the same check as `continuity` in its report and fails when it fails.
@@ -131,14 +205,9 @@ reports the same check as `continuity` in its report and fails when it fails.
 | J6, F10 | A heartbeat return to the Claude-served general is refused before any native write. It keeps its `retained_unsent` receipt (no relabel to uncertain). A return left labelled uncertain, the state #1510 found in production, is seeded here and settled back by the owner's pause and resume. The next attempt delivers it once, and a later batch is delivered too: attention is not stuck | `claude_general_attention_io.py` (new: Claude-general heartbeat fixture whose worker makes the controller calls) | passes |
 | J8, F9 | A workspace migration of the Claude-served general names Claude and is refused before any change; the conversation keeps its workspace | `workspace_settle_io.py`, last step | passes |
 | J9, F11 | The Matrix host stalls on the body-status call at turn start. The turn starts after the host's deadline and answers with the last authenticated body | `original_delivery_io.py`, "stalled Matrix host" | passes |
-| J12 | Claude's quota runs out after the original was accepted and work was seen. The original stays on Claude and its session, no other provider is called, no fallback is recorded, and it is not resubmitted as a first attempt | `provider_quota_io.py`, "Claude limited after acceptance" | passes |
+| J12 | Claude's quota runs out after the original was accepted and work was seen. The original stays on Claude and its session, no other provider is called, no fallback is recorded, and it is not resubmitted as a first attempt. The receipt of that same attempt (bundle `contract.attempts`) keeps its native session, the account scope the worker reported and the exact usage the worker emitted | `provider_quota_io.py`, "Claude limited after acceptance" | passes |
+| J5/J7, Claude hook | A native `/goal` runs on a Claude-served topic. The human sends `/goal pause`, and the continuation the stop hook had already started arrives after the pause. Target: the pause holds and no continuation reaches the human | `stopping_io.py`, `claude_hook_late_continuation` (synthetic worker) | **known failure (F6, review B4)**: the late continuation reaches the human; the old engine has no pause it enforces on a Claude native goal. The new engine must pass this case (A.3 goal rule, A.4) |
 
-Left to the M2 gate:
-
-- **The Claude stop-hook form of J5/J7.** In the target contract, the adapter
-  asks the core before each continuation (A.3). It is exercised against the
-  reference adapter by the conformance suite in M2 (A.4). On the old engine
-  the same sequence runs on the Codex native goal (row above).
 
 ### Assertions moved to engine-neutral observation (rule 3)
 
@@ -152,7 +221,10 @@ Left to the M2 gate:
 | J4 `routed_native_returns_io.py`, `workflow_native_returns_io.py`, `handoff_direct_work_io.py`, `consultation_directions_io.py` | `conversation_inputs.phase == 'accepted'` | bundle outcome `settled` of `conversation:<id>` |
 | J4 | `sessions.busy == 0` | bundle `native.running` is false |
 | J4 | `count(conversation_inputs) == 1` and `count(incoming_updates)` unchanged | the only new original in every bundle is the human's web original (nothing fabricated) |
-| J4 | `sessions.codex_thread_id` (fixture plumbing) | bundle `native.session` |
+| J4 | `sessions.codex_thread_id` (fixture plumbing) | bundle `native.effective.session` |
+| J4 `session_requests_io.py` | `interaction_instructions.phase` (`accepted`, `queued`, `retained_unsent`, `cancelled`) | bundle `work` outcome (`settled`, `in_flight`, `retained_unsent`, `cancelled`) |
+| J4 `session_requests_io.py` | `interaction_session_requests.phase` (`requested`, `returned`, `withdrawn`) | bundle consultation state (`pending`, `returned`, `withdrawn`) |
+| J4 `session_requests_io.py` | `count(interaction_results WHERE body=…)` | bundle `results`, by body digest |
 
 ### Old-store reads that remain
 
@@ -166,7 +238,7 @@ instead dropped with its mechanism if M0 gives that mechanism a *drop* verdict
 
 | Script | Reads | Tables read |
 |---|---:|---|
-| `session_requests_io.py` (J4) | 61 | session requests 11, instructions 10, sessions 5, public deliveries 5, turns 4, results 4, deliveries 5, direct parents 3, native messages 2, other 6 |
+| `session_requests_io.py` (J4) | 33 (from 61) | public deliveries and delivery parts (projection receipts, 8), sessions and turns used as fixture synchronization (9), direct parents and native messages (5), fixture seeding with raw SQL (4), the rest diagnostics |
 | `workflow_native_returns_io.py` (J4) | 12 | workflows 5, native collections 4, turns 2 (diagnostics) |
 | `routed_native_returns_io.py` (J4) | 9 | human interactions 4, deliveries 3, workflows 2 |
 | `handoff_direct_work_io.py` (J4) | 6 | publications, session requests, instructions, handoff clarifications and acknowledgements |
@@ -194,7 +266,10 @@ standard in CI (§7), from M2.
 
 - Artifact bytes are carried as links and digests only; they live in the
   configured artifact store, outside the Gateway store.
-- Control state in `bot_state` is matched by the conversation's topic id at the
-  end of the key; the global keys stay with the body.
+- Global `bot_state` families (Stop epoch, bot identity, chat-wide forum
+  state, digest-keyed projection cursors) stay with the body, not with one
+  conversation.
+- A native goal's state is `unknown` unless the adapter's goal read is
+  supplied. Reading it from a live harness is the owner's operation, not R1's.
 - The restore target is this engine's schema. Restoring into the new engine is
   M4 (R2, R3).

@@ -1,4 +1,4 @@
-# ADR 0007: Production adapters share a kit; native fixture harnesses stand in for harnesses
+# ADR 0008: Production adapters share a kit; native fixture harnesses stand in for harnesses
 
 Status: accepted (M3, 2026-12-11)
 

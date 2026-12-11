@@ -495,7 +495,11 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
     Kit::emit(&AdapterEvent::Descriptor {
         descriptor: Descriptor {
             contract: CONTRACT_VERSION,
-            harness: b.harness().into(),
+            harness: kit
+                .args
+                .harness
+                .clone()
+                .unwrap_or_else(|| b.harness().into()),
             version: kit.version.clone(),
             profile: kit.args.profile.clone(),
             capabilities: caps.clone(),
@@ -770,6 +774,12 @@ impl<B: Backend> Driver<B> {
         }
         req.started = !self.journal.turns.is_empty();
         self.identity.clone_from(&req.identity);
+        if self.kit.args.test_faults
+            && let Ok(other) = std::fs::read_to_string(state.join("identity-override"))
+        {
+            // The suite's seam for a worker serving as another identity.
+            self.identity = other.trim().to_string();
+        }
         self.config = config;
         let native = match self.b.open(&mut self.kit, &req) {
             Ok(n) => n,

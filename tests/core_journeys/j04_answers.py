@@ -98,7 +98,68 @@ def late_packet_of_web_originals():
         e.close()
 
 
+def private_consultation_and_missing_audience():
+    """Review M2-3: a private consultation with mixed audiences, and a
+    recipient for whom no part exists. What reaches each surface, and which
+    obligation stays open."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        e.web_send('topic', 'Ask privately [fixture:consult=other,consulted_private=200]', 'w200', audience='200')
+        e.wait_outcome(lambda o: e.web_original(o, 'w200'), 'settled')
+        u, _ = e.bot.send(*TOPIC, 'Ask publicly [fixture:consult=other,consulted_private=200]')
+        e.wait_outcome(lambda o: e.telegram_original(o, u), 'settled')
+        e.web_send('topic', 'Answer only someone else [fixture:private_only=200]', 'w300', audience='300')
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w300'), 'unanswered')
+        w200, w300, tg = e.web_original(obs, 'w200'), e.web_original(obs, 'w300'), e.telegram_original(obs, u)
+        e.wait('web answers', lambda o: any(w200['id'] in m['covers'] and m['kind'] == 'answer' for m in e.web_messages('topic'))
+               and any(w300['id'] in m['covers'] and m['kind'] == 'notice' for m in e.web_messages('topic')))
+        web = e.web_messages('topic')
+        private_answer = [m['text'] for m in web if w200['id'] in m['covers'] and m['kind'] == 'answer']
+        assert any('Private note for 200' in t for t in private_answer), private_answer
+        e.wait('telegram answer', lambda o: any(tg['id'] in m.get('x_covers', []) and m['x_kind'] == 'answer' for m in e.bot.messages(*TOPIC)))
+        public_answer = [m['text'] for m in e.bot.messages(*TOPIC) if tg['id'] in m.get('x_covers', []) and m['x_kind'] == 'answer']
+        assert public_answer and not any('Private note' in t for t in public_answer), public_answer
+        assert any('withheld' in t for t in public_answer), public_answer
+        # Nobody else saw the part restricted to 200 that w300 produced.
+        assert not any('Answer only someone else' in m['text'] for m in e.bot.messages(*TOPIC))
+        assert not any(w300['id'] in m['covers'] and m['kind'] == 'answer' for m in web), 'w300 got a part not authorized for it'
+        assert w300['answers'] == 0 and w300['obligation']['state']['state'] == 'open', w300['obligation']
+        assert w200['answers'] == 1 and tg['answers'] == 1
+    finally:
+        e.close()
+
+
+def pending_consultation_does_not_block():
+    """Review M2-5: with a consultation still pending, another human original
+    progresses, a correction is incorporated into the work running then,
+    and the late return answers the consulted original once, at its place."""
+    e = Entry(ENTRY, ADAPTER)
+    try:
+        u1, m1 = e.bot.send(*TOPIC, 'Ask the arbiter [fixture:arbiter=arbiter,consulted_slow=2000]')
+        e.wait('consultation open', lambda o: any(c['state']['state'] == 'open' for c in o['consultations']))
+        e.wait('consulting turn closed', lambda o: not any(t['state'] == 'running' and t['conversation'] == 'topic' for t in o['turns']))
+        u2, _ = e.bot.send(*TOPIC, 'Another subject [fixture:slow=700]')
+        e.wait('other subject running', lambda o: any(t['state'] == 'running' and (e.telegram_original(o, u2) or {}).get('id') in t['originals'] for t in o['turns']))
+        u3, _ = e.bot.send(*TOPIC, 'Correction for the running work')
+        obs = e.wait('both settled while pending', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled' for u in (u2, u3)))
+        assert any(c['state']['state'] == 'open' for c in obs['consultations']), 'the arbiter returned first; the case proved nothing'
+        o3 = e.telegram_original(obs, u3)
+        assert o3['attempts'][0]['via'] == 'steer' and o3['attempts'][0]['state'] == 'incorporated', o3['attempts']
+        assert e.telegram_original(obs, u1)['outcome'] == 'in_flight'
+        obs = e.wait_outcome(lambda o: e.telegram_original(o, u1), 'settled', timeout=20)
+        o1 = e.telegram_original(obs, u1)
+        assert o1['answers'] == 1
+        final = answers(obs, o1['id'])
+        assert final and all(d['destination']['message'] == str(m1) for d in final), 'not at the promised place'
+        assert all(e.telegram_original(obs, u)['answers'] == 1 for u in (u2, u3))
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
 run([
+    ('J4 a pending consultation does not block other originals', pending_consultation_does_not_block),
+    ('J4 private consultation with mixed audiences; a recipient with no part', private_consultation_and_missing_audience),
     ('J4 consultation return after the initial turn closed', consultation_return_after_turn_closed),
     ('J4 each surface and audience', each_surface_and_audience),
     ('J4 arbiter limited to one answer', arbiter_answers_once),

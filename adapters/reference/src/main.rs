@@ -30,12 +30,14 @@ fn main() {
     let mut profile = "minimal".to_string();
     let mut state_dir = PathBuf::from(".");
     let mut version: Option<String> = None;
+    let mut harness = "reference".to_string();
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--profile" => profile = it.next().cloned().unwrap_or_default(),
             "--state-dir" => state_dir = PathBuf::from(it.next().cloned().unwrap_or_default()),
             "--version" => version = it.next().cloned(),
+            "--harness" => harness = it.next().cloned().unwrap_or(harness),
             other => {
                 eprintln!("unknown argument {other}");
                 std::process::exit(2);
@@ -72,6 +74,6 @@ fn main() {
         }
         let _ = tx.send(None);
     });
-    let mut backend = fixture::Fixture::new(profile, state_dir, version);
+    let mut backend = fixture::Fixture::new(profile, state_dir, version, harness);
     backend.run(&rx);
 }

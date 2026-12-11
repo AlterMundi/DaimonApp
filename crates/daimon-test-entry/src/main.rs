@@ -116,7 +116,9 @@ impl Launcher for EntryLauncher {
     fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
         let a = self.adapters.get(&harness.0).unwrap_or(&self.default);
         let mut cmd = Command::new(&a.program);
-        cmd.arg("--profile")
+        cmd.arg("--harness")
+            .arg(harness.as_str())
+            .arg("--profile")
             .arg(&a.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)

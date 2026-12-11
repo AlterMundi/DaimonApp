@@ -17,6 +17,8 @@ use std::path::PathBuf;
 pub struct Args {
     /// Capability profile.
     pub profile: String,
+    /// The harness name the core selected (declared in the descriptor).
+    pub harness: Option<String>,
     /// State directory (journals, locks, bridge sockets).
     pub state_dir: PathBuf,
     /// The native harness program.
@@ -88,6 +90,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
         let mut value = || it.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--profile" => a.profile = value()?,
+            "--harness" if mcp.is_none() => a.harness = Some(value()?),
             "--state-dir" => a.state_dir = PathBuf::from(value()?),
             "--native" => a.native = Some(value()?),
             "--native-arg" => a.native_args.push(value()?),

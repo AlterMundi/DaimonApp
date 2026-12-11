@@ -31,7 +31,7 @@ HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gem
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
 SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
 # Production adapters depend on the core's contract and on the shared adapter
-# kit only (ADR 0007); the kit depends on the core only.
+# kit only (ADR 0008); the kit depends on the core only.
 CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'], 'daimon-test-entry': ['daimon-core'],
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],

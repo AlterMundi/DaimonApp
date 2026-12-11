@@ -56,16 +56,29 @@ impl Core {
                 identity,
                 recovered,
             } => {
+                if !self.link(sid).open_sent {
+                    return; // Not asked to open: nothing to accept.
+                }
+                let (kind, reported) = match identity {
+                    crate::contract::IdentityCheck::Readback { identity } => ("readback", identity),
+                    crate::contract::IdentityCheck::Attestation { identity } => {
+                        ("attestation", identity)
+                    }
+                };
+                let expected = self
+                    .state
+                    .conversations
+                    .get(&session.conversation)
+                    .map(|c| format!("{}@{}", c.embodiment.being, c.embodiment.embodiment));
+                if expected.as_deref() != Some(reported.as_str()) {
+                    // The session is not opened as someone else: its
+                    // originals stay queued.
+                    self.fence(sid, FenceReason::IdentityMismatch { reported });
+                    return;
+                }
                 let mut s = session;
                 s.native_session = Some(native_session);
-                s.identity = Some(match identity {
-                    crate::contract::IdentityCheck::Readback { identity } => {
-                        format!("readback:{identity}")
-                    }
-                    crate::contract::IdentityCheck::Attestation { identity } => {
-                        format!("attestation:{identity}")
-                    }
-                });
+                s.identity = Some(format!("{kind}:{reported}"));
                 if s.state == SessionState::Opening {
                     s.state = SessionState::Open;
                 }
@@ -88,13 +101,13 @@ impl Core {
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
             AdapterEvent::Prepared { turn } => self.on_prepared(sid, &turn),
-            AdapterEvent::Accepted { turn: _, attempt } => {
-                self.acknowledge(&attempt, SteerAck::Incorporated);
+            AdapterEvent::Accepted { turn, attempt } => {
+                self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
-            AdapterEvent::Steered { attempt, ack } => self.acknowledge(&attempt, ack),
+            AdapterEvent::Steered { attempt, ack } => self.acknowledge(sid, None, &attempt, ack),
             AdapterEvent::Progress { turn, text } => {
                 if let Some(mut t) = self.state.turns.get(&turn).cloned() {
-                    if t.is_live() {
+                    if t.is_live() && &t.session == sid {
                         t.progress.push(text);
                         let keep = self.config.progress_keep;
                         if t.progress.len() > keep {
@@ -105,8 +118,19 @@ impl Core {
                     }
                 }
             }
-            AdapterEvent::Work { turn: _, spend } => {
-                if let Some(mut g) = self.state.goals.get(&session.conversation).cloned() {
+            AdapterEvent::Work { turn, spend } => {
+                let ours = self
+                    .state
+                    .turns
+                    .get(&turn)
+                    .is_some_and(|t| &t.session == sid);
+                if let Some(mut g) = self
+                    .state
+                    .goals
+                    .get(&session.conversation)
+                    .filter(|_| ours)
+                    .cloned()
+                {
                     g.accounting.tokens += spend.tokens;
                     g.accounting.seconds += spend.seconds;
                     self.put_goal(g);
@@ -172,6 +196,19 @@ impl Core {
         link.open_sent = false;
         link.opened = false;
         link.probe = None;
+        if d.harness != session.harness.0 {
+            self.fence(
+                &sid,
+                FenceReason::HarnessMismatch {
+                    declared: d.harness.clone(),
+                },
+            );
+            self.effect(Effect::End {
+                session: sid,
+                restart: false,
+            });
+            return;
+        }
         if !compatible {
             self.fence(&sid, FenceReason::IncompatibleContract);
             self.effect(Effect::End {
@@ -190,9 +227,22 @@ impl Core {
             self.fence(&sid, FenceReason::NeedsConformance);
             return;
         }
-        if session.harness_version.is_none() {
-            let mut s = session.clone();
+        let mut s = session.clone();
+        if s.harness_version.is_none() {
             s.harness_version = Some(d.version);
+        }
+        // A new worker gets a new chance to open as the right identity.
+        if matches!(
+            s.state,
+            SessionState::Fenced {
+                reason: FenceReason::IdentityMismatch { .. }
+                    | FenceReason::HarnessMismatch { .. }
+                    | FenceReason::OpenFailed { .. }
+            }
+        ) {
+            s.state = SessionState::Opening;
+        }
+        if s != *session {
             self.put_session(s);
         }
     }
@@ -243,6 +293,19 @@ impl Core {
         if t.state != TurnState::Preparing || &t.session != sid {
             return;
         }
+        // A stop, a hold or an interrupt requested before the adapter
+        // prepared: nothing is committed. The turn is withdrawn (its originals
+        // are proven unsent and wait) and the adapter drops what it prepared.
+        let stopped = self
+            .state
+            .conversations
+            .get(&t.conversation)
+            .is_some_and(|c| c.stop.is_some());
+        if stopped || t.interrupt_requested.is_some() || self.held(&t.conversation, sid) {
+            self.finish_withdrawn(&t);
+            self.send(sid, Request::Interrupt { turn: turn.clone() });
+            return;
+        }
         // Exposure is recorded (and committed) before commit is sent.
         for mut a in self.attempts_of(turn) {
             if a.state == AttemptState::Pending {
@@ -270,13 +333,28 @@ impl Core {
 
     /// An acknowledgement of an attempt, on time or late. A late one adds
     /// evidence to the same attempt and never opens a new one (B2).
-    fn acknowledge(&mut self, attempt: &AttemptId, ack: SteerAck) {
+    fn acknowledge(
+        &mut self,
+        sid: &SessionId,
+        turn: Option<&TurnId>,
+        attempt: &AttemptId,
+        ack: SteerAck,
+    ) {
         let Some(mut a) = self.state.attempts.get(attempt).cloned() else {
             return;
         };
+        // A receipt counts only for an attempt of a turn of the session that
+        // sends it (and of the turn it names): a dissociated receipt changes
+        // nothing anywhere.
+        if turn.is_some_and(|t| t != &a.turn) {
+            return;
+        }
         let Some(turn) = self.state.turns.get(&a.turn).cloned() else {
             return;
         };
+        if &turn.session != sid {
+            return;
+        }
         let late = !turn.is_live() || turn.state == TurnState::Recovering;
         match (a.state, ack) {
             (AttemptState::Incorporated | AttemptState::NotSent, _) => return,
@@ -599,6 +677,18 @@ impl Core {
                         })
                 )
             });
+            if !awaiting && !parts.iter().any(|p| authorized(p, &o.audience)) {
+                // Nothing in this result may be shown to this original's
+                // audience: its obligation stays open and visible.
+                self.unanswered(&o, &turn.id);
+                if target != *oid {
+                    if let Ok(h) = self.original(&target) {
+                        self.unanswered(&h, &turn.id);
+                    }
+                    self.answered(oid, &turn.id);
+                }
+                continue;
+            }
             let key = (
                 o.return_address.surface,
                 o.return_address.conversation.clone(),
@@ -656,10 +746,8 @@ impl Core {
                 .get(&(surface, conversation.clone(), audience.clone(), progress))
                 .cloned()
                 .flatten();
-            let visible: Vec<&ResultPart> = parts
-                .iter()
-                .filter(|p| p.audience.as_ref().is_none_or(|a| a == &audience))
-                .collect();
+            let visible: Vec<&ResultPart> =
+                parts.iter().filter(|p| authorized(p, &audience)).collect();
             let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
             for (i, part) in visible.into_iter().enumerate() {
                 self.create_delivery(
@@ -794,17 +882,48 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        let text = parts
+        // Each part keeps its audience: the return carries only the parts
+        // authorized for the human original's audience (public parts when
+        // there is none); the whole result is kept on the consultation.
+        let audience = c
+            .original
+            .as_ref()
+            .and_then(|h| self.original(h).ok())
+            .map_or(Audience::Everyone, |h| h.audience);
+        let shown: Vec<&str> = parts
             .iter()
+            .filter(|p| authorized(p, &audience))
             .map(|p| p.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .collect();
+        let withheld = parts.len() - shown.len();
+        let mut text = shown.join("\n\n");
+        if withheld > 0 {
+            text = format!(
+                "{text}\n\n({withheld} part(s) of the consulted answer are not authorized for this audience and were withheld.)"
+            );
+        }
         let rid = self.queue_return(&c, text);
+        c.result = parts.to_vec();
         c.state = ConsultationState::Returned { original: rid };
         self.put_consultation(c);
         self.emit(EventKind::ConsultationClosed {
             consultation: cid.clone(),
         });
+    }
+
+    /// No part of a result is authorized for this original's audience.
+    fn unanswered(&mut self, o: &Original, turn: &TurnId) {
+        self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
+        if o.author.is_human() {
+            self.notice(
+                o.return_address.clone(),
+                vec![o.id.clone()],
+                format!(
+                    "No part of the answer is authorized for you, so this message stays open. Resolve {}: settled, send again or dismiss.",
+                    o.id
+                ),
+            );
+        }
     }
 
     pub(crate) fn queue_return(
@@ -890,7 +1009,7 @@ impl Core {
             let evidence = by_turn.remove(&t.id);
             if let Some(ev) = &evidence {
                 for (attempt, ack) in &ev.attempts {
-                    self.acknowledge(attempt, *ack);
+                    self.acknowledge(sid, Some(&t.id), attempt, *ack);
                 }
             }
             match evidence.and_then(|e| e.outcome) {
@@ -899,9 +1018,9 @@ impl Core {
             }
         }
         // Late acknowledgements for turns already finished.
-        for (_, ev) in by_turn {
+        for (turn, ev) in by_turn {
             for (attempt, ack) in &ev.attempts {
-                self.acknowledge(attempt, *ack);
+                self.acknowledge(sid, Some(&turn), attempt, *ack);
             }
         }
     }
@@ -1052,7 +1171,10 @@ impl Core {
             .state
             .turns
             .values()
-            .filter(|t| t.state == TurnState::Running)
+            .filter(|t| {
+                t.state == TurnState::Running
+                    || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())
+            })
             .cloned()
             .collect();
         for t in live {
@@ -1080,7 +1202,9 @@ impl Core {
         turn.interrupt_requested = Some((self.now, reason));
         self.put_turn(turn.clone());
         match self.link(&t.session).caps().interrupt {
-            Some(InterruptSupport::Native) if turn.state == TurnState::Running => {
+            Some(InterruptSupport::Native)
+                if matches!(turn.state, TurnState::Running | TurnState::Preparing) =>
+            {
                 self.send(&t.session, Request::Interrupt { turn: t.id.clone() });
             }
             _ => {
@@ -1092,6 +1216,11 @@ impl Core {
             }
         }
     }
+}
+
+/// A part is shown to an audience when it is public or addressed to it.
+fn authorized(part: &ResultPart, audience: &Audience) -> bool {
+    part.audience.as_ref().is_none_or(|a| a == audience)
 }
 
 fn result_name(r: &TurnResult) -> &'static str {

@@ -13,7 +13,7 @@ unchanged.
 
 | Part | Where | Notes |
 |---|---|---|
-| Adapter kit (shared) | [`adapters/kit`](../adapters/kit) | Contract loop, two-phase submit, steer echoes, journal and late evidence, MCP controller helper and hook helper over a bridge socket, the stop hook that asks the core before each continuation, the brake ([ADR 0007](adr/0007-production-adapters.md)) |
+| Adapter kit (shared) | [`adapters/kit`](../adapters/kit) | Contract loop, two-phase submit, steer echoes, journal and late evidence, MCP controller helper and hook helper over a bridge socket, the stop hook that asks the core before each continuation, the brake ([ADR 0008](adr/0008-production-adapters.md)) |
 | Claude adapter, modes `sdk` and `console` | [`adapters/claude-contract`](../adapters/claude-contract) | `sdk`: stream-JSON with control callbacks; `console`: the interactive console in its own tmux server, command hooks, transcript, `external_writer` |
 | Codex adapter | [`adapters/codex-contract`](../adapters/codex-contract) | `codex app-server` per session; no native goal (Codex's goal runner is not used) |
 | ACP-family adapter | [`adapters/acp-contract`](../adapters/acp-contract) | Profiles `qwen`, `goose`, `antigravity`, `muse`, `minimax` (MiniMax steers) |
@@ -160,9 +160,12 @@ fails without the fix:
    ended let that turn's text ("consulting...") answer the human original, and
    the return answered it again. The original now waits while its
    consultation's return is unanswered.
-2. **F14/J16**: a human correction arriving after the consulted side answered,
-   while the consulting turn still ran, was steered into that turn and
-   answered with its text. It now goes with the return.
+2. **F14/J16** (superseded): M3 first held a correction that arrived while
+   the consulting turn ran until the return. M2 round 2 decided the other
+   way ([ADR 0007](adr/0007-only-the-consulted-obligation-waits.md): only the
+   consulted obligation waits), so that change was dropped in the merge of
+   `feat/m2-core` at `df475c7e`; the suite's M2 consultation case passes
+   on every route.
 3. **F8**: `relocate_failed` for an older relocation cancelled a newer one.
    Contract 1.1 adds the refused `workspace` (optional, compatible); the core
    ignores a failure that does not name the pending relocation.

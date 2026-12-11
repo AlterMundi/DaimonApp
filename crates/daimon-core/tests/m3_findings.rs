@@ -93,57 +93,6 @@ fn f8_older_relocation_failure_keeps_the_newer() {
     assert_eq!(s.obs().conversations[0].workspace, "/w/b");
 }
 
-/// F14/J16: a human correction that arrives after the consulted side
-/// answered, while the consulting turn still runs, is not steered into
-/// that turn; it is answered once, with the return.
-#[test]
-fn f14_correction_waits_for_the_return() {
-    let mut s = Sim::new();
-    let sid = s.conversation("c1", "alpha");
-    let arb = s.conversation_as("arbiter", "alpha", true);
-    let t = s.t();
-    s.core
-        .set_reachable(t, &c("c1"), vec![c("arbiter")])
-        .unwrap();
-    let ask = s.say("c1", "is this fair?");
-    let (t0, _) = s.start(&sid);
-    s.event(
-        &sid,
-        AdapterEvent::ControllerCall {
-            call: RequestId::new("call-1"),
-            turn: Some(t0.clone()),
-            op: ControllerOp::Consult {
-                to: c("arbiter"),
-                question: "is this fair?".into(),
-                scope: ConsultScope::Arbiter,
-                visibility: Visibility::Private,
-            },
-        },
-    );
-    let (ta, _) = s.start(&arb);
-    s.complete(&arb, &ta, "fair");
-    let correction = s.say("c1", "correction: 60/40");
-    assert!(
-        s.take_request(
-            &sid,
-            |r| matches!(r, Request::Steer { input, .. } if input.original == correction)
-        )
-        .is_none(),
-        "the correction was steered into the consulting turn"
-    );
-    s.complete(&sid, &t0, "consulting");
-    let mut answered_by = Vec::new();
-    while let Some((t, inputs)) = s.take_prepare(&sid) {
-        let covers: Vec<_> = inputs.iter().map(|i| i.original.clone()).collect();
-        s.event(&sid, AdapterEvent::Prepared { turn: t.clone() });
-        s.drain();
-        s.complete(&sid, &t, "answer");
-        answered_by.push(covers);
-    }
-    assert_eq!(s.original(&ask).answers, 1);
-    assert_eq!(s.original(&correction).answers, 1);
-}
-
 /// J2 `expired_permits` / F11: a refused identity binding fences the
 /// sessions served as that embodiment; a renewed binding lifts the fence
 /// and the original kept meanwhile is served.

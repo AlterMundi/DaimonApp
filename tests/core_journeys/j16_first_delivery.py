@@ -3,7 +3,11 @@
 through DaimonApp with Telegram disabled, consults an arbiter, receives a
 human correction while waiting, and delivers one complete answer at the
 promised place; repeated with a lost acknowledgement (the arbiter's outcome
-is lost with the Gateway process and recovered from the native record)."""
+is lost with the Gateway process and recovered from the native record).
+
+Only the consulted obligation waits for the arbiter (review M2-5): the
+correction is answered on its own while the arbiter works, and the late
+return answers the first question once, at its place."""
 from harness import Entry, answers, binaries, run
 
 ENTRY, ADAPTER = binaries()
@@ -24,13 +28,15 @@ def first_delivery(restart):
         q1, q2 = e.web_original(obs, 'q1'), e.web_original(obs, 'q2')
         assert q1['answers'] == 1 and q2['answers'] == 1
         final = answers(obs, q1['id'])
-        assert len({d['turn'] for d in final}) == 1 and all(q2['id'] in d['covers'] for d in final), 'not one answer covering the correction'
+        assert len({d['turn'] for d in final}) == 1, 'more than one answer to the consulted question'
         e.wait('visible', lambda o: any(m['kind'] == 'answer' and q1['id'] in m['covers'] for m in e.web_messages('app')))
-        shown = [m for m in e.web_messages('app') if m['kind'] == 'answer']
-        assert len(shown) == 1, f'{len(shown)} answers shown'
+        shown = [m for m in e.web_messages('app') if m['kind'] == 'answer' and q1['id'] in m['covers']]
+        assert len({m['delivery'] for m in shown}) == 1, f'{len(shown)} answers shown for q1'
         assert shown[0]['reply_to'] == 'q1', f'answered at {shown[0]["reply_to"]}, promised q1'
-        assert 'Correction: the split is 60/40' in shown[0]['text'], shown[0]['text']
         assert 'conversation:arbiter' in shown[0]['text'], 'the arbiter answer is missing'
+        corrected = [m for m in e.web_messages('app') if m['kind'] == 'answer' and q2['id'] in m['covers']]
+        assert corrected and corrected[0]['reply_to'] == 'q2', corrected
+        assert 'Correction: the split is 60/40' in corrected[0]['text'], corrected[0]['text']
         arbiter_turns = [t for t in obs['turns'] if t['conversation'] == 'arbiter']
         assert len(arbiter_turns) == 1, f'arbiter answered {len(arbiter_turns)} times'
         assert e.received(q1['id']) == 1 and e.received(q2['id']) == 1

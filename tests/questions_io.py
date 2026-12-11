@@ -135,6 +135,10 @@ class Journey:
                             result = list(owner.updates)[:1]
                         else:
                             result = [owner.updates.popleft()] if owner.updates else []
+                        # What Gateway was actually handed: only these originals
+                        # are expected back after the continuity round trip.
+                        owner.delivered_updates = getattr(owner, 'delivered_updates', set()) | {
+                            u['update_id'] for u in result}
                     before_poll_reply = getattr(owner, 'before_poll_reply', None)
                     if before_poll_reply is not None:
                         before_poll_reply(result)
@@ -263,10 +267,12 @@ import_desktop_history=false
             assert 'synthetic-question-token' not in error
             self.process = None
 
-    # Set by the journeys ported in M1 (core-spec §2.1): at the end of the run,
-    # every conversation of the store exports, verifies, restores and keeps
-    # each original the test sent exactly once.
-    continuity_round_trip = False
+    # Every journey that leaves a store ends with the common continuity close
+    # (core-spec §2.1, M1): every conversation of the store exports, verifies,
+    # restores, and each original the test sent is read back exactly once from
+    # its own conversation's restored store. A journey opts out only with a
+    # reason recorded in docs/runbooks/core-export-verify.md.
+    continuity_round_trip = True
 
     # Engine-neutral observation (core-spec §2.1 rule 3), read from the
     # conversation's continuity bundle rather than from the engine's tables.
@@ -278,19 +284,40 @@ import_desktop_history=false
         import continuity_observation
         return continuity_observation.running(self.binary, self.root / 'state.sqlite', topic)
 
+    def observe_work(self, ref):
+        import continuity_observation
+        return continuity_observation.work_outcome(self.binary, self.root / 'state.sqlite', ref)
+
+    def observe_consultations(self):
+        import continuity_observation
+        return continuity_observation.consultations(self.binary, self.root / 'state.sqlite')
+
+    def observe_consultation(self, ref):
+        return next((c['state'] for c in self.observe_consultations() if c['ref'] == ref), None)
+
+    def observe_results(self, body):
+        import continuity_observation
+        return continuity_observation.results_with_body(self.binary, self.root / 'state.sqlite', body)
+
     def observe_originals(self):
         import continuity_observation
         return continuity_observation.original_refs(self.binary, self.root / 'state.sqlite')
 
     def continuity_check(self):
         import continuity_observation
-        sent = [(u, t) for u, t, user in getattr(self, 'sent_originals', ()) if user == 100]
-        return continuity_observation.round_trip(self.binary, self.root / 'state.sqlite', sent)
+        delivered = getattr(self, 'delivered_updates', set())
+        # A conversation the fixture deletes itself (raw SQL) is not expected back.
+        removed = getattr(self, 'continuity_removed', set())
+        sent = [(100, t, u) for u, t, user in getattr(self, 'sent_originals', ())
+                if user == 100 and u in delivered and (100, t) not in removed]
+        return continuity_observation.round_trip(self.binary, self.root / 'state.sqlite', sent,
+                                                 archive=getattr(self, 'continuity_media_archive', None))
 
     def close(self):
         failure = None
         # Only after a journey that passed: never mask the journey's own failure.
-        if self.continuity_round_trip and not self.errors and sys.exc_info()[0] is None:
+        if (self.continuity_round_trip and not self.errors and sys.exc_info()[0] is None
+                and (self.root / 'state.sqlite').exists()):
             try:
                 self.continuity_check()
             except BaseException as error:  # Report after the fixture is released.

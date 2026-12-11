@@ -9,10 +9,10 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{AttemptId, ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
-    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState,
-    ConsultationState, Delivery, DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason,
-    InputKind, Obligation, ObligationState, Original, Phase, Receipts, ReturnAddress, Session,
-    SessionState, Surface, Turn, TurnKind, TurnState,
+    Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
+    DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
+    ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
+    Turn, TurnKind, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -145,7 +145,37 @@ impl Core {
     pub(crate) fn pump(&mut self) {
         let ids: Vec<ConversationId> = self.state.conversations.keys().cloned().collect();
         for id in ids {
+            self.confirm_stop(&id);
             self.pump_conversation(&id);
+        }
+    }
+
+    /// A requested stop is confirmed once no turn of the conversation can
+    /// still run: its interrupt was acknowledged by an outcome, the turn was
+    /// withdrawn before commit, or its worker was seen to end. Only then is
+    /// the human told it stopped.
+    fn confirm_stop(&mut self, id: &ConversationId) {
+        let Some(mut conv) = self.state.conversations.get(id).cloned() else {
+            return;
+        };
+        let Some(stop) = conv.stop.as_mut() else {
+            return;
+        };
+        if stop.confirmed_at.is_some() || self.live_turn_of(id).is_some() {
+            return;
+        }
+        stop.confirmed_at = Some(self.now);
+        self.put_conversation(conv);
+        self.emit(EventKind::StopChanged {
+            conversation: id.clone(),
+            stopped: true,
+        });
+        if let Some(home) = self.home_address(id) {
+            self.notice(
+                home,
+                Vec::new(),
+                "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+            );
         }
     }
 
@@ -296,35 +326,6 @@ impl Core {
         })
     }
 
-    /// True while a consultation made by this conversation is open: its
-    /// first-class originals (the human's and the returns) wait, so the
-    /// answer that follows covers the correction too (J16).
-    /// A consultation of this conversation is open, or returned (or
-    /// expired) and its return is not answered yet. A human original that
-    /// arrives meanwhile is not steered into the turn that consulted: it
-    /// goes with the return, so the one answer covers it (F14, J16).
-    pub(crate) fn consultation_unanswered(&self, conv: &ConversationId) -> bool {
-        self.state.consultations.values().any(|c| {
-            &c.from == conv
-                && match &c.state {
-                    ConsultationState::Open => true,
-                    ConsultationState::Returned { original }
-                    | ConsultationState::Expired { original } => self
-                        .state
-                        .originals
-                        .get(original)
-                        .is_some_and(|o| o.phase != Phase::Answered),
-                }
-        })
-    }
-
-    pub(crate) fn awaiting_consultation(&self, conv: &ConversationId) -> bool {
-        self.state
-            .consultations
-            .values()
-            .any(|c| &c.from == conv && c.state == ConsultationState::Open)
-    }
-
     fn next_batch(&self, conv: &ConversationId) -> Vec<OriginalId> {
         let queued: Vec<&Original> = self
             .state
@@ -332,13 +333,14 @@ impl Core {
             .values()
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
-        let awaiting = self.awaiting_consultation(conv);
+        // A consultation makes only the obligation it was made for wait
+        // (AwaitingConsultation); every other human original progresses.
         let first: Vec<OriginalId> = queued
             .iter()
             .filter(|o| first_class(o))
             .map(|o| o.id.clone())
             .collect();
-        if !first.is_empty() && !awaiting {
+        if !first.is_empty() {
             return first;
         }
         queued
@@ -417,7 +419,7 @@ impl Core {
     /// running turn is offered through `steer` when the adapter declares it,
     /// whatever its kind or surface. Exposure is recorded before the offer.
     fn offer_steers(&mut self, conv: &ConversationId, sid: &SessionId, turn: &Turn) {
-        if !self.link(sid).caps().steer || self.consultation_unanswered(conv) {
+        if !self.link(sid).caps().steer {
             return;
         }
         if self
