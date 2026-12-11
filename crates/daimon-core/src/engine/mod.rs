@@ -1,0 +1,524 @@
+//! The state machine of the core.
+//!
+//! [`Core`] owns the state and the store. Every public operation takes the
+//! current time, changes the state, decides what to ask of the adapters
+//! ([`Effect`]), and commits the changed documents with their outbox events
+//! in one transaction before returning. The caller (the [`crate::host`])
+//! carries out the effects only after that commit, so whatever an adapter is
+//! told is already durable: exposure is recorded before `commit` is sent and
+//! before a steer is offered (B2).
+//!
+//! An operation that fails leaves the state as it was committed: the core
+//! reloads from the store and drops the pending effects.
+
+mod control;
+mod queue;
+mod turns;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::contract::{AdapterConfig, Capabilities, Descriptor, ProbeResult, Request};
+use crate::error::CoreError;
+use crate::events::{CoreEvent, EventKind};
+use crate::ids::{
+    AttemptId, ConsultationId, ConversationId, DeliveryId, HarnessName, HoldId, OriginalId,
+    SessionId, Timestamp, TurnId,
+};
+use crate::model::{
+    Attempt, BindingState, Consultation, Conversation, Delivery, Goal, Hold, Original, Session,
+    Turn,
+};
+use crate::store::{DocWrite, Store};
+
+pub use control::{ControllerToken, NewConversation};
+pub use queue::{Incoming, Received};
+
+/// Tunables of the core. Every bound of F12 is here.
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// How long a turn may run before the core asks it to stop and, without
+    /// an outcome, records it uncertain.
+    pub turn_deadline_ms: u64,
+    /// How long after an interrupt request the core ends the worker.
+    pub interrupt_grace_ms: u64,
+    /// Retry delay of a `retained_unsent` original without a reset time.
+    pub retry_backoff_ms: u64,
+    /// How long the owner waits for a consultation.
+    pub consultation_deadline_ms: u64,
+    /// Sessions open only with a verified identity binding (F11).
+    pub require_binding: bool,
+    /// Sessions serve only with a passing conformance record (R4).
+    pub require_conformance: bool,
+    /// Outbox bound by age.
+    pub outbox_max_age_ms: u64,
+    /// Outbox bound by rows.
+    pub outbox_max_rows: u64,
+    /// Progress drafts kept per turn.
+    pub progress_keep: usize,
+    /// Explicit configuration handed to every adapter at `open` (F16).
+    pub adapter: AdapterConfig,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            turn_deadline_ms: 10 * 60 * 1000,
+            interrupt_grace_ms: 5_000,
+            retry_backoff_ms: 30_000,
+            consultation_deadline_ms: 30 * 60 * 1000,
+            require_binding: false,
+            require_conformance: false,
+            outbox_max_age_ms: 7 * 24 * 3600 * 1000,
+            outbox_max_rows: 100_000,
+            progress_keep: 8,
+            adapter: AdapterConfig::default(),
+        }
+    }
+}
+
+/// What the core asks of the adapter workers. Carried out by the host after
+/// the operation that produced it has committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Start the worker of a session (or start it again after it went away).
+    Start {
+        /// Session.
+        session: SessionId,
+        /// The harness whose adapter executable to start.
+        harness: HarnessName,
+    },
+    /// Send a request to the session's worker.
+    Send {
+        /// Session.
+        session: SessionId,
+        /// Request.
+        request: Request,
+    },
+    /// End the session's worker. With `restart`, the host reports the
+    /// observed end through `Core::on_adapter_exit` (which also starts a
+    /// new worker); events from the ended worker must be ignored.
+    End {
+        /// Session.
+        session: SessionId,
+        /// Start a new worker afterwards.
+        restart: bool,
+    },
+}
+
+/// A passing conformance run, recorded per harness version and profile (R4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceRecord {
+    /// Harness name from the descriptor.
+    pub harness: String,
+    /// Harness version.
+    pub version: String,
+    /// Capability profile.
+    pub profile: String,
+    /// When it passed.
+    pub passed_at: Timestamp,
+}
+
+/// Everything the core stores.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct State {
+    pub conversations: BTreeMap<ConversationId, Conversation>,
+    pub sessions: BTreeMap<SessionId, Session>,
+    pub originals: BTreeMap<OriginalId, Original>,
+    pub attempts: BTreeMap<AttemptId, Attempt>,
+    pub turns: BTreeMap<TurnId, Turn>,
+    pub deliveries: BTreeMap<DeliveryId, Delivery>,
+    pub consultations: BTreeMap<ConsultationId, Consultation>,
+    pub goals: BTreeMap<ConversationId, Goal>,
+    pub holds: BTreeMap<HoldId, Hold>,
+    pub bindings: BTreeMap<String, BindingState>,
+    pub conformance: BTreeMap<String, ConformanceRecord>,
+    pub counter: u64,
+    /// (conversation, surface dedup key) → original; rebuilt at load.
+    pub dedup: HashMap<(ConversationId, String), OriginalId>,
+}
+
+/// What the core knows about a session's live worker (not stored).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Link {
+    pub descriptor: Option<Descriptor>,
+    pub open_sent: bool,
+    pub opened: bool,
+    pub probe: Option<ProbeResult>,
+    /// The core asked the host to end this worker and has not yet observed
+    /// its end.
+    pub ending: bool,
+}
+
+impl Link {
+    pub fn caps(&self) -> Capabilities {
+        self.descriptor
+            .as_ref()
+            .map(|d| d.capabilities.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The continuity core.
+pub struct Core {
+    pub(crate) state: State,
+    store: Store,
+    pub(crate) config: CoreConfig,
+    pub(crate) links: BTreeMap<SessionId, Link>,
+    effects: Vec<Effect>,
+    events: Vec<CoreEvent>,
+    dirty: BTreeSet<(&'static str, String)>,
+    pub(crate) now: Timestamp,
+    ticks: u64,
+}
+
+fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
+    store
+        .load(kind)?
+        .iter()
+        .map(|body| serde_json::from_str(body).map_err(CoreError::from))
+        .collect()
+}
+
+#[derive(Serialize, Deserialize)]
+struct Keyed<T> {
+    key: String,
+    value: T,
+}
+
+impl State {
+    fn load(store: &Store) -> Result<Self, CoreError> {
+        let mut state = State::default();
+        for c in decode::<Conversation>(store, "conversation")? {
+            state.conversations.insert(c.id.clone(), c);
+        }
+        for s in decode::<Session>(store, "session")? {
+            state.sessions.insert(s.id.clone(), s);
+        }
+        for o in decode::<Original>(store, "original")? {
+            if let Some(key) = &o.dedup {
+                state
+                    .dedup
+                    .insert((o.conversation.clone(), key.clone()), o.id.clone());
+            }
+            state.originals.insert(o.id.clone(), o);
+        }
+        for a in decode::<Attempt>(store, "attempt")? {
+            state.attempts.insert(a.id.clone(), a);
+        }
+        for t in decode::<Turn>(store, "turn")? {
+            state.turns.insert(t.id.clone(), t);
+        }
+        for d in decode::<Delivery>(store, "delivery")? {
+            state.deliveries.insert(d.id.clone(), d);
+        }
+        for c in decode::<Consultation>(store, "consultation")? {
+            state.consultations.insert(c.id.clone(), c);
+        }
+        for g in decode::<Goal>(store, "goal")? {
+            state.goals.insert(g.conversation.clone(), g);
+        }
+        for h in decode::<Hold>(store, "hold")? {
+            state.holds.insert(h.id.clone(), h);
+        }
+        for b in decode::<Keyed<BindingState>>(store, "binding")? {
+            state.bindings.insert(b.key, b.value);
+        }
+        for r in decode::<Keyed<ConformanceRecord>>(store, "conformance")? {
+            state.conformance.insert(r.key, r.value);
+        }
+        state.counter = store
+            .meta("counter")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        Ok(state)
+    }
+
+    fn body(&self, kind: &str, id: &str) -> Result<Option<String>, serde_json::Error> {
+        fn enc<T: Serialize>(v: Option<&T>) -> Result<Option<String>, serde_json::Error> {
+            v.map(serde_json::to_string).transpose()
+        }
+        match kind {
+            "conversation" => enc(self.conversations.get(&ConversationId::new(id))),
+            "session" => enc(self.sessions.get(&SessionId::new(id))),
+            "original" => enc(self.originals.get(&OriginalId::new(id))),
+            "attempt" => enc(self.attempts.get(&AttemptId::new(id))),
+            "turn" => enc(self.turns.get(&TurnId::new(id))),
+            "delivery" => enc(self.deliveries.get(&DeliveryId::new(id))),
+            "consultation" => enc(self.consultations.get(&ConsultationId::new(id))),
+            "goal" => enc(self.goals.get(&ConversationId::new(id))),
+            "hold" => enc(self.holds.get(&HoldId::new(id))),
+            "binding" => enc(self
+                .bindings
+                .get(id)
+                .map(|value| Keyed {
+                    key: id.to_string(),
+                    value: value.clone(),
+                })
+                .as_ref()),
+            "conformance" => enc(self
+                .conformance
+                .get(id)
+                .map(|value| Keyed {
+                    key: id.to_string(),
+                    value: value.clone(),
+                })
+                .as_ref()),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl Core {
+    /// Opens the core on a store and recovers from whatever the last process
+    /// left: deliveries handed to a surface without a receipt become
+    /// uncertain, attempts never exposed are proven not sent, and running
+    /// turns wait for their adapter's recovered evidence.
+    pub fn open(store: Store, config: CoreConfig, now: Timestamp) -> Result<Self, CoreError> {
+        let state = State::load(&store)?;
+        let mut core = Self {
+            state,
+            store,
+            config,
+            links: BTreeMap::new(),
+            effects: Vec::new(),
+            events: Vec::new(),
+            dirty: BTreeSet::new(),
+            now,
+            ticks: 0,
+        };
+        core.run(now, |core| {
+            core.recover();
+            Ok(())
+        })?;
+        Ok(core)
+    }
+
+    /// Effects decided by the operations so far, in order. The host carries
+    /// them out.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// The store (read access for consumers of the outbox).
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &CoreConfig {
+        &self.config
+    }
+
+    /// Runs one operation: apply, pump the queues, commit. On error the
+    /// state is reloaded from the store and pending effects are dropped.
+    pub(crate) fn run<T>(
+        &mut self,
+        now: Timestamp,
+        f: impl FnOnce(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.now = now;
+        let mark = self.effects.len();
+        let links = self.links.clone();
+        let outcome = f(self).and_then(|value| {
+            self.pump();
+            self.commit().map(|()| value)
+        });
+        if outcome.is_err() {
+            // One recovery for a failed operation and a failed commit: no
+            // effect of this operation reaches an adapter, the worker links
+            // are as they were, and the state is the committed one.
+            self.effects.truncate(mark);
+            self.events.clear();
+            self.dirty.clear();
+            self.links = links;
+            self.state = State::load(&self.store)?;
+        }
+        outcome
+    }
+
+    /// Fault injection: the next `n` commits fail as a store write would.
+    /// For tests of the recovery path only.
+    pub fn inject_commit_failures(&mut self, n: u32) {
+        self.store.fail_next_commits(n);
+    }
+
+    fn commit(&mut self) -> Result<(), CoreError> {
+        if self.dirty.is_empty() && self.events.is_empty() {
+            return Ok(());
+        }
+        let mut docs = Vec::with_capacity(self.dirty.len());
+        for (kind, id) in &self.dirty {
+            docs.push(DocWrite {
+                kind,
+                id: id.clone(),
+                body: self.state.body(kind, id)?,
+            });
+        }
+        let meta = [("counter", self.state.counter.to_string())];
+        self.store.commit(&docs, &meta, &self.events)?;
+        self.dirty.clear();
+        self.events.clear();
+        Ok(())
+    }
+
+    pub(crate) fn emit(&mut self, kind: EventKind) {
+        self.events.push(CoreEvent { at: self.now, kind });
+    }
+
+    pub(crate) fn effect(&mut self, effect: Effect) {
+        self.effects.push(effect);
+    }
+
+    pub(crate) fn send(&mut self, session: &SessionId, request: Request) {
+        self.effects.push(Effect::Send {
+            session: session.clone(),
+            request,
+        });
+    }
+
+    pub(crate) fn next_id(&mut self, prefix: &str) -> String {
+        self.state.counter += 1;
+        format!("{prefix}-{:010}", self.state.counter)
+    }
+
+    // ---- writes (each marks its document dirty) -------------------------
+
+    pub(crate) fn put_conversation(&mut self, v: Conversation) {
+        self.dirty.insert(("conversation", v.id.0.clone()));
+        self.state.conversations.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_session(&mut self, v: Session) {
+        self.dirty.insert(("session", v.id.0.clone()));
+        self.state.sessions.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_original(&mut self, v: Original) {
+        self.dirty.insert(("original", v.id.0.clone()));
+        if let Some(key) = &v.dedup {
+            self.state
+                .dedup
+                .insert((v.conversation.clone(), key.clone()), v.id.clone());
+        }
+        self.state.originals.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_attempt(&mut self, v: Attempt) {
+        self.dirty.insert(("attempt", v.id.0.clone()));
+        self.state.attempts.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_turn(&mut self, v: Turn) {
+        self.dirty.insert(("turn", v.id.0.clone()));
+        self.state.turns.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_delivery(&mut self, v: Delivery) {
+        self.dirty.insert(("delivery", v.id.0.clone()));
+        self.state.deliveries.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_consultation(&mut self, v: Consultation) {
+        self.dirty.insert(("consultation", v.id.0.clone()));
+        self.state.consultations.insert(v.id.clone(), v);
+    }
+    pub(crate) fn put_goal(&mut self, v: Goal) {
+        self.dirty.insert(("goal", v.conversation.0.clone()));
+        self.state.goals.insert(v.conversation.clone(), v);
+    }
+    pub(crate) fn put_hold(&mut self, v: Hold) {
+        self.dirty.insert(("hold", v.id.0.clone()));
+        self.state.holds.insert(v.id.clone(), v);
+    }
+    pub(crate) fn drop_hold(&mut self, id: &HoldId) {
+        self.dirty.insert(("hold", id.0.clone()));
+        self.state.holds.remove(id);
+    }
+    pub(crate) fn put_binding(&mut self, key: String, v: BindingState) {
+        self.dirty.insert(("binding", key.clone()));
+        self.state.bindings.insert(key, v);
+    }
+    pub(crate) fn put_conformance(&mut self, key: String, v: ConformanceRecord) {
+        self.dirty.insert(("conformance", key.clone()));
+        self.state.conformance.insert(key, v);
+    }
+
+    // ---- reads ----------------------------------------------------------
+
+    pub(crate) fn conversation(&self, id: &ConversationId) -> Result<Conversation, CoreError> {
+        self.state
+            .conversations
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CoreError::UnknownConversation(id.clone()))
+    }
+
+    pub(crate) fn original(&self, id: &OriginalId) -> Result<Original, CoreError> {
+        self.state
+            .originals
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CoreError::UnknownOriginal(id.clone()))
+    }
+
+    /// The live turn of a session, if any (at most one).
+    pub(crate) fn live_turn(&self, session: &SessionId) -> Option<Turn> {
+        self.state
+            .turns
+            .values()
+            .find(|t| &t.session == session && t.is_live())
+            .cloned()
+    }
+
+    /// The live turn of a conversation's current session.
+    pub(crate) fn live_turn_of(&self, conversation: &ConversationId) -> Option<Turn> {
+        self.state
+            .turns
+            .values()
+            .find(|t| &t.conversation == conversation && t.is_live())
+            .cloned()
+    }
+
+    pub(crate) fn link(&self, session: &SessionId) -> Link {
+        self.links.get(session).cloned().unwrap_or_default()
+    }
+
+    /// Bytes of attachments charged to originals that have not reached a
+    /// terminal phase (F12: released at any terminal phase).
+    pub fn reserved_attachment_bytes(&self) -> u64 {
+        self.state
+            .originals
+            .values()
+            .filter(|o| !o.phase.is_terminal())
+            .flat_map(|o| o.attachments.iter())
+            .map(|a| a.bytes)
+            .sum()
+    }
+
+    /// Ticks the clock: retries, deadlines, hold expiry, consultation
+    /// expiry and outbox bounds.
+    pub fn tick(&mut self, now: Timestamp) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.on_tick();
+            Ok(())
+        })?;
+        self.ticks += 1;
+        if self.ticks % 600 == 0 {
+            self.compact(now)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the outbox bounds now. Returns the rows dropped.
+    pub fn compact(&mut self, now: Timestamp) -> Result<u64, CoreError> {
+        let (age, rows) = (self.config.outbox_max_age_ms, self.config.outbox_max_rows);
+        self.store.compact_outbox(now, age, rows)
+    }
+}
+
+/// Key of an identity binding.
+pub(crate) fn binding_key(e: &crate::model::Embodiment) -> String {
+    format!("{}/{}", e.being, e.embodiment)
+}
+
+/// Key of a conformance record.
+pub(crate) fn conformance_key(harness: &str, version: &str, profile: &str) -> String {
+    format!("{harness}@{version}#{profile}")
+}

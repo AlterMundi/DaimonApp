@@ -1,0 +1,20 @@
+[package]
+name = "daimon-test-entry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Test entry of the Daimon core: connects fake surfaces (Bot API, web client, Matrix host) to the new core for the parity journeys (core-spec §2.1). Never wired into production."
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-test-entry"
+path = "src/main.rs"
+
+[dependencies]
+daimon-core = { path = "../daimon-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"

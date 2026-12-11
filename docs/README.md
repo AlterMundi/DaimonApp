@@ -14,4 +14,6 @@
 | Work with voice, uploads or generated files | [Voice](interaction-voice.md), [conversation files](conversation-files.md), [retained artifacts](retained-artifacts.md) |
 | Review the proposed harness-agnostic core and its migration | [Core specification](core-spec.md) (proposal) |
 | Export, verify and restore a conversation's continuity state (core rewrite M1) | [R1 runbook](runbooks/core-export-verify.md) |
+| See what the new core, its reference adapter and conformance suite cover (core rewrite M2) | [M2 gate record](core-m2-gate.md), [ADRs](adr/README.md) |
+| Admit an adapter to the new core | [R4 runbook](runbooks/core-adapter-conformance.md) |
 | Run checks or trace current development | [Contributing](../CONTRIBUTING.md), [qualification](interaction-qualification.md), [roadmap](interaction-roadmap.md), [release records](releases/) |

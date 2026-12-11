@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Blocking checks of the engineering standard for the new core (§7).
+
+1. Boundaries (§7.1): daimon-core depends on no other workspace crate;
+   adapters, the test entry and the conformance suite depend only on
+   daimon-core among workspace crates; the old engine depends on none of
+   them (the new core is not wired into production).
+2. No harness name outside its adapter (§7.2): the core, the test entry,
+   the conformance suite and the core journeys name no production harness.
+3. No unwrap/expect outside tests (§7.3) in the core, the adapters and the
+   test entry.
+4. No host specifics (§7.9): no absolute home or host paths and nothing
+   that looks like a secret in the new code, tests or fixtures.
+5. #![forbid(unsafe_code)] in every crate root (§7.4).
+
+usage: scripts/core_boundaries.py   (exit 1 on any finding)
+"""
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+NEW = ['crates/daimon-core', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys']
+HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys']
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-test-entry/src', 'adapters/reference/src']
+HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
+HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
+SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
+CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'], 'daimon-test-entry': ['daimon-core'],
+          'daimon-conformance': ['daimon-core']}
+CODE = {'.rs', '.py', '.toml', '.json', '.mjs', '.js'}
+
+
+def files(paths, suffixes=CODE):
+    for p in paths:
+        for f in sorted((ROOT / p).rglob('*')):
+            if f.is_file() and f.suffix in suffixes and '__pycache__' not in f.parts and 'schema' not in f.parts:
+                yield f
+
+
+def main():
+    findings = []
+    meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--no-deps', '--offline'], cwd=ROOT))
+    names = {p['name'] for p in meta['packages']}
+    for p in meta['packages']:
+        local = [d['name'] for d in p['dependencies'] if d['name'] in names]
+        if p['name'] in CRATES:
+            extra = sorted(set(local) - set(CRATES[p['name']]))
+            if extra:
+                findings.append(f'boundary: {p["name"]} depends on {extra}')
+        elif p['name'] == 'telecodex':
+            wired = sorted(set(local) & set(CRATES))
+            if wired:
+                findings.append(f'boundary: the old engine depends on {wired} (the new core is not wired into production)')
+    for f in files(HARNESS_FREE):
+        for i, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
+            if HARNESSES.search(line):
+                findings.append(f'harness name: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
+    for f in files(NO_UNWRAP, {'.rs'}):
+        for i, line in enumerate(f.read_text().splitlines(), 1):
+            if re.search(r'\.(unwrap|expect)\(', line) and not line.strip().startswith('//'):
+                findings.append(f'unwrap/expect outside tests: {f.relative_to(ROOT)}:{i}')
+    for f in files(NEW):
+        text = f.read_text(errors='replace')
+        for i, line in enumerate(text.splitlines(), 1):
+            if HOST.search(line) or SECRET.search(line):
+                findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
+    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs', 'tests/adapter_conformance/src/lib.rs']:
+        if '#![forbid(unsafe_code)]' not in (ROOT / root).read_text():
+            findings.append(f'unsafe code not forbidden: {root}')
+    for line in findings:
+        print(line)
+    print(f'{len(findings)} finding(s)')
+    sys.exit(1 if findings else 0)
+
+
+if __name__ == '__main__':
+    main()

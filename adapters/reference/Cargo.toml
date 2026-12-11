@@ -1,0 +1,20 @@
+[package]
+name = "daimon-adapter-reference"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Reference adapter of the Daimon core contract, with a deterministic fixture backend (core-spec A.4)"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-reference-adapter"
+path = "src/main.rs"
+
+[dependencies]
+daimon-core = { path = "../../crates/daimon-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"

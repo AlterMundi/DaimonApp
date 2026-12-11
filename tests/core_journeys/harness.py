@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Shared harness of the core parity journeys (core-spec §2.1, M2 gate).
+
+The journeys run against the new core through the test entry
+(crates/daimon-test-entry) with the reference adapter's fixture backend. They
+use the same kinds of fake surfaces as the old engine's journeys: a fake
+Telegram Bot API, the web client and a fake Matrix host. They assert outcomes
+only, through engine-neutral observations:
+
+- what the human saw (the fake surfaces' records),
+- what the harness received (the fixture's native records),
+- the core's observation view (the outcome vocabulary of the M1 bundle).
+
+Everything is synthetic, local and isolated; no model and no network.
+"""
+import glob
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
+TOKEN = 'TEST'
+
+
+class FakeBot:
+    """A fake Telegram Bot API: getUpdates, sendMessage, setMessageReaction."""
+
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.updates = []
+        self.next_update = 1
+        self.next_message = 1000
+        self.sent = []            # messages the bot published (what the human saw)
+        self.reactions = []
+        self.drop_when = None     # predicate: publish, then close without answering
+        self.hold_when = None     # predicate: publish, then wait for release before closing
+        self.release = threading.Event()
+        bot = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(length) or b'{}')
+                method = self.path.rsplit('/', 1)[-1]
+                if method == 'getUpdates':
+                    deadline = time.time() + min(float(body.get('timeout', 0)), 1.0)
+                    with bot.lock:
+                        while True:
+                            ready = [u for u in bot.updates if u['update_id'] >= body.get('offset', 0)]
+                            if ready or time.time() >= deadline:
+                                break
+                            bot.lock.wait(0.05)
+                    return self.reply({'ok': True, 'result': ready})
+                if method == 'sendMessage':
+                    with bot.lock:
+                        message_id = bot.next_message
+                        bot.next_message += 1
+                        record = dict(body, message_id=message_id)
+                        bot.sent.append(record)
+                        drop = bool(bot.drop_when and bot.drop_when(body))
+                        hold = bool(bot.hold_when and bot.hold_when(body))
+                        if drop:
+                            bot.drop_when = None
+                        if hold:
+                            bot.hold_when = None
+                        bot.lock.notify_all()
+                    if drop:
+                        self.close_connection = True
+                        self.connection.close()
+                        return
+                    if hold:
+                        bot.release.wait(30)
+                        self.close_connection = True
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
+                    return self.reply({'ok': True, 'result': {'message_id': message_id}})
+                if method == 'setMessageReaction':
+                    bot.reactions.append(body)
+                    return self.reply({'ok': True, 'result': True})
+                self.reply({'ok': False}, 404)
+
+            def reply(self, value, status=200):
+                data = json.dumps(value).encode()
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.api = f'http://127.0.0.1:{self.server.server_address[1]}/bot{TOKEN}'
+
+    def send(self, chat, thread, text=None, **extra):
+        """The human writes in Telegram. Returns (update_id, message_id)."""
+        with self.lock:
+            update_id = self.next_update
+            self.next_update += 1
+            message_id = self.next_message
+            self.next_message += 1
+            message = {'message_id': message_id, 'chat': {'id': chat}, 'message_thread_id': thread,
+                       'from': {'id': 100}, 'date': int(time.time())}
+            if text is not None:
+                message['text'] = text
+            message.update(extra)
+            self.updates.append({'update_id': update_id, 'message': message})
+            self.lock.notify_all()
+        return update_id, message_id
+
+    def messages(self, chat, thread):
+        with self.lock:
+            return [m for m in self.sent if m.get('chat_id') == chat and m.get('message_thread_id') == thread]
+
+    def close(self):
+        self.release.set()
+        self.server.shutdown()
+
+
+class FakeMatrix:
+    """A fake Matrix host answering body-status checks; it can stall."""
+
+    def __init__(self):
+        self.stalled = threading.Event()
+        self.verified = True
+        self.calls = 0
+        host = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                host.calls += 1
+                if host.stalled.is_set():
+                    time.sleep(5)
+                data = json.dumps({'verified': host.verified}).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def close(self):
+        self.server.shutdown()
+
+
+TOPIC = (-1001, 7)
+OTHER = (-1001, 8)
+GENERAL = (-1001, 0)
+
+
+def default_conversations():
+    return [
+        {'id': 'topic', 'harness': 'reference', 'telegram': list(TOPIC), 'reachable': ['arbiter', 'other']},
+        {'id': 'other', 'harness': 'reference', 'telegram': list(OTHER), 'reachable': ['topic']},
+        {'id': 'general', 'harness': 'reference', 'telegram': list(GENERAL), 'reachable': ['topic', 'other', 'arbiter']},
+        {'id': 'app', 'harness': 'reference', 'reachable': ['arbiter']},
+        {'id': 'arbiter', 'harness': 'reference', 'arbiter': True},
+    ]
+
+
+class Entry:
+    """The test entry running the new core with the reference adapter."""
+
+    def __init__(self, binary, adapter, profile='journey', telegram=True, matrix=False, core=None, conversations=None):
+        self.binary = binary
+        self.adapter = adapter
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-journey-'))
+        self.bot = FakeBot() if telegram else None
+        self.matrix = FakeMatrix() if matrix else None
+        self.config = {
+            'dir': str(self.root / 'state'),
+            'adapter': {'program': adapter, 'profile': profile},
+            'telegram': self.bot.api if self.bot else None,
+            'web': '127.0.0.1:0',
+            'matrix': self.matrix.url if self.matrix else None,
+            'conversations': conversations or default_conversations(),
+            'core': core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            'ready_file': str(self.root / 'ready.json'),
+        }
+        (self.root / 'config.json').write_text(json.dumps(self.config))
+        self.proc = None
+        self.log = open(self.root / 'entry.log', 'ab')
+        self.start()
+
+    def start(self):
+        ready = pathlib.Path(self.config['ready_file'])
+        if ready.exists():
+            ready.unlink()
+        self.proc = subprocess.Popen([self.binary, str(self.root / 'config.json')], stdout=self.log, stderr=self.log)
+        deadline = time.time() + 20 * WAIT_SCALE
+        while time.time() < deadline:
+            if ready.exists() and ready.read_text().strip():
+                self.web = 'http://' + json.loads(ready.read_text())['web']
+                return
+            if self.proc.poll() is not None:
+                raise AssertionError('test entry exited: ' + self.tail())
+            time.sleep(0.05)
+        raise AssertionError('test entry not ready')
+
+    def kill(self, sig=signal.SIGKILL):
+        """The Gateway process dies; its adapter workers see their input close."""
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(sig)
+            self.proc.wait(20)
+
+    def restart(self):
+        self.kill()
+        self.start()
+
+    def tail(self, n=4000):
+        self.log.flush()
+        return (self.root / 'entry.log').read_bytes()[-n:].decode(errors='replace')
+
+    # ---- web client -------------------------------------------------
+    def request(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.web + path, data=data, method=method,
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read() or b'{}') | {'status': e.code}
+
+    def web_send(self, conv, text, client_id, **extra):
+        return self.request('POST', f'/v1/conversations/{conv}/messages', {'text': text, 'client_id': client_id, **extra})['original']
+
+    def web_messages(self, conv):
+        return self.request('GET', f'/v1/conversations/{conv}/messages')['messages']
+
+    def control(self, conv, op, **extra):
+        return self.request('POST', f'/v1/conversations/{conv}/control', {'op': op, **extra})
+
+    def resolve(self, original=None, delivery=None, action='settled'):
+        return self.request('POST', '/v1/resolve', {'original': original, 'delivery': delivery, 'action': action})
+
+    def controller(self, conv, op):
+        return self.request('POST', '/v1/controller', {'conversation': conv, 'op': op})
+
+    def observe(self):
+        return self.request('GET', '/v1/observe')
+
+    # ---- observations ------------------------------------------------
+    def wait(self, what, pred, timeout=15):
+        deadline = time.time() + timeout * WAIT_SCALE
+        last = None
+        while time.time() < deadline:
+            try:
+                last = self.observe()
+                if pred(last):
+                    return last
+            except OSError:
+                pass
+            time.sleep(0.05)
+        raise AssertionError(f'timed out waiting for {what}\n{json.dumps(summary(last), indent=1)[:6000]}\n{self.tail()}')
+
+    def idle(self, seconds):
+        time.sleep(seconds * WAIT_SCALE)
+        return self.observe()
+
+    def telegram_original(self, obs, update_id):
+        return next((o for o in obs['originals'] if o.get('dedup') == f'tg:{update_id}'), None)
+
+    def web_original(self, obs, client_id):
+        return next((o for o in obs['originals'] if o.get('dedup') == f'web:{client_id}'), None)
+
+    def wait_outcome(self, find, outcome, timeout=15):
+        return self.wait(f'outcome {outcome}', lambda o: (find(o) or {}).get('outcome') == outcome, timeout)
+
+    def native_records(self):
+        """What the harness received: the fixture's native records."""
+        out = []
+        for path in glob.glob(str(self.root / 'state' / 'adapter' / 'native-*.json')):
+            try:
+                out.append(json.loads(pathlib.Path(path).read_text()))
+            except (OSError, ValueError):
+                pass
+        return out
+
+    def received(self, original_id):
+        """How many times the harness received an original (submit or steer)."""
+        return sum(1 for r in self.native_records() for h in r['history'] if h['original'] == original_id)
+
+    def close(self):
+        self.kill()
+        if self.bot:
+            self.bot.close()
+        if self.matrix:
+            self.matrix.close()
+        self.log.close()
+        if os.environ.get('CORE_JOURNEY_KEEP'):
+            print('kept', self.root)
+        else:
+            shutil.rmtree(self.root, ignore_errors=True)
+
+
+def summary(obs):
+    if not obs:
+        return obs
+    return {
+        'conversations': obs['conversations'],
+        'originals': [{k: o[k] for k in ('id', 'conversation', 'text', 'outcome', 'answers')} for o in obs['originals']],
+        'turns': [{k: t[k] for k in ('id', 'conversation', 'state', 'originals', 'continuation')} for t in obs['turns']],
+        'deliveries': [{k: d[k] for k in ('id', 'kind', 'text', 'state', 'covers')} for d in obs['deliveries']],
+    }
+
+
+def answers(obs, original_id, kind='answer'):
+    return [d for d in obs['deliveries'] if d['kind'] == kind and original_id in d['covers']]
+
+
+def check_j1_invariants(entry, obs, replay_allowed=()):
+    """The parity soak's J1 invariants, engine-neutral:
+    lost_original, unsafe_replay, partial_marked_complete,
+    no_visible_status_or_reply, reply_without_native_terminal."""
+    turns = {t['id']: t for t in obs['turns']}
+    if entry.bot:
+        for u in entry.bot.updates:
+            text = u['message'].get('text') or u['message'].get('caption') or ''
+            if text.startswith('/'):
+                continue
+            assert entry.telegram_original(obs, u['update_id']), f'lost_original: update {u["update_id"]}'
+    for o in obs['originals']:
+        if o['author']['kind'] != 'human':
+            continue
+        if o['id'] not in replay_allowed:
+            assert entry.received(o['id']) <= 1, f'unsafe_replay: {o["id"]} received {entry.received(o["id"])} times'
+        assert o['answers'] <= 1, f'{o["id"]} answered {o["answers"]} times'
+        if o['outcome'] == 'settled':
+            ds = answers(obs, o['id'])
+            assert ds, f'no_visible_status_or_reply: {o["id"]}'
+            parts = {d['part'] for d in ds if d['turn'] == ds[0]['turn']}
+            assert len(parts) == ds[0]['parts'], f'partial_marked_complete: {o["id"]} {parts}'
+            for d in ds:
+                assert turns[d['turn']]['result'], f'reply_without_native_terminal: {d["id"]}'
+        if o['outcome'] in ('uncertain', 'retained_unsent'):
+            assert answers(obs, o['id'], 'notice'), f'no_visible_status_or_reply: {o["id"]} {o["outcome"]}'
+
+
+def run(cases):
+    """Runs journey cases given as (name, function); exits non-zero on failure."""
+    failed = []
+    for name, fn in cases:
+        start = time.time()
+        try:
+            fn()
+            print(f'PASS {name} ({time.time() - start:.1f}s)', flush=True)
+        except Exception as e:  # noqa: BLE001 - report every failing case
+            failed.append(name)
+            print(f'FAIL {name}: {e}', flush=True)
+    if failed:
+        print('failed:', ', '.join(failed))
+        sys.exit(1)
+
+
+def binaries():
+    if len(sys.argv) < 3:
+        print(f'usage: {sys.argv[0]} <daimon-test-entry> <daimon-reference-adapter>')
+        sys.exit(2)
+    return sys.argv[1], sys.argv[2]

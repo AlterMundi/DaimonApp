@@ -1,0 +1,26 @@
+[package]
+name = "daimon-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Continuity core of the Daimon Gateway: conversations, originals, queue, turns, results, deliveries, consultations and goals behind one adapter contract"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Already in the lock file through the old engine.
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.18"
+# JSON Schema of the adapter contract for non-Rust adapters (§7.3). MIT.
+schemars = "1.2"
+
+[dev-dependencies]
+# Property tests of the queue, original and turn state machines (§7.5).
+# MIT OR Apache-2.0.
+proptest = "1.9"
+tempfile = "3.23.0"

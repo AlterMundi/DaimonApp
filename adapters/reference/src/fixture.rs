@@ -1,0 +1,1018 @@
+//! The deterministic fixture backend.
+//!
+//! Directives in an original's text select scripted behaviour. They are
+//! written `[fixture:key=value,key]` and may be combined:
+//!
+//! | Directive | Behaviour |
+//! |---|---|
+//! | `reply=TEXT` | answer with TEXT |
+//! | `slow=MS` | answer after MS milliseconds |
+//! | `hold` | keep the turn running until interrupted |
+//! | `parts=N` | answer in N parts |
+//! | `private=HUMAN` | add a part visible only to HUMAN |
+//! | `quota_once` | refuse before work with a quota reset, the first time |
+//! | `busy_once` | refuse before work as busy, the first time |
+//! | `quota_after_work` | accept, do work, then run out of quota |
+//! | `crash_before_commit_once` | the worker dies at prepare, the first time |
+//! | `crash_after_accept_once` | the worker dies after accepting, the first time |
+//! | `lost_outcome_once` | accept, draft, then never send an outcome (and ignore interrupts), the first time |
+//! | `consult=CONV` / `arbiter=CONV` | consult another conversation, then say so |
+//! | `consulted_slow=MS` | the consulted side answers after MS |
+//! | `goal=OBJECTIVE` | set the session goal through the controller |
+//! | `goal_clear` | clear it |
+//! | `hook_delay=MS` | the stop hook asks to continue only after MS |
+//! | `external=TEXT` | after the turn, someone types TEXT into the console |
+//! | `env_probe` | run a helper process with a stripped environment (F16) |
+//! | `steer_silent` | incorporate steers without acknowledging them |
+//! | `slow_prepare=MS` | answer `prepare` only after MS |
+//! | `slow_interrupt=MS` | confirm an interrupt only after MS |
+//! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
+//! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
+//! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//!
+//! Every native session has a record (`native-<id>.json`) of what the harness
+//! received and how each turn ended; it survives the worker and is the
+//! evidence reported when the core reopens the session.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use daimon_core::contract::{
+    AdapterConfig, AdapterEvent, CONTRACT_VERSION, ContinuationDecision, ControllerOp,
+    ControllerReply, Descriptor, GoalView, IdentityCheck, ProbeResult, RecoveredTurn, Request,
+    SteerAck, TurnInput,
+};
+use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
+use daimon_core::model::{
+    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
+    TurnResult, Visibility,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::profile::{Profile, SteerMode};
+
+const MAX_CONTINUATIONS: u32 = 3;
+
+#[derive(Debug, Clone, Default)]
+struct Directives {
+    reply: Option<String>,
+    slow_ms: Option<u64>,
+    hold: bool,
+    parts: u32,
+    private: Option<String>,
+    quota_once: bool,
+    busy_once: bool,
+    quota_after_work: bool,
+    crash_before_commit_once: bool,
+    crash_after_accept_once: bool,
+    lost_outcome_once: bool,
+    consult: Option<(String, ConsultScope)>,
+    consulted_slow: Option<u64>,
+    goal: Option<String>,
+    goal_clear: bool,
+    hook_delay_ms: Option<u64>,
+    external: Option<String>,
+    env_probe: bool,
+    steer_silent: bool,
+    slow_prepare_ms: Option<u64>,
+    slow_interrupt_ms: Option<u64>,
+    consulted_private: Option<String>,
+    private_only: Option<String>,
+    steer_ack_late: bool,
+}
+
+fn parse(text: &str) -> Directives {
+    let mut d = Directives::default();
+    let mut rest = text;
+    while let Some(start) = rest.find("[fixture:") {
+        let after = &rest[start + 9..];
+        let Some(end) = after.find(']') else { break };
+        for item in after[..end].split(',') {
+            let (key, value) = item.split_once('=').unwrap_or((item, ""));
+            let value = value.trim().to_string();
+            match key.trim() {
+                "reply" => d.reply = Some(value),
+                "slow" => d.slow_ms = value.parse().ok(),
+                "hold" => d.hold = true,
+                "parts" => d.parts = value.parse().unwrap_or(1),
+                "private" => d.private = Some(value),
+                "quota_once" => d.quota_once = true,
+                "busy_once" => d.busy_once = true,
+                "quota_after_work" => d.quota_after_work = true,
+                "crash_before_commit_once" => d.crash_before_commit_once = true,
+                "crash_after_accept_once" => d.crash_after_accept_once = true,
+                "lost_outcome_once" => d.lost_outcome_once = true,
+                "consult" => d.consult = Some((value, ConsultScope::Conversation)),
+                "arbiter" => d.consult = Some((value, ConsultScope::Arbiter)),
+                "consulted_slow" => d.consulted_slow = value.parse().ok(),
+                "goal" => d.goal = Some(value),
+                "goal_clear" => d.goal_clear = true,
+                "hook_delay" => d.hook_delay_ms = value.parse().ok(),
+                "external" => d.external = Some(value),
+                "env_probe" => d.env_probe = true,
+                "steer_silent" => d.steer_silent = true,
+                "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
+                "slow_interrupt" => d.slow_interrupt_ms = value.parse().ok(),
+                "consulted_private" => d.consulted_private = Some(value),
+                "private_only" => d.private_only = Some(value),
+                "steer_ack_late" => d.steer_ack_late = true,
+                _ => {}
+            }
+        }
+        rest = &after[end..];
+    }
+    d
+}
+
+fn strip(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[fixture:") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(']') {
+            Some(end) => rest = &rest[start + end + 1..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// What the harness received, in order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Received {
+    turn: TurnId,
+    original: String,
+    attempt: AttemptId,
+    via: String,
+    text: String,
+}
+
+/// One native turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NativeTurn {
+    turn: TurnId,
+    attempts: Vec<(AttemptId, SteerAck)>,
+    outcome: Option<TurnResult>,
+    /// Acknowledgements never sent to the core.
+    unreported: bool,
+    /// False while the turn is only prepared: nothing reached the model, so
+    /// its attempts are proven not sent.
+    #[serde(default = "committed_default")]
+    committed: bool,
+}
+
+fn committed_default() -> bool {
+    true
+}
+
+/// The native record of one native session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct NativeRecord {
+    id: String,
+    workspace: String,
+    seed: Option<String>,
+    history: Vec<Received>,
+    turns: Vec<NativeTurn>,
+    once: Vec<String>,
+    continuations: u32,
+}
+
+struct Current {
+    turn: TurnId,
+    inputs: Vec<TurnInput>,
+    steered: Vec<TurnInput>,
+    directives: Directives,
+    committed: bool,
+    waiting: usize,
+    consulted: Option<String>,
+    continuation: bool,
+    lost: bool,
+    hook_output: Option<String>,
+    late_acks: Vec<AttemptId>,
+}
+
+enum Timer {
+    Complete(TurnId),
+    Hook(u64),
+    Prepared(TurnId),
+    Interrupted(TurnId),
+}
+
+pub struct Fixture {
+    harness: String,
+    profile: Profile,
+    state_dir: PathBuf,
+    version: String,
+    session: Option<SessionId>,
+    identity: String,
+    config: AdapterConfig,
+    record: NativeRecord,
+    record_path: Option<PathBuf>,
+    lock: Option<File>,
+    current: Option<Current>,
+    timers: Vec<(Instant, Timer)>,
+    goal: GoalView,
+    calls: HashMap<RequestId, TurnId>,
+    seq: u64,
+}
+
+impl Fixture {
+    pub fn new(profile: Profile, state_dir: PathBuf, version: String, harness: String) -> Self {
+        Self {
+            harness,
+            profile,
+            state_dir,
+            version,
+            session: None,
+            identity: String::new(),
+            config: AdapterConfig::default(),
+            record: NativeRecord::default(),
+            record_path: None,
+            lock: None,
+            current: None,
+            timers: Vec::new(),
+            goal: GoalView {
+                objective: String::new(),
+                revision: 0,
+                status: None,
+            },
+            calls: HashMap::new(),
+            seq: 0,
+        }
+    }
+
+    fn emit(event: &AdapterEvent) {
+        if let Ok(line) = serde_json::to_string(event) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        }
+    }
+
+    fn next(&mut self, prefix: &str) -> String {
+        self.seq += 1;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        format!("{prefix}-{}-{}-{nanos}", std::process::id(), self.seq)
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.record_path else {
+            return;
+        };
+        let tmp = path.with_extension("tmp");
+        if let Ok(body) = serde_json::to_vec_pretty(&self.record)
+            && std::fs::write(&tmp, body).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn once(&mut self, key: &str, original: &str) -> bool {
+        let tag = format!("{key}@{original}");
+        if self.record.once.contains(&tag) {
+            return false;
+        }
+        self.record.once.push(tag);
+        self.persist();
+        true
+    }
+
+    pub fn run(&mut self, rx: &Receiver<Option<Request>>) {
+        Self::emit(&AdapterEvent::Descriptor {
+            descriptor: Descriptor {
+                contract: CONTRACT_VERSION,
+                harness: self.harness.clone(),
+                version: self.version.clone(),
+                profile: self.profile.name.clone(),
+                capabilities: self.profile.caps.clone(),
+            },
+        });
+        loop {
+            let now = Instant::now();
+            let wait = self
+                .timers
+                .iter()
+                .map(|(at, _)| at.saturating_duration_since(now))
+                .min()
+                .unwrap_or(Duration::from_millis(500))
+                .min(Duration::from_millis(500));
+            match rx.recv_timeout(wait) {
+                Ok(Some(request)) => self.handle(request),
+                Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+                    self.finish_on_close();
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
+                .into_iter()
+                .partition(|(at, _)| *at <= now);
+            self.timers = later;
+            for (_, timer) in due {
+                match timer {
+                    Timer::Complete(turn) => self.complete(&turn),
+                    Timer::Hook(revision) => self.hook(revision),
+                    Timer::Prepared(turn) => {
+                        if self.current.as_ref().is_some_and(|c| c.turn == turn) {
+                            Self::emit(&AdapterEvent::Prepared { turn });
+                        }
+                    }
+                    Timer::Interrupted(turn) => self.confirm_interrupt(&turn),
+                }
+            }
+        }
+    }
+
+    fn handle(&mut self, request: Request) {
+        match request {
+            Request::Open {
+                session,
+                workspace,
+                identity,
+                native_session,
+                seed,
+                config,
+                recovering,
+                ..
+            } => self.open(
+                session,
+                &workspace,
+                identity,
+                native_session,
+                seed,
+                config,
+                &recovering,
+            ),
+            Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
+            Request::Commit { turn } => self.commit(&turn),
+            Request::Steer { turn, input } => self.steer(&turn, input),
+            Request::Interrupt { turn } => self.interrupt(&turn),
+            Request::GoalSync { goal } => {
+                let revision = goal.revision;
+                self.goal = goal;
+                Self::emit(&AdapterEvent::GoalSynced { revision });
+            }
+            Request::Relocate { workspace } => {
+                if workspace.ends_with("#silent") {
+                    return;
+                }
+                if workspace.ends_with("#fail") {
+                    Self::emit(&AdapterEvent::RelocateFailed {
+                        reason: "fixture refused the move".into(),
+                    });
+                    return;
+                }
+                self.record.workspace.clone_from(&workspace);
+                self.persist();
+                Self::emit(&AdapterEvent::Relocated { workspace });
+            }
+            Request::Probe => Self::emit(&AdapterEvent::Probed {
+                result: ProbeResult {
+                    healthy: true,
+                    version: self.version.clone(),
+                    identity: self.identity_check(),
+                    quota: None,
+                },
+            }),
+            Request::Continuation {
+                request: _,
+                decision,
+            } => match decision {
+                ContinuationDecision::Continue { turn } => {
+                    self.current = Some(Current {
+                        turn: turn.clone(),
+                        inputs: Vec::new(),
+                        steered: Vec::new(),
+                        directives: Directives::default(),
+                        committed: true,
+                        waiting: 0,
+                        consulted: None,
+                        continuation: true,
+                        lost: false,
+                        hook_output: None,
+                        late_acks: Vec::new(),
+                    });
+                    self.record.turns.push(NativeTurn {
+                        turn: turn.clone(),
+                        attempts: Vec::new(),
+                        outcome: None,
+                        unreported: false,
+                        committed: true,
+                    });
+                    self.persist();
+                    self.timers.push((
+                        Instant::now() + Duration::from_millis(30),
+                        Timer::Complete(turn),
+                    ));
+                }
+                ContinuationDecision::Refuse { .. } => {}
+            },
+            Request::Controller { call, reply } => {
+                let Some(turn) = self.calls.remove(&call) else {
+                    return;
+                };
+                if let Some(c) = self.current.as_mut().filter(|c| c.turn == turn) {
+                    c.waiting = c.waiting.saturating_sub(1);
+                    if let ControllerReply::Ok {
+                        consultation: Some(id),
+                        ..
+                    } = &reply
+                    {
+                        c.consulted = Some(id.0.clone());
+                    }
+                    if let ControllerReply::Refused { reason } = &reply {
+                        c.consulted = Some(format!("refused:{reason:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn identity_check(&self) -> IdentityCheck {
+        if self.profile.caps.identity_readback {
+            IdentityCheck::Readback {
+                identity: self.identity.clone(),
+            }
+        } else {
+            IdentityCheck::Attestation {
+                identity: self.identity.clone(),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        &mut self,
+        session: SessionId,
+        workspace: &str,
+        identity: String,
+        native_session: Option<String>,
+        seed: Option<String>,
+        config: AdapterConfig,
+        recovering: &[TurnId],
+    ) {
+        let id = native_session.unwrap_or_else(|| self.next("native"));
+        let safe: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let _ = std::fs::create_dir_all(&self.state_dir);
+        // One writer per native session: wait for a previous worker.
+        if let Ok(lock) = File::create(self.state_dir.join(format!("native-{safe}.lock"))) {
+            let _ = lock.lock();
+            self.lock = Some(lock);
+        }
+        let path = self.state_dir.join(format!("native-{safe}.json"));
+        self.record = load(&path).unwrap_or_else(|| NativeRecord {
+            id: id.clone(),
+            workspace: workspace.to_string(),
+            seed,
+            ..NativeRecord::default()
+        });
+        self.record_path = Some(path);
+        self.session = Some(session);
+        // A fixture harness signed in as someone else (conformance case).
+        self.identity = std::fs::read_to_string(self.state_dir.join("identity-override"))
+            .map_or(identity, |s| s.trim().to_string());
+        self.config = config;
+        let mut recovered = Vec::new();
+        for t in &mut self.record.turns {
+            if recovering.contains(&t.turn) || t.unreported {
+                recovered.push(RecoveredTurn {
+                    turn: t.turn.clone(),
+                    attempts: t.attempts.clone(),
+                    outcome: t.outcome.clone(),
+                });
+                t.unreported = false;
+            }
+        }
+        for turn in recovering {
+            if !recovered.iter().any(|r| &r.turn == turn) {
+                recovered.push(RecoveredTurn {
+                    turn: turn.clone(),
+                    attempts: Vec::new(),
+                    outcome: None,
+                });
+            }
+        }
+        self.persist();
+        Self::emit(&AdapterEvent::Opened {
+            native_session: id,
+            identity: self.identity_check(),
+            recovered,
+        });
+    }
+
+    fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
+        let text: String = inputs
+            .iter()
+            .map(|i| i.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let directives = parse(&text);
+        let first = inputs
+            .first()
+            .map(|i| i.original.0.clone())
+            .unwrap_or_default();
+        if directives.crash_before_commit_once && self.once("crash_before_commit", &first) {
+            std::process::exit(3);
+        }
+        if directives.quota_once && self.once("quota", &first) {
+            Self::emit(&AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Quota,
+                    reset: Some(daimon_core::ids::Timestamp::now().plus(600)),
+                },
+            });
+            return;
+        }
+        if directives.busy_once && self.once("busy", &first) {
+            Self::emit(&AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Busy,
+                    reset: Some(daimon_core::ids::Timestamp::now().plus(300)),
+                },
+            });
+            return;
+        }
+        // The native record knows the turn was only prepared: if the core
+        // goes away before commit, the recovery proves its inputs unsent.
+        self.record.turns.push(NativeTurn {
+            turn: turn.clone(),
+            attempts: inputs
+                .iter()
+                .map(|i| (i.attempt.clone(), SteerAck::Declined))
+                .collect(),
+            outcome: None,
+            unreported: false,
+            committed: false,
+        });
+        self.persist();
+        self.current = Some(Current {
+            turn: turn.clone(),
+            inputs,
+            steered: Vec::new(),
+            directives,
+            committed: false,
+            waiting: 0,
+            consulted: None,
+            continuation: false,
+            lost: false,
+            hook_output: None,
+            late_acks: Vec::new(),
+        });
+        if let Some(ms) = self
+            .current
+            .as_ref()
+            .and_then(|c| c.directives.slow_prepare_ms)
+        {
+            self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Prepared(turn),
+            ));
+            return;
+        }
+        Self::emit(&AdapterEvent::Prepared { turn });
+    }
+
+    fn commit(&mut self, turn: &TurnId) {
+        let Some(mut c) = self.current.take().filter(|c| &c.turn == turn) else {
+            return;
+        };
+        c.committed = true;
+        let mut attempts = Vec::new();
+        for input in &c.inputs {
+            self.record.history.push(Received {
+                turn: turn.clone(),
+                original: input.original.0.clone(),
+                attempt: input.attempt.clone(),
+                via: "submit".into(),
+                text: input.text.clone(),
+            });
+            attempts.push((input.attempt.clone(), SteerAck::Incorporated));
+        }
+        self.record.turns.retain(|t| &t.turn != turn);
+        self.record.turns.push(NativeTurn {
+            turn: turn.clone(),
+            attempts,
+            outcome: None,
+            unreported: false,
+            committed: true,
+        });
+        self.persist();
+        if self.profile.caps.acceptance_receipt {
+            for input in &c.inputs {
+                Self::emit(&AdapterEvent::Accepted {
+                    turn: turn.clone(),
+                    attempt: input.attempt.clone(),
+                });
+            }
+        }
+        let first = c
+            .inputs
+            .first()
+            .map(|i| i.original.0.clone())
+            .unwrap_or_default();
+        if c.directives.crash_after_accept_once && self.once("crash_after_accept", &first) {
+            std::process::exit(4);
+        }
+        if c.directives.lost_outcome_once && self.once("lost_outcome", &first) {
+            Self::emit(&AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: "Draft of an answer whose outcome will be lost".into(),
+            });
+            c.lost = true;
+            self.current = Some(c);
+            return;
+        }
+        if c.directives.quota_after_work && self.once("quota_after_work", &first) {
+            let spend = Spend {
+                tokens: 1234,
+                seconds: 3,
+            };
+            Self::emit(&AdapterEvent::Work {
+                turn: turn.clone(),
+                spend,
+            });
+            let result = TurnResult::Interrupted {
+                cause: InterruptCause::QuotaAfterWork {
+                    observed_spend: spend.tokens,
+                },
+            };
+            self.record_outcome(turn, &result);
+            Self::emit(&AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result,
+            });
+            return;
+        }
+        if let Some((to, scope)) = c.directives.consult.clone() {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            let mut question = c
+                .inputs
+                .iter()
+                .map(|i| strip(&i.text))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if let Some(human) = &c.directives.consulted_private {
+                let _ = write!(question, " [fixture:private={human}]");
+            }
+            if let Some(ms) = c.directives.consulted_slow {
+                let _ = write!(question, " [fixture:slow={ms}]");
+            }
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::Consult {
+                    to: ConversationId::new(to),
+                    question,
+                    scope,
+                    visibility: Visibility::Private,
+                },
+            });
+        }
+        if let Some(objective) = c.directives.goal.clone() {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::GoalSet { objective },
+            });
+        }
+        if c.directives.goal_clear {
+            let call = RequestId::new(self.next("call"));
+            self.calls.insert(call.clone(), turn.clone());
+            c.waiting += 1;
+            Self::emit(&AdapterEvent::ControllerCall {
+                call,
+                turn: Some(turn.clone()),
+                op: ControllerOp::GoalClear,
+            });
+        }
+        if c.directives.env_probe {
+            c.hook_output = Some(self.run_hook());
+        }
+        let hold = c.directives.hold;
+        let delay = c.directives.slow_ms.unwrap_or(40);
+        self.current = Some(c);
+        if !hold {
+            self.timers.push((
+                Instant::now() + Duration::from_millis(delay),
+                Timer::Complete(turn.clone()),
+            ));
+        }
+    }
+
+    /// Runs a helper the way a harness launches hooks: with its environment
+    /// stripped. The placeholder it needs comes from the contract's explicit
+    /// configuration, passed as an argument (F16).
+    fn run_hook(&self) -> String {
+        let placeholder = self
+            .config
+            .placeholders
+            .iter()
+            .find(|(k, _)| k == "seat_proxy")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let Ok(exe) = std::env::current_exe() else {
+            return "hook failed: no executable".into();
+        };
+        match Command::new(exe)
+            .arg("--hook")
+            .arg(placeholder)
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            Ok(out) => format!(
+                "hook failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(e) => format!("hook failed: {e}"),
+        }
+    }
+
+    fn steer(&mut self, turn: &TurnId, input: TurnInput) {
+        let decline = |attempt| {
+            Self::emit(&AdapterEvent::Steered {
+                attempt,
+                ack: SteerAck::Declined,
+            });
+        };
+        if self.profile.steer != SteerMode::Incorporate {
+            decline(input.attempt);
+            return;
+        }
+        let Some(c) = self
+            .current
+            .as_mut()
+            .filter(|c| &c.turn == turn && c.committed)
+        else {
+            decline(input.attempt);
+            return;
+        };
+        let silent = c.directives.steer_silent || c.directives.steer_ack_late;
+        if c.directives.steer_ack_late {
+            c.late_acks.push(input.attempt.clone());
+        }
+        c.steered.push(input.clone());
+        self.record.history.push(Received {
+            turn: turn.clone(),
+            original: input.original.0.clone(),
+            attempt: input.attempt.clone(),
+            via: "steer".into(),
+            text: input.text.clone(),
+        });
+        if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {
+            t.attempts
+                .push((input.attempt.clone(), SteerAck::Incorporated));
+            t.unreported |= silent;
+        }
+        self.persist();
+        if !silent {
+            Self::emit(&AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack: SteerAck::Incorporated,
+            });
+        }
+    }
+
+    fn interrupt(&mut self, turn: &TurnId) {
+        let Some(c) = self.current.as_ref().filter(|c| &c.turn == turn) else {
+            return;
+        };
+        if c.lost {
+            return; // The outcome is lost: nothing answers.
+        }
+        if let Some(ms) = c.directives.slow_interrupt_ms {
+            self.timers.push((
+                Instant::now() + Duration::from_millis(ms),
+                Timer::Interrupted(turn.clone()),
+            ));
+            return;
+        }
+        self.confirm_interrupt(turn);
+    }
+
+    fn confirm_interrupt(&mut self, turn: &TurnId) {
+        if self.current.as_ref().is_none_or(|c| &c.turn != turn) {
+            return;
+        }
+        self.current = None;
+        self.timers
+            .retain(|(_, t)| !matches!(t, Timer::Complete(id) | Timer::Prepared(id) if id == turn));
+        let result = TurnResult::Interrupted {
+            cause: InterruptCause::Requested,
+        };
+        self.record_outcome(turn, &result);
+        Self::emit(&AdapterEvent::Outcome {
+            turn: turn.clone(),
+            result,
+        });
+    }
+
+    fn record_outcome(&mut self, turn: &TurnId, result: &TurnResult) {
+        if let Some(t) = self.record.turns.iter_mut().find(|t| &t.turn == turn) {
+            t.outcome = Some(result.clone());
+        }
+        self.persist();
+    }
+
+    fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        let earlier = self
+            .record
+            .history
+            .iter()
+            .filter(|r| r.turn != c.turn)
+            .count();
+        let mut text = if c.continuation {
+            format!(
+                "Continuing goal: {} (step {})",
+                self.goal.objective,
+                self.record.continuations + 1
+            )
+        } else if let Some(reply) = &c.directives.reply {
+            reply.clone()
+        } else if let Some(consulted) = &c.consulted {
+            format!("Consulting ({consulted}); I will answer when it returns.")
+        } else {
+            let said = c
+                .inputs
+                .iter()
+                .map(|i| format!("{} said \"{}\"", i.author, strip(&i.text)))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("Reply: {said} (I remember {earlier} earlier messages)")
+        };
+        for s in &c.steered {
+            let _ = write!(
+                text,
+                " Also incorporated, from {}: \"{}\".",
+                s.author,
+                strip(&s.text)
+            );
+        }
+        if let Some(out) = &c.hook_output {
+            let _ = write!(text, " [{out}]");
+        }
+        let n = c.directives.parts.max(1);
+        let mut parts: Vec<ResultPart> = (1..=n)
+            .map(|i| ResultPart {
+                text: if n == 1 {
+                    text.clone()
+                } else {
+                    format!("({i}/{n}) {text}")
+                },
+                audience: None,
+            })
+            .collect();
+        if let Some(human) = &c.directives.private_only {
+            for part in &mut parts {
+                part.audience = Some(Audience::Human {
+                    id: HumanId::new(human.clone()),
+                });
+            }
+        }
+        if let Some(human) = &c.directives.private {
+            parts.push(ResultPart {
+                text: format!("Private note for {human}."),
+                audience: Some(Audience::Human {
+                    id: HumanId::new(human.clone()),
+                }),
+            });
+        }
+        parts
+    }
+
+    fn complete(&mut self, turn: &TurnId) {
+        let Some(c) = self.current.as_ref().filter(|c| &c.turn == turn) else {
+            return;
+        };
+        if c.lost {
+            return;
+        }
+        if c.waiting > 0 {
+            self.timers.push((
+                Instant::now() + Duration::from_millis(20),
+                Timer::Complete(turn.clone()),
+            ));
+            return;
+        }
+        let parts = self.compose(c);
+        let continuation = c.continuation;
+        let external = c.directives.external.clone();
+        let hook_delay = c.directives.hook_delay_ms;
+        let late_acks = c.late_acks.clone();
+        self.current = None;
+        if continuation {
+            self.record.continuations += 1;
+        }
+        let result = TurnResult::Completed { parts };
+        self.record_outcome(turn, &result);
+        Self::emit(&AdapterEvent::Outcome {
+            turn: turn.clone(),
+            result,
+        });
+        for attempt in late_acks {
+            Self::emit(&AdapterEvent::Steered {
+                attempt,
+                ack: SteerAck::Incorporated,
+            });
+        }
+        if let Some(text) = external {
+            Self::emit(&AdapterEvent::ExternalOriginal {
+                label: "console".into(),
+                text,
+            });
+        }
+        self.arm_hook(hook_delay);
+    }
+
+    /// The stop hook: at the end of a turn, a harness with an active goal
+    /// asks the core whether to continue, holding the revision it knows.
+    fn arm_hook(&mut self, delay: Option<u64>) {
+        let Some(native) = self.profile.caps.native_goal else {
+            return;
+        };
+        if self.goal.status != Some(GoalStatus::Active) {
+            return; // Paused or complete: a harness that can pause stops itself.
+        }
+        if native.pause && self.goal.status == Some(GoalStatus::Paused) {
+            return;
+        }
+        if self.record.continuations >= MAX_CONTINUATIONS {
+            // The brake on repetition stays in the adapter (B4).
+            if self.profile.caps.controller_tools {
+                let call = RequestId::new(self.next("brake"));
+                Self::emit(&AdapterEvent::ControllerCall {
+                    call,
+                    turn: None,
+                    op: ControllerOp::GoalClear,
+                });
+            }
+            return;
+        }
+        let revision = self.goal.revision;
+        self.timers.push((
+            Instant::now() + Duration::from_millis(delay.unwrap_or(20)),
+            Timer::Hook(revision),
+        ));
+    }
+
+    fn hook(&mut self, revision: u64) {
+        if self.current.is_some() {
+            return;
+        }
+        let request = RequestId::new(self.next("continue"));
+        Self::emit(&AdapterEvent::ContinuationRequest {
+            request,
+            goal_revision: revision,
+        });
+    }
+
+    /// The core went away (its pipe closed). A real harness keeps working:
+    /// the running turn finishes and its outcome is kept in the native
+    /// record, unless that outcome is the one being lost.
+    fn finish_on_close(&mut self) {
+        if let Some(c) = self.current.take()
+            && c.committed
+            && !c.lost
+        {
+            let parts = self.compose(&c);
+            self.record_outcome(&c.turn, &TurnResult::Completed { parts });
+        }
+        self.persist();
+    }
+}
+
+fn load(path: &Path) -> Option<NativeRecord> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}

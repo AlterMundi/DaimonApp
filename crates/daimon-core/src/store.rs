@@ -1,0 +1,191 @@
+//! Durable store: one SQLite file holding the core documents and the event
+//! outbox. Every state change and its events are written in one transaction.
+//!
+//! Retention (F12): the outbox is bounded by age and row count
+//! ([`Store::compact_outbox`]); contractual history (originals and their
+//! receipts) is never deleted here and is reported against a storage budget.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::CoreError;
+use crate::events::CoreEvent;
+use crate::ids::Timestamp;
+
+/// Schema version written in `meta`.
+const SCHEMA_VERSION: &str = "1";
+
+/// The SQLite store.
+pub struct Store {
+    conn: Connection,
+    fail_commits: u32,
+}
+
+/// One document write: `None` deletes it.
+pub(crate) struct DocWrite {
+    pub kind: &'static str,
+    pub id: String,
+    pub body: Option<String>,
+}
+
+impl Store {
+    /// Opens (or creates) a store file.
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Self::init(conn)
+    }
+
+    /// An in-memory store for tests.
+    pub fn memory() -> Result<Self, CoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, CoreError> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS docs(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));
+             CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, body TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
+            params![SCHEMA_VERSION],
+        )?;
+        Ok(Self {
+            conn,
+            fail_commits: 0,
+        })
+    }
+
+    /// Every document of one kind, as stored JSON.
+    pub(crate) fn load(&self, kind: &str) -> Result<Vec<String>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM docs WHERE kind = ?1 ORDER BY id")?;
+        let rows = stmt.query_map(params![kind], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// A meta value.
+    pub(crate) fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Writes documents, meta values and events in one transaction.
+    pub(crate) fn commit(
+        &mut self,
+        docs: &[DocWrite],
+        meta: &[(&str, String)],
+        events: &[CoreEvent],
+    ) -> Result<(), CoreError> {
+        if self.fail_commits > 0 {
+            self.fail_commits -= 1;
+            return Err(CoreError::Store(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected write failure".into()),
+            )));
+        }
+        let tx = self.conn.transaction()?;
+        for doc in docs {
+            match &doc.body {
+                Some(body) => tx.execute(
+                    "INSERT INTO docs(kind, id, body) VALUES(?1, ?2, ?3) ON CONFLICT(kind, id) DO UPDATE SET body = excluded.body",
+                    params![doc.kind, doc.id, body],
+                )?,
+                None => tx.execute(
+                    "DELETE FROM docs WHERE kind = ?1 AND id = ?2",
+                    params![doc.kind, doc.id],
+                )?,
+            };
+        }
+        for (key, value) in meta {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        for event in events {
+            tx.execute(
+                "INSERT INTO outbox(at, body) VALUES(?1, ?2)",
+                params![event.at.0 as i64, serde_json::to_string(event)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fault injection: the next `n` commits fail before writing anything.
+    pub fn fail_next_commits(&mut self, n: u32) {
+        self.fail_commits = n;
+    }
+
+    /// Events after `cursor`, at most `limit`, with their sequence numbers.
+    pub fn events_after(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<(u64, CoreEvent)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT seq, body FROM outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
+        let rows = stmt.query_map(params![cursor as i64, limit as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, body) = row?;
+            out.push((
+                u64::try_from(seq).unwrap_or(0),
+                serde_json::from_str(&body)?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Rows in the outbox.
+    pub fn outbox_len(&self) -> Result<u64, CoreError> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Bounds the outbox: drops events older than `max_age_ms` and keeps at
+    /// most `max_rows` of the newest. Returns the rows dropped.
+    pub fn compact_outbox(
+        &mut self,
+        now: Timestamp,
+        max_age_ms: u64,
+        max_rows: u64,
+    ) -> Result<u64, CoreError> {
+        let cutoff = now.0.saturating_sub(max_age_ms) as i64;
+        let tx = self.conn.transaction()?;
+        let aged = tx.execute("DELETE FROM outbox WHERE at < ?1", params![cutoff])?;
+        let over = tx.execute(
+            "DELETE FROM outbox WHERE seq <= (SELECT MAX(seq) FROM outbox) - ?1",
+            params![max_rows as i64],
+        )?;
+        tx.commit()?;
+        Ok((aged + over) as u64)
+    }
+
+    /// Bytes of contractual documents (originals and attempts), for the
+    /// storage budget report.
+    pub fn contractual_bytes(&self) -> Result<u64, CoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM docs WHERE kind IN ('original', 'attempt', 'delivery')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+}
