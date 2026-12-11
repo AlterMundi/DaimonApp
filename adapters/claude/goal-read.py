@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Read a Claude session's native goal from its local records, read-only.
+
+  goal-read.py --projects CLAUDE_CONFIG_DIR/projects [--state SESSION=STATE_DIR ...] SESSION...
+
+Claude Code keeps a native /goal in the session transcript: every change is
+a goal_status attachment on the main thread. A sentinel row with met=false
+sets the goal; an unmet evaluation keeps it active; met=true (a completed
+goal, or a sentinel for /goal clear) or failed ends it. The session's own
+hold (own-goal.json in the console state directory, written by
+human-waiting-hook.py) marks the active goal paused or resumed.
+
+The output is the continuity read for 'continuity export --native-goals' and
+'continuity verify --destination-goals', by session:
+  {"SESSION": {"goal": null}}            the transcript positively shows no goal
+  {"SESSION": {"goal": {"status": ...}}} active | paused | complete | failed | cleared
+A session whose transcript is missing, ambiguous, not fully readable or not
+attributed to it is left out and named on stderr (exit 1): unknown, never
+"no goal". Nothing is written, no turn is started, no hook is run.
+"""
+import json
+import sys
+from pathlib import Path
+
+HOLD = "own-goal.json"
+
+
+class Unreadable(Exception):
+    pass
+
+
+def transcript_of(projects, session):
+    found = sorted(Path(projects).glob(f"*/{session}.jsonl"))
+    if len(found) != 1:
+        raise Unreadable(f"{len(found)} transcripts for the session")
+    return found[0]
+
+
+def rows_of(path, session):
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        raise Unreadable("the transcript ends in a partial line")
+    rows, own = [], False
+    for number, line in enumerate(data.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            raise Unreadable(f"line {number} is not JSON") from None
+        if not isinstance(row, dict):
+            raise Unreadable(f"line {number} is not a record")
+        own = own or row.get("sessionId") == session
+        rows.append(row)
+    if not own:
+        raise Unreadable("no record of the session in its transcript")
+    return rows
+
+
+def goal_of(rows, session, hold=None):
+    goal = None
+    for row in rows:
+        status = row.get("attachment")
+        if (row.get("type") != "attachment" or row.get("isSidechain")
+                or row.get("sessionId") not in (None, session)
+                or not isinstance(status, dict) or status.get("type") != "goal_status"):
+            continue
+        condition = status.get("condition")
+        if not isinstance(condition, str):
+            raise Unreadable("a goal status without its condition")
+        if status.get("failed"):
+            state = "failed"
+        elif status.get("met") is True:
+            state = "cleared" if status.get("sentinel") is True else "complete"
+        elif status.get("met") is False:
+            state = "active"
+        else:
+            raise Unreadable("a goal status without its outcome")
+        new = (state == "active" and (status.get("sentinel") is True or goal is None
+                                      or goal["status"] != "active" or goal["objective"] != condition))
+        if new:
+            goal = {"status": "active", "objective": condition, "id": row.get("uuid"),
+                    "tokensUsed": None, "timeUsedSeconds": None, "iterations": None}
+        elif goal is None:
+            goal = {"status": state, "objective": condition, "id": row.get("uuid"),
+                    "tokensUsed": None, "timeUsedSeconds": None, "iterations": None}
+        goal["status"] = state
+        goal["objective"] = condition
+        if isinstance(status.get("tokens"), int):
+            goal["tokensUsed"] = status["tokens"]
+        if isinstance(status.get("durationMs"), int):
+            goal["timeUsedSeconds"] = status["durationMs"] // 1000
+        if isinstance(status.get("iterations"), int):
+            goal["iterations"] = status["iterations"]
+    if goal is None:
+        return None
+    if goal["status"] == "active" and isinstance(hold, dict) and hold.get("goalId") == goal["id"]:
+        if hold.get("action") == "pause":
+            goal["status"] = "paused"
+    goal["tokenBudget"] = None  # A Claude goal has no token budget.
+    goal["source"] = "claude-transcript"
+    return goal
+
+
+def hold_of(state_dir):
+    if state_dir is None:
+        return None
+    path = Path(state_dir) / HOLD
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise Unreadable(f"own goal hold unreadable: {error}") from None
+
+
+def read(projects, session, state_dir=None):
+    path = transcript_of(projects, session)
+    return {"goal": goal_of(rows_of(path, session), session, hold_of(state_dir))}
+
+
+def main(argv):
+    projects, states, sessions = None, {}, []
+    args = iter(argv)
+    for arg in args:
+        if arg == "--projects":
+            projects = next(args)
+        elif arg == "--state":
+            session, _, directory = next(args).partition("=")
+            states[session] = directory
+        else:
+            sessions.append(arg)
+    if projects is None or not sessions:
+        print(__doc__, file=sys.stderr)
+        return 2
+    reads, failed = {}, {}
+    for session in sessions:
+        try:
+            reads[session] = read(projects, session, states.get(session))
+        except (Unreadable, OSError) as error:
+            failed[session] = str(error)
+    json.dump(reads, sys.stdout, sort_keys=True)
+    print()
+    for session, reason in failed.items():
+        print(f"unknown {session}: {reason}", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
