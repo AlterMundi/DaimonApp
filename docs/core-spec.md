@@ -184,7 +184,7 @@ wired into production.
 
 | Step | Gate |
 |---|---|
-| **M0** | Baseline: J1-J15 run against the old engine at the M0 commit, and the result of each is recorded (*passes* or *known failure, class*). This is the parity reference, so nothing can fail here. |
+| **M0** | Baseline: J1-J15 run against the old engine at the M0 commit, and the result of each is recorded (*passes* or *known failure, class*). This is the parity reference, so nothing can fail here. Recorded in [core-m0-inventory.md §4](core-m0-inventory.md#4-parity-baseline-j1-j15): at `eba543c6` all fifteen pass. Several class cases of rule 5 are not exercised yet. |
 | **M1** | J1-J4 and J7 are ported to engine-neutral assertions (rule 3) with the class cases of rule 5 and the review cases (J1 lost part acknowledgement, J3 lost steer acknowledgement, J4 consultation in both directions, J5/J7 combined sequence, J12 quota after acceptance), and every journey gives the same result on the old engine as at the M0 baseline (passes, or known failure of its class). At the end of every journey run, `gateway continuity export` of its state verifies clean against the same engine (a round trip), and an isolated restore matches the expected result built from the test's originals (§2). The journeys' stores become the first export/verify fixtures. |
 | **M2** | The conformance suite (A.4) passes on the reference adapter under every profile. The core property tests pass. One core-level regression exists per class F1-F16. J1, J2 (`worker_crash`, `gateway_restart`, `quota_refusal` and a new soak fault, `lost_outcome`, added in M2), J3, J4, J5, J7 and J16 pass against the new core through the test entry with the fixture backend. |
 | **M3** | Per adapter: the suite passes for its declared profile, and J10 and J15 pass for it; J4's consultation case passes Claude → Codex and Codex → Claude on the real adapters (this also proves the Claude integrator's parity on real work). The parity soak passes on the new engine with that adapter's route (`claude-sdk`, `claude-console`, `acp-qwen`, `codex`, Goose canary): zero invariant violations, every fault held, and added first-text p95 no higher than the old engine's baseline plus the soak's 250 ms budget. |
@@ -221,7 +221,56 @@ change to what a daimon is, how beings relate, or whom something belongs to
 goes to the paired human. A dropped mechanism is deleted, not migrated. If someone depends on
 it, the inventory names who and what replaces it for them.
 
-First reading, to be confirmed by M0 (inference, not measurement):
+**M0 result (measured 2026-12-11).** Every body's journal was read without
+writing: ITACA, Emma, Oliva, Eko, Pixin, Calipso, C-137 and Noodles. The
+inventory, the evidence per mechanism, the gaps and the open questions for the
+adversarial review are in [core-m0-inventory.md](core-m0-inventory.md). Its
+verdicts supersede the first reading below. In summary:
+
+| Mechanism | Verdict |
+|---|---|
+| G1 Human originals, ingress order and receipts | **rebuild** (first reading said keep) |
+| G2 Answer delivery and projection to surfaces (results, delivery parts, message bindings, topic publications) | **rebuild** |
+| G3 Sessions, turns and native session binding | **rebuild** (as first reading) |
+| G4 Continuity seeds on harness change | **keep** the seed (core `open(seed?)`); **drop** codex_project_lineage and claude_model_activations (unused on 8 bodies) |
+| G5 Workspace and relocation | **rebuild** as the required adapter operation `relocate` |
+| G6 Project checkpoints in Gateway | **drop** the Gateway store; the checkpoint is the project revision (C11) |
+| G7 Goals | **rebuild** (as first reading) |
+| G8 Goal retries and goal delegation | **drop** |
+| G9 Stop: global admission epoch, per-input epoch capture, per-conversation stop | **drop** the global epoch and the per-input epoch capture; **rebuild** per-conversation stop as `interrupt` plus durable pause |
+| G10 Heartbeat and attention returns | **rebuild small** as a module (as first reading) |
+| G11 Matrix inbox, mailbox and Tribe publication (C6) | **keep** as a module over core events; **drop** interaction_matrix_results (unused) |
+| G12 Old Tribu attention socket | **drop** |
+| G13 Nexus routes | **drop** |
+| G14 Static target and arbiter lists | **drop** |
+| G15 Provider fallback | **drop** (as first reading) |
+| G16 Quota refusal and provider exhaustion | **rebuild** as Result `refused_before_work` and a `probe` field |
+| G17 Codex-versus-portable paths and per-harness × surface admission | **drop** the duplicates; one adapter contract |
+| G18 Steer eligibility rules | **drop** the per-kind rules; one queue rule |
+| G19 Per-turn Matrix body-status check | **rebuild**: last verified binding, asynchronous recheck, fail closed with none |
+| G20 Session requests, consultations, handoffs and arbiter | **rebuild** as A.3 Consultation |
+| G21 Workflows (fan-out from the general to topics) | **drop** as a separate mechanism; its function is a set of Consultations |
+| G22 Conversation creation, enrollment and fork | **keep** as core "create conversation" (with optional seed for a fork); tables rebuilt |
+| G23 Human tasks | **rebuild** as a module with an age bound |
+| G24 Questions and clarifications | **drop** |
+| G25 Voice originals and live context | voice original: **keep** as an Original attachment with transcript; live context: **rebuild** as a voice module with a size bound |
+| G26 Observer and activity cards | **rebuild** as a bounded projection module (as first reading) |
+| G27 Integrator stream | **rebuild** as a consumer of the core event outbox; drop the table |
+| G28 Team board | **drop** |
+| G29 Merge | **drop** |
+| G30 Repetition guard in Gateway | **drop** from Gateway; the brake stays in the adapter |
+| G31 Failure supervision (failure storms, circuits, silence) | **rebuild** as an alert producer module fed by Result events |
+| G32 Artifacts and publications | **keep** as a module; audience becomes a per-audience projection |
+| G33 Instance lease (one writer per store) | **rebuild** as one writer per native session plus Hold |
+| G34 Scoped maintenance and native writer holds | **rebuild** as A.3 Hold (renewable lease, orphan recovery) |
+| G35 Audit log | **rebuild** as the event outbox with an age bound; drop observation-only actions |
+| G36 Paired human and participants | **keep**: one paired human per conversation |
+| G37 Titles, topic catalog and attachments collector | **keep** as conversation attributes and Original attachments |
+| G38 Telegram transport and commands | **keep** as a transport (TeleDaimon absorbed, §9); command names are mechanisms |
+| G39 Owner socket and control commands | **rebuild** as typed CLI and MCP operations |
+
+First reading (2026-12-08, inference, not measurement; superseded by the M0
+result above):
 
 | Mechanism | Likely verdict | Why |
 |---|---|---|
