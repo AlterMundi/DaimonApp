@@ -3,7 +3,9 @@
 review r3): say-old reads the DaimonApp projection's result.items, links the
 reply to the instruction's request and reads its full text part by part;
 restore-check finds the routed instruction (literal text, source link) in the
-topic's restore and the original in its source conversation; a role that
+topic's restore and the original in its source conversation by a read bounded
+to its UUID (a lost clip elsewhere in the entry does not block); recall
+compares whole words (ceibo77 never proves ceibo7); a role that
 needs a word refuses to run without one; close counts only its own run's
 relay probe. Zero model calls; the relay reaches no Telegram.
 
@@ -107,10 +109,43 @@ def main():
             'SELECT t.id, t.status, f.reason FROM turns t LEFT JOIN turn_failure_reasons f ON f.turn_id=t.id'),
             [(m.get('method'), m.get('params', {}).get('threadId')) for m in j.rpc][-12:],
             j.row('SELECT * FROM turns WHERE id=(SELECT max(id) FROM turns)'))
+        # Recall is a whole word (M5 review r4): ceibo77 never proves ceibo7;
+        # case and punctuation do not matter.
+        missed = driver('say-old', 'Which word now?', 'ceibo7', 'ask-w2', ok=False,
+                        answer='The word is ceibo77.')['anomaly']
+        assert 'does not contain the expected word' in missed, missed
+        driver('say-old', 'Which word, again?', 'ceibo7', 'ask-w1', answer='CEIBO7!')
+        # An unrelated original of the entry lost its clip (as the entry's
+        # known M1 voice losses): its export reports the loss, and the
+        # restore-check, bounded to the UUIDs of this run, still passes.
+        import sqlite3
+        with sqlite3.connect(str(j.root / 'state.sqlite')) as db:
+            db.execute("""INSERT INTO conversation_inputs(id,human_id,session_id,native_thread,phase,local_turn,retired,
+                            doc,instance_id,created_at)
+                          SELECT 'unrelated-lost-clip',human_id,session_id,native_thread,'completed',NULL,0,
+                            json_set(doc,'$.voice',json('{"audio_sha256":"0000000000000000000000000000000000000000000000000000000000000000","mime":"audio/ogg"}')),
+                            instance_id,created_at FROM conversation_inputs
+                          WHERE session_id=(SELECT id FROM sessions WHERE thread_id=1) LIMIT 1""")
+        snap = root / 'entry-snap.sqlite3'
+        subprocess.run([OLD, 'continuity', 'snapshot', '--config', str(j.config), '--out', str(snap), '--floor-gb', '0'],
+                       check=True, capture_output=True)
+        entry = subprocess.run([OLD, 'continuity', 'export', '--store', str(snap), '--topic', f'{chat}:1', '--out',
+                                str(root / 'entry.json.gz'), '--floor-gb', '0'], capture_output=True, text=True)
+        assert json.loads(entry.stdout).get('conversations_with_losses'), entry.stdout[-800:]
         # The restore of Alpha holds the routed instructions, literal and
-        # linked; the originals are in their own (entry) conversation.
+        # linked; each original is in its own (entry) conversation.
         checked = driver('restore-check')['result']
-        assert checked['instructions'] == 1 and checked['sources'] == [f'{chat}:1'], checked
+        assert checked['instructions'] == 2 and checked['sources'] == [f'{chat}:1'], checked
+        # The requested UUID missing from its source conversation fails.
+        first = next(json.loads(l) for l in (root / 'work' / 'moves.jsonl').open() if '"say-old"' in l)
+        with sqlite3.connect(str(j.root / 'state.sqlite')) as db:
+            db.execute("UPDATE conversation_inputs SET id='moved-away' WHERE id=?", (first['input'],))
+        lost = driver('restore-check', ok=False)['anomaly']
+        assert f'original {first["input"]} not in its source conversation' in lost, lost
+        with sqlite3.connect(str(j.root / 'state.sqlite')) as db:
+            db.execute("UPDATE conversation_inputs SET id=? WHERE id='moved-away'", (first['input'],))
+            # The fixture's closing continuity round trip judges the whole store.
+            db.execute("DELETE FROM conversation_inputs WHERE id='unrelated-lost-clip'")
         # Close binds the relay to this run: a probe named by its id, logged
         # after every record of the run. This run has no owner changes, so it
         # fails, with the relay covered and no post.

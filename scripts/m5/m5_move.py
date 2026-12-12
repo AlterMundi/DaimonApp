@@ -439,11 +439,27 @@ def r3():
 EXPECTING = {'teach-w1', 'ask-w1', 'teach-w2', 'ask-w2'}
 
 
+# The recall roles (M5 review r4): the word itself, whole, after case and
+# punctuation are normalized; 'ceibo77' never proves 'ceibo7'.
+RECALL = {'ask-w1', 'ask-w2'}
+
+
+def words(text):
+    import re
+    import unicodedata
+    folded = unicodedata.normalize('NFKD', text or '').encode('ascii', 'ignore').decode().lower()
+    return re.findall(r'[a-z0-9]+', folded)
+
+
 def contains(text, expect, role):
     if expect is None or not str(expect).strip():
         if role in EXPECTING:
             raise Anomaly(f'{role} needs the expected word')
         return True
+    if role in RECALL:
+        wanted = words(expect)
+        got = words(text)
+        return bool(wanted) and any(got[i:i + len(wanted)] == wanted for i in range(len(got)))
     return expect.lower() in (text or '').lower()
 
 
@@ -649,10 +665,11 @@ def say_old(text, expect=None, role='ask'):
 
 
 def restore_check():
-    """Before R2 (M5 reviews r1-r3): this topic's isolated restore, exact,
+    """Before R2 (M5 reviews r1-r4): this topic's isolated restore, exact,
     holding each instruction its say-old steps routed here, with its literal
     text and its link to the source input; each original (the input's UUID)
-    in its own source conversation, not in this one."""
+    in its own source conversation, by a read bounded to that UUID (owner,
+    text, link), so a loss elsewhere in that conversation does not block."""
     import hashlib
     import sqlite3
     out = WORK / f'restore-{int(time.time() * 1000)}'
@@ -681,22 +698,39 @@ def restore_check():
                 missing.append(f'instruction {r["instruction"]} lost its literal text')
     finally:
         db.close()
-    sources = {}
-    for r in sent:
-        src = r.get('source')
-        if not src:
-            missing.append(f'no source conversation recorded for {r["input"]}')
-            continue
-        if src not in sources:
-            sb, _ = old_export(WORK / f'source-{src.replace(":", "-")}-{int(time.time() * 1000)}.json.gz', topic=src)
-            sources[src] = originals_view(sb)
-        if f'conversation:{r["input"]}' not in sources[src] and r['input'] not in sources[src]:
-            missing.append(f'original {r["input"]} not in its source conversation {src}')
+    # Each original in its own source conversation, by a read bounded to its
+    # UUID (M5 review r4): its owning conversation, its text and its link to
+    # the routed instruction; nothing else of that conversation is judged.
+    args = old_store_args()
+    sources = set()
+    try:
+        db = sqlite3.connect(f'file:{args[1]}?mode=ro', uri=True)
+        try:
+            for r in sent:
+                src = r.get('source')
+                sources.add(src)
+                got = db.execute("SELECT s.chat_id || ':' || s.thread_id, json_extract(ci.doc,'$.text')"
+                                 " FROM conversation_inputs ci JOIN sessions s ON s.id=ci.session_id WHERE ci.id=?1",
+                                 (r['input'],)).fetchone()
+                link = db.execute("SELECT channel, event_id, origin_chat || ':' || origin_thread FROM interaction_sources"
+                                  " WHERE id=?1", (r.get('source_id'),)).fetchone()
+                if not got:
+                    missing.append(f'original {r["input"]} not in its source conversation {src}')
+                elif got[0] != src:
+                    missing.append(f'original {r["input"]} is owned by {got[0]}, not {src}')
+                elif hashlib.sha256((got[1] or '').encode()).hexdigest() != r.get('text_sha256'):
+                    missing.append(f'original {r["input"]} lost its text')
+                elif link != ('conversation', r['input'], src):
+                    missing.append(f'original {r["input"]} not linked to instruction {r["instruction"]}: {link}')
+        finally:
+            db.close()
+    finally:
+        drop_snapshot(args)
     if missing:
         raise Anomaly(f'the restore lacks what this run sent: {missing}')
     record('restore-check', instructions=len(sent), sources=len(sources),
            rows=report['bundles'][0]['summary']['rows_carried'])
-    return {'instructions': len(sent), 'sources': sorted(sources), 'exact': True}
+    return {'instructions': len(sent), 'sources': sorted(s for s in sources if s), 'exact': True}
 
 REQUIRED = [('say-old', 'old-answer'), ('say-old', 'teach-w1'), ('say-new', 'ask-w1'), ('say-new', 'teach-w2'),
             ('control-new', 'stop'), ('control-new', 'resume'), ('say-old', 'ask-w2')]
