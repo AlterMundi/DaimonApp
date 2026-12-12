@@ -1214,7 +1214,10 @@ fn direct_creation_original_on(
 }
 
 /// A routed Claude root keeps durable native acceptance on its exact instruction
-/// and turn, rather than in the Codex direct-parent receipt tables.
+/// and turn, rather than in the Codex direct-parent receipt tables. An original
+/// steered into a running Claude turn holds the native steer receipt instead:
+/// accepted on that turn under its root's anchor (`gateway:claude:ROOT`, see
+/// `acknowledge_claude_steer`), the root being the turn's execution root.
 fn direct_portable_creation_original_on(
     conn: &Connection,
     origin: SessionKey,
@@ -1222,21 +1225,27 @@ fn direct_portable_creation_original_on(
     update: i64,
     channel: &str,
 ) -> Result<(SourceInput, Option<crate::telegram::Message>)> {
-    let (parent, payload): (String, String) = conn
+    let (parent, payload, steered): (String, String, bool) = conn
         .query_row(
-            "SELECT i.id, u.payload_json FROM interaction_sources x
+            "SELECT i.id, u.payload_json, r.value<>json_quote(i.id) FROM interaction_sources x
              JOIN interaction_instructions i ON i.input_id=x.id
              JOIN incoming_updates u ON u.update_id=x.update_id
              JOIN sessions s ON s.id=i.session_id AND s.creator_user_id=x.human_id
              JOIN users h ON h.tg_user_id=s.creator_user_id AND h.allowed=1
              JOIN turns t ON t.id=json_extract(i.doc,'$.local_turn')
                AND t.session_id=s.id AND t.from_user_id=s.creator_user_id
-             JOIN bot_state r ON r.key='execution_root:'||t.id AND r.value=json_quote(i.id)
+             JOIN bot_state r ON r.key='execution_root:'||t.id
              WHERE x.update_id=?1 AND x.human_id=?2 AND x.channel=?3
                AND x.origin_chat=?4 AND x.origin_thread=?5
                AND s.chat_id=x.origin_chat AND s.thread_id=x.origin_thread
                AND t.execution_harness='claude' AND i.phase='accepted'
-               AND json_extract(i.doc,'$.native_input_accepted')=1
+               AND ((r.value=json_quote(i.id) AND json_extract(i.doc,'$.native_input_accepted')=1)
+                 OR (r.value<>json_quote(i.id)
+                     AND json_extract(i.doc,'$.native_turn')='gateway:claude:'||json_extract(r.value,'$')
+                     AND EXISTS(SELECT 1 FROM interaction_instructions root
+                                WHERE root.id=json_extract(r.value,'$') AND root.session_id=s.id
+                                  AND json_extract(root.doc,'$.local_turn')=t.id
+                                  AND json_extract(root.doc,'$.native_thread')=t.native_thread_id)))
                AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
                AND json_extract(u.payload_json,'$.direct_human_text')=1
                AND u.forwarded_origin_json IS NULL AND u.media_group_id IS NULL
@@ -1244,13 +1253,17 @@ fn direct_portable_creation_original_on(
                AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
                               WHERE w.parent_instruction=i.id)",
             params![update, human, channel, origin.chat_id, origin.thread_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .context("Direct original has no current accepted native receipt")?;
     let instruction = super::session_requests::instruction_on(conn, &parent, human)?;
+    let bound = if steered {
+        steered_original_turn_on(conn, &instruction)?
+    } else {
+        super::session_requests::bound_accepted_original_turn_on(conn, &instruction)?
+    };
     anyhow::ensure!(
-        instruction.target == origin
-            && super::session_requests::bound_accepted_original_turn_on(conn, &instruction)?,
+        instruction.target == origin && bound,
         "Original topic rebound after the retained input"
     );
     let source = super::routing::source_on(conn, &parent, human)?;
@@ -1272,6 +1285,31 @@ fn direct_portable_creation_original_on(
     );
     super::matrix::unclaimed_on(conn, human, channel, &source.event_id, Some(update))?;
     Ok((source, Some(message)))
+}
+
+/// The Claude turn a steered original was accepted into is still the topic's
+/// current binding: its session, native thread and entry generation.
+fn steered_original_turn_on(
+    conn: &Connection,
+    instruction: &crate::interaction::Instruction,
+) -> Result<bool> {
+    Ok(
+        instruction.phase == crate::interaction::TransportPhase::Accepted
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns t
+                JOIN conversation_entry_generations g ON g.session_id=t.session_id
+                WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+                  AND t.execution_harness='claude' AND t.execution_generation=g.generation
+                  AND t.status IN ('running','completed','failed'))",
+                params![
+                    instruction.local_turn,
+                    instruction.target_session,
+                    instruction.native_thread
+                ],
+                |row| row.get(0),
+            )?
+            && super::interaction::target_execution_allowed_on(conn, instruction)?,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
