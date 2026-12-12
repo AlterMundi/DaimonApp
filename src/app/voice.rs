@@ -59,6 +59,12 @@ pub(super) async fn handle(
     if !selected || human != profile.human_id || message.voice.is_none() {
         return Ok(false);
     }
+    // A clip longer than Gateway ASR accepts goes to a Claude destination as
+    // its original file, the way a Codex topic always received voice: the
+    // model transcribes it with its own tools instead of the clip being held.
+    if beyond_gateway_asr(message.voice.as_ref()) && claude_destination(app, key, portable_topic) {
+        return Ok(false);
+    }
     let update = HUMAN_UPDATE_ID
         .try_with(|id| *id)
         .context("Voice lacks retained ingress")?;
@@ -103,13 +109,7 @@ pub(super) async fn handle(
             // A Claude destination also receives the original clip, retained
             // as a conversation file beside its transcript, as a photo or
             // document is. Retention failure keeps the transcript delivery.
-            let claude_destination = if portable_topic {
-                routing::portable_topic(&app.shared, key)
-                    .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
-            } else {
-                super::general::claude(&app.shared, key).is_some()
-            };
-            let original = if claude_destination {
+            let original = if claude_destination(&app, key, portable_topic) {
                 retain_original_clip(&app, &attachment, update, &proof.audio_sha256).await
             } else {
                 Vec::new()
@@ -153,7 +153,8 @@ pub(super) async fn handle(
             _ = app.shared.voice_shutdown.cancelled() => Err(anyhow!("Voice preparation cancelled for listener restart")),
             result = preparation => result,
         };
-        if result.is_err() {
+        if let Err(error) = &result {
+            tracing::warn!(update, error = %format!("{error:#}"), "Voice preparation or admission unconfirmed");
             let _ = app.shared.store.voice_fail(update);
             routing::notice(app.shared.clone(),origin(&message),"Voice preparation or admission is unconfirmed. The original input and any committed transcript remain recorded; no automatic retry was made. Text controls remain available.".into());
         } else {
@@ -162,6 +163,23 @@ pub(super) async fn handle(
     });
     Ok(true)
 }
+fn claude_destination(app: &App, key: SessionKey, portable_topic: bool) -> bool {
+    if portable_topic {
+        routing::portable_topic(&app.shared, key)
+            .is_some_and(|(engine, _)| engine == crate::interaction::ForegroundEngine::Claude)
+    } else {
+        super::general::claude(&app.shared, key).is_some()
+    }
+}
+
+/// Telegram declares a voice clip's length; one over the Gateway ASR bound
+/// would only be refused after download, so it is known before preparation.
+fn beyond_gateway_asr(voice: Option<&crate::telegram::Voice>) -> bool {
+    voice
+        .and_then(|voice| voice.duration)
+        .is_some_and(|seconds| seconds > crate::voice::MAX_SECONDS as u64)
+}
+
 /// The committed clip's original bytes as one retained conversation file, or
 /// none when they could not be retained (the transcript still goes ahead).
 async fn retain_original_clip(
@@ -202,5 +220,42 @@ fn origin(message: &Message) -> crate::interaction::ReturnRoute {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
         message_id: Some(message.message_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(duration: Option<u64>) -> crate::telegram::Voice {
+        crate::telegram::Voice {
+            file_id: "f".into(),
+            mime_type: Some("audio/ogg".into()),
+            duration,
+        }
+    }
+
+    #[test]
+    fn only_a_declared_clip_over_the_asr_bound_bypasses_gateway_asr() {
+        assert!(!beyond_gateway_asr(None));
+        assert!(!beyond_gateway_asr(Some(&clip(None))));
+        assert!(!beyond_gateway_asr(Some(&clip(Some(120)))));
+        assert!(beyond_gateway_asr(Some(&clip(Some(121)))));
+        assert!(beyond_gateway_asr(Some(&clip(Some(192)))));
+    }
+
+    #[test]
+    fn telegram_voice_duration_is_read_and_older_originals_still_parse() {
+        let declared: crate::telegram::Voice =
+            serde_json::from_str(r#"{"file_id":"f","mime_type":"audio/ogg","duration":192}"#)
+                .unwrap();
+        assert_eq!(declared.duration, Some(192));
+        let retained: crate::telegram::Voice =
+            serde_json::from_str(r#"{"file_id":"f","mime_type":"audio/ogg"}"#).unwrap();
+        assert_eq!(retained.duration, None);
+        assert_eq!(
+            serde_json::to_string(&retained).unwrap(),
+            r#"{"file_id":"f","mime_type":"audio/ogg"}"#
+        );
     }
 }
