@@ -144,6 +144,53 @@ impl Store {
         tx.commit()?;
         Ok(rows)
     }
+    #[cfg(test)]
+    pub(crate) fn test_query_i64(&self, sql: &str) -> i64 {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+    /// Global Stop transactions not yet verified or reverted, as retained.
+    pub(crate) fn stop_transactions_open(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT value FROM bot_state WHERE key LIKE 'stop_transaction:%'
+             AND json_valid(value)
+             AND json_extract(value,'$.phase') NOT IN ('verified','reverted')",
+        )?;
+        let rows = q
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+    /// A reverted global Stop, for the owner's alerts service: the existing
+    /// immutable outbox delivers it.
+    pub(crate) fn stop_transaction_alert(
+        &self,
+        settings: &crate::config::GoalRecoveryAlerts,
+        operation: &str,
+        detail: &str,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let incident = format!("global-stop-{operation}");
+        let summary: String =
+            format!("A global Stop could not resume by itself and was reverted. {detail}")
+                .chars()
+                .take(1500)
+                .collect();
+        let payload = json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
+            "incident_id":incident,"operation_id":operation,"revision":1,
+            "receiving_scope":settings.receiving_scope,"phase":"global_stop",
+            "resource_ref":settings.resource_ref,"severity":"error","problem_code":"global_stop_reverted",
+            "summary":summary,
+            "action":"Inspect /stop status for the operation and the heartbeat status. The fence was released and nothing was replayed; work that did not continue is retained in its topic.",
+            "source_at":now,"updated_at":now,"processing_state":"open","work_preserved":true});
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO goal_recovery_alert_outbox VALUES(?1,?2,1,?3,NULL)",
+            params![settings.producer_id, incident, payload.to_string()],
+        )?;
+        Ok(())
+    }
     pub fn stop_latest(&self, human: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.query_row("SELECT id FROM stop_operations WHERE human=? AND phase!='superseded' ORDER BY rowid DESC LIMIT 1",[human],|r|r.get(0)).optional()?)

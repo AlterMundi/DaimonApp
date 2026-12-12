@@ -467,6 +467,82 @@ fn rearm_after_stop_on(conn: &Connection, p: &mut Parent) -> Result<bool> {
     save(conn, p)?;
     Ok(true)
 }
+#[cfg(test)]
+impl Store {
+    /// Test-only: a running heartbeat producer on `entry` (which must have a
+    /// native thread), with every lane enabled, as the producer tests set up.
+    pub(crate) fn configure_test_heartbeat_producer(&self, human: i64, entry: SessionKey) {
+        use crate::store::{HeartbeatCommand as H, HeartbeatProducerContract};
+        self.heartbeat_control(human, entry, H::Pause).unwrap();
+        let resources = super::resources::test_contract();
+        let expiry = resources.expires_at_unix_ms;
+        self.heartbeat_control(
+            human,
+            entry,
+            H::ConfigureResources {
+                generation: 1,
+                contract: resources,
+            },
+        )
+        .unwrap();
+        self.heartbeat_control(
+            human,
+            entry,
+            H::ConfigureProducer {
+                generation: 1,
+                contract: HeartbeatProducerContract {
+                    purpose: None,
+                    interval_seconds: 30,
+                    max_checks: 6,
+                    expires_at_unix_ms: expiry,
+                    matrix_replies: false,
+                    matrix_inbox: None,
+                    workflows: true,
+                    session_progress: false,
+                    reports: vec![],
+                },
+            },
+        )
+        .unwrap();
+        super::enable_test_lanes(self, human, entry);
+        self.heartbeat_control(human, entry, H::Resume { generation: 1 })
+            .unwrap();
+    }
+}
+impl Store {
+    /// Every heartbeat producer of this human with its status state. With
+    /// `rearm`, a producer a released Stop left on an earlier admission epoch
+    /// first follows the current one, by the same rules as its next check.
+    pub(crate) fn heartbeat_producer_states(
+        &self,
+        human: i64,
+        rearm: bool,
+    ) -> Result<Vec<(i64, String)>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let keys: Vec<String> = {
+            let mut q = tx.prepare("SELECT key FROM bot_state WHERE key LIKE ?1 ORDER BY key")?;
+            q.query_map([format!("heartbeat_producer:{human}:%")], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut states = vec![];
+        for key in keys {
+            let Some(session) = key.rsplit(':').next().and_then(|s| s.parse::<i64>().ok()) else {
+                continue;
+            };
+            if rearm && let Some(mut p) = load(&tx, human, session)? {
+                rearm_after_stop_on(&tx, &mut p)?;
+            }
+            let status = status_on(&tx, human, session)?;
+            states.push((
+                session,
+                status["state"].as_str().unwrap_or("unknown").to_owned(),
+            ));
+        }
+        tx.commit()?;
+        Ok(states)
+    }
+}
 pub(super) fn bound(conn: &Connection, p: &Parent) -> Result<bool> {
     let Ok((session, native)) = super::super::presentation::entry_on(conn, p.human, p.entry) else {
         return Ok(false);

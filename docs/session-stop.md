@@ -18,12 +18,45 @@ so alert attention stopped for 17 hours. A Stop that leaves the system in a stat
 that does not work is worse than no Stop. Every local process with the owner UID
 can reach the socket, so a socket field cannot prove that a human is present.
 
-Global Stop returns only as a bounded transaction: stop, hold for a fixed window,
-then resume by itself, re-arm every producer (heartbeat, alert attention, quota
-resume, deliveries, consoles) and verify. If verification fails, it reverts to
-the state before the Stop and raises an alert. It stays disabled until a fixture
-Gateway proves that stop followed by automatic resume restores heartbeat
-delivery end to end.
+Global Stop returns only as a bounded transaction (`src/app/stop_transaction.rs`),
+which is implemented and stays switched off (`GLOBAL_STOP_ENABLED = false`) until
+the human turns it back on:
+
+1. Before the Stop moves the admission epoch, the transaction records every
+   heartbeat producer of the human and its state.
+2. The existing coordinator stops every owned conversation. If any is not
+   observed stopped, the transaction reverts at once.
+3. It holds for a fixed five minutes. Held messages are answered with the
+   operation ID, as before, and the human may still `/stop release ID` early.
+4. It resumes by itself through the existing Resume, which continues the work
+   that was active and never replays input.
+5. For up to two minutes it verifies the following, re-arming the heartbeat
+   producers on the current epoch and waking goal and quota recovery on every
+   pass:
+   - the operation is `resumed`;
+   - no target is still fenced;
+   - every producer that worked before the Stop observes again.
+6. If that does not verify, it reverts:
+   - releases the fence; nothing is replayed;
+   - re-arms the producers again;
+   - records the reason in `/stop status` (`transaction.detail`);
+   - raises a `global_stop_reverted` incident through the Gateway's alerts
+     outbox for the owner daimon.
+
+The transaction is retained in `bot_state` (`stop_transaction:ID`). After a
+restart, an operation still in its hold resumes when the hold ends. One that the
+restart left unconfirmed is reverted. A global Stop therefore never waits for a
+human to make the system work again.
+
+The fixture-Gateway journey the switch depends on is
+`global_stop_transaction_resumes_rearms_and_verifies_by_itself` in
+`src/app/tests.rs`. On an idle native App Server it stops and holds two topics
+and shows the heartbeat producer retired by the Stop's epoch. After the hold it
+shows the automatic resume, the re-armed producer, the verified transaction and
+no alert. Its companions cover the revert with an alert, the revert after a
+restart, and the real `/stop all` route. Only a test on its own thread can open
+the gate. Turning global Stop back on in production is a separate decision of
+the human, made by flipping `GLOBAL_STOP_ENABLED`.
 
 Still available:
 

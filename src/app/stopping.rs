@@ -111,7 +111,7 @@ pub(super) async fn command(
     // Global Stop is refused here, before every other branch, so no caller
     // (Telegram, owner socket, terminal client, dashboard or a daimon's tool
     // through any of them) can reach `stop_begin` while it is disabled.
-    if is_global_stop(args) && !GLOBAL_STOP_ENABLED {
+    if is_global_stop(args) && !global_stop_enabled() {
         bail!("{GLOBAL_STOP_DISABLED}");
     }
     // Core M4: owner-socket commands that name one conversation are served
@@ -671,17 +671,15 @@ pub(super) async fn command(
         );
     }
     if args == "all" {
-        let (op, fresh) = app
-            .shared
-            .store
-            .stop_begin(human, &nonce.unwrap_or_else(|| Uuid::now_v7().to_string()))?;
-        if fresh {
-            let worker = app.clone();
-            let operation = op.clone();
-            tokio::spawn(async move {
-                run_stop(worker, operation).await;
-            });
-        }
+        // A global Stop is a bounded transaction: it stops, holds for a
+        // fixed window, resumes and verifies by itself, and reverts with an
+        // alert when it cannot verify. It never waits for the human.
+        let (op, _) = super::stop_transaction::start(
+            app,
+            human,
+            &nonce.unwrap_or_else(|| Uuid::now_v7().to_string()),
+            super::stop_transaction::PRODUCTION,
+        )?;
         return Ok(public_status(app, &op));
     }
     if args == "restart" || args.starts_with("restart ") {
@@ -804,6 +802,22 @@ fn goal_rearm(app: &App, human: i64, selected: &str) -> Result<Value> {
     Ok(json!({"rearmed": true, "instruction": next.id}))
 }
 
+/// Global Stop stays off on every route in production (`GLOBAL_STOP_ENABLED`)
+/// until the bounded transaction has passed its fixture-Gateway journey and
+/// the human turns it back on. Only a test on its own thread can open it.
+fn global_stop_enabled() -> bool {
+    #[cfg(test)]
+    if GLOBAL_STOP_FIXTURE.with(|enabled| enabled.get()) {
+        return true;
+    }
+    GLOBAL_STOP_ENABLED
+}
+#[cfg(test)]
+thread_local! {
+    /// Test-only: lets one fixture journey on this thread through the gate.
+    pub(super) static GLOBAL_STOP_FIXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn is_global_stop(args: &str) -> bool {
     let words = args.split_whitespace().collect::<Vec<_>>();
     matches!(words.as_slice(), [one] if one.eq_ignore_ascii_case("all"))
@@ -814,7 +828,7 @@ pub(crate) fn socket_global_stop_refusal(request: &Value) -> Option<String> {
     if !is_global_stop(command) {
         return None;
     }
-    if !GLOBAL_STOP_ENABLED {
+    if !global_stop_enabled() {
         return Some(GLOBAL_STOP_DISABLED.to_string());
     }
     let confirmed = request["confirm"].as_str() == Some(GLOBAL_STOP_CONFIRMATION);
@@ -849,7 +863,7 @@ pub(crate) fn held_notice(operation: Option<&str>) -> String {
 }
 
 fn public_status(app: &App, op: &StopOperation) -> Value {
-    json!({"schema":"telecodex.session-control/v1","operation":op.id,"state":op.phase,"scope":"this receiving provider's owned conversations","external_processes":"not certified by native turn status","subagents":"native descendants are enumerated and observed; recovery is delegated to the resumed parent, not claimed from queue admission","targets":op.targets.iter().map(|t|json!({"topic":t.key.thread_id,"state":t.phase,"detail":t.reason,"restart_notice":app.shared.store.bot_state_value(&notice_key(op,t,"before")).ok().flatten(),"return_notice":app.shared.store.bot_state_value(&notice_key(op,t,"after")).ok().flatten()})).collect::<Vec<_>>()})
+    json!({"schema":"telecodex.session-control/v1","operation":op.id,"state":op.phase,"transaction":super::stop_transaction::status(app, &op.id),"scope":"this receiving provider's owned conversations","external_processes":"not certified by native turn status","subagents":"native descendants are enumerated and observed; recovery is delegated to the resumed parent, not claimed from queue admission","targets":op.targets.iter().map(|t|json!({"topic":t.key.thread_id,"state":t.phase,"detail":t.reason,"restart_notice":app.shared.store.bot_state_value(&notice_key(op,t,"before")).ok().flatten(),"return_notice":app.shared.store.bot_state_value(&notice_key(op,t,"after")).ok().flatten()})).collect::<Vec<_>>()})
 }
 fn notice_key(op: &StopOperation, t: &StopTarget, kind: &str) -> String {
     format!(
@@ -930,7 +944,7 @@ pub(super) async fn recover_restart(app: App) -> Result<()> {
     }
     Ok(())
 }
-async fn run_stop(app: App, mut op: StopOperation) {
+pub(super) async fn run_stop(app: App, mut op: StopOperation) {
     // The caller receives the operation receipt before its own turn is stopped.
     sleep(Duration::from_millis(250)).await;
     for index in 0..op.targets.len() {
@@ -1207,7 +1221,7 @@ async fn observe(app: &App, human: i64, t: &StopTarget) -> Result<bool> {
     }
     Ok(true)
 }
-async fn resume(app: &App, human: i64, id: &str) -> Result<Value> {
+pub(super) async fn resume(app: &App, human: i64, id: &str) -> Result<Value> {
     let mut op = app.shared.store.stop_read(human, id)?;
     if op.phase != "stopped" {
         bail!("Only an observed stopped operation can resume; inspect /stop status ID");
@@ -1282,7 +1296,7 @@ pub(super) fn record_resume_event(
     Ok(())
 }
 
-fn wake_created_topic_inputs(app: &App, operation: &StopOperation) {
+pub(super) fn wake_created_topic_inputs(app: &App, operation: &StopOperation) {
     for target in &operation.targets {
         if let Err(error) = telegram_ingress::release_created_topic(app, target.key) {
             tracing::warn!(%error, "Created topic inputs remain retained after Stop release");
