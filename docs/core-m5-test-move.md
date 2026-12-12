@@ -1,0 +1,255 @@
+# Core rewrite M5: move one test conversation and roll it back
+
+Status: **prepared and rehearsed on the M4 head (2aea0f16, review r8); the
+live run waits for PR #1535 (M4) on master.** Nothing runs from the new-core
+package, the Gateway has no `[engine_flag]` section and every conversation is
+served by the old engine.
+
+Scope for now (Nicolás, 2026-12-11): prove the tooling by moving ONE test
+conversation on ITACA to the new core with R2 and rolling it back with R3.
+Nothing of the old engine is removed. Every other conversation stays on the
+old engine throughout; any anomaly aborts the handover and rolls back.
+
+## The test conversation
+
+**StopTest** (`160773344:472883`, Gateway session 82), CompAII's synthetic
+stop-word test topic created on 2026-12-08.
+
+- No human work in flight: its only turns (two, both failed on 2026-12-08)
+  ran synthetic `sleep 121` / `sleep 122` instructions; no turn is running,
+  no console process exists for it, no gateway goal, no pending consultation.
+  Its native Claude session has no goal (goal read: `{"goal": null}`).
+- Canary (`472406`) was rejected: it is the deploy canary target
+  (`[gateway.canary] target = "Canary"`), so every deploy writes to it and a
+  deploy during the test would cross the move.
+- What it carries: one bot-authored original (the topic's creation message,
+  not a human original; the translation does not carry bot updates), one
+  instruction `retained_unsent` and one `uncertain` (the 2026-12-08
+  synthetic stop tests).
+
+## R1 on StopTest (read-only, 2026-12-11)
+
+On a snapshot of the live store (`continuity snapshot`, `VACUUM INTO` over a
+read-only connection), with the M4 build of the old engine:
+
+```text
+2026-12-11 itaca session=82 verify=ok rows=21 originals=1 files=0 losses=0 rebuildable_not_carried=22 absent=0
+2026-12-12 itaca session=82 verify=ok rows=21 originals=1 files=0 losses=0 rebuildable_not_carried=22 absent=0  (M4 2aea0f16 build)
+```
+
+- export: `ok`, 0 losses, 0 inconclusive, 84 tables carried, 2 turns, 1 goal
+  record (native), native session present, 0 discrepancies;
+- verify `--exact` with the Claude goal read at both ends
+  (`adapters/claude/goal-read.py`): `store_restored_exactly`, native goal
+  `verified`, `ok: true`;
+- isolated restore into an empty directory: restored and verified exactly;
+- `continuity check` over the whole store (73 conversations): 72 restore
+  exactly; session 28 has 22 losses (the known attachments recovery case),
+  StopTest is clean.
+
+## Rehearsal on a copy, and what it found
+
+The whole M5 sequence is rehearsed offline on a scratch copy: the R1 restore
+of StopTest as the old store, a scratch flag store, the test entry as the new
+core with the reference adapter, and the driver below (preflight, R2, two
+messages, stop and resume, R3, status). StopTest itself is never touched.
+
+The first rehearsals (2026-12-11) aborted cleanly and found four defects. Their
+fixes and tests now live on the M4 branch (`4eb19266`, `4fecbb0e`):
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | R2 verify failed: the core's retry sweep turned an imported `retained_unsent` original (`retry_at` 0) into `queued` while the copy was dormant under the handover hold | The sweep skips conversations under a handover or dormant hold; retried once activated |
+| 2 | After R3 an instruction carried in the bundle and answered by the new core stayed `retained_unsent` in the old store (could run twice, C4) | `to-old` settles it |
+| 3 | Answers the new core gave to web originals and carried instructions did not become old-engine turns (C2) | `to-old` adds `core:<original>` turns, as for Telegram |
+| 4 | An instruction journaled for the new engine carried only its id | The journal payload carries its text (journey on M4) |
+
+**Rehearsal on 2aea0f16 (2026-12-12 08:19Z), on a fresh read-only snapshot:**
+R1 export/verify `--exact` (native goal verified)/restore ok, 21 rows, 0
+losses. R2: ledger before 0 obligations, verify clean (instructions keep
+`retained_unsent` and `uncertain`), flip to revision 1, ledger after 0
+events, none undelivered. Two messages answered once, the second remembering
+the first; stop shows `stopped`, resume serves. R3: quiet under the hold,
+`yield-writer`, `end-writer`, export, `to-old` (`carry` 0, `carry_web` 0,
+`carry_instructions` 0), import of 24 rows, no original lost, the retained
+instruction the new core served settled (`accepted`) in the old store, the
+uncertain one still uncertain, the exchanges as turns of the old history,
+flip back to revision 2, ledger after with every event receipted. Flag
+history: two flips, no abort.
+
+StopTest asks no other conversation and is asked by none, so its ledger is
+empty and the rehearsal checks only that it stays consistent; the ledger with
+events crossing engines is covered by `j_flip_old.py` and
+`crates/daimon-engine-flag/tests/obligations.rs` on M4.
+
+## The package
+
+`/srv/development/debian/releases/daimon-core/core-m5-<commit>/` beside the
+Gateway releases, inert until the run starts it:
+
+- `bin/`: `daimon-test-entry` (the only host of the new core today),
+  `daimon-claude-adapter` (`sdk` profile), `daimon-engine-flag`,
+  `daimon-continuity-bridge`;
+- `scripts/telegram_relay.py`: the test entry speaks plain HTTP only; the
+  relay listens on loopback, reads the bot token from TeleDaimon's token file
+  (never on a command line or in the core's configuration), refuses
+  `getUpdates` (TeleDaimon stays the only poller) and forwards only
+  `sendMessage`, `sendMessageDraft` and `setMessageReaction` for StopTest's
+  chat and thread;
+- `release.json`: commit and SHA-256 of every file.
+
+It is built from master (with M4) plus this branch, which adds only the
+driver, the relay and this record. The Gateway release itself is built from
+master by the train.
+
+The driver is `scripts/m5/m5_move.py PLAN.json STEP` (steps `preflight`,
+`r2`, `say-new`, `control-new`, `r3`, `say-old`, `status`). It runs the
+runbooks' steps in order, checks each before the next, aborts the handover on
+any anomaly and appends counts, ids and digests (never message text or
+account details) to `WORK/moves.jsonl`.
+
+Cross-session obligations (M4 r8) are verified on the ledger, not carried:
+before each move and after each release the driver reads `daimon-engine-flag
+STORE obligations KEY` and stops if any event lacks its receipt or if events
+were lost. R3 no longer carries results (`carry_results` and
+`instruction_result` are gone); it journals only `carry` (Telegram),
+`carry_web` and `carry_instructions` (instructions the new core never sent to
+its harness: `admit KEY new session_request return carry:instruction:ID
+'{"carry_instruction": ID}'`). Answers to instructions the new core ran
+return through the ledger and are receipted there by the requester's owner.
+
+## Live configuration
+
+- Flag store: `~/.local/state/daimon-engine-flag/flag.sqlite`, named by the
+  Gateway profile (`[engine_flag] store = ...`, added to the train's profile
+  template) and by the new core.
+- New core state: `~/.local/state/daimon-core-m5/` (`core/` store and web
+  history, `adapter/` adapter state, `entry.json`, `ready.json`,
+  `relay.log`). Conversations: StopTest only, harness `claude`, Telegram
+  home `[160773344, 472883]`, `telegram_poll: false`, `id_space: "n"`, flag
+  engine `new`, no `assign` (a conversation without an owner record is the
+  old engine's).
+- Adapter: `daimon-claude-adapter --profile sdk --native
+  ~/.local/share/claude/versions/2.1.325 --env CLAUDE_CONFIG_DIR=<one pool
+  seat> --env HOME=... --env PATH=...`. The new core has no pool rotation yet
+  (gap below).
+- Units: transient user units `daimon-core-m5-relay.service` and
+  `daimon-core-m5.service` (`systemd-run --user`), so stopping them is one
+  command and nothing restarts by itself.
+
+## Deploy (after PR #1535 is on master)
+
+Templates ready in `~/.local/state/daimon-core-m5/`: `gateway-engine-flag.toml.in`
+(the `[engine_flag]` section), `entry.json.in` (new core, flag engine
+`new`, same store) and `plan.json.in` (driver plan). `@PKG@` and
+`@RELEASE@` are filled in at step 5.
+
+```sh
+DDIR=/srv/development/debian/worktrees/daimonapp-train-20261209b/deploy/daimon-deploy
+ST=~/.local/state/daimon-core-m5
+# 1. preconditions
+gh pr view 1535 -R AlterMundi/DaimonApp --json state   # MERGED
+df -h /srv                                              # > 100 GiB after the build
+# 2. the flag section in the train's profile template (backup kept)
+T=~/.config/daimon-deploy/gateway/gateway.toml.in
+cp $T $T.before-m5 && cat $ST/gateway-engine-flag.toml.in >> $T
+# 3. release from master
+python3 $DDIR/daimon_deploy.py gateway tag --push        # prints gateway-2026.12.DD.N
+python3 $DDIR/daimon_deploy.py gateway build --tag gateway-2026.12.DD.N
+python3 $DDIR/daimon_deploy.py gateway deploy --tag gateway-2026.12.DD.N --launch
+python3 $DDIR/daimon_deploy.py gateway status            # canary verified, tag serving
+# 4. every conversation on the old engine
+R=/srv/development/debian/releases/daimon-gateway/current
+$PKG/bin/daimon-engine-flag ~/.local/state/daimon-engine-flag/flag.sqlite owners   # []
+# 5. the new-core package from master + feat/m5-test-move, then the services
+git -C /srv/development/debian/worktrees/app-m5-test-move merge origin/master
+(cd /srv/development/debian/worktrees/app-m5-test-move && CARGO_TARGET_DIR=/srv/development/debian/build/m5-target \
+  cargo build --locked --release -p daimon-engine-flag -p daimon-continuity-bridge -p daimon-test-entry -p daimon-adapter-claude)
+PKG=/srv/development/debian/releases/daimon-core/core-m5-<commit>   # bin/ + scripts/ copied from the build
+RR=$(readlink -f $R)
+sed "s|@PKG@|$PKG|g" $ST/entry.json.in > $ST/entry.json
+sed "s|@PKG@|$PKG|g; s|@RELEASE@|$RR|g" $ST/plan.json.in > $ST/plan.json
+TOKEN_FILE=$(sed -nE 's/^bot_token_file *= *"?([^"]*)"?/\1/p' $RR/teledaimon.toml)
+systemd-run --user --unit=daimon-core-m5-relay python3 -I $PKG/scripts/telegram_relay.py \
+  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18796 --chat 160773344 --thread 472883 --log $ST/relay.log
+systemd-run --user --unit=daimon-core-m5 $PKG/bin/daimon-test-entry $ST/entry.json
+```
+
+(`systemd-run --user` needs `XDG_RUNTIME_DIR=/run/user/1000` in a
+non-login shell.)
+
+## Move and roll back (StopTest only)
+
+```sh
+M=$PKG/scripts/m5_move.py; P=$ST/plan.json
+python3 -I $M $P preflight
+python3 -I $M $P r2
+python3 -I $M $P say-new "M5 test: a first message on the new core"
+python3 -I $M $P say-new "M5 test: what did I write in my first message?"
+python3 -I $M $P control-new stop; python3 -I $M $P control-new resume
+python3 -I $M $P r3
+python3 -I $M $P say-old "M5 test: what did we talk about on the new core?"
+python3 -I $M $P status
+systemctl --user stop daimon-core-m5 daimon-core-m5-relay
+```
+
+1. `preflight`: owner `old` revision 0, no handover,
+   old engine at rest, 0 losses, goal read present, new core healthy.
+2. `r2`: begin → old engine at rest (no turn, no active goal) → `at-rest` →
+   writer evidence (no console exists for the topic) → export with the goal
+   read (`exported` with the bundle digest) → `positioned` → `to-core` →
+   import (held, dormant) → verify against the bundle and against the old
+   engine's human originals (each once, same outcome) → `flip` (owner `new`,
+   revision 1) → `release`; the ledger is read before and after (every event
+   receipted, none lost).
+3. Live exchange on the new core (`say-new`, through its web entry, never
+   Nicolás's Telegram): a first message; a second that needs the first;
+   `control-new stop` shows `stopped`, `control-new resume` serves again.
+4. `r3`: begin → hold on the new core → quiet under the hold →
+   `yield-writer` for this handover → `end-writer` (evidence taken, the worker ended, no writer left) → at rest →
+   export (`exported` with the core digest) → `positioned` → `to-old` →
+   carried queued originals and never-sent instructions journaled for the old
+   engine (`carry`, `carry_web`, `carry_instructions`) → `continuity
+   import` into the live store (every carried row read back) → no original
+   lost → `flip` (owner `old`, revision 2) → `release` → every ledger event receipted.
+5. Live exchange on the old engine (`say-old`): one owner-socket input
+   `#StopTest ...`, marked `deploy-canary` exactly as the deploy canary's
+   input is, so it takes the selector route with no model turn in the general
+   conversation and is never echoed to Telegram (StopTest is enrolled, and
+   `#StopTest` routed there on 2026-12-08). Its delivery must be `verified`,
+   answered by the old engine, remembering the exchange on the new core.
+6. Close: owner `old` revision 2, two flips and no abort in `history`, the
+   journal empty, `owners` names only StopTest, the old engine serves every
+   other conversation as before. Stop the new core and the relay.
+
+While StopTest is on the new core, nothing is routed to it through the old
+engine (a `#StopTest` input or a session request): the test keeps its
+ledger empty on purpose, so the move proves the tooling on one conversation
+without creating cross-session obligations.
+
+## Abort and roll back
+
+- Any failed check in `r2` before the flip: the driver aborts; the
+  conversation stays on the old engine; stop the new core.
+- After the flip, any anomaly on the new core: `r3` at once.
+- If R3 itself fails before its flip: the conversation stays on the new core;
+  fix and run `r3` again. The Gateway is never rolled back to a release
+  without `[engine_flag]` while an owner record names `new`: that release
+  would serve StopTest beside the new core.
+- A Gateway anomaly unrelated to StopTest: `daimon_deploy.py gateway rollback
+  --launch` once StopTest is back on the old engine (or never moved).
+- A crashed driver: `daimon-engine-flag STORE recover` aborts a handover that
+  had not flipped and releases one that had.
+
+## Gaps this test does not close
+
+- The new core's only host is the test entry; it is not a production host
+  (no Matrix, no attention module, no pool rotation, no identity prompt).
+- The new core's Claude adapter uses one pool seat directly; the shared
+  pool's rotation and quota rules do not apply to it yet.
+- The ledger with events is not exercised on a live conversation by this
+  test (StopTest has none); M4's journeys cover it.
+
+## Results
+
+Filled in by the live run.
