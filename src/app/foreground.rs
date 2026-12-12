@@ -51,6 +51,8 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub history_seed: Option<&'a Value>,
     /// A pending migration continuity block, attached before the original.
     pub continuity_seed: Option<&'a Value>,
+    /// The seed is the history an R3 import prepared (its stored origin).
+    pub continuity_history: bool,
     pub interruption: Option<&'a Value>,
     pub project_checkpoint: Option<&'a str>,
     pub project_checkpoint_required: bool,
@@ -758,6 +760,7 @@ async fn execute_worker_inner(
         output_directory,
         history_seed,
         continuity_seed,
+        continuity_history,
         interruption,
         project_checkpoint,
         project_checkpoint_required,
@@ -892,11 +895,9 @@ async fn execute_worker_inner(
                 start["historySeed"] = history.clone();
             }
             if let Some(seed) = continuity_seed {
-                let history = seed["text"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with(crate::store::ENGINE_HISTORY_HEADER));
                 anyhow::ensure!(
-                    (human_original || routed_host_access || history) && !native_goal_command,
+                    (human_original || routed_host_access || continuity_history)
+                        && !native_goal_command,
                     "A continuity seed requires a full-access work turn"
                 );
                 start["continuitySeed"] = seed.clone();
@@ -2799,6 +2800,7 @@ pub(super) async fn run_portable_turn(
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: continuity_start.as_ref(),
+                continuity_history: continuity.as_ref().is_some_and(|s| s.history),
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -4540,6 +4542,7 @@ pub(super) async fn run_routed_portable(
                     selected_profile: selected_profile.as_ref(),
                     history_seed: history_seed.as_ref(),
                     continuity_seed: continuity_start.as_ref(),
+                    continuity_history: continuity.as_ref().is_some_and(|s| s.history),
                     interruption: interruption.as_ref(),
                     project_checkpoint: project_checkpoint.as_deref(),
                     project_checkpoint_required: verified_checkpoint.as_ref().is_some_and(crate::store::ProjectStartup::is_selected),
@@ -5039,6 +5042,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: None,
+                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -5123,6 +5127,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: seed,
+                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,
@@ -5223,6 +5228,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: None,
+                continuity_history: false,
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,

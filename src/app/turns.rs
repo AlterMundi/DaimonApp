@@ -768,7 +768,7 @@ pub(super) async fn process_turn(
     // original stays literal) until a turn that carried them completes.
     if let Some(block) = shared
         .store
-        .engine_flag_history_attach(queued.request.session_key)?
+        .engine_flag_history_attach(queued.request.session_key, turn_id)?
     {
         let context = runtime_request
             .runtime_instructions

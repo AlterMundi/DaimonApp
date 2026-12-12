@@ -303,6 +303,14 @@ def real_old_engine_flip():
             old.process.kill()
             print('old stderr', old.process.communicate(timeout=10)[1][-3000:])
             raise
+        # C3 (M5 review r3): the block was bound to the turn it was attached
+        # to and consumed when that turn completed, right after the first
+        # success, not left pending for the next input.
+        import sqlite3
+        with sqlite3.connect(str(old.root / 'state.sqlite')) as db:
+            rows = db.execute('SELECT state, carried_turn, consumed_turn FROM engine_flag_history').fetchall()
+            ok_turns = {t for (t,) in db.execute("SELECT id FROM turns WHERE status='completed'")}
+        assert len(rows) == 1 and rows[0][0] == 'consumed' and rows[0][1] == rows[0][2] and rows[0][2] in ok_turns, rows
         def retained(dedup):
             _, b = f.old_outcomes()
             t = b['tables'].get('engine_flag_returns') or {'columns': [], 'rows': []}
@@ -1222,27 +1230,34 @@ def say_old(x, text):
 
 
 def claude_route_recalls_after_r3_once_and_keeps_the_original():
-    """M5 review r2: Alpha is a portable worker topic. A word taught on the new
-    core reaches Alpha's worker after R3 through its continuity
-    context; a first attempt that fails before it is sent does not use it
-    up; the worker receives it on recovery, once; the human original keeps
-    its text."""
+    """M5 reviews r2, r3: Alpha is a portable worker topic with a native
+    session before R2. A word taught on the new core reaches the SAME native
+    session after R3 (resumed, not renewed by the history seed) through its
+    continuity context; a first attempt that fails before it is sent does not
+    use it up; the human original keeps its text; the next input carries no
+    history and still resumes that session."""
     x = Sessions2()
     try:
         x.j.answer(7, 'Alpha is ready.')        # Alpha's own turn ends on the old engine
+        x.make_alpha_portable()                  # served by a portable worker from now on
+
+        def packets():
+            log = x.portable_log
+            return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        hello = f'Hello before the move {time.time_ns()}'
+        say_old(x, hello)
+        wait('Alpha answers on the old engine', lambda: any(hello in p['text'] for p in packets()), 40)
+        native = next(p for p in packets() if hello in p['text'])['native']
+        x.j.wait(lambda: all(r[1] != 'queued' for r in x.j.instructions(7)))
+        time.sleep(2)
         x.r2(x.alpha)
         word = f'guayabo{time.time_ns() % 100000}'
         sent = x.new.request('POST', f'/v1/conversations/{x.alpha}/messages',
                              {'text': f'Remember the word {word}.', 'client_id': f'm5-{time.time_ns()}'})
         x.new.wait('the new core answers', lambda o: any(oo['id'] == sent['original'] and oo['outcome'] == 'settled'
                                                          for oo in o['originals']), timeout=30)
-        x.make_alpha_portable()                  # Alpha comes back as a portable worker topic
         report = x.r3(x.alpha)
         assert (report.get('history') or {}).get('pending', {}).get('route') == 'claude_continuity_seed', report.get('history')
-
-        def packets():
-            log = x.portable_log
-            return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
         before = len(packets())
         question = f'Which word did I teach you on the other engine? {time.time_ns()}'
         x.dispatch_fails.touch()                 # the first attempt fails before it is sent
@@ -1256,23 +1271,84 @@ def claude_route_recalls_after_r3_once_and_keeps_the_original():
         wait('the question reaches Alpha after recovery', lambda: any(question in p['text'] for p in packets()[before:]), 40)
         got = [p for p in packets()[before:] if question in p['text']]
         assert len(got) == 1, got
+        assert got[0]['resumed'] and got[0]['native'] == native, f'not the same native session: {got[0]["native"]} != {native}'
         assert word in (got[0]['seed'] or ''), f'the worker did not receive the word taught on the new core: {got[0]}'
         assert '[History of this conversation' not in got[0]['text'], 'the history was mixed into the original'
         assert f'Current attributed input:\n#Alpha {question}\n' in got[0]['text'], got[0]['text']
         # The human original keeps its text in the old store.
         row = next(r for r in x.j.instructions(7) if r[0] == instruction)
         assert json.loads(row[2])['text'] == f'#Alpha {question}', row
-        # Consumed by that completed turn: the next input carries no history.
+        # Consumed by that completed turn: the next input carries no history
+        # and still resumes the same session.
         say_old(x, f'A later question {time.time_ns()}')
         wait('the later question reaches Alpha', lambda: len([p for p in packets()[before:] if 'A later question' in p['text']]) == 1, 40)
         later = [p for p in packets()[before:] if 'A later question' in p['text']][0]
         assert word not in (later['seed'] or ''), later
+        assert later['native'] == native, later
         assert sum(word in (p['seed'] or '') for p in packets()) == 1
     finally:
         x.close()
 
 
+def a_different_pending_seed_fails_the_import_and_both_are_kept():
+    """M5 review r3: when another continuity seed is pending for the topic,
+    the R3 import fails (the owner does not change) and both pieces of
+    evidence are kept; once that seed is settled, the retry stages exactly
+    one history seed."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        x.j.answer(7, 'Alpha is ready.')
+        x.make_alpha_portable()
+        x.r2(x.alpha)
+        word = f'jacaranda{time.time_ns() % 100000}'
+        sent = x.new.request('POST', f'/v1/conversations/{x.alpha}/messages',
+                             {'text': f'Remember the word {word}.', 'client_id': f'm5-{time.time_ns()}'})
+        x.new.wait('the new core answers', lambda o: any(oo['id'] == sent['original'] and oo['outcome'] == 'settled'
+                                                         for oo in o['originals']), timeout=30)
+        db_path = str(x.j.root / 'state.sqlite')
+        with sqlite3.connect(db_path) as db:
+            session = db.execute('SELECT id FROM sessions WHERE thread_id=7').fetchone()[0]
+            db.execute("""INSERT INTO claude_continuity_seeds(migration_id,chat_id,thread_id,human,session_id,sha256,
+                            text,state,created_at,updated_at) SELECT '00000000-0000-4000-8000-0000000000aa',chat_id,
+                            thread_id,1,id,'other','another pending seed','pending','2026-12-12T00:00:00Z',
+                            '2026-12-12T00:00:00Z' FROM sessions WHERE id=?""", (session,))
+        h = x.flag('begin', x.alpha, 'old', 600000)
+        x.new.request('POST', '/v1/handover/hold', {'conversation': x.alpha, 'handover': h['id']})
+        evidence = quiesce_new_engine(x.new, x.alpha, h['id'])
+        x.flag('at-rest', h['id'])
+        x.flag('writer', h['id'], evidence)
+        core = x.new.request('GET', f'/v1/handover/export/{x.alpha}')
+        x.flag('exported', h['id'], core['digest'])
+        x.flag('positioned', h['id'])
+        (x.root / 'core.json').write_text(json.dumps(core))
+        back = x.root / 'back.json.gz'
+        cli(BRIDGE, 'to-old', x.root / 'core.json', x.bases[x.alpha], back)
+        imp = lambda: cli(OLD, 'continuity', 'import', back, '--config', x.j.config, '--handover', h['id'], ok=False)
+        for _ in range(2):                      # failing again changes nothing
+            report = imp()
+            assert not report.get('ok') and 'error' in (report.get('history') or {}), report
+            with sqlite3.connect(db_path) as db:
+                seeds = db.execute('SELECT migration_id, state, origin FROM claude_continuity_seeds').fetchall()
+                blocked = db.execute('SELECT state, text FROM engine_flag_history').fetchall()
+            assert seeds == [('00000000-0000-4000-8000-0000000000aa', 'pending', 'migration')], seeds
+            assert len(blocked) == 1 and blocked[0][0] == 'blocked' and word in blocked[0][1], blocked
+        # The owner did not change: the handover cannot reach 'imported' from here
+        # without a clean import (the driver stops), and the old seed is intact.
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE claude_continuity_seeds SET state='withdrawn' WHERE migration_id LIKE '00000000-%'")
+        for _ in range(2):                      # the retry stages one seed, exactly
+            report = imp()
+            assert report.get('ok') and report['history']['pending']['route'] == 'claude_continuity_seed', report
+        with sqlite3.connect(db_path) as db:
+            mine = db.execute("SELECT state, origin FROM claude_continuity_seeds WHERE origin='engine_history'").fetchall()
+        assert mine == [('pending', 'engine_history')], mine
+    finally:
+        x.close()
+
+
 run([('M5 r2: the portable route receives the history after R3, the original kept', claude_route_recalls_after_r3_once_and_keeps_the_original),
+     ('M5 r3: a different pending seed fails the import and both are kept', a_different_pending_seed_fails_the_import_and_both_are_kept),
      ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
      *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),

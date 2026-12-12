@@ -151,6 +151,7 @@ pub(super) async fn run_selected(
             output_directory: None,
             history_seed: None,
             continuity_seed: None,
+            continuity_history: false,
             interruption: None,
             project_checkpoint: None,
             project_checkpoint_required: false,
