@@ -8,6 +8,7 @@ mod commands;
 mod config;
 mod continuity;
 mod control_client;
+mod engine_flag;
 mod execution;
 mod files;
 mod home_publisher;
@@ -31,8 +32,23 @@ use anyhow::{Context, Result};
 use tokio::time::{Duration, sleep};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Stack of each runtime worker thread. Tokio's default is 2 MiB. An
+/// unoptimised build's largest dispatch frames (the Telegram command and
+/// update handlers' poll frames, about 1.4 MiB together, measured under gdb
+/// at the overflow) leave no room under it, while a release build needs a
+/// small part of it. One explicit size makes both builds run the same paths.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()
+        .context("Could not start the async runtime")?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let executable = std::path::Path::new(&args[0])
         .file_stem()

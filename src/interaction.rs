@@ -1823,17 +1823,8 @@ impl TryFrom<&str> for TransportPhase {
 }
 
 /// This is the worker's declaration, never native proof of incorporation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Coverage {
-    pub requests: Vec<String>,
-    pub covered: Vec<String>,
-    /// Addressing a request or incorporating its instructions is not completion.
-    #[serde(default)]
-    pub completed: Vec<String>,
-    #[serde(default)]
-    pub deferred: Vec<String>,
-}
+/// One type and one reader for both engines (core M4, review r9).
+pub use daimon_engine_flag::Declaration as Coverage;
 
 /// Presentation only: an empty declaration is not valid coverage, but remains
 /// protocol metadata. Keep malformed text and quoted/code-fenced examples visible.
@@ -1854,30 +1845,7 @@ pub fn visible_answer(text: &str) -> &str {
 pub(crate) const WITHHELD_RESULT_NOTICE: &str = "this earlier result does not report incorporating your correction. Its canonical text remains retained for inspection.";
 
 pub fn worker_result(text: &str) -> (&str, Option<Coverage>) {
-    const START: &str = "\n<daimon-result>";
-    const END: &str = "</daimon-result>";
-    let Some((body, tail)) = text.trim_end().rsplit_once(START) else {
-        return (text, None);
-    };
-    let Some(raw) = tail.strip_suffix(END) else {
-        return (text, None);
-    };
-    let coverage = serde_json::from_str::<Coverage>(raw).ok().filter(|c| {
-        !body.trim().is_empty()
-            && !c.requests.is_empty()
-            && c.requests.len() <= 64
-            && c.covered.len() <= 128
-            && c.completed.len() <= 64
-            && c.completed.iter().all(|id| c.requests.contains(id))
-            && c.deferred.len() <= 128
-            && c.requests
-                .iter()
-                .chain(&c.covered)
-                .chain(&c.completed)
-                .chain(&c.deferred)
-                .all(|id| !id.is_empty() && id.len() <= 128)
-    });
-    (body.trim_end(), coverage)
+    daimon_engine_flag::declaration(text)
 }
 
 #[cfg(test)]

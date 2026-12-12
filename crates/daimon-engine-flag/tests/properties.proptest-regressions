@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc a587892155a8f89319165b1432f7ae8eee8bae4043eab8904f5b97456fff1684 # shrinks to ops = [Begin, Wait(287), Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Ingress { by_new: false, ret: false }, Claim { by_new: false }]

@@ -173,6 +173,15 @@ pub trait Backend {
     }
     /// Restarts a native process that went away.
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String>;
+    /// Contract 1.3 (core M4): where the backend has an external writer (a
+    /// console a human can type into). With a handover id: make the writer
+    /// yield the native session and keep it from writing again until
+    /// reclaimed, then return the evidence that none can write now (a quiet
+    /// console is not evidence; `None` keeps the conversation on its
+    /// engine). With `None`: reclaim (the handover was aborted).
+    fn yield_writer(&mut self, _kit: &mut Kit, _handover: Option<&str>) -> Option<String> {
+        None
+    }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// Writes a steer; `Err` means proven not sent.
@@ -823,8 +832,14 @@ impl<B: Backend> Driver<B> {
                         identity: self.identity.clone(),
                     },
                     quota: None,
+                    // Read-only: a health probe never changes who can write.
+                    writer_yielded: None,
                 },
             }),
+            Request::YieldWriter { handover } => {
+                let evidence = self.b.yield_writer(&mut self.kit, handover.as_deref());
+                Kit::emit(&AdapterEvent::WriterYielded { handover, evidence });
+            }
             Request::Continuation { request, decision } => self.continuation(&request, decision),
             Request::Controller { call, reply } => {
                 if let ControllerReply::Ok { goal: Some(g), .. } = &reply {

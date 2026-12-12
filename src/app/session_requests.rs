@@ -772,6 +772,14 @@ pub(super) fn tool_call(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
                             &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?,
                     };
+                    // Core M4 (review r11): the obligation is in the ledger from
+                    // acceptance, a scheduled request included, so a stop on
+                    // either engine finds it. A failed write is caught up by
+                    // the old engine's pass (open requests come in by id).
+                    if let Err(error) = app.shared.engine_flag.register_obligation(&crate::engine_flag::obligation(
+                        &call.id, call.caller, i.target, &i.id, &call.epoch)) {
+                        tracing::warn!(request = %call.id, "Obligation not in the ledger yet: {error:#}");
+                    }
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
@@ -1078,6 +1086,53 @@ pub(super) fn returned(
     delivery: &crate::interaction::Delivery,
     human: i64,
 ) -> Result<()> {
+    // Core M4 (review r8): the return is written here only under a direct
+    // admission of the requesting session (a handover's rest waits for it).
+    // When it is owned by the other engine, being handed over, or has items
+    // waiting, the result is an event of the cross-session obligation, with
+    // the disposition this helper declared; the requester's owner of the
+    // moment delivers it.
+    let mut confirm = None;
+    if app.shared.engine_flag.enabled()
+        && let Some(call) = app
+            .shared
+            .store
+            .engine_flag_request_of(&delivery.request_id, &delivery.id)?
+    {
+        let route = app.shared.engine_flag.try_direct(call.caller)?;
+        if route != crate::engine_flag::Route::Journaled {
+            confirm = Some(app.shared.engine_flag.confirm_on_drop(route));
+        } else {
+            // One event per logical result (the native result id), classified
+            // once by the native rule; a result that rule returns nothing for
+            // (a declaration that does not cover the helper) emits nothing.
+            let Some((kind, result)) = app.shared.store.engine_flag_result_kind(&delivery.id)?
+            else {
+                return Ok(());
+            };
+            let obligation = crate::engine_flag::obligation(
+                &call.id,
+                call.caller,
+                delivery.target,
+                &call.target_instruction,
+                &call.epoch,
+            );
+            let event = format!("{}:{}:{result}", call.id, kind.as_str());
+            let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
+            // The ledger knows of a withdrawal here before the event exists
+            // (review r10): the other engine never sees it open.
+            app.shared.engine_flag.register_obligation(&obligation)?;
+            app.shared
+                .engine_flag
+                .reconcile_withdrawals(&app.shared.store)?;
+            return app.shared.engine_flag.emit_obligation_event(
+                &obligation,
+                &event,
+                kind,
+                &json!({"text": delivery.body, "parts": parts}),
+            );
+        }
+    }
     let Some(config) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
@@ -1086,6 +1141,8 @@ pub(super) fn returned(
         app.shared
             .store
             .interaction_session_return_scoped(&delivery.id, human, &config)?;
+    // Written: the requester's handover may proceed.
+    drop(confirm);
     if returned.is_some() {
         // A visible Codex handoff may have queued its result notices.
         let _ = super::topic_publications::recover_handoffs(app.shared.clone());

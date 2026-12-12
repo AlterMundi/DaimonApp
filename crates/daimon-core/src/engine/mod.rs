@@ -12,6 +12,7 @@
 //! reloads from the store and drops the pending effects.
 
 mod control;
+mod handover;
 mod queue;
 mod turns;
 
@@ -34,6 +35,10 @@ use crate::model::{
 use crate::store::{DocWrite, Store};
 
 pub use control::{ControllerToken, NewConversation};
+pub use handover::{
+    BUNDLE_FORMAT, ConversationBundle, DORMANT_HOLD, HANDOVER_HOLD, OutboundReturn, Rest,
+    WriterYield,
+};
 pub use queue::{Incoming, Received};
 
 /// Tunables of the core. Every bound of F12 is here.
@@ -60,6 +65,10 @@ pub struct CoreConfig {
     pub progress_keep: usize,
     /// Explicit configuration handed to every adapter at `open` (F16).
     pub adapter: AdapterConfig,
+    /// A prefix for the ids this core issues, so two cores that hand
+    /// conversations to each other (M4) never issue the same id. Empty by
+    /// default.
+    pub id_space: String,
 }
 
 impl Default for CoreConfig {
@@ -75,6 +84,7 @@ impl Default for CoreConfig {
             outbox_max_rows: 100_000,
             progress_keep: 8,
             adapter: AdapterConfig::default(),
+            id_space: String::new(),
         }
     }
 }
@@ -147,6 +157,10 @@ pub(crate) struct Link {
     pub open_sent: bool,
     pub opened: bool,
     pub probe: Option<ProbeResult>,
+    /// When the last probe answered.
+    pub probe_at: Option<Timestamp>,
+    /// The last answer to a writer yield: its handover, evidence and time.
+    pub writer_yield: Option<(Option<String>, Option<String>, Timestamp)>,
     /// The core asked the host to end this worker and has not yet observed
     /// its end.
     pub ending: bool,
@@ -167,11 +181,22 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// Writer evidence taken by [`Core::end_writer`] for a handover in
+    /// progress (not stored: a restart takes it again).
+    pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
+    /// The handover a writer yield was asked for, by conversation (not
+    /// stored: after a restart the yield is asked again).
+    pub(crate) yield_requested: BTreeMap<ConversationId, String>,
     effects: Vec<Effect>,
     events: Vec<CoreEvent>,
     dirty: BTreeSet<(&'static str, String)>,
     pub(crate) now: Timestamp,
     ticks: u64,
+    /// Nesting of [`Core::run`]: an operation made of public operations
+    /// (as [`Core::apply_once`]) commits once, as one.
+    depth: u32,
+    /// Meta values written with the operation's commit.
+    meta_writes: Vec<(String, String)>,
 }
 
 fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
@@ -283,11 +308,15 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            handover_evidence: BTreeMap::new(),
+            yield_requested: BTreeMap::new(),
             effects: Vec::new(),
             events: Vec::new(),
             dirty: BTreeSet::new(),
             now,
             ticks: 0,
+            depth: 0,
+            meta_writes: Vec::new(),
         };
         core.run(now, |core| {
             core.recover();
@@ -320,13 +349,20 @@ impl Core {
         f: impl FnOnce(&mut Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         self.now = now;
+        if self.depth > 0 {
+            // Inside another operation: it pumps, commits or recovers.
+            return f(self);
+        }
         let mark = self.effects.len();
         let links = self.links.clone();
+        self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
             self.commit().map(|()| value)
         });
+        self.depth = 0;
         if outcome.is_err() {
+            self.meta_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
             // are as they were, and the state is the committed one.
@@ -339,6 +375,27 @@ impl Core {
         outcome
     }
 
+    /// Applies an item from outside (an ingress journal entry) exactly once:
+    /// `key` is recorded in the same commit as the item's effect. `None`
+    /// when it was already applied; on error nothing is recorded and the
+    /// item can be applied again.
+    pub fn apply_once<T>(
+        &mut self,
+        now: Timestamp,
+        key: &str,
+        f: impl FnOnce(&mut Self, Timestamp) -> Result<T, CoreError>,
+    ) -> Result<Option<T>, CoreError> {
+        let marker = format!("applied:{key}");
+        if self.store.meta(&marker)?.is_some() {
+            return Ok(None);
+        }
+        self.run(now, |core| {
+            let value = f(core, now)?;
+            core.meta_writes.push((marker, now.0.to_string()));
+            Ok(Some(value))
+        })
+    }
+
     /// Fault injection: the next `n` commits fail as a store write would.
     /// For tests of the recovery path only.
     pub fn inject_commit_failures(&mut self, n: u32) {
@@ -346,7 +403,7 @@ impl Core {
     }
 
     fn commit(&mut self) -> Result<(), CoreError> {
-        if self.dirty.is_empty() && self.events.is_empty() {
+        if self.dirty.is_empty() && self.events.is_empty() && self.meta_writes.is_empty() {
             return Ok(());
         }
         let mut docs = Vec::with_capacity(self.dirty.len());
@@ -357,8 +414,14 @@ impl Core {
                 body: self.state.body(kind, id)?,
             });
         }
-        let meta = [("counter", self.state.counter.to_string())];
+        let mut meta = vec![("counter", self.state.counter.to_string())];
+        meta.extend(
+            self.meta_writes
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone())),
+        );
         self.store.commit(&docs, &meta, &self.events)?;
+        self.meta_writes.clear();
         self.dirty.clear();
         self.events.clear();
         Ok(())
@@ -381,7 +444,10 @@ impl Core {
 
     pub(crate) fn next_id(&mut self, prefix: &str) -> String {
         self.state.counter += 1;
-        format!("{prefix}-{:010}", self.state.counter)
+        format!(
+            "{prefix}-{}{:010}",
+            self.config.id_space, self.state.counter
+        )
     }
 
     // ---- writes (each marks its document dirty) -------------------------

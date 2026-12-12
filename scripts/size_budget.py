@@ -16,6 +16,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # (part, paths, budget or None for reported-only, kind)
 PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
+    # M4: the entry flag shared by both engines (A.5: added within budget).
+    ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_500, 'core'),
+    ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
+    # M4: the translation between the engines' bundles (R2/R3); it maps
+    # every item the contract names, so it gets an adapter's budget.
+    ('continuity bridge (crates/daimon-continuity-bridge)', ['crates/daimon-continuity-bridge/src'], 1_500, 'core'),
     ('adapter: reference', ['adapters/reference/src'], 1_500, 'adapter'),
     # The kit is shared by the three production adapters instead of being
     # copied into each (§7.2); its budget was raised in M3 (docs/core-m3-gate.md,

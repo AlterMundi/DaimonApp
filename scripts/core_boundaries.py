@@ -2,9 +2,10 @@
 """Blocking checks of the engineering standard for the new core (§7).
 
 1. Boundaries (§7.1): daimon-core depends on no other workspace crate;
-   adapters, the test entry and the conformance suite depend only on
-   daimon-core among workspace crates; the old engine depends on none of
-   them (the new core is not wired into production).
+   adapters and the conformance suite depend only on daimon-core among
+   workspace crates, the test entry also on daimon-engine-flag; the old
+   engine depends on none of them except daimon-engine-flag (M4: its entry
+   points resolve the owning engine).
 2. No harness name outside its adapter (§7.2): the core, the test entry,
    the conformance suite and the core journeys name no production harness.
 3. No unwrap/expect outside tests (§7.3) in the core, the adapters and the
@@ -23,23 +24,29 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ADAPTERS = ['adapters/kit', 'adapters/claude-contract', 'adapters/codex-contract', 'adapters/acp-contract']
-NEW = ['crates/daimon-core', 'crates/daimon-test-entry', 'adapters/reference', 'tests/adapter_conformance', 'tests/core_journeys',
-       *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes', 'modules/attention']
-HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys',
+NEW = ['crates/daimon-core', 'crates/daimon-continuity-bridge', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'adapters/reference',
+       'tests/adapter_conformance', 'tests/core_journeys', *ADAPTERS, 'tests/native_fixtures', 'tests/core_routes', 'modules/attention']
+HARNESS_FREE = ['crates/daimon-core', 'crates/daimon-engine-flag', 'crates/daimon-test-entry', 'tests/adapter_conformance', 'tests/core_journeys',
                 'modules/attention']
-NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-test-entry/src', 'adapters/reference/src', *[a + '/src' for a in ADAPTERS], 'modules/attention/src']
+NO_UNWRAP = ['crates/daimon-core/src', 'crates/daimon-continuity-bridge/src', 'crates/daimon-engine-flag/src', 'crates/daimon-test-entry/src',
+             'adapters/reference/src', *[a + '/src' for a in ADAPTERS], 'modules/attention/src']
 HARNESSES = re.compile(r'\b(codex|claude|goose|qwen|minimax|antigravity|muse|gemini|opencode)\b', re.I)
 HOST = re.compile(r'(/home/[a-z]|/srv/|/Users/|C:\\\\Users)')
 SECRET = re.compile(r'(?i)(api[_-]?key|secret|password|bearer)\s*[:=]\s*["\'][A-Za-z0-9_\-]{16,}')
 # Production adapters depend on the core's contract and on the shared adapter
-# kit only (ADR 0009); the kit depends on the core only.
-# Modules depend on the core's public API only; the test entry carries them.
-CRATES = {'daimon-core': [], 'daimon-adapter-reference': ['daimon-core'],
-          'daimon-test-entry': ['daimon-core', 'daimon-attention'], 'daimon-attention': ['daimon-core'],
+# kit only (ADR 0009); the kit depends on the core only. Modules depend on the
+# core's public API only; the test entry carries them. The engine flag (M4)
+# depends on neither engine; both depend on it.
+CRATES = {'daimon-core': [], 'daimon-engine-flag': [], 'daimon-continuity-bridge': ['daimon-core'],
+          'daimon-adapter-reference': ['daimon-core'],
+          'daimon-test-entry': ['daimon-core', 'daimon-engine-flag', 'daimon-attention'], 'daimon-attention': ['daimon-core'],
           'daimon-conformance': ['daimon-core'], 'daimon-adapter-kit': ['daimon-core'],
           'daimon-adapter-claude': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-codex': ['daimon-core', 'daimon-adapter-kit'],
           'daimon-adapter-acp': ['daimon-core', 'daimon-adapter-kit']}
+# What the old engine may depend on among the new crates: only the flag, so
+# its entry points resolve the owner (M4); never the new core itself.
+OLD_ENGINE_MAY_USE = {'daimon-engine-flag'}
 CODE = {'.rs', '.py', '.toml', '.json', '.mjs', '.js'}
 
 
@@ -61,9 +68,9 @@ def main():
             if extra:
                 findings.append(f'boundary: {p["name"]} depends on {extra}')
         elif p['name'] == 'telecodex':
-            wired = sorted(set(local) & set(CRATES))
+            wired = sorted(set(local) & set(CRATES) - OLD_ENGINE_MAY_USE)
             if wired:
-                findings.append(f'boundary: the old engine depends on {wired} (the new core is not wired into production)')
+                findings.append(f'boundary: the old engine depends on {wired} (only the engine flag may be shared)')
     for f in files(HARNESS_FREE):
         for i, line in enumerate(f.read_text(errors='replace').splitlines(), 1):
             if HARNESSES.search(line):
@@ -77,7 +84,9 @@ def main():
         for i, line in enumerate(text.splitlines(), 1):
             if HOST.search(line) or SECRET.search(line):
                 findings.append(f'host specific or secret: {f.relative_to(ROOT)}:{i}: {line.strip()[:120]}')
-    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs',
+    for root in ['crates/daimon-core/src/lib.rs', 'crates/daimon-engine-flag/src/lib.rs', 'crates/daimon-engine-flag/src/main.rs',
+                 'crates/daimon-continuity-bridge/src/lib.rs', 'crates/daimon-continuity-bridge/src/main.rs',
+                 'crates/daimon-test-entry/src/main.rs', 'adapters/reference/src/main.rs',
                  'tests/adapter_conformance/src/lib.rs', 'adapters/kit/src/lib.rs', 'adapters/claude-contract/src/main.rs',
                  'adapters/codex-contract/src/main.rs', 'adapters/acp-contract/src/main.rs',
                  'modules/attention/src/lib.rs']:

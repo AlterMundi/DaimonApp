@@ -28,6 +28,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WAIT_SCALE = float(os.environ.get('CORE_JOURNEY_WAIT_SCALE', '1'))
+# M4: run the journeys with every entry point resolving the owner from the
+# engine flag, set to this engine for every conversation ('' = no flag).
+ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
 
 
@@ -205,12 +208,17 @@ class Entry:
     """The test entry running the new core with the reference adapter."""
 
     def __init__(self, binary, adapter, profile='journey', telegram=True, matrix=False, core=None, conversations=None,
+                 flag=None, bot=None, telegram_poll=True, adapter_state=None,
                  adapter_args=None, adapters=None, placeholders=None, attention=None, pacing_ms=0):
         self.binary = binary
         self.adapter = adapter
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='core-journey-'))
-        self.bot = FakeBot() if telegram else None
+        self.own_bot = bot is None
+        self.bot = bot if bot is not None else (FakeBot() if telegram else None)
         self.matrix = FakeMatrix() if matrix else None
+        self.adapter_state = pathlib.Path(adapter_state) if adapter_state else self.root / 'state' / 'adapter'
+        if flag is None and ENGINE:
+            flag = {'store': str(self.root / 'flag.sqlite'), 'engine': ENGINE, 'assign': True}
         self.config = {
             'dir': str(self.root / 'state'),
             'adapter': {'program': adapter, 'profile': profile, 'args': adapter_args or []},
@@ -224,7 +232,12 @@ class Entry:
             'conversations': conversations or default_conversations(),
             'core': core or {'turn_deadline_ms': 4000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'ready_file': str(self.root / 'ready.json'),
+            'telegram_poll': telegram_poll,
         }
+        if flag:
+            self.config['flag'] = flag
+        if adapter_state:
+            self.config['adapter_state'] = str(adapter_state)
         (self.root / 'config.json').write_text(json.dumps(self.config))
         self.proc = None
         self.log = open(self.root / 'entry.log', 'ab')
@@ -322,7 +335,7 @@ class Entry:
     def native_records(self):
         """What the harness received: the fixture's native records."""
         out = []
-        for path in glob.glob(str(self.root / 'state' / 'adapter' / 'native-*.json')):
+        for path in glob.glob(str(self.adapter_state / 'native-*.json')):
             try:
                 out.append(json.loads(pathlib.Path(path).read_text()))
             except (OSError, ValueError):
@@ -335,7 +348,7 @@ class Entry:
 
     def close(self):
         self.kill()
-        if self.bot:
+        if self.bot and self.own_bot:
             self.bot.close()
         if self.matrix:
             self.matrix.close()
@@ -344,6 +357,31 @@ class Entry:
             print('kept', self.root)
         else:
             shutil.rmtree(self.root, ignore_errors=True)
+
+
+def quiesce_new_engine(e, conv, handover, timeout=15):
+    """R2/R3 on the new core: wait until the conversation is quiet under the
+    handover hold, ask the external writer to yield for this handover (it
+    stays yielded until the handover ends), end the worker, and wait until it
+    is at rest with no writer left. Returns the evidence for the flag, or
+    'none' (then the conversation stays on its engine)."""
+    def rest():
+        return e.request('GET', f'/v1/handover/rest/{conv}')
+
+    def quiet(r):
+        x = r.get('rest') or {}
+        return x.get('held') and not x.get('running_turn') and not x.get('in_flight') and not x.get('delivering')
+
+    e.wait('quiet under the hold', lambda _: quiet(rest()), timeout)
+    e.request('POST', '/v1/handover/yield-writer', {'conversation': conv, 'handover': handover})
+    deadline = time.time() + 3 * WAIT_SCALE
+    while rest()['writer'] is None and time.time() < deadline:
+        time.sleep(0.05)
+    ended = e.request('POST', '/v1/handover/end-writer', {'conversation': conv})
+    if 'writer' not in ended:
+        return 'none'
+    e.wait('at rest with no writer left', lambda _: rest()['at_rest'], timeout)
+    return 'not-declared' if ended['writer'] == 'not_declared' else ended['evidence']
 
 
 def summary(obs):
@@ -392,7 +430,10 @@ def check_j1_invariants(entry, obs, replay_allowed=()):
 def run(cases):
     """Runs journey cases given as (name, function); exits non-zero on failure."""
     failed = []
+    only = os.environ.get('CORE_JOURNEY_CASE')
     for name, fn in cases:
+        if only and only not in name:
+            continue
         start = time.time()
         try:
             fn()

@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 2 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 3 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -301,6 +301,13 @@ pub struct ProbeResult {
     pub identity: IdentityCheck,
     /// Quota state, where `quota_probe` is declared.
     pub quota: Option<QuotaState>,
+    /// Contract 1.1-1.2: evidence that the external writer yielded, given
+    /// with a probe. From 1.3 a probe is read-only and never yields the
+    /// writer: the evidence comes from [`Request::YieldWriter`] for one
+    /// handover ([`AdapterEvent::WriterYielded`]); the core ignores this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_yielded: Option<String>,
 }
 
 /// Gateway → adapter.
@@ -360,8 +367,19 @@ pub enum Request {
         /// New workspace.
         workspace: String,
     },
-    /// Model-free health and identity check.
+    /// Model-free health and identity check. Read-only: it never changes
+    /// who can write into the native session (contract 1.3).
     Probe,
+    /// Contract 1.3 (core M4): where `external_writer` is declared. With a
+    /// handover id, the adapter makes the external writer yield the native
+    /// session (a console detaches its clients) and keeps it from writing
+    /// again (refusing new attachments) until it is reclaimed: `None`, or a
+    /// new worker of the session. Answered by [`AdapterEvent::WriterYielded`].
+    YieldWriter {
+        /// The handover the writer yields for; `None` reclaims it (the
+        /// handover was aborted and the conversation stays).
+        handover: Option<String>,
+    },
     /// Answer to a continuation request.
     Continuation {
         /// Request.
@@ -473,6 +491,14 @@ pub enum AdapterEvent {
     Probed {
         /// Result.
         result: ProbeResult,
+    },
+    /// Answer to [`Request::YieldWriter`] (contract 1.3).
+    WriterYielded {
+        /// The handover it answers (`None` for a reclaim).
+        handover: Option<String>,
+        /// The evidence that no external writer can write now, if so; a
+        /// quiet console is not evidence.
+        evidence: Option<String>,
     },
     /// The harness is ready to continue its goal (for example from a stop
     /// hook); the core decides.
