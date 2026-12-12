@@ -1095,15 +1095,13 @@ pub(super) fn returned(
         if route != crate::engine_flag::Route::Journaled {
             confirm = Some(app.shared.engine_flag.confirm_on_drop(route));
         } else {
-            use daimon_engine_flag::EventKind;
-            let kind = if delivery.completed {
-                EventKind::Completed
-            } else if delivery.declared {
-                EventKind::Progress
-            } else {
-                EventKind::FinalUnconfirmed
+            // One event per logical result (the native result id), classified
+            // once by the native rule; a result that rule returns nothing for
+            // (a declaration that does not cover the helper) emits nothing.
+            let Some((kind, result)) = app.shared.store.engine_flag_result_kind(&delivery.id)?
+            else {
+                return Ok(());
             };
-            let name = serde_json::to_value(kind)?;
             let obligation = daimon_engine_flag::Obligation {
                 id: call.id.clone(),
                 requester: crate::engine_flag::key(call.caller),
@@ -1112,17 +1110,13 @@ pub(super) fn returned(
                 author: json!({"kind": "session_request", "session": call.caller}),
                 state: "open".into(),
             };
-            let event = format!(
-                "{}:{}:{}",
-                call.id,
-                name.as_str().unwrap_or_default(),
-                delivery.id
-            );
+            let event = format!("{}:{}:{result}", call.id, kind.as_str());
+            let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
             return app.shared.engine_flag.emit_obligation_event(
                 &obligation,
                 &event,
                 kind,
-                &json!({"text": delivery.body}),
+                &json!({"text": delivery.body, "parts": parts}),
             );
         }
     }

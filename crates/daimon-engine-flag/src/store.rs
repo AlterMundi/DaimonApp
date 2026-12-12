@@ -43,7 +43,7 @@ pub(crate) fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner
     match row {
         None => Ok(Owner::DEFAULT),
         Some((engine, revision, position)) => Ok(Owner {
-            engine: Engine::parse(&engine)?,
+            engine: crate::named(&engine)?,
             revision: u(revision),
             position: u(position),
         }),
@@ -75,78 +75,31 @@ fn set_cursor(
     Ok(())
 }
 
-const HANDOVER_COLUMNS: &str = "id, conversation, from_engine, to_engine, expected_revision, step, position, bundle, writer, lease_until, started_at";
+const HANDOVER_JSON: &str = "SELECT json_object('id', id, 'conversation', conversation,
+    'from', from_engine, 'to', to_engine, 'expected_revision', expected_revision, 'step', step,
+    'position', position, 'bundle', bundle, 'writer', json(writer), 'lease_until', lease_until,
+    'started_at', started_at) FROM handovers";
 
-fn handover_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 11]> {
-    let mut out: [Option<String>; 11] = Default::default();
-    for (n, slot) in out.iter_mut().enumerate() {
-        let v: rusqlite::types::Value = r.get(n)?;
-        *slot = match v {
-            rusqlite::types::Value::Null | rusqlite::types::Value::Blob(_) => None,
-            rusqlite::types::Value::Integer(n) => Some(n.to_string()),
-            rusqlite::types::Value::Text(s) => Some(s),
-            rusqlite::types::Value::Real(f) => Some(f.to_string()),
-        };
-    }
-    Ok(out)
-}
-
-fn decode_handover(row: &[Option<String>; 11]) -> Result<Handover, FlagError> {
-    let text = |n: usize| -> Result<String, FlagError> {
-        row[n]
-            .clone()
-            .ok_or_else(|| FlagError::Corrupt(format!("handover column {n} missing")))
-    };
-    let num = |n: usize| -> Result<u64, FlagError> {
-        text(n)?
-            .parse::<u64>()
-            .map_err(|_| FlagError::Corrupt(format!("handover column {n} not a number")))
-    };
-    Ok(Handover {
-        id: text(0)?,
-        conversation: ConversationKey::new(text(1)?),
-        from: Engine::parse(&text(2)?)?,
-        to: Engine::parse(&text(3)?)?,
-        expected_revision: num(4)?,
-        step: Step::parse(&text(5)?)?,
-        position: row[6]
-            .as_ref()
-            .map(|p| p.parse::<u64>())
-            .transpose()
-            .map_err(|_| FlagError::Corrupt("handover position".into()))?,
-        bundle: row[7].clone(),
-        writer: row[8]
-            .as_deref()
-            .map(serde_json::from_str::<WriterEvidence>)
-            .transpose()?,
-        lease_until: num(9)?,
-        started_at: num(10)?,
-    })
+/// Handovers matching a condition on one argument.
+fn handovers(
+    conn: &Connection,
+    condition: &str,
+    arg: &dyn rusqlite::ToSql,
+) -> Result<Vec<Handover>, FlagError> {
+    let mut stmt = conn.prepare(&format!("{HANDOVER_JSON} WHERE {condition}"))?;
+    let rows = stmt.query_map([arg], |r| r.get::<_, String>(0))?;
+    rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
 }
 
 pub(crate) fn handover_of(
     conn: &Connection,
     key: &ConversationKey,
 ) -> Result<Option<Handover>, FlagError> {
-    conn.query_row(
-        &format!("SELECT {HANDOVER_COLUMNS} FROM handovers WHERE conversation = ?1"),
-        params![key.as_str()],
-        handover_row,
-    )
-    .optional()?
-    .map(|row| decode_handover(&row))
-    .transpose()
+    Ok(handovers(conn, "conversation = ?1", &key.as_str())?.pop())
 }
 
 fn handover_by_id(conn: &Connection, id: &str) -> Result<Option<Handover>, FlagError> {
-    conn.query_row(
-        &format!("SELECT {HANDOVER_COLUMNS} FROM handovers WHERE id = ?1"),
-        params![id],
-        handover_row,
-    )
-    .optional()?
-    .map(|row| decode_handover(&row))
-    .transpose()
+    Ok(handovers(conn, "id = ?1", &id)?.pop())
 }
 
 fn put_handover(tx: &Transaction<'_>, h: &Handover) -> Result<(), FlagError> {
@@ -218,15 +171,7 @@ fn release_in(tx: &Transaction<'_>, h: &Handover, now: u64, reason: &str) -> Res
 /// Orphan recovery (§6.6): a handover whose lease ran out is aborted, or
 /// released if its conditional write already committed.
 fn expire_in(tx: &Transaction<'_>, now: u64) -> Result<(), FlagError> {
-    let rows: Vec<[Option<String>; 11]> = {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT {HANDOVER_COLUMNS} FROM handovers WHERE lease_until < ?1"
-        ))?;
-        stmt.query_map(params![i(now)], handover_row)?
-            .collect::<Result<_, _>>()?
-    };
-    for row in rows {
-        let h = decode_handover(&row)?;
+    for h in handovers(tx, "lease_until < ?1", &i(now))? {
         if h.step == Step::Flipped {
             release_in(tx, &h, now, "lease expired after the flip")?;
         } else {
@@ -287,36 +232,8 @@ fn unclaimed_in(
     )?))
 }
 
-fn entry_row(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<(i64, String, String, String, String, String, i64)> {
-    Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
-        r.get(6)?,
-    ))
-}
-
-fn decode_entry(
-    row: (i64, String, String, String, String, String, i64),
-) -> Result<JournalEntry, FlagError> {
-    let (seq, conversation, entry, kind, dedup, payload, at) = row;
-    Ok(JournalEntry {
-        seq: u(seq),
-        conversation: ConversationKey::new(conversation),
-        entry: EntryPoint::parse(&entry)?,
-        kind: IngressKind::parse(&kind)?,
-        dedup,
-        payload: serde_json::from_str(&payload)?,
-        at: u(at),
-    })
-}
-
-const ENTRY_COLUMNS: &str = "seq, conversation, entry, kind, dedup, payload, at";
+const ENTRY_COLUMNS: &str = "json_object('seq', seq, 'conversation', conversation, 'entry', entry,
+    'kind', kind, 'dedup', dedup, 'payload', json(payload), 'at', at)";
 
 fn entries(
     conn: &Connection,
@@ -324,10 +241,8 @@ fn entries(
     args: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<JournalEntry>, FlagError> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt
-        .query_map(args, entry_row)?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter().map(decode_entry).collect()
+    let rows = stmt.query_map(args, |r| r.get::<_, String>(0))?;
+    rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
 }
 
 impl FlagStore {
@@ -1039,14 +954,8 @@ impl FlagStore {
     /// aborted, or released if it already flipped. Returns them.
     pub fn recover(&mut self, now: u64) -> Result<Vec<Handover>, FlagError> {
         let tx = self.tx()?;
-        let rows: Vec<[Option<String>; 11]> = {
-            let mut stmt = tx.prepare(&format!("SELECT {HANDOVER_COLUMNS} FROM handovers"))?;
-            stmt.query_map([], handover_row)?
-                .collect::<Result<_, _>>()?
-        };
         let mut out = Vec::new();
-        for row in rows {
-            let h = decode_handover(&row)?;
+        for h in handovers(&tx, "1 = ?1", &1)? {
             if h.step == Step::Flipped {
                 release_in(&tx, &h, now, "driver restarted after the flip")?;
             } else {

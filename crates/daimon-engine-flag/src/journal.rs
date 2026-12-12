@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ConversationKey, Engine, FlagError};
+use crate::{ConversationKey, Engine};
 
 /// The entry point an ingress item arrived through (§5 M4: every one of
 /// them resolves the owner from the flag).
@@ -47,27 +47,21 @@ impl EntryPoint {
         EntryPoint::OwnerSocket,
     ];
 
-    /// The stored name.
+    /// The stored name (its serde name).
     pub fn as_str(self) -> &'static str {
-        match self {
-            EntryPoint::Telegram => "telegram",
-            EntryPoint::Web => "web",
-            EntryPoint::Matrix => "matrix",
-            EntryPoint::Mailbox => "mailbox",
-            EntryPoint::A2a => "a2a",
-            EntryPoint::SessionRequest => "session_request",
-            EntryPoint::Controller => "controller",
-            EntryPoint::Heartbeat => "heartbeat",
-            EntryPoint::Alert => "alert",
-            EntryPoint::OwnerSocket => "owner_socket",
-        }
-    }
-
-    pub(crate) fn parse(s: &str) -> Result<Self, FlagError> {
-        Self::ALL
-            .into_iter()
-            .find(|e| e.as_str() == s)
-            .ok_or_else(|| FlagError::Corrupt(format!("unknown entry point {s}")))
+        let names = [
+            "telegram",
+            "web",
+            "matrix",
+            "mailbox",
+            "a2a",
+            "session_request",
+        ];
+        [
+            &names[..],
+            &["controller", "heartbeat", "alert", "owner_socket"],
+        ]
+        .concat()[self as usize]
     }
 }
 
@@ -85,22 +79,9 @@ pub enum IngressKind {
 }
 
 impl IngressKind {
-    /// The stored name.
+    /// The stored name (its serde name).
     pub fn as_str(self) -> &'static str {
-        match self {
-            IngressKind::Human => "human",
-            IngressKind::Return => "return",
-            IngressKind::Control => "control",
-        }
-    }
-
-    pub(crate) fn parse(s: &str) -> Result<Self, FlagError> {
-        match s {
-            "human" => Ok(IngressKind::Human),
-            "return" => Ok(IngressKind::Return),
-            "control" => Ok(IngressKind::Control),
-            other => Err(FlagError::Corrupt(format!("unknown ingress kind {other}"))),
-        }
+        ["human", "return", "control"][self as usize]
     }
 }
 

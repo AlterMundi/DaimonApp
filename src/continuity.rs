@@ -2061,14 +2061,13 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
     // Into a live store (R3): rows the other engine added get this store's
     // ids, stable across retries of the same bundle, and no carried row may
     // replace a row of another conversation.
-    let bundle = if live {
+    let mut bundle = if live {
         let bundle = assign_ids(&tx, bundle)?;
         ensure_owned(&tx, &bundle)?;
         bundle
     } else {
         bundle.clone()
     };
-    let bundle = &bundle;
     let triggers = tx
         .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -2121,6 +2120,64 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
             statement.execute(rusqlite::params_from_iter(values))?;
         }
     }
+    // Core M4 (R3, review r9): each cross-session event this conversation
+    // received on the other engine, applied with this engine's own receiver
+    // (`cross_return_on`) under the same event id: a return this store
+    // already has is found, not doubled; a new one is admitted as this
+    // requester's own instruction and its request linked to it in this
+    // transaction. Its execution phase there is its outcome here (below).
+    if live {
+        let mut resolved = Vec::new();
+        for c in bundle["cross_returns"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let event = c["event"].as_str().unwrap_or_default();
+            let executor = c["executor"].as_str().unwrap_or_default();
+            let executor = executor.rsplit(' ').next().and_then(|k| k.split_once(':'));
+            let executor = crate::models::SessionKey::new(
+                executor.and_then(|(c, _)| c.parse().ok()).unwrap_or(0),
+                executor.and_then(|(_, t)| t.parse().ok()),
+            );
+            let applied = crate::store::cross_return_on(
+                &tx,
+                "core-m4-bridge",
+                None,
+                c["request"].as_str().unwrap_or_default(),
+                event,
+                c["completed"].as_bool().unwrap_or(false),
+                "",
+                c["text"].as_str().unwrap_or_default(),
+                executor,
+            )?;
+            let mut r = c.clone();
+            match applied {
+                crate::store::CrossReturn::Applied(i, _) => {
+                    r["instruction"] = json!(i.id);
+                    bundle["instruction_outcomes"] = json!(
+                        [
+                            bundle["instruction_outcomes"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default(),
+                            vec![json!({"id": i.id, "phase": c["phase"], "turn": c["turn"]})]
+                        ]
+                        .concat()
+                    );
+                }
+                crate::store::CrossReturn::Suppressed(reason) => r["suppressed"] = json!(reason),
+                crate::store::CrossReturn::Unknown => {
+                    anyhow::bail!(
+                        "Cross-session event {event} for a request this store does not have"
+                    )
+                }
+            }
+            resolved.push(r);
+        }
+        bundle["cross_returns"] = json!(resolved);
+    }
+    let bundle = &bundle;
     // Core M4 (R3): the outcome of each instruction the other engine took,
     // by its stable id, reconciled with the live row (one created after the
     // earlier export included) in the transaction that writes its history.
@@ -2147,20 +2204,6 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
                     rusqlite::params![o["id"].as_str().unwrap_or_default(), turn],
                 )?;
             }
-        }
-    }
-    // The requester's own requests returned on the other engine (review r8).
-    if live {
-        for r in bundle["request_outcomes"].as_array().into_iter().flatten() {
-            tx.execute(
-                "UPDATE interaction_session_requests SET phase='returned',
-                   doc=json_set(doc,'$.phase','returned','$.return_instruction',?2)
-                 WHERE id=?1 AND phase='requested'",
-                rusqlite::params![
-                    r["request"].as_str().unwrap_or_default(),
-                    r["return"].as_str().unwrap_or_default()
-                ],
-            )?;
         }
     }
     for (_, sql) in &triggers {
@@ -2430,19 +2473,35 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
             }
         }
     }
-    // Each request outcome reads back: returned (with the return it had,
-    // when another engine's receipt came first).
-    for r in bundle["request_outcomes"].as_array().into_iter().flatten() {
-        let id = r["request"].as_str().unwrap_or_default();
-        let found: Option<String> = conn
+    // Each cross-session event resolves to this store's return for it (the
+    // same event id), with the text the other engine applied, and a
+    // completed one returned its request with that instruction; a
+    // suppressed one has none (review r9).
+    for c in bundle["cross_returns"].as_array().into_iter().flatten() {
+        let event = c["event"].as_str().unwrap_or_default();
+        let found = crate::store::cross_instruction_on(&conn, event)?;
+        let request: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT phase FROM interaction_session_requests WHERE id=?1",
-                rusqlite::params![id],
-                |row| row.get(0),
+                "SELECT phase, json_extract(doc,'$.return_instruction') FROM interaction_session_requests WHERE id=?1",
+                rusqlite::params![c["request"].as_str().unwrap_or_default()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if found.as_deref() != Some("returned") {
-            discrepancies.push(json!({"request": id, "expected": "returned", "found": found}));
+        let ok = match (&found, c["instruction"].as_str()) {
+            (Some(i), Some(id)) => {
+                i.id == id
+                    && i.text.contains(c["text"].as_str().unwrap_or_default())
+                    && (c["completed"] != true
+                        || request
+                            .as_ref()
+                            .is_some_and(|(p, r)| p == "returned" && r.as_deref() == Some(id)))
+            }
+            (None, None) => c["suppressed"].is_string(),
+            _ => false,
+        };
+        if !ok {
+            discrepancies
+                .push(json!({"cross_return": c, "found": found.map(|i| i.id), "request": request}));
         }
     }
     // Each carried instruction outcome reads back from the live row.

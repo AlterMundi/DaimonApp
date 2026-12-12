@@ -197,7 +197,7 @@ duplicate deliveries and owner changes on either side keep those references.
 | Ledger (`daimon-engine-flag`, `obligation.rs`) | In the store both engines and the driver share: `obligations` (id = the requester's request id, requester, executor, executor's instruction, structured author, state) and `obligation_events` (versioned envelope: stable `event_id` per logical effect, kind `progress` / `final_unconfirmed` / `completed`, body, emitter, receipt, deliverer). `register_obligation` and `emit` are idempotent and refuse two contents under one id; `pending_events(engine)` gives the events whose requester that engine owns with no handover in progress; `deliver` records the receipt once (a second delivery returns the first), only by the requester's owner, and returns the obligation on `completed`. Nothing of it lives in either engine's copy of a conversation, so moving either conversation needs no export of it |
 | Emitters | Old engine: a session request journaled for the other engine registers its obligation (`routing::dispatch`); a helper on the old engine whose requester is owned elsewhere emits its result (`session_requests::returned`) instead of returning locally. New core (test entry): each answer to an instruction of an obligation is emitted with the disposition the helper declared (its `<daimon-result>` claim: `completed`, `deferred` → progress, none → `final_unconfirmed`); nothing is fabricated. Derived from the core's durable answers, idempotent: no in-memory set. (Core-to-core consultation returns keep their own path; they never cross engines) |
 | Receivers | Old engine (`deliver_obligation_events`): under a direct admission of the requester, `engine_flag_cross_return` admits the return under `cross:<event>` (a redelivery finds it: the receipt), returns the request on `completed` (progress and unconfirmed finals leave it open, as the old engine's own path does), dispatches it, records the receipt. New core: the return original under `event:<event>` (deduplicated), receipt = its id |
-| Continuity | A session request row is the requester's: an executor's live import never replaces it (`SHARED_ON_LIVE_IMPORT`). R2 names the request in the executor's original (`session_request <request> from <chat:thread>`), so the helper can declare it. R3 of a requester that received a result on the new core returns its own request (`request_outcomes`, read back). R3 of an executor still hands back instructions never sent (`carry_instructions`); its answers return through the ledger |
+| Continuity | A session request row is the requester's: an executor's live import never replaces it (`SHARED_ON_LIVE_IMPORT`). R2 names the request in the executor's original (`session_request <request> from <chat:thread>`), so the helper can declare it. R3 of a requester that received a result on the new core applies it with the old engine's receiver (review r9, below). R3 of an executor still hands back instructions never sent (`carry_instructions`); its answers return through the ledger |
 | Removed | R3 `carry_results` and the `instruction_result` journal items; the old engine binding a helper's answer from the requester's side (`engine_flag_instruction_answered`); the fabricated `completed` declaration; the test entry's `forward_instruction_results` sweep with its in-memory set |
 
 **Tests.** `crates/daimon-engine-flag/tests/obligations.rs` (property, 256
@@ -220,6 +220,45 @@ Rounds 4-6 keep their reproductions as named cases: `j_flip_old.py` DaimonApp
 case (web without client id, attention kind and key, message during R3),
 `j_flip.py` (Telegram redelivery, controls in order, flag failure, attention
 failure), bridge tests (phase classification, authorship, budgets).
+
+## Review r9 (SabioAstra): one event id, the same executable return before and after R2/R3
+
+SabioAstra kept the shared ledger and found four failures, all from one
+missing guarantee: **an event id must identify the same executable return
+before and after R2/R3.** The oracle now follows the event id to the text
+Alpha's harness received, on either engine, and counts the deliveries.
+
+| Finding | Change |
+|---|---|
+| 1. R3 lost a return Alpha had not read (receipt recorded, original still queued on the new core; the old store got a `core:` reference and no instruction) | R3 carries each `event:<id>` original as `cross_returns` (event, request, completion, executor, text, execution phase). The import applies it with the old engine's own receiver function (`cross_return_on`, the one the live receiver uses) in the import transaction: Alpha's real instruction under `cross:<event>`, its author, text and phase (answered → `accepted` bound to its history turn; never sent → `retained_unsent`, handed back as `carry_instructions` `cross:<event>` and run once there; exposed → `uncertain`), and a completed request linked to that local id. The import's read-back resolves `cross:<event>` to that instruction and compares id, text and the request's link |
+| 2. A receipt write failing after the effect, then a move, doubled the return | R2 carries an old-store return whose author records `cross_engine_event` under `event:<event>`, the key the new core's live receiver uses; R3 resolves `cross:<event>` likewise. A retry in either direction finds the existing return (its phase kept) and records it as the receipt |
+| 3. A late result reverted a withdrawn request after Alpha's stop | `cross_return_on` looks for an existing return first (a retry is a receipt), then applies the native path's checks in the same transaction: the request must still be `requested` (read from its column, as `session_return` does) and in the current admission epoch. Otherwise nothing is admitted and the ledger records `suppressed:<reason>` as the receipt; the event's body stays as Beta's evidence and a suppressed completion does not return the obligation. The cross-engine return is dispatched under its own admission rule (`session_input_allowed_on`: the request and the caller's parent are checked; the helper ran on the other engine) |
+| 4. Parts and coverage confused | One event per logical result and obligation: the old engine by the native result id, the new core by turn, with the parts in order (`body.parts`, each with its own delivery id) once all are there. The disposition is computed once by one function both engines call (`daimon_engine_flag::disposition`, which the old engine's `result_status_on` now uses, over the shared declaration reader `daimon_engine_flag::declaration`, the old `worker_result`): a declaration that does not cover the instruction returns nothing. The reference fixture declares once, at the end of its last part |
+
+Removed: `request_outcomes` (bridge and import), the per-delivery emission,
+the old engine's own copy of the declaration reader and its `Coverage` type,
+the test entry's own declaration parser, the leftover diagnostic printing in
+`j_flip_old.py`. The flag crate's hand-written name tables and row decoders
+gave way to serde names and `json_object` reads (budget room for the shared
+reader).
+
+**Tests.** `j_flip_old.py` cross-session table, debug and release old engine
+(each row counts what Alpha's harness received, old and new engine):
+
+| Row | Covers |
+|---|---|
+| Alpha held on the new core gets the result unread, then moves back | r9 1: one instruction on the old engine under the event id, request linked to it, read once there, never on the new core |
+| The old engine applies the result and loses the receipt; Alpha moves | r9 2: the new core's retry finds R2's original under `event:<id>`; received once |
+| The new core applies the result and loses the receipt; Alpha moves back | r9 2 reverse: the old engine's retry finds R3's instruction; received once |
+| Alpha stops, Beta answers late | r9 3: `suppressed:request withdrawn`, request stays withdrawn, no instruction, nothing received |
+| Beta's result arrives while Alpha is in its own turn | read once (steered) |
+| Beta answers in two parts | r9 4: one event, one return with both parts in order |
+| Completion declared without covering the instruction, Beta on either engine | r9 4: no event, request open |
+
+plus the r7/r8 rows above, now with the same count. The ledger property test
+keeps each engine's returns under its own key and carries them by the R2/R3
+rule (it fails if R2 keeps the old key); `a_cross_session_return_keeps_its_event_id_both_ways`
+(bridge tests) runs the cut against the real new-core store.
 
 ## §2.1 parity matrix on this branch
 

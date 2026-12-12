@@ -28,6 +28,7 @@ usage: j_flip_old.py <daimon-test-entry> <daimon-reference-adapter> <telecodex> 
 """
 import gzip
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -573,12 +574,8 @@ def queued_instruction_runs_once_back_on_the_old_engine():
             return [e for e in flag('journal', key) if e['payload'].get('instruction')]
         wait('the instruction journaled for the new engine', lambda: journaled(), 30)
         instruction = journaled()[0]['payload']['instruction']
-        try:
-            obs = new.wait('queued on the new core', lambda o: any(
-                x.get('dedup') == f'instruction:{instruction}' and x['outcome'] == 'queued' for x in o['originals']), timeout=30)
-        except AssertionError:
-            print('DBG originals', [(x.get('dedup'), x['outcome']) for x in new.observe()['originals']], flush=True)
-            raise
+        obs = new.wait('queued on the new core', lambda o: any(
+            x.get('dedup') == f'instruction:{instruction}' and x['outcome'] == 'queued' for x in o['originals']), timeout=30)
         queued = next(x for x in obs['originals'] if x.get('dedup') == f'instruction:{instruction}')
         # R3 while it waits.
         h = flag('begin', key, 'old', 600000)
@@ -638,8 +635,13 @@ class Sessions2:
         from session_requests_io import Sessions  # the old engine with two topic sessions
         self.tmp = tempfile.TemporaryDirectory(prefix='core-flip-x-')
         self.root = pathlib.Path(self.tmp.name)
+        # Both engines' test hook: while this file exists, a receiver's
+        # receipt write fails after its effect (review r9).
+        self.receipt_fails = self.root / 'receipt-fails'
+        os.environ['DAIMON_TEST_RECEIPT_FAILS'] = str(self.receipt_fails)
         self.store = str(self.root / 'flag.sqlite')
         self.j = Sessions(OLD, control=True)
+        self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails)}
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
         self.new = None
@@ -685,9 +687,11 @@ class Sessions2:
         self.flag('release', h['id'])
         self.new.wait(f'{key} active', lambda _: self.new.request('GET', f'/v1/handover/rest/{key}')['rest'].get('worker'))
 
-    def r3(self, key):
+    def r3(self, key, after_begin=None):
         """New -> old for one conversation; the import must read back clean."""
         h = self.flag('begin', key, 'old', 600000)
+        if after_begin:
+            after_begin()
         self.new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
         evidence = quiesce_new_engine(self.new, key, h['id'])
         self.flag('at-rest', h['id'])
@@ -734,6 +738,26 @@ class Sessions2:
         rows = db.execute("SELECT id, doc FROM interaction_instructions WHERE session_id=(SELECT id FROM sessions WHERE thread_id=7)").fetchall()
         return [i for i, d in rows if f'Local request: {request}.' in (json.loads(d).get('text') or '')]
 
+    def cross_instruction(self, event):
+        """Alpha's return instruction for an event on the old engine (its id
+        and phase), found by the event id it was admitted under."""
+        import sqlite3
+        db = sqlite3.connect(str(self.j.root / 'state.sqlite'))
+        return db.execute("SELECT i.id, i.phase FROM interaction_instructions i JOIN interaction_sources s"
+                          " ON s.id=i.input_id WHERE s.event_id=?", (f'cross:{event}',)).fetchall()
+
+    def old_received(self, marker):
+        """How many times Alpha's old-engine harness received the text."""
+        with self.j.lock:
+            sent = [r['params'] for r in self.j.rpc if r.get('method') in ('turn/start', 'turn/steer')
+                    and r['params'].get('threadId') == 'native-topic-7']
+        return sum(marker in json.dumps(p) for p in sent)
+
+    def new_received(self, event):
+        """How many times Alpha's new-core harness received the event's return."""
+        return sum(self.new.received(o['id']) for o in self.new.observe()['originals']
+                   if o.get('dedup') == f'event:{event}')
+
     def new_returns(self, request):
         return [o for o in self.new.observe()['originals'] if (o.get('dedup') or '').startswith(f'event:{request}:')]
 
@@ -751,28 +775,50 @@ class Sessions2:
         self.tmp.cleanup()
 
 
-# The cross-session table (review r8, part B): each row picks which
-# conversation moves, when the request arrives, the helper's disposition and
-# where Alpha is when the result arrives; the oracle compares both ends.
+# The cross-session table (review r8 part B, review r9): each row picks
+# which conversation moves and when, the helper's disposition, a lost receipt
+# or a stop, and where Alpha is when the result arrives. The oracle follows
+# the event id to the text Alpha's harness received, on either engine, and
+# counts it: one return per result, never lost, never doubled.
 CROSS_ROWS = [
-    # name, beta moves, request (before Beta's export | after Beta's flip), Beta declares, Alpha moves (after | during)
-    ('Beta on the new core, request after its flip, declared completion (r7)', True, 'after', 'complete', None),
-    ('Beta on the new core, request before its export, declared completion; Beta back keeps Alpha\'s receipt (r8 A1)', True, 'before', 'complete', None),
-    ('Beta on the new core answers without a declaration: evidence returned, the request stays open (r8 A3)', True, 'after', None, None),
-    ('Alpha moves to the new core while Beta works on the old one; Beta answers after the flip (r8 A2)', False, 'after', 'complete', 'after'),
-    ('Alpha moves while Beta works; Beta answers during Alpha\'s handover (r8 A2)', False, 'after', 'complete', 'during'),
+    dict(name='Beta on the new core, request after its flip, declared completion (r7)', beta='new', declare='complete'),
+    dict(name='Beta on the new core, request before its export, declared completion; Beta back keeps Alpha\'s receipt (r8 A1)',
+         beta='new', when='before', declare='complete'),
+    dict(name='Beta on the new core answers without a declaration: evidence returned, the request stays open (r8 A3)', beta='new'),
+    dict(name='Alpha moves to the new core while Beta works on the old one; Beta answers after the flip (r8 A2)', beta='old', alpha='after'),
+    dict(name='Alpha moves while Beta works; Beta answers during Alpha\'s handover (r8 A2)', beta='old', alpha='during'),
+    dict(name='Alpha held on the new core gets the result, unread, then moves back: it runs once on the old engine (r9 1)',
+         beta='old', alpha='held'),
+    dict(name='The old engine applies the result and loses the receipt; Alpha moves; the retry finds the same return (r9 2)',
+         beta='new', declare='complete', fault='old'),
+    dict(name='The new core applies the result and loses the receipt; Alpha moves back; the retry finds the same return (r9 2)',
+         beta='old', alpha='after', fault='new'),
+    dict(name='Alpha stops: its request is withdrawn; Beta\'s late result is kept as evidence, no return (r9 3)',
+         beta='new', declare='complete', stop=True),
+    dict(name='Beta\'s result arrives while Alpha is still in its own turn: it runs once after that turn (r9)',
+         beta='new', declare='complete', busy=True),
+    dict(name='Beta answers in two parts: one event, one return with both parts in order (r9 4)', beta='new', declare='complete', parts=2),
+    dict(name='Beta on the new core declares completion without covering the instruction: no return, open (r9 4)',
+         beta='new', declare='uncovered'),
+    dict(name='Beta on the old engine declares completion without covering the instruction: no return, open (r9 4)',
+         beta='old', alpha='after', covered=[]),
 ]
 
 
 def cross_request(row):
-    name, beta_moves, when, declare, alpha_moves = row
+    g = row.get
     x = Sessions2()
     try:
-        directive = f' [fixture:declare={declare}]' if declare else ''
-        text = 'Session Alpha asks Beta for the selected dependency answer.' + directive
+        marker = f'answer-{time.time_ns()}'
+        directives = [f'reply=Dependency {marker}'] + [f'{k}={g(k)}' for k in ('declare', 'parts') if g(k)]
+        if g('stop'):
+            directives.append('slow=4000')
+        text = f'Session Alpha asks Beta for the selected dependency answer. [fixture:{",".join(directives)}]'
+        if g('fault'):
+            x.receipt_fails.touch()
         request = None
-        if beta_moves:
-            if when == 'before':
+        if g('beta') == 'new':
+            if g('when') == 'before':
                 # Alpha asks while Beta's R2 has begun: journaled, and in
                 # Beta's export as the shared request row.
                 def ask():
@@ -782,6 +828,12 @@ def cross_request(row):
             else:
                 x.r2(x.beta)
                 request = x.request(text)
+            if g('stop'):
+                x.j.admit('/stop', topic=7)
+                wait('Alpha\'s request withdrawn', lambda: x.request_row(request)[0] == 'withdrawn', 15)
+            elif not g('busy'):
+                # Alpha finishes its own turn; a return starts its next one.
+                x.j.answer(7, 'Alpha waits for Beta.')
             new_obs = x.new.wait('Beta answers on the new core', lambda o: any(
                 (oo.get('dedup') or '').startswith('instruction:') and oo['outcome'] == 'settled' for oo in o['originals']), timeout=30)
             beta_answer = next(oo for oo in new_obs['originals'] if (oo.get('dedup') or '').startswith('instruction:'))
@@ -791,59 +843,107 @@ def cross_request(row):
             x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
             # Alpha finishes its own turn, then moves; Beta still works.
             x.j.answer(7, 'Alpha waits for Beta.')
-            beta_says = lambda: x.j.answer(8, 'Selected dependency completed on the old engine.')
-            if alpha_moves == 'during':
+            covered = {} if g('covered') is None else {'covered': g('covered')}
+            beta_says = lambda: x.j.answer(8, f'Selected dependency completed on the old engine. {marker}', **covered)
+            if g('alpha') == 'during':
                 x.r2(x.alpha, at_flip=beta_says)
             else:
                 x.r2(x.alpha)
+                if g('alpha') == 'held':
+                    # Alpha's work is held on the new core: the result arrives,
+                    # its receipt is recorded, the harness has not read it.
+                    x.new.request('POST', '/v1/handover/test-hold', {'conversation': x.alpha})
                 beta_says()
-        # The oracle: one event per disposition, one receipt, at the
-        # requester's owner of the moment, matching the requester's effect.
-        try:
-            wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
-        except AssertionError:
-            print('DBG events', x.events(request), flush=True)
-            print('DBG owner', x.flag('owner', x.alpha), x.flag('handover', x.alpha), flush=True)
-            print('DBG request', x.request_row(request), 'old returns', x.old_returns(request), 'new', [o['id'] for o in x.new_returns(request)], flush=True)
-            import sqlite3
-            db = sqlite3.connect(str(x.j.root / 'state.sqlite'))
-            print('DBG return text', [json.loads(d)['text'][:160] for (d,) in db.execute('select doc from interaction_instructions where id in (%s)' % ','.join('?' * len(x.old_returns(request))), x.old_returns(request))], flush=True)
-            x.j.process.kill()
-            out, err = x.j.process.communicate(timeout=10)
-            print('DBG log', [l[-2000:] for l in (out + err).splitlines() if 'ERROR' in l or 'WARN' in l][-6:], flush=True)
-            raise
+        if g('declare') == 'uncovered' or g('covered') == []:
+            # The native rule: a declaration that does not cover the helper's
+            # instruction returns nothing, on either engine.
+            time.sleep(4)
+            assert x.events(request) == [], x.events(request)
+            assert x.request_row(request)[:2] == ('requested', None), x.request_row(request)
+            assert not x.old_returns(request) and not x.new_returns(request)
+            assert x.old_received(marker) == 0
+            return
+        if g('fault') == 'old':
+            # Applied and dispatched on the old engine, receipt lost; Alpha
+            # reads it, then moves, and the new core retries the event.
+            wait('the old engine applied it', lambda: x.old_received(marker) == 1, 30)
+            x.j.answer(7, 'Alpha read the return.')
+            assert not any(e['receipt'] for e in x.events(request))
+            x.r2(x.alpha, before_export=x.receipt_fails.unlink)
+        if g('fault') == 'new':
+            wait('the new core applied it', lambda: any(x.new_received(e['event_id']) == 1 for e in x.events(request)), 30)
+            x.new.wait('Alpha answered it', lambda o: all(oo['outcome'] == 'settled' for oo in o['originals']
+                                                           if oo['conversation'] == x.alpha), timeout=30)
+            assert not any(e['receipt'] for e in x.events(request))
+            x.r3(x.alpha, after_begin=x.receipt_fails.unlink)
+        wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        if g('busy'):
+            # It arrived during Alpha's own turn; it runs after that turn.
+            time.sleep(1)
+            x.j.answer(7, 'Alpha waits for Beta.')
         events = x.events(request)
-        kinds = [e['kind'] for e in events]
-        assert kinds == (['completed'] if declare else ['final_unconfirmed']), events
+        expected = 'completed' if g('declare') == 'complete' or g('beta') == 'old' else 'final_unconfirmed'
+        assert [e['kind'] for e in events] == [expected], events
         event = events[0]
-        if alpha_moves:
-            returns = x.new_returns(request)
-            assert [o['id'] for o in returns] == [event['receipt']], (returns, event)
-            assert event['delivered_by'] == 'new'
-            assert 'Selected dependency completed on the old engine.' in returns[0]['text'], returns[0]['text']
-            # Alpha back: its own request is returned with that return.
+        event_id, receipt = event['event_id'], event['receipt']
+        if g('stop'):
+            # The withdrawal won: suppressed, Beta's result kept in the ledger.
+            assert receipt.startswith('suppressed:'), event
+            assert marker in json.dumps(event['body']), event
+            assert x.request_row(request)[0] == 'withdrawn', x.request_row(request)
+            assert x.old_returns(request) == [] and x.cross_instruction(event_id) == []
+            time.sleep(2)
+            assert x.old_received(marker) == 0
+            return
+        new_ids = [o['id'] for o in x.new_returns(request)]
+        if g('alpha') in ('after', 'during') and g('fault') is None:
+            # Received on the new core, read there; Alpha back finds it.
+            assert new_ids == [receipt] and event['delivered_by'] == 'new', (new_ids, event)
+            wait('Alpha\'s harness read it on the new core', lambda: x.new_received(event_id) == 1, 30)
+            x.new.wait('Alpha answered it', lambda o: all(oo['outcome'] == 'settled' for oo in o['originals']
+                                                           if oo['conversation'] == x.alpha), timeout=30)
             x.r3(x.alpha)
-            phase, ret, _ = x.request_row(request)
-            assert (phase, ret) == ('returned', f'core:{event["receipt"]}'), (phase, ret)
+        elif g('alpha') == 'held':
+            assert new_ids == [receipt] and x.new_received(event_id) == 0, (new_ids, event)
+            x.r3(x.alpha)
+            wait('Alpha\'s harness reads it once, on the old engine', lambda: x.old_received(marker) == 1, 30)
+        elif g('fault') == 'old':
+            # The retry found the return R2 carried under the same event id.
+            assert new_ids == [receipt] and receipt.startswith('o-instr-'), (new_ids, event)
+            assert event['delivered_by'] == 'new'
         else:
-            phase, ret, _ = x.request_row(request)
-            returns = x.old_returns(request)
-            assert returns == [event['receipt']], (returns, event)
-            assert event['delivered_by'] == 'old'
-            if declare:
-                assert (phase, ret) == ('returned', event['receipt']), (phase, ret)
+            # Alpha on the old engine throughout (or back, fault='new').
+            wait('Alpha\'s harness reads it once', lambda: x.old_received(marker) + x.new_received(event_id) == 1, 30)
+        local = x.cross_instruction(event_id)
+        if g('fault') != 'old' and (g('alpha') or g('beta') == 'new'):
+            # The same executable return on the old engine: one instruction
+            # under the event id, the request returned with it when completed.
+            assert len(local) == 1, local
+            assert x.old_returns(request) == [local[0][0]], (x.old_returns(request), local)
+            if g('alpha') is None or g('fault') == 'new':
+                assert receipt == local[0][0], (receipt, local)
+            if expected == 'completed':
+                assert x.request_row(request)[:2] == ('returned', local[0][0]), x.request_row(request)
             else:
-                assert (phase, ret) == ('requested', None), (phase, ret)
-            if beta_moves:
-                # Beta back: the import never reverts Alpha's disposition.
-                x.r3(x.beta)
-                assert x.request_row(request)[:2] == (phase, ret), x.request_row(request)
+                assert x.request_row(request)[:2] == ('requested', None), x.request_row(request)
+        if g('parts'):
+            text_back = x.j.row('SELECT doc FROM interaction_instructions WHERE id=?', (local[0][0],))[0][0]
+            assert '(1/2)' in text_back and '(2/2)' in text_back and text_back.index('(1/2)') < text_back.index('(2/2)'), text_back
+            assert len(event['body']['parts']) == 2, event
+        # The decisive count: Alpha's harness received the result once, on
+        # whichever engine.
+        time.sleep(2)
+        assert x.old_received(marker) + x.new_received(event_id) == 1, (x.old_received(marker), x.new_received(event_id))
+        if g('beta') == 'new' and g('fault') is None and g('alpha') is None:
+            phase, ret, _ = x.request_row(request)
+            # Beta back: the import never reverts Alpha's disposition.
+            x.r3(x.beta)
+            assert x.request_row(request)[:2] == (phase, ret), x.request_row(request)
+            if g('when') is None and g('declare') == 'complete' and not g('parts'):
                 # Beta's answer is its history back here, literally, and a later
                 # R2 names Alpha's session as the author of the request (r6, r7).
-                import sqlite3
-                db = sqlite3.connect(str(x.j.root / 'state.sqlite'))
-                history = db.execute('SELECT prompt, assistant_text FROM turns WHERE session_id=(SELECT id FROM sessions WHERE thread_id=8)'
-                                     ' AND assistant_text IS NOT NULL AND prompt=?', (text,)).fetchall()
+                history = x.j.row('SELECT prompt, assistant_text FROM turns WHERE session_id=(SELECT id FROM sessions WHERE thread_id=8)'
+                                  ' AND assistant_text IS NOT NULL AND prompt=?', (text,))
                 assert len(history) == 1 and history[0][1], history
                 again = x.root / 'again.json.gz'
                 export_old(x.j.root / 'state.sqlite', x.beta, again)
@@ -852,13 +952,12 @@ def cross_request(row):
         before = (x.request_row(request), x.old_returns(request), len(x.events(request)))
         x.restart_old()
         assert (x.request_row(request), x.old_returns(request), len(x.events(request))) == before, 'changed after a restart'
+        assert x.old_received(marker) + x.new_received(event_id) <= 1
     finally:
         x.close()
 
 
-
-
-run([*[(f'M4 cross-session: {row[0]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
+run([*[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

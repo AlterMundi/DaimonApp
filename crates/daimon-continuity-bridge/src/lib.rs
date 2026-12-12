@@ -674,24 +674,18 @@ fn answer_turn(
     // The words as written; who wrote them is kept apart, by the
     // instruction bound to this turn and its authorship (review r7).
     let prompt = o["text"].clone();
-    let mut turn = Map::new();
-    for (k, v) in [
-        ("id", json!(format!("core:{id}"))),
-        ("session_id", session.clone()),
-        ("from_user_id", json!(human)),
-        ("prompt", prompt),
-        ("review_json", json!("null")),
-        ("status", json!("completed")),
-        ("assistant_text", json!(answer)),
-        ("started_at", json!(now)),
-        ("completed_at", json!(now)),
-        ("native_thread_id", json!(current_native)),
-        ("execution_harness", json!(harness)),
-        ("private_handoff", json!(0)),
-    ] {
-        turn.insert(k.into(), v);
-    }
+    let turn = obj(
+        &json!({"id": format!("core:{id}"), "session_id": session, "from_user_id": human,
+        "prompt": prompt, "review_json": "null", "status": "completed", "assistant_text": answer,
+        "started_at": now, "completed_at": now, "native_thread_id": current_native,
+        "execution_harness": harness, "private_handoff": 0}),
+    );
     set_row(bundle, "turns", &turn, &["id"]);
+}
+
+/// A JSON object's fields (a row).
+fn obj(v: &Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap_or_default()
 }
 
 fn set_row(bundle: &mut Value, table: &str, values: &Map<String, Value>, key: &[&str]) {
@@ -831,13 +825,11 @@ pub fn core_to_old(
             .and_then(|u| u.get("status"))
             .and_then(Value::as_str)
             .map(outcome);
-        let mut row = Map::new();
-        row.insert("update_id".into(), json!(update));
-        row.insert("payload_json".into(), json!(payload.to_string()));
-        row.insert("status".into(), json!(status));
-        row.insert("instance_id".into(), json!("core-m4-bridge"));
-        row.insert("updated_at".into(), json!(now));
-        row.insert("topic_creation_control".into(), json!(0));
+        let mut row = obj(
+            &json!({"update_id": update, "payload_json": payload.to_string(),
+            "status": status, "instance_id": "core-m4-bridge", "updated_at": now,
+            "topic_creation_control": 0}),
+        );
         if let Some(u) = existing.get(&update) {
             for (k, v) in u {
                 if k != "status" && k != "updated_at" {
@@ -857,26 +849,16 @@ pub fn core_to_old(
     let mut carries = Carries::default();
     carry_back(core, base, &mut bundle, now, stopped, &mut carries)?;
     if let Some(g) = docs("goal").values().next() {
-        let mut row = Map::new();
-        for (k, v) in [
-            ("chat_id", json!(chat)),
-            ("thread_id", json!(thread)),
-            ("human_id", json!(human)),
-            ("id", json!(format!("core-goal-{}", g["revision"]))),
-            ("objective", g["objective"].clone()),
-            ("status", g["status"].clone()),
-            ("parent_instruction", json!("")),
-            ("rounds", json!(g["revision"].as_u64().unwrap_or(1).saturating_sub(1))),
-            ("pending_dispatch", json!(0)),
-            ("updated_at", json!(now)),
-            // Spend and budget kept (C5).
-            ("detail", json!(json!({
-                "tokensUsed": g["accounting"]["tokens"], "timeUsedSeconds": g["accounting"]["seconds"],
-                "tokenBudget": g["budget"]["tokens"],
-            }).to_string())),
-        ] {
-            row.insert(k.into(), v);
-        }
+        let rounds = g["revision"].as_u64().unwrap_or(1).saturating_sub(1);
+        // Spend and budget kept (C5).
+        let detail = json!({"tokensUsed": g["accounting"]["tokens"],
+            "timeUsedSeconds": g["accounting"]["seconds"], "tokenBudget": g["budget"]["tokens"]});
+        let mut row = obj(
+            &json!({"chat_id": chat, "thread_id": thread, "human_id": human,
+            "id": format!("core-goal-{}", g["revision"]), "objective": g["objective"],
+            "status": g["status"], "parent_instruction": "", "rounds": rounds,
+            "pending_dispatch": 0, "updated_at": now, "detail": detail.to_string()}),
+        );
         if let Some(old) = table_rows(base, "gateway_goals").into_iter().next() {
             for k in ["id", "parent_instruction", "last_instruction"] {
                 if let Some(v) = old.get(k) {
@@ -1117,6 +1099,16 @@ fn carry_more(
             None => instruction_author(m1, &text(i.get("input_id")))
                 .unwrap_or_else(|| "session_request".into()),
         };
+        // A return of a cross-session event (review r9) keeps the key the
+        // live receiver uses, so a retry of the event finds it here.
+        let event = table_rows(m1, "interaction_session_authors")
+            .into_iter()
+            .find(|a| text(a.get("input_id")) == text(i.get("input_id")))
+            .and_then(|a| {
+                parsed(a.get("doc"))["cross_engine_event"]
+                    .as_str()
+                    .map(str::to_string)
+            });
         let o = original(
             conv,
             format!("o-instr-{id}"),
@@ -1131,7 +1123,7 @@ fn carry_more(
                 message: None,
             },
             outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
-            format!("instruction:{id}"),
+            event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
@@ -1355,6 +1347,42 @@ fn back_of(phase: &str, stopped: bool) -> Result<Back, BridgeError> {
 /// Everything else the new core holds for the conversation, back into the
 /// old engine's rows: web originals, retained returns, deliveries per part
 /// (uncertain stays uncertain) and consultations.
+/// An original the new engine took for an old-store instruction or a
+/// cross-session return, as the old store's phase (`None`: still queued or
+/// proven unsent) and, for an answer there is, its history turn.
+fn back_of_instruction(
+    core: &ConversationBundle,
+    bundle: &mut Value,
+    o: &Value,
+    session: &Value,
+    human: i64,
+    now: &str,
+) -> Result<(Option<&'static str>, Value), BridgeError> {
+    let phase = o["phase"]["phase"].as_str().unwrap_or_default();
+    let back = match phase {
+        "resolved" if o["phase"]["action"] == "dismissed" => "cancelled",
+        "answered" | "resolved" => "accepted",
+        // Exposed to the harness, or answered with nothing for its
+        // audience: never retried automatically.
+        "uncertain" | "submitting" | "accepted" | "unanswered" | "reconciliation" => "uncertain",
+        "interrupted" => "cancelled",
+        "queued" | "retained_unsent" => return Ok((None, Value::Null)),
+        other => {
+            return Err(BridgeError::Unrepresented(format!(
+                "instruction phase {other}"
+            )));
+        }
+    };
+    let original = o["id"].as_str().unwrap_or_default();
+    // History only for an answer there is; the import binds the instruction
+    // to that turn.
+    if back == "accepted" && !answer_of(core, original).is_empty() {
+        answer_turn(core, bundle, o, session, human, now);
+        return Ok((Some(back), json!(format!("core:{original}"))));
+    }
+    Ok((Some(back), Value::Null))
+}
+
 fn carry_back(
     core: &ConversationBundle,
     base: &Value,
@@ -1372,7 +1400,7 @@ fn carry_back(
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
     let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
-    let (mut outcomes, mut requests): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
+    let (mut outcomes, mut cross): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
     let inputs: BTreeMap<String, Map<String, Value>> = table_rows(base, "conversation_inputs")
         .into_iter()
         .map(|r| (text(r.get("id")), r))
@@ -1394,27 +1422,13 @@ fn carry_back(
                 Back::Held => "stop_held",
                 Back::Carry => "retained",
             };
+            let doc = json!({"binding": "core-m4", "id": id, "text": o["text"]}).to_string();
             let mut row = inputs.get(id).cloned().unwrap_or_else(|| {
-                let mut r = Map::new();
-                for (k, v) in [
-                    ("id", json!(id)),
-                    ("human_id", json!(human)),
-                    ("session_id", session.clone()),
-                    ("native_thread", json!("")),
-                    ("local_turn", Value::Null),
-                    ("retired", json!(0)),
-                    (
-                        "doc",
-                        json!(
-                            json!({"binding": "core-m4", "id": id, "text": o["text"]}).to_string()
-                        ),
-                    ),
-                    ("instance_id", json!("core-m4-bridge")),
-                    ("created_at", json!(now)),
-                ] {
-                    r.insert(k.into(), v);
-                }
-                r
+                obj(
+                    &json!({"id": id, "human_id": human, "session_id": session, "native_thread": "",
+                    "local_turn": null, "retired": 0, "doc": doc, "instance_id": "core-m4-bridge",
+                    "created_at": now}),
+                )
             });
             let previous = row.get("phase").and_then(Value::as_str).map(outcome);
             row.insert("phase".into(), json!(status));
@@ -1435,77 +1449,41 @@ fn carry_back(
             // carried by id, and the import reconciles it with the live row
             // (one created after the R2 export included), in the transaction
             // that writes the history. Still queued or proven unsent: the old
-            // store keeps it as it is and retries it.
-            let back = match phase {
-                "resolved" if o["phase"]["action"] == "dismissed" => Some("cancelled"),
-                "answered" | "resolved" => Some("accepted"),
-                // Exposed to the harness, or answered with nothing for its
-                // audience, or interrupted: never retried automatically.
-                "uncertain" | "submitting" | "accepted" | "unanswered" | "reconciliation" => {
-                    Some("uncertain")
-                }
-                "interrupted" => Some("cancelled"),
-                "queued" | "retained_unsent" => None,
-                other => {
-                    return Err(BridgeError::Unrepresented(format!(
-                        "instruction phase {other}"
-                    )));
-                }
-            };
-            let original = o["id"].as_str().unwrap_or_default();
+            // store keeps it as it is and retries it (review r7).
+            let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
             if let Some(back) = back {
-                let answer = answer_of(core, original);
-                // History only for an answer there is; the import binds the
-                // instruction to that turn. Its return to the requesting
-                // session is an event of the obligation ledger (review r8).
-                if back == "accepted" && !answer.is_empty() {
-                    answer_turn(core, bundle, o, &session, human, now);
-                    outcomes
-                        .push(json!({"id": id, "phase": back, "turn": format!("core:{original}")}));
-                } else {
-                    outcomes.push(json!({"id": id, "phase": back}));
-                }
+                outcomes.push(json!({"id": id, "phase": back, "turn": turn}));
             } else if !stopped {
-                // Proven never sent to the new engine's harness: the old
-                // engine runs it, under its own id and place (review r7).
                 carry_instructions.push(json!(id));
             }
         } else if let Some(event) = dedup.strip_prefix("event:") {
-            // A cross-session result this conversation received on the new
-            // core (review r8): its own request is returned with it, and its
-            // answer is history. The ledger holds the event and its receipt.
-            let mut parts = event.split(':');
-            if let (Some(request), Some("completed")) = (parts.next(), parts.next()) {
-                requests.push(
-                    json!({"request": request, "return": format!("core:{}", text(o.get("id")))}),
-                );
-            }
-            if phase == "answered" {
-                answer_turn(core, bundle, o, &session, human, now);
+            // A cross-session event this conversation received on the new
+            // core (review r9): R3's import applies it with the old engine's
+            // own receiver function, under the same event id (an existing
+            // return is found, not doubled), with its execution phase here;
+            // a return never sent to the harness runs once back there.
+            let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
+            let back = back.unwrap_or(if stopped {
+                "cancelled"
+            } else {
+                "retained_unsent"
+            });
+            cross.push(json!({"event": event, "request": event.split(':').next(),
+                "completed": event.split(':').nth(1) == Some("completed"), "executor": o["author"]["name"],
+                "text": o["text"], "phase": back, "turn": turn}));
+            if back == "retained_unsent" {
+                carry_instructions.push(json!(format!("cross:{event}")));
             }
         } else if dedup.starts_with("tg:") || dedup.starts_with("general:") {
             // Telegram originals are carried above. General deliveries stay
             // retained in the old store, which retries them.
         } else if o["author"]["kind"] == "module" || o["author"]["kind"] == "conversation" {
-            let mut row = Map::new();
-            for (k, v) in [
-                ("dedup", json!(dedup)),
-                ("chat_id", json!(chat)),
-                ("thread_id", json!(thread)),
-                ("human_id", json!(human)),
-                ("text", o["text"].clone()),
-                (
-                    "phase",
-                    json!(if phase == "queued" || phase == "retained_unsent" {
-                        "retained"
-                    } else {
-                        "submitted"
-                    }),
-                ),
-                ("updated_at", json!(now)),
-            ] {
-                row.insert(k.into(), v);
-            }
+            let retained = phase == "queued" || phase == "retained_unsent";
+            let state = ["submitted", "retained"][usize::from(retained)];
+            let row = obj(
+                &json!({"dedup": dedup, "chat_id": chat, "thread_id": thread,
+                "human_id": human, "text": o["text"], "phase": state, "updated_at": now}),
+            );
             if bundle["tables"]["engine_flag_returns"].is_null() {
                 bundle["tables"]["engine_flag_returns"] = json!({
                     "columns": ["dedup", "chat_id", "thread_id", "human_id", "text", "phase", "updated_at"],
@@ -1528,12 +1506,9 @@ fn carry_back(
             if !published {
                 continue;
             }
-            let mut row = Map::new();
-            row.insert("publication".into(), json!(p.parse::<i64>().unwrap_or(0)));
-            row.insert("part".into(), json!(n.parse::<i64>().unwrap_or(0)));
-            row.insert("phase".into(), json!("sent"));
-            row.insert("message_id".into(), json!(message));
-            row.insert("body".into(), d["text"].clone());
+            let (p, n) = (p.parse::<i64>().unwrap_or(0), n.parse::<i64>().unwrap_or(0));
+            let row = obj(&json!({"publication": p, "part": n, "phase": "sent",
+                "message_id": message, "body": d["text"]}));
             set_row(
                 bundle,
                 "topic_publication_parts",
@@ -1547,11 +1522,10 @@ fn carry_back(
             if !published {
                 continue;
             }
-            let mut row = Map::new();
-            row.insert("delivery_id".into(), json!(did));
-            row.insert("part".into(), json!(n.parse::<i64>().unwrap_or(0)));
-            row.insert("text".into(), d["text"].clone());
-            row.insert("message_id".into(), json!(message));
+            let n = n.parse::<i64>().unwrap_or(0);
+            let row = obj(
+                &json!({"delivery_id": did, "part": n, "text": d["text"], "message_id": message}),
+            );
             set_row(
                 bundle,
                 "interaction_delivery_parts",
@@ -1585,8 +1559,8 @@ fn carry_back(
     if !outcomes.is_empty() {
         bundle["instruction_outcomes"] = json!(outcomes);
     }
-    if !requests.is_empty() {
-        bundle["request_outcomes"] = json!(requests);
+    if !cross.is_empty() {
+        bundle["cross_returns"] = json!(cross);
     }
     Ok(())
 }

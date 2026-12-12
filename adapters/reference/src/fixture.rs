@@ -32,7 +32,7 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
-//! | `declare=complete` / `declare=defer` | end the answer with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`) |
+//! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -926,31 +926,37 @@ impl Fixture {
         if let Some(out) = &c.hook_output {
             let _ = write!(text, " [{out}]");
         }
-        // The harness's own disposition of the session request it answers.
+        // The harness's own disposition of the session request it answers,
+        // once, at the end of its last part.
+        let mut declaration = String::new();
         if let Some(how) = &c.directives.declare {
             let request = c.inputs.iter().find_map(|i| {
                 let rest = i.author.strip_prefix("module:session_request ")?;
                 Some(rest.split_once(" from ")?.0.to_string())
             });
             if let Some(id) = request {
-                let field = if how == "defer" {
-                    "deferred"
-                } else {
-                    "completed"
+                let (field, covered) = match how.as_str() {
+                    "defer" => ("deferred", id.as_str()),
+                    "uncovered" => ("completed", ""),
+                    _ => ("completed", id.as_str()),
                 };
-                let _ = write!(
-                    text,
-                    "\n<daimon-result>{{\"requests\":[\"{id}\"],\"covered\":[\"{id}\"],\"{field}\":[\"{id}\"]}}</daimon-result>"
+                let covered = if covered.is_empty() {
+                    String::new()
+                } else {
+                    format!("\"{covered}\"")
+                };
+                declaration = format!(
+                    "\n<daimon-result>{{\"requests\":[\"{id}\"],\"covered\":[{covered}],\"{field}\":[\"{id}\"]}}</daimon-result>"
                 );
             }
         }
         let n = c.directives.parts.max(1);
         let mut parts: Vec<ResultPart> = (1..=n)
             .map(|i| ResultPart {
-                text: if n == 1 {
-                    text.clone()
-                } else {
-                    format!("({i}/{n}) {text}")
+                text: match (n, i == n) {
+                    (1, _) => format!("{text}{declaration}"),
+                    (_, true) => format!("({i}/{n}) {text}{declaration}"),
+                    _ => format!("({i}/{n}) {text}"),
                 },
                 audience: None,
             })

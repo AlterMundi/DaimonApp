@@ -139,22 +139,29 @@ fn result_status_on(
         return Ok(Some("goal_control_confirmed"));
     }
     let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
-    if correction || (delivery.declared && (!current || !delivery.covered.contains(&helper.id))) {
+    if correction || (delivery.declared && !current) {
         return Ok(None);
     }
-    if delivery.completed {
-        return Ok(current.then_some("completed"));
-    }
-    if delivery.declared {
-        let deferred = conn.query_row(
+    let deferred = delivery.declared
+        && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM interaction_results r
              JOIN json_each(r.claim,'$.deferred') f ON f.value=?2 WHERE r.id=?1)",
             params![result, helper.id],
             |row| row.get::<_, bool>(0),
         )?;
-        if deferred {
-            return Ok(Some("progress"));
-        }
+    // The rule both engines share (review r9): the new core's emitter
+    // classifies its results with the same function.
+    use daimon_engine_flag::EventKind;
+    match daimon_engine_flag::disposition([
+        delivery.declared,
+        delivery.covered.contains(&helper.id),
+        delivery.completed,
+        deferred,
+    ]) {
+        None => return Ok(None),
+        Some(EventKind::Completed) => return Ok(current.then_some("completed")),
+        Some(EventKind::Progress) => return Ok(Some("progress")),
+        Some(EventKind::FinalUnconfirmed) => {}
     }
     // A native final item can inform its caller without claiming task completion.
     // Without a coverage claim it must match the helper's exact accepted turn.
@@ -568,6 +575,27 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         } else {
             Ok(coordination_root_on(conn, human, &parent)?.is_some())
         };
+    }
+    if author["kind"] == "session_result" && author["cross_engine_event"].is_string() {
+        // The return of a cross-session event (review r9): its helper ran on
+        // the other engine, so only the request and the caller's parent are
+        // this store's to check. A progress or an unconfirmed final runs
+        // while the request is requested; a completion as its return.
+        let raw: String = conn.query_row(
+            "SELECT doc FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call, human],
+            |row| row.get(0),
+        )?;
+        let request: SessionRequest = serde_json::from_str(&raw)?;
+        let current = if author["dependency_status"] == "progress" {
+            phase.as_deref() == Some("requested")
+        } else {
+            phase.as_deref() == Some("returned")
+                && request.return_instruction.as_deref() == Some(i.id.as_str())
+        };
+        let parent = instruction_on(conn, &request.parent_instruction, human)?;
+        return Ok(current
+            && (parent.target_execution.is_none() || current_return_parent_on(conn, &parent)?));
     }
     if author["kind"] == "session_result"
         && matches!(
@@ -2654,12 +2682,39 @@ impl Store {
         raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
 
-    /// Core M4 (review r8): an event of a cross-session obligation, applied
-    /// to the requesting session once. The return is admitted under the
-    /// event's id (`cross:<event>`), so a redelivery finds the same
-    /// instruction (the receipt); a completed event returns the request with
-    /// that instruction, a progress or an unconfirmed final leaves it open.
-    /// `None` when the request is not this store's.
+    /// Core M4 (review r9): the disposition of a helper's result for the
+    /// session request it answers, by the native rule (`result_status_on`),
+    /// and its logical result id. `None`: the native path returns nothing.
+    pub fn engine_flag_result_kind(
+        &self,
+        delivery: &str,
+    ) -> Result<Option<(daimon_engine_flag::EventKind, String)>> {
+        use daimon_engine_flag::EventKind;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<(String, String, i64, String)> = conn
+            .query_row(
+                "SELECT d.doc, d.result_id, d.human_id, c.target_instruction FROM interaction_deliveries d
+                 JOIN interaction_session_requests c ON c.target_instruction=d.request_id WHERE d.id=?1",
+                [delivery],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((raw, result, human, target)) = found else {
+            return Ok(None);
+        };
+        let d: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+        let helper = instruction_on(&conn, &target, human)?;
+        let kind = match result_status_on(&conn, &d, &result, &helper)? {
+            Some("progress") => EventKind::Progress,
+            Some("final_unconfirmed") => EventKind::FinalUnconfirmed,
+            Some(_) => EventKind::Completed,
+            None => return Ok(None),
+        };
+        Ok(Some((kind, result)))
+    }
+
+    /// Core M4 (review r8, r9): an event of a cross-session obligation,
+    /// applied to the requesting session once (`cross_return_on`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn engine_flag_cross_return(
         &self,
@@ -2670,70 +2725,143 @@ impl Store {
         text: &str,
         executor: SessionKey,
         config: &crate::interaction::InteractionConfig,
-    ) -> Result<Option<(Instruction, i64)>> {
+    ) -> Result<CrossReturn> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let found: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT doc, human_id FROM interaction_session_requests WHERE id=?1",
-                [request],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((raw, human)) = found else {
-            return Ok(None);
-        };
-        let mut call: SessionRequest = serde_json::from_str(&raw)?;
-        let parent = instruction_on(&tx, &call.parent_instruction, human)?;
-        let route = local_portable_route(Some(config), call.caller)?;
-        let source = SourceInput {
-            telegram_files: vec![],
-            telegram_album_members: Vec::new(),
-            tribu_source: None,
-            transcription: None,
-            channel: "local-session-result".into(),
-            event_id: format!("cross:{event}"),
-            update_id: None,
-            human_id: human,
-            target_sessions: vec![parent.target_session],
-            origin: parent.origin.clone(),
-            text: format!(
-                "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}",
-                call.id, call.target_instruction
-            ),
-        };
-        let (mut i, fresh) = super::interaction::admit_local_session_on(
+        let applied = cross_return_on(
             &tx,
-            &source,
-            call.caller,
-            RequestRelation::Context(parent.requests),
             &self.instance_id,
-            route,
-            &call.epoch,
+            Some(config),
+            request,
+            event,
+            completed,
+            status,
+            text,
+            executor,
         )?;
-        if fresh {
-            save_epoch(&tx, &mut i, &call.epoch)?;
-            let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
-                "cross_engine_event":event,"authorized_human":human});
-            if !completed {
-                author["dependency_status"] = json!("progress");
-            }
-            tx.execute(
-                "INSERT INTO interaction_session_authors VALUES(?1,?2)",
-                params![i.input_id, author.to_string()],
-            )?;
-            if completed && call.phase == "requested" {
-                call.return_instruction = Some(i.id.clone());
-                call.phase = "returned".into();
-                tx.execute(
-                    "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
-                    params![call.id, serde_json::to_string(&call)?],
-                )?;
-            }
-        }
         tx.commit()?;
-        Ok(Some((i, human)))
+        Ok(applied)
     }
+}
+
+/// What applying a cross-session event did (review r9).
+#[derive(Debug)]
+pub(crate) enum CrossReturn {
+    /// The requester's return instruction for the event (new, or the one an
+    /// earlier delivery, a retry or R2/R3 left): the receipt.
+    Applied(Box<Instruction>, i64),
+    /// The native checks refused a return (the request was withdrawn or is
+    /// no longer current): the executor's result stays its evidence.
+    Suppressed(String),
+    /// The request is not this store's.
+    Unknown,
+}
+
+/// The requester's return instruction for a cross-session event, if any:
+/// admitted under `cross:<event>` by the live receiver or R3's import.
+pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Option<Instruction>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+             WHERE s.channel='local-session-result' AND s.event_id=?1",
+            [format!("cross:{event}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+}
+
+/// Core M4 (review r8, r9): an event of a cross-session obligation, applied
+/// to the requesting session in the caller's transaction, by the live
+/// receiver and by R3's import alike. The effect an earlier application left
+/// is found first (a redelivery, a retry after a lost receipt, R2/R3 of an
+/// applied event: the same instruction, its phase kept). Otherwise the native
+/// path's checks apply (`session_return`): a request no longer requested
+/// (withdrawn by a stop, or already returned) or admitted in another epoch
+/// takes no return. Else the return is admitted under `cross:<event>`; a
+/// completed event returns the request with it, a progress or an
+/// unconfirmed final leaves it open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cross_return_on(
+    tx: &Connection,
+    instance: &str,
+    config: Option<&crate::interaction::InteractionConfig>,
+    request: &str,
+    event: &str,
+    completed: bool,
+    status: &str,
+    text: &str,
+    executor: SessionKey,
+) -> Result<CrossReturn> {
+    let found: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT doc, phase, human_id FROM interaction_session_requests WHERE id=?1",
+            [request],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((raw, phase, human)) = found else {
+        return Ok(CrossReturn::Unknown);
+    };
+    if let Some(i) = cross_instruction_on(tx, event)? {
+        return Ok(CrossReturn::Applied(Box::new(i), human));
+    }
+    let mut call: SessionRequest = serde_json::from_str(&raw)?;
+    if phase != "requested" {
+        return Ok(CrossReturn::Suppressed(format!("request {phase}")));
+    }
+    if current_epoch(tx, human)? != call.epoch {
+        return Ok(CrossReturn::Suppressed("admission epoch changed".into()));
+    }
+    let parent = instruction_on(tx, &call.parent_instruction, human)?;
+    let route = local_portable_route(config, call.caller)?;
+    let source = SourceInput {
+        telegram_files: vec![],
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+        channel: "local-session-result".into(),
+        event_id: format!("cross:{event}"),
+        update_id: None,
+        human_id: human,
+        target_sessions: vec![parent.target_session],
+        origin: parent.origin.clone(),
+        text: format!(
+            "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}",
+            call.id, call.target_instruction
+        ),
+    };
+    let (mut i, fresh) = super::interaction::admit_local_session_on(
+        tx,
+        &source,
+        call.caller,
+        RequestRelation::Context(parent.requests),
+        instance,
+        route,
+        &call.epoch,
+    )?;
+    if fresh {
+        save_epoch(tx, &mut i, &call.epoch)?;
+        let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
+            "cross_engine_event":event,"authorized_human":human});
+        if !completed {
+            author["dependency_status"] = json!("progress");
+        }
+        tx.execute(
+            "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+            params![i.input_id, author.to_string()],
+        )?;
+        if completed {
+            call.return_instruction = Some(i.id.clone());
+            call.phase = "returned".into();
+            // (The column and the document agree from here.)
+            tx.execute(
+                "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
+                params![call.id, serde_json::to_string(&call)?],
+            )?;
+        }
+    }
+    Ok(CrossReturn::Applied(Box::new(i), human))
 }
 
 #[cfg(test)]

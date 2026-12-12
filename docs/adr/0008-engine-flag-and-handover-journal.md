@@ -81,7 +81,13 @@ owner.
   ledger of obligations and their events (stable event ids, the executor's
   own disposition), delivered by the requester's owner of the moment with a
   receipt recorded once; no engine's copy of a conversation holds them, so
-  moving either side needs no export of them.
+  moving either side needs no export of them. An event id names the same
+  executable return before and after R2/R3 (review r9): each engine keys
+  the requester's return by it, R2/R3 carry it under that key and apply it
+  with the receiving engine's own receiver, which finds an existing return
+  first and otherwise applies the native checks (a withdrawn request takes
+  none: the receipt says suppressed). Both engines classify a result with
+  one shared rule.
 - **A journal item's effect and its key are one commit** in the new core
   (`Core::apply_once`): applied once even after a crash between the effect
   and the acknowledgement.

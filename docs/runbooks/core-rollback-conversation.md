@@ -34,10 +34,14 @@ land.
    STORE admit KEY new web human carry:web:ID '{"submit": SUBMIT}'`. Then each
    instruction in `carry_instructions` (never sent to the new engine's harness) with
    `... carry:instruction:ID '{"carry_instruction": ID}'` (the old engine runs
-   it under its own id). Then `telecodex continuity import BACK.json.gz --store
+   it under its own id; an entry `cross:EVENT` is a cross-session return the
+   import admits under that event id, run once the same way). Then `telecodex continuity import BACK.json.gz --store
    DB` writes it into the live store and reads every carried row back. It
    must report `ok`. The person's shared row (`users`: role and permission)
-   is referenced, never replaced, so a change made meanwhile stays. Then
+   is referenced, never replaced, so a change made meanwhile stays. Each
+   cross-session return the conversation received on the new engine
+   (`cross_returns`) is applied with the old engine's own receiver under its
+   event id, and the read-back resolves it. Then
    `imported ID`.
 8. **Verify** against the bundle; `verified ID clean` (or abort).
 9. **Flip back**: `flip ID` (the conditional write; the revision increments

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConversationKey, Engine, FlagError, Owner};
+use crate::{ConversationKey, Engine, Owner};
 
 /// The steps of a handover, in order. Each one is recorded durably before
 /// the next may be taken; a stop or a crash before [`Step::Flipped`] leaves
@@ -44,25 +44,18 @@ impl Step {
         Step::Flipped,
     ];
 
-    /// The stored name.
+    /// The stored name (its serde name).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Step::Begun => "begun",
-            Step::AtRest => "at_rest",
-            Step::WriterYielded => "writer_yielded",
-            Step::Exported => "exported",
-            Step::Positioned => "positioned",
-            Step::Imported => "imported",
-            Step::Verified => "verified",
-            Step::Flipped => "flipped",
-        }
-    }
-
-    pub(crate) fn parse(s: &str) -> Result<Self, FlagError> {
-        Self::ORDER
-            .into_iter()
-            .find(|step| step.as_str() == s)
-            .ok_or_else(|| FlagError::Corrupt(format!("unknown handover step {s}")))
+        [
+            "begun",
+            "at_rest",
+            "writer_yielded",
+            "exported",
+            "positioned",
+            "imported",
+            "verified",
+            "flipped",
+        ][self as usize]
     }
 
     /// The step that must be recorded before this one.

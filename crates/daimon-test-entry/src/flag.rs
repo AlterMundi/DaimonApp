@@ -452,36 +452,39 @@ fn obligation_of(author: &str) -> Option<(String, String)> {
     Some((id.to_string(), requester))
 }
 
-/// The disposition an answer declares for an obligation (its
-/// `<daimon-result>` claim), and the answer without the claim. No claim:
-/// an unconfirmed final (the dependency stays open).
-fn disposition(answer: &str, obligation: &str, instruction: &str) -> (EventKind, String) {
-    let Some((body, rest)) = answer.split_once("<daimon-result>") else {
-        return (EventKind::FinalUnconfirmed, answer.trim().to_string());
+/// The disposition of a result for an obligation, by the native rule
+/// (`daimon_engine_flag::disposition`, the old engine's `result_status_on`),
+/// and the answer without its declaration; `None`: a declaration that does
+/// not cover the instruction returns nothing. The helper names its
+/// instruction by the obligation, the old instruction or this original.
+fn disposition(
+    answer: &str,
+    obligation: &str,
+    instruction: &str,
+    original: &str,
+) -> Option<(EventKind, String)> {
+    let (body, claim) = daimon_engine_flag::declaration(answer);
+    let names = |ids: &[String]| {
+        ids.iter()
+            .any(|id| id == obligation || id == instruction || id == original)
     };
-    let claim: Value = rest
-        .split_once("</daimon-result>")
-        .and_then(|(json, _)| serde_json::from_str(json).ok())
-        .unwrap_or(Value::Null);
-    let names = |field: &str| {
-        claim[field]
-            .as_array()
-            .is_some_and(|ids| ids.iter().any(|id| id == obligation || id == instruction))
-    };
-    let kind = if names("completed") {
-        EventKind::Completed
-    } else if names("deferred") {
-        EventKind::Progress
-    } else {
-        EventKind::FinalUnconfirmed
-    };
-    (kind, body.trim().to_string())
+    let claim = claim.as_ref();
+    let kind = daimon_engine_flag::disposition([
+        claim.is_some(),
+        claim.is_some_and(|c| names(&c.covered)),
+        claim.is_some_and(|c| c.completed.iter().any(|id| id == obligation)),
+        claim.is_some_and(|c| names(&c.deferred)),
+    ])?;
+    Some((kind, body.trim().to_string()))
 }
 
-/// The executor's side (review r8): each answer this core gave to an
-/// obligation it executes is an event in the shared ledger, under a stable
-/// id (idempotent; the ledger, not memory, holds what is pending).
+/// The executor's side (review r8, r9): each logical result this core
+/// gave to an obligation it executes (one turn's answer, its parts in order,
+/// once all are there) is one event in the shared ledger, under a stable id
+/// (idempotent; the ledger, not memory, holds what is pending). Its
+/// disposition is computed once, by the native rule both engines share.
 fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
+    type Parts = std::collections::BTreeMap<String, Vec<(u32, u32, String, String)>>;
     let answered = call(handle, |core, _| {
         let view = core.observe();
         view.originals
@@ -496,28 +499,27 @@ fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
                     return None;
                 };
                 let (obligation, requester) = obligation_of(name)?;
-                let answers: Vec<(String, String)> = view
-                    .deliveries
-                    .iter()
-                    .filter(|d| {
-                        d.kind == daimon_core::model::DeliveryKind::Answer
-                            && d.covers.contains(&o.id)
-                    })
-                    .map(|d| (d.id.0.clone(), d.text.clone()))
-                    .collect();
+                let mut results = Parts::new();
+                for d in view.deliveries.iter().filter(|d| {
+                    d.kind == daimon_core::model::DeliveryKind::Answer && d.covers.contains(&o.id)
+                }) {
+                    let result = d.turn.as_ref().map_or(&d.id.0, |t| &t.0).clone();
+                    let part = (d.part, d.parts, d.id.0.clone(), d.text.clone());
+                    results.entry(result).or_default().push(part);
+                }
                 Some((
                     obligation,
                     requester,
                     o.conversation.0.clone(),
                     instruction,
                     o.id.0.clone(),
-                    answers,
+                    results,
                 ))
             })
             .collect::<Vec<_>>()
     })
     .unwrap_or_default();
-    for (obligation, requester, executor, instruction, original, answers) in answered {
+    for (obligation, requester, executor, instruction, original, results) in answered {
         let o = Obligation {
             id: obligation.clone(),
             requester: key(&requester),
@@ -526,14 +528,26 @@ fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
             author: json!({"kind": "session_request", "from": requester}),
             state: "open".into(),
         };
-        for (delivery, text) in answers {
-            let (kind, body) = disposition(&text, &obligation, &instruction);
-            let name = serde_json::to_value(kind).unwrap_or_default();
-            let event = format!(
-                "{obligation}:{}:{delivery}",
-                name.as_str().unwrap_or_default()
-            );
-            let body = json!({"text": body, "history": format!("core:{original}")});
+        for (result, mut parts) in results {
+            parts.sort();
+            if parts.len() != parts[0].1 as usize {
+                continue;
+            }
+            let joined = parts
+                .iter()
+                .map(|p| p.3.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let Some((kind, body)) = disposition(&joined, &obligation, &instruction, &original)
+            else {
+                continue;
+            };
+            let event = format!("{obligation}:{}:{result}", kind.as_str());
+            let parts: Vec<Value> = parts
+                .iter()
+                .map(|p| json!({"delivery": p.2, "text": p.3}))
+                .collect();
+            let body = json!({"text": body, "parts": parts, "history": format!("core:{original}")});
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(&obligation, &event, kind, &body, flag.me, now())
@@ -589,6 +603,14 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
         };
         match crate::receive_core(handle, incoming) {
             Ok(original) => {
+                // Test hook (journeys, review r9): the receipt write fails
+                // after the effect while the marker exists.
+                if std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
+                    .is_some_and(|m| std::path::Path::new(&m).exists())
+                {
+                    flag.confirm(&admitted);
+                    continue;
+                }
                 if let Some(Err(err)) =
                     flag.with(|s| s.deliver(&e.event_id, flag.me, &original.0, now()))
                 {
@@ -698,6 +720,21 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
                     .map_err(|e| e.to_string())
             })
         }
+        // Test only (journeys, review r9): hold the conversation's work with
+        // no handover, as a busy harness would; never released by the flag.
+        "test-hold" => call(handle, move |core, now| {
+            let scope = daimon_core::model::HoldScope::Conversation { id: conv };
+            core.place_hold(
+                now,
+                &scope,
+                "test".into(),
+                "held by the test".into(),
+                600_000,
+                false,
+            )
+            .map(|h| json!({ "hold": h }))
+            .map_err(|e| e.to_string())
+        }),
         // R2: rest and the external writer's evidence.
         "rest" => call(handle, move |core, _| {
             let rest = core.rest(&conv).map_err(|e| e.to_string())?;

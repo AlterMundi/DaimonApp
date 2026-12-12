@@ -112,7 +112,8 @@ mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
-    MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
+    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
+    cross_instruction_on, cross_return_on,
 };
 mod workflows;
 pub(crate) use workflows::{
@@ -1010,6 +1011,16 @@ impl Store {
     /// Core M4: an instruction R3 hands back to this engine, proven never
     /// sent to the other engine's harness: queued again if a restart retained
     /// it meanwhile. True when it waits to be dispatched here.
+    /// An instruction R3 hands back: its own id, or `cross:<event>` for the
+    /// return of a cross-session event R3 imported (review r9).
+    pub fn engine_flag_instruction_id(&self, carried: &str) -> Result<String> {
+        let Some(event) = carried.strip_prefix("cross:") else {
+            return Ok(carried.into());
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(cross_instruction_on(&conn, event)?.map_or_else(|| carried.into(), |i| i.id))
+    }
+
     pub fn engine_flag_instruction_requeue(&self, instruction: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

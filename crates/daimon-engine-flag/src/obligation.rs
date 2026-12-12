@@ -33,12 +33,7 @@ pub struct Obligation {
     /// Who asked, structured (never the human for a session's words).
     pub author: Value,
     /// `open` until a terminal result is delivered, then `returned`.
-    #[serde(default = "open")]
     pub state: String,
-}
-
-fn open() -> String {
-    "open".into()
 }
 
 /// The executor's disposition, as it declared it.
@@ -55,12 +50,82 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    fn as_str(self) -> &'static str {
+    /// Its name in event ids and the ledger.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
         ["progress", "final_unconfirmed", "completed"][self as usize]
     }
-    fn parse(s: &str) -> Result<Self, FlagError> {
-        serde_json::from_value(Value::from(s))
-            .map_err(|_| FlagError::Corrupt(format!("event kind {s}")))
+}
+
+/// A worker's declaration (`<daimon-result>`): what its answer covered,
+/// completed and deferred. The worker's word, never native proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Declaration {
+    /// The requests it answers.
+    pub requests: Vec<String>,
+    /// The instructions it covered.
+    pub covered: Vec<String>,
+    /// Requests completed (addressing one is not completing it).
+    #[serde(default)]
+    pub completed: Vec<String>,
+    /// Instructions left open on purpose.
+    #[serde(default)]
+    pub deferred: Vec<String>,
+}
+
+/// An answer without its trailing declaration, and the declaration when it
+/// is valid: the one reader both engines use (review r9).
+#[must_use]
+pub fn declaration(text: &str) -> (&str, Option<Declaration>) {
+    let Some((body, raw)) = text
+        .trim_end()
+        .rsplit_once("\n<daimon-result>")
+        .and_then(|(body, tail)| Some((body, tail.strip_suffix("</daimon-result>")?)))
+    else {
+        return (text, None);
+    };
+    let valid = |c: &Declaration| {
+        let sizes = [
+            c.requests.len(),
+            c.covered.len(),
+            c.completed.len(),
+            c.deferred.len(),
+        ];
+        let mut ids = c
+            .requests
+            .iter()
+            .chain(&c.covered)
+            .chain(&c.completed)
+            .chain(&c.deferred);
+        !body.trim().is_empty()
+            && sizes[0] > 0
+            && sizes
+                .iter()
+                .zip([64, 128, 64, 128])
+                .all(|(n, max)| *n <= max)
+            && c.completed.iter().all(|id| c.requests.contains(id))
+            && ids.all(|id| !id.is_empty() && id.len() <= 128)
+    };
+    (
+        body.trim_end(),
+        serde_json::from_str(raw).ok().filter(valid),
+    )
+}
+
+/// The disposition of a result for the instruction it answers, by the
+/// native rule (the old engine's `result_status_on`), from `[declared,
+/// covered, completed, deferred]`: a declaration that does not cover the
+/// instruction returns nothing; a completed request is returned; a deferred
+/// instruction is progress; anything else is an unconfirmed final, evidence
+/// that leaves the dependency open.
+#[must_use]
+pub fn disposition(result: [bool; 4]) -> Option<EventKind> {
+    match result {
+        [true, false, ..] => None,
+        [_, _, true, _] => Some(EventKind::Completed),
+        [true, _, _, true] => Some(EventKind::Progress),
+        _ => Some(EventKind::FinalUnconfirmed),
     }
 }
 
@@ -98,24 +163,20 @@ impl FlagStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        match known {
-            Some(k)
-                if k != (
-                    o.requester.0.clone(),
-                    o.executor.0.clone(),
-                    o.instruction.clone(),
-                ) =>
-            {
-                return Err(FlagError::ObligationConflict(o.id.clone()));
-            }
-            Some(_) => {}
-            None => {
-                tx.execute(
-                    "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-                    params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now)],
-                )?;
-            }
+        let mine = (
+            o.requester.0.clone(),
+            o.executor.0.clone(),
+            o.instruction.clone(),
+        );
+        if known.as_ref().is_some_and(|k| *k != mine) {
+            return Err(FlagError::ObligationConflict(o.id.clone()));
+        }
+        if known.is_none() {
+            tx.execute(
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now)],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -176,7 +237,9 @@ impl FlagStore {
     /// Records the requester's receipt of an event, once. Only the engine
     /// that owns the requester (no handover in progress) delivers; a second
     /// delivery returns the first receipt. A completed event returns the
-    /// obligation.
+    /// obligation, unless the requester suppressed it (a receipt
+    /// `suppressed:<reason>`: the request was withdrawn or no longer current,
+    /// review r9; the event stays as the executor's evidence).
     pub fn deliver(
         &mut self,
         event_id: &str,
@@ -208,7 +271,7 @@ impl FlagStore {
             "UPDATE obligation_events SET receipt = ?2, delivered_by = ?3, delivered_at = ?4 WHERE event_id = ?1",
             params![event_id, receipt, by.as_str(), i(now)],
         )?;
-        if EventKind::parse(&kind)? == EventKind::Completed {
+        if kind == EventKind::Completed.as_str() && !receipt.starts_with("suppressed:") {
             tx.execute(
                 "UPDATE obligations SET state = 'returned' WHERE id = ?1",
                 params![obligation],
@@ -224,12 +287,8 @@ impl FlagStore {
         &self,
         key: &ConversationKey,
     ) -> Result<Vec<ObligationEvent>, FlagError> {
-        self.events_where_key(key)
-    }
-
-    fn events_where_key(&self, key: &ConversationKey) -> Result<Vec<ObligationEvent>, FlagError> {
-        let all = self.events_where("1")?;
-        Ok(all
+        Ok(self
+            .events_where("1")?
             .into_iter()
             .filter(|e| &e.obligation.requester == key || &e.obligation.executor == key)
             .collect())

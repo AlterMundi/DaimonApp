@@ -701,7 +701,11 @@ fn instructions_follow_the_same_classification_on_the_way_back() {
         let back = core_to_old(&changed, &base, "@20").unwrap();
         let outcomes = back.bundle["instruction_outcomes"].clone();
         match expected {
-            Some(p) => assert_eq!(outcomes, json!([{"id": "in1", "phase": p}]), "{phase}"),
+            Some(p) => assert_eq!(
+                outcomes,
+                json!([{"id": "in1", "phase": p, "turn": null}]),
+                "{phase}"
+            ),
             None => assert!(outcomes.is_null(), "{phase}: {outcomes}"),
         }
         // No answer was given: no history turn for it.
@@ -797,4 +801,111 @@ fn a_queued_instruction_is_handed_back_to_run_unless_stopped() {
             .carry_instructions
             .is_empty()
     );
+}
+
+/// Review r9 point 2, with the real new-core store: a return the old engine
+/// applied for a cross-session event (its input names the event) is carried
+/// by R2 under the event's key, so the core's retry of the same event finds
+/// it (the receipt) instead of adding a second return; R3 hands it back by the
+/// same event id with its execution phase, to be applied by the old engine's
+/// own receiver, and a return the harness never read is carried to run there.
+#[test]
+fn a_cross_session_return_keeps_its_event_id_both_ways() {
+    let event = "req-1:completed:res-1";
+    let mut base = rich();
+    let t = &mut base["tables"];
+    t["interaction_instructions"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([
+            "x1",
+            "sx1",
+            1,
+            2,
+            "accepted",
+            json!({"text": "Beta's result"}).to_string(),
+            "i"
+        ]));
+    t["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [["sx1", json!({
+        "kind": "session_result", "session": {"chat_id": 100, "thread_id": 8},
+        "local_request": "req-1", "cross_engine_event": event}).to_string()]]});
+    stamp(&mut base);
+    let core_bundle = old_to_core(&base, &target()).unwrap();
+    let carried = &core_bundle.docs["original"]["o-instr-x1"];
+    assert_eq!(carried["dedup"], format!("event:{event}"));
+    assert_eq!(carried["author"]["name"], "session_result from 100:8");
+    let mut core = Core::open(
+        Store::memory().unwrap(),
+        CoreConfig::default(),
+        Timestamp(1),
+    )
+    .unwrap();
+    core.create_conversation(
+        Timestamp(2),
+        NewConversation {
+            id: ConversationId::new("100:7"),
+            owner: "x".into(),
+            participants: Vec::new(),
+            workspace: "/w".into(),
+            embodiment: target().embodiment,
+            arbiter: false,
+        },
+    )
+    .unwrap();
+    core.import_conversation(Timestamp(3), &core_bundle)
+        .unwrap();
+    // The new core's receiver retries the event: the same original.
+    let retry = daimon_core::engine::Incoming {
+        conversation: ConversationId::new("100:7"),
+        author: daimon_core::model::Author::Module {
+            name: "session_result from 100:8".into(),
+        },
+        surface: daimon_core::model::Surface::Internal,
+        kind: daimon_core::model::InputKind::Text,
+        text: "Worker-declared completion.\n\nBeta's result".into(),
+        attachments: Vec::new(),
+        return_address: daimon_core::model::ReturnAddress {
+            surface: daimon_core::model::Surface::Internal,
+            conversation: "100:7".into(),
+            message: None,
+        },
+        audience: daimon_core::model::Audience::Everyone,
+        dedup: Some(format!("event:{event}")),
+    };
+    let received = core.receive(Timestamp(4), retry).unwrap();
+    assert_eq!(received.original.0, "o-instr-x1");
+    // R3 hands it back by the event id, with its phase there.
+    for (phase, back, carried) in [
+        (json!({"phase": "queued"}), "retained_unsent", true),
+        (
+            json!({"phase": "uncertain", "since": 1}),
+            "uncertain",
+            false,
+        ),
+    ] {
+        let mut docs = core_bundle.docs.clone();
+        docs.get_mut("original")
+            .unwrap()
+            .get_mut("o-instr-x1")
+            .unwrap()["phase"] = phase;
+        let changed =
+            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+        let r = core_to_old(&changed, &base, "@20").unwrap();
+        let cross = &r.bundle["cross_returns"][0];
+        assert_eq!(cross["event"], event);
+        assert_eq!(cross["request"], "req-1");
+        assert_eq!(cross["completed"], true);
+        assert_eq!(cross["phase"], back);
+        assert_eq!(cross["executor"], "session_result from 100:8");
+        assert_eq!(
+            r.carry_instructions
+                .contains(&json!(format!("cross:{event}"))),
+            carried
+        );
+        assert!(
+            r.bundle["instruction_outcomes"]
+                .as_array()
+                .is_none_or(|o| o.iter().all(|o| o["id"] != "x1"))
+        );
+    }
 }

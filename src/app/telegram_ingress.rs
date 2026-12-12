@@ -419,10 +419,14 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // engine's harness: dispatched here, as this engine's own
                 // reserved item (not admitted again).
                 _ if item.payload.get("carry_instruction").is_some() => {
-                    let id = item.payload["carry_instruction"]
+                    let carried = item.payload["carry_instruction"]
                         .as_str()
-                        .unwrap_or_default()
-                        .to_string();
+                        .unwrap_or_default();
+                    let id = app
+                        .shared
+                        .store
+                        .engine_flag_instruction_id(carried)
+                        .unwrap_or_else(|_| carried.to_string());
                     match (
                         app.shared.store.engine_flag_instruction_requeue(&id),
                         app.shared.store.engine_flag_instruction_human(&id),
@@ -1434,6 +1438,7 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
 /// instruction is the receipt recorded in the ledger. Each runs under a
 /// direct admission of the requester, so a handover waits for it.
 async fn deliver_obligation_events(app: &App) {
+    use crate::store::CrossReturn;
     use daimon_engine_flag::EventKind;
     let Ok(events) = app.shared.engine_flag.pending_events() else {
         return;
@@ -1465,7 +1470,7 @@ async fn deliver_obligation_events(app: &App) {
             }
         };
         let text = e.body["text"].as_str().unwrap_or_default();
-        match app.shared.store.engine_flag_cross_return(
+        let applied = app.shared.store.engine_flag_cross_return(
             &e.obligation.id,
             &e.event_id,
             e.kind == EventKind::Completed,
@@ -1473,8 +1478,22 @@ async fn deliver_obligation_events(app: &App) {
             text,
             executor,
             &config,
-        ) {
-            Ok(Some((instruction, human))) => {
+        );
+        match applied {
+            Ok(CrossReturn::Suppressed(reason)) => {
+                // The native checks refused the return (a withdrawn or no
+                // longer current request): recorded as suppressed; the
+                // executor's result stays in the ledger as its evidence.
+                tracing::info!(event = %e.event_id, %reason, "Cross-engine return suppressed");
+                if let Err(error) = app
+                    .shared
+                    .engine_flag
+                    .deliver(&e.event_id, &format!("suppressed:{reason}"))
+                {
+                    tracing::warn!(event = %e.event_id, "Cross-engine receipt not recorded yet: {error:#}");
+                }
+            }
+            Ok(CrossReturn::Applied(instruction, human)) => {
                 // The return is durable here; a failed dispatch is retried by
                 // queue recovery, so the receipt stands.
                 let dispatch = routing::dispatch(app, &instruction.id, human);
@@ -1483,11 +1502,18 @@ async fn deliver_obligation_events(app: &App) {
                 {
                     tracing::warn!(event = %e.event_id, "Cross-engine return not dispatched yet: {error:#}");
                 }
+                // Test hook (journeys, review r9): the receipt write fails
+                // after the effect while the marker exists.
+                if std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
+                    .is_some_and(|m| std::path::Path::new(&m).exists())
+                {
+                    continue;
+                }
                 if let Err(error) = app.shared.engine_flag.deliver(&e.event_id, &instruction.id) {
                     tracing::warn!(event = %e.event_id, "Cross-engine receipt not recorded yet: {error:#}");
                 }
             }
-            Ok(None) => {
+            Ok(CrossReturn::Unknown) => {
                 tracing::error!(event = %e.event_id, "Cross-engine result for a request this store does not have")
             }
             Err(error) => {

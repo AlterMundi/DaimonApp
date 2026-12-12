@@ -38,7 +38,9 @@ use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use obligation::{EventKind, Obligation, ObligationEvent};
+pub use obligation::{
+    Declaration, EventKind, Obligation, ObligationEvent, declaration, disposition,
+};
 pub use store::FlagStore;
 
 /// An engine that can own a conversation.
@@ -52,12 +54,9 @@ pub enum Engine {
 }
 
 impl Engine {
-    /// The stored name.
+    /// The stored name (its serde name).
     pub fn as_str(self) -> &'static str {
-        match self {
-            Engine::Old => "old",
-            Engine::New => "new",
-        }
+        ["old", "new"][self as usize]
     }
 
     /// The other engine.
@@ -71,12 +70,14 @@ impl Engine {
 
     /// Parses a stored or configured name.
     pub fn parse(s: &str) -> Result<Engine, FlagError> {
-        match s {
-            "old" => Ok(Engine::Old),
-            "new" => Ok(Engine::New),
-            other => Err(FlagError::Corrupt(format!("unknown engine {other}"))),
-        }
+        named(s)
     }
+}
+
+/// A stored name of one of this crate's enums, by its serde name.
+pub(crate) fn named<T: serde::de::DeserializeOwned>(s: &str) -> Result<T, FlagError> {
+    serde_json::from_value(serde_json::Value::from(s))
+        .map_err(|_| FlagError::Corrupt(format!("unknown name {s}")))
 }
 
 impl fmt::Display for Engine {
