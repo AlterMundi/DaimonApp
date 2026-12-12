@@ -22,12 +22,16 @@ land.
 7. **Translate and import** into the old engine: `daimon-continuity-bridge
    to-old CORE.json BASE.json.gz BACK.json.gz` completes the bundle the old
    engine exported at R2 with what the new engine accepted and answered, and
-   prints the Telegram originals still queued there (only originals proven
-   never sent: one exposed to the harness, or answered with nothing for its
-   audience, stays open as `undetermined` and is never run again; an
-   unknown phase stops the translation). Journal each of these
+   prints the originals still queued there, Telegram (`carry`) and web
+   (`carry_web`): only originals proven never sent, and none when the
+   human stopped the conversation (they stay `stop_held`). One exposed to
+   the harness, or answered with nothing for its audience, stays open
+   (`undetermined`, web `uncertain`) and is never run again; an unknown
+   phase, a core bundle of another conversation or one whose digest does not
+   match stops the translation before any bundle exists. Journal each of these
    for the old engine: `daimon-engine-flag STORE admit KEY new telegram human
-   carry:tg:N 'UPDATE'`. Then `telecodex continuity import BACK.json.gz --store
+   carry:tg:N 'UPDATE'`, and each web one for its web entry: `daimon-engine-flag
+   STORE admit KEY new web human carry:web:ID '{"submit": SUBMIT}'`. Then `telecodex continuity import BACK.json.gz --store
    DB` writes it into the live store and reads every carried row back. It
    must report `ok`. The person's shared row (`users`: role and permission)
    is referenced, never replaced, so a change made meanwhile stays. Then

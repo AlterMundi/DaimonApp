@@ -257,6 +257,11 @@ def real_old_engine_flip():
         # engine's return entry exactly at the flip and is journaled for the
         # old engine, which keeps it as its own retained return.
         new.request('POST', f'/v1/conversations/{KEY}/returns', {'text': 'Late return at the flip back', 'dedup': 'ret:2'})
+        # A web control sent to the new engine's web entry during R3 is
+        # journaled for the owner and applied by the old engine as the
+        # human's command (review r3 point 4), never confirmed and dropped.
+        control = new.request('POST', f'/v1/conversations/{KEY}/control', {'op': 'set_goal', 'objective': 'Ship the report'})
+        assert control.get('journaled'), control
         wait('journaled', lambda: {e['dedup'] for e in f.flag('journal', KEY)} >= {f'tg:{u4}', 'ret:2'}, 15)
         new.restart()                            # crash just before the flip back
         owner = f.flag('flip', h['id'])
@@ -294,6 +299,20 @@ def real_old_engine_flip():
         wait('a turn served the late return', lambda: any(
             'Late return at the flip back' in (dict(zip(f.old_outcomes()[1]['tables']['turns']['columns'], r))['prompt'] or '')
             for r in f.old_outcomes()[1]['tables']['turns']['rows']), 40)
+        def web_control_applied():
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            rows = db.execute('select status, payload_json from incoming_updates where update_id < -1000000000').fetchall()
+            return [s for s, p in rows if '/goal Ship the report' in p]
+        try:
+            wait('the web control sent during R3 is applied by the old engine, once',
+                 lambda: len(web_control_applied()) == 1 and web_control_applied()[0] not in ('journaled', 'received'), 40)
+        except AssertionError:
+            import sqlite3
+            print('DBG applied', web_control_applied(), flush=True)
+            fl = sqlite3.connect(f.store)
+            print('DBG journal', fl.execute('select seq,entry,kind,taken_by,applied,payload from journal').fetchall(), flush=True)
+            raise
         # The return the new engine served on the way there came back as
         # satisfied, never to run again.
         assert [r['phase'] for r in retained('ret:1')] == ['submitted'], retained('ret:1')

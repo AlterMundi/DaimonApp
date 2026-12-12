@@ -389,7 +389,90 @@ def flag_failure_is_not_a_received_stop():
         p.close()
 
 
+def telegram_core_failure_after_admission():
+    """Review r3 point 2: the flag admits a Telegram update directly and the
+    core's commit then fails: the receiver keeps its offset, Telegram
+    delivers the update again, and it is applied once (a message, a goal, a
+    stop of the topic)."""
+    import os
+    p = Pair()
+    a, bot = p.a, p.bot
+    try:
+        failing = p.root / 'telegram-failures'
+        failing.mkdir()
+        os.environ['DAIMON_TEST_FAIL_FIRST_TELEGRAM'] = str(failing)
+        try:
+            a.restart()
+        finally:
+            del os.environ['DAIMON_TEST_FAIL_FIRST_TELEGRAM']
+        a.wait('ready', lambda o: True)
+        u, _ = bot.send(*TOPIC, 'Applied once after a failed commit')
+        bot.send(*TOPIC, '/goal Keep the report current')
+        obs = a.wait('the message and the goal applied after redelivery', lambda o: a.telegram_original(o, u)
+                     and any(g['conversation'] == 'topic' for g in o['goals']), timeout=20)
+        goals = [g for g in obs['goals'] if g['conversation'] == 'topic']
+        assert len(goals) == 1 and goals[0]['revision'] == 1, f'the goal applied more than once: {goals}'
+        bot.send(*TOPIC, '/stop')
+        obs = a.wait('the stop applied after redelivery', lambda o: any(c['id'] == 'topic' and c['stopped'] for c in o['conversations']), timeout=20)
+        assert len(list(failing.iterdir())) == 3, 'each update failed once'
+        assert sum(1 for x in obs['originals'] if x.get('dedup') == f'tg:{u}') == 1
+    finally:
+        p.close()
+
+
+def alert_between_export_and_flip():
+    """Review r3 point 3: an attention producer's alert that reaches the
+    outgoing engine between the export and the flip is journaled and reaches
+    the final owner once; the outgoing copy never takes it."""
+    p = Pair()
+    a, b = p.a, p.b
+    try:
+        offer = {'conversation': 'topic', 'kind': 'alert', 'key': 'disk-1', 'text': 'Disk almost full'}
+        answers = []
+        p.move('topic', 'new', at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
+        assert answers and answers[0].get('journaled'), answers
+        # The module wraps the producer's text for the session.
+        b.wait('the alert on the final owner', lambda o: any('Disk almost full' in x['text'] for x in o['originals']))
+        time.sleep(1.0)
+        obs = b.observe()
+        assert sum(1 for x in obs['originals'] if 'Disk almost full' in x['text']) == 1
+        assert not any('Disk almost full' in x['text'] for x in a.observe()['originals']), 'the outgoing copy took it'
+    finally:
+        p.close()
+
+
+def two_goals_first_fails():
+    """Review r3 point 4: two consecutive goals journaled for the owner; the
+    first fails before its effect. The second waits for it: the final goal is
+    the human's last decision."""
+    import os
+    p = Pair()
+    a, b = p.a, p.b
+    try:
+        p.move('topic', 'new')
+        failed = p.root / 'first-control-failed'
+        os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL'] = str(failed)
+        try:
+            b.restart()
+        finally:
+            del os.environ['DAIMON_TEST_FAIL_FIRST_CONTROL']
+        b.wait('ready', lambda o: True)
+        for objective in ('Goal A', 'Goal B'):
+            r = a.request('POST', '/v1/conversations/topic/control', {'op': 'set_goal', 'objective': objective})
+            assert r.get('journaled'), r
+        b.wait('both goals applied', lambda o: any(g['conversation'] == 'topic' and g['revision'] == 2 for g in o['goals']))
+        time.sleep(1.0)
+        goal = next(g for g in b.observe()['goals'] if g['conversation'] == 'topic')
+        assert failed.exists(), 'the first control did not fail'
+        assert goal['objective'] == 'Goal B' and goal['revision'] == 2, goal
+    finally:
+        p.close()
+
+
 run([
+    ('M4 Telegram: a core failure after admission keeps the update; applied once after redelivery', telegram_core_failure_after_admission),
+    ('M4 an alert between export and flip reaches the final owner once', alert_between_export_and_flip),
+    ('M4 two goals, the first failing: the final goal is the last decision', two_goals_first_fails),
     ('M4 a flag that cannot record is never a received stop (web 503, Telegram offset kept)', flag_failure_is_not_a_received_stop),
     ('M4 journal controls: same implementation as direct, pending after a failure, once after a crash past the effect', journal_controls_once),
     ('M4 a crash between the journal reservation and its effect loses nothing (message, return, stop)', crash_between_reservation_and_effect),

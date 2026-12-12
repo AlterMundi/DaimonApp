@@ -34,7 +34,8 @@ pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, bad, call, ok, receive, telegram_item, web_incoming};
+use crate::{Config, bad, call, ok, telegram_item, web_incoming};
+use daimon_core::CoreError;
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
@@ -126,13 +127,6 @@ impl Flag {
         format!("{prefix}:{}:{}:{n}", self.me, now())
     }
 
-    /// True when this engine owns the conversation now.
-    pub(crate) fn owns(&self, conv: &str) -> bool {
-        self.with(|s| s.owner(&key(conv)).map(|o| o.engine == self.me))
-            .and_then(Result::ok)
-            .unwrap_or(false)
-    }
-
     /// Admits one ingress item.
     pub(crate) fn try_admit(
         &self,
@@ -148,6 +142,19 @@ impl Flag {
         match self.with(|s| s.admit(&key(conv), self.me, entry, kind, dedup, payload, now())) {
             Some(Ok(Admission::Direct { id, .. })) => Admit::Here(Some(id)),
             Some(Ok(Admission::Journaled { .. })) => Admit::Journaled,
+            Some(Err(e)) => Admit::Failed(e.to_string()),
+            None => Admit::Failed("engine flag store unavailable".into()),
+        }
+    }
+
+    /// A direct admission or nothing (see `FlagStore::try_direct`).
+    pub(crate) fn try_direct(&self, conv: &str) -> Admit {
+        if let Some(e) = injected_failure() {
+            return Admit::Failed(e);
+        }
+        match self.with(|s| s.try_direct(&key(conv), self.me, now())) {
+            Some(Ok(Some(id))) => Admit::Here(Some(id)),
+            Some(Ok(None)) => Admit::Journaled,
             Some(Err(e)) => Admit::Failed(e.to_string()),
             None => Admit::Failed("engine flag store unavailable".into()),
         }
@@ -175,9 +182,12 @@ impl Flag {
         if let Some(e) = injected_failure() {
             return Admit::Failed(e);
         }
-        match self.with(|s| s.stop(&key(conv), now())) {
-            Some(Ok(outcome)) if outcome.owner().engine == self.me => Admit::Here(None),
-            Some(Ok(_)) => self.try_admit(conv, entry, IngressKind::Control, dedup, payload),
+        // One flag transaction: a handover not flipped is aborted and the
+        // stop admitted; a direct admission holds any new handover's rest
+        // until the stop is applied and the caller confirms it.
+        match self.with(|s| s.stop_admit(&key(conv), self.me, entry, dedup, payload, now())) {
+            Some(Ok((_, Admission::Direct { id, .. }))) => Admit::Here(Some(id)),
+            Some(Ok((_, Admission::Journaled { .. }))) => Admit::Journaled,
             Some(Err(e)) => Admit::Failed(e.to_string()),
             None => Admit::Failed("engine flag store unavailable".into()),
         }
@@ -189,16 +199,15 @@ pub(crate) fn apply_return(
     handle: &HostHandle,
     conv: &str,
     body: &Value,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, CoreError> {
     let text = body["text"].as_str().unwrap_or_default().to_string();
     if let Some(cid) = body["consultation"].as_str() {
         let cid = ConsultationId::new(cid);
         return call(handle, move |core, now| {
             core.receive_consultation_return(now, &cid, text)
         })
-        .ok_or("host gone")?
-        .map(|r| r.map(|o| o.0))
-        .map_err(|e| e.to_string());
+        .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
+        .map(|r| r.map(|o| o.0));
     }
     let incoming = Incoming {
         conversation: ConversationId::new(conv),
@@ -217,7 +226,23 @@ pub(crate) fn apply_return(
         audience: Audience::Everyone,
         dedup: body["dedup"].as_str().map(str::to_string),
     };
-    receive(handle, incoming).map(|o| Some(o.0))
+    crate::receive_core(handle, incoming).map(|o| Some(o.0))
+}
+
+/// True when an item's application is settled: done, or refused for good
+/// (logged). A transient failure keeps it for the next pass.
+fn settled<T>(seq: u64, r: Result<T, CoreError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(e) if crate::transient(&e) => {
+            eprintln!("engine flag: journal item {seq} not applied yet: {e}");
+            false
+        }
+        Err(e) => {
+            eprintln!("engine flag: journal item {seq} refused: {e}");
+            true
+        }
+    }
 }
 
 /// The key an ingress journal item's effect is recorded under.
@@ -250,10 +275,10 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
             };
             match item {
                 crate::TelegramItem::Command(_) if originals_only => true,
-                crate::TelegramItem::Command(command) => {
-                    crate::telegram_command_applied(handle, &c, &command, Some(once(e)))
-                }
-                crate::TelegramItem::Original(incoming) => receive(handle, *incoming).is_ok(),
+                item => settled(
+                    e.seq,
+                    crate::telegram_item_applied(handle, &c, item, once(e)),
+                ),
             }
         }
         (_, IngressKind::Human) => {
@@ -265,9 +290,27 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                 );
                 return true;
             }
-            receive(handle, incoming).is_ok()
+            settled(e.seq, crate::receive_core(handle, incoming))
         }
-        (_, IngressKind::Return) => apply_return(handle, conv, &e.payload).is_ok(),
+        // An attention producer's return (alert, inbox, mailbox): offered
+        // under its producer's key, so once.
+        (_, IngressKind::Return) if e.payload.get("attention").is_some() => {
+            match serde_json::from_value::<daimon_attention::Offer>(e.payload["attention"].clone())
+            {
+                Ok(o) => settled(
+                    e.seq,
+                    crate::attention::offer(handle, o).map_err(CoreError::Rejected),
+                ),
+                Err(err) => {
+                    eprintln!(
+                        "engine flag: journal item {} is not an attention offer ({err}); refused",
+                        e.seq
+                    );
+                    true
+                }
+            }
+        }
+        (_, IngressKind::Return) => settled(e.seq, apply_return(handle, conv, &e.payload)),
         (_, IngressKind::Control) if !originals_only => {
             // The same implementation as a control accepted directly, its
             // effect recorded with the item's key: once, also after a crash
@@ -289,15 +332,10 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
                     crate::control_core(core, now, &id, &op, arg, seed)
                 })
             });
-            match done {
-                Some(Ok(_)) => true,
-                // Refused for good (an unknown control): kept out of the way.
-                Some(Err(daimon_core::CoreError::Rejected(reason))) => {
-                    eprintln!("engine flag: journal item {} refused: {reason}", e.seq);
-                    true
-                }
-                _ => false,
-            }
+            settled(
+                e.seq,
+                done.unwrap_or_else(|| Err(CoreError::Rejected("host gone".into()))),
+            )
         }
         (_, IngressKind::Control) => true,
     }
@@ -352,6 +390,36 @@ fn converge(handle: &HostHandle, flag: &Flag, conv: &str) {
     });
 }
 
+/// Applies journal items in their order and acknowledges each settled one.
+/// After a transient failure, the conversation's later items wait for the
+/// next pass (two human decisions are never inverted by a retry); the flag
+/// also admits nothing directly for it while one is unapplied.
+fn apply_in_order<'a>(
+    handle: &HostHandle,
+    config: &Config,
+    flag: &Flag,
+    items: impl Iterator<Item = &'a JournalEntry>,
+    crash_after_apply: Option<&std::path::Path>,
+) {
+    let mut waiting: BTreeSet<String> = BTreeSet::new();
+    for e in items {
+        if waiting.contains(e.conversation.as_str()) {
+            continue;
+        }
+        if !apply(handle, config, e, false) {
+            waiting.insert(e.conversation.as_str().to_string());
+            continue;
+        }
+        // Test hook (journeys): die once after a durable effect, before
+        // its acknowledgement.
+        if let Some(marker) = crash_after_apply.filter(|m| !m.exists()) {
+            let _ = std::fs::write(marker, b"crashed after apply");
+            std::process::exit(9);
+        }
+        let _ = flag.with(|s| s.ack(flag.me, e.seq));
+    }
+}
+
 /// The entry's flag loop: take journal items, converge, carry returns.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     // After a restart: apply again what this engine reserved and did not
@@ -362,11 +430,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         .with(|s| s.unapplied(flag.me))
         .and_then(Result::ok)
         .unwrap_or_default();
-    for e in &pending {
-        if apply(handle, config, e, false) {
-            let _ = flag.with(|s| s.ack(flag.me, e.seq));
-        }
-    }
+    apply_in_order(handle, config, flag, pending.iter(), None);
     let crash_marker =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
     let crash_after_apply =
@@ -395,21 +459,16 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             .with(|s| s.unapplied(flag.me))
             .and_then(Result::ok)
             .unwrap_or_default();
-        for e in retry
-            .iter()
-            .filter(|r| !taken.iter().any(|t| t.seq == r.seq))
-            .chain(&taken)
-        {
-            if apply(handle, config, e, false) {
-                // Test hook (journeys): die once after a durable effect,
-                // before its acknowledgement.
-                if let Some(marker) = crash_after_apply.as_ref().filter(|m| !m.exists()) {
-                    let _ = std::fs::write(marker, b"crashed after apply");
-                    std::process::exit(9);
-                }
-                let _ = flag.with(|s| s.ack(flag.me, e.seq));
-            }
-        }
+        apply_in_order(
+            handle,
+            config,
+            flag,
+            retry
+                .iter()
+                .filter(|r| !taken.iter().any(|t| t.seq == r.seq))
+                .chain(&taken),
+            crash_after_apply.as_deref(),
+        );
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
         for r in returns {
             let dedup = format!("return:{}", r.consultation);

@@ -6,17 +6,48 @@ use std::time::Duration;
 use daimon_attention::{Config, Offer};
 use daimon_core::host::HostHandle;
 
-/// Runs the module's tick until the host is gone.
-pub fn run(handle: &HostHandle, config: &Config) {
+/// Runs the module's tick until the host is gone. With an engine flag, a
+/// tick writes only to the conversations this engine holds a direct
+/// admission for (it owns them, no handover is in progress, nothing waits
+/// in the journal), released after the tick: a handover never reaches rest
+/// while a tick may still write, and a heartbeat is never written into a
+/// copy that was already exported.
+pub fn run(
+    handle: &HostHandle,
+    config: &Config,
+    flag: Option<&crate::flag::Flag>,
+    conversations: &[String],
+) {
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let config = config.clone();
+        let admitted: Vec<(String, crate::flag::Admit)> = match flag {
+            Some(f) => conversations
+                .iter()
+                .map(|c| (c.clone(), f.try_direct(c)))
+                .collect(),
+            None => Vec::new(),
+        };
+        let allowed: Option<std::collections::BTreeSet<String>> = flag.map(|_| {
+            admitted
+                .iter()
+                .filter(|(_, a)| matches!(a, crate::flag::Admit::Here(_)))
+                .map(|(c, _)| c.clone())
+                .collect()
+        });
         let ticked = handle.call(move |host: &mut daimon_core::host::Host| {
             let now = host.now();
-            let r = daimon_attention::tick(&mut host.core, now, &config);
+            let r = daimon_attention::tick_where(&mut host.core, now, &config, &|c| {
+                allowed.as_ref().is_none_or(|a| a.contains(c))
+            });
             host.apply();
             r
         });
+        if let Some(f) = flag {
+            for (_, a) in &admitted {
+                f.confirm(a);
+            }
+        }
         if ticked.is_none() {
             return;
         }

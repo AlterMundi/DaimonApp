@@ -430,12 +430,10 @@ fn the_way_back_carries_what_the_new_engine_accepted_and_never_hands_an_item_to_
             .collect::<Vec<_>>(),
         vec!["tg:2", "tg:3", "ret:late"]
     );
+    // Taken and not yet applied: a new item waits behind them (review r3).
     assert!(matches!(
         human(&mut s, Engine::Old, "tg:4", 11),
-        Admission::Direct {
-            engine: Engine::Old,
-            ..
-        }
+        Admission::Journaled { .. }
     ));
     // A crash after the reservation and before the effect: the old engine
     // applies again exactly what it reserved and did not confirm.
@@ -633,4 +631,85 @@ fn rest_waits_for_each_admission_by_id_with_no_time_limit() {
     assert!(s.at_rest(&h.id, 3_000_007).is_err());
     assert_eq!(s.release_engine_admissions(Engine::Old).unwrap(), 1);
     s.at_rest(&h.id, 3_000_008).unwrap();
+}
+
+/// Review r3 point 3: a stop received by the owner aborts a handover and is
+/// admitted in the same transaction; a new handover cannot reach rest until
+/// the stop's application is released. Received by the other engine, it is
+/// journaled for the owner.
+#[test]
+fn a_local_stop_holds_rest_until_it_is_applied() {
+    let mut s = FlagStore::memory().unwrap();
+    let h = s.begin(&key(), Engine::New, 1, LEASE).unwrap();
+    let (outcome, admission) = s
+        .stop_admit(
+            &key(),
+            Engine::Old,
+            EntryPoint::Telegram,
+            "tg:stop",
+            &json!({}),
+            2,
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, daimon_engine_flag::StopOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    let Admission::Direct { id, .. } = admission else {
+        panic!("{admission:?}")
+    };
+    assert!(s.handover(&key()).unwrap().is_none(), "{}", h.id);
+    // A new handover begins while the stop is still being applied.
+    let h = s.begin(&key(), Engine::New, 3, LEASE).unwrap();
+    assert!(matches!(
+        s.at_rest(&h.id, 4),
+        Err(FlagError::AdmissionsPending(_))
+    ));
+    s.release_direct(id).unwrap();
+    s.at_rest(&h.id, 5).unwrap();
+    // The other engine receiving a stop journals it for the owner.
+    s.abort(&h.id, "test", 6).unwrap();
+    claimed_dedups(&mut s, Engine::Old, 6);
+    let (_, admission) = s
+        .stop_admit(
+            &key(),
+            Engine::New,
+            EntryPoint::Web,
+            "web:stop",
+            &json!({}),
+            7,
+        )
+        .unwrap();
+    assert!(
+        matches!(admission, Admission::Journaled { .. }),
+        "{admission:?}"
+    );
+}
+
+/// Review r3 point 4: nothing is admitted directly while an earlier item of
+/// the conversation is taken and not yet applied (it would overtake it).
+#[test]
+fn a_direct_item_never_overtakes_an_unapplied_one() {
+    let mut s = FlagStore::memory().unwrap();
+    let h = s.begin(&key(), Engine::New, 1, LEASE).unwrap();
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:1", 2),
+        Admission::Journaled { .. }
+    ));
+    s.abort(&h.id, "test", 3).unwrap();
+    let taken = s.claim(Engine::Old, 4, 10).unwrap();
+    assert_eq!(taken.len(), 1);
+    // Taken, not applied: the next item waits behind it in the journal.
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:2", 5),
+        Admission::Journaled { .. }
+    ));
+    assert!(s.try_direct(&key(), Engine::Old, 5).unwrap().is_none());
+    let taken = s.unapplied(Engine::Old).unwrap();
+    s.ack(Engine::Old, taken[0].seq).unwrap();
+    assert_eq!(claimed_dedups(&mut s, Engine::Old, 6), vec!["tg:2"]);
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:3", 7),
+        Admission::Direct { .. }
+    ));
 }

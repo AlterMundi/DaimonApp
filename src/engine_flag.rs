@@ -145,9 +145,11 @@ impl EngineFlag {
         })
     }
 
-    /// A human stop: first the flag (a handover that has not flipped is
-    /// aborted and the conversation stays here), then the owner. `Here` when
-    /// this engine must stop it now; otherwise the stop is journaled.
+    /// A human stop: in one flag transaction a handover that has not
+    /// flipped is aborted and the stop is admitted. `Here(id)` when this
+    /// engine must stop it now: the admission holds any new handover's rest
+    /// until the caller's guard releases it after the stop is applied;
+    /// otherwise the stop is journaled for the owner.
     pub(crate) fn stop_first(
         &self,
         k: SessionKey,
@@ -155,13 +157,23 @@ impl EngineFlag {
         dedup: &str,
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
-        let Some(outcome) = self.with(|s| s.stop(&key(k), now()))? else {
-            return Ok(Route::Here(None));
-        };
-        if outcome.owner().engine == Engine::Old {
+        if !self.enabled() {
             return Ok(Route::Here(None));
         }
-        self.admit(k, entry, IngressKind::Control, dedup, payload)
+        let payload = payload();
+        let Some((_, admission)) =
+            self.with(|s| s.stop_admit(&key(k), Engine::Old, entry, dedup, &payload, now()))?
+        else {
+            return Ok(Route::Here(None));
+        };
+        Ok(match admission {
+            Admission::Direct { id, .. } => Route::Here(Some(id)),
+            Admission::Journaled { seq, owner, .. } => {
+                tracing::info!(conversation = %key(k), seq, %owner, entry = entry.as_str(),
+                    "Stop journaled for the conversation's owning engine");
+                Route::Journaled
+            }
+        })
     }
 
     /// True when this engine owns the conversation (always without a flag).
@@ -277,15 +289,15 @@ mod tests {
             Route::Journaled
         );
         // A human stop aborts it: the conversation stays here and takes
-        // what was journaled meanwhile.
+        // what was journaled meanwhile, the stop after it (in order).
         assert_eq!(
             f.stop_first(K, EntryPoint::Telegram, "tg:2", || serde_json::json!({}))
                 .unwrap(),
-            Route::Here(None)
+            Route::Journaled
         );
         assert!(driver.handover(&key(K)).unwrap().is_none(), "{}", h.id);
         let taken = f.claim(10).unwrap();
-        assert_eq!(taken.len(), 1);
+        assert_eq!(taken.len(), 2);
         assert_eq!(taken[0].conversation, key(K));
         // Its own store retries the instruction: accepted here now.
         assert_eq!(

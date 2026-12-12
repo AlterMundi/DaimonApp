@@ -481,63 +481,152 @@ impl FlagStore {
     ) -> Result<Admission, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
+        let admission = admit_in(&tx, key, receiving, entry, kind, dedup, payload, now)?;
+        tx.commit()?;
+        Ok(admission)
+    }
+
+    /// A direct admission for an operation that is answered synchronously
+    /// and cannot wait in the journal (a controller call of the session):
+    /// granted only when `receiving` owns the conversation, no handover is
+    /// in progress and nothing of it waits in the journal; otherwise `None`
+    /// and nothing is recorded (the caller refuses the operation).
+    pub fn try_direct(
+        &mut self,
+        key: &ConversationKey,
+        receiving: Engine,
+        now: u64,
+    ) -> Result<Option<u64>, FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
         let owner = owner_in(&tx, key)?;
-        let handover = handover_of(&tx, key)?.is_some();
-        let existing: Option<(i64, Option<String>)> = tx
-            .query_row(
-                "SELECT seq, taken_by FROM journal WHERE conversation = ?1 AND dedup = ?2",
-                params![key.as_str(), dedup],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((seq, taken_by)) = existing {
-            let own = !handover
-                && owner.engine == receiving
-                && taken_by.as_deref() == Some(receiving.as_str());
-            let admission = if own {
-                Some(grant_direct(&tx, key, receiving, now)?)
-            } else {
-                None
-            };
-            tx.commit()?;
-            // The receiving engine owns the conversation and took this very
-            // item from the journal: it is its own, and its own dedup decides
-            // (an entry point that retains items retries them from its store).
-            if let Some(admission) = admission {
-                return Ok(Admission::Direct {
-                    engine: receiving,
-                    id: admission,
-                });
+        let granted = if owner.engine == receiving
+            && handover_of(&tx, key)?.is_none()
+            && unclaimed_in(&tx, key, receiving)? == 0
+            && unapplied_in(&tx, key, receiving)? == 0
+        {
+            Some(grant_direct(&tx, key, receiving, now)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(granted)
+    }
+
+    /// A human stop received by `receiving`, in one transaction: a handover
+    /// that has not flipped is aborted, then the stop is admitted like any
+    /// item. When the receiving engine owns the conversation the stop is a
+    /// direct admission, so a new handover cannot reach rest before the stop
+    /// is applied and released; otherwise it is journaled for the owner.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stop_admit(
+        &mut self,
+        key: &ConversationKey,
+        receiving: Engine,
+        entry: EntryPoint,
+        dedup: &str,
+        payload: &Value,
+        now: u64,
+    ) -> Result<(StopOutcome, Admission), FlagError> {
+        let tx = self.tx()?;
+        expire_in(&tx, now)?;
+        let owner = owner_in(&tx, key)?;
+        let outcome = match handover_of(&tx, key)? {
+            None => StopOutcome::NoHandover { owner },
+            Some(h) if h.step == Step::Flipped => StopOutcome::AfterFlip { owner },
+            Some(h) => {
+                abort_in(&tx, &h, now, "human stop")?;
+                StopOutcome::Aborted { handover: h, owner }
             }
-            return Ok(Admission::Journaled {
-                seq: u(seq),
-                duplicate: true,
-                owner: owner.engine,
-                handover,
-            });
-        }
-        if !handover && owner.engine == receiving && unclaimed_in(&tx, key, owner.engine)? == 0 {
-            let admission = grant_direct(&tx, key, receiving, now)?;
-            tx.commit()?;
+        };
+        let admission = admit_in(
+            &tx,
+            key,
+            receiving,
+            entry,
+            IngressKind::Control,
+            dedup,
+            payload,
+            now,
+        )?;
+        tx.commit()?;
+        Ok((outcome, admission))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_in(
+    tx: &Transaction<'_>,
+    key: &ConversationKey,
+    receiving: Engine,
+    entry: EntryPoint,
+    kind: IngressKind,
+    dedup: &str,
+    payload: &Value,
+    now: u64,
+) -> Result<Admission, FlagError> {
+    let owner = owner_in(tx, key)?;
+    let handover = handover_of(tx, key)?.is_some();
+    let existing: Option<(i64, Option<String>)> = tx
+        .query_row(
+            "SELECT seq, taken_by FROM journal WHERE conversation = ?1 AND dedup = ?2",
+            params![key.as_str(), dedup],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((seq, taken_by)) = existing {
+        let own = !handover
+            && owner.engine == receiving
+            && taken_by.as_deref() == Some(receiving.as_str());
+        let admission = if own {
+            Some(grant_direct(tx, key, receiving, now)?)
+        } else {
+            None
+        };
+        // The receiving engine owns the conversation and took this very
+        // item from the journal: it is its own, and its own dedup decides
+        // (an entry point that retains items retries them from its store).
+        if let Some(admission) = admission {
             return Ok(Admission::Direct {
                 engine: receiving,
                 id: admission,
             });
         }
-        tx.execute(
+        return Ok(Admission::Journaled {
+            seq: u(seq),
+            duplicate: true,
+            owner: owner.engine,
+            handover,
+        });
+    }
+    // Nothing of this conversation may be waiting in the journal, neither
+    // unclaimed nor taken and not yet applied: a direct item never
+    // overtakes an earlier one (two human decisions keep their order).
+    if !handover
+        && owner.engine == receiving
+        && unclaimed_in(tx, key, owner.engine)? == 0
+        && unapplied_in(tx, key, owner.engine)? == 0
+    {
+        let admission = grant_direct(tx, key, receiving, now)?;
+        return Ok(Admission::Direct {
+            engine: receiving,
+            id: admission,
+        });
+    }
+    tx.execute(
             "INSERT INTO journal(conversation, entry, kind, dedup, payload, at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             params![key.as_str(), entry.as_str(), kind.as_str(), dedup, payload.to_string(), i(now)],
         )?;
-        let seq = u(tx.last_insert_rowid());
-        tx.commit()?;
-        Ok(Admission::Journaled {
-            seq,
-            duplicate: false,
-            owner: owner.engine,
-            handover,
-        })
-    }
+    let seq = u(tx.last_insert_rowid());
+    Ok(Admission::Journaled {
+        seq,
+        duplicate: false,
+        owner: owner.engine,
+        handover,
+    })
+}
 
+impl FlagStore {
     /// The engine takes the journal items waiting for the conversations it
     /// owns and that have no handover in progress, at most `limit`. Its
     /// cursor moves in the same transaction: the engine accepts each item

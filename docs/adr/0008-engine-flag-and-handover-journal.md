@@ -70,6 +70,13 @@ owner.
 - **Direct admissions** carry an id and are released by it; rest waits for
   every one with no time limit, and an engine releases its own when it
   starts (its earlier handlers can no longer write).
+- **A stop is admitted in the flag's own transaction** (`stop_admit`): the
+  handover is aborted and the stop admitted together; received by the owner
+  it is a direct admission that holds a new handover's rest until applied.
+  Synchronous operations (controller calls) take a direct admission or are
+  refused (`try_direct`); nothing is admitted directly while an earlier item
+  of the conversation is taken and unapplied, and receivers defer a
+  conversation's later items after a transient failure (order kept).
 - **A journal item's effect and its key are one commit** in the new core
   (`Core::apply_once`): applied once even after a crash between the effect
   and the acknowledgement.

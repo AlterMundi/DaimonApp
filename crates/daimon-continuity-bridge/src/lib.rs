@@ -492,6 +492,13 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                     d.insert(to.into(), n[from].clone());
                 }
             }
+            // A budget the native read observed as absent (an explicit null)
+            // is no limit: the row's earlier limit goes, in both spellings.
+            // A field the read did not carry stays unknown (the row's).
+            if n.get("token_budget").is_some_and(Value::is_null) {
+                d.remove("tokenBudget");
+                d.remove("token_budget");
+            }
         } else if let Some(n) = &native {
             detail = json!({"tokenBudget": n["token_budget"], "tokensUsed": n["tokens_used"], "timeUsedSeconds": n["time_used_seconds"]});
         }
@@ -590,8 +597,11 @@ pub fn stamp(bundle: &mut Value) {
 
 fn set_row(bundle: &mut Value, table: &str, values: &Map<String, Value>, key: &[&str]) {
     let t = &mut bundle["tables"][table];
+    // A table the base did not carry (no row of this conversation yet) is
+    // carried with this row's columns: a row is never dropped silently (the
+    // import refuses a column the store does not have).
     if t.is_null() {
-        return;
+        *t = json!({"columns": values.keys().collect::<Vec<_>>(), "rows": []});
     }
     let columns: Vec<String> = t["columns"]
         .as_array()
@@ -644,8 +654,20 @@ pub fn core_to_old(
     if base["format"] != M1_FORMAT {
         return Err(BridgeError::Format(M1_FORMAT));
     }
+    // The new core's export must be intact and of the conversation the
+    // base bundle (and the handover's key) names: anything else would be
+    // certified by an exact read-back of the wrong data.
+    if core.format != daimon_core::engine::BUNDLE_FORMAT || !core.intact() {
+        return Err(BridgeError::Format(daimon_core::engine::BUNDLE_FORMAT));
+    }
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
     let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
+    if core.conversation.0 != format!("{chat}:{thread}") {
+        return Err(BridgeError::Unrepresented(format!(
+            "a bundle of {} completing the base of {chat}:{thread}",
+            core.conversation.0
+        )));
+    }
     let human = base["conversation"]["human"].as_i64().unwrap_or(0);
     let session = base["conversation"]["session"].clone();
     let mut bundle = base.clone();
@@ -764,7 +786,7 @@ pub fn core_to_old(
             set_row(&mut bundle, "turns", &turn, &["id"]);
         }
     }
-    carry_back(core, base, &mut bundle, now, &mut carry_web);
+    carry_back(core, base, &mut bundle, now, stopped, &mut carry_web)?;
     if let Some(g) = docs("goal").values().next() {
         let mut row = Map::new();
         for (k, v) in [
@@ -1211,14 +1233,34 @@ fn carry_more(
     Ok(())
 }
 
-fn old_phase(phase: &str, queued: &'static str) -> &'static str {
-    match phase {
-        "answered" | "resolved" => "settled",
-        "uncertain" => "uncertain",
-        "interrupted" | "reconciliation" => "interruption",
-        "retained_unsent" => "retained_unsent",
-        _ => queued,
-    }
+/// What R3 does with an original of the new core, the same for every
+/// surface (Telegram and web): only one proven never sent runs on arrival,
+/// unless the human's stop holds it (C8); one exposed to the harness, or
+/// covered by a result with nothing for its audience (unanswered), keeps its
+/// open obligation and never runs again (C4); an unknown phase stops the
+/// translation before anything is imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+    Settled,
+    Exposed,
+    Interrupted,
+    Held,
+    Carry,
+}
+
+fn back_of(phase: &str, stopped: bool) -> Result<Back, BridgeError> {
+    Ok(match phase {
+        "answered" | "resolved" => Back::Settled,
+        "uncertain" | "submitting" | "accepted" | "unanswered" => Back::Exposed,
+        "interrupted" | "reconciliation" => Back::Interrupted,
+        "queued" | "retained_unsent" if stopped => Back::Held,
+        "queued" | "retained_unsent" => Back::Carry,
+        other => {
+            return Err(BridgeError::Unrepresented(format!(
+                "original phase {other}"
+            )));
+        }
+    })
 }
 
 /// Everything else the new core holds for the conversation, back into the
@@ -1229,8 +1271,9 @@ fn carry_back(
     base: &Value,
     bundle: &mut Value,
     now: &str,
+    stopped: bool,
     carry_web: &mut Vec<Value>,
-) {
+) -> Result<(), BridgeError> {
     let human = base["conversation"]["human"].as_i64().unwrap_or(0);
     let session = base["conversation"]["session"].clone();
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
@@ -1244,7 +1287,13 @@ fn carry_back(
         let dedup = o["dedup"].as_str().unwrap_or_default();
         let phase = o["phase"]["phase"].as_str().unwrap_or_default();
         if let Some(id) = dedup.strip_prefix("web:") {
-            let status = old_phase(phase, "retained");
+            let status = match back_of(phase, stopped)? {
+                Back::Settled => "settled",
+                Back::Exposed => "uncertain",
+                Back::Interrupted => "interruption",
+                Back::Held => "stop_held",
+                Back::Carry => "retained",
+            };
             let mut row = inputs.get(id).cloned().unwrap_or_else(|| {
                 let mut r = Map::new();
                 for (k, v) in [
@@ -1376,4 +1425,5 @@ fn carry_back(
             }
         }
     }
+    Ok(())
 }

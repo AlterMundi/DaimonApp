@@ -282,7 +282,13 @@ pub(super) async fn engine_flag_loop(app: App) {
             }
         }
         taken.extend(fresh);
+        // After a failure, the conversation's later items wait for the next
+        // pass: two human decisions are never inverted by a retry.
+        let mut waiting: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for item in taken {
+            if waiting.contains(item.conversation.as_str()) {
+                continue;
+            }
             let seq = item.seq;
             // True when the effect is durable here, or the item is refused
             // for good; a transient failure leaves it reserved and
@@ -319,11 +325,49 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // A web or Gateway client submission journaled during an
                 // aborted handover: submitted again, now accepted here (the
                 // client's id keeps it one original).
+                // A web control taken from the journal (sent to the other
+                // engine's web entry during a handover): applied here as the
+                // human's command in the conversation, once (its update id
+                // comes from the journal item). A control with no equivalent
+                // here is refused for good, and said so.
+                EntryPoint::Web if item.kind == IngressKind::Control => {
+                    engine_flag_web_control(&app, &item).await
+                }
                 EntryPoint::Web => {
-                    let Some(raw) = item.payload["submit"].as_str() else {
+                    let human = match routing::profile(&app.shared) {
+                        Ok(profile) => profile.human_id,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input has no entry profile: {error:#}"
+                            );
+                            continue; // not confirmed: tried again
+                        }
+                    };
+                    // This engine's own request, or the canonical fields the
+                    // other engine's web entry journaled (text, client id),
+                    // under this entry's current binding.
+                    let raw = match item.payload["submit"].as_str() {
+                        Some(raw) => Some(raw.to_string()),
+                        None => conversation_key(item.conversation.as_str()).and_then(|key| {
+                            let binding = app
+                                .shared
+                                .store
+                                .conversation_request_binding(human, key)
+                                .ok()?["binding"]
+                                .clone();
+                            let id = item.payload["client_id"].as_str()?;
+                            let text = item.payload["text"].as_str()?;
+                            Some(
+                                serde_json::json!({"binding": binding, "id": id, "text": text})
+                                    .to_string(),
+                            )
+                        }),
+                    };
+                    let Some(raw) = raw else {
                         tracing::error!(
                             seq = item.seq,
-                            "Journaled web input without this engine's request, refused"
+                            "Journaled web input with no request or text, refused"
                         );
                         if let Err(error) = app.shared.engine_flag.ack(seq) {
                             tracing::warn!(
@@ -337,16 +381,6 @@ pub(super) async fn engine_flag_loop(app: App) {
                         "submit-human"
                     } else {
                         "submit"
-                    };
-                    let human = match routing::profile(&app.shared) {
-                        Ok(profile) => profile.human_id,
-                        Err(error) => {
-                            tracing::error!(
-                                seq = item.seq,
-                                "Journaled web input has no entry profile: {error:#}"
-                            );
-                            continue; // not confirmed: tried again
-                        }
                     };
                     match conversation_inputs::command_input(&app, human, &format!("{verb} {raw}"))
                         .await
@@ -415,6 +449,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                 _ => true,
             };
             if !applied {
+                waiting.insert(item.conversation.as_str().to_string());
                 continue;
             }
             if let Err(error) = app.shared.engine_flag.ack(seq) {
@@ -1227,5 +1262,80 @@ mod alert_topic_tests {
             alert_document(Some(&other), 100, "Alert"),
             json!({"chat_id":100,"text":"Alert"})
         );
+    }
+}
+
+/// The conversation key of an engine flag conversation (`CHAT:THREAD`).
+fn conversation_key(conversation: &str) -> Option<SessionKey> {
+    let (c, t) = conversation.split_once(':')?;
+    Some(SessionKey {
+        chat_id: c.parse().ok()?,
+        thread_id: t.parse().ok()?,
+    })
+}
+
+/// A web control the other engine's web entry journaled, applied here as
+/// the human's own command in the conversation. True when settled (done,
+/// already done, or refused for good).
+async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEntry) -> bool {
+    let op = item.payload["op"].as_str().unwrap_or_default();
+    let objective = item.payload["objective"].as_str().unwrap_or_default();
+    let command = match op {
+        "stop" => "/stop".to_string(),
+        "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
+        "pause_goal" | "pause" => "/goal pause".to_string(),
+        "resume_goal" => "/goal resume".to_string(),
+        other => {
+            tracing::error!(
+                seq = item.seq,
+                op = other,
+                "Journaled web control has no equivalent in this engine; refused (the human is told by the client's error)"
+            );
+            return true;
+        }
+    };
+    // The topic's human: the person whose command this is.
+    let Some((key, human)) = conversation_key(item.conversation.as_str())
+        .and_then(|key| Some((key, app.shared.store.session_creator(key).ok()?)))
+    else {
+        tracing::error!(
+            seq = item.seq,
+            "Journaled web control for an unknown conversation; refused"
+        );
+        return true;
+    };
+    // One update per journal item: taken once, so applied once.
+    let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
+    let update: Update = match serde_json::from_value(serde_json::json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 0, "message_thread_id": key.thread_id,
+            "from": {"id": human, "is_bot": false, "first_name": "Human"},
+            "chat": {"id": key.chat_id, "type": "supergroup"},
+            "text": command,
+        },
+    })) {
+        Ok(update) => update,
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Journaled web control could not be read: {error:#}"
+            );
+            return true;
+        }
+    };
+    match app.shared.store.take_journaled_update(&update) {
+        Ok(true) => {
+            run_update_here(app, update).await;
+            true
+        }
+        Ok(false) => true,
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Journaled web control not taken yet: {error:#}"
+            );
+            false
+        }
     }
 }

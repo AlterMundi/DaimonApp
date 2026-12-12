@@ -380,6 +380,32 @@ fn an_observed_native_goal_is_reconciled_or_stops_the_translation() {
     assert_eq!(goal["status"], "paused");
     assert_eq!(goal["accounting"]["tokens"], 120);
     assert_eq!(goal["budget"]["tokens"], 900);
+    // An explicit "no limit" in the native read removes the row's old limit
+    // (in both spellings); a read that does not carry the field keeps it.
+    let mut b = m1();
+    let goals = b["tables"]["gateway_goals"].clone();
+    let mut cols = goals["columns"].clone();
+    cols.as_array_mut().unwrap().push(json!("detail"));
+    let mut row = goals["rows"][0].clone();
+    row.as_array_mut().unwrap().push(json!(
+        json!({"tokenBudget": 900, "token_budget": 900}).to_string()
+    ));
+    b["tables"]["gateway_goals"] = json!({"columns": cols, "rows": [row]});
+    let mut unlimited = native("paused", "Keep the report current");
+    unlimited["token_budget"] = Value::Null;
+    b["contract"] = json!({"goals": [unlimited.clone()]});
+    stamp(&mut b);
+    let core = old_to_core(&b, &target()).unwrap();
+    assert!(
+        core.docs["goal"]["100:7"]["budget"].is_null(),
+        "{}",
+        core.docs["goal"]["100:7"]
+    );
+    unlimited.as_object_mut().unwrap().remove("token_budget");
+    b["contract"] = json!({"goals": [unlimited]});
+    stamp(&mut b);
+    let core = old_to_core(&b, &target()).unwrap();
+    assert_eq!(core.docs["goal"]["100:7"]["budget"]["tokens"], 900);
     // Without a row: only the objective's digest; stops.
     let mut b = m1();
     b["tables"].as_object_mut().unwrap().remove("gateway_goals");
@@ -413,6 +439,10 @@ fn an_unanswered_or_exposed_original_is_never_carried_to_run_again() {
     exposed["dedup"] = json!("tg:9");
     exposed["phase"] = json!({"phase": "accepted"});
     originals.insert("o-tg9".into(), exposed);
+    core_bundle = daimon_core::engine::ConversationBundle::new(
+        core_bundle.conversation.clone(),
+        core_bundle.docs.clone(),
+    );
     let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
     assert!(back.carry.is_empty(), "{:?}", back.carry);
     let rows = &back.bundle["tables"]["incoming_updates"];
@@ -435,5 +465,107 @@ fn an_unanswered_or_exposed_original_is_never_carried_to_run_again() {
     // A phase this translation does not know stops it.
     let originals = core_bundle.docs.get_mut("original").unwrap();
     originals.get_mut("o-tg2").unwrap()["phase"] = json!({"phase": "invented"});
+    core_bundle = daimon_core::engine::ConversationBundle::new(
+        core_bundle.conversation.clone(),
+        core_bundle.docs.clone(),
+    );
     assert!(core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").is_err());
+}
+
+/// Review r3 point 1: web originals follow the same classification as
+/// Telegram ones: exposed ones stay open and are never resubmitted, a stop
+/// holds a queued one, an unknown phase stops the translation.
+#[test]
+fn web_originals_follow_the_same_classification_on_the_way_back() {
+    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
+    let template = core_bundle.docs["original"]["o-tg2"].clone();
+    let originals = core_bundle.docs.get_mut("original").unwrap();
+    for (n, phase) in [
+        ("1", json!({"phase": "unanswered", "turn": "t-1"})),
+        ("2", json!({"phase": "accepted"})),
+        ("3", json!({"phase": "submitting"})),
+        ("4", json!({"phase": "queued"})),
+    ] {
+        let mut o = template.clone();
+        o["id"] = json!(format!("o-web{n}"));
+        o["dedup"] = json!(format!("web:w{n}"));
+        o["phase"] = phase;
+        originals.insert(format!("o-web{n}"), o);
+    }
+    let rehash = |b: &mut daimon_core::engine::ConversationBundle| {
+        *b = daimon_core::engine::ConversationBundle::new(b.conversation.clone(), b.docs.clone());
+    };
+    rehash(&mut core_bundle);
+    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
+    let phases =
+        |back: &daimon_continuity_bridge::Rollback| -> std::collections::BTreeMap<String, Value> {
+            let t = &back.bundle["tables"]["conversation_inputs"];
+            let cols: Vec<&str> = t["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            let (id, phase) = (
+                cols.iter().position(|c| *c == "id").unwrap(),
+                cols.iter().position(|c| *c == "phase").unwrap(),
+            );
+            t["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[id].as_str().unwrap().to_string(), r[phase].clone()))
+                .collect()
+        };
+    let p = phases(&back);
+    for w in ["w1", "w2", "w3"] {
+        assert_eq!(p[w], json!("uncertain"), "{w}");
+    }
+    assert_eq!(p["w4"], json!("retained"));
+    let ids: Vec<&str> = back
+        .carry_web
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["w4"],
+        "only the original proven never sent is resubmitted"
+    );
+    // Stopped on the new engine: the queued web original is held, not sent.
+    core_bundle
+        .docs
+        .get_mut("conversation")
+        .unwrap()
+        .get_mut("100:7")
+        .unwrap()["stop"] =
+        json!({"by": {"kind": "human", "id": "100"}, "at": 1, "confirmed_at": 1});
+    rehash(&mut core_bundle);
+    let back = core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").unwrap();
+    assert!(back.carry_web.is_empty() && back.carry.is_empty());
+    assert_eq!(phases(&back)["w4"], json!("stop_held"));
+    // An unknown phase stops before anything is importable.
+    core_bundle
+        .docs
+        .get_mut("original")
+        .unwrap()
+        .get_mut("o-web4")
+        .unwrap()["phase"] = json!({"phase": "invented"});
+    rehash(&mut core_bundle);
+    assert!(core_to_old(&core_bundle, &m1(), "2026-12-11T00:00:00Z").is_err());
+}
+
+/// Review r3 point 5: R3 refuses a core bundle of another conversation, or
+/// one whose digest does not match.
+#[test]
+fn r3_refuses_another_conversations_bundle_and_a_wrong_digest() {
+    let core_bundle = old_to_core(&m1(), &target()).unwrap();
+    assert!(core_to_old(&core_bundle, &m1(), "t").is_ok());
+    let mut other = target();
+    other.conversation = "100:8".into();
+    let elsewhere = old_to_core(&m1(), &other).unwrap();
+    assert!(core_to_old(&elsewhere, &m1(), "t").is_err());
+    let mut tampered = core_bundle.clone();
+    tampered.digest = "sha256:0".into();
+    assert!(core_to_old(&tampered, &m1(), "t").is_err());
 }
