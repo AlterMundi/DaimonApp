@@ -106,6 +106,11 @@ const RULES: &[(&str, Class, &str)] = &[
         "chat_id=:c AND thread_id=:t",
     ),
     (
+        "engine_flag_history",
+        C("C2 C3 history given back to the native session (core M5)"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
         "interaction_results",
         C("C2 C4 results"),
         "local_turn IN @TURNS",
@@ -2061,6 +2066,7 @@ fn merge(
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
     conn.execute_batch(IMPORT_IDS)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Into a live store (R3): rows the other engine added get this store's
@@ -2433,7 +2439,278 @@ fn write_files(bundle: &Value, db: &Path) -> Result<()> {
 /// completed by the bridge with what the other engine accepted after it.
 #[cfg(test)]
 pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
-    import_with(bundle, store, None)
+    import_with(bundle, store, None, None)
+}
+
+/// The history block of an R3 import (C3): the turns the other engine
+/// served, as the import added them (`core:` sources), for the topic's
+/// session, keyed by the handover (`--handover`, else the bundle digest).
+/// A Claude topic gets it as a continuity seed (the worker's continuity
+/// context, consumed when a turn that carried it completes); any other
+/// harness as a pending `engine_flag_history` row, given as the next turn's
+/// context and consumed the same way. Idempotent by its key.
+fn stage_history(
+    conn: &mut Connection,
+    bundle: &Value,
+    handover: Option<&str>,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
+    let sources: Vec<String> = bundle["tables"]["turns"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            r.as_array()?
+                .iter()
+                .find_map(|v| v.as_str().filter(|s| s.starts_with("core:")))
+        })
+        .map(str::to_owned)
+        .collect();
+    if sources.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (chat, thread) = (
+        bundle["conversation"]["chat"].as_i64().unwrap_or(0),
+        bundle["conversation"]["thread"].as_i64().unwrap_or(0),
+    );
+    let human = bundle["conversation"]["human"].as_i64().unwrap_or(0);
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let session: i64 = tx.query_row(
+        "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+        rusqlite::params![chat, thread],
+        |r| r.get(0),
+    )?;
+    let mut turns = Vec::new();
+    for source in &sources {
+        let row: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT t.id, t.prompt, t.assistant_text FROM turns t JOIN continuity_import_ids i
+                   ON i.local_id=t.id AND i.table_name='turns' WHERE i.source=?1 AND t.session_id=?2",
+                rusqlite::params![source, session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        turns.extend(row);
+    }
+    turns.sort_by_key(|t| t.0);
+    let mut parts: Vec<String> = turns
+        .iter()
+        .map(|(_, input, answer)| {
+            format!(
+                "Input: {input}\nAnswer: {}",
+                answer.as_deref().unwrap_or("(none)")
+            )
+        })
+        .collect();
+    let budget = crate::store::CONTINUITY_SEED_MAX - 512;
+    while parts.len() > 1 && parts.iter().map(String::len).sum::<usize>() > budget {
+        parts.remove(0);
+    }
+    let text = format!(
+        "{} (attributed context from this conversation's own record, not new requests)]\n{}\n[End of that history]",
+        crate::store::ENGINE_HISTORY_HEADER,
+        parts.join("\n\n")
+    );
+    let key = handover.map_or_else(
+        || bundle["sha256"].as_str().unwrap_or_default().to_string(),
+        str::to_owned,
+    );
+    let ids: Vec<i64> = turns.iter().map(|t| t.0).collect();
+    // The harness the live profile routes the topic to; else the session's.
+    let target = config
+        .and_then(|c| c.interaction.as_ref())
+        .and_then(|i| i.targets.iter().find(|t| t.topic_id == thread))
+        .and_then(|t| t.harness)
+        .map(|h| h.name().to_string());
+    let harness: Option<String> = target.or(tx
+        .query_row(
+            "SELECT COALESCE(s.selection_harness, (SELECT t.execution_harness FROM turns t WHERE t.session_id=s.id
+               AND t.id NOT IN (SELECT local_id FROM continuity_import_ids WHERE table_name='turns')
+               ORDER BY t.id DESC LIMIT 1)) FROM sessions s WHERE s.id=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten());
+    let now = crate::store::now_string();
+    let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let turns_json = json!(ids).to_string();
+    tx.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
+    // This handover's link to what its history resolved to (M5 review r4): a
+    // seed or history row of its own, or the same content an earlier
+    // handover prepared. Read back by that id before success is reported.
+    let link = |tx: &rusqlite::Transaction<'_>, state: &str, target: &str| -> Result<()> {
+        tx.execute(
+            "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,seed,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(handover,session_id) DO UPDATE SET state=excluded.state, seed=excluded.seed,
+               updated_at=excluded.updated_at WHERE engine_flag_history.state='blocked'",
+            rusqlite::params![key, session, chat, thread, text, turns_json, state, target, now],
+        )?;
+        let (s, t): (String, Option<String>) = tx.query_row(
+            "SELECT state, seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2",
+            rusqlite::params![key, session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(
+            s == state && t.as_deref() == Some(target),
+            "Handover {key} is linked to other history ({s} {t:?})"
+        );
+        Ok(())
+    };
+    let route = if harness.as_deref() == Some("claude") {
+        let migration = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("engine-flag-history:{key}:{session}").as_bytes(),
+        )
+        .to_string();
+        crate::store::validate_seed(&text, &sha)?;
+        let origin = crate::store::ENGINE_HISTORY_ORIGIN;
+        type SeedRow = (i64, String, String, String, Option<i64>);
+        let seed_of = |id: &str| -> Result<Option<SeedRow>> {
+            Ok(tx
+                .query_row(
+                    "SELECT session_id, sha256, origin, state, consumed_turn FROM claude_continuity_seeds
+                      WHERE migration_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?)
+        };
+        // The seed this history resolves to: this handover's own (its id, or
+        // the one its link names), else the same content an earlier handover
+        // staged (linked to this one), else a new one.
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2 AND state='seed'",
+                rusqlite::params![key, session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let same: Option<String> = tx
+            .query_row(
+                "SELECT migration_id FROM claude_continuity_seeds WHERE session_id=?1 AND sha256=?2 AND origin=?3
+                  ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![session, sha, origin],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = match linked {
+            Some(id) => id,
+            None if seed_of(&migration)?.is_some() => migration.clone(),
+            None => match same {
+                Some(id) => id,
+                None => {
+                    let pending: Option<String> = tx
+                        .query_row(
+                            "SELECT migration_id FROM claude_continuity_seeds
+                              WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
+                            rusqlite::params![chat, thread],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(other) = pending {
+                        // Both kept: the pending seed as it is, this history as
+                        // a blocked row; the import fails, so the owner does
+                        // not change.
+                        tx.execute(
+                            "INSERT OR IGNORE INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,'blocked',?7)",
+                            rusqlite::params![key, session, chat, thread, text, turns_json, now],
+                        )?;
+                        tx.commit()?;
+                        bail!(
+                            "Another continuity seed is pending for this topic ({other}); the history is kept as blocked"
+                        );
+                    }
+                    tx.execute(
+                        "INSERT INTO claude_continuity_seeds(migration_id,chat_id,thread_id,human,session_id,sha256,text,
+                           state,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8,?9)",
+                        rusqlite::params![migration, chat, thread, human, session, sha, text, now, origin],
+                    )?;
+                    migration.clone()
+                }
+            },
+        };
+        // Read back by the id about to be returned.
+        let Some((s, d, o, state, consumed)) = seed_of(&id)? else {
+            bail!("The history seed {id} does not exist");
+        };
+        ensure!(
+            s == session && d == sha && o == origin,
+            "The history seed {id} holds other content (session {s}, origin {o})"
+        );
+        ensure!(
+            state == "pending" || state == "consumed",
+            "The history seed {id} is {state}: the handover stops"
+        );
+        link(&tx, "seed", &id)?;
+        json!({"route": "claude_continuity_seed", "id": id, "sha256": sha, "state": state,
+               "consumed_turn": consumed})
+    } else {
+        let row_of = |handover: &str| -> Result<Option<(String, String, String)>> {
+            Ok(tx
+                .query_row(
+                    "SELECT text, turns, state FROM engine_flag_history WHERE handover=?1 AND session_id=?2",
+                    rusqlite::params![handover, session],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+        };
+        let own = row_of(&key)?;
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2 AND state='link'",
+                rusqlite::params![key, session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let id = match (own, linked) {
+            (_, Some(other)) => other,
+            (Some(_), None) => key.clone(),
+            (None, None) => {
+                let same: Option<String> = tx
+                    .query_row(
+                        "SELECT handover FROM engine_flag_history WHERE session_id=?1 AND turns=?2 AND text=?3
+                           AND state IN ('pending','consumed') ORDER BY updated_at DESC LIMIT 1",
+                        rusqlite::params![session, turns_json, text],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match same {
+                    Some(other) => {
+                        link(&tx, "link", &other)?;
+                        other
+                    }
+                    None => {
+                        tx.execute(
+                            "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
+                            rusqlite::params![key, session, chat, thread, text, turns_json, now],
+                        )?;
+                        key.clone()
+                    }
+                }
+            }
+        };
+        // Read back by the id about to be returned.
+        let Some((t, j, state)) = row_of(&id)? else {
+            bail!("The history {id} does not exist");
+        };
+        ensure!(
+            t == text && j == turns_json,
+            "The history of handover {id} holds other content"
+        );
+        ensure!(
+            state == "pending" || state == "consumed",
+            "The history of handover {id} is {state}: the handover stops"
+        );
+        json!({"route": "engine_flag_history", "id": id, "sha256": sha, "state": state})
+    };
+    tx.commit()?;
+    Ok(json!({"turns": ids, "pending": route}))
 }
 
 /// R3's import with the old engine's profile (`--config`): the routes and the
@@ -2442,7 +2719,9 @@ pub(crate) fn import_with(
     bundle: &Value,
     store: &Path,
     config: Option<&crate::config::Config>,
+    handover: Option<&str>,
 ) -> Result<Value> {
+    let input = bundle;
     let failures = integrity(bundle);
     ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
     let mut conn = Connection::open(store)?;
@@ -2567,7 +2846,23 @@ pub(crate) fn import_with(
             discrepancies.push(json!({"instruction": id, "expected": o["phase"], "found": found}));
         }
     }
-    Ok(json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies}))
+    // C3 on the way back (M5 reviews r1, r2): the turns this import added
+    // are prepared as one pending block for the topic's session, given to its
+    // next native input as context (the human original stays literal) until
+    // a turn that carried it completes.
+    let history = if discrepancies.is_empty() {
+        // Reported; a history that cannot be prepared fails the import, so
+        // the driver stops before the owner changes (M5 review r3).
+        stage_history(&mut conn, input, handover, config)
+            .unwrap_or_else(|e| json!({"error": format!("{e:#}")}))
+    } else {
+        Value::Null
+    };
+    let ok = discrepancies.is_empty() && history.get("error").is_none();
+    Ok(
+        json!({"ok": ok, "rows": rows, "discrepancies": discrepancies,
+              "history": history}),
+    )
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -2740,8 +3035,9 @@ const USAGE: &str = "Usage:
   continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR] [--destination-goals FILE] [--store-only]
   continuity restore BUNDLE --into EMPTY_DIR [--destination-goals FILE] [--store-only] [--floor-gb N]
   continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
-  continuity import BUNDLE (--config CFG | --store DB)
+  continuity import BUNDLE (--config CFG | --store DB) [--handover ID]
   continuity summary BUNDLE
+  continuity prepare-r2 --config CFG --topic CHAT:THREAD
 Every write must leave the storage floor free (default 100 GiB).";
 
 struct Args {
@@ -2864,6 +3160,39 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
     let args = parse(args.get(1..).unwrap_or_default())?;
     let print = |v: &Value| println!("{}", serde_json::to_string_pretty(v).expect("json"));
     match command {
+        // R2 step 5 (core M4 review r11, M5 review r1): the selected topic's
+        // open session requests enter the ledger, by id, before its owner
+        // changes; only for a topic opted in by the profile and with a
+        // handover to the new engine in progress.
+        "prepare-r2" => {
+            let config_path = args.options.get("config").context(USAGE)?;
+            let topic = args.options.get("topic").context(USAGE)?;
+            let (chat, thread) = topic.split_once(':').context("--topic CHAT:THREAD")?;
+            let (chat, thread): (i64, i64) = (chat.parse()?, thread.parse()?);
+            let config: crate::config::Config =
+                toml::from_str(&std::fs::read_to_string(config_path)?)?;
+            let flag = config
+                .engine_flag
+                .context("The profile has no [engine_flag]")?;
+            let key = daimon_engine_flag::ConversationKey::topic(chat, thread);
+            anyhow::ensure!(
+                flag.topics.iter().any(|t| t == "*" || t == key.as_str()),
+                "{key} is not opted in to the engine flag ([engine_flag] topics)"
+            );
+            let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+            let handover = ledger
+                .handover(&key)?
+                .filter(|h| h.to == daimon_engine_flag::Engine::New)
+                .with_context(|| format!("No handover of {key} to the new engine in progress"))?;
+            let conn = open_read_only(&store_path(&args)?)?;
+            let caller = crate::models::SessionKey::new(chat, Some(thread));
+            let mut registered = Vec::new();
+            for o in crate::store::open_requests_on(&conn, Some(caller))? {
+                ledger.register_obligation(&o, crate::engine_flag::now())?;
+                registered.push(o.id);
+            }
+            print(&json!({"ok": true, "handover": handover.id, "registered": registered}));
+        }
         "snapshot" => {
             let out = PathBuf::from(args.options.get("out").context(USAGE)?);
             let bytes = snapshot(&store_path(&args)?, &out, floor(&args)?)?;
@@ -2888,22 +3217,8 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 (None, None, true) => None,
                 _ => bail!("Select one of --topic, --session or --all\n{USAGE}"),
             };
-            // R2 with the profile (core M4, review r11): the topic's open
-            // session requests are in the ledger, by id, before it moves.
-            if let (Some(Selector::Topic { chat, thread }), Some(config)) =
-                (&selector, args.options.get("config"))
-            {
-                let config: crate::config::Config =
-                    toml::from_str(&std::fs::read_to_string(config)?)?;
-                if let Some(flag) = config.engine_flag {
-                    let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
-                    let conn = open_read_only(&store)?;
-                    let caller = crate::models::SessionKey::new(*chat, Some(*thread));
-                    for o in crate::store::open_requests_on(&conn, Some(caller))? {
-                        ledger.register_obligation(&o, crate::engine_flag::now())?;
-                    }
-                }
-            }
+            // An export only reads: the ledger is written by `prepare-r2`
+            // (M5 review r1), never here.
             let goals = native_goal_reads(&args)?;
             let mut written = Vec::new();
             let (mut with_losses, mut inconclusive) = (0, 0);
@@ -3069,7 +3384,8 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                     Ok(toml::from_str(&std::fs::read_to_string(p)?)?)
                 })
                 .transpose()?;
-            let report = import_with(&bundle, &store_path(&args)?, config.as_ref())?;
+            let handover = args.options.get("handover").map(String::as_str);
+            let report = import_with(&bundle, &store_path(&args)?, config.as_ref(), handover)?;
             print(&report);
             ensure!(
                 report["ok"] == json!(true),

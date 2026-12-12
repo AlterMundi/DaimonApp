@@ -328,6 +328,28 @@ impl FlagStore {
         handover_of(&self.conn, key)
     }
 
+    /// True when the flag applies to the conversation in this store: an
+    /// owner record or a handover in progress (the old engine's
+    /// `[engine_flag] topics` opt-in is the other way, M5 finding 5).
+    pub fn engaged(&self, key: &ConversationKey) -> Result<bool, FlagError> {
+        let owned: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE conversation = ?1)",
+            [key.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(owned || handover_of(&self.conn, key)?.is_some())
+    }
+
+    /// True when any conversation has an owner record or a handover in
+    /// progress.
+    pub fn any_engaged(&self) -> Result<bool, FlagError> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners) OR EXISTS(SELECT 1 FROM handovers)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// The recorded history of a conversation's handovers.
     pub fn history(&self, key: &ConversationKey) -> Result<Vec<Value>, FlagError> {
         let mut stmt = self

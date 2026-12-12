@@ -3450,9 +3450,11 @@ impl Store {
                 return Ok(false);
             }
         }
+        // The history an R3 import prepared rides on any work turn of the
+        // topic (core M5, C3); any other seed needs paired host access.
         if let Some(seed) = evidence.continuity
             && (harness != Harness::Claude
-                || !paired_host_access
+                || !(paired_host_access || seed.is_engine_history())
                 || !super::continuity_seed::record_delivery_on(&tx, seed, local, &input.id)?)
         {
             return Ok(false);

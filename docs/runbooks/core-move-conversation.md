@@ -7,7 +7,13 @@ back is [R3](core-rollback-conversation.md).
 
 Start conditions (§0): every item of the agreements ledger done and verified
 live, the body on the shared Claude pool, no open P0 incident on the
-conversation or its body. Record the move in one line of the move record.
+conversation or its body. The conversation is opted in to the flag in the
+running Gateway (`[engine_flag] topics = ["CHAT:THREAD"]`): without an owner
+record, a handover or an opt-in the flag is inert for a conversation (no
+admission lease, no ledger mirroring, no reconciliation; M5 finding 5), so a
+direct admission granted just before `begin` would not hold the rest of a
+conversation that was not opted in. Record the move in one line of the move
+record.
 
 ## Parts
 
@@ -62,9 +68,11 @@ step taken out of order is refused.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
    bundle's digest. From the old engine: `telecodex continuity export --config
    CONFIG --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest); keep `BASE.json.gz`, R3 completes
-   it. With the profile, the export also brings the topic's open session
-   requests into the engine flag ledger by id, so a stop on the new engine
-   finds them (review r11). Translate it for the new core: `daimon-continuity-bridge to-core
+   it. Before it, `telecodex continuity prepare-r2 --config CONFIG --topic KEY`
+   brings the topic's open session requests into the engine flag ledger by
+   id, so a stop on the new engine finds them (review r11); it refuses a
+   topic not opted in or without this handover in progress. The export
+   itself only reads (M5 review r1). Translate it for the new core: `daimon-continuity-bridge to-core
    BASE.json.gz KEY HARNESS BEING EMBODIMENT > CORE.json` (the harness is named
    by the operator, never taken from a default).
 6. **Position.** `positioned ID` records the journal position up to which the

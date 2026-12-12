@@ -34,9 +34,22 @@ pub(crate) struct ContinuitySeed {
     pub session_id: i64,
     pub sha256: String,
     pub text: String,
+    /// The history an R3 import prepared (`origin = 'engine_history'`).
+    pub history: bool,
 }
 
+/// The first words of the history block an R3 import prepares (core M5, C3
+/// on the way back): the conversation's own record, served by the other
+/// engine. Attributed context, so it rides on any work turn of the topic.
+pub(crate) const ENGINE_HISTORY_HEADER: &str =
+    "[History of this conversation while another engine served it";
+
 impl ContinuitySeed {
+    /// True for the history block of an R3 import (see `ENGINE_HISTORY_HEADER`).
+    pub(crate) fn is_engine_history(&self) -> bool {
+        self.history
+    }
+
     /// The `continuitySeed` start-frame field.
     pub(crate) fn start_value(&self) -> Value {
         json!({"migrationId":self.migration_id,"sha256":self.sha256,"text":self.text})
@@ -61,7 +74,12 @@ pub(crate) fn validate_seed(text: &str, sha256: &str) -> Result<()> {
 }
 
 const COLUMNS: &str =
-    "migration_id,chat_id,thread_id,human,session_id,sha256,text,state,consumed_turn";
+    "migration_id,chat_id,thread_id,human,session_id,sha256,text,state,consumed_turn,origin";
+
+/// The origin of a seed that carries the history an R3 import prepared
+/// (core M5, C3): context for the topic's own native session, never a
+/// renewal of it. Any other seed is a migration (`migration`).
+pub(crate) const ENGINE_HISTORY_ORIGIN: &str = "engine_history";
 
 struct Row {
     seed: ContinuitySeed,
@@ -78,6 +96,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
             session_id: row.get(4)?,
             sha256: row.get(5)?,
             text: row.get(6)?,
+            history: row.get::<_, String>(9)? == ENGINE_HISTORY_ORIGIN,
         },
         key: SessionKey::new(row.get(1)?, Some(row.get(2)?)),
         human: row.get(3)?,
@@ -203,6 +222,14 @@ impl Store {
                     delivered_at TEXT NOT NULL,
                     PRIMARY KEY(migration_id,local_turn));",
             )?;
+        // Core M5 (M5 review r3): what a seed is for, stored, never read from
+        // its text.
+        super::add_column_if_missing(
+            &self.conn.lock().expect("store mutex poisoned"),
+            "claude_continuity_seeds",
+            "origin",
+            "TEXT NOT NULL DEFAULT 'migration'",
+        )?;
         Ok(())
     }
 

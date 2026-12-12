@@ -862,6 +862,13 @@ impl Core {
     ) {
         let id = DeliveryId::new(self.next_id("d"));
         let internal = destination.surface == Surface::Internal;
+        // A `<daimon-result>` declaration is evidence for the requesting
+        // side (an internal return keeps it); it never reaches a person.
+        let text = if internal {
+            text
+        } else {
+            crate::declaration::strip(&text)
+        };
         self.put_delivery(Delivery {
             id: id.clone(),
             turn,

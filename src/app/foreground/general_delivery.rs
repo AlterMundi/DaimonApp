@@ -244,6 +244,7 @@ pub(in crate::app) async fn run_general_delivery(
                 output_directory: None,
                 history_seed: None,
                 continuity_seed: continuity_start.as_ref(),
+                continuity_history: continuity.as_ref().is_some_and(|s| s.history),
                 interruption: None,
                 project_checkpoint: None,
                 project_checkpoint_required: false,

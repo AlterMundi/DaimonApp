@@ -32,7 +32,9 @@ assert decision["committed"], decision
 if decision.get("observeAcceptance"):
     send("input_accepted", nativeSessionId=native)
 with log.open("a") as out:
-    out.write(json.dumps({"input": packet["inputId"], "text": packet["text"]}) + "\n")
+    seed = (packet.get("continuitySeed") or {}).get("text")
+    out.write(json.dumps({"input": packet["inputId"], "text": packet["text"], "seed": seed,
+                          "native": native, "resumed": bool(resume)}) + "\n")
 send("outcome", outcome={"phase": "completed", "sessionId": native, "text": "Alpha read the return."})
 '''
 

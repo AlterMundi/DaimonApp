@@ -13,7 +13,7 @@ real="${ENGINE_FLAG_BINARY:-@TELECODEX@}"
 if [ "$#" -ge 1 ] && [ -f "$1" ] && case "$1" in *.toml) true;; *) false;; esac; then
   if ! grep -q '^\[engine_flag\]' "$1"; then
     store="$(cd "$(dirname "$1")" && pwd -P)/engine-flag.sqlite"
-    printf '\n[engine_flag]\nstore = "%s"\n' "$store" >> "$1"
+    printf '\n[engine_flag]\nstore = "%s"\ntopics = ["*"]\n' "$store" >> "$1"
   fi
 fi
 exec "$real" "$@"

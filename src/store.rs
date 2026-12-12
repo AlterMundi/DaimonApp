@@ -148,7 +148,8 @@ fn record_turn_started_on(
 
 fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
     // A staged migration continuity seed (pending or consumed) also renews
-    // the native session: a topic moved to a new Claude worker, for example
+    // the native session (not the history an R3 import prepared: that is
+    // context for the same session, M5 review r3): a topic moved to a new Claude worker, for example
     // from the SDK worker to a Code Mode console, starts a fresh native
     // session that carries the seed instead of resuming one that existed
     // when the seed was staged. A withdrawn seed fences nothing.
@@ -161,6 +162,7 @@ fn claude_renewal_cutoff_on(conn: &Connection, local: i64) -> Result<i64> {
                UNION ALL
                SELECT max(p.id) FROM turns t
                  JOIN claude_continuity_seeds c ON c.session_id=t.session_id AND c.state IN ('pending','consumed')
+                  AND c.origin<>'engine_history'
                  JOIN turns p ON p.session_id=t.session_id AND p.id<t.id
                   AND julianday(p.started_at)<=julianday(c.created_at)
                 WHERE t.id=?1 AND t.execution_harness='claude')",
@@ -275,7 +277,10 @@ mod project_checkpoint;
 pub(crate) mod provider_quota;
 mod retired_fallback;
 mod workspace_migration;
-pub(crate) use continuity_seed::ContinuitySeed;
+pub(crate) use continuity_seed::{
+    CONTINUITY_SEED_MAX, ContinuitySeed, ENGINE_HISTORY_HEADER, ENGINE_HISTORY_ORIGIN,
+    validate_seed,
+};
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 #[cfg(test)]
 pub(crate) use project_checkpoint::continuity_fixture as checkpoint_fixture;
@@ -317,6 +322,18 @@ pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was
 pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_flag_returns(
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
+
+/// Core M5 (C3 on the way back, M5 reviews r1 and r2): the history an R3
+/// import prepared for a topic's session (the turns the other engine served),
+/// keyed by the handover. Given as context to each native input of the session
+/// until the turn it was attached to completes (`carried_turn`, then `consumed`).
+/// A handover whose history resolved elsewhere keeps the link (M5 review r4):
+/// `seed` (the Claude continuity seed it resolved to) or `link` (the earlier
+/// handover's row with the same content), the target in `seed`.
+pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_flag_history(
+    handover TEXT NOT NULL, session_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+    text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
+    seed TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1067,6 +1084,32 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,'retained',?6)",
             params![dedup, key.chat_id, key.thread_id, human, text, now_string()],
         )? == 1)
+    }
+
+    /// Core M5 (C3): the history blocks an R3 import prepared for this
+    /// topic that no completed turn has carried yet, to give as this turn's
+    /// native context; bound to the turn (consumed when that turn completes;
+    /// a turn that fails or never reaches the harness leaves them for the
+    /// next one, M5 review r3).
+    pub fn engine_flag_history_attach(&self, key: SessionKey, turn: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_HISTORY)?;
+        let blocks: Vec<String> = conn
+            .prepare(
+                "SELECT text FROM engine_flag_history WHERE chat_id=?1 AND thread_id=?2 AND state='pending'
+                 ORDER BY rowid",
+            )?
+            .query_map(params![key.chat_id, key.thread_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        conn.execute(
+            "UPDATE engine_flag_history SET carried_turn=?3, updated_at=?4
+             WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
+            params![key.chat_id, key.thread_id, turn, now_string()],
+        )?;
+        Ok(Some(blocks.join("\n\n")))
     }
 
     /// Retained returns not yet handed to a turn (oldest first).
@@ -2373,6 +2416,14 @@ impl Store {
         )?;
         if status != "completed" {
             topic_publications::handoff_turn_failed_on(conn, turn_id)?;
+        } else {
+            // C3: a history block is consumed only when the turn it was
+            // attached to completes (evidence of receipt, M5 review r3).
+            conn.execute(
+                "UPDATE engine_flag_history SET state='consumed', consumed_turn=?1, updated_at=?2
+                 WHERE state='pending' AND carried_turn=?1",
+                params![turn_id, now],
+            )?;
         }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
@@ -2593,6 +2644,7 @@ impl Store {
             ",
         )?;
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_HISTORY)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,
@@ -2831,7 +2883,7 @@ fn add_column_if_missing(
     Ok(())
 }
 
-fn now_string() -> String {
+pub(crate) fn now_string() -> String {
     Utc::now().to_rfc3339()
 }
 

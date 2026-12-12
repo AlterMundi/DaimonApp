@@ -636,20 +636,63 @@ fn current_native(core: &ConversationBundle) -> Option<String> {
 }
 
 /// The text of the new engine's answers to an original (empty when none).
-fn answer_of(core: &ConversationBundle, id: &str) -> String {
+/// A time as the old engine writes it in its rows (RFC 3339 with
+/// nanoseconds and `+00:00`, M5 finding 4). The driver passes `@SECONDS`;
+/// any other form is kept as given.
+pub fn old_time(now: &str) -> String {
+    match now.strip_prefix('@').and_then(|s| s.parse::<u64>().ok()) {
+        Some(secs) => daimon_core::ids::Timestamp(secs.saturating_mul(1_000)).rfc3339(),
+        None => now.to_string(),
+    }
+}
+
+/// The answer texts the new core gave to an original, as written.
+fn answers(core: &ConversationBundle, id: &str) -> Vec<String> {
+    let covers = |d: &&Value| {
+        d["covers"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == id))
+    };
     core.docs
         .get("delivery")
         .into_iter()
         .flat_map(|d| d.values())
-        .filter(|d| {
-            d["kind"] == "answer"
-                && d["covers"]
-                    .as_array()
-                    .is_some_and(|c| c.iter().any(|x| x == id))
-        })
+        .filter(|d| d["kind"] == "answer" && covers(d))
         .filter_map(|d| d["text"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        .collect()
+}
+
+/// How the old engine keeps an instruction the new core answered: the
+/// native receiver's rule (`daimon_engine_flag::disposition`, as the test
+/// entry's emitter applies it; M5 review r1) with the instruction's retained
+/// request ids. Settled (`accepted`) when a declaration covers it (by a
+/// request id, the instruction or the original) and completes one of its
+/// requests; any other answer of the new core (none, another instruction
+/// covered, progress) leaves it open, kept as evidence. One the new core
+/// never answered itself (it arrived answered) keeps its state.
+fn instruction_settles(core: &ConversationBundle, old: &Value, o: &Value, instr: &str) -> bool {
+    // Its retained requests: the instruction's own, and the session request
+    // it executes, named in its author (the obligation's id).
+    let mut requests: Vec<String> = table_rows(old, "interaction_instructions")
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(instr))
+        .and_then(|r| serde_json::from_value(parsed(r.get("doc"))["requests"].clone()).ok())
+        .unwrap_or_default();
+    requests.extend(
+        daimon_core::declaration::request_of(o["author"]["name"].as_str().unwrap_or(""))
+            .map(str::to_owned),
+    );
+    let orig = o["id"].as_str().unwrap_or_default();
+    daimon_core::declaration::completes(&answers(core, orig), &[instr, orig], &requests)
+}
+
+/// The answer as history keeps it: what a person could read, no declaration.
+fn answer_of(core: &ConversationBundle, id: &str) -> String {
+    let parts: Vec<_> = answers(core, id)
+        .iter()
+        .map(|t| daimon_core::declaration::strip(t))
+        .collect();
+    parts.join("\n\n")
 }
 
 /// The turn of the old engine's history for an original the new engine
@@ -677,7 +720,7 @@ fn answer_turn(
     let turn = obj(
         &json!({"id": format!("core:{id}"), "session_id": session, "from_user_id": human,
         "prompt": prompt, "review_json": "null", "status": "completed", "assistant_text": answer,
-        "started_at": now, "completed_at": now, "native_thread_id": current_native,
+        "started_at": old_time(now), "completed_at": old_time(now), "native_thread_id": current_native,
         "execution_harness": harness, "private_handoff": 0}),
     );
     set_row(bundle, "turns", &turn, &["id"]);
@@ -827,7 +870,7 @@ pub fn core_to_old(
             .map(outcome);
         let mut row = obj(
             &json!({"update_id": update, "payload_json": payload.to_string(),
-            "status": status, "instance_id": "core-m4-bridge", "updated_at": now,
+            "status": status, "instance_id": "core-m4-bridge", "updated_at": old_time(now),
             "topic_creation_control": 0}),
         );
         if let Some(u) = existing.get(&update) {
@@ -857,7 +900,7 @@ pub fn core_to_old(
             &json!({"chat_id": chat, "thread_id": thread, "human_id": human,
             "id": format!("core-goal-{}", g["revision"]), "objective": g["objective"],
             "status": g["status"], "parent_instruction": "", "rounds": rounds,
-            "pending_dispatch": 0, "updated_at": now, "detail": detail.to_string()}),
+            "pending_dispatch": 0, "updated_at": old_time(now), "detail": detail.to_string()}),
         );
         if let Some(old) = table_rows(base, "gateway_goals").into_iter().next() {
             for k in ["id", "parent_instruction", "last_instruction"] {
@@ -1359,12 +1402,22 @@ fn back_of_instruction(
     now: &str,
 ) -> Result<(Option<&'static str>, Value), BridgeError> {
     let phase = o["phase"]["phase"].as_str().unwrap_or_default();
+    let original = o["id"].as_str().unwrap_or_default();
+    let instruction = o["dedup"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("instruction:"))
+        .unwrap_or_default();
     let back = match phase {
         "resolved" if o["phase"]["action"] == "dismissed" => "cancelled",
-        "answered" | "resolved" => "accepted",
-        // Exposed to the harness, or answered with nothing for its
-        // audience: never retried automatically.
-        "uncertain" | "submitting" | "accepted" | "unanswered" | "reconciliation" => "uncertain",
+        // The owner settled it.
+        "resolved" => "accepted",
+        "answered" if instruction_settles(core, bundle, o, instruction) => "accepted",
+        // Exposed to the harness, answered with nothing for its audience, or
+        // answered with a declaration that defers it or completes nothing
+        // (it stays open in the old engine): never retried automatically.
+        "answered" | "uncertain" | "submitting" | "accepted" | "unanswered" | "reconciliation" => {
+            "uncertain"
+        }
         "interrupted" => "cancelled",
         "queued" | "retained_unsent" => return Ok((None, Value::Null)),
         other => {
@@ -1373,10 +1426,12 @@ fn back_of_instruction(
             )));
         }
     };
-    let original = o["id"].as_str().unwrap_or_default();
-    // History only for an answer there is; the import binds the instruction
-    // to that turn.
-    if back == "accepted" && !answer_of(core, original).is_empty() {
+    // History for every answer there is (C2); the import binds the
+    // instruction to that turn.
+    if matches!(phase, "answered" | "resolved")
+        && back != "cancelled"
+        && !answer_of(core, original).is_empty()
+    {
         answer_turn(core, bundle, o, session, human, now);
         return Ok((Some(back), json!(format!("core:{original}"))));
     }
@@ -1427,7 +1482,7 @@ fn carry_back(
                 obj(
                     &json!({"id": id, "human_id": human, "session_id": session, "native_thread": "",
                     "local_turn": null, "retired": 0, "doc": doc, "instance_id": "core-m4-bridge",
-                    "created_at": now}),
+                    "created_at": old_time(now)}),
                 )
             });
             let previous = row.get("phase").and_then(Value::as_str).map(outcome);
@@ -1482,7 +1537,7 @@ fn carry_back(
             let state = ["submitted", "retained"][usize::from(retained)];
             let row = obj(
                 &json!({"dedup": dedup, "chat_id": chat, "thread_id": thread,
-                "human_id": human, "text": o["text"], "phase": state, "updated_at": now}),
+                "human_id": human, "text": o["text"], "phase": state, "updated_at": old_time(now)}),
             );
             if bundle["tables"]["engine_flag_returns"].is_null() {
                 bundle["tables"]["engine_flag_returns"] = json!({

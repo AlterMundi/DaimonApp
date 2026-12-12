@@ -306,9 +306,12 @@ fn everything_the_contract_names_is_carried_both_ways() {
             && t[3] == "checked: the result holds"),
         "{turns:?}"
     );
+    // An answer without a declaration is an unconfirmed final under the
+    // native receiver's rule (M5 review r1): the instruction stays open, its
+    // answer kept as evidence in history.
     assert_eq!(
         back.bundle["instruction_outcomes"],
-        json!([{"id": "in1", "phase": "accepted", "turn": "core:o-instr-in1"}])
+        json!([{"id": "in1", "phase": "uncertain", "turn": "core:o-instr-in1"}])
     );
     // The row is carried as the base had it; its outcome (above) is what the
     // import applies to the live row, whenever that row was created.
@@ -908,4 +911,98 @@ fn a_cross_session_return_keeps_its_event_id_both_ways() {
                 .is_none_or(|o| o.iter().all(|o| o["id"] != "x1"))
         );
     }
+}
+
+/// M5 findings 3 and 4: an instruction the new core answered with a
+/// declaration that defers it stays open in the old engine (`uncertain`,
+/// never run again), one whose declaration completes it is `accepted`; its
+/// history turn carries the answer without the declaration; every time
+/// written back is in the old engine's own format.
+#[test]
+fn a_deferred_answer_leaves_the_instruction_open_and_rows_get_old_engine_times() {
+    let core_bundle = old_to_core(&rich(), &target()).unwrap();
+    // A turns table with the old engine's time columns, as a live store has.
+    let mut base = rich();
+    {
+        let t = &mut base["tables"]["turns"];
+        t["columns"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!("started_at"), json!("completed_at")]);
+        for r in t["rows"].as_array_mut().unwrap() {
+            r.as_array_mut().unwrap().extend([json!(null), json!(null)]);
+        }
+        // The instruction's retained request id, as the old store keeps it.
+        let i = &mut base["tables"]["interaction_instructions"]["rows"][0];
+        i[5] = json!(json!({"text": "please check the result", "requests": ["s1"]}).to_string());
+    }
+    stamp(&mut base);
+    let template = core_bundle.docs["delivery"]
+        .values()
+        .next()
+        .cloned()
+        .expect("a delivery doc to copy");
+    for (claim, expected) in [
+        (
+            r#"{"requests":["s1"],"covered":["in1"],"completed":[],"deferred":["in1"]}"#,
+            "uncertain",
+        ),
+        (
+            r#"{"requests":["s1"],"covered":["in1"],"completed":["s1"],"deferred":[]}"#,
+            "accepted",
+        ),
+        // M5 review r1 (2): its request completed, but the declaration
+        // covers another instruction: open, never run again.
+        (
+            r#"{"requests":["s1"],"covered":["in2"],"completed":["s1"],"deferred":[]}"#,
+            "uncertain",
+        ),
+    ] {
+        let mut docs = core_bundle.docs.clone();
+        docs.get_mut("original")
+            .unwrap()
+            .get_mut("o-instr-in1")
+            .unwrap()["phase"] = json!({"phase": "answered"});
+        let mut d = template.clone();
+        d["id"] = json!("d-n-answer");
+        d["kind"] = json!("answer");
+        d["covers"] = json!(["o-instr-in1"]);
+        d["text"] = json!(format!(
+            "Not finished yet.\n\n<daimon-result>{claim}</daimon-result>"
+        ));
+        docs.get_mut("delivery")
+            .unwrap()
+            .insert("d-n-answer".into(), d);
+        let changed =
+            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+        let back = core_to_old(&changed, &base, "@1797085806").unwrap();
+        assert!(back.carry_instructions.is_empty(), "never run again");
+        assert_eq!(
+            back.bundle["instruction_outcomes"],
+            json!([{"id": "in1", "phase": expected, "turn": "core:o-instr-in1"}]),
+            "{claim}"
+        );
+        let t = &back.bundle["tables"]["turns"];
+        let cols: Vec<&str> = t["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        let row = t["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == "core:o-instr-in1")
+            .expect("its history turn");
+        let field = |name: &str| &row[cols.iter().position(|c| *c == name).unwrap()];
+        assert_eq!(field("assistant_text"), "Not finished yet.");
+        assert_eq!(field("started_at"), "2026-12-12T14:30:06.000000000+00:00");
+        assert_eq!(field("completed_at"), "2026-12-12T14:30:06.000000000+00:00");
+    }
+    assert_eq!(
+        daimon_continuity_bridge::old_time("@0"),
+        "1970-01-01T00:00:00.000000000+00:00"
+    );
+    assert_eq!(daimon_continuity_bridge::old_time("x"), "x");
 }
