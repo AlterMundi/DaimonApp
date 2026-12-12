@@ -398,6 +398,33 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False
             with sqlite3.connect(j.root / "state.sqlite") as db:
                 db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?) WHERE id=?",
                            (f'gateway:claude:{root}', steer))
+            # The receipt lasts as long as its native session (M5 review r5).
+            def later_turn(thread):
+                with sqlite3.connect(j.root / "state.sqlite") as db:
+                    return db.execute("""INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at,
+                        execution_harness,execution_generation,native_thread_id)
+                        SELECT session_id,from_user_id,'later','completed',started_at,started_at,'claude',
+                               execution_generation,? FROM turns WHERE id=?""", (thread, turn)).lastrowid
+            # A renewal recorded after the receipt's turn invalidates it at
+            # once, before any successor session answers.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("""INSERT INTO claude_native_renewals(session_id,generation,predecessor_turn,original)
+                    SELECT session_id,execution_generation,id,'renewal-original' FROM turns WHERE id=?""", (turn,))
+            refused = j.read('creation', 'empty', json.dumps(owner), ok=False)
+            assert 'renewed' in json.dumps(refused), refused
+            assert j.topic_calls == 0
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("DELETE FROM claude_native_renewals WHERE original='renewal-original'")
+            # A successor session that already answered: refused too.
+            successor = later_turn('successor-native-session')
+            refused = j.read('creation', 'empty', json.dumps(owner), ok=False)
+            assert 'renewed' in json.dumps(refused), refused
+            assert j.topic_calls == 0
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("DELETE FROM turns WHERE id=?", (successor,))
+            # Later turns of the same native session keep it valid.
+            later_turn(native)
+            later_turn(native)
             created = j.read('creation', 'empty', json.dumps(owner))['result']
             assert created['kind'] == 'created_empty_destination' and created['selector'] == 't77', created
             assert created['binding']['model'] == 'astra-fixture'

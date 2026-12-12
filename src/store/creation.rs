@@ -1266,6 +1266,10 @@ fn direct_portable_creation_original_on(
         instruction.target == origin && bound,
         "Original topic rebound after the retained input"
     );
+    anyhow::ensure!(
+        claude_receipt_current_on(conn, &instruction)?,
+        "Direct original's native session was renewed"
+    );
     let source = super::routing::source_on(conn, &parent, human)?;
     let captured = crate::telegram::Update::from_journal(&payload, None)?;
     let message = captured.message.context("Original message missing")?;
@@ -1310,6 +1314,37 @@ fn steered_original_turn_on(
             )?
             && super::interaction::target_execution_allowed_on(conn, instruction)?,
     )
+}
+
+/// A Claude receipt is valid while its native session is still the topic's
+/// current one (M5 review r5): read in the creation's own transaction, the
+/// latest Claude turn of the current generation is in the receipt's native
+/// session, and no renewal was recorded at or after the receipt's turn. A
+/// renewal invalidates it from the moment it is recorded, before the
+/// successor session answers; later turns of the same session do not.
+fn claude_receipt_current_on(
+    conn: &Connection,
+    instruction: &crate::interaction::Instruction,
+) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turns t
+            JOIN conversation_entry_generations g ON g.session_id=t.session_id
+            WHERE t.id=?1 AND t.session_id=?2 AND t.native_thread_id=?3
+              AND t.execution_harness='claude' AND t.execution_generation=g.generation
+              AND NOT EXISTS(SELECT 1 FROM claude_native_renewals r
+                             WHERE r.session_id=t.session_id AND r.generation=g.generation
+                               AND r.predecessor_turn>=t.id)
+              AND (SELECT p.native_thread_id FROM turns p
+                    WHERE p.session_id=t.session_id AND p.execution_generation=g.generation
+                      AND p.execution_harness='claude' AND p.native_thread_id IS NOT NULL
+                    ORDER BY p.id DESC LIMIT 1)=t.native_thread_id)",
+        params![
+            instruction.local_turn,
+            instruction.target_session,
+            instruction.native_thread
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 #[allow(clippy::too_many_arguments)]
