@@ -354,36 +354,41 @@ context). The route attributes the creation to one real human original
 (`input_ref` and its topic); the topic is created when Nicolás asks for it.
 Its selector is the stable `#tTHREAD`.
 
-**Driver.** `say-old` and `say-new` wait for the final visible reply, linked
-to the original they sent (on the old engine: the routed instruction's own
-turn completed with its answer; on the new core: the web answer covering the
-original, every part published), require exactly one answer turn, refuse a
-declaration in the visible text and check the expected word (`EXPECT`).
-`preflight` and `r2` check that the old engine can serve the conversation
-and that it is opted in. `r2` runs `prepare-r2` after `begin`.
-`restore-check` restores the topic in isolation and verifies it exactly.
-`close` checks the end state before the test engine is retired. The relay
-forwards messages and drafts only, never reactions.
+**Driver** (after M5 review r2). Its verdicts are bound to what was sent:
+`say-old` waits for the reply in the DaimonApp projection linked to its
+instruction (the worker result), exactly one, after its own turn completed,
+and checks the original kept its text; `say-new` requires one answer turn
+whose parts are exactly one published part per index from 0 to parts−1,
+covering the original sent; both check the expected word on the visible text.
+`control-new` requires the operation accepted and waits for its confirmed
+state. `restore-check` requires the restore exact and holding the inputs and
+instructions captured when they were sent in this run. `close` is bound to
+the run (`run.start`): both owner changes of the run (revisions r+1, r+2)
+with their handovers released in the flag history, every stage's step
+recorded and matched, the stay's originals in the old store, nothing of other
+topics in the flag store, and a relay log (timestamped) that was listening
+before the run began, answers a probe at close and shows zero posts. `stage1`
+and `stage2` run the sequence and stop at the first failed step. The relay
+forwards messages and drafts only.
 
 **Sequence, with the review's checks** (W1, W2: two words chosen at run
 time, never used before):
 
-| Stage | Step | Check |
+| Stage | Step (role) | Check |
 |---|---|---|
-| Before R2 | `say-old "reply with one short sentence"` | a real old-engine answer, one reply |
-| | `say-old "remember the word W1; reply OK"` | taught on the old engine |
-| | `restore-check` | the topic's isolated restore is exact |
+| `stage1 W1` (no flag) | run start | old engine owns the topic at rest |
+| | `say-old` (old-answer) | a real old-engine answer, visible in DaimonApp |
+| | `say-old` teach W1 (teach-w1) | visible reply "OK" |
+| deploy | the flag, opted in for this topic only | canary verified |
+| `stage2 W1 W2` | `restore-check` | exact, with the originals sent in stage 1 |
 | | `preflight` | servable; only this topic opted in |
-| R2 | `r2` | prepared, verify clean, owner `new` revision 1, ledger receipted |
-| After R2 | `say-new "which word did I ask you to remember before? word only" W1` | the new core recalls W1 without being told |
-| | `say-new "remember the word W2; reply OK"` | taught on the new core |
-| | `control-new stop`, `control-new resume` | stopped, then serving |
-| R3 | `r3` | owner `old` revision 2, nothing lost, ledger receipted |
-| After R3 | `say-old "which word did I ask you to remember on the other engine? word only" W2` | the old engine recalls W2 (C3) |
-| Close | `close` | final owner `old`, handover released, the stay's originals in the old store, nothing of other topics in the flag store, zero Telegram posts; only then stop the units |
-
-Each question gets exactly one visible reply attributable to its turn. If
-W2 is not recalled after R3, C3 is still open and the stage fails.
+| | `r2` | prepared, verify clean, owner `new` r+1 |
+| | `say-new` ask W1 (ask-w1) | the new core recalls W1 |
+| | `say-new` teach W2 (teach-w2) | visible reply "OK" |
+| | `control-new stop`, `resume` | each accepted and confirmed |
+| | `r3` | owner `old` r+2, the stay's history prepared for the old session |
+| | `say-old` ask W2 (ask-w2) | the old engine recalls W2 (C3) |
+| | `close` | bound to the run (above); only then stop the units |
 
 **Commands** (CHAT=160773344; UPDATE and ORIGIN_TOPIC from the human's
 request; THREAD from the creation result):
@@ -397,8 +402,10 @@ $G creation empty '{"input_ref": UPDATE, "origin_topic": ORIGIN_TOPIC, "name": "
 $G creation status-original UPDATE           # phase ready, topic THREAD
 # plan.json / entry.json from the templates with KEY=CHAT:THREAD
 M="python3 -I $PKG/scripts/m5_move.py $ST/plan.json"
-$M say-old "M5 Test: reply with one short sentence."
-$M say-old "M5 Test: remember the word W1 and reply OK." OK
+# the relay first: its log must cover the whole run (close checks it)
+systemd-run --user --unit=daimon-core-m5-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
+  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18796 --chat CHAT --thread THREAD --log $ST/relay.log
+$M stage1 W1
 # the flag, opted in for this topic only, on a fresh store
 T=~/.config/daimon-deploy/gateway/gateway.toml.in; cp $T $T.before-m5-rerun
 sed "s|@KEY@|CHAT:THREAD|" $ST/gateway-engine-flag.toml.in >> $T
@@ -406,18 +413,9 @@ python3 $DDIR/daimon_deploy.py gateway tag --push
 python3 $DDIR/daimon_deploy.py gateway build --tag gateway-2026.12.DD.N
 python3 $DDIR/daimon_deploy.py gateway deploy --tag gateway-2026.12.DD.N --launch   # canary verified, watch ok
 # fill plan.json again from the template: @RELEASE@ is now the flagged release
-# package from master (#1539 merged) + this branch; relay and entry units
-systemd-run --user --unit=daimon-core-m5-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
-  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18796 --chat CHAT --thread THREAD --log $ST/relay.log
+# the new core (package from master with #1539 + this branch)
 systemd-run --user --unit=daimon-core-m5 --collect $PKG/bin/daimon-test-entry $ST/entry.json
-$M restore-check; $M preflight; $M status
-$M r2
-$M say-new "M5 Test: which word did I ask you to remember before? Answer with the word only." W1
-$M say-new "M5 Test: remember the word W2 and reply OK." OK
-$M control-new stop; $M control-new resume
-$M r3
-$M say-old "M5 Test: which word did I ask you to remember on the other engine? Answer with the word only." W2
-$M close && systemctl --user stop daimon-core-m5 daimon-core-m5-relay
+$M stage2 W1 W2 && systemctl --user stop daimon-core-m5 daimon-core-m5-relay
 # the flag stays only if owners = [CHAT:THREAD] and nothing of other topics is in the store
 # (close checks it); otherwise restore $T.before-m5-rerun and redeploy
 ```

@@ -15,6 +15,7 @@ getUpdates is refused: the old engine's TeleDaimon stays the only poller.
 import argparse
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +35,12 @@ def main():
     a = p.parse_args()
     token = open(a.token_file).read().strip()
     host, port = a.listen.rsplit(':', 1)
-    log = open(a.log, 'a', buffering=1) if a.log else sys.stderr
+    out = open(a.log, 'a', buffering=1) if a.log else sys.stderr
+
+    def note(entry):
+        # Every line carries its time, so the driver's close can tell that the
+        # log covers the whole run (M5 review r2).
+        print(json.dumps({'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), **entry}), file=out)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -49,6 +55,7 @@ def main():
             self.wfile.write(data)
 
         def do_GET(self):
+            note({'probe': self.path})
             self.reply(403, {'ok': False, 'description': 'relay: writes only'})
 
         def do_POST(self):
@@ -59,10 +66,10 @@ def main():
             except ValueError:
                 return self.reply(400, {'ok': False, 'description': 'relay: bad json'})
             if method not in ALLOWED or not self.path.startswith('/bot/'):
-                print(json.dumps({'refused': method}), file=log)
+                note({'refused': method})
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
             if payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
-                print(json.dumps({'refused': method, 'reason': 'not the test conversation'}), file=log)
+                note({'refused': method, 'reason': 'not the test conversation'})
                 return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
             req = urllib.request.Request(f'https://api.telegram.org/bot{token}/{method}', data=body,
                                          headers={'Content-Type': 'application/json'}, method='POST')
@@ -73,7 +80,7 @@ def main():
                 code, out = e.code, e.read()
             except OSError as e:
                 return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
-            print(json.dumps({'method': method, 'status': code}), file=log)
+            note({'method': method, 'status': code})
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(out)))
@@ -81,7 +88,7 @@ def main():
             self.wfile.write(out)
 
     server = ThreadingHTTPServer((host, int(port)), Handler)
-    print(json.dumps({'listen': f'{host}:{server.server_address[1]}'}), file=log)
+    note({'listen': f'{host}:{server.server_address[1]}'})
     server.serve_forever()
 
 
