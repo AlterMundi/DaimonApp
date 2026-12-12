@@ -38,6 +38,7 @@ mod conversation_inputs;
 mod conversation_requests;
 mod creation;
 mod dialogue;
+mod engine_flag_history;
 mod execution_status;
 mod foreground;
 mod forum;

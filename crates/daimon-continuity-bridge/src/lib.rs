@@ -662,26 +662,33 @@ fn answers(core: &ConversationBundle, id: &str) -> Vec<String> {
         .collect()
 }
 
-/// How the old engine keeps an instruction the new core answered (M5
-/// finding 3, the old engine's rule `daimon_engine_flag::disposition`): no
-/// declaration, or one that completes its requests, settles it
-/// (`accepted`); one that defers it or completes nothing leaves it open.
-fn instruction_settles(core: &ConversationBundle, original: &str, instruction: &str) -> bool {
-    let declared: Vec<_> = answers(core, original)
+/// How the old engine keeps an instruction the new core answered: the
+/// native receiver's rule (`daimon_engine_flag::disposition`, as the test
+/// entry's emitter applies it; M5 review r1) with the instruction's retained
+/// request ids. Settled (`accepted`) when a declaration covers it (by a
+/// request id, the instruction or the original) and completes one of its
+/// requests; any other answer of the new core (none, another instruction
+/// covered, progress) leaves it open, kept as evidence. One the new core
+/// never answered itself (it arrived answered) keeps its state.
+fn instruction_settles(core: &ConversationBundle, old: &Value, o: &Value, instr: &str) -> bool {
+    // Its retained requests: the instruction's own, and the session request
+    // it executes, named in its author (the obligation's id).
+    let mut requests: Vec<String> = table_rows(old, "interaction_instructions")
         .iter()
-        .filter_map(|text| daimon_core::declaration::split(text).1)
-        .collect();
-    declared.is_empty()
-        || declared.iter().any(|d| {
-            !d.deferred.iter().any(|id| id == instruction)
-                && !d.completed.is_empty()
-                && d.completed.iter().all(|id| d.requests.contains(id))
-        })
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(instr))
+        .and_then(|r| serde_json::from_value(parsed(r.get("doc"))["requests"].clone()).ok())
+        .unwrap_or_default();
+    requests.extend(
+        daimon_core::declaration::request_of(o["author"]["name"].as_str().unwrap_or(""))
+            .map(str::to_owned),
+    );
+    let orig = o["id"].as_str().unwrap_or_default();
+    daimon_core::declaration::completes(&answers(core, orig), &[instr, orig], &requests)
 }
 
 /// The answer as history keeps it: what a person could read, no declaration.
 fn answer_of(core: &ConversationBundle, id: &str) -> String {
-    let parts: Vec<String> = answers(core, id)
+    let parts: Vec<_> = answers(core, id)
         .iter()
         .map(|t| daimon_core::declaration::strip(t))
         .collect();
@@ -1404,7 +1411,7 @@ fn back_of_instruction(
         "resolved" if o["phase"]["action"] == "dismissed" => "cancelled",
         // The owner settled it.
         "resolved" => "accepted",
-        "answered" if instruction_settles(core, original, instruction) => "accepted",
+        "answered" if instruction_settles(core, bundle, o, instruction) => "accepted",
         // Exposed to the harness, answered with nothing for its audience, or
         // answered with a declaration that defers it or completes nothing
         // (it stays open in the old engine): never retried automatically.

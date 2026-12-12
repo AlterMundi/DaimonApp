@@ -371,6 +371,7 @@ pub(super) async fn process_turn(
     if !super::tribu::prepare(&shared, &mut queued).await? {
         return Ok(());
     }
+    super::engine_flag_history::prepare(&shared, &mut queued)?;
     let session = shared.store.ensure_session(
         queued.request.session_key,
         queued.request.from_user_id,

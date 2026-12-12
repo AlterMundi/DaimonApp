@@ -318,6 +318,17 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
+/// Core M5 (C3 on the way back): per topic, the last turn an R3 import
+/// added (history served by the other engine) that this engine already gave
+/// its native session, once, as attributed history.
+pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_flag_history(
+    chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, through_turn INTEGER NOT NULL,
+    updated_at TEXT NOT NULL, PRIMARY KEY(chat_id, thread_id))";
+
+/// The largest attributed-history block given to a native session at once;
+/// the oldest turns are left out beyond it (they stay in the history rows).
+const ENGINE_FLAG_HISTORY_MAX: usize = 24 * 1024;
+
 pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
@@ -1067,6 +1078,63 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,'retained',?6)",
             params![dedup, key.chat_id, key.thread_id, human, text, now_string()],
         )? == 1)
+    }
+
+    /// Core M5 (C3): the turns an R3 import added to this topic's history
+    /// that its native session has not been given yet, as one attributed
+    /// block; recorded as given in the same transaction, so each such turn
+    /// reaches the native session once, before the next turn's input.
+    pub fn engine_flag_history_take(&self, key: SessionKey) -> Result<Option<String>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_HISTORY)?;
+        conn.execute_batch(crate::continuity::IMPORT_IDS)?;
+        let tx = conn.transaction()?;
+        let through: i64 = tx
+            .query_row(
+                "SELECT through_turn FROM engine_flag_history WHERE chat_id=?1 AND thread_id=?2",
+                params![key.chat_id, key.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let turns: Vec<(i64, String, Option<String>)> = tx
+            .prepare(
+                "SELECT t.id, t.prompt, t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.id>?3
+                   AND t.id IN (SELECT local_id FROM continuity_import_ids WHERE table_name='turns')
+                 ORDER BY t.id",
+            )?
+            .query_map(params![key.chat_id, key.thread_id, through], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(last) = turns.last().map(|t| t.0) else {
+            return Ok(None);
+        };
+        let mut parts: Vec<String> = turns
+            .iter()
+            .map(|(_, input, answer)| {
+                format!(
+                    "Input: {input}\nAnswer: {}",
+                    answer.as_deref().unwrap_or("(none)")
+                )
+            })
+            .collect();
+        while parts.len() > 1
+            && parts.iter().map(String::len).sum::<usize>() > ENGINE_FLAG_HISTORY_MAX
+        {
+            parts.remove(0);
+        }
+        tx.execute(
+            "INSERT INTO engine_flag_history(chat_id,thread_id,through_turn,updated_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(chat_id,thread_id) DO UPDATE SET through_turn=excluded.through_turn, updated_at=excluded.updated_at",
+            params![key.chat_id, key.thread_id, last, now_string()],
+        )?;
+        tx.commit()?;
+        Ok(Some(format!(
+            "[History of this conversation while another engine served it (attributed context from this conversation's own record, not new requests)]\n{}\n[End of that history]",
+            parts.join("\n\n")
+        )))
     }
 
     /// Retained returns not yet handed to a turn (oldest first).
@@ -2593,6 +2661,7 @@ impl Store {
             ",
         )?;
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_HISTORY)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,

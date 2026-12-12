@@ -46,3 +46,27 @@ pub fn split(text: &str) -> (&str, Option<Declaration>) {
 pub fn strip(text: &str) -> String {
     split(text).0.to_string()
 }
+
+/// The native receiver's resolution for one instruction answered by the
+/// texts given (`daimon_engine_flag::disposition`): settled when a
+/// declaration covers it (by one of `names` or of its `requests`) and
+/// completes one of its requests. No answer at all keeps it settled (it
+/// arrived answered); any other answer leaves it open.
+pub fn completes(texts: &[String], names: &[&str], requests: &[String]) -> bool {
+    texts.is_empty()
+        || texts.iter().filter_map(|t| split(t).1).any(|d| {
+            d.covered
+                .iter()
+                .any(|id| names.contains(&id.as_str()) || requests.contains(id))
+                && d.completed.iter().any(|id| requests.contains(id))
+        })
+}
+
+/// The session request an original executes, named in its author
+/// (`session_request <request> from <conversation>`).
+pub fn request_of(author: &str) -> Option<&str> {
+    let (id, _) = author
+        .strip_prefix("session_request ")?
+        .split_once(" from ")?;
+    Some(id)
+}

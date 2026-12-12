@@ -106,6 +106,11 @@ const RULES: &[(&str, Class, &str)] = &[
         "chat_id=:c AND thread_id=:t",
     ),
     (
+        "engine_flag_history",
+        C("C2 C3 history given back to the native session (core M5)"),
+        "chat_id=:c AND thread_id=:t",
+    ),
+    (
         "interaction_results",
         C("C2 C4 results"),
         "local_turn IN @TURNS",
@@ -2061,6 +2066,7 @@ fn merge(
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
     conn.execute_batch(IMPORT_IDS)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Into a live store (R3): rows the other engine added get this store's
@@ -2742,6 +2748,7 @@ const USAGE: &str = "Usage:
   continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
   continuity import BUNDLE (--config CFG | --store DB)
   continuity summary BUNDLE
+  continuity prepare-r2 --config CFG --topic CHAT:THREAD
 Every write must leave the storage floor free (default 100 GiB).";
 
 struct Args {
@@ -2864,6 +2871,39 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
     let args = parse(args.get(1..).unwrap_or_default())?;
     let print = |v: &Value| println!("{}", serde_json::to_string_pretty(v).expect("json"));
     match command {
+        // R2 step 5 (core M4 review r11, M5 review r1): the selected topic's
+        // open session requests enter the ledger, by id, before its owner
+        // changes; only for a topic opted in by the profile and with a
+        // handover to the new engine in progress.
+        "prepare-r2" => {
+            let config_path = args.options.get("config").context(USAGE)?;
+            let topic = args.options.get("topic").context(USAGE)?;
+            let (chat, thread) = topic.split_once(':').context("--topic CHAT:THREAD")?;
+            let (chat, thread): (i64, i64) = (chat.parse()?, thread.parse()?);
+            let config: crate::config::Config =
+                toml::from_str(&std::fs::read_to_string(config_path)?)?;
+            let flag = config
+                .engine_flag
+                .context("The profile has no [engine_flag]")?;
+            let key = daimon_engine_flag::ConversationKey::topic(chat, thread);
+            anyhow::ensure!(
+                flag.topics.iter().any(|t| t == "*" || t == key.as_str()),
+                "{key} is not opted in to the engine flag ([engine_flag] topics)"
+            );
+            let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+            let handover = ledger
+                .handover(&key)?
+                .filter(|h| h.to == daimon_engine_flag::Engine::New)
+                .with_context(|| format!("No handover of {key} to the new engine in progress"))?;
+            let conn = open_read_only(&store_path(&args)?)?;
+            let caller = crate::models::SessionKey::new(chat, Some(thread));
+            let mut registered = Vec::new();
+            for o in crate::store::open_requests_on(&conn, Some(caller))? {
+                ledger.register_obligation(&o, crate::engine_flag::now())?;
+                registered.push(o.id);
+            }
+            print(&json!({"ok": true, "handover": handover.id, "registered": registered}));
+        }
         "snapshot" => {
             let out = PathBuf::from(args.options.get("out").context(USAGE)?);
             let bytes = snapshot(&store_path(&args)?, &out, floor(&args)?)?;
@@ -2888,22 +2928,8 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 (None, None, true) => None,
                 _ => bail!("Select one of --topic, --session or --all\n{USAGE}"),
             };
-            // R2 with the profile (core M4, review r11): the topic's open
-            // session requests are in the ledger, by id, before it moves.
-            if let (Some(Selector::Topic { chat, thread }), Some(config)) =
-                (&selector, args.options.get("config"))
-            {
-                let config: crate::config::Config =
-                    toml::from_str(&std::fs::read_to_string(config)?)?;
-                if let Some(flag) = config.engine_flag {
-                    let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
-                    let conn = open_read_only(&store)?;
-                    let caller = crate::models::SessionKey::new(*chat, Some(*thread));
-                    for o in crate::store::open_requests_on(&conn, Some(caller))? {
-                        ledger.register_obligation(&o, crate::engine_flag::now())?;
-                    }
-                }
-            }
+            // An export only reads: the ledger is written by `prepare-r2`
+            // (M5 review r1), never here.
             let goals = native_goal_reads(&args)?;
             let mut written = Vec::new();
             let (mut with_losses, mut inconclusive) = (0, 0);

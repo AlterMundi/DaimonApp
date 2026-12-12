@@ -133,8 +133,12 @@ def export_old(store, key, out, config=None):
     bridge refuses to translate it."""
     out = pathlib.Path(out)
     # With the old engine's profile (R2): its store, and the topic's open
-    # requests registered in the engine flag ledger by id (review r11).
+    # requests registered in the engine flag ledger by id before the move
+    # (review r11), by the explicit R2 step; the export itself only reads
+    # (M5 review r1).
     source = ['--config', config] if config else ['--store', store]
+    if config:
+        cli(OLD, 'continuity', 'prepare-r2', '--config', config, '--topic', key)
     probe = out.with_name(out.name + '.probe.json.gz')
     cli(OLD, 'continuity', 'export', *source, '--topic', key, '--out', probe, '--floor-gb', '0')
     with gzip.open(probe) as f:
@@ -216,7 +220,7 @@ def real_old_engine_flip():
         f.flag('release', h['id'])
         obs = new.wait('served on the new engine', lambda o: all(
             any(x['dedup'] == d and x['outcome'] == 'settled' for x in o['originals']) for d in (f'tg:{u2}', 'ret:1')), timeout=30)
-        u3 = f.say('After the move')
+        u3 = f.say('After the move: remember the word tamarindo')
         obs = new.wait('new engine answers', lambda o: any(x['dedup'] == f'tg:{u3}' and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
         assert sum(ANSWER in m['text'] for m, _ in old.messages if m.get('message_thread_id') == 7) == 1, 'the old engine answered after the move'
         for u in (u2, u3):
@@ -331,6 +335,14 @@ def real_old_engine_flip():
             old.process.kill()
             print('stderr', old.process.communicate(timeout=10)[1][-2500:])
             raise
+        # C3 on the way back (M5 review r1): the old engine resumed its own
+        # pre-move native session; what was said on the new core reaches it
+        # once, as attributed history, before the next turn's input.
+        def given(word):
+            with old.lock:
+                sent = [m.get('params') for m in old.rpc if m.get('method') in ('turn/start', 'turn/steer')]
+            return sum(word in json.dumps(p) for p in sent)
+        assert given('tamarindo') == 1, f'the word taught on the new core reached the old native session {given("tamarindo")} times'
         outcomes, _ = f.old_outcomes()
         for u, _ in f.sent:
             assert outcomes.get(f'telegram:{u}') == 'settled', (u, outcomes)
@@ -512,9 +524,21 @@ def real_daimonapp_send():
         # Run here means sent to the native harness; a history turn the
         # import wrote for the new engine's answer is not a run (M5: answered
         # web originals become history turns).
-        def runs(needle):
-            return sum(1 for m, p in list(old.packets) if m in ('turn/start', 'turn/steer') and needle in json.dumps(p))
+        # The history the other engine served reaches the old native session
+        # once, as attributed history (C3, M5 review r1): that is not a run.
+        def runs(needle, history=False):
+            n = 0
+            for m, p in list(old.packets):
+                if m not in ('turn/start', 'turn/steer'):
+                    continue
+                text = json.dumps(p)
+                block, marker, rest = text.partition('[End of that history]')
+                if not marker:
+                    block, rest = '', text
+                n += needle in (block if history else rest)
+            return n
         assert runs(bare) == 0, 'the old engine ran the message sent without a client id'
+        assert runs(bare, history=True) <= 1, 'the history reached the old native session more than once'
         assert runs(text) == 0, 'the old engine ran it again'
     finally:
         if new:
@@ -635,7 +659,7 @@ class Sessions2:
     core configured for both: R2/R3 of either, session requests from Alpha
     to Beta, and the observations the cross-session oracle compares."""
 
-    def __init__(self, telegram=False):
+    def __init__(self, telegram=False, topics='["*"]'):
         from session_requests_io import Sessions  # the old engine with two topic sessions
         self.tmp = tempfile.TemporaryDirectory(prefix='core-flip-x-')
         self.root = pathlib.Path(self.tmp.name)
@@ -653,7 +677,7 @@ class Sessions2:
         self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails),
                             'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails)}
         with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = ["*"]\n')
+            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = {topics}\n')
         self.new = None
         self.bases = {}
         j = self.j
@@ -1140,7 +1164,47 @@ def failed_dispatch_does_not_hold_the_handover():
         x.close()
 
 
-run([*[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
+def export_reads_and_prepare_r2_registers():
+    """M5 review r1 (1): an ordinary export only reads (a topic not opted in
+    leaves the ledger empty, also exported with the profile); the explicit R2
+    step brings the selected topic's open requests into the ledger before its
+    owner changes, only when the topic is opted in and its handover is
+    current."""
+    import sqlite3
+    x = Sessions2(topics='["0:9"]')
+    try:
+        request = x.request('M5 r1: Alpha asks Beta while neither is opted in')
+
+        def rows():
+            with sqlite3.connect(x.store) as db:
+                return db.execute('SELECT COUNT(*) FROM obligations').fetchone()[0]
+        assert rows() == 0, 'the old engine wrote the ledger for a topic not opted in'
+        cli(OLD, 'continuity', 'export', '--config', x.j.config, '--topic', x.alpha,
+            '--out', x.root / 'foreign.json.gz', '--floor-gb', '0')
+        assert rows() == 0, 'an export wrote the ledger'
+
+        def prepare(config):
+            r = subprocess.run([OLD, 'continuity', 'prepare-r2', '--config', str(config), '--topic', x.alpha],
+                               capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout
+        opted = x.root / 'opted.toml'
+        opted.write_text(pathlib.Path(x.j.config).read_text().replace('topics = ["0:9"]', f'topics = ["{x.alpha}"]'))
+        assert prepare(x.j.config)[0] != 0, 'prepared a topic not opted in'
+        assert prepare(opted)[0] != 0, 'prepared without a handover'
+        assert rows() == 0
+        h = x.flag('begin', x.alpha, 'new', 600000)
+        code, out = prepare(opted)
+        assert code == 0, out
+        assert json.loads(out)['registered'] == [request], out
+        assert x.obligation_state(request) == 'open'
+        assert x.flag('owner', x.alpha)['engine'] == 'old', 'the owner changed'
+        x.flag('abort', h['id'], 'test done')
+    finally:
+        x.close()
+
+
+run([('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
+     *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
      ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),
      ('M4 a dispatch failing after its admission does not hold Beta\'s handover (r11 3)', failed_dispatch_does_not_hold_the_handover),

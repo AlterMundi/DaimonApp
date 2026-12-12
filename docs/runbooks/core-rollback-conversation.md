@@ -53,7 +53,10 @@ land.
     journaled for good, so the old engine never runs them a second time,
     including retained instructions and returns of its own store that the
     new engine already served.
-11. **Live exchange** (§2).
+11. **Live exchange** (§2). The old engine resumes its own native session
+    from before the move; the turns the new engine served (the history the
+    import added) reach that session once, as attributed history, before the
+    next turn's input (C3 on the way back, M5 review r1).
 
 Stops and crashes behave as in R2: a stop before the flip leaves the
 conversation on the new engine; a crash leaves the owner the record names;

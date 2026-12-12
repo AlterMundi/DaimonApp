@@ -306,9 +306,12 @@ fn everything_the_contract_names_is_carried_both_ways() {
             && t[3] == "checked: the result holds"),
         "{turns:?}"
     );
+    // An answer without a declaration is an unconfirmed final under the
+    // native receiver's rule (M5 review r1): the instruction stays open, its
+    // answer kept as evidence in history.
     assert_eq!(
         back.bundle["instruction_outcomes"],
-        json!([{"id": "in1", "phase": "accepted", "turn": "core:o-instr-in1"}])
+        json!([{"id": "in1", "phase": "uncertain", "turn": "core:o-instr-in1"}])
     );
     // The row is carried as the base had it; its outcome (above) is what the
     // import applies to the live row, whenever that row was created.
@@ -929,6 +932,9 @@ fn a_deferred_answer_leaves_the_instruction_open_and_rows_get_old_engine_times()
         for r in t["rows"].as_array_mut().unwrap() {
             r.as_array_mut().unwrap().extend([json!(null), json!(null)]);
         }
+        // The instruction's retained request id, as the old store keeps it.
+        let i = &mut base["tables"]["interaction_instructions"]["rows"][0];
+        i[5] = json!(json!({"text": "please check the result", "requests": ["s1"]}).to_string());
     }
     stamp(&mut base);
     let template = core_bundle.docs["delivery"]
@@ -944,6 +950,12 @@ fn a_deferred_answer_leaves_the_instruction_open_and_rows_get_old_engine_times()
         (
             r#"{"requests":["s1"],"covered":["in1"],"completed":["s1"],"deferred":[]}"#,
             "accepted",
+        ),
+        // M5 review r1 (2): its request completed, but the declaration
+        // covers another instruction: open, never run again.
+        (
+            r#"{"requests":["s1"],"covered":["in2"],"completed":["s1"],"deferred":[]}"#,
+            "uncertain",
         ),
     ] {
         let mut docs = core_bundle.docs.clone();
@@ -964,6 +976,7 @@ fn a_deferred_answer_leaves_the_instruction_open_and_rows_get_old_engine_times()
         let changed =
             daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
         let back = core_to_old(&changed, &base, "@1797085806").unwrap();
+        assert!(back.carry_instructions.is_empty(), "never run again");
         assert_eq!(
             back.bundle["instruction_outcomes"],
             json!([{"id": "in1", "phase": expected, "turn": "core:o-instr-in1"}]),
