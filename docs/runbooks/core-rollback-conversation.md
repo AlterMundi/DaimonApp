@@ -39,7 +39,14 @@ land.
    CONFIG` (the old engine's own profile: its store, its interaction routes and
    its engine flag, so a portable session's return is admitted on its
    route and a withdrawal recorded in the ledger is honoured) writes it into the live store and reads every carried row back. It
-   must report `ok`. The person's shared row (`users`: role and permission)
+   must report `ok`; that includes the stay's history being prepared for
+   the old native session (`history`): a Claude topic gets a seed of origin
+   `engine_history` (context for the same native session, never a renewal of
+   it), any other harness a block bound to the turn it is attached to and
+   consumed when that turn completes. A retry is accepted only when it is the
+   same history (handover, session, digest); if another continuity seed is
+   pending for the topic the import fails, both are kept (this history as
+   `blocked`) and the owner does not change. The person's shared row (`users`: role and permission)
    is referenced, never replaced, so a change made meanwhile stays. Each
    cross-session return the conversation received on the new engine
    (`cross_returns`) is applied with the old engine's own receiver under its
@@ -56,7 +63,7 @@ land.
 11. **Live exchange** (§2). The old engine resumes its own native session
     from before the move; the turns the new engine served (the history the
     import added) reach that session once, as attributed history, before the
-    next turn's input (C3 on the way back, M5 review r1).
+    next turn's input (C3 on the way back, M5 reviews r1-r3).
 
 Stops and crashes behave as in R2: a stop before the flip leaves the
 conversation on the new engine; a crash leaves the owner the record names;
