@@ -532,6 +532,8 @@ jobs:
         run: |
           cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
           python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge
+      - name: The M5 driver's old-engine steps against an isolated Gateway (M5 review r3)
+        run: python3 -B scripts/m5/test_m5_move.py target/release/telecodex target/debug/daimon-engine-flag
   text-io-matrix:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
