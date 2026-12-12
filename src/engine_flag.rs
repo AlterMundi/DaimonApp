@@ -86,7 +86,7 @@ pub(crate) fn key(k: SessionKey) -> ConversationKey {
     ConversationKey::topic(k.chat_id, k.thread_id)
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
@@ -281,6 +281,30 @@ impl EngineFlag {
         Ok(self
             .with(|s| s.pending_events(Engine::Old))?
             .unwrap_or_default())
+    }
+
+    /// Review r10: each side learns the other's withdrawals. Open obligations
+    /// this store says are no longer current are withdrawn in the ledger;
+    /// the ledger's withdrawn ones are withdrawn here. Run on every pass and
+    /// right after a stop.
+    pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
+        let ids = |state: &str| -> Result<Vec<(String, ConversationKey)>> {
+            Ok(self
+                .with(|s| s.obligations_in(state))?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| (o.id, o.requester))
+                .collect())
+        };
+        let open = ids("open")?;
+        let withdrawn: Vec<String> = ids("withdrawn")?.into_iter().map(|(id, _)| id).collect();
+        let open_ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
+        for id in store.engine_flag_reconcile_requests(&open_ids, &withdrawn)? {
+            if let Some((_, requester)) = open.iter().find(|(o, _)| *o == id) {
+                self.with(|s| s.withdraw(requester, Some(&id), now()))?;
+            }
+        }
+        Ok(())
     }
 
     /// The requester's receipt of an event (once; a second call returns the

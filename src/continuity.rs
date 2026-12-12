@@ -2034,7 +2034,7 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         false,
     )?);
     let mut conn = Connection::open(&db)?;
-    merge(&mut conn, bundle, false)?;
+    merge(&mut conn, bundle, false, None)?;
     write_files(bundle, &db)?;
     Ok(db)
 }
@@ -2051,7 +2051,12 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// r8); the requester's own outcomes are applied below.
 const SHARED_ON_LIVE_IMPORT: &[&str] = &["users", "interaction_session_requests"];
 
-fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
+fn merge(
+    conn: &mut Connection,
+    bundle: &Value,
+    live: bool,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
@@ -2127,6 +2132,33 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
     // requester's own instruction and its request linked to it in this
     // transaction. Its execution phase there is its outcome here (below).
     if live {
+        // As the live receiver does (review r10): the per-session route of the
+        // profile, and the ledger's withdrawals reconciled with this store's
+        // requests (either side's stop wins over a later result).
+        let profile = config
+            .and_then(|c| c.interaction.as_ref())
+            .map(|c| crate::store::interaction_profile_on(&tx, c))
+            .transpose()?;
+        let mut withdrawn = Vec::new();
+        if let Some(flag) = config.and_then(|c| c.engine_flag.as_ref()) {
+            let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+            let open = ledger.obligations_in("open")?;
+            withdrawn = ledger
+                .obligations_in("withdrawn")?
+                .into_iter()
+                .map(|o| o.id)
+                .collect();
+            let ids: Vec<String> = open.iter().map(|o| o.id.clone()).collect();
+            for id in crate::store::reconcile_requests_on(&tx, &ids, &withdrawn)? {
+                let requester = &open
+                    .iter()
+                    .find(|o| o.id == id)
+                    .context("obligation")?
+                    .requester;
+                ledger.withdraw(requester, Some(&id), crate::engine_flag::now())?;
+                withdrawn.push(id);
+            }
+        }
         let mut resolved = Vec::new();
         for c in bundle["cross_returns"]
             .as_array()
@@ -2140,16 +2172,18 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
                 executor.and_then(|(c, _)| c.parse().ok()).unwrap_or(0),
                 executor.and_then(|(_, t)| t.parse().ok()),
             );
+            let request = c["request"].as_str().unwrap_or_default();
             let applied = crate::store::cross_return_on(
                 &tx,
                 "core-m4-bridge",
-                None,
-                c["request"].as_str().unwrap_or_default(),
+                profile.as_ref(),
+                request,
                 event,
                 c["completed"].as_bool().unwrap_or(false),
                 "",
                 c["text"].as_str().unwrap_or_default(),
                 executor,
+                withdrawn.iter().any(|w| w == request),
             )?;
             let mut r = c.clone();
             match applied {
@@ -2397,14 +2431,25 @@ fn write_files(bundle: &Value, db: &Path) -> Result<()> {
 /// back; the import is exact when every carried row is in the store as
 /// carried. The bundle comes from this engine's export at the earlier move,
 /// completed by the bridge with what the other engine accepted after it.
+#[cfg(test)]
 pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
+    import_with(bundle, store, None)
+}
+
+/// R3's import with the old engine's profile (`--config`): the routes and the
+/// engine flag the live engine uses (review r10).
+pub(crate) fn import_with(
+    bundle: &Value,
+    store: &Path,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
     let failures = integrity(bundle);
     ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
     let mut conn = Connection::open(store)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     // Files first, by digest (idempotent): a failure leaves no row written.
     write_files(bundle, store)?;
-    let bundle = &merge(&mut conn, bundle, true)?;
+    let bundle = &merge(&mut conn, bundle, true, config)?;
     let mut discrepancies = Vec::new();
     let mut rows = 0usize;
     for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
@@ -3000,7 +3045,15 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
         }
         "import" => {
             let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
-            let report = import(&bundle, &store_path(&args)?)?;
+            // With --config, the profile's interaction routes and engine flag.
+            let config = args
+                .options
+                .get("config")
+                .map(|p| -> Result<crate::config::Config> {
+                    Ok(toml::from_str(&std::fs::read_to_string(p)?)?)
+                })
+                .transpose()?;
+            let report = import_with(&bundle, &store_path(&args)?, config.as_ref())?;
             print(&report);
             ensure!(
                 report["ok"] == json!(true),

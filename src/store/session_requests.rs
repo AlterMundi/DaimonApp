@@ -2713,6 +2713,19 @@ impl Store {
         Ok(Some((kind, result)))
     }
 
+    /// Core M4 (review r10): `reconcile_requests_on` in one transaction.
+    pub(crate) fn engine_flag_reconcile_requests(
+        &self,
+        open: &[String],
+        withdrawn: &[String],
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let stale = reconcile_requests_on(&tx, open, withdrawn)?;
+        tx.commit()?;
+        Ok(stale)
+    }
+
     /// Core M4 (review r8, r9): an event of a cross-session obligation,
     /// applied to the requesting session once (`cross_return_on`).
     #[allow(clippy::too_many_arguments)]
@@ -2725,6 +2738,7 @@ impl Store {
         text: &str,
         executor: SessionKey,
         config: &crate::interaction::InteractionConfig,
+        withdrawn: bool,
     ) -> Result<CrossReturn> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -2738,10 +2752,48 @@ impl Store {
             status,
             text,
             executor,
+            withdrawn,
         )?;
         tx.commit()?;
         Ok(applied)
     }
+}
+
+/// Core M4 (review r10): the requests of the ledger's open obligations
+/// that this store says are no longer current (withdrawn here by a stop, or
+/// of an earlier admission epoch); and the ledger's withdrawn ones still
+/// requested here become withdrawn here. Each side learns the other's
+/// withdrawal.
+pub(crate) fn reconcile_requests_on(
+    tx: &Connection,
+    open: &[String],
+    withdrawn: &[String],
+) -> Result<Vec<String>> {
+    for id in withdrawn {
+        tx.execute(
+            "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
+            [id],
+        )?;
+    }
+    let mut stale = Vec::new();
+    for id in open {
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT phase, doc, human_id FROM interaction_session_requests WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((phase, raw, human)) = row {
+            let call: SessionRequest = serde_json::from_str(&raw)?;
+            if phase == "withdrawn"
+                || (phase == "requested" && current_epoch(tx, human)? != call.epoch)
+            {
+                stale.push(id.clone());
+            }
+        }
+    }
+    Ok(stale)
 }
 
 /// What applying a cross-session event did (review r9).
@@ -2776,7 +2828,8 @@ pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Optio
 /// receiver and by R3's import alike. The effect an earlier application left
 /// is found first (a redelivery, a retry after a lost receipt, R2/R3 of an
 /// applied event: the same instruction, its phase kept). Otherwise the native
-/// path's checks apply (`session_return`): a request no longer requested
+/// path's checks apply (`session_return`): a request the ledger says its
+/// requester withdrew (on either engine), no longer requested here
 /// (withdrawn by a stop, or already returned) or admitted in another epoch
 /// takes no return. Else the return is admitted under `cross:<event>`; a
 /// completed event returns the request with it, a progress or an
@@ -2792,6 +2845,7 @@ pub(crate) fn cross_return_on(
     status: &str,
     text: &str,
     executor: SessionKey,
+    withdrawn: bool,
 ) -> Result<CrossReturn> {
     let found: Option<(String, String, i64)> = tx
         .query_row(
@@ -2807,6 +2861,15 @@ pub(crate) fn cross_return_on(
         return Ok(CrossReturn::Applied(Box::new(i), human));
     }
     let mut call: SessionRequest = serde_json::from_str(&raw)?;
+    // The requester withdrew it on either engine (the ledger says so, review
+    // r10): this store's row follows, and no return is admitted.
+    if withdrawn && phase == "requested" {
+        tx.execute(
+            "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
+            [request],
+        )?;
+        return Ok(CrossReturn::Suppressed("request withdrawn".into()));
+    }
     if phase != "requested" {
         return Ok(CrossReturn::Suppressed(format!("request {phase}")));
     }

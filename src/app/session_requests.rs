@@ -1109,9 +1109,16 @@ pub(super) fn returned(
                 instruction: call.target_instruction.clone(),
                 author: json!({"kind": "session_request", "session": call.caller}),
                 state: "open".into(),
+                epoch: call.epoch.clone(),
             };
             let event = format!("{}:{}:{result}", call.id, kind.as_str());
             let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
+            // The ledger knows of a withdrawal here before the event exists
+            // (review r10): the other engine never sees it open.
+            app.shared.engine_flag.register_obligation(&obligation)?;
+            app.shared
+                .engine_flag
+                .reconcile_withdrawals(&app.shared.store)?;
             return app.shared.engine_flag.emit_obligation_event(
                 &obligation,
                 &event,

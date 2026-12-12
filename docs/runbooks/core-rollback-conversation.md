@@ -35,8 +35,10 @@ land.
    instruction in `carry_instructions` (never sent to the new engine's harness) with
    `... carry:instruction:ID '{"carry_instruction": ID}'` (the old engine runs
    it under its own id; an entry `cross:EVENT` is a cross-session return the
-   import admits under that event id, run once the same way). Then `telecodex continuity import BACK.json.gz --store
-   DB` writes it into the live store and reads every carried row back. It
+   import admits under that event id, run once the same way). Then `telecodex continuity import BACK.json.gz --config
+   CONFIG` (the old engine's own profile: its store, its interaction routes and
+   its engine flag, so a portable session's return is admitted on its
+   route and a withdrawal recorded in the ledger is honoured) writes it into the live store and reads every carried row back. It
    must report `ok`. The person's shared row (`users`: role and permission)
    is referenced, never replaced, so a change made meanwhile stays. Each
    cross-session return the conversation received on the new engine

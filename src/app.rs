@@ -4120,6 +4120,15 @@ impl App {
             tracing::warn!("Local dependency withdrawal could not be confirmed");
             return false;
         }
+        // Core M4 (review r10): the ledger learns the withdrawal now, before
+        // the conversation can move and another engine receive a result.
+        if let Err(error) = self
+            .shared
+            .engine_flag
+            .reconcile_withdrawals(&self.shared.store)
+        {
+            tracing::warn!("Cross-session withdrawal not in the ledger yet: {error:#}");
+        }
         self.interrupt_session(key).await
     }
 

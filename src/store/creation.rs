@@ -128,105 +128,7 @@ impl Store {
 
     pub fn interaction_profile(&self, base: &InteractionConfig) -> Result<InteractionConfig> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut cfg = base.clone();
-        let mut q=conn.prepare("SELECT e.target_topic,e.name,json_extract(c.doc,'$.context.empty_profile.harness') FROM interaction_enrollments e JOIN interaction_creations c ON c.id=e.creation_id JOIN sessions s ON s.id=e.session_id JOIN users u ON u.tg_user_id=s.creator_user_id WHERE e.human_id=?1 AND e.entry_chat=?2 AND e.entry_topic=?3 AND s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=e.entry_chat AND s.thread_id=e.target_topic ORDER BY e.target_topic")?;
-        let rows = q.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
-            Ok(Target {
-                topic_id: r.get(0)?,
-                name: r.get(1)?,
-                harness: r
-                    .get::<_, Option<String>>(2)?
-                    .map(|value| serde_json::from_value(json!(value)))
-                    .transpose()
-                    .map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
-            })
-        })?;
-        for target in rows {
-            let target = target?;
-            if let Some(current) = cfg
-                .targets
-                .iter_mut()
-                .find(|t| t.topic_id == target.topic_id)
-            {
-                // The worker chosen at creation is a default. A harness the owner
-                // later selected explicitly in the profile is the current choice.
-                if current.harness.is_none() {
-                    current.harness = target.harness;
-                }
-            } else {
-                cfg.targets.push(target);
-            }
-        }
-        // Topics first seen after the owner selected a new-topic harness are
-        // owned targets on that harness. A creation's explicit worker, or a
-        // harness the owner configured, stays the current choice.
-        for (topic_id, title, harness) in super::new_topic_harness::owned_on(&conn, base)? {
-            if let Some(current) = cfg.targets.iter_mut().find(|t| t.topic_id == topic_id) {
-                if current.harness.is_none() {
-                    current.harness = Some(harness);
-                }
-            } else {
-                cfg.targets.push(Target {
-                    topic_id,
-                    name: topic_selector(topic_id, title),
-                    harness: Some(harness),
-                });
-            }
-        }
-        if base.discover_owned_sessions {
-            // Discovery is local metadata only: never enumerate unrelated native
-            // history, start workers, or grant a client access to new targets.
-            let mut q = conn.prepare("SELECT s.thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=?2 AND s.thread_id>0 AND s.thread_id!=?3 AND s.codex_thread_id IS NOT NULL AND s.codex_thread_id!='' AND s.force_fresh_thread=0 ORDER BY s.thread_id")?;
-            let rows = q.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
-            for row in rows {
-                let (topic_id, title) = row?;
-                if cfg.targets.iter().any(|t| t.topic_id == topic_id) {
-                    continue;
-                }
-                let name = topic_selector(topic_id, title);
-                cfg.targets.push(Target {
-                    topic_id,
-                    name,
-                    harness: None,
-                });
-            }
-        }
-        // A saved owner title that can select its topic supersedes a configured
-        // selector or a creation label without changing the target ID, worker,
-        // or native binding. Any other title, such as one with several words,
-        // stays presentation only and the existing selector keeps resolving.
-        let mut explicit_titles = conn.prepare_cached(
-            "SELECT s.thread_id, b.value FROM sessions s
-             JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
-             JOIN bot_state b ON b.key='session_title_owner:'||s.chat_id||':'||s.thread_id
-             WHERE s.chat_id=?1 AND s.creator_user_id=?2",
-        )?;
-        let renamed = explicit_titles.query_map(params![base.chat_id, base.human_id], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for row in renamed {
-            let (topic_id, title) = row?;
-            if !selectable_title(&title) {
-                continue;
-            }
-            if let Some(target) = cfg
-                .targets
-                .iter_mut()
-                .find(|target| target.topic_id == topic_id)
-            {
-                target.name = title;
-            }
-        }
-        cfg.validate()?;
-        Ok(cfg)
+        interaction_profile_on(&conn, base)
     }
 
     pub fn interaction_target_labels(&self, cfg: &InteractionConfig) -> Result<Vec<Value>> {
@@ -1501,6 +1403,114 @@ fn eligible_original(conn: &Connection, operation: &Value, original: SourceInput
         bail!("Retained creation original changed");
     }
     Ok(())
+}
+
+/// The interaction profile with this store's dynamic targets (creations,
+/// new-topic harness): the per-session route resolution, on a connection
+/// (core M4 review r10: R3's import resolves routes as the live engine does).
+pub(crate) fn interaction_profile_on(
+    conn: &Connection,
+    base: &InteractionConfig,
+) -> Result<InteractionConfig> {
+    let mut cfg = base.clone();
+    let mut q=conn.prepare("SELECT e.target_topic,e.name,json_extract(c.doc,'$.context.empty_profile.harness') FROM interaction_enrollments e JOIN interaction_creations c ON c.id=e.creation_id JOIN sessions s ON s.id=e.session_id JOIN users u ON u.tg_user_id=s.creator_user_id WHERE e.human_id=?1 AND e.entry_chat=?2 AND e.entry_topic=?3 AND s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=e.entry_chat AND s.thread_id=e.target_topic ORDER BY e.target_topic")?;
+    let rows = q.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
+        Ok(Target {
+            topic_id: r.get(0)?,
+            name: r.get(1)?,
+            harness: r
+                .get::<_, Option<String>>(2)?
+                .map(|value| serde_json::from_value(json!(value)))
+                .transpose()
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+        })
+    })?;
+    for target in rows {
+        let target = target?;
+        if let Some(current) = cfg
+            .targets
+            .iter_mut()
+            .find(|t| t.topic_id == target.topic_id)
+        {
+            // The worker chosen at creation is a default. A harness the owner
+            // later selected explicitly in the profile is the current choice.
+            if current.harness.is_none() {
+                current.harness = target.harness;
+            }
+        } else {
+            cfg.targets.push(target);
+        }
+    }
+    // Topics first seen after the owner selected a new-topic harness are
+    // owned targets on that harness. A creation's explicit worker, or a
+    // harness the owner configured, stays the current choice.
+    for (topic_id, title, harness) in super::new_topic_harness::owned_on(conn, base)? {
+        if let Some(current) = cfg.targets.iter_mut().find(|t| t.topic_id == topic_id) {
+            if current.harness.is_none() {
+                current.harness = Some(harness);
+            }
+        } else {
+            cfg.targets.push(Target {
+                topic_id,
+                name: topic_selector(topic_id, title),
+                harness: Some(harness),
+            });
+        }
+    }
+    if base.discover_owned_sessions {
+        // Discovery is local metadata only: never enumerate unrelated native
+        // history, start workers, or grant a client access to new targets.
+        let mut q = conn.prepare("SELECT s.thread_id,s.session_title FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id WHERE s.creator_user_id=?1 AND u.allowed=1 AND s.chat_id=?2 AND s.thread_id>0 AND s.thread_id!=?3 AND s.codex_thread_id IS NOT NULL AND s.codex_thread_id!='' AND s.force_fresh_thread=0 ORDER BY s.thread_id")?;
+        let rows = q.query_map(params![base.human_id, base.chat_id, base.topic_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (topic_id, title) = row?;
+            if cfg.targets.iter().any(|t| t.topic_id == topic_id) {
+                continue;
+            }
+            let name = topic_selector(topic_id, title);
+            cfg.targets.push(Target {
+                topic_id,
+                name,
+                harness: None,
+            });
+        }
+    }
+    // A saved owner title that can select its topic supersedes a configured
+    // selector or a creation label without changing the target ID, worker,
+    // or native binding. Any other title, such as one with several words,
+    // stays presentation only and the existing selector keeps resolving.
+    let mut explicit_titles = conn.prepare_cached(
+        "SELECT s.thread_id, b.value FROM sessions s
+         JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+         JOIN bot_state b ON b.key='session_title_owner:'||s.chat_id||':'||s.thread_id
+         WHERE s.chat_id=?1 AND s.creator_user_id=?2",
+    )?;
+    let renamed = explicit_titles.query_map(params![base.chat_id, base.human_id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in renamed {
+        let (topic_id, title) = row?;
+        if !selectable_title(&title) {
+            continue;
+        }
+        if let Some(target) = cfg
+            .targets
+            .iter_mut()
+            .find(|target| target.topic_id == topic_id)
+        {
+            target.name = title;
+        }
+    }
+    cfg.validate()?;
+    Ok(cfg)
 }
 
 #[cfg(test)]

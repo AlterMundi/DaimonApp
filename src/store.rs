@@ -24,7 +24,7 @@ pub use conversation_requests::ConversationRequest;
 mod coordination_graph;
 pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
-pub(crate) use creation::TelegramUpdateAdmission;
+pub(crate) use creation::{TelegramUpdateAdmission, interaction_profile_on};
 mod dialogue;
 pub(crate) use dialogue::EntryExecution;
 mod goal_alerts;
@@ -113,7 +113,7 @@ mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
     CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
-    cross_instruction_on, cross_return_on,
+    cross_instruction_on, cross_return_on, reconcile_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{

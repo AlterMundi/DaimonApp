@@ -96,6 +96,35 @@ fn key(conv: &str) -> ConversationKey {
     ConversationKey::new(conv)
 }
 
+/// The flag this process runs with, for what the core's own lock must
+/// serialize with the ledger (review r10: a stop withdraws the requester's
+/// obligations, a receiver admits a result, never interleaved).
+static LEDGER: std::sync::OnceLock<std::sync::Arc<Flag>> = std::sync::OnceLock::new();
+
+/// Installs the process's flag (once, at start).
+pub(crate) fn install(flag: std::sync::Arc<Flag>) {
+    let _ = LEDGER.set(flag);
+}
+
+/// A stop of a conversation withdraws the obligations it asked for: a
+/// result that arrives afterwards is suppressed, also after a resume.
+/// Called under the core's lock, with the stop.
+pub(crate) fn withdraw_requested_by(conv: &str) {
+    if let Some(f) = LEDGER.get() {
+        let _ = f.with(|s| s.withdraw(&key(conv), None, now()));
+    }
+}
+
+/// What a receiver found or did for one event (review r10).
+enum Applied {
+    /// The return an earlier delivery, a retry or R2 left: the receipt.
+    Found(String),
+    /// The requester withdrew the request first.
+    Withdrawn,
+    /// Admitted now.
+    Received(String),
+}
+
 impl Flag {
     pub(crate) fn open(cfg: &FlagConfig, config: &Config) -> Result<Self, String> {
         let mut store = FlagStore::open(&cfg.store).map_err(|e| e.to_string())?;
@@ -527,6 +556,7 @@ fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
             instruction: instruction.clone(),
             author: json!({"kind": "session_request", "from": requester}),
             state: "open".into(),
+            epoch: String::new(),
         };
         for (result, mut parts) in results {
             parts.sort();
@@ -601,26 +631,51 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             audience: Audience::Everyone,
             dedup: Some(format!("event:{}", e.event_id)),
         };
-        match crate::receive_core(handle, incoming) {
-            Ok(original) => {
-                // Test hook (journeys, review r9): the receipt write fails
-                // after the effect while the marker exists.
-                if std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
-                    .is_some_and(|m| std::path::Path::new(&m).exists())
-                {
-                    flag.confirm(&admitted);
-                    continue;
-                }
-                if let Some(Err(err)) =
-                    flag.with(|s| s.deliver(&e.event_id, flag.me, &original.0, now()))
-                {
-                    eprintln!(
-                        "engine flag: receipt of {} not recorded yet: {err}",
-                        e.event_id
-                    );
-                }
+        // The return an earlier delivery, a retry or R2 left is found first;
+        // otherwise the admission is serialized with the withdrawal: both
+        // run under the core's lock (a stop withdraws the ledger's
+        // obligations inside it, `withdraw_requested_by`).
+        let obligation = e.obligation.id.clone();
+        let applied = call(handle, move |core, now| {
+            let dedup = incoming.dedup.clone();
+            if let Some(o) = core.observe().originals.iter().find(|o| o.dedup == dedup) {
+                return Ok(Applied::Found(o.id.0.clone()));
             }
-            Err(err) => eprintln!("engine flag: event {} not applied yet: {err}", e.event_id),
+            let withdrawn = LEDGER
+                .get()
+                .and_then(|f| f.with(|s| s.obligations_in("withdrawn")));
+            if withdrawn
+                .and_then(Result::ok)
+                .is_some_and(|w| w.iter().any(|o| o.id == obligation))
+            {
+                return Ok(Applied::Withdrawn);
+            }
+            core.receive(now, incoming)
+                .map(|r| Applied::Received(r.original.0))
+        });
+        let receipt = match applied {
+            Some(Ok(Applied::Found(id) | Applied::Received(id))) => id,
+            Some(Ok(Applied::Withdrawn)) => "suppressed:request withdrawn".into(),
+            Some(Err(err)) => {
+                eprintln!("engine flag: event {} not applied yet: {err}", e.event_id);
+                flag.confirm(&admitted);
+                continue;
+            }
+            None => continue,
+        };
+        // Test hook (journeys, review r9): the receipt write fails after the
+        // effect while the marker exists.
+        if std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
+            .is_some_and(|m| std::path::Path::new(&m).exists())
+        {
+            flag.confirm(&admitted);
+            continue;
+        }
+        if let Some(Err(err)) = flag.with(|s| s.deliver(&e.event_id, flag.me, &receipt, now())) {
+            eprintln!(
+                "engine flag: receipt of {} not recorded yet: {err}",
+                e.event_id
+            );
         }
         flag.confirm(&admitted);
     }

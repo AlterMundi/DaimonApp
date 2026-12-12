@@ -275,6 +275,9 @@ fn run(config: &Config) -> Result<(), String> {
         Some(f) => Some(Arc::new(flag::Flag::open(f, config)?)),
         None => None,
     };
+    if let Some(f) = &flag {
+        flag::install(f.clone());
+    }
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     if let Some(f) = flag.clone() {
@@ -758,7 +761,9 @@ pub(crate) fn control_core(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     match op {
-        "stop" => core.stop(now, id, &human()),
+        "stop" => core
+            .stop(now, id, &human())
+            .map(|()| crate::flag::withdraw_requested_by(id.as_str())),
         "resume" => core.resume(now, id),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),

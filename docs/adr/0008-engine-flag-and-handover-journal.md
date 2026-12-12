@@ -87,7 +87,10 @@ owner.
   with the receiving engine's own receiver, which finds an existing return
   first and otherwise applies the native checks (a withdrawn request takes
   none: the receipt says suppressed). Both engines classify a result with
-  one shared rule.
+  one shared rule. The ledger also holds each obligation's admission epoch
+  and its withdrawal (review r10): a stop on either engine withdraws it, the
+  old engine reconciles its rows with the ledger both ways, and a receiver
+  that finds no existing return suppresses a withdrawn one.
 - **A journal item's effect and its key are one commit** in the new core
   (`Core::apply_once`): applied once even after a crash between the effect
   and the acknowledgement.

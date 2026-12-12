@@ -2359,19 +2359,23 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             payload
         },
     )?;
+    // Every session request is an obligation in the ledger from the moment
+    // it is dispatched (review r10), whichever engine runs it: either
+    // conversation may move later, and a stop on either side must find it.
+    if let Some((caller, obligation)) = &request {
+        app.shared
+            .engine_flag
+            .register_obligation(&daimon_engine_flag::Obligation {
+                id: obligation.clone(),
+                requester: crate::engine_flag::key(*caller),
+                executor: crate::engine_flag::key(i.target),
+                instruction: i.id.clone(),
+                author: serde_json::json!({"kind": "session_request", "session": caller}),
+                state: "open".into(),
+                epoch: i.admission_epoch.clone().unwrap_or_default(),
+            })?;
+    }
     if route == crate::engine_flag::Route::Journaled {
-        if let Some((caller, obligation)) = &request {
-            app.shared
-                .engine_flag
-                .register_obligation(&daimon_engine_flag::Obligation {
-                    id: obligation.clone(),
-                    requester: crate::engine_flag::key(*caller),
-                    executor: crate::engine_flag::key(i.target),
-                    instruction: i.id.clone(),
-                    author: serde_json::json!({"kind": "session_request", "session": caller}),
-                    state: "open".into(),
-                })?;
-        }
         return Ok(());
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);

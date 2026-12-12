@@ -14,6 +14,11 @@
 //! still end in one return per event: the retry finds the carried one. The
 //! same cut with the real stores: `a_cross_session_return_keeps_its_event_id_both_ways`
 //! (bridge, new-core store) and the r9 rows of `j_flip_old.py` (both engines).
+//!
+//! Review r10: a withdrawal at any point. An event the requester's owner
+//! had not applied before it is suppressed with no return on either engine;
+//! one it had applied keeps its receipt; a completion never returns a
+//! withdrawn obligation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +42,7 @@ fn obligation() -> Obligation {
         instruction: "in-1".into(),
         author: json!({"kind": "session_request", "session": {"chat_id": 100, "thread_id": 7}}),
         state: "open".into(),
+        epoch: "e1".into(),
     }
 }
 
@@ -65,6 +71,7 @@ enum Op {
     CrashBeforeAck,
     MoveRequester,
     BeginAndStop,
+    Withdraw,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -74,6 +81,7 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Op::CrashBeforeAck),
         Just(Op::MoveRequester),
         Just(Op::BeginAndStop),
+        Just(Op::Withdraw),
     ]
 }
 
@@ -121,6 +129,23 @@ proptest! {
             store.insert(key(engine, id), (r.clone(), id.to_string()));
             r
         };
+        // The model's obligation state, and the receiver of the requester's
+        // owner: the return it already holds is the receipt; otherwise a
+        // withdrawn obligation is suppressed with no effect (review r10);
+        // otherwise a new return.
+        let mut state = "open";
+        let receive = |stores: &mut [BTreeMap<String, (String, String)>; 2],
+                       fresh: &mut BTreeMap<String, u32>,
+                       engine: Engine,
+                       id: &str,
+                       withdrawn: bool|
+         -> String {
+            match stores[slot(engine)].get(&key(engine, id)) {
+                Some((r, _)) => r.clone(),
+                None if withdrawn => "suppressed:request withdrawn".into(),
+                None => apply(stores, fresh, engine, id),
+            }
+        };
         for op in ops {
             now += 10;
             match op {
@@ -139,7 +164,10 @@ proptest! {
                     let other = if owner == Engine::Old { Engine::New } else { Engine::Old };
                     prop_assert!(s.pending_events(other).unwrap().is_empty(), "only the owner sees pending events");
                     for e in s.pending_events(owner).unwrap() {
-                        let r = apply(&mut stores, &mut fresh, owner, &e.event_id);
+                        let r = receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
+                        if e.kind == EventKind::Completed && state == "open" && !r.starts_with("suppressed:") {
+                            state = "returned";
+                        }
                         // Another engine can never deliver it.
                         prop_assert!(s.deliver(&e.event_id, other, &r, now).is_err());
                         let got = s.deliver(&e.event_id, owner, &r, now).unwrap();
@@ -153,7 +181,7 @@ proptest! {
                 Op::CrashBeforeAck => {
                     let owner = s.owner(&alpha()).unwrap().engine;
                     if let Some(e) = s.pending_events(owner).unwrap().first() {
-                        apply(&mut stores, &mut fresh, owner, &e.event_id);
+                        receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
                     }
                 }
                 Op::MoveRequester => {
@@ -171,6 +199,13 @@ proptest! {
                             // (A translation, not a new return.)
                             apply(&mut stores, &mut BTreeMap::new(), to, &id);
                         }
+                    }
+                }
+                Op::Withdraw => {
+                    let withdrawn = s.withdraw(&alpha(), None, now).unwrap();
+                    prop_assert_eq!(withdrawn.len(), usize::from(state == "open"));
+                    if state == "open" {
+                        state = "withdrawn";
                     }
                 }
                 Op::BeginAndStop => {
@@ -195,24 +230,34 @@ proptest! {
         // each receipt is the requester's effect for that event.
         let owner = s.owner(&alpha()).unwrap().engine;
         for e in s.pending_events(owner).unwrap() {
-            let r = apply(&mut stores, &mut fresh, owner, &e.event_id);
+            let r = receive(&mut stores, &mut fresh, owner, &e.event_id, state == "withdrawn");
+            if e.kind == EventKind::Completed && state == "open" && !r.starts_with("suppressed:") {
+                state = "returned";
+            }
             s.deliver(&e.event_id, owner, &r, now + 1).unwrap();
         }
         let events = s.obligation_events(&alpha()).unwrap();
         prop_assert_eq!(events.len(), emitted.len());
         for e in &events {
+            let receipt = e.receipt.clone().unwrap();
+            if receipt.starts_with("suppressed:") {
+                // Withdrawn first: no return exists for it on either engine.
+                prop_assert!(!fresh.contains_key(&e.event_id));
+                prop_assert!(!stores.iter().flat_map(|s| s.values()).any(|(_, id)| *id == e.event_id));
+                continue;
+            }
             // One return per event, whatever crashed and moved, and its
             // receipt is a return one engine holds for that event.
             prop_assert_eq!(fresh.get(&e.event_id), Some(&1));
-            let receipt = e.receipt.clone().unwrap();
             let held = stores.iter().flat_map(|s| s.values()).any(|(r, id)| *r == receipt && *id == e.event_id);
             prop_assert!(held, "receipt {} names no return of {}", receipt, e.event_id);
             // The owner now holds that event's return.
             prop_assert!(stores[slot(owner)].contains_key(&key(owner, &e.event_id)));
         }
-        let completed = emitted.contains("req-1:completed:o-2");
-        if !events.is_empty() {
-            prop_assert_eq!(events.iter().all(|e| e.obligation.state == "returned"), completed);
+        // The ledger's state is the model's: returned by a delivered
+        // completion, withdrawn by a withdrawal that came first.
+        for e in &events {
+            prop_assert_eq!(e.obligation.state.as_str(), state);
         }
     }
 }

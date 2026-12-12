@@ -32,8 +32,13 @@ pub struct Obligation {
     pub instruction: String,
     /// Who asked, structured (never the human for a session's words).
     pub author: Value,
-    /// `open` until a terminal result is delivered, then `returned`.
+    /// `open` until a terminal result is delivered (`returned`) or the
+    /// requester withdraws it (`withdrawn`, review r10).
     pub state: String,
+    /// The requester's admission epoch when it asked (review r10): a request
+    /// of an earlier epoch is no longer current.
+    #[serde(default)]
+    pub epoch: String,
 }
 
 /// The executor's disposition, as it declared it.
@@ -173,9 +178,9 @@ impl FlagStore {
         }
         if known.is_none() {
             tx.execute(
-                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6)",
-                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now)],
+                "INSERT INTO obligations(id, requester, executor, instruction, author, state, created_at, epoch)
+                 VALUES(?1, ?2, ?3, ?4, ?5, 'open', ?6, ?7)",
+                params![o.id, o.requester.as_str(), o.executor.as_str(), o.instruction, o.author.to_string(), i(now), o.epoch],
             )?;
         }
         tx.commit()?;
@@ -273,12 +278,45 @@ impl FlagStore {
         )?;
         if kind == EventKind::Completed.as_str() && !receipt.starts_with("suppressed:") {
             tx.execute(
-                "UPDATE obligations SET state = 'returned' WHERE id = ?1",
+                "UPDATE obligations SET state = 'returned' WHERE id = ?1 AND state = 'open'",
                 params![obligation],
             )?;
         }
         tx.commit()?;
         Ok(receipt.into())
+    }
+
+    /// The requester withdrew its open obligations (all of them, or one), by
+    /// a stop or because its own store says so (review r10). Returns the ids
+    /// withdrawn now. An event delivered afterwards is suppressed.
+    pub fn withdraw(
+        &mut self,
+        requester: &ConversationKey,
+        only: Option<&str>,
+        now: u64,
+    ) -> Result<Vec<String>, FlagError> {
+        let tx = self.tx()?;
+        let ids = {
+            let mut q = tx.prepare(
+                "UPDATE obligations SET state = 'withdrawn', withdrawn_at = ?3
+                 WHERE requester = ?1 AND state = 'open' AND (?2 IS NULL OR id = ?2) RETURNING id",
+            )?;
+            let rows = q.query_map(params![requester.as_str(), only, i(now)], |r| r.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Obligations in one state (`open`, `returned`, `withdrawn`).
+    pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
+        let mut q = self.conn.prepare(
+            "SELECT json_object('id', id, 'requester', requester, 'executor', executor,
+                'instruction', instruction, 'author', json(author), 'state', state, 'epoch', epoch)
+             FROM obligations WHERE state = ?1 ORDER BY created_at, rowid",
+        )?;
+        let rows = q.query_map(params![state], |r| r.get::<_, String>(0))?;
+        rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
 
     /// Every event of the obligations a conversation asked or executes
@@ -299,7 +337,8 @@ impl FlagStore {
             "SELECT json_object('v', 1, 'event_id', e.event_id, 'kind', e.kind, 'body', json(e.body),
                 'emitted_by', e.emitted_by, 'receipt', e.receipt, 'delivered_by', e.delivered_by,
                 'obligation', json_object('id', o.id, 'requester', o.requester, 'executor', o.executor,
-                    'instruction', o.instruction, 'author', json(o.author), 'state', o.state))
+                    'instruction', o.instruction, 'author', json(o.author), 'state', o.state,
+                    'epoch', o.epoch))
              FROM obligation_events e JOIN obligations o ON o.id = e.obligation
              WHERE {condition} ORDER BY e.emitted_at, e.rowid"
         ))?;

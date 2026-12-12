@@ -261,6 +261,13 @@ pub(super) async fn engine_flag_loop(app: App) {
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
         deliver_flag_returns(&app).await;
+        if let Err(error) = app
+            .shared
+            .engine_flag
+            .reconcile_withdrawals(&app.shared.store)
+        {
+            tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
+        }
         deliver_obligation_events(&app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items.
@@ -1478,6 +1485,7 @@ async fn deliver_obligation_events(app: &App) {
             text,
             executor,
             &config,
+            e.obligation.state == "withdrawn",
         );
         match applied {
             Ok(CrossReturn::Suppressed(reason)) => {

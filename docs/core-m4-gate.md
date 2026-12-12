@@ -260,6 +260,25 @@ keeps each engine's returns under its own key and carries them by the R2/R3
 rule (it fails if R2 keeps the old key); `a_cross_session_return_keeps_its_event_id_both_ways`
 (bridge tests) runs the cut against the real new-core store.
 
+## Review r10 (SabioAstra): withdrawals and portable routes across the move
+
+Both findings were the open items reported with r9.
+
+| Finding | Change |
+|---|---|
+| 1. The new core delivered a result to a request Alpha had withdrawn (withdrawn on the old engine before the move; or stopped on the new core after it, then resumed) | The ledger holds each obligation's admission epoch and its withdrawal (`state = withdrawn`, `withdrawn_at`). Every session request is registered when it is dispatched, whichever engine runs it. A stop on the old engine records the withdrawal at once (`reconcile_withdrawals` after `interaction_withdraw_session_requests`), and each pass of the old engine reconciles both ways: a request withdrawn here, or of an earlier admission epoch, withdraws the obligation; one withdrawn in the ledger is withdrawn here. The emitter reconciles before it emits. A stop on the new core withdraws the conversation's obligations under the core's own lock (`control_core` → `withdraw_requested_by`). Both receivers look for the existing return first; otherwise a withdrawn obligation gets `suppressed:request withdrawn` and no return (old engine: `cross_return_on`; new core: the check and the admission in one call under the core's lock, so a stop is never interleaved). R3's import reconciles the ledger with the store the same way. A completion never returns a withdrawn obligation |
+| 2. R3's import failed for a portable session ("Interaction target is not an owned bound session") | `continuity import --config` loads the old engine's profile: the interaction config with the store's per-session routes (`interaction_profile_on`, the same resolution the live engine uses) is passed to `cross_return_on`, and the engine flag store gives the withdrawals |
+
+**Tests.** `j_flip_old.py` rows (both counted at Alpha's harness, on either
+engine and through the Claude worker): withdrawal on the old engine before
+the move, and on the new core after it (zero reads, also after a resume and
+restarts of both engines; the old store's row follows the ledger); Alpha a
+portable session (Claude worker bound to its route, no Codex thread): R3
+completes and the worker reads the pending event once, still once after a
+restart. The ledger property test adds a withdrawal at any point: an event
+not applied before it is suppressed with no return on either engine, one
+applied keeps its receipt, the obligation's state follows the model.
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |

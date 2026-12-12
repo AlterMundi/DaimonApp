@@ -666,7 +666,9 @@ class Sessions2:
         h = self.flag('begin', key, 'new', 600000)
         if before_export:
             before_export()
-        self.flag('at-rest', h['id'])
+        # The driver waits until the outgoing engine's direct writes (a stop
+        # in progress, say) are confirmed.
+        wait('at rest for R2', lambda: 'error' not in cli(FLAG, self.store, 'at-rest', h['id'], ok=False), 15)
         self.flag('writer', h['id'], 'not-declared')
         base = self.root / f'base-{key.replace(":", "-")}.json.gz'
         if base.exists():
@@ -706,7 +708,8 @@ class Sessions2:
         carried = cli(BRIDGE, 'to-old', self.root / 'core.json', self.bases[key], back)
         for i in carried['carry_instructions']:
             self.flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction:{i}', json.dumps({'carry_instruction': i}))
-        report = cli(OLD, 'continuity', 'import', back, '--store', self.j.root / 'state.sqlite')
+        # The old engine's own profile: its routes and engine flag (review r10).
+        report = cli(OLD, 'continuity', 'import', back, '--config', self.j.config)
         assert report['ok'] and not report['discrepancies'], report
         self.flag('imported', h['id'])
         self.flag('verified', h['id'], 'clean')
@@ -761,6 +764,23 @@ class Sessions2:
     def new_returns(self, request):
         return [o for o in self.new.observe()['originals'] if (o.get('dedup') or '').startswith(f'event:{request}:')]
 
+    def make_alpha_portable(self):
+        """Alpha's topic becomes a portable session (review r10): served by
+        a test worker bound to its route, with no native thread of the
+        default harness; the old engine restarts with that profile."""
+        from portable_session_fixture import make_portable  # outside the harness-free journeys
+        self.j.process.kill()
+        self.j.process.wait(10)
+        self.j.process = None
+        self.portable_log = make_portable(self.j, 'Alpha', 7, self.root)
+        self.j.start()
+        time.sleep(3)
+
+    def portable_received(self, marker):
+        """How many times Alpha's portable worker received the text."""
+        log = getattr(self, 'portable_log', None)
+        return sum(marker in line for line in log.read_text().splitlines()) if log and log.exists() else 0
+
     def restart_old(self):
         self.j.process.kill()
         self.j.process.wait(10)
@@ -789,12 +809,18 @@ CROSS_ROWS = [
     dict(name='Alpha moves while Beta works; Beta answers during Alpha\'s handover (r8 A2)', beta='old', alpha='during'),
     dict(name='Alpha held on the new core gets the result, unread, then moves back: it runs once on the old engine (r9 1)',
          beta='old', alpha='held'),
+    dict(name='The same, with Alpha a portable session (a worker bound to its route, no default native thread): R3 completes and the worker reads it once (r10 2)',
+         beta='old', alpha='held', portable=True),
     dict(name='The old engine applies the result and loses the receipt; Alpha moves; the retry finds the same return (r9 2)',
          beta='new', declare='complete', fault='old'),
     dict(name='The new core applies the result and loses the receipt; Alpha moves back; the retry finds the same return (r9 2)',
          beta='old', alpha='after', fault='new'),
     dict(name='Alpha stops: its request is withdrawn; Beta\'s late result is kept as evidence, no return (r9 3)',
          beta='new', declare='complete', stop=True),
+    dict(name='Alpha stops on the old engine, then moves; Beta answers: suppressed, never read, also after a resume and restarts (r10 1)',
+         beta='old', alpha='after', stop='old'),
+    dict(name='Alpha moves, then stops on the new core; Beta answers: suppressed, never read, also after a resume and restarts (r10 1)',
+         beta='old', alpha='after', stop='new'),
     dict(name='Beta\'s result arrives while Alpha is still in its own turn: it runs once after that turn (r9)',
          beta='new', declare='complete', busy=True),
     dict(name='Beta answers in two parts: one event, one return with both parts in order (r9 4)', beta='new', declare='complete', parts=2),
@@ -845,10 +871,17 @@ def cross_request(row):
             x.j.answer(7, 'Alpha waits for Beta.')
             covered = {} if g('covered') is None else {'covered': g('covered')}
             beta_says = lambda: x.j.answer(8, f'Selected dependency completed on the old engine. {marker}', **covered)
+            if g('stop') == 'old':
+                # Withdrawn on the old engine before the move.
+                x.j.admit('/stop', topic=7)
+                wait('Alpha\'s request withdrawn', lambda: x.request_row(request)[0] == 'withdrawn', 15)
             if g('alpha') == 'during':
                 x.r2(x.alpha, at_flip=beta_says)
             else:
                 x.r2(x.alpha)
+                if g('stop') == 'new':
+                    # Withdrawn on the new core after the move.
+                    x.new.control(x.alpha, 'stop')
                 if g('alpha') == 'held':
                     # Alpha's work is held on the new core: the result arrives,
                     # its receipt is recorded, the harness has not read it.
@@ -887,13 +920,22 @@ def cross_request(row):
         event = events[0]
         event_id, receipt = event['event_id'], event['receipt']
         if g('stop'):
-            # The withdrawal won: suppressed, Beta's result kept in the ledger.
-            assert receipt.startswith('suppressed:'), event
+            # The withdrawal won: suppressed, Beta's result kept in the ledger,
+            # on whichever engine Alpha is, whichever side of the move.
+            assert receipt == 'suppressed:request withdrawn', event
             assert marker in json.dumps(event['body']), event
-            assert x.request_row(request)[0] == 'withdrawn', x.request_row(request)
-            assert x.old_returns(request) == [] and x.cross_instruction(event_id) == []
+            assert event['obligation']['state'] == 'withdrawn', event
+            assert x.old_returns(request) == [] and x.cross_instruction(event_id) == [] and x.new_returns(request) == []
+            if g('alpha'):
+                # Resumed, restarted, moved back: still nothing to read.
+                x.new.control(x.alpha, 'resume')
+                x.new.restart()
+            x.restart_old()
             time.sleep(2)
-            assert x.old_received(marker) == 0
+            # A withdrawal on the new core reaches the old store's row too.
+            wait('the request withdrawn in the old store', lambda: x.request_row(request)[0] == 'withdrawn', 10)
+            assert x.old_returns(request) == [] and x.new_returns(request) == []
+            assert x.old_received(marker) + x.new_received(event_id) == 0, (x.old_received(marker), x.new_received(event_id))
             return
         new_ids = [o['id'] for o in x.new_returns(request)]
         if g('alpha') in ('after', 'during') and g('fault') is None:
@@ -905,8 +947,11 @@ def cross_request(row):
             x.r3(x.alpha)
         elif g('alpha') == 'held':
             assert new_ids == [receipt] and x.new_received(event_id) == 0, (new_ids, event)
+            if g('portable'):
+                x.make_alpha_portable()
             x.r3(x.alpha)
-            wait('Alpha\'s harness reads it once, on the old engine', lambda: x.old_received(marker) == 1, 30)
+            reads = (lambda: x.portable_received(marker)) if g('portable') else (lambda: x.old_received(marker))
+            wait('Alpha\'s harness reads it once, on the old engine', lambda: reads() == 1, 30)
         elif g('fault') == 'old':
             # The retry found the return R2 carried under the same event id.
             assert new_ids == [receipt] and receipt.startswith('o-instr-'), (new_ids, event)
@@ -933,7 +978,8 @@ def cross_request(row):
         # The decisive count: Alpha's harness received the result once, on
         # whichever engine.
         time.sleep(2)
-        assert x.old_received(marker) + x.new_received(event_id) == 1, (x.old_received(marker), x.new_received(event_id))
+        received = lambda: x.old_received(marker) + x.new_received(event_id) + x.portable_received(marker)
+        assert received() == 1, (x.old_received(marker), x.new_received(event_id), x.portable_received(marker))
         if g('beta') == 'new' and g('fault') is None and g('alpha') is None:
             phase, ret, _ = x.request_row(request)
             # Beta back: the import never reverts Alpha's disposition.
@@ -952,7 +998,8 @@ def cross_request(row):
         before = (x.request_row(request), x.old_returns(request), len(x.events(request)))
         x.restart_old()
         assert (x.request_row(request), x.old_returns(request), len(x.events(request))) == before, 'changed after a restart'
-        assert x.old_received(marker) + x.new_received(event_id) <= 1
+        time.sleep(2)
+        assert received() == 1, (x.old_received(marker), x.new_received(event_id), x.portable_received(marker))
     finally:
         x.close()
 
