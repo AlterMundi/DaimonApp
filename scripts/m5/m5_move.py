@@ -43,6 +43,10 @@ class Anomaly(Exception):
     pass
 
 
+class Fatal(Anomaly):
+    """An anomaly no further waiting can change."""
+
+
 def record(event, **fields):
     line = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'event': event, 'key': KEY, **fields}
     with open(WORK / 'moves.jsonl', 'a') as f:
@@ -91,6 +95,8 @@ def wait(what, pred, timeout):
             value = pred()
             if value:
                 return value
+        except Fatal:
+            raise
         except (OSError, KeyError, Anomaly) as e:
             last = e
         time.sleep(1)
@@ -126,11 +132,11 @@ def native_goals(bundle):
     return out
 
 
-def old_export(out, goals=None):
+def old_export(out, goals=None, topic=None):
     args = old_store_args()
     try:
         extra = ['--native-goals', goals] if goals else []
-        report = cli(PLAN['gateway'], 'continuity', 'export', *args, '--topic', KEY, '--out', out,
+        report = cli(PLAN['gateway'], 'continuity', 'export', *args, '--topic', topic or KEY, '--out', out,
                      '--floor-gb', PLAN.get('floor_gb', 100), *extra)
     finally:
         drop_snapshot(args)
@@ -428,8 +434,26 @@ def r3():
     return owner()
 
 
-def contains(text, expect):
-    return expect is None or expect.lower() in (text or '').lower()
+# The roles whose reply must contain a given word (M5 review r3): never
+# checked against a missing word.
+EXPECTING = {'teach-w1', 'ask-w1', 'teach-w2', 'ask-w2'}
+
+
+def contains(text, expect, role):
+    if expect is None or not str(expect).strip():
+        if role in EXPECTING:
+            raise Anomaly(f'{role} needs the expected word')
+        return True
+    return expect.lower() in (text or '').lower()
+
+
+def check_words(*words):
+    """The stage words (M5 review r3): given, one word each, distinct."""
+    import re
+    if any(not w or not re.fullmatch(r'[A-Za-z][A-Za-z0-9]{3,40}', w) for w in words):
+        raise Anomaly(f'stage words must be single words of 4-41 letters/digits: {words}')
+    if len(set(w.lower() for w in words)) != len(words):
+        raise Anomaly('the stage words must differ')
 
 
 def run_records():
@@ -464,6 +488,8 @@ def say_new(text, expect=None, role='ask'):
     checked on that visible text."""
     if owner().get('engine') != 'new':
         raise Anomaly('the new core does not own the conversation')
+    if expect is None and role in EXPECTING:
+        raise Anomaly(f'{role} needs the expected word')
     client_id = f'm5-{uuid.uuid4()}'
     sent = http('POST', f'/v1/conversations/{KEY}/messages', {'text': text, 'client_id': client_id})
     original = sent.get('original')
@@ -491,7 +517,7 @@ def say_new(text, expect=None, role='ask'):
     answer = '\n'.join(d.get('text') or '' for d in sorted(ds, key=lambda d: d['part']))
     if 'daimon-result' in answer:
         raise Anomaly('a declaration reached the visible reply')
-    if not contains(answer, expect):
+    if not contains(answer, expect, role):
         raise Anomaly(f'the reply does not contain the expected word: {answer[:300]!r}')
     record('say-new', role=role, client=client_id, original=original, turn=ds[0].get('turn'), parts=len(ds),
            expected=expect is not None, matched=True)
@@ -518,86 +544,159 @@ def control_new(op):
     return {'op': op, 'stopped': conv.get('stopped')}
 
 
-def say_old(text, expect=None, role='ask'):
-    """One input through the owner socket (as DaimonApp sends it), routed to
-    this conversation on the old engine (M5 review r2): waits for the reply
-    in the DaimonApp projection linked to it (the worker result of its
-    instruction), exactly one, after its own turn completed; the expected
-    word is checked on that visible text."""
+def gateway_control(*args):
+    """The old engine's owner socket: {'ok': true, 'result': {...}}; the
+    result is returned (M5 review r3: never the root)."""
+    out = cli(PLAN['gateway'], '--control', PLAN['gateway_config'], *args, timeout=30)
+    if not isinstance(out, dict) or out.get('ok') is not True or not isinstance(out.get('result'), dict):
+        raise Anomaly(f'control {" ".join(map(str, args[:2]))}: {str(out)[:300]}')
+    return out['result']
+
+
+def visible_text(item):
+    """The full visible text of a presentation item: the page carries a
+    preview only, so the text is read part by part (presentation part)."""
+    if isinstance(item.get('text'), str):
+        return item['text']
+    text, offset = '', 0
+    while offset is not None:
+        part = gateway_control('presentation', 'part', item['id'], item['revision'], str(offset))
+        if part.get('revision') != item['revision']:
+            raise Anomaly('the reply changed while it was read')
+        text += part.get('text') or ''
+        offset = part.get('next_offset')
+    return text
+
+
+def old_db():
     import sqlite3
     import tomllib
+    with open(PLAN['gateway_config'], 'rb') as f:
+        db_path = tomllib.load(f)['db_path']
+    return sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+
+
+def say_old(text, expect=None, role='ask'):
+    """One input through the owner socket (as DaimonApp sends it), routed to
+    this conversation on the old engine (M5 reviews r2, r3): waits for the
+    reply in the DaimonApp projection (result.items) linked to the
+    instruction's request, exactly one, after its own turn completed; its
+    full text (presentation part when the page has only a preview) is checked
+    for the expected word."""
+    import hashlib
     if owner().get('engine') != 'old':
         raise Anomaly('the old engine does not own the conversation')
     if not LIVE:
         raise Anomaly('say-old needs the live old engine')
-    control = lambda *a: cli(PLAN['gateway'], '--control', PLAN['gateway_config'], *a, timeout=30)
-    binding = control('presentation', 'list', '0', '0')['result']['binding']
+    if expect is None and role in EXPECTING:
+        raise Anomaly(f'{role} needs the expected word')
+    binding = gateway_control('presentation', 'list', '0', '0')['binding']
     request = {'id': str(uuid.uuid4()), 'binding': binding, 'text': f'#{PLAN["selector"]} {text}',
                'client': {'surface': 'deploy-canary'}}
-    submitted = control('input', 'submit', json.dumps(request))['result']
+    submitted = gateway_control('input', 'submit', json.dumps(request))
     instruction = (submitted.get('routing') or {}).get('instruction')
     if not instruction:
         raise Anomaly(f'not routed: {submitted.get("phase")} {submitted.get("routing")}')
-    with open(PLAN['gateway_config'], 'rb') as f:
-        db_path = tomllib.load(f)['db_path']
     chat, thread = (int(x) for x in KEY.split(':'))
     newest = str(2 ** 63 - 1)
 
     def final():
-        db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        db = old_db()
         try:
-            row = db.execute("SELECT json_extract(i.doc,'$.local_turn'), s.chat_id, s.thread_id, json_extract(i.doc,'$.text')"
-                             " FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE i.id=?1",
-                             (instruction,)).fetchone()
+            row = db.execute("SELECT json_extract(i.doc,'$.local_turn'), s.chat_id, s.thread_id,"
+                             " json_extract(i.doc,'$.text'), i.input_id FROM interaction_instructions i"
+                             " JOIN sessions s ON s.id=i.session_id WHERE i.id=?1", (instruction,)).fetchone()
             if row and (row[1], row[2]) != (chat, thread):
-                raise Anomaly(f'routed to another topic: {row[1]}:{row[2]}')
+                raise Fatal(f'routed to another topic: {row[1]}:{row[2]}')
             if not row or row[0] is None:
                 return None
             status = db.execute('SELECT status FROM turns WHERE id=?1', (row[0],)).fetchone()
+            requests = {r[0] for r in db.execute(
+                'SELECT request_id FROM interaction_request_links WHERE instruction_id=?1', (instruction,))}
+            source = db.execute('SELECT origin_chat, origin_thread, channel, event_id FROM interaction_sources'
+                                ' WHERE id=?1', (row[4],)).fetchone()
         finally:
             db.close()
         if not status or status[0] != 'completed':
             if status and status[0] not in ('running', 'queued', 'pending', 'completed'):
-                raise Anomaly(f'the answer turn ended {status[0]}')
+                raise Fatal(f'the answer turn ended {status[0]}')
             return None
-        items = control('presentation', 'before', newest, newest).get('items') or []
+        if not requests:
+            raise Fatal('the instruction has no request')
+        items = gateway_control('presentation', 'before', newest, newest).get('items') or []
         mine = [i for i in items if i.get('kind') == 'worker_result'
-                and (i.get('request_id') == instruction or instruction in (i.get('request_ids') or []))]
-        return (row, mine) if mine else None
-    row, mine = wait('the visible reply in the DaimonApp projection', final, PLAN.get('turn_timeout', 600))
+                and requests & ({i.get('request_id')} | set(i.get('request_ids') or []))]
+        return (row, mine, requests, source) if mine else None
+    row, mine, requests, source = wait('the visible reply in the DaimonApp projection', final,
+                                       PLAN.get('turn_timeout', 600))
     if len(mine) != 1:
         raise Anomaly(f'not exactly one visible reply: {len(mine)}')
     if row[3] != request['text']:
         raise Anomaly('the original did not keep its text')
-    visible = mine[0].get('text') or mine[0].get('preview') or ''
+    if not source or (source[2], source[3]) != ('conversation', request['id']):
+        raise Anomaly(f'the instruction is not linked to its source input: {row[4]} {source and source[2:]}')
+    visible = visible_text(mine[0])
     if 'daimon-result' in visible:
         raise Anomaly('a declaration reached the visible reply')
-    if not contains(visible, expect):
+    if not contains(visible, expect, role):
         raise Anomaly(f'the reply does not contain the expected word: {visible[:300]!r}')
-    record('say-old', role=role, input=request['id'], instruction=instruction, turn=row[0], item=mine[0].get('id'),
+    record('say-old', role=role, input=request['id'], source_id=row[4], instruction=instruction, turn=row[0],
+           item=mine[0].get('id'),
+           requests=sorted(requests), source=f'{source[0]}:{source[1]}' if source else None,
+           text_sha256=hashlib.sha256(request['text'].encode()).hexdigest(),
            expected=expect is not None, matched=True)
     return {'instruction': instruction, 'answer': visible}
 
 
 def restore_check():
-    """Before R2 (M5 reviews r1, r2): the topic's isolated restore, exact, and
-    holding the originals captured when they were sent in this run (the
-    inputs and instructions of its say-old steps)."""
+    """Before R2 (M5 reviews r1-r3): this topic's isolated restore, exact,
+    holding each instruction its say-old steps routed here, with its literal
+    text and its link to the source input; each original (the input's UUID)
+    in its own source conversation, not in this one."""
+    import hashlib
+    import sqlite3
     out = WORK / f'restore-{int(time.time() * 1000)}'
     b, report = old_export(out.with_suffix('.json.gz'))
     restored = cli(PLAN['gateway'], 'continuity', 'restore', out.with_suffix('.json.gz'), '--into', out, '--store-only',
                    '--floor-gb', PLAN.get('floor_gb', 100), ok=False)
     if not isinstance(restored, dict) or not (restored.get('verify') or {}).get('store_restored_exactly'):
         raise Anomaly(f'the isolated restore is not exact: {str(restored)[:400]}')
-    have = originals_view(b)
     sent = [r for r in run_records() if r['event'] == 'say-old']
-    missing = [r['input'] for r in sent if f'conversation:{r["input"]}' not in have and r['input'] not in have]
-    missing += [r['instruction'] for r in sent if f'instruction:{r["instruction"]}' not in have]
-    if not sent or missing:
-        raise Anomaly(f'the restore lacks originals sent in this run: sent={len(sent)} missing={missing}')
-    record('restore-check', originals=len(have), captured=len(sent), rows=report['bundles'][0]['summary']['rows_carried'])
-    return {'originals': len(have), 'captured': len(sent), 'exact': True}
-
+    if not sent:
+        raise Anomaly('no say-old original in this run')
+    missing = []
+    db = sqlite3.connect(f'file:{out / "state.sqlite"}?mode=ro', uri=True)
+    try:
+        for r in sent:
+            got = db.execute("SELECT i.input_id, json_extract(i.doc,'$.text'), s.chat_id || ':' || s.thread_id"
+                             " FROM interaction_instructions i JOIN sessions s ON s.id=i.session_id WHERE i.id=?1",
+                             (r['instruction'],)).fetchone()
+            if not got:
+                missing.append(f'instruction {r["instruction"]} not in the restore')
+            elif got[2] != KEY:
+                missing.append(f'instruction {r["instruction"]} restored in {got[2]}')
+            elif got[0] != r.get('source_id'):
+                missing.append(f'instruction {r["instruction"]} not linked to its source {r.get("source_id")}')
+            elif hashlib.sha256((got[1] or '').encode()).hexdigest() != r.get('text_sha256'):
+                missing.append(f'instruction {r["instruction"]} lost its literal text')
+    finally:
+        db.close()
+    sources = {}
+    for r in sent:
+        src = r.get('source')
+        if not src:
+            missing.append(f'no source conversation recorded for {r["input"]}')
+            continue
+        if src not in sources:
+            sb, _ = old_export(WORK / f'source-{src.replace(":", "-")}-{int(time.time() * 1000)}.json.gz', topic=src)
+            sources[src] = originals_view(sb)
+        if f'conversation:{r["input"]}' not in sources[src] and r['input'] not in sources[src]:
+            missing.append(f'original {r["input"]} not in its source conversation {src}')
+    if missing:
+        raise Anomaly(f'the restore lacks what this run sent: {missing}')
+    record('restore-check', instructions=len(sent), sources=len(sources),
+           rows=report['bundles'][0]['summary']['rows_carried'])
+    return {'instructions': len(sent), 'sources': sorted(sources), 'exact': True}
 
 REQUIRED = [('say-old', 'old-answer'), ('say-old', 'teach-w1'), ('say-new', 'ask-w1'), ('say-new', 'teach-w2'),
             ('control-new', 'stop'), ('control-new', 'resume'), ('say-old', 'ask-w2')]
@@ -632,6 +731,8 @@ def close():
         got = [r for r in recs if r['event'] == event and r.get(key) == role]
         if len(got) != 1 or not (got[0].get('matched') or got[0].get('confirmed')):
             problems.append(f'{event} {role}: {len(got)} matched records')
+        elif role in EXPECTING and not got[0].get('expected'):
+            problems.append(f'{event} {role}: not checked against its word')
     stay = [r for r in recs if r['event'] == 'say-new']
     have = set(originals_view(old_view('close')))
     missing = [r['client'] for r in stay if f'conversation:{r["client"]}' not in have]
@@ -648,21 +749,28 @@ def close():
     if obligations()['undelivered']:
         problems.append('undelivered ledger events')
     # The relay log covers the run: listening since before it began, still
-    # answering now (a probe, logged), and no post in between.
+    # answering at its end (a probe named by this run's id, logged after
+    # every record of the run, M5 review r3), and no post in between.
     posts, covered = None, False
     log = PLAN.get('relay_log')
+    run_id = recs[0].get('run')
     try:
+        if not run_id:
+            raise ValueError('the run has no id')
         port = int(json.loads(open(log).readline())['listen'].rsplit(':', 1)[1])
+        end = max(r['at'] for r in recs)
+        time.sleep(1.1)   # the probe's second is after every record of the run
+        probe = f'/bot/close-probe-{run_id}'
         try:
-            urllib.request.urlopen(f'http://127.0.0.1:{port}/bot/close-probe', timeout=5)
+            urllib.request.urlopen(f'http://127.0.0.1:{port}{probe}', timeout=5)
         except urllib.error.HTTPError:
             pass
         entries = [json.loads(l) for l in open(log)]
         start = recs[0]['at']
         listening = [e for e in entries if 'listen' in e]
-        probes = [e for e in entries if e.get('probe') == '/bot/close-probe']
-        covered = bool(listening and probes and listening[-1].get('at', '9') <= start)
-        posts = sum(1 for e in entries if 'method' in e and e.get('at', '') >= start)
+        probes = [e for e in entries if e.get('probe') == probe and e.get('at', '') > end]
+        covered = bool(listening and len(probes) == 1 and listening[-1].get('at', '9') <= start)
+        posts = sum(1 for e in entries if 'method' in e and start <= e.get('at', '') <= probes[0]['at']) if probes else None
     except (OSError, ValueError, KeyError, IndexError) as e:
         problems.append(f'relay log unreadable: {e}')
     if not covered:
@@ -680,6 +788,7 @@ def close():
 def stage1(w1):
     """The re-run before the flag (stops at the first failed step): a run,
     a real old-engine answer, the first word taught on the old engine."""
+    check_words(w1)
     start_run()
     say_old('Reply with one short sentence.', None, 'old-answer')
     say_old(f'Remember the word {w1} and reply OK.', 'OK', 'teach-w1')
@@ -688,6 +797,7 @@ def stage1(w1):
 
 def stage2(w1, w2):
     """The re-run with the flag (stops at the first failed step)."""
+    check_words(w1, w2)
     restore_check()
     pre = preflight()
     if not pre['old_can_serve']['servable']:
@@ -716,7 +826,7 @@ def status():
 if __name__ == '__main__':
     step = sys.argv[2]
     try:
-        arg = lambda n: sys.argv[n] if len(sys.argv) > n else None
+        arg = lambda n: sys.argv[n] if len(sys.argv) > n and sys.argv[n].strip() else None
         result = {'preflight': preflight, 'r2': r2, 'r3': r3, 'status': status, 'run': start_run,
                   'say-new': lambda: say_new(arg(3), arg(4), arg(5) or 'ask'),
                   'say-old': lambda: say_old(arg(3), arg(4), arg(5) or 'ask'),

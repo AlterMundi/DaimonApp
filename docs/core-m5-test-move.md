@@ -354,21 +354,31 @@ context). The route attributes the creation to one real human original
 (`input_ref` and its topic); the topic is created when Nicolás asks for it.
 Its selector is the stable `#tTHREAD`.
 
-**Driver** (after M5 review r2). Its verdicts are bound to what was sent:
-`say-old` waits for the reply in the DaimonApp projection linked to its
-instruction (the worker result), exactly one, after its own turn completed,
-and checks the original kept its text; `say-new` requires one answer turn
+**Driver** (after M5 reviews r2, r3). Its verdicts are bound to what was sent:
+`say-old` waits for the reply in the DaimonApp projection (`result.items` of
+the owner socket's answer) linked to its instruction's request (the worker
+result), exactly one, after its own turn completed, reads its full text with
+`presentation part` when the page holds only a preview, and checks that the
+original kept its text and is linked to its source input; `say-new` requires one answer turn
 whose parts are exactly one published part per index from 0 to parts−1,
 covering the original sent; both check the expected word on the visible text.
 `control-new` requires the operation accepted and waits for its confirmed
-state. `restore-check` requires the restore exact and holding the inputs and
-instructions captured when they were sent in this run. `close` is bound to
+state. `restore-check` requires the topic's restore exact and holding each
+instruction its `say-old` steps routed there, with its literal text (digest)
+and its link to the source input; each original (the input's UUID) is checked
+in its own source conversation (the entry), not in the topic. `close` is bound to
 the run (`run.start`): both owner changes of the run (revisions r+1, r+2)
 with their handovers released in the flag history, every stage's step
 recorded and matched, the stay's originals in the old store, nothing of other
 topics in the flag store, and a relay log (timestamped) that was listening
-before the run began, answers a probe at close and shows zero posts. `stage1`
-and `stage2` run the sequence and stop at the first failed step. The relay
+before the run began, logs a probe named by the run's id after every record
+of the run, and shows zero posts in that window. The roles that check a word
+(teach-w1, ask-w1, teach-w2, ask-w2) refuse to run without it, and close
+requires each to have been checked against its word; `stage1` and `stage2`
+validate W1 and W2 (single words, distinct) before their first step, run the
+sequence and stop at the first failed step. `scripts/m5/test_m5_move.py`
+runs `say-old`, `restore-check` and the close relay check against an
+isolated Gateway in CI. The relay
 forwards messages and drafts only.
 
 **Sequence, with the review's checks** (W1, W2: two words chosen at run
