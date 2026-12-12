@@ -366,7 +366,11 @@ covering the original sent; both check the expected word on the visible text.
 state. `restore-check` requires the topic's restore exact and holding each
 instruction its `say-old` steps routed there, with its literal text (digest)
 and its link to the source input; each original (the input's UUID) is checked
-in its own source conversation (the entry), not in the topic. `close` is bound to
+in its own source conversation (the entry) by a read bounded to that UUID
+(owning conversation, text, link to the instruction), so a loss elsewhere in
+the entry (ITACA's entry, session 28, has 23 known M1 voice losses) does not
+block the move. The recall roles (ask-w1, ask-w2) compare whole words after
+folding case, accents and punctuation (ceibo77 never proves ceibo7). `close` is bound to
 the run (`run.start`): both owner changes of the run (revisions r+1, r+2)
 with their handovers released in the flag history, every stage's step
 recorded and matched, the stay's originals in the old store, nothing of other
