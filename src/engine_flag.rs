@@ -307,6 +307,14 @@ impl EngineFlag {
     /// this store says are no longer current are withdrawn in the ledger;
     /// the ledger's withdrawn ones are withdrawn here. Run on every pass and
     /// right after a stop.
+    /// Whether the ledger says the requester withdrew this obligation.
+    pub(crate) fn withdrawn(&self, obligation: &str) -> Result<bool> {
+        Ok(self
+            .with(|s| s.obligation(obligation))?
+            .flatten()
+            .is_some_and(|o| o.state == "withdrawn"))
+    }
+
     pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
         if !self.enabled() {
             return Ok(());

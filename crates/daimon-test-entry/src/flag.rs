@@ -110,7 +110,15 @@ pub(crate) fn install(flag: std::sync::Arc<Flag>) {
 /// result that arrives afterwards is suppressed, also after a resume.
 /// Called under the core's lock, before the stop: a failed write refuses
 /// the stop (review r11), so a confirmed stop always has its withdrawal.
-pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), String> {
+/// The failure is a storage failure, retryable (review r12): the journal
+/// keeps the stop pending and Telegram keeps its offset, so the same stop
+/// applies once the store recovers.
+pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
+    let failed = |e: String| CoreError::Io(std::io::Error::other(e));
+    withdraw_in_ledger(conv).map_err(failed)
+}
+
+fn withdraw_in_ledger(conv: &str) -> Result<(), String> {
     // Test hook (journeys, review r11): this write fails while the marker exists.
     if std::env::var_os("DAIMON_TEST_WITHDRAW_FAILS")
         .is_some_and(|m| std::path::Path::new(&m).exists())

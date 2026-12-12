@@ -2331,16 +2331,19 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
             Some((caller, a["local_request"].as_str()?.to_string()))
         });
-    // A request its requester withdrew (on either engine: the ledger
-    // reconciled first) is never sent, a released scheduled one included
-    // (review r11).
+    // A request its requester withdrew (on either engine) is never sent, a
+    // released scheduled one included (review r11). By its id (review r12):
+    // the ledger's withdrawal reaches this store's row, with no pass over
+    // every open request.
     if let Some((_, obligation)) = request
         .as_ref()
         .filter(|_| app.shared.engine_flag.enabled())
     {
-        app.shared
-            .engine_flag
-            .reconcile_withdrawals(&app.shared.store)?;
+        if app.shared.engine_flag.withdrawn(obligation)? {
+            app.shared
+                .store
+                .engine_flag_reconcile_requests(&[], std::slice::from_ref(obligation))?;
+        }
         if !app.shared.store.engine_flag_request_open(obligation)? {
             return Ok(());
         }

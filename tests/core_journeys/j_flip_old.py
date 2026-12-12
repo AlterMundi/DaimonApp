@@ -635,7 +635,7 @@ class Sessions2:
     core configured for both: R2/R3 of either, session requests from Alpha
     to Beta, and the observations the cross-session oracle compares."""
 
-    def __init__(self):
+    def __init__(self, telegram=False):
         from session_requests_io import Sessions  # the old engine with two topic sessions
         self.tmp = tempfile.TemporaryDirectory(prefix='core-flip-x-')
         self.root = pathlib.Path(self.tmp.name)
@@ -662,7 +662,7 @@ class Sessions2:
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
         self.alpha, self.beta = f'{self.chat}:7', f'{self.chat}:8'
-        self.new = Entry(ENTRY, ADAPTER, telegram=False, telegram_poll=False,
+        self.new = Entry(ENTRY, ADAPTER, telegram=telegram, telegram_poll=telegram,
                          conversations=[{'id': self.alpha, 'harness': 'reference', 'telegram': [self.chat, 7]},
                                         {'id': self.beta, 'harness': 'reference', 'telegram': [self.chat, 8]}],
                          core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
@@ -777,6 +777,19 @@ class Sessions2:
         """How many times Alpha's new-core harness received the event's return."""
         return sum(self.new.received(o['id']) for o in self.new.observe()['originals']
                    if o.get('dedup') == f'event:{event}')
+
+    def new_read(self, text):
+        """How many times Alpha's new-core harness received an input with the text."""
+        return sum(text in (h.get('text') or '') for r in self.new.native_records() for h in r['history'])
+
+    def alpha_stopped(self):
+        return any(c['stopped'] for c in self.new.observe()['conversations'] if c['id'] == self.alpha)
+
+    def obligation_state(self, request):
+        import sqlite3
+        with sqlite3.connect(self.store) as db:
+            row = db.execute('SELECT state FROM obligations WHERE id=?', (request,)).fetchone()
+        return row and row[0]
 
     def new_returns(self, request):
         return [o for o in self.new.observe()['originals'] if (o.get('dedup') or '').startswith(f'event:{request}:')]
@@ -1068,6 +1081,43 @@ def scheduled_request_withdrawn_by_stop(moves):
         x.close()
 
 
+def stop_kept_while_its_withdrawal_fails(route):
+    """Review r12: Alpha on the new core, its withdrawal write failing, ONE
+    stop sent through the journal (the old engine's Telegram) or directly
+    (the new core's Telegram). While the write fails the stop stays pending
+    and no later Alpha message runs; once the store recovers the same stop
+    leaves Alpha stopped with the obligation withdrawn, and Beta's reply is
+    read zero times, also after restarts."""
+    x = Sessions2(telegram=route == 'telegram')
+    try:
+        marker, later = f'answer-{time.time_ns()}', f'later-{time.time_ns()}'
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.withdraw_fails.touch()
+        send = (lambda text: x.j.admit(text, topic=7)) if route == 'journal' else (lambda text: x.new.bot.send(x.chat, 7, text))
+        send('/stop')
+        time.sleep(2)
+        send(f'A later message {later}')
+        time.sleep(4)
+        assert not x.alpha_stopped() and x.obligation_state(request) == 'open'
+        assert x.new_read(later) == 0, 'a message after the pending stop ran'
+        x.withdraw_fails.unlink()
+        wait('the same stop applied', x.alpha_stopped, 20)
+        assert x.obligation_state(request) == 'withdrawn'
+        x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+        wait('Beta\'s reply received', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        assert [e['receipt'] for e in x.events(request)] == ['suppressed:request withdrawn'], x.events(request)
+        x.new.restart()
+        x.restart_old()
+        time.sleep(3)
+        assert x.alpha_stopped() and x.obligation_state(request) == 'withdrawn'
+        assert x.new_read(marker) + x.old_received(marker) == 0 and x.new_read(later) == 0
+    finally:
+        x.close()
+
+
 def failed_dispatch_does_not_hold_the_handover():
     """Review r11 3: the old engine's dispatch fails right after its direct
     admission. Once the fault is gone, Beta reaches at-rest and moves
@@ -1094,6 +1144,10 @@ run([*[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) 
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
      ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),
      ('M4 a dispatch failing after its admission does not hold Beta\'s handover (r11 3)', failed_dispatch_does_not_hold_the_handover),
+     ('M4 a journaled stop whose withdrawal write fails stays pending and applies once the store recovers (r12)',
+      lambda: stop_kept_while_its_withdrawal_fails('journal')),
+     ('M4 a direct Telegram stop whose withdrawal write fails keeps its offset and applies once the store recovers (r12)',
+      lambda: stop_kept_while_its_withdrawal_fails('telegram')),
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

@@ -296,6 +296,27 @@ dispatch failing after its admission: once the fault is gone Beta reaches
 at-rest and moves with no engine restart (it fails with the guard after the
 failing step), and Alpha reads the result once.
 
+## Review r12 (SabioAstra): a stop whose withdrawal fails stays pending
+
+| Finding | Change |
+|---|---|
+| With Alpha on the new core and the withdrawal write failing, a single /stop was lost: `control_core` turned the store failure into `CoreError::Rejected`, which the journal settled as applied and Telegram passed (offset advanced) | The withdrawal's failure is a storage failure, retryable all the way to the entry point (`withdraw_requested_by` returns a transient `CoreError`). The journal keeps the stop pending (and the conversation's later items wait behind it); Telegram keeps its offset and delivers the same update again. The same stop applies once the store recovers |
+
+**Tests** (`j_flip_old.py`, one stop sent once, through the journal and
+directly through the new core's Telegram): while the write fails Alpha is not
+stopped, the obligation stays open and a later Alpha message does not run;
+after the store recovers the same stop leaves Alpha stopped, the obligation
+withdrawn and Beta's reply read zero times, also after restarts of both
+engines. Both fail with the error made definitive again.
+
+Done now from the follow-up below: a dispatch reads its own obligation by id
+(`EngineFlag::withdrawn`) instead of reconciling every open request.
+
+### Follow-ups before any real conversation moves (not M4 blockers)
+
+- **(a) Reconciliation cost.** The old engine's 250 ms pass (`reconcile_withdrawals`) reads every open session request of the store and every open and withdrawn obligation of the ledger, and registers the open requests by id; the per-topic registration also runs at R2's export (`continuity export --config --topic`). Measure its latency on a representative inventory (open requests and obligations of a real body) before moving real conversations; if it shows, run the full pass less often or only for conversations in or after a handover, keeping the per-topic one at R2 and the by-id read at dispatch.
+- **(b) Schema migration.** Flag stores created before review r10 lack `obligations.epoch` and `obligations.withdrawn_at` (`CREATE TABLE IF NOT EXISTS` adds no column), and obligation reads fail on them. Before reusing such a store, migrate both columns in one transaction and verify that obligation ids, events and receipts survive; a rehearsal with a fresh store needs nothing.
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |
