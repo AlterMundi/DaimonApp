@@ -246,8 +246,11 @@ def real_old_engine_flip():
         for web in carried['carry_web']:
             f.flag('admit', KEY, 'new', 'web', 'human', f'carry:web:{web["id"]}', json.dumps({'submit': web['submit']}))
         other_before = f.other_turns()
-        report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')
+        report = cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite', '--handover', h['id'])
         assert report['ok'] and not report['discrepancies'], report
+        # C3: the turns the new engine served are prepared once for the old
+        # native session (here the default harness: its next turn's context).
+        assert (report.get('history') or {}).get('pending', {}).get('route') == 'engine_flag_history', report.get('history')
         # Importing the same bundle again changes nothing (stable ids), and
         # the other conversation's history is untouched.
         _, before_again = f.old_outcomes()
@@ -337,12 +340,16 @@ def real_old_engine_flip():
             raise
         # C3 on the way back (M5 review r1): the old engine resumed its own
         # pre-move native session; what was said on the new core reaches it
-        # once, as attributed history, before the next turn's input.
-        def given(word):
-            with old.lock:
-                sent = [m.get('params') for m in old.rpc if m.get('method') in ('turn/start', 'turn/steer')]
-            return sum(word in json.dumps(p) for p in sent)
-        assert given('tamarindo') == 1, f'the word taught on the new core reached the old native session {given("tamarindo")} times'
+        # as attributed context of its next input (M5 reviews r1, r2).
+        # Given until a turn that carried it completes (a turn that failed
+        # carries it again), never after: the message sent after that turn
+        # gets none.
+        with old.lock:
+            starts = [json.dumps(m.get('params')) for m in old.rpc if m.get('method') in ('turn/start', 'turn/steer')]
+        carried = [i for i, p in enumerate(starts) if 'tamarindo' in p]
+        assert carried, 'the word taught on the new core never reached the old native session'
+        last = max(i for i, p in enumerate(starts) if 'Back on the old engine' in p)
+        assert last not in carried and max(carried) < last, (carried, last)
         outcomes, _ = f.old_outcomes()
         for u, _ in f.sent:
             assert outcomes.get(f'telegram:{u}') == 'settled', (u, outcomes)
@@ -743,8 +750,9 @@ class Sessions2:
         for i in carried['carry_instructions']:
             self.flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction:{i}', json.dumps({'carry_instruction': i}))
         # The old engine's own profile: its routes and engine flag (review r10).
-        report = cli(OLD, 'continuity', 'import', back, '--config', self.j.config)
+        report = cli(OLD, 'continuity', 'import', back, '--config', self.j.config, '--handover', h['id'])
         assert report['ok'] and not report['discrepancies'], report
+        assert 'error' not in (report.get('history') or {}), report['history']
         self.flag('imported', h['id'])
         self.flag('verified', h['id'], 'clean')
         self.flag('flip', h['id'])
@@ -1203,7 +1211,69 @@ def export_reads_and_prepare_r2_registers():
         x.close()
 
 
-run([('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
+def say_old(x, text):
+    """The M5 driver's say-old route: one input through the owner socket, with
+    the explicit selector of the target (no integrating model turn)."""
+    import uuid
+    binding = x.j.read('presentation', 'list', '0', '0')['result']['binding']
+    request = {'id': str(uuid.uuid4()), 'binding': binding, 'text': f'#Alpha {text}', 'client': {'surface': 'deploy-canary'}}
+    result = x.j.read('input', 'submit', json.dumps(request))['result']
+    return dict(result, id=request['id'], binding=binding)
+
+
+def claude_route_recalls_after_r3_once_and_keeps_the_original():
+    """M5 review r2: Alpha is a portable worker topic. A word taught on the new
+    core reaches Alpha's worker after R3 through its continuity
+    context; a first attempt that fails before it is sent does not use it
+    up; the worker receives it on recovery, once; the human original keeps
+    its text."""
+    x = Sessions2()
+    try:
+        x.j.answer(7, 'Alpha is ready.')        # Alpha's own turn ends on the old engine
+        x.r2(x.alpha)
+        word = f'guayabo{time.time_ns() % 100000}'
+        sent = x.new.request('POST', f'/v1/conversations/{x.alpha}/messages',
+                             {'text': f'Remember the word {word}.', 'client_id': f'm5-{time.time_ns()}'})
+        x.new.wait('the new core answers', lambda o: any(oo['id'] == sent['original'] and oo['outcome'] == 'settled'
+                                                         for oo in o['originals']), timeout=30)
+        x.make_alpha_portable()                  # Alpha comes back as a portable worker topic
+        report = x.r3(x.alpha)
+        assert (report.get('history') or {}).get('pending', {}).get('route') == 'claude_continuity_seed', report.get('history')
+
+        def packets():
+            log = x.portable_log
+            return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
+        before = len(packets())
+        question = f'Which word did I teach you on the other engine? {time.time_ns()}'
+        x.dispatch_fails.touch()                 # the first attempt fails before it is sent
+        sent = say_old(x, question)
+        instruction = sent['routing']['instruction']
+        time.sleep(3)
+        assert not [p for p in packets()[before:] if question in p['text']], 'sent while the dispatch fails'
+        x.dispatch_fails.unlink()
+        # The owner's recovery of the known-unsent input (the old engine's own path).
+        x.j.read('input', 'retry', json.dumps({'id': sent['id'], 'binding': sent['binding'], 'instruction': instruction}))
+        wait('the question reaches Alpha after recovery', lambda: any(question in p['text'] for p in packets()[before:]), 40)
+        got = [p for p in packets()[before:] if question in p['text']]
+        assert len(got) == 1, got
+        assert word in (got[0]['seed'] or ''), f'the worker did not receive the word taught on the new core: {got[0]}'
+        assert '[History of this conversation' not in got[0]['text'], 'the history was mixed into the original'
+        assert f'Current attributed input:\n#Alpha {question}\n' in got[0]['text'], got[0]['text']
+        # The human original keeps its text in the old store.
+        row = next(r for r in x.j.instructions(7) if r[0] == instruction)
+        assert json.loads(row[2])['text'] == f'#Alpha {question}', row
+        # Consumed by that completed turn: the next input carries no history.
+        say_old(x, f'A later question {time.time_ns()}')
+        wait('the later question reaches Alpha', lambda: len([p for p in packets()[before:] if 'A later question' in p['text']]) == 1, 40)
+        later = [p for p in packets()[before:] if 'A later question' in p['text']][0]
+        assert word not in (later['seed'] or ''), later
+        assert sum(word in (p['seed'] or '') for p in packets()) == 1
+    finally:
+        x.close()
+
+
+run([('M5 r2: the portable route receives the history after R3, the original kept', claude_route_recalls_after_r3_once_and_keeps_the_original),
+     ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
      *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
      ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),

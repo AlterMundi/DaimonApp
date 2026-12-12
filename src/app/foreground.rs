@@ -892,8 +892,11 @@ async fn execute_worker_inner(
                 start["historySeed"] = history.clone();
             }
             if let Some(seed) = continuity_seed {
+                let history = seed["text"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with(crate::store::ENGINE_HISTORY_HEADER));
                 anyhow::ensure!(
-                    (human_original || routed_host_access) && !native_goal_command,
+                    (human_original || routed_host_access || history) && !native_goal_command,
                     "A continuity seed requires a full-access work turn"
                 );
                 start["continuitySeed"] = seed.clone();
@@ -4453,14 +4456,17 @@ pub(super) async fn run_routed_portable(
             };
             let model_activation = activation.as_ref().map(|snapshot| (snapshot, !goal_control));
             // A topic moved to Claude carries its prepared continuity block on
-            // each work turn until one turn that carried it completes.
+            // each work turn until one turn that carried it completes. The
+            // history an R3 import prepared (core M5, C3) is the topic's own
+            // record and rides on any of its work turns, host access or not.
             let continuity = if engine == ForegroundEngine::Claude
-                && routed_host_access
                 && paired_work
                 && !native_goal_command
                 && !input.text.trim_start().starts_with('/')
             {
-                store.pending_continuity_seed(input.target, session.id)?
+                store
+                    .pending_continuity_seed(input.target, session.id)?
+                    .filter(|seed| routed_host_access || seed.is_engine_history())
             } else {
                 None
             };

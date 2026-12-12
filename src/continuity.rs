@@ -2439,7 +2439,131 @@ fn write_files(bundle: &Value, db: &Path) -> Result<()> {
 /// completed by the bridge with what the other engine accepted after it.
 #[cfg(test)]
 pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
-    import_with(bundle, store, None)
+    import_with(bundle, store, None, None)
+}
+
+/// The history block of an R3 import (C3): the turns the other engine
+/// served, as the import added them (`core:` sources), for the topic's
+/// session, keyed by the handover (`--handover`, else the bundle digest).
+/// A Claude topic gets it as a continuity seed (the worker's continuity
+/// context, consumed when a turn that carried it completes); any other
+/// harness as a pending `engine_flag_history` row, given as the next turn's
+/// context and consumed the same way. Idempotent by its key.
+fn stage_history(
+    conn: &mut Connection,
+    bundle: &Value,
+    handover: Option<&str>,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
+    let sources: Vec<String> = bundle["tables"]["turns"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            r.as_array()?
+                .iter()
+                .find_map(|v| v.as_str().filter(|s| s.starts_with("core:")))
+        })
+        .map(str::to_owned)
+        .collect();
+    if sources.is_empty() {
+        return Ok(Value::Null);
+    }
+    let (chat, thread) = (
+        bundle["conversation"]["chat"].as_i64().unwrap_or(0),
+        bundle["conversation"]["thread"].as_i64().unwrap_or(0),
+    );
+    let human = bundle["conversation"]["human"].as_i64().unwrap_or(0);
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let session: i64 = tx.query_row(
+        "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+        rusqlite::params![chat, thread],
+        |r| r.get(0),
+    )?;
+    let mut turns = Vec::new();
+    for source in &sources {
+        let row: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT t.id, t.prompt, t.assistant_text FROM turns t JOIN continuity_import_ids i
+                   ON i.local_id=t.id AND i.table_name='turns' WHERE i.source=?1 AND t.session_id=?2",
+                rusqlite::params![source, session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        turns.extend(row);
+    }
+    turns.sort_by_key(|t| t.0);
+    let mut parts: Vec<String> = turns
+        .iter()
+        .map(|(_, input, answer)| {
+            format!(
+                "Input: {input}\nAnswer: {}",
+                answer.as_deref().unwrap_or("(none)")
+            )
+        })
+        .collect();
+    let budget = crate::store::CONTINUITY_SEED_MAX - 512;
+    while parts.len() > 1 && parts.iter().map(String::len).sum::<usize>() > budget {
+        parts.remove(0);
+    }
+    let text = format!(
+        "{} (attributed context from this conversation's own record, not new requests)]\n{}\n[End of that history]",
+        crate::store::ENGINE_HISTORY_HEADER,
+        parts.join("\n\n")
+    );
+    let key = handover.map_or_else(
+        || bundle["sha256"].as_str().unwrap_or_default().to_string(),
+        str::to_owned,
+    );
+    let ids: Vec<i64> = turns.iter().map(|t| t.0).collect();
+    // The harness the live profile routes the topic to; else the session's.
+    let target = config
+        .and_then(|c| c.interaction.as_ref())
+        .and_then(|i| i.targets.iter().find(|t| t.topic_id == thread))
+        .and_then(|t| t.harness)
+        .map(|h| h.name().to_string());
+    let harness: Option<String> = target.or(tx
+        .query_row(
+            "SELECT COALESCE(s.selection_harness, (SELECT t.execution_harness FROM turns t WHERE t.session_id=s.id
+               AND t.id NOT IN (SELECT local_id FROM continuity_import_ids WHERE table_name='turns')
+               ORDER BY t.id DESC LIMIT 1)) FROM sessions s WHERE s.id=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten());
+    let now = crate::store::now_string();
+    let route = if harness.as_deref() == Some("claude") {
+        let migration = uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!("engine-flag-history:{key}:{session}").as_bytes(),
+        )
+        .to_string();
+        let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
+        crate::store::validate_seed(&text, &sha)?;
+        tx.execute(
+            "INSERT INTO claude_continuity_seeds(migration_id,chat_id,thread_id,human,session_id,sha256,text,
+               state,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8 WHERE NOT EXISTS(
+               SELECT 1 FROM claude_continuity_seeds WHERE session_id=?5 AND sha256=?6)
+             ON CONFLICT DO NOTHING",
+            rusqlite::params![migration, chat, thread, human, session, sha, text, now],
+        )
+        .context("A continuity seed for this topic is already pending")?;
+        json!({"route": "claude_continuity_seed", "id": migration})
+    } else {
+        tx.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
+        // The same turns prepared once (a retried import, under any key).
+        tx.execute(
+            "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
+             SELECT ?1,?2,?3,?4,?5,?6,'pending',?7 WHERE NOT EXISTS(
+               SELECT 1 FROM engine_flag_history WHERE session_id=?2 AND turns=?6)
+             ON CONFLICT DO NOTHING",
+            rusqlite::params![key, session, chat, thread, text, json!(ids).to_string(), now],
+        )?;
+        json!({"route": "engine_flag_history", "id": key})
+    };
+    tx.commit()?;
+    Ok(json!({"turns": ids, "pending": route}))
 }
 
 /// R3's import with the old engine's profile (`--config`): the routes and the
@@ -2448,7 +2572,9 @@ pub(crate) fn import_with(
     bundle: &Value,
     store: &Path,
     config: Option<&crate::config::Config>,
+    handover: Option<&str>,
 ) -> Result<Value> {
+    let input = bundle;
     let failures = integrity(bundle);
     ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
     let mut conn = Connection::open(store)?;
@@ -2573,7 +2699,21 @@ pub(crate) fn import_with(
             discrepancies.push(json!({"instruction": id, "expected": o["phase"], "found": found}));
         }
     }
-    Ok(json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies}))
+    // C3 on the way back (M5 reviews r1, r2): the turns this import added
+    // are prepared as one pending block for the topic's session, given to its
+    // next native input as context (the human original stays literal) until
+    // a turn that carried it completes.
+    let history = if discrepancies.is_empty() {
+        // Never fails the import it follows: reported, and the driver stops.
+        stage_history(&mut conn, input, handover, config)
+            .unwrap_or_else(|e| json!({"error": format!("{e:#}")}))
+    } else {
+        Value::Null
+    };
+    Ok(
+        json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies,
+              "history": history}),
+    )
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -2746,7 +2886,7 @@ const USAGE: &str = "Usage:
   continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR] [--destination-goals FILE] [--store-only]
   continuity restore BUNDLE --into EMPTY_DIR [--destination-goals FILE] [--store-only] [--floor-gb N]
   continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
-  continuity import BUNDLE (--config CFG | --store DB)
+  continuity import BUNDLE (--config CFG | --store DB) [--handover ID]
   continuity summary BUNDLE
   continuity prepare-r2 --config CFG --topic CHAT:THREAD
 Every write must leave the storage floor free (default 100 GiB).";
@@ -3095,7 +3235,8 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                     Ok(toml::from_str(&std::fs::read_to_string(p)?)?)
                 })
                 .transpose()?;
-            let report = import_with(&bundle, &store_path(&args)?, config.as_ref())?;
+            let handover = args.options.get("handover").map(String::as_str);
+            let report = import_with(&bundle, &store_path(&args)?, config.as_ref(), handover)?;
             print(&report);
             ensure!(
                 report["ok"] == json!(true),

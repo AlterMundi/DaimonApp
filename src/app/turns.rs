@@ -371,7 +371,6 @@ pub(super) async fn process_turn(
     if !super::tribu::prepare(&shared, &mut queued).await? {
         return Ok(());
     }
-    super::engine_flag_history::prepare(&shared, &mut queued)?;
     let session = shared.store.ensure_session(
         queued.request.session_key,
         queued.request.from_user_id,
@@ -763,6 +762,22 @@ pub(super) async fn process_turn(
     } else {
         enrich_runtime_request_with_context_pressure(&session, runtime_request).await
     };
+    // Core M5 (C3 on the way back): after R3 this engine resumes its own
+    // native session from before the move. The turns the other engine served,
+    // prepared by the R3 import, ride as this input's context (the human
+    // original stays literal) until a turn that carried them completes.
+    if let Some(block) = shared
+        .store
+        .engine_flag_history_attach(queued.request.session_key)?
+    {
+        let context = runtime_request
+            .runtime_instructions
+            .get_or_insert_with(String::new);
+        if !context.is_empty() {
+            context.push_str("\n\n");
+        }
+        context.push_str(&block);
+    }
     let direct_original = queued
         .interaction
         .as_deref()

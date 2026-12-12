@@ -275,7 +275,9 @@ mod project_checkpoint;
 pub(crate) mod provider_quota;
 mod retired_fallback;
 mod workspace_migration;
-pub(crate) use continuity_seed::ContinuitySeed;
+pub(crate) use continuity_seed::{
+    CONTINUITY_SEED_MAX, ContinuitySeed, ENGINE_HISTORY_HEADER, validate_seed,
+};
 pub(crate) use general_quota::{GeneralQuotaRefusal, QUOTA_KIND};
 #[cfg(test)]
 pub(crate) use project_checkpoint::continuity_fixture as checkpoint_fixture;
@@ -318,16 +320,14 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
-/// Core M5 (C3 on the way back): per topic, the last turn an R3 import
-/// added (history served by the other engine) that this engine already gave
-/// its native session, once, as attributed history.
+/// Core M5 (C3 on the way back, M5 reviews r1 and r2): the history an R3
+/// import prepared for a topic's session (the turns the other engine served),
+/// keyed by the handover. Given as context to each native input of the session
+/// until a turn that carried it completes (`carried_at` then `consumed`).
 pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_flag_history(
-    chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, through_turn INTEGER NOT NULL,
-    updated_at TEXT NOT NULL, PRIMARY KEY(chat_id, thread_id))";
-
-/// The largest attributed-history block given to a native session at once;
-/// the oldest turns are left out beyond it (they stay in the history rows).
-const ENGINE_FLAG_HISTORY_MAX: usize = 24 * 1024;
+    handover TEXT NOT NULL, session_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+    text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_at TEXT, consumed_turn INTEGER,
+    updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -1080,61 +1080,29 @@ impl Store {
         )? == 1)
     }
 
-    /// Core M5 (C3): the turns an R3 import added to this topic's history
-    /// that its native session has not been given yet, as one attributed
-    /// block; recorded as given in the same transaction, so each such turn
-    /// reaches the native session once, before the next turn's input.
-    pub fn engine_flag_history_take(&self, key: SessionKey) -> Result<Option<String>> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
+    /// Core M5 (C3): the history blocks an R3 import prepared for this
+    /// topic that no completed turn has carried yet, to give as the next
+    /// native input's context; recorded as carried (not consumed: a turn that
+    /// fails or never reaches the harness carries them again).
+    pub fn engine_flag_history_attach(&self, key: SessionKey) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_HISTORY)?;
-        conn.execute_batch(crate::continuity::IMPORT_IDS)?;
-        let tx = conn.transaction()?;
-        let through: i64 = tx
-            .query_row(
-                "SELECT through_turn FROM engine_flag_history WHERE chat_id=?1 AND thread_id=?2",
-                params![key.chat_id, key.thread_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
-        let turns: Vec<(i64, String, Option<String>)> = tx
+        let blocks: Vec<String> = conn
             .prepare(
-                "SELECT t.id, t.prompt, t.assistant_text FROM turns t JOIN sessions s ON s.id=t.session_id
-                 WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.id>?3
-                   AND t.id IN (SELECT local_id FROM continuity_import_ids WHERE table_name='turns')
-                 ORDER BY t.id",
+                "SELECT text FROM engine_flag_history WHERE chat_id=?1 AND thread_id=?2 AND state='pending'
+                 ORDER BY rowid",
             )?
-            .query_map(params![key.chat_id, key.thread_id, through], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
+            .query_map(params![key.chat_id, key.thread_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let Some(last) = turns.last().map(|t| t.0) else {
+        if blocks.is_empty() {
             return Ok(None);
-        };
-        let mut parts: Vec<String> = turns
-            .iter()
-            .map(|(_, input, answer)| {
-                format!(
-                    "Input: {input}\nAnswer: {}",
-                    answer.as_deref().unwrap_or("(none)")
-                )
-            })
-            .collect();
-        while parts.len() > 1
-            && parts.iter().map(String::len).sum::<usize>() > ENGINE_FLAG_HISTORY_MAX
-        {
-            parts.remove(0);
         }
-        tx.execute(
-            "INSERT INTO engine_flag_history(chat_id,thread_id,through_turn,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(chat_id,thread_id) DO UPDATE SET through_turn=excluded.through_turn, updated_at=excluded.updated_at",
-            params![key.chat_id, key.thread_id, last, now_string()],
+        conn.execute(
+            "UPDATE engine_flag_history SET carried_at=COALESCE(carried_at,?3), updated_at=?3
+             WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
+            params![key.chat_id, key.thread_id, now_string()],
         )?;
-        tx.commit()?;
-        Ok(Some(format!(
-            "[History of this conversation while another engine served it (attributed context from this conversation's own record, not new requests)]\n{}\n[End of that history]",
-            parts.join("\n\n")
-        )))
+        Ok(Some(blocks.join("\n\n")))
     }
 
     /// Retained returns not yet handed to a turn (oldest first).
@@ -2441,6 +2409,16 @@ impl Store {
         )?;
         if status != "completed" {
             topic_publications::handoff_turn_failed_on(conn, turn_id)?;
+        } else {
+            // C3: a history block is consumed only by a completed turn of its
+            // session that started after it was carried (evidence of receipt).
+            conn.execute(
+                "UPDATE engine_flag_history SET state='consumed', consumed_turn=?1, updated_at=?2
+                 WHERE state='pending' AND carried_at IS NOT NULL
+                   AND session_id=(SELECT session_id FROM turns WHERE id=?1)
+                   AND carried_at<=(SELECT started_at FROM turns WHERE id=?1)",
+                params![turn_id, now],
+            )?;
         }
         // An acknowledged steer shares this turn's outcome. Unacknowledged attempts
         // remain uncertain even if the original turn completes successfully.
@@ -2900,7 +2878,7 @@ fn add_column_if_missing(
     Ok(())
 }
 
-fn now_string() -> String {
+pub(crate) fn now_string() -> String {
     Utc::now().to_rfc3339()
 }
 

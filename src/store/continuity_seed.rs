@@ -36,7 +36,18 @@ pub(crate) struct ContinuitySeed {
     pub text: String,
 }
 
+/// The first words of the history block an R3 import prepares (core M5, C3
+/// on the way back): the conversation's own record, served by the other
+/// engine. Attributed context, so it rides on any work turn of the topic.
+pub(crate) const ENGINE_HISTORY_HEADER: &str =
+    "[History of this conversation while another engine served it";
+
 impl ContinuitySeed {
+    /// True for the history block of an R3 import (see `ENGINE_HISTORY_HEADER`).
+    pub(crate) fn is_engine_history(&self) -> bool {
+        self.text.starts_with(ENGINE_HISTORY_HEADER)
+    }
+
     /// The `continuitySeed` start-frame field.
     pub(crate) fn start_value(&self) -> Value {
         json!({"migrationId":self.migration_id,"sha256":self.sha256,"text":self.text})
