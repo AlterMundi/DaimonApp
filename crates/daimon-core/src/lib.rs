@@ -23,6 +23,7 @@
 
 pub mod budget;
 pub mod contract;
+pub mod declaration;
 pub mod engine;
 pub mod error;
 pub mod events;

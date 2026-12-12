@@ -2335,10 +2335,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // released scheduled one included (review r11). By its id (review r12):
     // the ledger's withdrawal reaches this store's row, with no pass over
     // every open request.
-    if let Some((_, obligation)) = request
-        .as_ref()
-        .filter(|_| app.shared.engine_flag.enabled())
-    {
+    // Only where the flag is engaged for the requester or this target (M5
+    // finding 5: inert for every other conversation).
+    let engaged = match &request {
+        Some((caller, _)) => {
+            app.shared.engine_flag.engaged(*caller)? || app.shared.engine_flag.engaged(i.target)?
+        }
+        None => false,
+    };
+    if let Some((_, obligation)) = request.as_ref().filter(|_| engaged) {
         if app.shared.engine_flag.withdrawn(obligation)? {
             app.shared
                 .store

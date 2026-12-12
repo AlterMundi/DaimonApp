@@ -64,6 +64,15 @@ impl Drop for ConfirmGuard<'_> {
 pub struct EngineFlagConfig {
     /// The flag store shared with the new engine and the handover driver.
     pub store: PathBuf,
+    /// Conversations opted in to the flag (`CHAT:THREAD`; `*` for every
+    /// one). A conversation is engaged when it is listed here, has an owner
+    /// record or has a handover in progress; for any other conversation the
+    /// flag is inert (M5 finding 5): no admission lease, no ledger
+    /// mirroring, no reconciliation. A conversation must be listed before
+    /// its first R2, so a direct admission granted just before `begin`
+    /// holds the handover's rest.
+    #[serde(default)]
+    pub topics: Vec<String>,
 }
 
 /// Where an entry point hands an item.
@@ -79,6 +88,8 @@ pub(crate) enum Route {
 /// The flag as this engine uses it.
 pub(crate) struct EngineFlag {
     store: Option<Mutex<FlagStore>>,
+    /// Opted-in conversations (`EngineFlagConfig::topics`).
+    topics: std::collections::BTreeSet<String>,
 }
 
 /// The flag's name for a topic.
@@ -113,7 +124,10 @@ pub(crate) fn now() -> u64 {
 impl EngineFlag {
     /// No flag: every conversation is this engine's.
     pub(crate) fn disabled() -> Self {
-        Self { store: None }
+        Self {
+            store: None,
+            topics: std::collections::BTreeSet::new(),
+        }
     }
 
     pub(crate) fn open(config: Option<&EngineFlagConfig>) -> Result<Self> {
@@ -129,11 +143,46 @@ impl EngineFlag {
             .context("Could not release the earlier process's admissions")?;
         Ok(Self {
             store: Some(Mutex::new(store)),
+            topics: config.topics.iter().cloned().collect(),
         })
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// True when the flag applies to the conversation: opted in, an owner
+    /// record or a handover in progress. Otherwise it is inert for it.
+    pub(crate) fn engaged(&self, k: SessionKey) -> Result<bool> {
+        self.engaged_key(&key(k))
+    }
+
+    fn engaged_key(&self, k: &ConversationKey) -> Result<bool> {
+        if !self.enabled() {
+            return Ok(false);
+        }
+        if self.topics.contains("*") || self.topics.contains(k.as_str()) {
+            return Ok(true);
+        }
+        Ok(self.with(|s| s.engaged(k))?.unwrap_or(false))
+    }
+
+    /// True when any conversation is engaged (opted in, an owner record or
+    /// a handover in progress): only then is there a ledger to keep.
+    pub(crate) fn any_engaged(&self) -> Result<bool> {
+        if !self.enabled() {
+            return Ok(false);
+        }
+        if !self.topics.is_empty() {
+            return Ok(true);
+        }
+        Ok(self.with(|s| s.any_engaged())?.unwrap_or(false))
+    }
+
+    /// An obligation is kept in the ledger only when one of its sides is
+    /// engaged.
+    fn obligation_engaged(&self, o: &Obligation) -> Result<bool> {
+        Ok(self.engaged_key(&o.requester)? || self.engaged_key(&o.executor)?)
     }
 
     fn with<R>(
@@ -159,7 +208,7 @@ impl EngineFlag {
         dedup: &str,
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
-        if !self.enabled() {
+        if !self.engaged(k)? {
             return Ok(Route::Here(None));
         }
         // Applying this conversation's own reserved journal item: not a new
@@ -201,7 +250,7 @@ impl EngineFlag {
         dedup: &str,
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
-        if !self.enabled() {
+        if !self.engaged(k)? {
             return Ok(Route::Here(None));
         }
         let payload = payload();
@@ -265,6 +314,9 @@ impl EngineFlag {
     /// no handover is in progress and nothing of it waits; otherwise
     /// `Journaled` and nothing is recorded.
     pub(crate) fn try_direct(&self, k: SessionKey) -> Result<Route> {
+        if !self.engaged(k)? {
+            return Ok(Route::Here(None));
+        }
         Ok(
             match self.with(|s| s.try_direct(&key(k), Engine::Old, now()))? {
                 None => Route::Here(None),
@@ -283,6 +335,9 @@ impl EngineFlag {
         kind: EventKind,
         body: &Value,
     ) -> Result<()> {
+        if !self.obligation_engaged(obligation)? {
+            return Ok(());
+        }
         self.with(|s| {
             s.register_obligation(obligation, now())?;
             s.emit(&obligation.id, event_id, kind, body, Engine::Old, now())
@@ -292,12 +347,18 @@ impl EngineFlag {
 
     /// Records an obligation this engine hands to the other one.
     pub(crate) fn register_obligation(&self, obligation: &Obligation) -> Result<()> {
+        if !self.obligation_engaged(obligation)? {
+            return Ok(());
+        }
         self.with(|s| s.register_obligation(obligation, now()))?;
         Ok(())
     }
 
     /// Events this engine must deliver to requesting conversations it owns.
     pub(crate) fn pending_events(&self) -> Result<Vec<ObligationEvent>> {
+        if !self.any_engaged()? {
+            return Ok(Vec::new());
+        }
         Ok(self
             .with(|s| s.pending_events(Engine::Old))?
             .unwrap_or_default())
@@ -316,7 +377,7 @@ impl EngineFlag {
     }
 
     pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
-        if !self.enabled() {
+        if !self.any_engaged()? {
             return Ok(());
         }
         // Open requests of this store the ledger does not know yet (accepted
@@ -393,8 +454,11 @@ mod tests {
     fn with_a_flag_a_conversation_never_moved_stays_here_and_a_moved_one_is_journaled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flag.sqlite");
+        // Opted in: a direct admission is leased, so it holds the rest of
+        // a handover begun while it runs.
         let f = EngineFlag::open(Some(&EngineFlagConfig {
             store: path.clone(),
+            topics: vec![key(K).as_str().to_string()],
         }))
         .unwrap();
         assert_eq!(
@@ -451,5 +515,59 @@ mod tests {
             Route::Here(Some(2))
         );
         assert!(f.owns(K).unwrap());
+    }
+
+    /// M5 finding 5: with a store and no owner record, no handover and no
+    /// opt-in, the flag is inert: no admission lease, no obligation in the
+    /// ledger, no pending event. The first owner record engages it for that
+    /// conversation only.
+    #[test]
+    fn without_an_owner_or_an_opt_in_the_flag_is_inert() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let f = EngineFlag::open(Some(&EngineFlagConfig {
+            store: path.clone(),
+            topics: Vec::new(),
+        }))
+        .unwrap();
+        const OTHER: SessionKey = SessionKey {
+            chat_id: -1001,
+            thread_id: 9,
+        };
+        assert!(!f.any_engaged().unwrap());
+        assert_eq!(
+            f.admit(K, EntryPoint::Telegram, IngressKind::Human, "tg:1", || {
+                unreachable!("inert: no payload is built")
+            })
+            .unwrap(),
+            Route::Here(None)
+        );
+        assert_eq!(f.try_direct(K).unwrap(), Route::Here(None));
+        assert_eq!(
+            f.stop_first(K, EntryPoint::Telegram, "tg:2", || unreachable!())
+                .unwrap(),
+            Route::Here(None)
+        );
+        f.register_obligation(&obligation("req-1", K, OTHER, "instr-1", "epoch"))
+            .unwrap();
+        assert!(f.pending_events().unwrap().is_empty());
+        let rows = |table: &str| -> i64 {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows("obligations"), 0, "no ledger row without an owner");
+        assert_eq!(rows("admissions"), 0, "no admission lease without an owner");
+        assert_eq!(rows("journal"), 0);
+
+        // An owner record engages the flag for that conversation only.
+        let mut driver = FlagStore::open(&path).unwrap();
+        driver.assign(&key(K), Engine::Old, now()).unwrap();
+        assert!(f.engaged(K).unwrap() && !f.engaged(OTHER).unwrap());
+        f.register_obligation(&obligation("req-2", K, OTHER, "instr-2", "epoch"))
+            .unwrap();
+        f.register_obligation(&obligation("req-3", OTHER, OTHER, "instr-3", "epoch"))
+            .unwrap();
+        assert_eq!(rows("obligations"), 1, "only the engaged conversation's");
     }
 }

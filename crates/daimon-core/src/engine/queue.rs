@@ -447,11 +447,18 @@ impl Core {
             return;
         }
         // Only originals for the turn's own audience are steered into it.
-        let turn_audience = turn
+        let lead = turn
             .originals
             .first()
-            .and_then(|o| self.state.originals.get(o))
-            .map_or(Audience::Everyone, |o| o.audience.clone());
+            .and_then(|o| self.state.originals.get(o));
+        // A person's original is never steered into a turn that serves an
+        // internal item (a session-request instruction, a return): each gets
+        // its own turn, as in the old engine, so an internal answer never
+        // becomes the reply to a person (M5 finding 2).
+        if lead.is_some_and(|o| !first_class(o)) {
+            return;
+        }
+        let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let candidates: Vec<Original> = self
             .state
             .originals

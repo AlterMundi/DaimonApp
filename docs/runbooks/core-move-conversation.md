@@ -7,7 +7,13 @@ back is [R3](core-rollback-conversation.md).
 
 Start conditions (§0): every item of the agreements ledger done and verified
 live, the body on the shared Claude pool, no open P0 incident on the
-conversation or its body. Record the move in one line of the move record.
+conversation or its body. The conversation is opted in to the flag in the
+running Gateway (`[engine_flag] topics = ["CHAT:THREAD"]`): without an owner
+record, a handover or an opt-in the flag is inert for a conversation (no
+admission lease, no ledger mirroring, no reconciliation; M5 finding 5), so a
+direct admission granted just before `begin` would not hold the rest of a
+conversation that was not opted in. Record the move in one line of the move
+record.
 
 ## Parts
 

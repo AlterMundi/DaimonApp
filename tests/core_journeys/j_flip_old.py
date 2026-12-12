@@ -73,7 +73,7 @@ class Flip:
         self.store = str(self.root / 'flag.sqlite')
         self.old = Goals(OLD, 'fast')
         with open(self.old.config, 'a') as f:
-            f.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+            f.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = ["*"]\n')
         self.old.start()
         self.new = Entry(ENTRY, ADAPTER, bot=ApiOnly(self.old.telegram.server_port), telegram_poll=False,
                          conversations=[{'id': KEY, 'harness': 'reference', 'telegram': [100, 7]}],
@@ -367,7 +367,7 @@ def real_daimonapp_send():
     key = '100:1'
     old = Inputs(OLD)
     with open(old.config, 'a') as fh:
-        fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\n')
     new = None
     try:
         old.start()
@@ -540,7 +540,7 @@ def queued_instruction_runs_once_back_on_the_old_engine():
     store = str(root / 'flag.sqlite')
     j = Sessions(OLD, control=True)
     with open(j.config, 'a') as fh:
-        fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\n')
     new = None
     try:
         j.prepare()
@@ -653,7 +653,7 @@ class Sessions2:
         self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails),
                             'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails)}
         with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = ["*"]\n')
         self.new = None
         self.bases = {}
         j = self.j
