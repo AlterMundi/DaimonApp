@@ -139,6 +139,46 @@ def old_view(tag):
     return b
 
 
+def old_can_serve():
+    """The old engine can serve the conversation (M5 finding 1): its last turn
+    did not fail with topic_native_session_unavailable, and its native session
+    is resumable (the last turn with a native session has the scope and body
+    the old engine resumes with) or there is none yet (a fresh session).
+    Live: the conversation is also opted in to the flag in the running
+    Gateway's profile ([engine_flag] topics)."""
+    import sqlite3
+    chat, thread = (int(x) for x in KEY.split(':'))
+    args = old_store_args()
+    try:
+        db = sqlite3.connect(f'file:{args[1]}?mode=ro', uri=True)
+        last = db.execute(
+            "SELECT t.id, t.status, (SELECT reason FROM turn_failure_reasons f WHERE f.turn_id=t.id)"
+            " FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=?1 AND s.thread_id=?2"
+            " ORDER BY t.id DESC LIMIT 1", (chat, thread)).fetchone()
+        native = db.execute(
+            "SELECT t.id, t.native_thread_id, t.execution_native_scope IS NOT NULL AND t.execution_body IS NOT NULL"
+            " FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=?1 AND s.thread_id=?2"
+            " AND t.native_thread_id IS NOT NULL AND t.execution_generation IS NOT NULL"
+            # Turns an R3 imported (no execution generation) are history only:
+            # the old engine never resumes their session.
+            " ORDER BY t.id DESC LIMIT 1", (chat, thread)).fetchone()
+    finally:
+        drop_snapshot(args)
+    reasons = []
+    if last and last[1] == 'failed' and last[2] == 'topic_native_session_unavailable':
+        reasons.append(f'last turn {last[0]} failed topic_native_session_unavailable')
+    if native and not native[2]:
+        reasons.append(f'native session of turn {native[0]} is not resumable (no scope/body)')
+    if LIVE:
+        import tomllib
+        with open(PLAN['gateway_config'], 'rb') as f:
+            topics = (tomllib.load(f).get('engine_flag') or {}).get('topics') or []
+        if KEY not in topics and '*' not in topics:
+            reasons.append('not opted in: [engine_flag] topics of the running Gateway lacks it')
+    return {'servable': not reasons, 'reasons': reasons, 'last_turn': last and [last[0], last[1]],
+            'native': 'fresh' if not native else ('resumable' if native[2] else 'unresumable')}
+
+
 def old_at_rest(bundle):
     c = bundle['contract']
     active = [g for g in c.get('goals', []) if g.get('status') == 'active' or g.get('state') == 'active']
@@ -202,9 +242,10 @@ def new_view():
 def preflight():
     own = owner()
     handover = flag('handover', KEY)
-    b, report = old_export(WORK / 'preflight.json.gz')
+    b, report = old_export(WORK / f'preflight-{int(time.time() * 1000)}.json.gz')
     goals = native_goals(b)
-    result = {'owner': own, 'handover': handover, 'old_at_rest': old_at_rest(b),
+    serve = old_can_serve()
+    result = {'owner': own, 'handover': handover, 'old_at_rest': old_at_rest(b), 'old_can_serve': serve,
               'originals': len(b['contract'].get('originals', [])), 'work': len(b['contract'].get('work', [])),
               'losses': report.get('conversations_with_losses'), 'native_goal_read': bool(goals)}
     try:
@@ -221,6 +262,9 @@ def r2():
     if own.get('engine') != 'old' or flag('handover', KEY):
         raise Anomaly(f'not on the old engine at rest in the flag: {own}')
     rev = own.get('revision', 0)
+    serve = old_can_serve()
+    if not serve['servable']:
+        raise Anomaly(f'the old engine cannot serve this conversation: {serve["reasons"]}')
     ledger = check_obligations('r2.before')
     h = flag('begin', KEY, 'new', 600000)
     hid = h['id']
