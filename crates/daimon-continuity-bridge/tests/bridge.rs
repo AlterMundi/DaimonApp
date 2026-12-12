@@ -298,24 +298,30 @@ fn everything_the_contract_names_is_carried_both_ways() {
             "{id} missing from {turns:?}"
         );
     }
-    // Review r6: the instruction's words keep their author (not the human).
+    // The words as written; the outcome names the history turn the import
+    // binds the instruction to, and its answer returns to the requester.
     assert!(
         turns.iter().any(|t| t[0] == "core:o-instr-in1"
-            && t[2].as_str().is_some_and(|p| p.starts_with("[from "))
+            && t[2] == "please check the result"
             && t[3] == "checked: the result holds"),
         "{turns:?}"
     );
     assert_eq!(
         back.bundle["instruction_outcomes"],
-        json!([{"id": "in1", "phase": "accepted"}])
+        json!([{"id": "in1", "phase": "accepted", "turn": "core:o-instr-in1"}])
     );
+    assert_eq!(
+        back.carry_results,
+        vec![json!({"instruction": "in1", "source": "core:o-instr-in1",
+            "prompt": "please check the result", "answer": "checked: the result holds"})]
+    );
+    // The row is carried as the base had it; its outcome (above) is what the
+    // import applies to the live row, whenever that row was created.
     let instr = rows("interaction_instructions");
     assert!(
-        instr.iter().any(|r| r[0] == "in1" && r[4] == "accepted"),
+        instr.iter().any(|r| r[0] == "in1" && r[4] == "queued"),
         "{instr:?}"
     );
-    assert!(instr.iter().any(|r| r[0] == "in1"
-        && serde_json::from_str::<Value>(r[5].as_str().unwrap()).unwrap()["phase"] == "accepted"));
 }
 
 #[test]
@@ -723,39 +729,78 @@ fn instructions_follow_the_same_classification_on_the_way_back() {
     assert!(core_to_old(&changed, &base, "@20").is_err());
 }
 
-/// Review r6 point 3: a history turn another session asked for keeps its
-/// author through R3 and R2: the next engine's continuity seed names it.
+/// Review r7 point 3: authorship comes from the old store's own records,
+/// whenever the request was made: an instruction whose input the store
+/// attributes to a requesting session becomes an original of that session's
+/// author (R2), and a turn bound to such an instruction is that author's in
+/// the continuity seed; a human's words stay the human's, literally, even
+/// when they start like an attribution.
 #[test]
-fn a_session_request_keeps_its_author_in_the_continuity_seed() {
-    let core_bundle = old_to_core(&rich(), &target()).unwrap();
-    let mut docs = core_bundle.docs.clone();
-    let o = docs
-        .get_mut("original")
-        .unwrap()
-        .get_mut("o-instr-in1")
-        .unwrap();
-    o["phase"] = json!({"phase": "answered"});
-    o["author"] = json!({"kind": "module", "name": "session_request from Alpha (100:7)"});
-    let mut answer = docs["delivery"]["d-pub5-2"].clone();
-    answer["id"] = json!("d-answer-in1");
-    answer["kind"] = json!("answer");
-    answer["covers"] = json!(["o-instr-in1"]);
-    answer["text"] = json!("the dependency answer");
-    docs.get_mut("delivery")
-        .unwrap()
-        .insert("d-answer-in1".into(), answer);
-    let changed =
-        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
-    let mut back = core_to_old(&changed, &rich(), "@20").unwrap().bundle;
-    stamp(&mut back);
-    let again = old_to_core(&back, &target()).unwrap();
-    let seed = again.docs["session"]
+fn authorship_comes_from_the_store_and_a_human_quote_stays_literal() {
+    let mut b = rich();
+    let t = &mut b["tables"];
+    t["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [
+        ["s1", json!({"kind": "session_request", "session": {"chat_id": 100, "thread_id": 7}}).to_string()]]});
+    t["interaction_instructions"]["rows"][0][5] =
+        json!(json!({"text": "please check the result", "local_turn": 2}).to_string());
+    t["turns"]["rows"].as_array_mut().unwrap().push(json!([
+        2,
+        1,
+        "please check the result",
+        "the dependency answer",
+        "completed",
+        "previous"
+    ]));
+    t["turns"]["rows"].as_array_mut().unwrap().push(json!([
+        3,
+        1,
+        "[from meeting notes] pending",
+        "noted",
+        "completed",
+        "previous"
+    ]));
+    stamp(&mut b);
+    let core = old_to_core(&b, &target()).unwrap();
+    assert_eq!(
+        core.docs["original"]["o-instr-in1"]["author"],
+        json!({"kind": "module", "name": "session_request from 100:7"})
+    );
+    let seed = core.docs["session"]
         .values()
         .find_map(|s| s["seed"].as_str().map(str::to_owned))
         .expect("a continuity seed");
     assert!(
-        seed.contains("- session_request from Alpha (100:7): please check the result"),
+        seed.contains("- session_request from 100:7: please check the result"),
+        "{seed}"
+    );
+    assert!(
+        seed.contains("- human: [from meeting notes] pending"),
         "{seed}"
     );
     assert!(!seed.contains("- human: please check the result"), "{seed}");
+}
+
+/// Review r7 point 2: an instruction still queued in the new core (never
+/// sent to its harness) is handed back to the old engine to run, unless the
+/// human's stop holds it.
+#[test]
+fn a_queued_instruction_is_handed_back_to_run_unless_stopped() {
+    let core_bundle = old_to_core(&rich(), &target()).unwrap();
+    let back = core_to_old(&core_bundle, &rich(), "@20").unwrap();
+    assert_eq!(back.carry_instructions, vec![json!("in1")]);
+    assert!(back.carry_results.is_empty());
+    let mut docs = core_bundle.docs.clone();
+    docs.get_mut("conversation")
+        .unwrap()
+        .get_mut("100:7")
+        .unwrap()["stop"] =
+        json!({"by": {"kind": "human", "id": "100"}, "at": 1, "confirmed_at": 1});
+    let stopped =
+        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+    assert!(
+        core_to_old(&stopped, &rich(), "@20")
+            .unwrap()
+            .carry_instructions
+            .is_empty()
+    );
 }

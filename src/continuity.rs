@@ -2133,6 +2133,17 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
                  WHERE id=?1 AND phase IN ('queued','retained','retained_unsent','pending','received','submitting','steering')",
                 rusqlite::params![o["id"].as_str().unwrap_or_default(), o["phase"].as_str().unwrap_or_default()],
             )?;
+            // Bound to the history turn of its answer (this store's id for
+            // it), so its authorship names that turn's author.
+            if let Some(turn) = o["turn"].as_str() {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.local_turn',
+                        (SELECT local_id FROM continuity_import_ids WHERE source=?2))
+                     WHERE id=?1 AND phase='accepted' AND json_extract(doc,'$.local_turn') IS NULL
+                       AND EXISTS(SELECT 1 FROM continuity_import_ids WHERE source=?2)",
+                    rusqlite::params![o["id"].as_str().unwrap_or_default(), turn],
+                )?;
+            }
         }
     }
     for (_, sql) in &triggers {
@@ -2147,7 +2158,7 @@ use rusqlite::OptionalExtension as _;
 /// Ids this store gave to rows another engine added (core M4, R3): the same
 /// source always maps to the same local id, so importing a bundle twice
 /// changes nothing.
-const IMPORT_IDS: &str = "CREATE TABLE IF NOT EXISTS continuity_import_ids(
+pub(crate) const IMPORT_IDS: &str = "CREATE TABLE IF NOT EXISTS continuity_import_ids(
     source TEXT PRIMARY KEY, table_name TEXT NOT NULL, local_id INTEGER NOT NULL)";
 
 /// Replaces each `core:...` turn id of the bundle with this store's id.
@@ -2372,7 +2383,23 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
             .collect::<Vec<_>>()
             .join(" AND ");
         let sql = format!("SELECT COUNT(*) FROM \"{name}\" WHERE {condition}");
+        // An instruction with a carried outcome is checked by its outcome
+        // below: the import reconciles its live row (phase, bound turn).
+        let reconciled: Vec<&str> = bundle["instruction_outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        let id_column = columns.iter().position(|c| c == "id");
         for row in table["rows"].as_array().into_iter().flatten() {
+            if name == "interaction_instructions"
+                && id_column
+                    .and_then(|i| row[i].as_str())
+                    .is_some_and(|id| reconciled.contains(&id))
+            {
+                continue;
+            }
             rows += 1;
             let all = row.as_array().context("row")?;
             let values = checked

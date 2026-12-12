@@ -432,6 +432,94 @@ fn apply_in_order<'a>(
     }
 }
 
+/// The requesting conversation of a session request, from the original's
+/// author (`session_request from <title> (<chat:thread>)`).
+fn requester(author: &str) -> Option<String> {
+    let rest = author.strip_prefix("session_request from ")?;
+    Some(match (rest.rfind('('), rest.ends_with(')')) {
+        (Some(open), true) => rest[open + 1..rest.len() - 1].to_string(),
+        _ => rest.to_string(),
+    })
+}
+
+/// An instruction of the old engine this core answered: its result goes to
+/// the requesting conversation's engine through the journal, where the old
+/// engine records it and returns it to the requester once (review r7).
+fn forward_instruction_results(handle: &HostHandle, flag: &Flag, forwarded: &mut BTreeSet<String>) {
+    let answered = call(handle, |core, _| {
+        let view = core.observe();
+        view.originals
+            .iter()
+            .filter(|o| o.outcome == "settled")
+            .filter_map(|o| {
+                let instruction = o
+                    .dedup
+                    .as_deref()?
+                    .strip_prefix("instruction:")?
+                    .to_string();
+                let daimon_core::model::Author::Module { name } = &o.author else {
+                    return None;
+                };
+                let from = requester(name)?;
+                let answer: Vec<String> = view
+                    .deliveries
+                    .iter()
+                    .filter(|d| {
+                        d.kind == daimon_core::model::DeliveryKind::Answer
+                            && d.covers.contains(&o.id)
+                    })
+                    .map(|d| d.text.clone())
+                    .collect();
+                let native = view
+                    .conversations
+                    .iter()
+                    .find(|c| c.id == o.conversation)
+                    .and_then(|c| c.native_session.clone())
+                    .unwrap_or_default();
+                (!answer.is_empty()).then(|| {
+                    (
+                        from,
+                        instruction,
+                        o.id.0.clone(),
+                        o.text.clone(),
+                        answer.join("\n\n"),
+                        native,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    for (from, instruction, original, prompt, answer, native) in answered {
+        let dedup = format!("instruction-result:{instruction}");
+        if forwarded.contains(&dedup) {
+            continue;
+        }
+        let payload = json!({ "instruction_result": {
+            "instruction": instruction, "source": format!("core:{original}"),
+            "prompt": prompt, "answer": answer, "native_thread": native,
+        }});
+        match flag.try_admit(
+            &from,
+            EntryPoint::SessionRequest,
+            IngressKind::Return,
+            &dedup,
+            &payload,
+        ) {
+            Admit::Journaled => {
+                forwarded.insert(dedup);
+            }
+            // The requester runs on this engine: nothing of the old engine's
+            // to complete.
+            here @ Admit::Here(_) => {
+                flag.confirm(&here);
+                forwarded.insert(dedup);
+            }
+            Admit::Failed(e) => eprintln!("engine flag: result {dedup} not forwarded yet: {e}"),
+        }
+    }
+}
+
 /// The entry's flag loop: take journal items, converge, carry returns.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     // After a restart: apply again what this engine reserved and did not
@@ -481,6 +569,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 .chain(&taken),
             crash_after_apply.as_deref(),
         );
+        forward_instruction_results(handle, flag, &mut forwarded);
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
         for r in returns {
             let dedup = format!("return:{}", r.consultation);

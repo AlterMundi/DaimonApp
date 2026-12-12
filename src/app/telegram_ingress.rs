@@ -414,6 +414,56 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // A return from outside this engine (another engine's
                 // session request, or one carried back by R3): it becomes this
                 // engine's own retained return, satisfied once.
+                // An answer another engine gave to an instruction of this
+                // store (journaled when it answered, or carried by R3): bound
+                // to a history turn here and recorded through the result
+                // path, which returns it to the requesting session once.
+                _ if item.payload.get("instruction_result").is_some() => {
+                    engine_flag_instruction_result(&app, &item).await
+                }
+                // An instruction R3 hands back, proven never sent to the other
+                // engine's harness: dispatched here, as this engine's own
+                // reserved item (not admitted again).
+                _ if item.payload.get("carry_instruction").is_some() => {
+                    let id = item.payload["carry_instruction"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    match (
+                        app.shared.store.engine_flag_instruction_requeue(&id),
+                        app.shared.store.engine_flag_instruction_human(&id),
+                    ) {
+                        (Ok(true), Ok(Some(human))) => {
+                            let target = conversation_key(item.conversation.as_str());
+                            let dispatch = routing::dispatch(&app, &id, human);
+                            let done = match target {
+                                Some(key) => {
+                                    Box::pin(crate::engine_flag::applying(key, dispatch)).await
+                                }
+                                None => Box::pin(dispatch).await,
+                            };
+                            match done {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    tracing::error!(
+                                        seq = item.seq,
+                                        "Carried instruction not dispatched yet: {error:#}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        // Already past waiting, or unknown: nothing to run.
+                        (Ok(_), Ok(_)) => true,
+                        (Err(error), _) | (_, Err(error)) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Carried instruction not read yet: {error:#}"
+                            );
+                            false
+                        }
+                    }
+                }
                 // An attention producer's alert, inbox or mailbox item the
                 // other engine's entry received is kept the same way: as
                 // this engine's own retained return, confirmed only once
@@ -1378,6 +1428,83 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
             tracing::error!(
                 seq = item.seq,
                 "Journaled web control not taken yet: {error:#}"
+            );
+            false
+        }
+    }
+}
+
+/// An answer another engine gave to an instruction of this store, recorded
+/// here once. True when settled.
+async fn engine_flag_instruction_result(
+    app: &App,
+    item: &daimon_engine_flag::JournalEntry,
+) -> bool {
+    let r = &item.payload["instruction_result"];
+    let (Some(id), Some(source)) = (r["instruction"].as_str(), r["source"].as_str()) else {
+        tracing::error!(
+            seq = item.seq,
+            "Journaled instruction result without its ids; refused"
+        );
+        return true;
+    };
+    let prompt = r["prompt"].as_str().unwrap_or_default();
+    let answer = r["answer"].as_str().unwrap_or_default();
+    // The native thread the other engine answered on: the history turn's.
+    let thread = r["native_thread"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .unwrap_or("core");
+    let bound = match app
+        .shared
+        .store
+        .engine_flag_instruction_answered(id, source, prompt, answer, thread)
+    {
+        Ok(Some(bound)) => bound,
+        Ok(None) => return true, // unknown here, or it ran here: nothing to record
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Instruction result not bound yet: {error:#}"
+            );
+            return false;
+        }
+    };
+    let (human, local) = bound;
+    // The other engine's "answered" is the completion of the instruction:
+    // its own claim when the answer carries one, otherwise this
+    // instruction covered with its requests completed.
+    let text = if crate::interaction::worker_result(answer).1.is_some() {
+        answer.to_string()
+    } else {
+        let requests = app
+            .shared
+            .store
+            .interaction_instruction(id, human)
+            .ok()
+            .flatten()
+            .map(|i| i.requests)
+            .unwrap_or_default();
+        let claim =
+            serde_json::json!({"requests": requests, "covered": [id], "completed": requests});
+        format!("{answer}\n<daimon-result>{claim}</daimon-result>")
+    };
+    match routing::result(
+        app.clone(),
+        id,
+        human,
+        local,
+        thread,
+        source,
+        "core-answer",
+        &text,
+        false,
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Instruction result not recorded yet: {error:#}"
             );
             false
         }

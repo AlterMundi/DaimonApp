@@ -74,7 +74,10 @@ fn run(args: &[String]) -> Result<Value, String> {
             let rollback =
                 core_to_old(&core, &base, &format!("@{now}")).map_err(|e| e.to_string())?;
             write_m1(arg(args, 3)?, &rollback.bundle)?;
-            Ok(json!({ "carry": rollback.carry, "carry_web": rollback.carry_web }))
+            Ok(
+                json!({ "carry": rollback.carry, "carry_web": rollback.carry_web,
+                "carry_instructions": rollback.carry_instructions, "carry_results": rollback.carry_results }),
+            )
         }
         other => Err(format!("unknown command {other}")),
     }

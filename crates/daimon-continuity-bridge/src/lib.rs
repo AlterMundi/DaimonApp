@@ -183,6 +183,33 @@ fn put<T: serde::Serialize>(
     Ok(())
 }
 
+/// The author the old store recorded for an instruction's input, when it is
+/// not the human: `session_request from <chat:thread>`.
+fn instruction_author(bundle: &Value, input_id: &str) -> Option<String> {
+    let author = table_rows(bundle, "interaction_session_authors")
+        .into_iter()
+        .find(|a| text(a.get("input_id")) == input_id)
+        .map(|a| parsed(a.get("doc")))?;
+    let kind = author["kind"].as_str()?;
+    let session = &author["session"];
+    Some(
+        match (session["chat_id"].as_i64(), session["thread_id"].as_i64()) {
+            (Some(chat), Some(thread)) => format!("{kind} from {chat}:{thread}"),
+            _ => kind.to_string(),
+        },
+    )
+}
+
+/// The author of a turn: the instruction bound to it (`local_turn`) and the
+/// authorship of that instruction's input.
+fn turn_author(bundle: &Value, turn: Option<&Value>) -> Option<String> {
+    let turn = turn?.as_i64()?;
+    let i = table_rows(bundle, "interaction_instructions")
+        .into_iter()
+        .find(|i| parsed(i.get("doc"))["local_turn"].as_i64() == Some(turn))?;
+    instruction_author(bundle, &text(i.get("input_id")))
+}
+
 /// The continuity seed of the new native session: what the daimon was doing,
 /// from the conversation's history (C3).
 fn seed(bundle: &Value, archived: &str) -> String {
@@ -192,17 +219,14 @@ fn seed(bundle: &Value, archived: &str) -> String {
         turns.len()
     );
     for t in turns.iter().rev().take(6).rev() {
-        // A turn another session or a module asked for keeps its author.
-        let prompt = text(t.get("prompt"));
-        let (who, said) = prompt
-            .strip_prefix("[from ")
-            .and_then(|rest| rest.split_once("] "))
-            .map_or(("human".to_string(), prompt.as_str()), |(who, said)| {
-                (who.to_string(), said)
-            });
+        // A turn a session request asked for keeps its author: the
+        // instruction bound to the turn and its recorded authorship. The
+        // words stay as written.
+        let who = turn_author(bundle, t.get("id")).unwrap_or_else(|| "human".into());
         let _ = write!(
             out,
-            "\n- {who}: {said}\n  answer: {}",
+            "\n- {who}: {}\n  answer: {}",
+            text(t.get("prompt")),
             text(t.get("assistant_text"))
         );
     }
@@ -602,14 +626,13 @@ pub fn stamp(bundle: &mut Value) {
     bundle["sha256"] = json!(sha(&body));
 }
 
-/// The author of an original when it is not the human: the module (a
-/// session request names the conversation that asked) or the conversation.
-fn author_label(o: &Value) -> Option<String> {
-    match o["author"]["kind"].as_str() {
-        Some("module") => Some(text(o["author"].get("name"))),
-        Some("conversation") => Some(format!("conversation {}", text(o["author"].get("id")))),
-        _ => None,
-    }
+/// The native session of the new core's current session.
+fn current_native(core: &ConversationBundle) -> Option<String> {
+    core.docs.get("session").and_then(|s| {
+        s.values()
+            .filter(|s| s["state"]["state"] != "archived")
+            .find_map(|s| s["native_session"].as_str().map(str::to_owned))
+    })
 }
 
 /// The text of the new engine's answers to an original (empty when none).
@@ -641,32 +664,16 @@ fn answer_turn(
     human: i64,
     now: &str,
 ) {
-    let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
     let id = o["id"].as_str().unwrap_or_default();
-    let answer: Vec<String> = docs("delivery")
-        .values()
-        .filter(|d| {
-            d["kind"] == "answer"
-                && d["covers"]
-                    .as_array()
-                    .is_some_and(|c| c.iter().any(|x| x == id))
-        })
-        .filter_map(|d| d["text"].as_str().map(str::to_owned))
-        .collect();
-    let current_native = docs("session")
-        .values()
-        .filter(|s| s["state"]["state"] != "archived")
-        .find_map(|s| s["native_session"].as_str().map(str::to_owned));
-    let harness = docs("conversation")
-        .values()
-        .find_map(|c| c["harness"].as_str().map(str::to_owned));
-    // Who wrote it: the human, or another session (a session request) or
-    // module, named in the prompt so a later continuity seed never puts
-    // those words in the human's mouth (review r6).
-    let prompt = match author_label(o) {
-        Some(who) => json!(format!("[from {who}] {}", text(o.get("text")))),
-        None => o["text"].clone(),
-    };
+    let answer = answer_of(core, id);
+    let current_native = current_native(core);
+    let harness = core.docs.get("conversation").and_then(|c| {
+        c.values()
+            .find_map(|c| c["harness"].as_str().map(str::to_owned))
+    });
+    // The words as written; who wrote them is kept apart, by the
+    // instruction bound to this turn and its authorship (review r7).
+    let prompt = o["text"].clone();
     let mut turn = Map::new();
     for (k, v) in [
         ("id", json!(format!("core:{id}"))),
@@ -675,7 +682,7 @@ fn answer_turn(
         ("prompt", prompt),
         ("review_json", json!("null")),
         ("status", json!("completed")),
-        ("assistant_text", json!(answer.join("\n\n"))),
+        ("assistant_text", json!(answer)),
         ("started_at", json!(now)),
         ("completed_at", json!(now)),
         ("native_thread_id", json!(current_native)),
@@ -685,40 +692,6 @@ fn answer_turn(
         turn.insert(k.into(), v);
     }
     set_row(bundle, "turns", &turn, &["id"]);
-}
-
-/// Gives a carried session-request instruction its outcome in the old
-/// engine's bundle, in its row and in its document, when the base carried
-/// the row (the import reconciles a row created after the export).
-fn settle_instruction(bundle: &mut Value, id: &str, phase: &str) -> bool {
-    let Some(mut row) = table_rows(bundle, "interaction_instructions")
-        .into_iter()
-        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
-    else {
-        return false;
-    };
-    if !matches!(
-        row.get("phase").and_then(Value::as_str),
-        Some(
-            "queued"
-                | "retained"
-                | "retained_unsent"
-                | "pending"
-                | "received"
-                | "submitting"
-                | "steering"
-        )
-    ) {
-        return false;
-    }
-    row.insert("phase".into(), json!(phase));
-    let mut doc = parsed(row.get("doc"));
-    if doc.is_object() {
-        doc["phase"] = json!(phase);
-        row.insert("doc".into(), json!(doc.to_string()));
-    }
-    set_row(bundle, "interaction_instructions", &row, &["id"]);
-    true
 }
 
 fn set_row(bundle: &mut Value, table: &str, values: &Map<String, Value>, key: &[&str]) {
@@ -769,6 +742,22 @@ pub struct Rollback {
     /// Web submissions still queued in the new core: the driver journals
     /// them for the old engine's web entry (carry keys).
     pub carry_web: Vec<Value>,
+    /// Instructions of the old store the new core never sent to its
+    /// harness: the driver journals each for the old engine
+    /// (`{"carry_instruction": ID}`), which runs it under its own id.
+    pub carry_instructions: Vec<Value>,
+    /// Answers the new core gave to instructions of the old store: the driver
+    /// journals each (`{"instruction_result": ...}`); the old engine records
+    /// it and returns it to the requesting session once.
+    pub carry_results: Vec<Value>,
+}
+
+/// What R3 hands the driver to journal for the old engine, besides Telegram.
+#[derive(Default)]
+struct Carries {
+    web: Vec<Value>,
+    instructions: Vec<Value>,
+    results: Vec<Value>,
 }
 
 /// The new core's documents completing the old engine's earlier bundle (R3).
@@ -803,7 +792,6 @@ pub fn core_to_old(
         .collect();
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
     let mut carry = Vec::new();
-    let mut carry_web = Vec::new();
     // Stopped by the human on the new engine: still-queued originals stay
     // held by that stop in the old engine, never run on arrival (C8).
     let stopped = docs("conversation").values().any(|c| !c["stop"].is_null());
@@ -871,7 +859,8 @@ pub fn core_to_old(
             answer_turn(core, &mut bundle, o, &session, human, now);
         }
     }
-    carry_back(core, base, &mut bundle, now, stopped, &mut carry_web)?;
+    let mut carries = Carries::default();
+    carry_back(core, base, &mut bundle, now, stopped, &mut carries)?;
     if let Some(g) = docs("goal").values().next() {
         let mut row = Map::new();
         for (k, v) in [
@@ -912,7 +901,9 @@ pub fn core_to_old(
     Ok(Rollback {
         bundle,
         carry,
-        carry_web,
+        carry_web: carries.web,
+        carry_instructions: carries.instructions,
+        carry_results: carries.results,
     })
 }
 
@@ -1111,12 +1102,14 @@ fn carry_more(
             .find_map(|k| doc.get(*k).and_then(Value::as_str))
             .unwrap_or_default()
             .to_string();
+        // Its author as the old store recorded it (the requesting session),
+        // whenever the request was made (review r7).
+        let name = instruction_author(m1, &text(i.get("input_id")))
+            .unwrap_or_else(|| "session_request".into());
         let o = original(
             conv,
             format!("o-instr-{id}"),
-            Author::Module {
-                name: "session_request".into(),
-            },
+            Author::Module { name },
             Surface::Internal,
             InputKind::Text,
             body,
@@ -1357,8 +1350,13 @@ fn carry_back(
     bundle: &mut Value,
     now: &str,
     stopped: bool,
-    carry_web: &mut Vec<Value>,
+    carries: &mut Carries,
 ) -> Result<(), BridgeError> {
+    let Carries {
+        web: carry_web,
+        instructions: carry_instructions,
+        results: carry_results,
+    } = carries;
     let human = base["conversation"]["human"].as_i64().unwrap_or(0);
     let session = base["conversation"]["session"].clone();
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
@@ -1444,15 +1442,27 @@ fn carry_back(
                     )));
                 }
             };
+            let original = o["id"].as_str().unwrap_or_default();
             if let Some(back) = back {
-                settle_instruction(bundle, id, back);
-                outcomes.push(json!({"id": id, "phase": back}));
-                // History only for an answer there is.
-                if back == "accepted"
-                    && !answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty()
-                {
+                let answer = answer_of(core, original);
+                // History only for an answer there is; the import binds the
+                // instruction to that turn, and the answer returns to the
+                // requesting session through the old engine's result path.
+                if back == "accepted" && !answer.is_empty() {
                     answer_turn(core, bundle, o, &session, human, now);
+                    outcomes
+                        .push(json!({"id": id, "phase": back, "turn": format!("core:{original}")}));
+                    carry_results.push(
+                        json!({"instruction": id, "source": format!("core:{original}"),
+                        "prompt": o["text"], "answer": answer}),
+                    );
+                } else {
+                    outcomes.push(json!({"id": id, "phase": back}));
                 }
+            } else if !stopped {
+                // Proven never sent to the new engine's harness: the old
+                // engine runs it, under its own id and place (review r7).
+                carry_instructions.push(json!(id));
             }
         } else if dedup.starts_with("tg:") || dedup.starts_with("general:") {
             // Telegram originals are carried above. General deliveries stay
