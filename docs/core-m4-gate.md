@@ -279,6 +279,23 @@ restart. The ledger property test adds a withdrawal at any point: an event
 not applied before it is suppressed with no return on either engine, one
 applied keeps its receipt, the obligation's state follows the model.
 
+## Review r11 (SabioAstra): obligations from acceptance, a stop durable first, the admission guard
+
+| Finding | Change |
+|---|---|
+| 1. A scheduled request survived a stop after Alpha moved (it entered the ledger only at dispatch) | The obligation is registered when the request is accepted, a scheduled one included (`session_request` in `app/session_requests.rs`); the old engine's pass brings any open request the ledger lacks in by id, and R2's export with the profile (`continuity export --config --topic`) registers the topic's open requests before it moves. Dispatch reconciles the ledger's withdrawals first and never sends a request that is no longer requested, a released scheduled one included. The second write at dispatch is gone |
+| 2. The new core confirmed a stop whose withdrawal write failed | `control_core` writes the withdrawal before the stop: a failed write refuses the stop, which the client or the journal sends again, so a confirmed stop always has its withdrawal (nothing pending to recover). The receiver reads the obligation by id (`FlagStore::obligation`) and leaves the event pending when that read fails; a return that already exists keeps its receipt |
+| 3. A failed step after the direct admission held Beta's handover | `confirm_on_drop` is installed right after `admit`, before anything fallible |
+
+**Tests** (`j_flip_old.py`): a scheduled request withdrawn by a stop on the
+old engine, and after Alpha moved to the new core (stop, resume): zero runs on
+Beta, zero reads on Alpha, also after a restart (it fails with the
+registration paths disabled); the stop on the new core whose first withdrawal
+write fails: refused, then confirmed with it, the result suppressed; a
+dispatch failing after its admission: once the fault is gone Beta reaches
+at-rest and moves with no engine restart (it fails with the guard after the
+failing step), and Alpha reads the result once.
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |

@@ -761,9 +761,10 @@ pub(crate) fn control_core(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     match op {
-        "stop" => core
-            .stop(now, id, &human())
-            .map(|()| crate::flag::withdraw_requested_by(id.as_str())),
+        // The withdrawal of its requests is durable first (review r11).
+        "stop" => crate::flag::withdraw_requested_by(id.as_str())
+            .map_err(CoreError::Rejected)
+            .and_then(|()| core.stop(now, id, &human())),
         "resume" => core.resume(now, id),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),

@@ -108,10 +108,22 @@ pub(crate) fn install(flag: std::sync::Arc<Flag>) {
 
 /// A stop of a conversation withdraws the obligations it asked for: a
 /// result that arrives afterwards is suppressed, also after a resume.
-/// Called under the core's lock, with the stop.
-pub(crate) fn withdraw_requested_by(conv: &str) {
-    if let Some(f) = LEDGER.get() {
-        let _ = f.with(|s| s.withdraw(&key(conv), None, now()));
+/// Called under the core's lock, before the stop: a failed write refuses
+/// the stop (review r11), so a confirmed stop always has its withdrawal.
+pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), String> {
+    // Test hook (journeys, review r11): this write fails while the marker exists.
+    if std::env::var_os("DAIMON_TEST_WITHDRAW_FAILS")
+        .is_some_and(|m| std::path::Path::new(&m).exists())
+    {
+        return Err("obligation withdrawal failed (injected)".into());
+    }
+    let Some(f) = LEDGER.get() else {
+        return Ok(());
+    };
+    match f.with(|s| s.withdraw(&key(conv), None, now())) {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Err("engine flag store poisoned".into()),
     }
 }
 
@@ -121,6 +133,8 @@ enum Applied {
     Found(String),
     /// The requester withdrew the request first.
     Withdrawn,
+    /// The ledger could not be read: the event stays pending.
+    Unread(String),
     /// Admitted now.
     Received(String),
 }
@@ -641,14 +655,15 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             if let Some(o) = core.observe().originals.iter().find(|o| o.dedup == dedup) {
                 return Ok(Applied::Found(o.id.0.clone()));
             }
-            let withdrawn = LEDGER
+            // The obligation by its id; unreadable, the event stays pending.
+            let read = LEDGER
                 .get()
-                .and_then(|f| f.with(|s| s.obligations_in("withdrawn")));
-            if withdrawn
-                .and_then(Result::ok)
-                .is_some_and(|w| w.iter().any(|o| o.id == obligation))
-            {
-                return Ok(Applied::Withdrawn);
+                .and_then(|f| f.with(|s| s.obligation(&obligation)));
+            match read {
+                Some(Ok(Some(o))) if o.state == "withdrawn" => return Ok(Applied::Withdrawn),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Ok(Applied::Unread(e.to_string())),
+                None => return Ok(Applied::Unread("engine flag store poisoned".into())),
             }
             core.receive(now, incoming)
                 .map(|r| Applied::Received(r.original.0))
@@ -656,6 +671,11 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
         let receipt = match applied {
             Some(Ok(Applied::Found(id) | Applied::Received(id))) => id,
             Some(Ok(Applied::Withdrawn)) => "suppressed:request withdrawn".into(),
+            Some(Ok(Applied::Unread(err))) => {
+                eprintln!("engine flag: event {} left pending: {err}", e.event_id);
+                flag.confirm(&admitted);
+                continue;
+            }
             Some(Err(err)) => {
                 eprintln!("engine flag: event {} not applied yet: {err}", e.event_id);
                 flag.confirm(&admitted);

@@ -60,9 +60,11 @@ step taken out of order is refused.
      the conversation **stays** on its engine, with its worker back. A quiet
      console is not evidence.
 5. **Export** from the outgoing engine; `exported ID DIGEST` with the
-   bundle's digest. From the old engine: `telecodex continuity export --store
-   DB --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest); keep `BASE.json.gz`, R3 completes
-   it. Translate it for the new core: `daimon-continuity-bridge to-core
+   bundle's digest. From the old engine: `telecodex continuity export --config
+   CONFIG --topic KEY --out BASE.json.gz --native-goals READS.json` (R1), with the adapter's read of the native goal: the translation refuses a native goal nobody read, and one observed without a Gateway goal row (M1 carries only its objective's digest); keep `BASE.json.gz`, R3 completes
+   it. With the profile, the export also brings the topic's open session
+   requests into the engine flag ledger by id, so a stop on the new engine
+   finds them (review r11). Translate it for the new core: `daimon-continuity-bridge to-core
    BASE.json.gz KEY HARNESS BEING EMBODIMENT > CORE.json` (the harness is named
    by the operator, never taken from a default).
 6. **Position.** `positioned ID` records the journal position up to which the

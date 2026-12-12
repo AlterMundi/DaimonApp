@@ -2888,6 +2888,22 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 (None, None, true) => None,
                 _ => bail!("Select one of --topic, --session or --all\n{USAGE}"),
             };
+            // R2 with the profile (core M4, review r11): the topic's open
+            // session requests are in the ledger, by id, before it moves.
+            if let (Some(Selector::Topic { chat, thread }), Some(config)) =
+                (&selector, args.options.get("config"))
+            {
+                let config: crate::config::Config =
+                    toml::from_str(&std::fs::read_to_string(config)?)?;
+                if let Some(flag) = config.engine_flag {
+                    let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+                    let conn = open_read_only(&store)?;
+                    let caller = crate::models::SessionKey::new(*chat, Some(*thread));
+                    for o in crate::store::open_requests_on(&conn, Some(caller))? {
+                        ledger.register_obligation(&o, crate::engine_flag::now())?;
+                    }
+                }
+            }
             let goals = native_goal_reads(&args)?;
             let mut written = Vec::new();
             let (mut with_losses, mut inconclusive) = (0, 0);

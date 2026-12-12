@@ -772,6 +772,14 @@ pub(super) fn tool_call(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
                             &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?,
                     };
+                    // Core M4 (review r11): the obligation is in the ledger from
+                    // acceptance, a scheduled request included, so a stop on
+                    // either engine finds it. A failed write is caught up by
+                    // the old engine's pass (open requests come in by id).
+                    if let Err(error) = app.shared.engine_flag.register_obligation(&crate::engine_flag::obligation(
+                        &call.id, call.caller, i.target, &i.id, &call.epoch)) {
+                        tracing::warn!(request = %call.id, "Obligation not in the ledger yet: {error:#}");
+                    }
                     if fresh && call.hold.is_some() {
                         app.shared.goal_recovery_wakeup.notify_one();
                     }
@@ -1102,15 +1110,13 @@ pub(super) fn returned(
             else {
                 return Ok(());
             };
-            let obligation = daimon_engine_flag::Obligation {
-                id: call.id.clone(),
-                requester: crate::engine_flag::key(call.caller),
-                executor: crate::engine_flag::key(delivery.target),
-                instruction: call.target_instruction.clone(),
-                author: json!({"kind": "session_request", "session": call.caller}),
-                state: "open".into(),
-                epoch: call.epoch.clone(),
-            };
+            let obligation = crate::engine_flag::obligation(
+                &call.id,
+                call.caller,
+                delivery.target,
+                &call.target_instruction,
+                &call.epoch,
+            );
             let event = format!("{}:{}:{result}", call.id, kind.as_str());
             let parts = json!([{"delivery": delivery.id, "text": delivery.body}]);
             // The ledger knows of a withdrawal here before the event exists

@@ -26,6 +26,7 @@ and the owner record names one engine at every instant.
 
 usage: j_flip_old.py <daimon-test-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag> <daimon-continuity-bridge>
 """
+import datetime
 import gzip
 import json
 import os
@@ -125,21 +126,24 @@ class Flip:
         self.tmp.cleanup()
 
 
-def export_old(store, key, out):
+def export_old(store, key, out, config=None):
     """The old engine's M1 export of one topic, with the native goal read
     through the adapter (R2 step 5): the fixture harness runs no native goal,
     which is what its read says. An unread native goal is unknown, and the
     bridge refuses to translate it."""
     out = pathlib.Path(out)
+    # With the old engine's profile (R2): its store, and the topic's open
+    # requests registered in the engine flag ledger by id (review r11).
+    source = ['--config', config] if config else ['--store', store]
     probe = out.with_name(out.name + '.probe.json.gz')
-    cli(OLD, 'continuity', 'export', '--store', store, '--topic', key, '--out', probe, '--floor-gb', '0')
+    cli(OLD, 'continuity', 'export', *source, '--topic', key, '--out', probe, '--floor-gb', '0')
     with gzip.open(probe) as f:
         b = json.load(f)
     probe.unlink()
     sessions = sorted({g['native_session'] for g in b['contract']['goals'] if g.get('kind') == 'native'})
     reads = out.with_name(out.name + '.native-goals.json')
     reads.write_text(json.dumps({s: {'goal': None} for s in sessions}))
-    cli(OLD, 'continuity', 'export', '--store', store, '--topic', key, '--out', out, '--floor-gb', '0', '--native-goals', reads)
+    cli(OLD, 'continuity', 'export', *source, '--topic', key, '--out', out, '--floor-gb', '0', '--native-goals', reads)
     with gzip.open(out) as f:
         return json.load(f)
 
@@ -639,9 +643,15 @@ class Sessions2:
         # receipt write fails after its effect (review r9).
         self.receipt_fails = self.root / 'receipt-fails'
         os.environ['DAIMON_TEST_RECEIPT_FAILS'] = str(self.receipt_fails)
+        # The new core's withdrawal write fails while this file exists (r11).
+        self.withdraw_fails = self.root / 'withdraw-fails'
+        os.environ['DAIMON_TEST_WITHDRAW_FAILS'] = str(self.withdraw_fails)
+        # The old engine's dispatch fails right after its admission (r11).
+        self.dispatch_fails = self.root / 'dispatch-fails'
         self.store = str(self.root / 'flag.sqlite')
         self.j = Sessions(OLD, control=True)
-        self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails)}
+        self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails),
+                            'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails)}
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
         self.new = None
@@ -673,7 +683,7 @@ class Sessions2:
         base = self.root / f'base-{key.replace(":", "-")}.json.gz'
         if base.exists():
             base.unlink()
-        export_old(self.j.root / 'state.sqlite', key, base)
+        export_old(self.j.root / 'state.sqlite', key, base, self.j.config)
         self.bases[key] = base
         with gzip.open(base) as fh:
             self.flag('exported', h['id'], json.load(fh)['sha256'])
@@ -756,6 +766,13 @@ class Sessions2:
                     and r['params'].get('threadId') == 'native-topic-7']
         return sum(marker in json.dumps(p) for p in sent)
 
+    def beta_received(self, marker):
+        """How many times Beta's old-engine harness received the text."""
+        with self.j.lock:
+            sent = [r['params'] for r in self.j.rpc if r.get('method') in ('turn/start', 'turn/steer')
+                    and r['params'].get('threadId') == 'native-topic-8']
+        return sum(marker in json.dumps(p) for p in sent)
+
     def new_received(self, event):
         """How many times Alpha's new-core harness received the event's return."""
         return sum(self.new.received(o['id']) for o in self.new.observe()['originals']
@@ -821,6 +838,8 @@ CROSS_ROWS = [
          beta='old', alpha='after', stop='old'),
     dict(name='Alpha moves, then stops on the new core; Beta answers: suppressed, never read, also after a resume and restarts (r10 1)',
          beta='old', alpha='after', stop='new'),
+    dict(name='The same, the first stop failing to write its withdrawal: refused, then confirmed with it (r11 2)',
+         beta='old', alpha='after', stop='new', withdraw_fails=True),
     dict(name='Beta\'s result arrives while Alpha is still in its own turn: it runs once after that turn (r9)',
          beta='new', declare='complete', busy=True),
     dict(name='Beta answers in two parts: one event, one return with both parts in order (r9 4)', beta='new', declare='complete', parts=2),
@@ -881,7 +900,16 @@ def cross_request(row):
                 x.r2(x.alpha)
                 if g('stop') == 'new':
                     # Withdrawn on the new core after the move.
-                    x.new.control(x.alpha, 'stop')
+                    if g('withdraw_fails'):
+                        # The withdrawal cannot be written: the stop is refused,
+                        # not confirmed without it (review r11).
+                        x.withdraw_fails.touch()
+                        refused = x.new.control(x.alpha, 'stop')
+                        assert refused.get('status', 200) >= 400, refused
+                        assert not any(c['stopped'] for c in x.new.observe()['conversations'] if c['id'] == x.alpha)
+                        x.withdraw_fails.unlink()
+                    stopped = x.new.control(x.alpha, 'stop')
+                    assert stopped.get('status', 200) < 400, stopped
                 if g('alpha') == 'held':
                     # Alpha's work is held on the new core: the result arrives,
                     # its receipt is recorded, the harness has not read it.
@@ -1004,7 +1032,68 @@ def cross_request(row):
         x.close()
 
 
+def scheduled_request_withdrawn_by_stop(moves):
+    """Review r11 1: Alpha schedules a request to Beta, then stops, on the old
+    engine or after moving to the new core. Beta never runs it and Alpha
+    reads nothing, on both engines."""
+    x = Sessions2()
+    try:
+        marker = f'scheduled-{time.time_ns()}'
+        parent = x.j.instructions(7)[0][0]
+        start = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=15)
+        ok, result = x.j.tool(7, 'session_request', {
+            'parent_instruction': parent, 'request_id': marker, 'selector': '/self#Beta',
+            'text': f'Scheduled synthetic dependency {marker}.',
+            'hold': {'start': {'not_before': start.isoformat()},
+                     'expires_at': (start + datetime.timedelta(minutes=5)).isoformat()}})
+        assert ok and result['request']['hold']['phase'] == 'held', result
+        request = result['request']['id']
+        x.j.answer(7, 'Alpha waits for the scheduled answer.')
+        if moves:
+            x.r2(x.alpha)
+            assert x.new.control(x.alpha, 'stop').get('status', 200) < 400
+            x.new.control(x.alpha, 'resume')
+        else:
+            x.j.admit('/stop', topic=7)
+        wait('the request withdrawn in the old store', lambda: x.request_row(request)[0] == 'withdrawn', 15)
+        while datetime.datetime.now(datetime.timezone.utc) < start + datetime.timedelta(seconds=8):
+            time.sleep(0.5)
+        assert x.beta_received(marker) == 0, 'Beta ran a withdrawn scheduled request'
+        assert x.events(request) == [], x.events(request)
+        assert x.old_returns(request) == [] and (not moves or x.new_returns(request) == [])
+        x.restart_old()
+        time.sleep(3)
+        assert x.beta_received(marker) == 0 and x.events(request) == []
+    finally:
+        x.close()
+
+
+def failed_dispatch_does_not_hold_the_handover():
+    """Review r11 3: the old engine's dispatch fails right after its direct
+    admission. Once the fault is gone, Beta reaches at-rest and moves
+    without an engine restart, and the request still returns to Alpha once."""
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        x.dispatch_fails.touch()
+        pid = x.j.process.pid
+        request = x.request(f'Session Alpha asks Beta. [fixture:reply=Dependency {marker},declare=complete]')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        time.sleep(2)
+        assert x.beta_received(marker) == 0
+        x.dispatch_fails.unlink()
+        x.r2(x.beta)
+        assert x.j.process.pid == pid, 'the old engine restarted'
+        wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        wait('Alpha reads it once', lambda: x.old_received(marker) == 1, 30)
+    finally:
+        x.close()
+
+
 run([*[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
+     ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
+     ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),
+     ('M4 a dispatch failing after its admission does not hold Beta\'s handover (r11 3)', failed_dispatch_does_not_hold_the_handover),
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

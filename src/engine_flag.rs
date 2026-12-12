@@ -82,6 +82,26 @@ pub(crate) struct EngineFlag {
 }
 
 /// The flag's name for a topic.
+/// A session request as an obligation of the ledger (one shape for its
+/// acceptance, R2 and the emitter).
+pub(crate) fn obligation(
+    id: &str,
+    caller: SessionKey,
+    executor: SessionKey,
+    instruction: &str,
+    epoch: &str,
+) -> Obligation {
+    Obligation {
+        id: id.into(),
+        requester: key(caller),
+        executor: key(executor),
+        instruction: instruction.into(),
+        author: serde_json::json!({"kind": "session_request", "session": caller}),
+        state: "open".into(),
+        epoch: epoch.into(),
+    }
+}
+
 pub(crate) fn key(k: SessionKey) -> ConversationKey {
     ConversationKey::topic(k.chat_id, k.thread_id)
 }
@@ -288,6 +308,14 @@ impl EngineFlag {
     /// the ledger's withdrawn ones are withdrawn here. Run on every pass and
     /// right after a stop.
     pub(crate) fn reconcile_withdrawals(&self, store: &crate::store::Store) -> Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        // Open requests of this store the ledger does not know yet (accepted
+        // before it, or a registration that failed) come in by id (r11).
+        for o in store.engine_flag_open_requests(None)? {
+            self.register_obligation(&o)?;
+        }
         let ids = |state: &str| -> Result<Vec<(String, ConversationKey)>> {
             Ok(self
                 .with(|s| s.obligations_in(state))?

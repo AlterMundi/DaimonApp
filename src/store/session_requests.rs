@@ -2713,6 +2713,29 @@ impl Store {
         Ok(Some((kind, result)))
     }
 
+    /// Core M4 (review r11): `open_requests_on`.
+    pub(crate) fn engine_flag_open_requests(
+        &self,
+        caller: Option<SessionKey>,
+    ) -> Result<Vec<daimon_engine_flag::Obligation>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        open_requests_on(&conn, caller)
+    }
+
+    /// Core M4 (review r11): whether a session request may still be sent
+    /// (still `requested` here, or not this store's).
+    pub(crate) fn engine_flag_request_open(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let phase: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM interaction_session_requests WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(phase.is_none_or(|p| p == "requested"))
+    }
+
     /// Core M4 (review r10): `reconcile_requests_on` in one transaction.
     pub(crate) fn engine_flag_reconcile_requests(
         &self,
@@ -2794,6 +2817,36 @@ pub(crate) fn reconcile_requests_on(
         }
     }
     Ok(stale)
+}
+
+/// Core M4 (review r11): open session requests (`requested`), of one
+/// requester or all, as obligations of the ledger, by their ids.
+pub(crate) fn open_requests_on(
+    conn: &Connection,
+    caller: Option<SessionKey>,
+) -> Result<Vec<daimon_engine_flag::Obligation>> {
+    let mut q = conn.prepare(
+        "SELECT c.doc, i.doc FROM interaction_session_requests c
+         JOIN interaction_instructions i ON i.id=c.target_instruction
+         WHERE c.phase='requested' AND (?1 IS NULL OR (c.caller_chat=?1 AND c.caller_topic=?2))",
+    )?;
+    let rows = q.query_map(
+        params![caller.map(|k| k.chat_id), caller.map(|k| k.thread_id)],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    rows.map(|row| {
+        let (call, helper) = row?;
+        let call: SessionRequest = serde_json::from_str(&call)?;
+        let helper: Instruction = serde_json::from_str(&helper)?;
+        Ok(crate::engine_flag::obligation(
+            &call.id,
+            call.caller,
+            helper.target,
+            &helper.id,
+            &call.epoch,
+        ))
+    })
+    .collect()
 }
 
 /// What applying a cross-session event did (review r9).

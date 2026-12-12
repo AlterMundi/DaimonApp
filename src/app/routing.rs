@@ -2331,6 +2331,20 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
             Some((caller, a["local_request"].as_str()?.to_string()))
         });
+    // A request its requester withdrew (on either engine: the ledger
+    // reconciled first) is never sent, a released scheduled one included
+    // (review r11).
+    if let Some((_, obligation)) = request
+        .as_ref()
+        .filter(|_| app.shared.engine_flag.enabled())
+    {
+        app.shared
+            .engine_flag
+            .reconcile_withdrawals(&app.shared.store)?;
+        if !app.shared.store.engine_flag_request_open(obligation)? {
+            return Ok(());
+        }
+    }
     let route = app.shared.engine_flag.admit(
         i.target,
         crate::engine_flag::EntryPoint::SessionRequest,
@@ -2359,26 +2373,19 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             payload
         },
     )?;
-    // Every session request is an obligation in the ledger from the moment
-    // it is dispatched (review r10), whichever engine runs it: either
-    // conversation may move later, and a stop on either side must find it.
-    if let Some((caller, obligation)) = &request {
-        app.shared
-            .engine_flag
-            .register_obligation(&daimon_engine_flag::Obligation {
-                id: obligation.clone(),
-                requester: crate::engine_flag::key(*caller),
-                executor: crate::engine_flag::key(i.target),
-                instruction: i.id.clone(),
-                author: serde_json::json!({"kind": "session_request", "session": caller}),
-                state: "open".into(),
-                epoch: i.admission_epoch.clone().unwrap_or_default(),
-            })?;
-    }
+    // Installed before anything fallible (review r11): an error below still
+    // confirms the direct admission, so this conversation's handover is
+    // never held by a handler that is gone.
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
     if route == crate::engine_flag::Route::Journaled {
         return Ok(());
     }
-    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    // Test hook (journeys, review r11): fail right after the admission.
+    if std::env::var_os("TELECODEX_TEST_FAIL_AFTER_ADMIT")
+        .is_some_and(|m| std::path::Path::new(&m).exists())
+    {
+        anyhow::bail!("dispatch failed after the admission (injected)");
+    }
     let epoch = match i.admission_epoch.clone() {
         Some(epoch) => epoch,
         None => stopping::input_epoch(&app.shared, i.target)?,

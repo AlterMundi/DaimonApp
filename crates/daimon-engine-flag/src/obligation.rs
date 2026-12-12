@@ -310,12 +310,22 @@ impl FlagStore {
 
     /// Obligations in one state (`open`, `returned`, `withdrawn`).
     pub fn obligations_in(&self, state: &str) -> Result<Vec<Obligation>, FlagError> {
-        let mut q = self.conn.prepare(
+        self.obligations_where("state = ?1", state)
+    }
+
+    /// One obligation by its id (review r11: a receiver reads exactly the
+    /// one it applies).
+    pub fn obligation(&self, id: &str) -> Result<Option<Obligation>, FlagError> {
+        Ok(self.obligations_where("id = ?1", id)?.pop())
+    }
+
+    fn obligations_where(&self, condition: &str, arg: &str) -> Result<Vec<Obligation>, FlagError> {
+        let mut q = self.conn.prepare(&format!(
             "SELECT json_object('id', id, 'requester', requester, 'executor', executor,
                 'instruction', instruction, 'author', json(author), 'state', state, 'epoch', epoch)
-             FROM obligations WHERE state = ?1 ORDER BY created_at, rowid",
-        )?;
-        let rows = q.query_map(params![state], |r| r.get::<_, String>(0))?;
+             FROM obligations WHERE {condition} ORDER BY created_at, rowid"
+        ))?;
+        let rows = q.query_map(params![arg], |r| r.get::<_, String>(0))?;
         rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
     }
 
