@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Plain-HTTP to Bot API relay for the M5 test move (docs/core-m5-test-move.md).
+
+The test entry (the new core's host) speaks plain HTTP only. This relay listens
+on loopback, adds the bot token read from a file (it never appears in a
+command line or in the core's configuration) and forwards only the writes the
+entry makes, only to the one test conversation:
+
+  telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
+
+The entry's Bot API base is then http://127.0.0.1:PORT/bot (no token).
+getUpdates is refused: the old engine's TeleDaimon stays the only poller.
+"""
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ALLOWED = {'sendMessage', 'sendMessageDraft', 'setMessageReaction'}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--token-file', required=True)
+    p.add_argument('--listen', default='127.0.0.1:0')
+    p.add_argument('--chat', type=int, required=True)
+    p.add_argument('--thread', type=int, required=True)
+    p.add_argument('--log', default=None)
+    a = p.parse_args()
+    token = open(a.token_file).read().strip()
+    host, port = a.listen.rsplit(':', 1)
+    log = open(a.log, 'a', buffering=1) if a.log else sys.stderr
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body):
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            self.reply(403, {'ok': False, 'description': 'relay: writes only'})
+
+        def do_POST(self):
+            method = self.path.rsplit('/', 1)[-1]
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            try:
+                payload = json.loads(body or b'{}')
+            except ValueError:
+                return self.reply(400, {'ok': False, 'description': 'relay: bad json'})
+            if method not in ALLOWED or not self.path.startswith('/bot/'):
+                print(json.dumps({'refused': method}), file=log)
+                return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
+            if payload.get('chat_id') != a.chat or (method != 'setMessageReaction'
+                                                     and payload.get('message_thread_id') != a.thread):
+                print(json.dumps({'refused': method, 'reason': 'not the test conversation'}), file=log)
+                return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
+            req = urllib.request.Request(f'https://api.telegram.org/bot{token}/{method}', data=body,
+                                         headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    code, out = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                code, out = e.code, e.read()
+            except OSError as e:
+                return self.reply(502, {'ok': False, 'description': f'relay: {type(e).__name__}'})
+            print(json.dumps({'method': method, 'status': code}), file=log)
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = ThreadingHTTPServer((host, int(port)), Handler)
+    print(json.dumps({'listen': f'{host}:{server.server_address[1]}'}), file=log)
+    server.serve_forever()
+
+
+if __name__ == '__main__':
+    main()
