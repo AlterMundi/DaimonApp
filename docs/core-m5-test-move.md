@@ -1,9 +1,9 @@
 # Core rewrite M5: move one test conversation and roll it back
 
-Status: **prepared and rehearsed on the M4 head (2aea0f16, review r8); the
-live run waits for PR #1535 (M4) on master.** Nothing runs from the new-core
-package, the Gateway has no `[engine_flag]` section and every conversation is
-served by the old engine.
+Status: **run live on 2026-12-12 (14:14-14:50Z).** StopTest moved to the new
+core and back; every other conversation stayed on the old engine. The Gateway
+now serves gateway-2026.12.12.2, without an `[engine_flag]` section (see
+Results).
 
 Scope for now (Nicolás, 2026-12-11): prove the tooling by moving ONE test
 conversation on ITACA to the new core with R2 and rolling it back with R3.
@@ -250,6 +250,90 @@ without creating cross-session obligations.
 - The ledger with events is not exercised on a live conversation by this
   test (StopTest has none); M4's journeys cover it.
 
-## Results
+## Results (2026-12-12, live on ITACA)
 
-Filled in by the live run.
+Fresh flag store (`~/.local/state/daimon-engine-flag/flag.sqlite`, created by
+the Gateway at 14:16Z; no earlier rehearsal store reused). Gateway built from
+master 99d3d06e (M4, #1535); new-core package
+`core-m5-5cfc168d` built from master plus this branch. A scratch rehearsal on
+the merged tree passed first.
+
+**Deploy.** `gateway-2026.12.12.1` with `[engine_flag]`: drain quiet, serving
+at 14:16:54Z, canary verified (after selection), watch ok, no protected unit
+restarted. `owners` was `[]`; StopTest `old`, revision 0.
+
+**Before.** Old store: StopTest turns 13111 and 13112 (both failed on
+2026-12-08), instruction `d017b8e3` `retained_unsent`, `efdc513e`
+`uncertain`. Flag: no owner record, no history, journal 0, ledger 0.
+
+**R2 (14:29:34-38Z).** Ledger before: 0 obligations. Old engine at rest, no
+console for the topic, export with the Claude goal read (digest
+`4477cf46...`, 21 rows, 1 original, 2 instructions), import held, verify clean
+(`retained_unsent` and `uncertain` kept), flip to `new` revision 1, release.
+Ledger after: 0 events.
+
+**On the new core (real Claude, `sdk` profile, native session
+`aab0b295`).**
+- The carried retained instruction ran once: "No terminé: el entorno bloqueó
+  `sleep 122` ..." with its declaration `deferred`. The uncertain one was
+  never replayed.
+- Message 1 (remember the code word): "Got it, I'll remember the code word
+  "lapacho"."
+- Message 2 (which code word?): "lapacho".
+- `stop`: "Stopped. Nothing more runs in this conversation until you resume
+  it." (`stopped: true`); `resume`: served again: "resumed".
+- The relay forwarded nothing to Telegram (no Telegram original arrived; one
+  out-of-conversation test write refused).
+
+**R3 (14:30:06-08Z).** Hold, quiet, `yield-writer`, `end-writer` (writer
+`not_declared`), export (`sha256:7612a136...`), `to-old`: `carry` 0,
+`carry_web` 0, `carry_instructions` 0; `continuity import` into the live
+store ok, 26 rows; no original lost; flip to `old` revision 2, release.
+Ledger after: 0 events, none undelivered. Old store now: turns 14623-14626
+(the instruction and the three web messages, answers as above), instruction
+`d017b8e3` `accepted`, `efdc513e` still `uncertain`, the three web inputs
+`settled`. Flag history: 18 events, two flips, no abort.
+
+**Live message on the old engine (`say-old`).** Routed to StopTest by the old
+engine (instruction `8c5fefad`) and started as turn 14628, which failed
+`topic_native_session_unavailable`. This is StopTest's own state from
+before the move: turn 13112 failed with the same reason on 2026-12-08. The
+old engine cannot resume the native session of its failed turn 13111, and the
+imported turns are not its predecessors (no execution generation), so the
+move neither caused nor fixed it. The input stays `retained_unsent`. The
+old engine's answer after a round trip is therefore **not demonstrated** on
+StopTest; it needs a conversation the old engine can serve.
+
+**After.** `owners`: only StopTest, `old`, revision 2; no handover; journal 0;
+ledger for StopTest 0. The ledger holds 23 open obligations the old engine
+mirrored from session requests of 6 other conversations (none of StopTest).
+
+**The flag is not kept.** With `[engine_flag]` the old engine actively mirrors
+every open session request into the ledger and reconciles withdrawals in both
+directions on every pass, for every conversation. That is not inert, so the
+profile template was restored from its backup and
+`gateway-2026.12.12.2` (same commit, no `[engine_flag]`) deployed: serving,
+canary verified, watch ok. The m5 units are stopped.
+
+### Findings of the live run
+
+1. **Test-conversation choice.** StopTest's old-engine native session was
+   already unusable, so the last step could not show an old-engine answer.
+   The preflight should check that the old engine can serve the
+   conversation (its last turn not failed with
+   `topic_native_session_unavailable`).
+2. **An internal answer in the human's web reply.** The new core ran the
+   carried instruction and the first web message in one turn, and published
+   the instruction's answer, with its `<daimon-result>` block, as part 0 of
+   the reply to the web message. Its history turn on the way back carries the
+   same text. An internal (session-request) answer must not reach a human
+   surface.
+3. **A deferred answer settles the instruction.** The helper declared
+   `deferred`, the core counted the instruction answered, and `to-old` set
+   it `accepted`. The old engine's own rule keeps a deferred instruction
+   open.
+4. **Timestamps of imported turns.** `to-old` writes `started_at` and
+   `completed_at` as `@<seconds>`, not the old engine's RFC 3339 form.
+5. **The flag is active, not inert.** See above: enabling it changes the old
+   engine's work for every conversation (ledger mirroring), even with no
+   owner record.
