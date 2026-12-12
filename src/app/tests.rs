@@ -4207,6 +4207,277 @@ async fn global_stop_is_refused_on_every_route_without_any_effect() {
     assert!(!app.shared.store.stop_fenced(key).unwrap());
 }
 
+/// An idle native App Server: every thread is idle with no goal and no
+/// descendants. Enough for the Stop coordinator to stop and observe.
+#[cfg(unix)]
+fn idle_native_fixture(root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let binary = root.join("idle-native");
+    std::fs::write(
+        &binary,
+        r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request.get('method'), request.get('params') or {}
+    if 'id' not in request:
+        continue
+    result = {}
+    if method == 'thread/read':
+        result = {'thread': {'id': params['threadId'], 'status': {'type': 'idle'}}}
+    elif method == 'thread/goal/get':
+        result = {'goal': None}
+    elif method == 'thread/list':
+        result = {'data': [], 'nextCursor': None}
+    print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    binary
+}
+
+/// A fixture Gateway with an idle native App Server, two owned topics and a
+/// running heartbeat producer on the first, with global Stop opened for this
+/// test's thread only.
+#[cfg(unix)]
+fn global_stop_fixture(root: &std::path::Path) -> (App, NamedTempFile, SessionKey, SessionKey) {
+    let (mut app, db) = sample_app();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.codex.shared_app_server = true;
+    shared.codex = CodexRunner::new(idle_native_fixture(root));
+    shared.config.goal_recovery.alerts = Some(crate::config::GoalRecoveryAlerts {
+        command: vec!["synthetic-alerts".into()],
+        human_id: 100,
+        producer_id: "gateway-fixture".into(),
+        receiving_scope: "fixture".into(),
+        resource_ref: "gateway".into(),
+        after_seconds: 600,
+    });
+    let entry = SessionKey::new(100, Some(1));
+    let work = SessionKey::new(100, Some(7));
+    for (key, native) in [(entry, "entry-native"), (work, "work-native")] {
+        app.ensure_session(key, 100).unwrap();
+        app.shared
+            .store
+            .set_session_codex_thread(key, native)
+            .unwrap();
+    }
+    app.shared
+        .store
+        .configure_test_heartbeat_producer(100, entry);
+    stopping::GLOBAL_STOP_FIXTURE.with(|enabled| enabled.set(true));
+    (app, db, entry, work)
+}
+
+#[cfg(unix)]
+const FIXTURE_TIMING: stop_transaction::Timing = stop_transaction::Timing {
+    hold: Duration::from_millis(600),
+    verify: Duration::from_secs(5),
+};
+
+#[cfg(unix)]
+async fn transaction_settled(app: &App, operation: &str) -> stop_transaction::Transaction {
+    for _ in 0..200 {
+        let current = stop_transaction::read(app, operation).unwrap().unwrap();
+        if matches!(current.phase.as_str(), "verified" | "reverted") {
+            return current;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("transaction {operation} did not settle");
+}
+
+fn producer_state(app: &App, human: i64) -> Vec<(i64, String)> {
+    app.shared
+        .store
+        .heartbeat_producer_states(human, false)
+        .unwrap()
+}
+
+/// The fixture-Gateway journey global Stop must pass before it is turned
+/// back on: the human's `/stop all` stops and holds every owned topic, the
+/// heartbeat producer is retired by the Stop's new admission epoch, and after
+/// the fixed hold the transaction resumes by itself, re-arms the producer and
+/// verifies, with nothing left for the human to lift.
+#[cfg(unix)]
+#[tokio::test]
+async fn global_stop_transaction_resumes_rearms_and_verifies_by_itself() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _db, entry, work) = global_stop_fixture(root.path());
+    let before = producer_state(&app, 100);
+    assert_eq!(before.len(), 1);
+    assert!(!["binding_retired", "purpose_retired"].contains(&before[0].1.as_str()));
+    let op = stop_transaction::start(&app, 100, "fixture-stop", FIXTURE_TIMING)
+        .unwrap()
+        .0;
+    // Held: both topics are fenced and the producer is retired by the epoch.
+    let mut held = false;
+    for _ in 0..100 {
+        let t = stop_transaction::read(&app, &op.id).unwrap().unwrap();
+        if t.phase == "holding" {
+            held = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(held, "the Stop was observed and the hold began");
+    assert!(app.shared.store.stop_fenced(entry).unwrap());
+    assert!(app.shared.store.stop_fenced(work).unwrap());
+    assert_eq!(producer_state(&app, 100)[0].1, "binding_retired");
+    let settled = transaction_settled(&app, &op.id).await;
+    assert_eq!(settled.phase, "verified", "{:?}", settled.detail);
+    assert_eq!(settled.before, before);
+    assert_eq!(
+        app.shared.store.stop_read(100, &op.id).unwrap().phase,
+        "resumed"
+    );
+    assert!(!app.shared.store.stop_fenced(entry).unwrap());
+    assert!(!app.shared.store.stop_fenced(work).unwrap());
+    // The producer follows the new epoch and observes again.
+    assert_eq!(producer_state(&app, 100), before);
+    let status = stopping::command(&app, 100, &format!("status {}", op.id), None)
+        .await
+        .unwrap();
+    assert_eq!(status["transaction"]["phase"], "verified");
+    // No alert: nothing needed attention.
+    let alerts: i64 = app.shared.store.test_query_i64(
+        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture'",
+    );
+    assert_eq!(alerts, 0);
+}
+
+/// When the automatic resume cannot verify (here a topic became busy during
+/// the hold), the transaction reverts: the hold is released, the producer is
+/// re-armed, nothing is replayed and an alert is raised for the owner.
+#[cfg(unix)]
+#[tokio::test]
+async fn global_stop_transaction_reverts_and_alerts_when_resume_cannot_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _db, entry, work) = global_stop_fixture(root.path());
+    let before = producer_state(&app, 100);
+    let op = stop_transaction::start(&app, 100, "fixture-revert", FIXTURE_TIMING)
+        .unwrap()
+        .0;
+    for _ in 0..100 {
+        if stop_transaction::read(&app, &op.id).unwrap().unwrap().phase == "holding" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    app.shared.store.set_session_busy(work, true).unwrap();
+    let settled = transaction_settled(&app, &op.id).await;
+    assert_eq!(settled.phase, "reverted");
+    let detail = settled.detail.unwrap();
+    assert!(detail.contains("no longer inactive"), "{detail}");
+    assert!(detail.contains("released"), "{detail}");
+    assert_eq!(
+        app.shared.store.stop_read(100, &op.id).unwrap().phase,
+        "released"
+    );
+    assert!(!app.shared.store.stop_fenced(entry).unwrap());
+    assert!(!app.shared.store.stop_fenced(work).unwrap());
+    assert_eq!(producer_state(&app, 100), before);
+    let alerts: i64 = app.shared.store.test_query_i64(&format!(
+        "SELECT COUNT(*) FROM goal_recovery_alert_outbox WHERE producer='gateway-fixture' AND incident='global-stop-{}' AND json_extract(payload,'$.problem_code')='global_stop_reverted'",
+        op.id
+    ));
+    assert_eq!(alerts, 1);
+}
+
+/// A restart in the middle of the transaction never leaves the system held:
+/// an operation the restart left unconfirmed is reverted at startup.
+#[cfg(unix)]
+#[tokio::test]
+async fn global_stop_transaction_interrupted_by_restart_is_reverted() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _db, entry, _work) = global_stop_fixture(root.path());
+    let op = app
+        .shared
+        .store
+        .stop_begin(100, "fixture-restart")
+        .unwrap()
+        .0;
+    // The record a transaction keeps while it resumes, then a restart.
+    app.shared
+        .store
+        .save_bot_state(
+            &format!("stop_transaction:{}", op.id),
+            &serde_json::json!({"schema":"daimon-gateway.stop-transaction/v1","operation":op.id,
+                "human":100,"phase":"resuming","hold_until_unix_ms":0,
+                "before":producer_state(&app, 100)})
+            .to_string(),
+        )
+        .unwrap();
+    // Restart marks the in-flight operation unconfirmed (init_stopping),
+    // keeping its fence.
+    let mut unconfirmed = app.shared.store.stop_read(100, &op.id).unwrap();
+    unconfirmed.phase = "unconfirmed".into();
+    app.shared
+        .store
+        .stop_save(&unconfirmed, "stopping")
+        .unwrap();
+    assert!(app.shared.store.stop_fenced(entry).unwrap());
+    stop_transaction::recover(app.clone()).await.unwrap();
+    let settled = transaction_settled(&app, &op.id).await;
+    assert_eq!(settled.phase, "reverted");
+    assert!(!app.shared.store.stop_fenced(entry).unwrap());
+}
+
+/// With the fixture switch, the real `/stop all` route starts the bounded
+/// transaction (production windows) rather than an open-ended Stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn global_stop_route_starts_the_bounded_transaction() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, _db, entry, _work) = global_stop_fixture(root.path());
+    let started = stopping::command(&app, 100, "all", Some("fixture-route".into()))
+        .await
+        .unwrap();
+    let id = started["operation"].as_str().unwrap().to_owned();
+    assert_eq!(started["transaction"]["phase"], "stopping");
+    let mut holding = None;
+    for _ in 0..100 {
+        let t = stop_transaction::read(&app, &id).unwrap().unwrap();
+        if t.phase == "holding" {
+            holding = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let holding = holding.expect("the route's transaction reaches its hold");
+    let hold = holding.hold_until_unix_ms - Utc::now().timestamp_millis();
+    assert!((290_000..=300_000).contains(&hold), "{hold}");
+    assert!(app.shared.store.stop_fenced(entry).unwrap());
+    // The human can still lift it early.
+    stopping::command(&app, 100, &format!("release {id}"), None)
+        .await
+        .unwrap();
+    assert!(!app.shared.store.stop_fenced(entry).unwrap());
+}
+
+/// Production keeps global Stop off: without the fixture switch every
+/// route still refuses it before any effect.
+#[tokio::test]
+async fn global_stop_stays_disabled_outside_the_fixture() {
+    let (mut app, _db) = sample_app();
+    Arc::get_mut(&mut app.shared)
+        .unwrap()
+        .config
+        .codex
+        .shared_app_server = true;
+    app.ensure_session(SessionKey::new(100, Some(7)), 100)
+        .unwrap();
+    stopping::GLOBAL_STOP_FIXTURE.with(|enabled| enabled.set(false));
+    const { assert!(!crate::control_client::GLOBAL_STOP_ENABLED) };
+    let refused = stopping::command(&app, 100, "all", Some("n".into()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Global Stop is disabled"), "{refused}");
+    assert_eq!(app.shared.store.stop_latest(100).unwrap(), None);
+}
+
 #[tokio::test]
 async fn retired_approval_does_not_publish_or_keep_pending_state() {
     let (mut app, _db) = sample_app();
