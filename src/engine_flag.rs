@@ -28,6 +28,19 @@ use serde_json::Value;
 
 use crate::models::SessionKey;
 
+tokio::task_local! {
+    /// The conversation whose reserved journal item this task is applying.
+    static APPLYING: SessionKey;
+}
+
+/// Runs `f` as the application of a journal item of conversation `k` that
+/// this engine already reserved: the entry points it goes through accept
+/// the item here instead of admitting it again (the reservation holds the
+/// conversation's rest until the item is confirmed applied).
+pub(crate) async fn applying<F: std::future::Future>(k: SessionKey, f: F) -> F::Output {
+    APPLYING.scope(k, f).await
+}
+
 /// Confirms a direct admission when dropped (see `EngineFlag::confirm`).
 pub(crate) struct ConfirmGuard<'a> {
     flag: &'a EngineFlag,
@@ -124,6 +137,14 @@ impl EngineFlag {
         payload: impl FnOnce() -> Value,
     ) -> Result<Route> {
         if !self.enabled() {
+            return Ok(Route::Here(None));
+        }
+        // Applying this conversation's own reserved journal item: not a new
+        // ingress item (admitting it again would journal it behind itself).
+        if APPLYING
+            .try_with(|applying| *applying == k)
+            .unwrap_or(false)
+        {
             return Ok(Route::Here(None));
         }
         let payload = payload();

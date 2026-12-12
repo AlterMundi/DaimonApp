@@ -384,9 +384,23 @@ pub(super) async fn engine_flag_loop(app: App) {
                     } else {
                         "submit"
                     };
-                    match conversation_inputs::command_input(&app, human, &format!("{verb} {raw}"))
-                        .await
-                    {
+                    // Applied as this engine's own reserved item (not admitted
+                    // again), and confirmed only once the input is captured
+                    // here under its id.
+                    let command = format!("{verb} {raw}");
+                    let submit = conversation_inputs::command_input(&app, human, &command);
+                    let submitted = match conversation_key(item.conversation.as_str()) {
+                        Some(key) => Box::pin(crate::engine_flag::applying(key, submit)).await,
+                        None => Box::pin(submit).await,
+                    };
+                    match submitted {
+                        Ok(result) if result["phase"] == "journaled" => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input was journaled again, not captured; kept"
+                            );
+                            false
+                        }
                         Ok(_) => true,
                         Err(error) => {
                             tracing::error!(

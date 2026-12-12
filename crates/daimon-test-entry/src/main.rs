@@ -650,7 +650,9 @@ fn web(
             // An attention producer's return goes through the engine flag
             // like any return: journaled for the owner during a handover.
             let conv = o.conversation.clone();
-            let dedup = format!("attention:{}", o.key);
+            // The module's own identity of the item: kind and producer key
+            // (an alert and a mailbox item may share a producer key).
+            let dedup = format!("attention:{}:{}", o.kind.name(), o.key);
             let payload = json!({ "attention": body });
             admitted(
                 flag,

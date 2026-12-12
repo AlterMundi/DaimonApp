@@ -433,8 +433,20 @@ def real_daimonapp_send():
         # keeps it as its own retained return before confirming it, and a
         # turn serves it once.
         alert = 'Disk almost full on the build host'
-        answer = new.request('POST', '/v1/attention', {'conversation': key, 'kind': 'alert', 'key': 'disk-r3', 'text': alert})
-        assert answer.get('journaled'), answer
+        mail = 'A mailbox message from another being'
+        # An alert and a mailbox item share the producer key, each delivered
+        # twice (review r5 point 2): both arrive, once each.
+        for _ in range(2):
+            answer = new.request('POST', '/v1/attention', {'conversation': key, 'kind': 'alert', 'key': 'disk-r3', 'text': alert})
+            assert answer.get('journaled'), answer
+            answer = new.request('POST', '/v1/attention', {'conversation': key, 'kind': 'mailbox', 'key': 'disk-r3', 'text': mail})
+            assert answer.get('journaled'), answer
+        # A DaimonApp message in the same window (review r5 point 1): the old
+        # engine's entry journals it for itself; after the flip it is captured
+        # under its id and answered once, also after a restart.
+        during = 'A DaimonApp message sent during the way back'
+        during_original, during_result = old.submit(binding, during)
+        assert during_result['result']['phase'] == 'journaled', during_result
         flag('flip', h['id'])
         flag('release', h['id'])
         out = root / 'after.json.gz'
@@ -453,9 +465,45 @@ def real_daimonapp_send():
             import sqlite3
             db = sqlite3.connect(str(old.root / 'state.sqlite'))
             return sum(needle in (p or '') for (p,) in db.execute('select prompt from turns'))
-        wait('the alert is retained and served once by the old engine', lambda: served(alert) == 1, 40)
+        def returns():
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            return sorted(db.execute('select dedup, phase, text from engine_flag_returns').fetchall())
+        expected_returns = [('attention:alert:disk-r3', 'submitted', alert), ('attention:mailbox:disk-r3', 'submitted', mail)]
+        # Each is kept once and handed to a turn once (a running turn takes
+        # it as a steer); the DaimonApp message runs as its own turn.
+        wait('the alert, the mailbox item and the DaimonApp message reach the old engine',
+             lambda: returns() == expected_returns and served(during) == 1, 60)
+        # The fixture's native harness answers the message's turn.
+        wait('the message reaches the native session', lambda: old.web_turn is not None, 20)
+        old.broadcast(old.web_thread, 'item/completed', {'turnId': old.web_turn, 'item': {
+            'type': 'agentMessage', 'id': 'during-final', 'phase': 'final_answer', 'text': 'Answer to the message sent on the way back.'}})
+        old.broadcast(old.web_thread, 'turn/completed', {'turn': {'id': old.web_turn, 'status': 'completed'}})
+        def starts():
+            return sum(1 for m, p in list(old.packets) if m == 'turn/start' and during_original['id'] in json.dumps(p))
+        def during_turns():
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            return db.execute('select status from turns where prompt like ?', (f'%{during_original["id"]}%',)).fetchall()
+        wait('the DaimonApp message is answered once', lambda: during_turns() == [('completed',)], 40)
+        t = after['tables']['conversation_inputs']
+        export_old(old.root / 'state.sqlite', key, root / 'after2.json.gz')
+        with gzip.open(root / 'after2.json.gz') as fh:
+            t = json.load(fh)['tables']['conversation_inputs']
+        rows = [dict(zip(t['columns'], r)) for r in t['rows']]
+        assert [r['id'] for r in rows if during in (r['doc'] or '')] == [during_original['id']], rows
         time.sleep(1)
-        assert served(alert) == 1, 'the alert was served more than once'
+        before_restart = (served(alert), served(mail))
+        assert max(before_restart) <= 1, before_restart
+        old.process.kill()
+        old.process.wait(10)
+        old.process = None
+        old.start()
+        time.sleep(3)
+        assert returns() == expected_returns, returns()
+        assert during_turns() == [('completed',)], during_turns()
+        assert starts() == 1, f'the message ran {starts()} times'
+        assert (served(alert), served(mail)) == before_restart, 'an attention item ran again after a restart'
         assert served(bare) == 0, 'the old engine ran the message sent without a client id'
         assert served(text) == 0, 'the old engine ran it again'
     finally:
