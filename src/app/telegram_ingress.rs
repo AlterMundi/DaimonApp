@@ -300,7 +300,9 @@ pub(super) async fn engine_flag_loop(app: App) {
                 EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
                     Ok(update) => match app.shared.store.take_journaled_update(&update) {
                         Ok(true) => {
-                            run_update_here(&app, update).await;
+                            // Boxed: the dispatch's future is large, and this loop's task
+                            // stack must not hold it inline.
+                            Box::pin(run_update_here(&app, update)).await;
                             true
                         }
                         // Already ran here, or exposed and uncertain after a
@@ -331,7 +333,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // comes from the journal item). A control with no equivalent
                 // here is refused for good, and said so.
                 EntryPoint::Web if item.kind == IngressKind::Control => {
-                    engine_flag_web_control(&app, &item).await
+                    Box::pin(engine_flag_web_control(&app, &item)).await
                 }
                 EntryPoint::Web => {
                     let human = match routing::profile(&app.shared) {
@@ -398,10 +400,15 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // A return from outside this engine (another engine's
                 // session request, or one carried back by R3): it becomes this
                 // engine's own retained return, satisfied once.
+                // An attention producer's alert, inbox or mailbox item the
+                // other engine's entry received is kept the same way: as
+                // this engine's own retained return, confirmed only once
+                // retained, then handed to a turn once.
                 _ if item.kind == IngressKind::Return
                     && item.payload.get("instruction").is_none()
                     && item.payload.get("return").is_none()
-                    && item.payload["text"].is_string() =>
+                    && (item.payload["text"].is_string()
+                        || item.payload["attention"]["text"].is_string()) =>
                 {
                     let key = item
                         .conversation
@@ -418,7 +425,10 @@ pub(super) async fn engine_flag_loop(app: App) {
                         .unwrap_or(0);
                     match key {
                         Some(key) => {
-                            let text = item.payload["text"].as_str().unwrap_or_default();
+                            let text = item.payload["text"]
+                                .as_str()
+                                .or_else(|| item.payload["attention"]["text"].as_str())
+                                .unwrap_or_default();
                             match app.shared.store.engine_flag_return_retain(
                                 key,
                                 human,
@@ -1306,12 +1316,32 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
     };
     // One update per journal item: taken once, so applied once.
     let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
+    // The topic's chat and sender as Telegram last gave them (its chat
+    // type included), with the command as the message text.
+    let latest: serde_json::Value = app
+        .shared
+        .store
+        .latest_topic_update(key)
+        .ok()
+        .flatten()
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    let chat = if latest["message"]["chat"].is_object() {
+        latest["message"]["chat"].clone()
+    } else {
+        serde_json::json!({"id": key.chat_id, "type": "supergroup"})
+    };
+    let from = if latest["message"]["from"]["id"] == serde_json::json!(human) {
+        latest["message"]["from"].clone()
+    } else {
+        serde_json::json!({"id": human, "is_bot": false, "first_name": "Human"})
+    };
     let update: Update = match serde_json::from_value(serde_json::json!({
         "update_id": update_id,
         "message": {
             "message_id": 0, "message_thread_id": key.thread_id,
-            "from": {"id": human, "is_bot": false, "first_name": "Human"},
-            "chat": {"id": key.chat_id, "type": "supergroup"},
+            "from": from,
+            "chat": chat,
             "text": command,
         },
     })) {
@@ -1326,7 +1356,7 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
     };
     match app.shared.store.take_journaled_update(&update) {
         Ok(true) => {
-            run_update_here(app, update).await;
+            Box::pin(run_update_here(app, update)).await;
             true
         }
         Ok(false) => true,

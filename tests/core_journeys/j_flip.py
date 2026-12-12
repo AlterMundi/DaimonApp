@@ -423,10 +423,20 @@ def telegram_core_failure_after_admission():
 def alert_between_export_and_flip():
     """Review r3 point 3: an attention producer's alert that reaches the
     outgoing engine between the export and the flip is journaled and reaches
-    the final owner once; the outgoing copy never takes it."""
+    the final owner once; the outgoing copy never takes it. Review r4 point
+    3: the owner's first write of it fails (store unavailable): the item
+    stays in the journal and is applied after, exactly once."""
+    import os
     p = Pair()
     a, b = p.a, p.b
     try:
+        failed = p.root / 'attention-failed'
+        os.environ['DAIMON_TEST_FAIL_FIRST_ATTENTION'] = str(failed)
+        try:
+            b.restart()
+        finally:
+            del os.environ['DAIMON_TEST_FAIL_FIRST_ATTENTION']
+        b.wait('ready', lambda o: True)
         offer = {'conversation': 'topic', 'kind': 'alert', 'key': 'disk-1', 'text': 'Disk almost full'}
         answers = []
         p.move('topic', 'new', at_flip=lambda: answers.append(a.request('POST', '/v1/attention', offer)))
@@ -437,6 +447,33 @@ def alert_between_export_and_flip():
         obs = b.observe()
         assert sum(1 for x in obs['originals'] if 'Disk almost full' in x['text']) == 1
         assert not any('Disk almost full' in x['text'] for x in a.observe()['originals']), 'the outgoing copy took it'
+        assert failed.exists(), 'the first write did not fail'
+    finally:
+        p.close()
+
+
+def redelivered_goal_after_the_journal_applied_it():
+    """Review r4 point 2: a Telegram /goal applied from the journal is not
+    applied again when Telegram delivers the same update to the direct
+    path: both paths record the effect under tg:<update_id>."""
+    p = Pair()
+    a, bot = p.a, p.bot
+    try:
+        h = p.flag('begin', 'topic', 'new', 60000)
+        bot.send(*TOPIC, '/goal Keep the report current')
+        deadline = time.time() + 10
+        while time.time() < deadline and not p.flag('journal', 'topic'):
+            time.sleep(0.05)
+        assert p.flag('journal', 'topic'), 'the goal was not journaled during the handover'
+        p.flag('stop', 'topic')  # aborted: the old engine takes the journal
+        a.wait('goal from the journal', lambda o: any(g['conversation'] == 'topic' for g in o['goals']))
+        # The entry restarts from offset 0: Telegram delivers every update
+        # again, the /goal included, now admitted directly.
+        a.restart()
+        a.wait('ready', lambda o: True)
+        time.sleep(2.0)
+        goals = [g for g in a.observe()['goals'] if g['conversation'] == 'topic']
+        assert len(goals) == 1 and goals[0]['revision'] == 1, f'the goal was applied again: {goals} ({h["id"]})'
     finally:
         p.close()
 
@@ -473,6 +510,7 @@ run([
     ('M4 Telegram: a core failure after admission keeps the update; applied once after redelivery', telegram_core_failure_after_admission),
     ('M4 an alert between export and flip reaches the final owner once', alert_between_export_and_flip),
     ('M4 two goals, the first failing: the final goal is the last decision', two_goals_first_fails),
+    ('M4 a /goal applied from the journal is not applied again when Telegram redelivers it', redelivered_goal_after_the_journal_applied_it),
     ('M4 a flag that cannot record is never a received stop (web 503, Telegram offset kept)', flag_failure_is_not_a_received_stop),
     ('M4 journal controls: same implementation as direct, pending after a failure, once after a crash past the effect', journal_controls_once),
     ('M4 a crash between the journal reservation and its effect loses nothing (message, return, stop)', crash_between_reservation_and_effect),

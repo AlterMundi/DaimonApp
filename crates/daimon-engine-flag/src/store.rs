@@ -567,17 +567,21 @@ fn admit_in(
 ) -> Result<Admission, FlagError> {
     let owner = owner_in(tx, key)?;
     let handover = handover_of(tx, key)?.is_some();
-    let existing: Option<(i64, Option<String>)> = tx
+    let existing: Option<(i64, Option<String>, bool)> = tx
         .query_row(
-            "SELECT seq, taken_by FROM journal WHERE conversation = ?1 AND dedup = ?2",
+            "SELECT seq, taken_by, applied FROM journal WHERE conversation = ?1 AND dedup = ?2",
             params![key.as_str(), dedup],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
         )
         .optional()?;
-    if let Some((seq, taken_by)) = existing {
+    if let Some((seq, taken_by, applied)) = existing {
+        // Only once the journal item is applied: a transport redelivery of
+        // an item still waiting in the journal keeps its place there (it
+        // never overtakes an earlier item, nor runs beside its own copy).
         let own = !handover
             && owner.engine == receiving
-            && taken_by.as_deref() == Some(receiving.as_str());
+            && taken_by.as_deref() == Some(receiving.as_str())
+            && applied;
         let admission = if own {
             Some(grant_direct(tx, key, receiving, now)?)
         } else {

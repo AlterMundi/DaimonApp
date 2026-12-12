@@ -281,6 +281,7 @@ def real_old_engine_flip():
         except AssertionError:
             import sqlite3
             db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            print('messages', [m.get('text', '')[:120] for m, _ in old.messages][-8:], 'rpc', [m.get('method') for m in list(old.rpc)][-15:], flush=True)
             print('updates', db.execute('select update_id,status from incoming_updates').fetchall(),
                   'turns', db.execute('select id,status,prompt from turns').fetchall(),
                   'busy', db.execute('select busy from sessions').fetchall())
@@ -299,20 +300,18 @@ def real_old_engine_flip():
         wait('a turn served the late return', lambda: any(
             'Late return at the flip back' in (dict(zip(f.old_outcomes()[1]['tables']['turns']['columns'], r))['prompt'] or '')
             for r in f.old_outcomes()[1]['tables']['turns']['rows']), 40)
-        def web_control_applied():
-            import sqlite3
-            db = sqlite3.connect(str(old.root / 'state.sqlite'))
-            rows = db.execute('select status, payload_json from incoming_updates where update_id < -1000000000').fetchall()
-            return [s for s, p in rows if '/goal Ship the report' in p]
-        try:
-            wait('the web control sent during R3 is applied by the old engine, once',
-                 lambda: len(web_control_applied()) == 1 and web_control_applied()[0] not in ('journaled', 'received'), 40)
-        except AssertionError:
-            import sqlite3
-            print('DBG applied', web_control_applied(), flush=True)
-            fl = sqlite3.connect(f.store)
-            print('DBG journal', fl.execute('select seq,entry,kind,taken_by,applied,payload from journal').fetchall(), flush=True)
-            raise
+        # The web control sent during R3 sets the goal in the native session,
+        # once: read in the native state, one goal write, also after a
+        # restart (review r4 point 4).
+        def goal_writes():
+            return [m for m in list(old.rpc) if m.get('method') == 'thread/goal/set'
+                    and (m.get('params') or {}).get('objective') == 'Ship the report']
+        wait('the web control sent during R3 sets the goal in the native session',
+             lambda: any(g.get('objective') == 'Ship the report' for g in old.goals.values()), 40)
+        assert len(goal_writes()) == 1, goal_writes()
+        f.restart_old()
+        time.sleep(2)
+        assert len(goal_writes()) == 1, f'the goal was written again after a restart: {goal_writes()}'
         # The return the new engine served on the way there came back as
         # satisfied, never to run again.
         assert [r['phase'] for r in retained('ret:1')] == ['submitted'], retained('ret:1')
@@ -406,6 +405,13 @@ def real_daimonapp_send():
         new.wait('answer shown', lambda _: any(m['kind'] == 'answer' and o['id'] in m['covers'] for m in new.web_messages(key)))
         shown = [m for m in new.web_messages(key) if m['kind'] == 'answer' and o['id'] in m['covers']]
         assert len({m['delivery'] for m in shown}) == 1 and shown[0]['reply_to'] == original['id'], shown
+        # A message the new core's own web entry receives without a client id
+        # (review r4 point 1): it has a stable identity from its admission and
+        # comes back answered, never resubmitted.
+        bare = 'Sent to the new core without a client id'
+        sent = new.request('POST', f'/v1/conversations/{key}/messages', {'text': bare})
+        assert sent.get('original'), sent
+        new.wait('answered without a client id', lambda o: any(x['id'] == sent['original'] and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
         # R3 back: the old engine has the input settled, never runs it.
         h = flag('begin', key, 'old', 600000)
         new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
@@ -417,19 +423,41 @@ def real_daimonapp_send():
         flag('positioned', h['id'])
         (root / 'core.json').write_text(json.dumps(core))
         back = root / 'back.json.gz'
-        cli(BRIDGE, 'to-old', root / 'core.json', base, back)
+        carried = cli(BRIDGE, 'to-old', root / 'core.json', base, back)
+        assert not carried['carry_web'] and not carried['carry'], carried
         assert cli(OLD, 'continuity', 'import', back, '--store', old.root / 'state.sqlite')['ok']
         flag('imported', h['id'])
         flag('verified', h['id'], 'clean')
+        # An attention alert reaching the new core between the export and
+        # the flip (review r4 point 3): journaled for the old engine, which
+        # keeps it as its own retained return before confirming it, and a
+        # turn serves it once.
+        alert = 'Disk almost full on the build host'
+        answer = new.request('POST', '/v1/attention', {'conversation': key, 'kind': 'alert', 'key': 'disk-r3', 'text': alert})
+        assert answer.get('journaled'), answer
         flag('flip', h['id'])
         flag('release', h['id'])
         out = root / 'after.json.gz'
         export_old(old.root / 'state.sqlite', key, out)
         with gzip.open(out) as fh:
-            view = {x['ref']: x['outcome'] for x in json.load(fh)['contract']['originals']}
+            after = json.load(fh)
+        view = {x['ref']: x['outcome'] for x in after['contract']['originals']}
         assert view.get(f'conversation:{original["id"]}') == 'settled', view
+        # Kept under the identity it was given at admission.
+        assert [v for k, v in view.items() if k.startswith('conversation:entry-')] == ['settled'], view
+        t = after['tables']['conversation_inputs']
+        docs = [dict(zip(t['columns'], r))['doc'] for r in t['rows']]
+        assert sum(bare in (d or '') for d in docs) == 1, 'the message without a client id did not come back'
+        def served(needle):
+            # Turns of the old engine whose prompt carries the text.
+            import sqlite3
+            db = sqlite3.connect(str(old.root / 'state.sqlite'))
+            return sum(needle in (p or '') for (p,) in db.execute('select prompt from turns'))
+        wait('the alert is retained and served once by the old engine', lambda: served(alert) == 1, 40)
         time.sleep(1)
-        assert not any(p[1].get('input', [{}])[0].get('text', '').find(text) >= 0 for p in old.packets), 'the old engine ran it again'
+        assert served(alert) == 1, 'the alert was served more than once'
+        assert served(bare) == 0, 'the old engine ran the message sent without a client id'
+        assert served(text) == 0, 'the old engine ran it again'
     finally:
         if new:
             new.close()

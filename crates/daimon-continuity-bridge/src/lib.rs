@@ -1286,7 +1286,13 @@ fn carry_back(
     for o in docs("original").values() {
         let dedup = o["dedup"].as_str().unwrap_or_default();
         let phase = o["phase"]["phase"].as_str().unwrap_or_default();
-        if let Some(id) = dedup.strip_prefix("web:") {
+        // A web original: its client's id, or (one admitted without a
+        // client id, before every web original had one) its own id.
+        let web_id = dedup.strip_prefix("web:").map(str::to_string).or_else(|| {
+            (dedup.is_empty() && o["return_address"]["surface"] == "web")
+                .then(|| o["id"].as_str().unwrap_or_default().to_string())
+        });
+        if let Some(id) = web_id.as_deref() {
             let status = match back_of(phase, stopped)? {
                 Back::Settled => "settled",
                 Back::Exposed => "uncertain",

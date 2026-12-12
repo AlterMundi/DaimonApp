@@ -410,6 +410,13 @@ fn admitted(
     }
 }
 
+/// A client id for a web message sent without one: unique in this entry.
+fn generated_client_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("entry-{}-{}-{n}", std::process::id(), Timestamp::now().0)
+}
+
 /// Releases a direct admission when dropped (every path out of a route).
 struct Release<'a>(Option<&'a flag::Flag>, Option<flag::Admit>);
 
@@ -477,6 +484,13 @@ fn web(
         ("POST", ["v1", "conversations", id, "messages"]) => {
             if !config.conversations.iter().any(|c| c.id == *id) {
                 return bad("unknown conversation");
+            }
+            // Every web original has a stable identity from its admission:
+            // the client's id, or one given here and kept in the body, so
+            // the journal and the original carry the same key (R3 finds it).
+            let mut body = body;
+            if body["client_id"].as_str().is_none_or(str::is_empty) {
+                body["client_id"] = json!(generated_client_id());
             }
             let incoming = web_incoming(id, &body);
             let mut admitted = flag::Admit::Here(None);

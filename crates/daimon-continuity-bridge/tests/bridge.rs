@@ -569,3 +569,51 @@ fn r3_refuses_another_conversations_bundle_and_a_wrong_digest() {
     tampered.digest = "sha256:0".into();
     assert!(core_to_old(&tampered, &m1(), "t").is_err());
 }
+
+/// Review r4 point 1: a web original admitted without a client id (no
+/// "web:" key) is translated by its surface and its own id: found answered
+/// on the old engine, never resubmitted.
+#[test]
+fn a_web_original_without_a_client_id_comes_back_by_its_own_id() {
+    let mut core_bundle = old_to_core(&m1(), &target()).unwrap();
+    let mut o = core_bundle.docs["original"]["o-tg2"].clone();
+    o["id"] = json!("o-n0000000014");
+    o["dedup"] = Value::Null;
+    o["return_address"] = json!({"surface": "web", "conversation": "100:7", "message": null});
+    o["phase"] = json!({"phase": "resolved", "action": "settled"});
+    o["text"] = json!("answered without a client id");
+    core_bundle
+        .docs
+        .get_mut("original")
+        .unwrap()
+        .insert("o-n0000000014".into(), o);
+    let core_bundle = daimon_core::engine::ConversationBundle::new(
+        core_bundle.conversation.clone(),
+        core_bundle.docs.clone(),
+    );
+    let back = core_to_old(&core_bundle, &m1(), "2026-12-12T00:00:00Z").unwrap();
+    let t = &back.bundle["tables"]["conversation_inputs"];
+    let cols: Vec<&str> = t["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let row = t["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r[cols.iter().position(|c| *c == "id").unwrap()] == json!("o-n0000000014"))
+        .expect("the web original is in conversation_inputs");
+    assert_eq!(
+        row[cols.iter().position(|c| *c == "phase").unwrap()],
+        json!("settled")
+    );
+    assert!(
+        row[cols.iter().position(|c| *c == "doc").unwrap()]
+            .as_str()
+            .unwrap()
+            .contains("answered without a client id")
+    );
+    assert!(back.carry_web.is_empty());
+}

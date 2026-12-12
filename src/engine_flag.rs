@@ -299,6 +299,11 @@ mod tests {
         let taken = f.claim(10).unwrap();
         assert_eq!(taken.len(), 2);
         assert_eq!(taken[0].conversation, key(K));
+        // The journal loop confirms what it took (an instruction stays
+        // retained in this engine's store, which retries it).
+        for item in &taken {
+            f.ack(item.seq).unwrap();
+        }
         // Its own store retries the instruction: accepted here now.
         assert_eq!(
             f.admit(

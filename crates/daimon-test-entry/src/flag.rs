@@ -245,6 +245,13 @@ fn settled<T>(seq: u64, r: Result<T, CoreError>) -> bool {
     }
 }
 
+/// A Telegram item's effect key: its update, whichever path applies it.
+fn telegram_key(e: &JournalEntry) -> String {
+    e.payload["update_id"]
+        .as_i64()
+        .map_or_else(|| once(e), |id| format!("tg:{id}"))
+}
+
 /// The key an ingress journal item's effect is recorded under.
 fn once(e: &JournalEntry) -> String {
     format!("journal:{}", e.seq)
@@ -275,9 +282,11 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
             };
             match item {
                 crate::TelegramItem::Command(_) if originals_only => true,
+                // The effect's identity is the update itself, the same on the
+                // direct path: a redelivery never applies it twice.
                 item => settled(
                     e.seq,
-                    crate::telegram_item_applied(handle, &c, item, once(e)),
+                    crate::telegram_item_applied(handle, &c, item, telegram_key(e)),
                 ),
             }
         }
@@ -297,10 +306,7 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry, originals_only:
         (_, IngressKind::Return) if e.payload.get("attention").is_some() => {
             match serde_json::from_value::<daimon_attention::Offer>(e.payload["attention"].clone())
             {
-                Ok(o) => settled(
-                    e.seq,
-                    crate::attention::offer(handle, o).map_err(CoreError::Rejected),
-                ),
+                Ok(o) => settled(e.seq, crate::attention::offer(handle, o)),
                 Err(err) => {
                     eprintln!(
                         "engine flag: journal item {} is not an attention offer ({err}); refused",

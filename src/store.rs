@@ -1077,20 +1077,48 @@ impl Store {
     /// True when it runs now: it was journaled (never exposed here) or
     /// carried back by R3. An update that already ran here, or was exposed
     /// and became uncertain in a crash, does not run again (C4).
-    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<bool> {
+    /// The most recent Telegram update of a topic (its chat and sender, as
+    /// Telegram gave them), for a command another engine received for it.
+    pub fn latest_topic_update(&self, key: SessionKey) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute(
+        Ok(conn
+            .query_row(
+                "SELECT payload_json FROM incoming_updates
+                 WHERE update_id > 0
+                   AND json_extract(payload_json,'$.message.chat.id') = ?1
+                   AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0) = ?2
+                 ORDER BY update_id DESC LIMIT 1",
+                params![key.chat_id, key.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let payload = serde_json::to_string(update)?;
+        let taken = tx.execute(
             "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
              VALUES(?1,?2,'processing',?3,?4)
              ON CONFLICT(update_id) DO UPDATE SET status='processing',instance_id=?3,updated_at=?4
              WHERE incoming_updates.status IN ('journaled','received')",
-            params![
-                update.update_id,
-                serde_json::to_string(update)?,
-                self.instance_id,
-                now_string()
-            ],
-        )? == 1)
+            params![update.update_id, payload, self.instance_id, now_string()],
+        )? == 1;
+        if taken {
+            // Core M4: an update this engine takes from the ingress journal
+            // (its own, or one another engine's entry received) is admitted
+            // as the Telegram ingress admits one: its place in the ingress
+            // order and the human's stop epoch at admission, which commands
+            // such as /goal require. Kept if the ingress already wrote them.
+            tx.execute(
+                "INSERT OR IGNORE INTO original_ingress_order(channel,event_id,captured_at) VALUES('telegram',?1,?2)",
+                params![update.update_id.to_string(), now_string()],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO bot_state(key,value) SELECT ?,COALESCE(b.value,'initial') FROM (SELECT COALESCE((SELECT creator_user_id FROM sessions WHERE chat_id=COALESCE(json_extract(?,'$.message.chat.id'),json_extract(?,'$.callback_query.message.chat.id')) AND thread_id=COALESCE(json_extract(?,'$.message.message_thread_id'),json_extract(?,'$.callback_query.message.message_thread_id'),0)),COALESCE(json_extract(?,'$.message.from.id'),json_extract(?,'$.callback_query.from.id'))) AS human) s LEFT JOIN bot_state b ON b.key='stop_admission_epoch:'||s.human",params![format!("stop_input_epoch:{}",update.update_id),payload,payload,payload,payload,payload,payload])?;
+        }
+        tx.commit()?;
+        Ok(taken)
     }
 
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {

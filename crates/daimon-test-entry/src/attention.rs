@@ -54,16 +54,25 @@ pub fn run(
     }
 }
 
-/// Offers one return; the original's id, or an error.
-pub fn offer(handle: &HostHandle, offer: Offer) -> Result<String, String> {
+/// Offers one return; the original's id, or the core's error (a store
+/// that could not write is transient: the caller keeps the item).
+pub fn offer(handle: &HostHandle, offer: Offer) -> Result<String, daimon_core::CoreError> {
+    // Test hook (journeys): the first offer's write fails, as a store
+    // write would.
+    let fail = std::env::var_os("DAIMON_TEST_FAIL_FIRST_ATTENTION")
+        .map(std::path::PathBuf::from)
+        .filter(|m| !m.exists());
     handle
         .call(move |host: &mut daimon_core::host::Host| {
+            if let Some(marker) = fail {
+                let _ = std::fs::write(marker, b"failed once");
+                host.core.inject_commit_failures(1);
+            }
             let now = host.now();
             let r = daimon_attention::offer(&mut host.core, now, &offer);
             host.apply();
             r
         })
-        .ok_or("host gone")?
+        .unwrap_or_else(|| Err(daimon_core::CoreError::Rejected("host gone".into())))
         .map(|id| id.0)
-        .map_err(|e| e.to_string())
 }

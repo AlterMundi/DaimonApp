@@ -713,3 +713,37 @@ fn a_direct_item_never_overtakes_an_unapplied_one() {
         Admission::Direct { .. }
     ));
 }
+
+/// Review r4 point 2: a transport redelivery of an item that waits in the
+/// journal (taken, not applied) keeps its place; once applied, its own
+/// engine's entry point may accept the redelivery (its effect key decides).
+#[test]
+fn a_redelivered_item_keeps_its_journal_position_until_applied() {
+    let mut s = FlagStore::memory().unwrap();
+    let h = s.begin(&key(), Engine::New, 1, LEASE).unwrap();
+    assert!(matches!(
+        human(&mut s, Engine::Old, "web:goal-a", 2),
+        Admission::Journaled { .. }
+    ));
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:2", 3),
+        Admission::Journaled { .. }
+    ));
+    s.abort(&h.id, "test", 4).unwrap();
+    let taken = s.claim(Engine::Old, 5, 10).unwrap();
+    assert_eq!(taken.len(), 2);
+    // Goal A is still pending: Telegram delivers update 2 again.
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:2", 6),
+        Admission::Journaled {
+            duplicate: true,
+            ..
+        }
+    ));
+    s.ack(Engine::Old, taken[0].seq).unwrap();
+    s.ack(Engine::Old, taken[1].seq).unwrap();
+    assert!(matches!(
+        human(&mut s, Engine::Old, "tg:2", 7),
+        Admission::Direct { .. }
+    ));
+}
