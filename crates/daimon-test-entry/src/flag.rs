@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 
 use crate::{Config, bad, call, ok, telegram_item, web_incoming};
 use daimon_core::CoreError;
+use daimon_engine_flag::{EventKind, Obligation};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
@@ -212,9 +213,15 @@ pub(crate) fn apply_return(
     // A session request names the conversation that asked (and its title):
     // the original's author keeps it, so its history never reads as the
     // human's words.
+    // With its obligation's id: the executor's answers become events of it
+    // (review r8), and the harness can name it in its declaration.
+    let obligation = body["obligation"]
+        .as_str()
+        .map(|o| format!(" {o}"))
+        .unwrap_or_default();
     let name = match (body["from"].as_str(), body["from_name"].as_str()) {
-        (Some(from), Some(title)) => format!("session_request from {title} ({from})"),
-        (Some(from), None) => format!("session_request from {from}"),
+        (Some(from), Some(title)) => format!("session_request{obligation} from {title} ({from})"),
+        (Some(from), None) => format!("session_request{obligation} from {from}"),
         _ => "session_request".to_string(),
     };
     let incoming = Incoming {
@@ -432,25 +439,53 @@ fn apply_in_order<'a>(
     }
 }
 
-/// The requesting conversation of a session request, from the original's
-/// author (`session_request from <title> (<chat:thread>)`).
-fn requester(author: &str) -> Option<String> {
-    let rest = author.strip_prefix("session_request from ")?;
-    Some(match (rest.rfind('('), rest.ends_with(')')) {
-        (Some(open), true) => rest[open + 1..rest.len() - 1].to_string(),
-        _ => rest.to_string(),
-    })
+/// The obligation an instruction original answers, from its author
+/// (`session_request <obligation> from <title> (<chat:thread>)` or
+/// `... from <chat:thread>`): (obligation, requesting conversation).
+fn obligation_of(author: &str) -> Option<(String, String)> {
+    let rest = author.strip_prefix("session_request ")?;
+    let (id, from) = rest.split_once(" from ")?;
+    let requester = match (from.rfind('('), from.ends_with(')')) {
+        (Some(open), true) => from[open + 1..from.len() - 1].to_string(),
+        _ => from.to_string(),
+    };
+    Some((id.to_string(), requester))
 }
 
-/// An instruction of the old engine this core answered: its result goes to
-/// the requesting conversation's engine through the journal, where the old
-/// engine records it and returns it to the requester once (review r7).
-fn forward_instruction_results(handle: &HostHandle, flag: &Flag, forwarded: &mut BTreeSet<String>) {
+/// The disposition an answer declares for an obligation (its
+/// `<daimon-result>` claim), and the answer without the claim. No claim:
+/// an unconfirmed final (the dependency stays open).
+fn disposition(answer: &str, obligation: &str, instruction: &str) -> (EventKind, String) {
+    let Some((body, rest)) = answer.split_once("<daimon-result>") else {
+        return (EventKind::FinalUnconfirmed, answer.trim().to_string());
+    };
+    let claim: Value = rest
+        .split_once("</daimon-result>")
+        .and_then(|(json, _)| serde_json::from_str(json).ok())
+        .unwrap_or(Value::Null);
+    let names = |field: &str| {
+        claim[field]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == obligation || id == instruction))
+    };
+    let kind = if names("completed") {
+        EventKind::Completed
+    } else if names("deferred") {
+        EventKind::Progress
+    } else {
+        EventKind::FinalUnconfirmed
+    };
+    (kind, body.trim().to_string())
+}
+
+/// The executor's side (review r8): each answer this core gave to an
+/// obligation it executes is an event in the shared ledger, under a stable
+/// id (idempotent; the ledger, not memory, holds what is pending).
+fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
     let answered = call(handle, |core, _| {
         let view = core.observe();
         view.originals
             .iter()
-            .filter(|o| o.outcome == "settled")
             .filter_map(|o| {
                 let instruction = o
                     .dedup
@@ -460,63 +495,112 @@ fn forward_instruction_results(handle: &HostHandle, flag: &Flag, forwarded: &mut
                 let daimon_core::model::Author::Module { name } = &o.author else {
                     return None;
                 };
-                let from = requester(name)?;
-                let answer: Vec<String> = view
+                let (obligation, requester) = obligation_of(name)?;
+                let answers: Vec<(String, String)> = view
                     .deliveries
                     .iter()
                     .filter(|d| {
                         d.kind == daimon_core::model::DeliveryKind::Answer
                             && d.covers.contains(&o.id)
                     })
-                    .map(|d| d.text.clone())
+                    .map(|d| (d.id.0.clone(), d.text.clone()))
                     .collect();
-                let native = view
-                    .conversations
-                    .iter()
-                    .find(|c| c.id == o.conversation)
-                    .and_then(|c| c.native_session.clone())
-                    .unwrap_or_default();
-                (!answer.is_empty()).then(|| {
-                    (
-                        from,
-                        instruction,
-                        o.id.0.clone(),
-                        o.text.clone(),
-                        answer.join("\n\n"),
-                        native,
-                    )
-                })
+                Some((
+                    obligation,
+                    requester,
+                    o.conversation.0.clone(),
+                    instruction,
+                    o.id.0.clone(),
+                    answers,
+                ))
             })
             .collect::<Vec<_>>()
     })
     .unwrap_or_default();
-    for (from, instruction, original, prompt, answer, native) in answered {
-        let dedup = format!("instruction-result:{instruction}");
-        if forwarded.contains(&dedup) {
+    for (obligation, requester, executor, instruction, original, answers) in answered {
+        let o = Obligation {
+            id: obligation.clone(),
+            requester: key(&requester),
+            executor: key(&executor),
+            instruction: instruction.clone(),
+            author: json!({"kind": "session_request", "from": requester}),
+            state: "open".into(),
+        };
+        for (delivery, text) in answers {
+            let (kind, body) = disposition(&text, &obligation, &instruction);
+            let name = serde_json::to_value(kind).unwrap_or_default();
+            let event = format!(
+                "{obligation}:{}:{delivery}",
+                name.as_str().unwrap_or_default()
+            );
+            let body = json!({"text": body, "history": format!("core:{original}")});
+            let r = flag.with(|s| {
+                s.register_obligation(&o, now())?;
+                s.emit(&obligation, &event, kind, &body, flag.me, now())
+            });
+            if let Some(Err(e)) = r {
+                eprintln!("engine flag: obligation event {event} not emitted: {e}");
+            }
+        }
+    }
+}
+
+/// The requester's side (review r8): events of obligations whose requesting
+/// conversation this core owns, applied once each as a return original
+/// under the event's id (a redelivery finds the same original: the
+/// receipt), under a direct admission so a handover waits for it.
+fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
+    let events = flag
+        .with(|s| s.pending_events(flag.me))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    for e in events {
+        let requester = e.obligation.requester.as_str().to_string();
+        let admitted = flag.try_direct(&requester);
+        if !matches!(admitted, Admit::Here(_)) {
             continue;
         }
-        let payload = json!({ "instruction_result": {
-            "instruction": instruction, "source": format!("core:{original}"),
-            "prompt": prompt, "answer": answer, "native_thread": native,
-        }});
-        match flag.try_admit(
-            &from,
-            EntryPoint::SessionRequest,
-            IngressKind::Return,
-            &dedup,
-            &payload,
-        ) {
-            Admit::Journaled => {
-                forwarded.insert(dedup);
+        let status = match e.kind {
+            EventKind::Completed => "Worker-declared completion.",
+            EventKind::Progress => "Worker reported progress; the dependency stays open.",
+            EventKind::FinalUnconfirmed => {
+                "Final answer without a declaration of completion; the dependency stays open."
             }
-            // The requester runs on this engine: nothing of the old engine's
-            // to complete.
-            here @ Admit::Here(_) => {
-                flag.confirm(&here);
-                forwarded.insert(dedup);
+        };
+        let incoming = Incoming {
+            conversation: ConversationId::new(&requester),
+            author: Author::Module {
+                name: format!("session_result from {}", e.obligation.executor),
+            },
+            surface: Surface::Internal,
+            kind: InputKind::Text,
+            text: format!(
+                "{status}\n\n{}",
+                e.body["text"].as_str().unwrap_or_default()
+            ),
+            attachments: Vec::new(),
+            return_address: ReturnAddress {
+                surface: Surface::Internal,
+                conversation: requester.clone(),
+                message: None,
+            },
+            audience: Audience::Everyone,
+            dedup: Some(format!("event:{}", e.event_id)),
+        };
+        match crate::receive_core(handle, incoming) {
+            Ok(original) => {
+                if let Some(Err(err)) =
+                    flag.with(|s| s.deliver(&e.event_id, flag.me, &original.0, now()))
+                {
+                    eprintln!(
+                        "engine flag: receipt of {} not recorded yet: {err}",
+                        e.event_id
+                    );
+                }
             }
-            Admit::Failed(e) => eprintln!("engine flag: result {dedup} not forwarded yet: {e}"),
+            Err(err) => eprintln!("engine flag: event {} not applied yet: {err}", e.event_id),
         }
+        flag.confirm(&admitted);
     }
 }
 
@@ -569,7 +653,8 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 .chain(&taken),
             crash_after_apply.as_deref(),
         );
-        forward_instruction_results(handle, flag, &mut forwarded);
+        emit_obligation_events(handle, flag);
+        deliver_obligation_events(handle, flag);
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();
         for r in returns {
             let dedup = format!("return:{}", r.consultation);

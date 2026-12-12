@@ -2046,7 +2046,10 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
 /// role and permission). An import into a live store (R3) references the
 /// store's row and keeps its current values: a change made while the
 /// conversation was away is never reverted.
-const SHARED_ON_LIVE_IMPORT: &[&str] = &["users"];
+/// A session request is the requester's: its disposition (returned, with
+/// its return) is never reverted by another conversation's import (review
+/// r8); the requester's own outcomes are applied below.
+const SHARED_ON_LIVE_IMPORT: &[&str] = &["users", "interaction_session_requests"];
 
 fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -2144,6 +2147,20 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
                     rusqlite::params![o["id"].as_str().unwrap_or_default(), turn],
                 )?;
             }
+        }
+    }
+    // The requester's own requests returned on the other engine (review r8).
+    if live {
+        for r in bundle["request_outcomes"].as_array().into_iter().flatten() {
+            tx.execute(
+                "UPDATE interaction_session_requests SET phase='returned',
+                   doc=json_set(doc,'$.phase','returned','$.return_instruction',?2)
+                 WHERE id=?1 AND phase='requested'",
+                rusqlite::params![
+                    r["request"].as_str().unwrap_or_default(),
+                    r["return"].as_str().unwrap_or_default()
+                ],
+            )?;
         }
     }
     for (_, sql) in &triggers {
@@ -2411,6 +2428,21 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
             if found != 1 {
                 discrepancies.push(json!({"table": name, "row": row, "found": found}));
             }
+        }
+    }
+    // Each request outcome reads back: returned (with the return it had,
+    // when another engine's receipt came first).
+    for r in bundle["request_outcomes"].as_array().into_iter().flatten() {
+        let id = r["request"].as_str().unwrap_or_default();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM interaction_session_requests WHERE id=?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if found.as_deref() != Some("returned") {
+            discrepancies.push(json!({"request": id, "expected": "returned", "found": found}));
         }
     }
     // Each carried instruction outcome reads back from the live row.

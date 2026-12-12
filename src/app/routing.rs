@@ -2316,6 +2316,21 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // input resolve the owning engine. A journaled instruction stays queued
     // in this store; queue recovery retries it and it runs here only once
     // this engine owns the conversation again and took the journal item.
+    // Who asked, when a session did: the requesting session and its
+    // request, so the other engine attributes the words to that session
+    // (review r6) and the obligation has one identity in the ledger, whose
+    // events return to the requester through its owner (review r8).
+    let request = app
+        .shared
+        .store
+        .interaction_author(&i.id, i.human_id)
+        .ok()
+        .flatten()
+        .filter(|a| a["kind"] == "session_request")
+        .and_then(|a| {
+            let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
+            Some((caller, a["local_request"].as_str()?.to_string()))
+        });
     let route = app.shared.engine_flag.admit(
         i.target,
         crate::engine_flag::EntryPoint::SessionRequest,
@@ -2325,36 +2340,38 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         // journal (M5 finding: without it the new engine received an empty
         // original).
         || {
-            // Who asked: the origin conversation and its title, so the other
-            // engine (and its history, back here) attributes the words to
-            // that session and never to the human (review r6).
-            let caller = app
-                .shared
-                .store
-                .interaction_author(&i.id, i.human_id)
-                .ok()
-                .flatten()
-                .filter(|a| a["kind"] == "session_request")
-                .and_then(|a| serde_json::from_value::<SessionKey>(a["session"].clone()).ok());
             let mut payload = serde_json::json!({
                 "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
             });
-            if let Some(caller) = caller {
+            if let Some((caller, obligation)) = &request {
                 let title = app
                     .shared
                     .store
-                    .get_session(caller)
+                    .get_session(*caller)
                     .ok()
                     .flatten()
                     .and_then(|s| s.session_title);
                 payload["from"] =
                     serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
                 payload["from_name"] = serde_json::json!(title);
+                payload["obligation"] = serde_json::json!(obligation);
             }
             payload
         },
     )?;
     if route == crate::engine_flag::Route::Journaled {
+        if let Some((caller, obligation)) = &request {
+            app.shared
+                .engine_flag
+                .register_obligation(&daimon_engine_flag::Obligation {
+                    id: obligation.clone(),
+                    requester: crate::engine_flag::key(*caller),
+                    executor: crate::engine_flag::key(i.target),
+                    instruction: i.id.clone(),
+                    author: serde_json::json!({"kind": "session_request", "session": caller}),
+                    state: "open".into(),
+                })?;
+        }
         return Ok(());
     }
     let _confirm = app.shared.engine_flag.confirm_on_drop(route);

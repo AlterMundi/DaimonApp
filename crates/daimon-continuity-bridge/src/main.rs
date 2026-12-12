@@ -76,7 +76,7 @@ fn run(args: &[String]) -> Result<Value, String> {
             write_m1(arg(args, 3)?, &rollback.bundle)?;
             Ok(
                 json!({ "carry": rollback.carry, "carry_web": rollback.carry_web,
-                "carry_instructions": rollback.carry_instructions, "carry_results": rollback.carry_results }),
+                "carry_instructions": rollback.carry_instructions }),
             )
         }
         other => Err(format!("unknown command {other}")),

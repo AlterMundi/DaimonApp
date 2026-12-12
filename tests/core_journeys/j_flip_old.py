@@ -519,11 +519,8 @@ def real_daimonapp_send():
 
 
 def journal_instruction_carries(flag, key, carried):
-    """R3 step 7 for instructions: an answer the new core gave goes to the old
-    engine's result path; one it never sent to its harness runs there."""
-    for r in carried['carry_results']:
-        flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction-result:{r["instruction"]}',
-             json.dumps({'instruction_result': r}))
+    """R3 step 7 for instructions: one the new core never sent to its harness
+    runs on the old engine (answers return through the obligation ledger)."""
     for i in carried['carry_instructions']:
         flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction:{i}', json.dumps({'carry_instruction': i}))
 
@@ -632,145 +629,236 @@ def queued_instruction_runs_once_back_on_the_old_engine():
         tmp.cleanup()
 
 
-def instruction_text_travels():
-    """M5 finding and review r6: a session-request instruction the old engine
-    journals for the new core carries its text and its origin; the new core
-    answers it; R3 brings the outcome back for an instruction created after
-    the R2 export (reconciled with the live row on import) and writes its
-    answer to the old engine's history under Alpha's name, never the human's.
-    It never runs again on the old engine, also after a restart."""
-    from session_requests_io import Sessions  # the old engine with two topic sessions
-    tmp = tempfile.TemporaryDirectory(prefix='core-flip-instr-')
-    root = pathlib.Path(tmp.name)
-    store = str(root / 'flag.sqlite')
-    j = Sessions(OLD, control=True)
-    with open(j.config, 'a') as fh:
-        fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
-    new = None
-    try:
+class Sessions2:
+    """Alpha (topic 7) and Beta (topic 8) of the real old engine, and the new
+    core configured for both: R2/R3 of either, session requests from Alpha
+    to Beta, and the observations the cross-session oracle compares."""
+
+    def __init__(self):
+        from session_requests_io import Sessions  # the old engine with two topic sessions
+        self.tmp = tempfile.TemporaryDirectory(prefix='core-flip-x-')
+        self.root = pathlib.Path(self.tmp.name)
+        self.store = str(self.root / 'flag.sqlite')
+        self.j = Sessions(OLD, control=True)
+        with open(self.j.config, 'a') as fh:
+            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+        self.new = None
+        self.bases = {}
+        j = self.j
         j.prepare()
         j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
-        chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
-        key = f'{chat}:8'
-        flag = lambda *a: cli(FLAG, store, *a)
-        new = Entry(ENTRY, ADAPTER, telegram=False, telegram_poll=False,
-                    conversations=[{'id': key, 'harness': 'reference', 'telegram': [chat, 8]}],
-                    core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
-                    flag={'store': store, 'engine': 'new'})
-        # R2 for Beta, exported before Alpha asks anything.
-        h = flag('begin', key, 'new', 600000)
-        flag('at-rest', h['id'])
-        flag('writer', h['id'], 'not-declared')
-        base = root / 'base.json.gz'
-        export_old(j.root / 'state.sqlite', key, base)
-        with gzip.open(base) as fh:
-            flag('exported', h['id'], json.load(fh)['sha256'])
-        flag('positioned', h['id'])
-        core = cli(BRIDGE, 'to-core', base, key, 'reference', 'test-being', 'test-body')
-        assert new.request('POST', '/v1/handover/import', core).get('hold')
-        flag('imported', h['id'])
-        assert new.request('POST', '/v1/handover/verify', core)['clean']
-        flag('verified', h['id'], 'clean')
-        flag('flip', h['id'])
-        flag('release', h['id'])
-        # Alpha asks Beta: journaled for the new core with its text and origin.
-        args, _ = j.request()
-        def journaled():
-            return [e for e in flag('journal', key) if e['payload'].get('instruction')]
-        wait('the instruction journaled for the new engine', lambda: journaled(), 30)
-        item = journaled()[0]
-        assert args['text'] in (item['payload'].get('text') or ''), item
-        assert item['payload'].get('from') == f'{chat}:7', item
-        instruction = item['payload']['instruction']
-        obs = new.wait('answered on the new core', lambda o: any(
-            x.get('dedup') == f'instruction:{instruction}' and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
-        o = next(x for x in obs['originals'] if x.get('dedup') == f'instruction:{instruction}')
-        assert args['text'] in o['text'] and o['author'].get('name', '').startswith('session_request from'), o
-        # The answer returns to Alpha through the old engine's own result
-        # path (review r7): Alpha's request is returned, its return
-        # instruction carries Beta's answer.
-        def alpha_request():
-            import sqlite3
-            db = sqlite3.connect(str(j.root / 'state.sqlite'))
-            return db.execute("SELECT phase, json_extract(doc,'$.return_instruction') FROM interaction_session_requests"
-                              " WHERE target_instruction=?", (instruction,)).fetchone()
-        try:
-            wait('Alpha receives the answer', lambda: alpha_request() and alpha_request()[1], 30)
-        except AssertionError:
-            import sqlite3
-            print('DBG journal', [(e['seq'], e['dedup'], e['conversation']) for e in flag('journal', f'{chat}:7')], flush=True)
-            print('DBG flagdb', sqlite3.connect(store).execute('select seq,dedup,taken_by,applied from journal').fetchall(), flush=True)
-            db = sqlite3.connect(str(j.root / 'state.sqlite'))
-            print('DBG instr', db.execute("select id, phase, json_extract(doc,'$.local_turn') from interaction_instructions").fetchall(), flush=True)
-            print('DBG request', alpha_request(), flush=True)
-            print('DBG results', db.execute('select id, local_turn, native_thread, native_turn, item_id, claim from interaction_results').fetchall()[-3:], flush=True)
-            print('DBG deliveries', [{k: v for k, v in json.loads(r[1]).items() if k != 'body'} for r in db.execute('select request_id, doc from interaction_deliveries').fetchall()][-2:], flush=True)
-            print('DBG epoch', db.execute("select key, value from bot_state where key like 'stop_admission_epoch%'").fetchall(), db.execute('select doc from interaction_session_requests').fetchall(), flush=True)
-            print('DBG sreq', db.execute('select id, target_instruction, phase from interaction_session_requests').fetchall(), flush=True)
-            print('DBG instrdoc', [r[0][:600] for r in db.execute('select doc from interaction_instructions where id=?', (instruction,)).fetchall()], flush=True)
-            j.process.kill()
-            out, err = j.process.communicate(timeout=10)
-            print('DBG out', [l for l in (out + err).splitlines() if 'nstruction' in l or 'ERROR' in l][-10:], flush=True)
-            raise
-        returned = alpha_request()
-        assert returned[0] != 'requested', returned
-        return_text = json.loads(j.row('SELECT doc FROM interaction_instructions WHERE id=?', (returned[1],))[0][0])['text']
-        answer = next(m['text'] for m in new.web_messages(key) if m['kind'] == 'answer') if new.web_messages(key) else None
-        assert return_text, returned
-        # R3 back with the base exported before the instruction existed.
-        h = flag('begin', key, 'old', 600000)
-        new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
-        evidence = quiesce_new_engine(new, key, h['id'])
-        flag('at-rest', h['id'])
-        flag('writer', h['id'], evidence)
-        core = new.request('GET', f'/v1/handover/export/{key}')
-        flag('exported', h['id'], core['digest'])
-        flag('positioned', h['id'])
-        (root / 'core.json').write_text(json.dumps(core))
-        back = root / 'back.json.gz'
-        carried = cli(BRIDGE, 'to-old', root / 'core.json', base, back)
-        journal_instruction_carries(flag, key, carried)
-        report = cli(OLD, 'continuity', 'import', back, '--store', j.root / 'state.sqlite')
-        assert report['ok'] and not report['discrepancies'], report
-        flag('imported', h['id'])
-        flag('verified', h['id'], 'clean')
-        flag('flip', h['id'])
-        flag('release', h['id'])
-        def state():
-            import sqlite3
-            db = sqlite3.connect(str(j.root / 'state.sqlite'))
-            phase = db.execute('SELECT phase FROM interaction_instructions WHERE id=?', (instruction,)).fetchone()
-            turns = db.execute('SELECT prompt, assistant_text, status FROM turns WHERE prompt LIKE ?', (f'%{args["text"][:40]}%',)).fetchall()
-            return phase, turns
-        phase, turns = state()
-        assert phase == ('accepted',), phase
-        history = [t for t in turns if t[2] == 'completed' and t[1]]
-        assert len(history) == 1 and history[0][0] == o['text'], turns
-        runs_before = len(turns)
-        # The old engine never runs it again, also after a restart.
-        j.process.kill()
-        j.process.wait(10)
-        j.process = None
-        j.start()
-        time.sleep(3)
-        phase, turns = state()
-        assert phase == ('accepted',) and len(turns) == runs_before, (phase, turns)
-        assert alpha_request() == returned, f'Alpha\'s return changed: {alpha_request()} != {returned}'
-        # R2 again: the continuity seed names Alpha's session as the author of
-        # the request's words, from the store's own records.
-        again = root / 'again.json.gz'
-        export_old(j.root / 'state.sqlite', key, again)
-        seed_core = cli(BRIDGE, 'to-core', again, key, 'reference', 'test-being', 'test-body')
-        seeds = [s.get('seed') or '' for s in seed_core['docs']['session'].values()]
-        assert any(f'session_request from {chat}:7: ' in s for s in seeds), seeds
-    finally:
-        if new:
-            new.close()
-        j.close()
-        tmp.cleanup()
+        self.chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
+        self.alpha, self.beta = f'{self.chat}:7', f'{self.chat}:8'
+        self.new = Entry(ENTRY, ADAPTER, telegram=False, telegram_poll=False,
+                         conversations=[{'id': self.alpha, 'harness': 'reference', 'telegram': [self.chat, 7]},
+                                        {'id': self.beta, 'harness': 'reference', 'telegram': [self.chat, 8]}],
+                         core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
+                         flag={'store': self.store, 'engine': 'new'})
 
-run([('M4 the old engine journals a session-request instruction with its text (M5 finding)', instruction_text_travels),
+    def flag(self, *a):
+        return cli(FLAG, self.store, *a)
+
+    def r2(self, key, before_export=None, at_flip=None):
+        """Old -> new for one conversation."""
+        h = self.flag('begin', key, 'new', 600000)
+        if before_export:
+            before_export()
+        self.flag('at-rest', h['id'])
+        self.flag('writer', h['id'], 'not-declared')
+        base = self.root / f'base-{key.replace(":", "-")}.json.gz'
+        if base.exists():
+            base.unlink()
+        export_old(self.j.root / 'state.sqlite', key, base)
+        self.bases[key] = base
+        with gzip.open(base) as fh:
+            self.flag('exported', h['id'], json.load(fh)['sha256'])
+        self.flag('positioned', h['id'])
+        core = cli(BRIDGE, 'to-core', base, key, 'reference', 'test-being', 'test-body')
+        assert self.new.request('POST', '/v1/handover/import', core).get('hold'), 'import refused'
+        self.flag('imported', h['id'])
+        assert self.new.request('POST', '/v1/handover/verify', core)['clean']
+        self.flag('verified', h['id'], 'clean')
+        if at_flip:
+            at_flip()
+        self.flag('flip', h['id'])
+        self.flag('release', h['id'])
+        self.new.wait(f'{key} active', lambda _: self.new.request('GET', f'/v1/handover/rest/{key}')['rest'].get('worker'))
+
+    def r3(self, key):
+        """New -> old for one conversation; the import must read back clean."""
+        h = self.flag('begin', key, 'old', 600000)
+        self.new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
+        evidence = quiesce_new_engine(self.new, key, h['id'])
+        self.flag('at-rest', h['id'])
+        self.flag('writer', h['id'], evidence)
+        core = self.new.request('GET', f'/v1/handover/export/{key}')
+        self.flag('exported', h['id'], core['digest'])
+        self.flag('positioned', h['id'])
+        (self.root / 'core.json').write_text(json.dumps(core))
+        back = self.root / 'back.json.gz'
+        if back.exists():
+            back.unlink()
+        carried = cli(BRIDGE, 'to-old', self.root / 'core.json', self.bases[key], back)
+        for i in carried['carry_instructions']:
+            self.flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction:{i}', json.dumps({'carry_instruction': i}))
+        report = cli(OLD, 'continuity', 'import', back, '--store', self.j.root / 'state.sqlite')
+        assert report['ok'] and not report['discrepancies'], report
+        self.flag('imported', h['id'])
+        self.flag('verified', h['id'], 'clean')
+        self.flag('flip', h['id'])
+        self.flag('release', h['id'])
+        return report
+
+    def request(self, text):
+        """Alpha (on the old engine) asks Beta."""
+        parent = self.j.instructions(7)[0][0]
+        ok, result = self.j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
+                                                        'selector': '/self#Beta', 'text': text})
+        assert ok, result
+        return result['request']['id']
+
+    def request_row(self, request):
+        import sqlite3
+        db = sqlite3.connect(str(self.j.root / 'state.sqlite'))
+        return db.execute("SELECT phase, json_extract(doc,'$.return_instruction'), target_instruction FROM interaction_session_requests"
+                          " WHERE id=?", (request,)).fetchone()
+
+    def events(self, request):
+        return [e for e in self.flag('obligations', self.alpha) if e['obligation']['id'] == request]
+
+    def old_returns(self, request):
+        """Return instructions Alpha holds on the old engine for the request."""
+        import sqlite3
+        db = sqlite3.connect(str(self.j.root / 'state.sqlite'))
+        rows = db.execute("SELECT id, doc FROM interaction_instructions WHERE session_id=(SELECT id FROM sessions WHERE thread_id=7)").fetchall()
+        return [i for i, d in rows if f'Local request: {request}.' in (json.loads(d).get('text') or '')]
+
+    def new_returns(self, request):
+        return [o for o in self.new.observe()['originals'] if (o.get('dedup') or '').startswith(f'event:{request}:')]
+
+    def restart_old(self):
+        self.j.process.kill()
+        self.j.process.wait(10)
+        self.j.process = None
+        self.j.start()
+        time.sleep(3)
+
+    def close(self):
+        if self.new:
+            self.new.close()
+        self.j.close()
+        self.tmp.cleanup()
+
+
+# The cross-session table (review r8, part B): each row picks which
+# conversation moves, when the request arrives, the helper's disposition and
+# where Alpha is when the result arrives; the oracle compares both ends.
+CROSS_ROWS = [
+    # name, beta moves, request (before Beta's export | after Beta's flip), Beta declares, Alpha moves (after | during)
+    ('Beta on the new core, request after its flip, declared completion (r7)', True, 'after', 'complete', None),
+    ('Beta on the new core, request before its export, declared completion; Beta back keeps Alpha\'s receipt (r8 A1)', True, 'before', 'complete', None),
+    ('Beta on the new core answers without a declaration: evidence returned, the request stays open (r8 A3)', True, 'after', None, None),
+    ('Alpha moves to the new core while Beta works on the old one; Beta answers after the flip (r8 A2)', False, 'after', 'complete', 'after'),
+    ('Alpha moves while Beta works; Beta answers during Alpha\'s handover (r8 A2)', False, 'after', 'complete', 'during'),
+]
+
+
+def cross_request(row):
+    name, beta_moves, when, declare, alpha_moves = row
+    x = Sessions2()
+    try:
+        directive = f' [fixture:declare={declare}]' if declare else ''
+        text = 'Session Alpha asks Beta for the selected dependency answer.' + directive
+        request = None
+        if beta_moves:
+            if when == 'before':
+                # Alpha asks while Beta's R2 has begun: journaled, and in
+                # Beta's export as the shared request row.
+                def ask():
+                    nonlocal request
+                    request = x.request(text)
+                x.r2(x.beta, before_export=ask)
+            else:
+                x.r2(x.beta)
+                request = x.request(text)
+            new_obs = x.new.wait('Beta answers on the new core', lambda o: any(
+                (oo.get('dedup') or '').startswith('instruction:') and oo['outcome'] == 'settled' for oo in o['originals']), timeout=30)
+            beta_answer = next(oo for oo in new_obs['originals'] if (oo.get('dedup') or '').startswith('instruction:'))
+            assert beta_answer['author']['name'].startswith(f'session_request {request} from '), beta_answer['author']
+        else:
+            request = x.request(text)
+            x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+            # Alpha finishes its own turn, then moves; Beta still works.
+            x.j.answer(7, 'Alpha waits for Beta.')
+            beta_says = lambda: x.j.answer(8, 'Selected dependency completed on the old engine.')
+            if alpha_moves == 'during':
+                x.r2(x.alpha, at_flip=beta_says)
+            else:
+                x.r2(x.alpha)
+                beta_says()
+        # The oracle: one event per disposition, one receipt, at the
+        # requester's owner of the moment, matching the requester's effect.
+        try:
+            wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        except AssertionError:
+            print('DBG events', x.events(request), flush=True)
+            print('DBG owner', x.flag('owner', x.alpha), x.flag('handover', x.alpha), flush=True)
+            print('DBG request', x.request_row(request), 'old returns', x.old_returns(request), 'new', [o['id'] for o in x.new_returns(request)], flush=True)
+            import sqlite3
+            db = sqlite3.connect(str(x.j.root / 'state.sqlite'))
+            print('DBG return text', [json.loads(d)['text'][:160] for (d,) in db.execute('select doc from interaction_instructions where id in (%s)' % ','.join('?' * len(x.old_returns(request))), x.old_returns(request))], flush=True)
+            x.j.process.kill()
+            out, err = x.j.process.communicate(timeout=10)
+            print('DBG log', [l[-2000:] for l in (out + err).splitlines() if 'ERROR' in l or 'WARN' in l][-6:], flush=True)
+            raise
+        events = x.events(request)
+        kinds = [e['kind'] for e in events]
+        assert kinds == (['completed'] if declare else ['final_unconfirmed']), events
+        event = events[0]
+        if alpha_moves:
+            returns = x.new_returns(request)
+            assert [o['id'] for o in returns] == [event['receipt']], (returns, event)
+            assert event['delivered_by'] == 'new'
+            assert 'Selected dependency completed on the old engine.' in returns[0]['text'], returns[0]['text']
+            # Alpha back: its own request is returned with that return.
+            x.r3(x.alpha)
+            phase, ret, _ = x.request_row(request)
+            assert (phase, ret) == ('returned', f'core:{event["receipt"]}'), (phase, ret)
+        else:
+            phase, ret, _ = x.request_row(request)
+            returns = x.old_returns(request)
+            assert returns == [event['receipt']], (returns, event)
+            assert event['delivered_by'] == 'old'
+            if declare:
+                assert (phase, ret) == ('returned', event['receipt']), (phase, ret)
+            else:
+                assert (phase, ret) == ('requested', None), (phase, ret)
+            if beta_moves:
+                # Beta back: the import never reverts Alpha's disposition.
+                x.r3(x.beta)
+                assert x.request_row(request)[:2] == (phase, ret), x.request_row(request)
+                # Beta's answer is its history back here, literally, and a later
+                # R2 names Alpha's session as the author of the request (r6, r7).
+                import sqlite3
+                db = sqlite3.connect(str(x.j.root / 'state.sqlite'))
+                history = db.execute('SELECT prompt, assistant_text FROM turns WHERE session_id=(SELECT id FROM sessions WHERE thread_id=8)'
+                                     ' AND assistant_text IS NOT NULL AND prompt=?', (text,)).fetchall()
+                assert len(history) == 1 and history[0][1], history
+                again = x.root / 'again.json.gz'
+                export_old(x.j.root / 'state.sqlite', x.beta, again)
+                seeds = [s.get('seed') or '' for s in cli(BRIDGE, 'to-core', again, x.beta, 'reference', 'b', 'e')['docs']['session'].values()]
+                assert any(f'session_request from {x.alpha}: {text}' in s for s in seeds), seeds
+        before = (x.request_row(request), x.old_returns(request), len(x.events(request)))
+        x.restart_old()
+        assert (x.request_row(request), x.old_returns(request), len(x.events(request))) == before, 'changed after a restart'
+    finally:
+        x.close()
+
+
+
+
+run([*[(f'M4 cross-session: {row[0]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

@@ -746,10 +746,6 @@ pub struct Rollback {
     /// harness: the driver journals each for the old engine
     /// (`{"carry_instruction": ID}`), which runs it under its own id.
     pub carry_instructions: Vec<Value>,
-    /// Answers the new core gave to instructions of the old store: the driver
-    /// journals each (`{"instruction_result": ...}`); the old engine records
-    /// it and returns it to the requesting session once.
-    pub carry_results: Vec<Value>,
 }
 
 /// What R3 hands the driver to journal for the old engine, besides Telegram.
@@ -757,7 +753,6 @@ pub struct Rollback {
 struct Carries {
     web: Vec<Value>,
     instructions: Vec<Value>,
-    results: Vec<Value>,
 }
 
 /// The new core's documents completing the old engine's earlier bundle (R3).
@@ -903,7 +898,6 @@ pub fn core_to_old(
         carry,
         carry_web: carries.web,
         carry_instructions: carries.instructions,
-        carry_results: carries.results,
     })
 }
 
@@ -1104,8 +1098,25 @@ fn carry_more(
             .to_string();
         // Its author as the old store recorded it (the requesting session),
         // whenever the request was made (review r7).
-        let name = instruction_author(m1, &text(i.get("input_id")))
-            .unwrap_or_else(|| "session_request".into());
+        // A session request it executes names its request (the obligation's
+        // id, review r8) and the requesting session.
+        let request = table_rows(m1, "interaction_session_requests")
+            .into_iter()
+            .find(|r| text(r.get("target_instruction")) == id);
+        let name = match request {
+            Some(r) => format!(
+                "session_request {} from {}:{}",
+                text(r.get("id")),
+                r.get("caller_chat")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
+                r.get("caller_topic")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default()
+            ),
+            None => instruction_author(m1, &text(i.get("input_id")))
+                .unwrap_or_else(|| "session_request".into()),
+        };
         let o = original(
             conv,
             format!("o-instr-{id}"),
@@ -1355,14 +1366,13 @@ fn carry_back(
     let Carries {
         web: carry_web,
         instructions: carry_instructions,
-        results: carry_results,
     } = carries;
     let human = base["conversation"]["human"].as_i64().unwrap_or(0);
     let session = base["conversation"]["session"].clone();
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
     let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
-    let mut outcomes: Vec<Value> = Vec::new();
+    let (mut outcomes, mut requests): (Vec<Value>, Vec<Value>) = (Vec::new(), Vec::new());
     let inputs: BTreeMap<String, Map<String, Value>> = table_rows(base, "conversation_inputs")
         .into_iter()
         .map(|r| (text(r.get("id")), r))
@@ -1446,16 +1456,12 @@ fn carry_back(
             if let Some(back) = back {
                 let answer = answer_of(core, original);
                 // History only for an answer there is; the import binds the
-                // instruction to that turn, and the answer returns to the
-                // requesting session through the old engine's result path.
+                // instruction to that turn. Its return to the requesting
+                // session is an event of the obligation ledger (review r8).
                 if back == "accepted" && !answer.is_empty() {
                     answer_turn(core, bundle, o, &session, human, now);
                     outcomes
                         .push(json!({"id": id, "phase": back, "turn": format!("core:{original}")}));
-                    carry_results.push(
-                        json!({"instruction": id, "source": format!("core:{original}"),
-                        "prompt": o["text"], "answer": answer}),
-                    );
                 } else {
                     outcomes.push(json!({"id": id, "phase": back}));
                 }
@@ -1463,6 +1469,19 @@ fn carry_back(
                 // Proven never sent to the new engine's harness: the old
                 // engine runs it, under its own id and place (review r7).
                 carry_instructions.push(json!(id));
+            }
+        } else if let Some(event) = dedup.strip_prefix("event:") {
+            // A cross-session result this conversation received on the new
+            // core (review r8): its own request is returned with it, and its
+            // answer is history. The ledger holds the event and its receipt.
+            let mut parts = event.split(':');
+            if let (Some(request), Some("completed")) = (parts.next(), parts.next()) {
+                requests.push(
+                    json!({"request": request, "return": format!("core:{}", text(o.get("id")))}),
+                );
+            }
+            if phase == "answered" {
+                answer_turn(core, bundle, o, &session, human, now);
             }
         } else if dedup.starts_with("tg:") || dedup.starts_with("general:") {
             // Telegram originals are carried above. General deliveries stay
@@ -1565,6 +1584,9 @@ fn carry_back(
     // rows (`continuity import`).
     if !outcomes.is_empty() {
         bundle["instruction_outcomes"] = json!(outcomes);
+    }
+    if !requests.is_empty() {
+        bundle["request_outcomes"] = json!(requests);
     }
     Ok(())
 }

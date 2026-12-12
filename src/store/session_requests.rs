@@ -2634,6 +2634,106 @@ impl Store {
         tx.commit()?;
         Ok(Some(i))
     }
+
+    /// Core M4 (review r8): the session request a helper instruction answers
+    /// (its id, requesting session and helper target).
+    pub fn engine_flag_request_of(
+        &self,
+        request: &str,
+        delivery: &str,
+    ) -> Result<Option<SessionRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests WHERE target_instruction=?1
+                    OR target_instruction=(SELECT request_id FROM interaction_deliveries WHERE id=?2) LIMIT 1",
+                [request, delivery],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+    }
+
+    /// Core M4 (review r8): an event of a cross-session obligation, applied
+    /// to the requesting session once. The return is admitted under the
+    /// event's id (`cross:<event>`), so a redelivery finds the same
+    /// instruction (the receipt); a completed event returns the request with
+    /// that instruction, a progress or an unconfirmed final leaves it open.
+    /// `None` when the request is not this store's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn engine_flag_cross_return(
+        &self,
+        request: &str,
+        event: &str,
+        completed: bool,
+        status: &str,
+        text: &str,
+        executor: SessionKey,
+        config: &crate::interaction::InteractionConfig,
+    ) -> Result<Option<(Instruction, i64)>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let found: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT doc, human_id FROM interaction_session_requests WHERE id=?1",
+                [request],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((raw, human)) = found else {
+            return Ok(None);
+        };
+        let mut call: SessionRequest = serde_json::from_str(&raw)?;
+        let parent = instruction_on(&tx, &call.parent_instruction, human)?;
+        let route = local_portable_route(Some(config), call.caller)?;
+        let source = SourceInput {
+            telegram_files: vec![],
+            telegram_album_members: Vec::new(),
+            tribu_source: None,
+            transcription: None,
+            channel: "local-session-result".into(),
+            event_id: format!("cross:{event}"),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![parent.target_session],
+            origin: parent.origin.clone(),
+            text: format!(
+                "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}",
+                call.id, call.target_instruction
+            ),
+        };
+        let (mut i, fresh) = super::interaction::admit_local_session_on(
+            &tx,
+            &source,
+            call.caller,
+            RequestRelation::Context(parent.requests),
+            &self.instance_id,
+            route,
+            &call.epoch,
+        )?;
+        if fresh {
+            save_epoch(&tx, &mut i, &call.epoch)?;
+            let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
+                "cross_engine_event":event,"authorized_human":human});
+            if !completed {
+                author["dependency_status"] = json!("progress");
+            }
+            tx.execute(
+                "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+                params![i.input_id, author.to_string()],
+            )?;
+            if completed && call.phase == "requested" {
+                call.return_instruction = Some(i.id.clone());
+                call.phase = "returned".into();
+                tx.execute(
+                    "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
+                    params![call.id, serde_json::to_string(&call)?],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some((i, human)))
+    }
 }
 
 #[cfg(test)]

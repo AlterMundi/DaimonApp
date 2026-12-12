@@ -21,7 +21,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use daimon_engine_flag::{Admission, ConversationKey, Engine, FlagStore, JournalEntry};
+use daimon_engine_flag::{
+    Admission, ConversationKey, Engine, EventKind, FlagStore, JournalEntry, Obligation,
+    ObligationEvent,
+};
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
 use serde_json::Value;
@@ -235,6 +238,56 @@ impl EngineFlag {
             flag: self,
             admission,
         }
+    }
+
+    /// A direct admission or nothing (an operation that cannot wait in
+    /// the journal): `Here(Some(id))` when this engine owns the conversation,
+    /// no handover is in progress and nothing of it waits; otherwise
+    /// `Journaled` and nothing is recorded.
+    pub(crate) fn try_direct(&self, k: SessionKey) -> Result<Route> {
+        Ok(
+            match self.with(|s| s.try_direct(&key(k), Engine::Old, now()))? {
+                None => Route::Here(None),
+                Some(Some(id)) => Route::Here(Some(id)),
+                Some(None) => Route::Journaled,
+            },
+        )
+    }
+
+    /// Records a cross-session obligation and emits one event of it, as its
+    /// executor (review r8): idempotent by ids.
+    pub(crate) fn emit_obligation_event(
+        &self,
+        obligation: &Obligation,
+        event_id: &str,
+        kind: EventKind,
+        body: &Value,
+    ) -> Result<()> {
+        self.with(|s| {
+            s.register_obligation(obligation, now())?;
+            s.emit(&obligation.id, event_id, kind, body, Engine::Old, now())
+        })?;
+        Ok(())
+    }
+
+    /// Records an obligation this engine hands to the other one.
+    pub(crate) fn register_obligation(&self, obligation: &Obligation) -> Result<()> {
+        self.with(|s| s.register_obligation(obligation, now()))?;
+        Ok(())
+    }
+
+    /// Events this engine must deliver to requesting conversations it owns.
+    pub(crate) fn pending_events(&self) -> Result<Vec<ObligationEvent>> {
+        Ok(self
+            .with(|s| s.pending_events(Engine::Old))?
+            .unwrap_or_default())
+    }
+
+    /// The requester's receipt of an event (once; a second call returns the
+    /// first receipt).
+    pub(crate) fn deliver(&self, event_id: &str, receipt: &str) -> Result<()> {
+        self.with(|s| s.deliver(event_id, Engine::Old, receipt, now()))?;
+        Ok(())
     }
 
     /// The journal items waiting for this engine (after an aborted handover

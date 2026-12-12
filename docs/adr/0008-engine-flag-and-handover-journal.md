@@ -77,6 +77,11 @@ owner.
   refused (`try_direct`); nothing is admitted directly while an earlier item
   of the conversation is taken and unapplied, and receivers defer a
   conversation's later items after a transient failure (order kept).
+- **Cross-session obligations live in the flag store** (review r8): one
+  ledger of obligations and their events (stable event ids, the executor's
+  own disposition), delivered by the requester's owner of the moment with a
+  receipt recorded once; no engine's copy of a conversation holds them, so
+  moving either side needs no export of them.
 - **A journal item's effect and its key are one commit** in the new core
   (`Core::apply_once`): applied once even after a crash between the effect
   and the acknowledgement.

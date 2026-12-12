@@ -310,11 +310,6 @@ fn everything_the_contract_names_is_carried_both_ways() {
         back.bundle["instruction_outcomes"],
         json!([{"id": "in1", "phase": "accepted", "turn": "core:o-instr-in1"}])
     );
-    assert_eq!(
-        back.carry_results,
-        vec![json!({"instruction": "in1", "source": "core:o-instr-in1",
-            "prompt": "please check the result", "answer": "checked: the result holds"})]
-    );
     // The row is carried as the base had it; its outcome (above) is what the
     // import applies to the live row, whenever that row was created.
     let instr = rows("interaction_instructions");
@@ -788,7 +783,6 @@ fn a_queued_instruction_is_handed_back_to_run_unless_stopped() {
     let core_bundle = old_to_core(&rich(), &target()).unwrap();
     let back = core_to_old(&core_bundle, &rich(), "@20").unwrap();
     assert_eq!(back.carry_instructions, vec![json!("in1")]);
-    assert!(back.carry_results.is_empty());
     let mut docs = core_bundle.docs.clone();
     docs.get_mut("conversation")
         .unwrap()

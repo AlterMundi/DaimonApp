@@ -1078,6 +1078,54 @@ pub(super) fn returned(
     delivery: &crate::interaction::Delivery,
     human: i64,
 ) -> Result<()> {
+    // Core M4 (review r8): the return is written here only under a direct
+    // admission of the requesting session (a handover's rest waits for it).
+    // When it is owned by the other engine, being handed over, or has items
+    // waiting, the result is an event of the cross-session obligation, with
+    // the disposition this helper declared; the requester's owner of the
+    // moment delivers it.
+    let mut confirm = None;
+    if app.shared.engine_flag.enabled()
+        && let Some(call) = app
+            .shared
+            .store
+            .engine_flag_request_of(&delivery.request_id, &delivery.id)?
+    {
+        let route = app.shared.engine_flag.try_direct(call.caller)?;
+        if route != crate::engine_flag::Route::Journaled {
+            confirm = Some(app.shared.engine_flag.confirm_on_drop(route));
+        } else {
+            use daimon_engine_flag::EventKind;
+            let kind = if delivery.completed {
+                EventKind::Completed
+            } else if delivery.declared {
+                EventKind::Progress
+            } else {
+                EventKind::FinalUnconfirmed
+            };
+            let name = serde_json::to_value(kind)?;
+            let obligation = daimon_engine_flag::Obligation {
+                id: call.id.clone(),
+                requester: crate::engine_flag::key(call.caller),
+                executor: crate::engine_flag::key(delivery.target),
+                instruction: call.target_instruction.clone(),
+                author: json!({"kind": "session_request", "session": call.caller}),
+                state: "open".into(),
+            };
+            let event = format!(
+                "{}:{}:{}",
+                call.id,
+                name.as_str().unwrap_or_default(),
+                delivery.id
+            );
+            return app.shared.engine_flag.emit_obligation_event(
+                &obligation,
+                &event,
+                kind,
+                &json!({"text": delivery.body}),
+            );
+        }
+    }
     let Some(config) = app.shared.config.interaction.as_ref() else {
         return Ok(());
     };
@@ -1086,6 +1134,8 @@ pub(super) fn returned(
         app.shared
             .store
             .interaction_session_return_scoped(&delivery.id, human, &config)?;
+    // Written: the requester's handover may proceed.
+    drop(confirm);
     if returned.is_some() {
         // A visible Codex handoff may have queued its result notices.
         let _ = super::topic_publications::recover_handoffs(app.shared.clone());

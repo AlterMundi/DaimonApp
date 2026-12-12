@@ -29,6 +29,7 @@
 
 mod handover;
 mod journal;
+mod obligation;
 mod store;
 
 use std::fmt;
@@ -37,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
+pub use obligation::{EventKind, Obligation, ObligationEvent};
 pub use store::FlagStore;
 
 /// An engine that can own a conversation.
@@ -174,6 +176,9 @@ pub enum FlagError {
     /// conversation stays on its engine.
     #[error("conversation {0}: no evidence that the external writer yielded")]
     WriterNotYielded(ConversationKey),
+    /// An obligation or event id already names other content.
+    #[error("obligation {0}: another content under the same id")]
+    ObligationConflict(String),
     /// Verify was not clean: the conversation stays on its engine.
     #[error("conversation {0}: verify was not clean")]
     VerifyNotClean(ConversationKey),

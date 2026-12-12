@@ -31,12 +31,8 @@ land.
    match stops the translation before any bundle exists. Journal each of these
    for the old engine: `daimon-engine-flag STORE admit KEY new telegram human
    carry:tg:N 'UPDATE'`, and each web one for its web entry: `daimon-engine-flag
-   STORE admit KEY new web human carry:web:ID '{"submit": SUBMIT}'`. Then the
-   instructions: each answer in `carry_results` with `daimon-engine-flag STORE
-   admit KEY new session_request return carry:instruction-result:ID
-   '{"instruction_result": RESULT}'` (the old engine records it and returns it
-   to the requesting session once), and each instruction in
-   `carry_instructions` (never sent to the new engine's harness) with
+   STORE admit KEY new web human carry:web:ID '{"submit": SUBMIT}'`. Then each
+   instruction in `carry_instructions` (never sent to the new engine's harness) with
    `... carry:instruction:ID '{"carry_instruction": ID}'` (the old engine runs
    it under its own id). Then `telecodex continuity import BACK.json.gz --store
    DB` writes it into the live store and reads every carried row back. It

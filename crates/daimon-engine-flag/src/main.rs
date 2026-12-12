@@ -8,6 +8,7 @@
 //! daimon-engine-flag STORE handover KEY
 //! daimon-engine-flag STORE journal KEY
 //! daimon-engine-flag STORE history KEY
+//! daimon-engine-flag STORE obligations KEY
 //! daimon-engine-flag STORE begin KEY old|new LEASE_MS
 //! daimon-engine-flag STORE renew ID LEASE_MS
 //! daimon-engine-flag STORE at-rest ID
@@ -64,6 +65,7 @@ fn command(store: &mut FlagStore, args: &[String]) -> Result<Value, String> {
         "handover" => value(store.handover(&key()?)),
         "journal" => value(store.journal(&key()?)),
         "history" => value(store.history(&key()?)),
+        "obligations" => value(store.obligation_events(&key()?)),
         "begin" => {
             let to = Engine::parse(arg(args, 2)?).map_err(|e| e.to_string())?;
             value(store.begin(&key()?, to, t, num(args, 3)?))

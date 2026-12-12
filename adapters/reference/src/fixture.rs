@@ -32,6 +32,7 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `declare=complete` / `declare=defer` | end the answer with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`) |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -65,6 +66,7 @@ const MAX_CONTINUATIONS: u32 = 50;
 #[derive(Debug, Clone, Default)]
 struct Directives {
     reply: Option<String>,
+    declare: Option<String>,
     slow_ms: Option<u64>,
     hold: bool,
     parts: u32,
@@ -104,6 +106,7 @@ fn parse(text: &str) -> Directives {
             let value = value.trim().to_string();
             match key.trim() {
                 "reply" => d.reply = Some(value),
+                "declare" => d.declare = Some(value),
                 "slow" => d.slow_ms = value.parse().ok(),
                 "hold" => d.hold = true,
                 "parts" => d.parts = value.parse().unwrap_or(1),
@@ -922,6 +925,24 @@ impl Fixture {
         }
         if let Some(out) = &c.hook_output {
             let _ = write!(text, " [{out}]");
+        }
+        // The harness's own disposition of the session request it answers.
+        if let Some(how) = &c.directives.declare {
+            let request = c.inputs.iter().find_map(|i| {
+                let rest = i.author.strip_prefix("module:session_request ")?;
+                Some(rest.split_once(" from ")?.0.to_string())
+            });
+            if let Some(id) = request {
+                let field = if how == "defer" {
+                    "deferred"
+                } else {
+                    "completed"
+                };
+                let _ = write!(
+                    text,
+                    "\n<daimon-result>{{\"requests\":[\"{id}\"],\"covered\":[\"{id}\"],\"{field}\":[\"{id}\"]}}</daimon-result>"
+                );
+            }
         }
         let n = c.directives.parts.max(1);
         let mut parts: Vec<ResultPart> = (1..=n)

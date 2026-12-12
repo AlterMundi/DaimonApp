@@ -178,6 +178,49 @@ Cherry-picked from `7f9ee1b7` (feat/m5-test-move) with its tests, adapted to thi
 | 2 | An instruction queued on the new core (never sent to its harness) lost its way back: queued, then retained after a restart, and its re-admission was a journaled duplicate | R3 hands it back (`carry_instructions`, unless the human's stop holds it); the driver journals `{"carry_instruction": ID}`, and the old engine re-queues it if a restart retained it and dispatches it inside `engine_flag::applying` (its own reserved item, not admitted again), under its own id and place | `j_flip_old.py` "an instruction the new core never sent": Beta held on the new core, R3 while it waits: one run on the old engine, none on the new, one return to Alpha, unchanged after a restart. Bridge test `a_queued_instruction_is_handed_back_to_run_unless_stopped` |
 | 3 | Authorship depended on timing (R2 gave `module:session_request` for an instruction whose requester the store had recorded) and on the text (`[from meeting notes] pending` read as attributed) | The words stay literal; authorship comes from the old store's own records: R2 names an instruction's author from `interaction_session_authors` by its input (`session_request from <chat:thread>`), the seed names a turn's author through the instruction bound to it (`local_turn`), and R3 binds the instruction to its history turn at import (or when the answer arrives) | Bridge test `authorship_comes_from_the_store_and_a_human_quote_stays_literal`; `j_flip_old.py` reads the seed of a second R2 after the round trip: `session_request from 100:7: …` |
 
+## Review r8 (SabioAstra): cross-session obligations as one class
+
+Part A found three more failures by varying when a request is exported and
+which engine holds the requester when the answer arrives. Part B proposed a
+design that closes the class; this branch implements it instead of another
+per-case patch.
+
+**Invariant.** Each admitted cross-session obligation keeps one identity,
+author, promised destination and one responsible for its next step; while open
+it can be found; when its executor emits a progress or terminal result, the
+requester's owner of the moment applies it once and records the receipt; the
+executor's effect and the requester's receipt name the same event; restarts,
+duplicate deliveries and owner changes on either side keep those references.
+
+| Where | What |
+|---|---|
+| Ledger (`daimon-engine-flag`, `obligation.rs`) | In the store both engines and the driver share: `obligations` (id = the requester's request id, requester, executor, executor's instruction, structured author, state) and `obligation_events` (versioned envelope: stable `event_id` per logical effect, kind `progress` / `final_unconfirmed` / `completed`, body, emitter, receipt, deliverer). `register_obligation` and `emit` are idempotent and refuse two contents under one id; `pending_events(engine)` gives the events whose requester that engine owns with no handover in progress; `deliver` records the receipt once (a second delivery returns the first), only by the requester's owner, and returns the obligation on `completed`. Nothing of it lives in either engine's copy of a conversation, so moving either conversation needs no export of it |
+| Emitters | Old engine: a session request journaled for the other engine registers its obligation (`routing::dispatch`); a helper on the old engine whose requester is owned elsewhere emits its result (`session_requests::returned`) instead of returning locally. New core (test entry): each answer to an instruction of an obligation is emitted with the disposition the helper declared (its `<daimon-result>` claim: `completed`, `deferred` → progress, none → `final_unconfirmed`); nothing is fabricated. Derived from the core's durable answers, idempotent: no in-memory set. (Core-to-core consultation returns keep their own path; they never cross engines) |
+| Receivers | Old engine (`deliver_obligation_events`): under a direct admission of the requester, `engine_flag_cross_return` admits the return under `cross:<event>` (a redelivery finds it: the receipt), returns the request on `completed` (progress and unconfirmed finals leave it open, as the old engine's own path does), dispatches it, records the receipt. New core: the return original under `event:<event>` (deduplicated), receipt = its id |
+| Continuity | A session request row is the requester's: an executor's live import never replaces it (`SHARED_ON_LIVE_IMPORT`). R2 names the request in the executor's original (`session_request <request> from <chat:thread>`), so the helper can declare it. R3 of a requester that received a result on the new core returns its own request (`request_outcomes`, read back). R3 of an executor still hands back instructions never sent (`carry_instructions`); its answers return through the ledger |
+| Removed | R3 `carry_results` and the `instruction_result` journal items; the old engine binding a helper's answer from the requester's side (`engine_flag_instruction_answered`); the fabricated `completed` declaration; the test entry's `forward_instruction_results` sweep with its in-memory set |
+
+**Tests.** `crates/daimon-engine-flag/tests/obligations.rs` (property, 256
+cases): random emissions, deliveries, duplicate deliveries, crashes between a
+receiver's effect and its acknowledgement, requester moves and stops; every
+event ends with one stable receipt from the requester's owner of the moment,
+matching the requester's effect; the same id never names two contents.
+`j_flip_old.py` cross-session table (real old engine and new core):
+
+| Row | Covers |
+|---|---|
+| Beta on the new core, request after its flip, declared completion | r7 point 1 (Alpha returned once, same return after Beta's R3 and a restart); Beta's literal history back and a later R2 naming Alpha's session (r6, r7 point 3) |
+| Beta on the new core, request before its export | r8 A1: Beta back never reverts Alpha's receipt |
+| Beta on the new core answers without a declaration | r8 A3: evidence returned, the request stays open, as on the old engine |
+| Alpha moves while Beta works on the old engine, Beta answers after the flip | r8 A2: the result reaches Alpha on the new core once; Alpha's R3 returns its own request with that return |
+| Same, Beta answers during Alpha's handover | r8 A2 (pending held during the handover, delivered after the flip) |
+| An instruction the new core never sent | r7 point 2 |
+
+Rounds 4-6 keep their reproductions as named cases: `j_flip_old.py` DaimonApp
+case (web without client id, attention kind and key, message during R3),
+`j_flip.py` (Telegram redelivery, controls in order, flag failure, attention
+failure), bridge tests (phase classification, authorship, budgets).
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |

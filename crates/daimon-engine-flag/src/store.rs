@@ -21,18 +21,18 @@ const SCHEMA_VERSION: &str = "1";
 
 /// The flag store.
 pub struct FlagStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
-fn u(v: i64) -> u64 {
+pub(crate) fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-fn i(v: u64) -> i64 {
+pub(crate) fn i(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
-fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner, FlagError> {
+pub(crate) fn owner_in(conn: &Connection, key: &ConversationKey) -> Result<Owner, FlagError> {
     let row: Option<(String, i64, i64)> = conn
         .query_row(
             "SELECT engine, revision, position FROM owners WHERE conversation = ?1",
@@ -124,7 +124,10 @@ fn decode_handover(row: &[Option<String>; 11]) -> Result<Handover, FlagError> {
     })
 }
 
-fn handover_of(conn: &Connection, key: &ConversationKey) -> Result<Option<Handover>, FlagError> {
+pub(crate) fn handover_of(
+    conn: &Connection,
+    key: &ConversationKey,
+) -> Result<Option<Handover>, FlagError> {
     conn.query_row(
         &format!("SELECT {HANDOVER_COLUMNS} FROM handovers WHERE conversation = ?1"),
         params![key.as_str()],
@@ -360,7 +363,12 @@ impl FlagStore {
                 at INTEGER NOT NULL, event TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
-                engine TEXT NOT NULL, until INTEGER NOT NULL);",
+                engine TEXT NOT NULL, until INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
+                instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
+                kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
+                receipt TEXT, delivered_by TEXT, delivered_at INTEGER);",
         )?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
@@ -369,7 +377,7 @@ impl FlagStore {
         Ok(Self { conn })
     }
 
-    fn tx(&mut self) -> Result<Transaction<'_>, FlagError> {
+    pub(crate) fn tx(&mut self) -> Result<Transaction<'_>, FlagError> {
         Ok(self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
