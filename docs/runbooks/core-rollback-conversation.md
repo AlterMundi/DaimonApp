@@ -44,7 +44,11 @@ land.
    `engine_history` (context for the same native session, never a renewal of
    it), any other harness a block bound to the turn it is attached to and
    consumed when that turn completes. A retry is accepted only when it is the
-   same history (handover, session, digest); if another continuity seed is
+   same history (handover, session, digest); the same history imported under
+   another handover resolves to the existing seed or row and that link is
+   stored. Success is reported only after a read-back by the returned id
+   (session, digest, origin, state): a consumed seed returns its receipt, a
+   withdrawn one stops the handover; if another continuity seed is
    pending for the topic the import fails, both are kept (this history as
    `blocked`) and the owner does not change. The person's shared row (`users`: role and permission)
    is referenced, never replaced, so a change made meanwhile stays. Each

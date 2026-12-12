@@ -327,10 +327,13 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
 /// import prepared for a topic's session (the turns the other engine served),
 /// keyed by the handover. Given as context to each native input of the session
 /// until the turn it was attached to completes (`carried_turn`, then `consumed`).
+/// A handover whose history resolved elsewhere keeps the link (M5 review r4):
+/// `seed` (the Claude continuity seed it resolved to) or `link` (the earlier
+/// handover's row with the same content), the target in `seed`.
 pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_flag_history(
     handover TEXT NOT NULL, session_id INTEGER NOT NULL, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
     text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
-    updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
+    seed TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
 
 pub struct Store {
     conn: Mutex<Connection>,

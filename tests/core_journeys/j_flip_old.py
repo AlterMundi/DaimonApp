@@ -308,9 +308,13 @@ def real_old_engine_flip():
         # success, not left pending for the next input.
         import sqlite3
         with sqlite3.connect(str(old.root / 'state.sqlite')) as db:
-            rows = db.execute('SELECT state, carried_turn, consumed_turn FROM engine_flag_history').fetchall()
+            rows = db.execute("SELECT handover, state, carried_turn, consumed_turn FROM engine_flag_history"
+                              " WHERE state NOT IN ('link','seed')").fetchall()
+            links = db.execute("SELECT seed FROM engine_flag_history WHERE state='link'").fetchall()
             ok_turns = {t for (t,) in db.execute("SELECT id FROM turns WHERE status='completed'")}
-        assert len(rows) == 1 and rows[0][0] == 'consumed' and rows[0][1] == rows[0][2] and rows[0][2] in ok_turns, rows
+        assert len(rows) == 1 and rows[0][1] == 'consumed' and rows[0][2] == rows[0][3] and rows[0][3] in ok_turns, rows
+        # A repeated import under another handover is linked to that row (M5 review r4).
+        assert all(seed == rows[0][0] for (seed,) in links), links
         def retained(dedup):
             _, b = f.old_outcomes()
             t = b['tables'].get('engine_flag_returns') or {'columns': [], 'rows': []}
@@ -1347,8 +1351,73 @@ def a_different_pending_seed_fails_the_import_and_both_are_kept():
         x.close()
 
 
+def r3_reports_only_a_seed_it_read_back():
+    """M5 review r4: the same history imported under a second handover
+    resolves to the seed that exists (the link is kept); a consumed seed
+    returns its real receipt; a withdrawn seed stops the handover."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        x.j.answer(7, 'Alpha is ready.')
+        x.make_alpha_portable()
+        x.r2(x.alpha)
+        word = f'lapacho{time.time_ns() % 100000}'
+        sent = x.new.request('POST', f'/v1/conversations/{x.alpha}/messages',
+                             {'text': f'Remember the word {word}.', 'client_id': f'm5-{time.time_ns()}'})
+        x.new.wait('the new core answers', lambda o: any(oo['id'] == sent['original'] and oo['outcome'] == 'settled'
+                                                         for oo in o['originals']), timeout=30)
+        h1 = x.flag('begin', x.alpha, 'old', 600000)['id']
+        x.new.request('POST', '/v1/handover/hold', {'conversation': x.alpha, 'handover': h1})
+        evidence = quiesce_new_engine(x.new, x.alpha, h1)
+        x.flag('at-rest', h1)
+        x.flag('writer', h1, evidence)
+        core = x.new.request('GET', f'/v1/handover/export/{x.alpha}')
+        x.flag('exported', h1, core['digest'])
+        x.flag('positioned', h1)
+        (x.root / 'core.json').write_text(json.dumps(core))
+        back = x.root / 'back.json.gz'
+        cli(BRIDGE, 'to-old', x.root / 'core.json', x.bases[x.alpha], back)
+        imp = lambda h: cli(OLD, 'continuity', 'import', back, '--config', x.j.config, '--handover', h, ok=False)
+        first = imp(h1)
+        assert first.get('ok'), first
+        seed = first['history']['pending']['id']
+        x.flag('abort', h1, 'a second R3 imports the same history')
+        h2 = x.flag('begin', x.alpha, 'old', 600000)['id']
+        db_path = str(x.j.root / 'state.sqlite')
+
+        def seeds():
+            with sqlite3.connect(db_path) as db:
+                return db.execute("SELECT migration_id, state FROM claude_continuity_seeds"
+                                  " WHERE origin='engine_history'").fetchall()
+        second = imp(h2)
+        assert second.get('ok') and second['history']['pending']['id'] == seed, second
+        assert second['history']['pending']['state'] == 'pending', second
+        assert seeds() == [(seed, 'pending')], seeds()
+        with sqlite3.connect(db_path) as db:
+            links = db.execute('SELECT handover, state, seed FROM engine_flag_history ORDER BY handover').fetchall()
+        assert sorted(links) == sorted([(h1, 'seed', seed), (h2, 'seed', seed)]), links
+        # A consumed seed: a retry returns its real receipt.
+        with sqlite3.connect(db_path) as db:
+            turn = db.execute('SELECT max(id) FROM turns').fetchone()[0]
+            db.execute("UPDATE claude_continuity_seeds SET state='consumed', consumed_turn=? WHERE migration_id=?",
+                       (turn, seed))
+        again = imp(h2)
+        assert again.get('ok') and again['history']['pending'] == dict(again['history']['pending'], id=seed,
+                                                                         state='consumed', consumed_turn=turn), again
+        # A withdrawn seed stops the handover, under either id.
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE claude_continuity_seeds SET state='withdrawn' WHERE migration_id=?", (seed,))
+        for h in (h1, h2):
+            report = imp(h)
+            assert not report.get('ok') and 'withdrawn' in report['history'].get('error', ''), report
+        assert seeds() == [(seed, 'withdrawn')], seeds()
+    finally:
+        x.close()
+
+
 run([('M5 r2: the portable route receives the history after R3, the original kept', claude_route_recalls_after_r3_once_and_keeps_the_original),
      ('M5 r3: a different pending seed fails the import and both are kept', a_different_pending_seed_fails_the_import_and_both_are_kept),
+     ('M5 r4: R3 reports only a seed it read back', r3_reports_only_a_seed_it_read_back),
      ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
      *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),

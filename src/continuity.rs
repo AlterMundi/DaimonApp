@@ -2535,6 +2535,29 @@ fn stage_history(
     let now = crate::store::now_string();
     let sha = format!("{:x}", Sha256::digest(text.as_bytes()));
     let turns_json = json!(ids).to_string();
+    tx.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
+    // This handover's link to what its history resolved to (M5 review r4): a
+    // seed or history row of its own, or the same content an earlier
+    // handover prepared. Read back by that id before success is reported.
+    let link = |tx: &rusqlite::Transaction<'_>, state: &str, target: &str| -> Result<()> {
+        tx.execute(
+            "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,seed,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(handover,session_id) DO UPDATE SET state=excluded.state, seed=excluded.seed,
+               updated_at=excluded.updated_at WHERE engine_flag_history.state='blocked'",
+            rusqlite::params![key, session, chat, thread, text, turns_json, state, target, now],
+        )?;
+        let (s, t): (String, Option<String>) = tx.query_row(
+            "SELECT state, seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2",
+            rusqlite::params![key, session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        ensure!(
+            s == state && t.as_deref() == Some(target),
+            "Handover {key} is linked to other history ({s} {t:?})"
+        );
+        Ok(())
+    };
     let route = if harness.as_deref() == Some("claude") {
         let migration = uuid::Uuid::new_v5(
             &uuid::Uuid::NAMESPACE_URL,
@@ -2542,91 +2565,149 @@ fn stage_history(
         )
         .to_string();
         crate::store::validate_seed(&text, &sha)?;
-        // Read back by handover (the migration id), session and digest: only
-        // the same seed is a retry (M5 review r3).
-        let existing: Option<(i64, String, String)> = tx
+        let origin = crate::store::ENGINE_HISTORY_ORIGIN;
+        type SeedRow = (i64, String, String, String, Option<i64>);
+        let seed_of = |id: &str| -> Result<Option<SeedRow>> {
+            Ok(tx
+                .query_row(
+                    "SELECT session_id, sha256, origin, state, consumed_turn FROM claude_continuity_seeds
+                      WHERE migration_id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?)
+        };
+        // The seed this history resolves to: this handover's own (its id, or
+        // the one its link names), else the same content an earlier handover
+        // staged (linked to this one), else a new one.
+        let linked: Option<String> = tx
             .query_row(
-                "SELECT session_id, sha256, origin FROM claude_continuity_seeds WHERE migration_id=?1",
-                [&migration],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                "SELECT seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2 AND state='seed'",
+                rusqlite::params![key, session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let same: Option<String> = tx
+            .query_row(
+                "SELECT migration_id FROM claude_continuity_seeds WHERE session_id=?1 AND sha256=?2 AND origin=?3
+                  ORDER BY created_at DESC LIMIT 1",
+                rusqlite::params![session, sha, origin],
+                |r| r.get(0),
             )
             .optional()?;
-        match existing {
-            Some(row)
-                if row
-                    == (
-                        session,
-                        sha.clone(),
-                        crate::store::ENGINE_HISTORY_ORIGIN.to_string(),
-                    ) => {}
-            Some(row) => bail!("The history seed {migration} exists with other content: {row:?}"),
-            None => {
-                let pending: Option<(String, i64, String, String)> = tx
-                    .query_row(
-                        "SELECT migration_id, session_id, sha256, origin FROM claude_continuity_seeds
-                          WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
-                        rusqlite::params![chat, thread],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                // The same history already pending (an import retried without
-                // its handover): a retry, not a second seed.
-                let same = pending.as_ref().is_some_and(|p| {
-                    p.1 == session && p.2 == sha && p.3 == crate::store::ENGINE_HISTORY_ORIGIN
-                });
-                if let Some((other, ..)) = pending.filter(|_| !same) {
-                    // Both kept: the pending seed as it is, this history as a
-                    // blocked row; the import fails, so the owner does not change.
-                    tx.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
-                         VALUES(?1,?2,?3,?4,?5,?6,'blocked',?7)",
-                        rusqlite::params![key, session, chat, thread, text, turns_json, now],
-                    )?;
-                    tx.commit()?;
-                    bail!(
-                        "Another continuity seed is pending for this topic ({other}); the history is kept as blocked"
-                    );
-                }
-                if !same {
+        let id = match linked {
+            Some(id) => id,
+            None if seed_of(&migration)?.is_some() => migration.clone(),
+            None => match same {
+                Some(id) => id,
+                None => {
+                    let pending: Option<String> = tx
+                        .query_row(
+                            "SELECT migration_id FROM claude_continuity_seeds
+                              WHERE chat_id=?1 AND thread_id=?2 AND state='pending'",
+                            rusqlite::params![chat, thread],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(other) = pending {
+                        // Both kept: the pending seed as it is, this history as
+                        // a blocked row; the import fails, so the owner does
+                        // not change.
+                        tx.execute(
+                            "INSERT OR IGNORE INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,'blocked',?7)",
+                            rusqlite::params![key, session, chat, thread, text, turns_json, now],
+                        )?;
+                        tx.commit()?;
+                        bail!(
+                            "Another continuity seed is pending for this topic ({other}); the history is kept as blocked"
+                        );
+                    }
                     tx.execute(
                         "INSERT INTO claude_continuity_seeds(migration_id,chat_id,thread_id,human,session_id,sha256,text,
                            state,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?8,?9)",
-                        rusqlite::params![migration, chat, thread, human, session, sha, text, now,
-                            crate::store::ENGINE_HISTORY_ORIGIN],
+                        rusqlite::params![migration, chat, thread, human, session, sha, text, now, origin],
                     )?;
+                    migration.clone()
+                }
+            },
+        };
+        // Read back by the id about to be returned.
+        let Some((s, d, o, state, consumed)) = seed_of(&id)? else {
+            bail!("The history seed {id} does not exist");
+        };
+        ensure!(
+            s == session && d == sha && o == origin,
+            "The history seed {id} holds other content (session {s}, origin {o})"
+        );
+        ensure!(
+            state == "pending" || state == "consumed",
+            "The history seed {id} is {state}: the handover stops"
+        );
+        link(&tx, "seed", &id)?;
+        json!({"route": "claude_continuity_seed", "id": id, "sha256": sha, "state": state,
+               "consumed_turn": consumed})
+    } else {
+        let row_of = |handover: &str| -> Result<Option<(String, String, String)>> {
+            Ok(tx
+                .query_row(
+                    "SELECT text, turns, state FROM engine_flag_history WHERE handover=?1 AND session_id=?2",
+                    rusqlite::params![handover, session],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+        };
+        let own = row_of(&key)?;
+        let linked: Option<String> = tx
+            .query_row(
+                "SELECT seed FROM engine_flag_history WHERE handover=?1 AND session_id=?2 AND state='link'",
+                rusqlite::params![key, session],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let id = match (own, linked) {
+            (_, Some(other)) => other,
+            (Some(_), None) => key.clone(),
+            (None, None) => {
+                let same: Option<String> = tx
+                    .query_row(
+                        "SELECT handover FROM engine_flag_history WHERE session_id=?1 AND turns=?2 AND text=?3
+                           AND state IN ('pending','consumed') ORDER BY updated_at DESC LIMIT 1",
+                        rusqlite::params![session, turns_json, text],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match same {
+                    Some(other) => {
+                        link(&tx, "link", &other)?;
+                        other
+                    }
+                    None => {
+                        tx.execute(
+                            "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
+                            rusqlite::params![key, session, chat, thread, text, turns_json, now],
+                        )?;
+                        key.clone()
+                    }
                 }
             }
-        }
-        json!({"route": "claude_continuity_seed", "id": migration, "sha256": sha})
-    } else {
-        tx.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT text, turns FROM engine_flag_history WHERE handover=?1 AND session_id=?2",
-                rusqlite::params![key, session],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        match existing {
-            Some((t, j)) if t == text && j == turns_json => {}
-            Some(_) => bail!("The history of handover {key} exists with other content"),
-            // The same turns already prepared (an import retried without its
-            // handover): a retry.
-            None if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM engine_flag_history WHERE session_id=?1 AND turns=?2 AND text=?3)",
-                rusqlite::params![session, turns_json, text],
-                |r| r.get::<_, bool>(0),
-            )? => {}
-            None => {
-                tx.execute(
-                    "INSERT INTO engine_flag_history(handover,session_id,chat_id,thread_id,text,turns,state,updated_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
-                    rusqlite::params![key, session, chat, thread, text, turns_json, now],
-                )?;
-            }
-        }
-        json!({"route": "engine_flag_history", "id": key, "sha256": sha})
+        };
+        // Read back by the id about to be returned.
+        let Some((t, j, state)) = row_of(&id)? else {
+            bail!("The history {id} does not exist");
+        };
+        ensure!(
+            t == text && j == turns_json,
+            "The history of handover {id} holds other content"
+        );
+        ensure!(
+            state == "pending" || state == "consumed",
+            "The history of handover {id} is {state}: the handover stops"
+        );
+        json!({"route": "engine_flag_history", "id": id, "sha256": sha, "state": state})
     };
     tx.commit()?;
     Ok(json!({"turns": ids, "pending": route}))
