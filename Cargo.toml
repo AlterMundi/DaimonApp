@@ -3,7 +3,7 @@
 # every existing build, test and release command keeps building only the
 # old engine; the new crates are built with `-p` (see the core CI job).
 [workspace]
-members = ["crates/daimon-core", "crates/daimon-test-entry", "adapters/reference", "tests/adapter_conformance", "adapters/kit", "adapters/claude-contract", "adapters/codex-contract", "adapters/acp-contract", "modules/attention"]
+members = ["crates/daimon-core", "crates/daimon-continuity-bridge", "crates/daimon-engine-flag", "crates/daimon-test-entry", "adapters/reference", "tests/adapter_conformance", "adapters/kit", "adapters/claude-contract", "adapters/codex-contract", "adapters/acp-contract", "modules/attention"]
 default-members = ["."]
 # Other repositories CI checks out inside this tree build on their own.
 exclude = [".alerts-core", ".holodeck", ".home-core", ".matrix-sdk", ".matrix-sdk-legacy", ".matrix-sdk-membership"]
@@ -50,6 +50,8 @@ repository = "https://github.com/AlterMundi/telecodex"
 description = "Telegram bridge for a local Codex CLI instance"
 
 [dependencies]
+# The engine flag (core M4, ADR 0008): the only new crate the old engine uses.
+daimon-engine-flag = { path = "crates/daimon-engine-flag" }
 daimon-a2a = { git = "https://github.com/AlterMundi/daimon-a2a", rev = "b4f8e81c5fb13d9e19bcef46280fde875c6cd508" }
 anyhow = "1.0.98"
 base64 = "0.22.1"

@@ -172,6 +172,12 @@ impl Core {
                 }
             }
             AdapterEvent::Probed { result } => self.on_probed(sid, &result),
+            AdapterEvent::WriterYielded { handover, evidence } => {
+                let now = self.now;
+                if let Some(link) = self.links.get_mut(sid) {
+                    link.writer_yield = Some((handover, evidence, now));
+                }
+            }
             AdapterEvent::ContinuationBraked {
                 goal_revision,
                 reason,
@@ -257,6 +263,7 @@ impl Core {
         };
         let link = self.links.entry(sid.clone()).or_default();
         link.probe = Some(result.clone());
+        link.probe_at = Some(self.now);
         let Some(d) = link.descriptor.clone() else {
             return;
         };
@@ -1210,6 +1217,10 @@ impl Core {
             .filter(
                 |o| matches!(o.phase, Phase::RetainedUnsent { retry_at, .. } if retry_at <= now),
             )
+            // A copy under a handover or dormant hold stays exactly as it
+            // was imported or exported (R2/R3 verify; nothing of a dormant
+            // copy changes before the flip). It is retried once activated.
+            .filter(|o| self.handover_holds(&o.conversation).is_empty())
             .map(|o| o.id.clone())
             .collect();
         for oid in due {

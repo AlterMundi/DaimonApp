@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Runs every M2 journey against the test entry (core-spec §2.1, M2 gate).
+"""Runs every core journey against the test entry (core-spec §2.1, M2 and
+M4 gates). With CORE_JOURNEY_ENGINE=new every entry point resolves the owner
+from the engine flag set to the new engine; j_flip.py runs two entries
+around one flag store either way.
 
 usage: run_all.py <daimon-test-entry> <daimon-reference-adapter>
 Each journey is a separate process; all run, every failure is reported.
@@ -10,7 +13,7 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).parent
-JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py']
+JOURNEYS = ['j01_originals.py', 'j02_faults.py', 'j03_steer.py', 'j04_answers.py', 'j05_j07_goals_stop.py', 'j06_attention.py', 'j16_first_delivery.py', 'j_flip.py']
 
 
 BINARIES = [str(pathlib.Path(p).resolve()) for p in sys.argv[1:3]]

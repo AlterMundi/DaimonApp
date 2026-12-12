@@ -543,7 +543,16 @@ impl Core {
             .state
             .sessions
             .values()
-            .filter(|s| s.state != SessionState::Archived)
+            // A conversation under a handover hold had its worker ended for
+            // the handover (R2/R3 one writer): it comes back only when the
+            // handover is aborted (release_handover).
+            .filter(|s| {
+                s.state != SessionState::Archived
+                    && !self.dormant(&s.conversation)
+                    && self
+                        .holds_owned(&s.conversation, Some(super::handover::HANDOVER_HOLD))
+                        .is_empty()
+            })
             .cloned()
             .collect();
         for s in sessions {

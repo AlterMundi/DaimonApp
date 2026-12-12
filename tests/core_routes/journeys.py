@@ -318,8 +318,120 @@ def j15(route):
         e.close()
 
 
+# ---- M4: the console's evidence that its external writer yielded ------------
+def console_socket(e, conv):
+    """The conversation's console tmux socket, named as the adapter kit
+    names it (bridge::socket_path: FNV-1a of the key and the state
+    directory; in the temporary directory when the path is too long)."""
+    import tempfile
+    native = next(c['native_session'] for c in e.observe()['conversations'] if c['id'] == conv)
+    state = str(e.adapter_state)
+    h = 0xcbf29ce484222325
+    for b in (f'tmux:{native}' + state).encode():
+        h ^= b
+        h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    name = f'b-{h:016x}.sock'
+    local = pathlib.Path(state) / name
+    return local if len(str(local)) < 100 else pathlib.Path(tempfile.gettempdir()) / f'daimon-adapter-{name}'
+
+
+class attach:
+    """A person attaching to the console: a tmux client on its own
+    pseudo-terminal (its screen output drained so it never blocks)."""
+
+    def __init__(self, socket):
+        import os
+        import pty
+        import subprocess
+        import threading
+        self.master, slave = pty.openpty()
+        env = dict(os.environ, TERM='xterm-256color')
+        env.pop('TMUX', None)
+        self.proc = subprocess.Popen(['tmux', '-S', str(socket), 'attach', '-t', 'main'], stdin=slave, stdout=slave,
+                                     stderr=slave, env=env, start_new_session=True)
+        os.close(slave)
+        threading.Thread(target=self.drain, daemon=True).start()
+
+    def drain(self):
+        import os
+        try:
+            while os.read(self.master, 4096):
+                pass
+        except OSError:
+            pass
+
+    def kill(self):
+        import os
+        self.proc.kill()
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def clients(socket):
+    import subprocess
+    out = subprocess.run(['tmux', '-S', str(socket), 'list-clients', '-t', 'main', '-F', '#{client_name}'],
+                         capture_output=True, text=True)
+    return [line for line in out.stdout.splitlines() if line]
+
+
+def console_writer_yields():
+    """The Claude console declares an external writer (a human can type into
+    its tmux console). A health probe (a version check) is read-only: the
+    person stays attached. For one handover the adapter detaches every
+    client and refuses new attachments until the handover ends (contract
+    1.3, YieldWriter); a probe is never evidence. An aborted handover lets
+    people attach again."""
+    e = entry('claude-console')
+    people = []
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Open the console')
+        tg_settled(e, u)
+        socket = console_socket(e, 'topic')
+        assert socket.is_socket(), socket
+        people.append(attach(socket))
+        deadline = time.time() + 15
+        while time.time() < deadline and len(clients(socket)) != 1:
+            time.sleep(0.1)
+        assert len(clients(socket)) == 1, f'no person attached (tmux client exit {people[-1].proc.poll()})'
+        # A version check: the person stays attached; no evidence.
+        e.request('GET', '/v1/handover/probe/topic')
+        time.sleep(1.0)
+        assert len(clients(socket)) == 1, 'a probe detached the person'
+        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None
+        # A hold that names no handover (with the flag on, a hold naming a
+        # handover that is not in progress is released as an orphan).
+        e.request('POST', '/v1/handover/hold', {'conversation': 'topic'})
+        e.request('GET', '/v1/handover/probe/topic')
+        time.sleep(0.5)
+        assert e.request('GET', '/v1/handover/rest/topic')['writer'] is None, 'a probe is never evidence'
+        e.request('POST', '/v1/handover/yield-writer', {'conversation': 'topic', 'handover': 'h-test'})
+        deadline = time.time() + 10
+        while time.time() < deadline and e.request('GET', '/v1/handover/rest/topic')['writer'] is None:
+            time.sleep(0.1)
+        writer = e.request('GET', '/v1/handover/rest/topic')['writer']
+        assert writer and writer['writer'] == 'yielded' and 'h-test' in writer['evidence'], writer
+        assert clients(socket) == [], 'a client stayed attached'
+        # While the hold lasts, attaching again is refused.
+        people.append(attach(socket))
+        time.sleep(1.5)
+        assert clients(socket) == [], 'a person reattached during the handover'
+        # Aborted: people may attach again.
+        e.request('POST', '/v1/handover/release', {'conversation': 'topic'})
+        time.sleep(0.5)
+        people.append(attach(socket))
+        e.wait('attached again', lambda _: len(clients(socket)) == 1, timeout=10)
+    finally:
+        for p in people:
+            p.kill()
+        e.close()
+
+
 def main():
     cases = []
+    if 'claude-console' in SELECTED:
+        cases.append(('M4 claude-console: a probe keeps the person attached; the writer yields for one handover and stays yielded until it ends', console_writer_yields))
     if 'claude-sdk' in SELECTED and 'codex' in SELECTED:
         cases += [('J4 claude-sdk -> codex', lambda: j4_cross('claude-sdk', 'codex')),
                   ('J4 codex -> claude-sdk', lambda: j4_cross('codex', 'claude-sdk'))]

@@ -99,6 +99,12 @@ const RULES: &[(&str, Class, &str)] = &[
     ),
     ("late_original_packets", C("C4 originals"), "session_id=:s"),
     ("general_deliveries", C("C4 deliveries"), "session_id=:s"),
+    ("continuity_import_ids", G, ""),
+    (
+        "engine_flag_returns",
+        C("C4 retained returns (core M4)"),
+        "chat_id=:c AND thread_id=:t",
+    ),
     (
         "interaction_results",
         C("C2 C4 results"),
@@ -997,7 +1003,8 @@ fn outcome(state: Option<&Value>) -> String {
     match state {
         "handled" | "settled" | "accepted" | "routed" | "claude_replied" | "matrix_replied"
         | "foreground" => "settled",
-        "stop_held" => "held",
+        // Handed to the engine flag's journal for the owning engine (M4).
+        "stop_held" | "journaled" => "held",
         "undetermined" | "uncertain" | "preparation_unconfirmed" => "uncertain",
         "retained_unsent" => "retained_unsent",
         "claude_rejected" => "refused",
@@ -1070,7 +1077,7 @@ fn contract_view(
             .or_else(|| payload.pointer("/callback_query/message"))
             .cloned()
             .unwrap_or_default();
-        let kind = if payload.get("callback_query").is_some() {
+        let kind = if payload.get("callback_query").is_some_and(|c| !c.is_null()) {
             "callback"
         } else if message.get("voice").is_some() {
             "voice"
@@ -2027,8 +2034,45 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
         false,
     )?);
     let mut conn = Connection::open(&db)?;
+    merge(&mut conn, bundle, false, None)?;
+    write_files(bundle, &db)?;
+    Ok(db)
+}
+
+/// Writes every carried row of a bundle into a store in one transaction
+/// (rows with the same key are replaced). Triggers are suspended inside the
+/// transaction and restored before it commits.
+/// Rows shared with every conversation of the person (the paired human's
+/// role and permission). An import into a live store (R3) references the
+/// store's row and keeps its current values: a change made while the
+/// conversation was away is never reverted.
+/// A session request is the requester's: its disposition (returned, with
+/// its return) is never reverted by another conversation's import (review
+/// r8); the requester's own outcomes are applied below.
+const SHARED_ON_LIVE_IMPORT: &[&str] = &["users", "interaction_session_requests"];
+
+fn merge(
+    conn: &mut Connection,
+    bundle: &Value,
+    live: bool,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
     conn.pragma_update(None, "foreign_keys", "OFF")?;
-    let tx = conn.transaction()?;
+    // A table this engine creates on first use (core M4) may be carried
+    // before the store ever used it.
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(IMPORT_IDS)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Into a live store (R3): rows the other engine added get this store's
+    // ids, stable across retries of the same bundle, and no carried row may
+    // replace a row of another conversation.
+    let mut bundle = if live {
+        let bundle = assign_ids(&tx, bundle)?;
+        ensure_owned(&tx, &bundle)?;
+        bundle
+    } else {
+        bundle.clone()
+    };
     let triggers = tx
         .prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql IS NOT NULL")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -2053,8 +2097,13 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
                 "This engine's {name} has no column {column}"
             );
         }
+        let verb = if live && SHARED_ON_LIVE_IMPORT.contains(&name.as_str()) {
+            "INSERT OR IGNORE"
+        } else {
+            "INSERT OR REPLACE"
+        };
         let sql = format!(
-            "INSERT OR REPLACE INTO \"{name}\"({}) VALUES({})",
+            "{verb} INTO \"{name}\"({}) VALUES({})",
             columns
                 .iter()
                 .map(|c| format!("\"{c}\""))
@@ -2076,22 +2125,449 @@ pub(crate) fn restore(bundle: &Value, into: &Path) -> Result<PathBuf> {
             statement.execute(rusqlite::params_from_iter(values))?;
         }
     }
+    // Core M4 (R3, review r9): each cross-session event this conversation
+    // received on the other engine, applied with this engine's own receiver
+    // (`cross_return_on`) under the same event id: a return this store
+    // already has is found, not doubled; a new one is admitted as this
+    // requester's own instruction and its request linked to it in this
+    // transaction. Its execution phase there is its outcome here (below).
+    if live {
+        // As the live receiver does (review r10): the per-session route of the
+        // profile, and the ledger's withdrawals reconciled with this store's
+        // requests (either side's stop wins over a later result).
+        let profile = config
+            .and_then(|c| c.interaction.as_ref())
+            .map(|c| crate::store::interaction_profile_on(&tx, c))
+            .transpose()?;
+        let mut withdrawn = Vec::new();
+        if let Some(flag) = config.and_then(|c| c.engine_flag.as_ref()) {
+            let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+            let open = ledger.obligations_in("open")?;
+            withdrawn = ledger
+                .obligations_in("withdrawn")?
+                .into_iter()
+                .map(|o| o.id)
+                .collect();
+            let ids: Vec<String> = open.iter().map(|o| o.id.clone()).collect();
+            for id in crate::store::reconcile_requests_on(&tx, &ids, &withdrawn)? {
+                let requester = &open
+                    .iter()
+                    .find(|o| o.id == id)
+                    .context("obligation")?
+                    .requester;
+                ledger.withdraw(requester, Some(&id), crate::engine_flag::now())?;
+                withdrawn.push(id);
+            }
+        }
+        let mut resolved = Vec::new();
+        for c in bundle["cross_returns"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let event = c["event"].as_str().unwrap_or_default();
+            let executor = c["executor"].as_str().unwrap_or_default();
+            let executor = executor.rsplit(' ').next().and_then(|k| k.split_once(':'));
+            let executor = crate::models::SessionKey::new(
+                executor.and_then(|(c, _)| c.parse().ok()).unwrap_or(0),
+                executor.and_then(|(_, t)| t.parse().ok()),
+            );
+            let request = c["request"].as_str().unwrap_or_default();
+            let applied = crate::store::cross_return_on(
+                &tx,
+                "core-m4-bridge",
+                profile.as_ref(),
+                request,
+                event,
+                c["completed"].as_bool().unwrap_or(false),
+                "",
+                c["text"].as_str().unwrap_or_default(),
+                executor,
+                withdrawn.iter().any(|w| w == request),
+            )?;
+            let mut r = c.clone();
+            match applied {
+                crate::store::CrossReturn::Applied(i, _) => {
+                    r["instruction"] = json!(i.id);
+                    bundle["instruction_outcomes"] = json!(
+                        [
+                            bundle["instruction_outcomes"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default(),
+                            vec![json!({"id": i.id, "phase": c["phase"], "turn": c["turn"]})]
+                        ]
+                        .concat()
+                    );
+                }
+                crate::store::CrossReturn::Suppressed(reason) => r["suppressed"] = json!(reason),
+                crate::store::CrossReturn::Unknown => {
+                    anyhow::bail!(
+                        "Cross-session event {event} for a request this store does not have"
+                    )
+                }
+            }
+            resolved.push(r);
+        }
+        bundle["cross_returns"] = json!(resolved);
+    }
+    let bundle = &bundle;
+    // Core M4 (R3): the outcome of each instruction the other engine took,
+    // by its stable id, reconciled with the live row (one created after the
+    // earlier export included) in the transaction that writes its history.
+    // A row already past waiting keeps its own outcome.
+    if live {
+        for o in bundle["instruction_outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            tx.execute(
+                "UPDATE interaction_instructions SET phase=?2, doc=json_set(doc,'$.phase',?2)
+                 WHERE id=?1 AND phase IN ('queued','retained','retained_unsent','pending','received','submitting','steering')",
+                rusqlite::params![o["id"].as_str().unwrap_or_default(), o["phase"].as_str().unwrap_or_default()],
+            )?;
+            // Bound to the history turn of its answer (this store's id for
+            // it), so its authorship names that turn's author.
+            if let Some(turn) = o["turn"].as_str() {
+                tx.execute(
+                    "UPDATE interaction_instructions SET doc=json_set(doc,'$.local_turn',
+                        (SELECT local_id FROM continuity_import_ids WHERE source=?2))
+                     WHERE id=?1 AND phase='accepted' AND json_extract(doc,'$.local_turn') IS NULL
+                       AND EXISTS(SELECT 1 FROM continuity_import_ids WHERE source=?2)",
+                    rusqlite::params![o["id"].as_str().unwrap_or_default(), turn],
+                )?;
+            }
+        }
+    }
     for (_, sql) in &triggers {
         tx.execute_batch(sql)?;
     }
     tx.commit()?;
+    Ok(bundle.clone())
+}
+
+use rusqlite::OptionalExtension as _;
+
+/// Ids this store gave to rows another engine added (core M4, R3): the same
+/// source always maps to the same local id, so importing a bundle twice
+/// changes nothing.
+pub(crate) const IMPORT_IDS: &str = "CREATE TABLE IF NOT EXISTS continuity_import_ids(
+    source TEXT PRIMARY KEY, table_name TEXT NOT NULL, local_id INTEGER NOT NULL)";
+
+/// Replaces each `core:...` turn id of the bundle with this store's id.
+fn assign_ids(tx: &rusqlite::Transaction<'_>, bundle: &Value) -> Result<Value> {
+    let mut out = bundle.clone();
+    let Some(table) = out["tables"].get_mut("turns") else {
+        return Ok(out);
+    };
+    let Some(id_column) = table["columns"]
+        .as_array()
+        .and_then(|c| c.iter().position(|c| c == "id"))
+    else {
+        return Ok(out);
+    };
+    let mut next: i64 = tx.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM turns),0), COALESCE((SELECT MAX(local_id) FROM continuity_import_ids WHERE table_name='turns'),0))",
+        [],
+        |r| r.get(0),
+    )?;
+    for row in table["rows"].as_array_mut().into_iter().flatten() {
+        let Some(source) = row[id_column]
+            .as_str()
+            .filter(|s| s.starts_with("core:"))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let known: Option<i64> = tx
+            .query_row(
+                "SELECT local_id FROM continuity_import_ids WHERE source=?1",
+                [&source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = known {
+            id
+        } else {
+            next += 1;
+            tx.execute(
+                "INSERT INTO continuity_import_ids(source,table_name,local_id) VALUES(?1,'turns',?2)",
+                rusqlite::params![source, next],
+            )?;
+            next
+        };
+        row[id_column] = json!(id);
+    }
+    Ok(out)
+}
+
+/// Refuses a bundle whose rows would replace a row that belongs to another
+/// conversation of this store.
+fn ensure_owned(tx: &rusqlite::Transaction<'_>, bundle: &Value) -> Result<()> {
+    let session = bundle["conversation"]["session"].as_i64().unwrap_or(-1);
+    let chat = bundle["conversation"]["chat"].as_i64().unwrap_or(0);
+    let thread = bundle["conversation"]["thread"].as_i64().unwrap_or(0);
+    let engine = store_tables(tx)?;
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let Some(have) = engine.get(name) else {
+            continue;
+        };
+        if have.pk.is_empty() || name == "users" {
+            continue;
+        }
+        let columns: Vec<String> = table["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let owner: Vec<&str> = ["session_id", "chat_id", "thread_id"]
+            .into_iter()
+            .filter(|c| have.columns.iter().any(|h| h == c))
+            .collect();
+        let payload = name == "incoming_updates";
+        let parts = name == "topic_publication_parts";
+        if owner.is_empty() && !payload && !parts && name != "sessions" {
+            continue;
+        }
+        let select = if payload {
+            "json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.message.message_thread_id')".to_string()
+        } else if parts {
+            "(SELECT session_id FROM topic_publications p WHERE p.id=publication)".to_string()
+        } else if name == "sessions" {
+            "chat_id,thread_id".to_string()
+        } else {
+            owner
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let condition = have
+            .pk
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("\"{c}\"=?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("SELECT {select} FROM \"{name}\" WHERE {condition}");
+        for row in table["rows"].as_array().into_iter().flatten() {
+            let Some(cells) = row.as_array() else {
+                continue;
+            };
+            let key: Vec<rusqlite::types::Value> = have
+                .pk
+                .iter()
+                .map(|p| {
+                    columns
+                        .iter()
+                        .position(|c| c == p)
+                        .map_or(Ok(rusqlite::types::Value::Null), |i| sql_of(&cells[i]))
+                })
+                .collect::<Result<_>>()?;
+            let found: Option<Vec<Value>> = tx
+                .query_row(&sql, rusqlite::params_from_iter(key), |r| {
+                    (0..r.as_ref().column_count())
+                        .map(|i| r.get_ref(i).map(value_of))
+                        .collect()
+                })
+                .optional()?;
+            let Some(found) = found else { continue };
+            let expected: Vec<Value> = if payload || name == "sessions" {
+                vec![json!(chat), json!(thread)]
+            } else if parts {
+                vec![json!(session)]
+            } else {
+                owner
+                    .iter()
+                    .map(|c| match *c {
+                        "session_id" => json!(session),
+                        "chat_id" => json!(chat),
+                        _ => json!(thread),
+                    })
+                    .collect()
+            };
+            let same = found
+                .iter()
+                .zip(&expected)
+                .all(|(f, e)| f.is_null() || f == e);
+            ensure!(
+                same,
+                "{name}: a carried row would replace a row of another conversation ({found:?} is not {expected:?})"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_files(bundle: &Value, db: &Path) -> Result<()> {
     for (key, file) in bundle["files"].as_object().into_iter().flatten() {
         let (kind, name) = key.split_once('/').context("file key")?;
         ensure!(
             matches!(kind, "files" | "voice") && !name.contains('/') && !name.starts_with('.'),
             "Unexpected file key {key}"
         );
-        let dir = sidecar(&db, kind);
+        let dir = sidecar(db, kind);
         private_dir(&dir)?;
         let bytes = B64.decode(file["data"].as_str().context("file data")?)?;
-        private_file(&dir.join(name), &bytes)?;
+        let path = dir.join(name);
+        // Files are content-addressed: one already there with the same
+        // bytes is the same file (a retried import), different bytes stop it.
+        if let Ok(existing) = std::fs::read(&path) {
+            ensure!(
+                Sha256::digest(&existing) == Sha256::digest(&bytes),
+                "{key} exists with other bytes"
+            );
+            continue;
+        }
+        private_file(&path, &bytes)?;
     }
-    Ok(db)
+    Ok(())
+}
+
+/// Imports a bundle into a live store (core M4, R3): the conversation's rows
+/// it carries are written (replacing rows with the same key) and then read
+/// back; the import is exact when every carried row is in the store as
+/// carried. The bundle comes from this engine's export at the earlier move,
+/// completed by the bridge with what the other engine accepted after it.
+#[cfg(test)]
+pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
+    import_with(bundle, store, None)
+}
+
+/// R3's import with the old engine's profile (`--config`): the routes and the
+/// engine flag the live engine uses (review r10).
+pub(crate) fn import_with(
+    bundle: &Value,
+    store: &Path,
+    config: Option<&crate::config::Config>,
+) -> Result<Value> {
+    let failures = integrity(bundle);
+    ensure!(failures.is_empty(), "Bundle is not intact: {failures:?}");
+    let mut conn = Connection::open(store)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    // Files first, by digest (idempotent): a failure leaves no row written.
+    write_files(bundle, store)?;
+    let bundle = &merge(&mut conn, bundle, true, config)?;
+    let mut discrepancies = Vec::new();
+    let mut rows = 0usize;
+    for (name, table) in bundle["tables"].as_object().into_iter().flatten() {
+        let columns: Vec<String> = table["columns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        // A shared row is referenced, not replaced: only its key is checked.
+        let shared = SHARED_ON_LIVE_IMPORT.contains(&name.as_str());
+        let keys = if shared {
+            let conn_tables = store_tables(&conn)?;
+            conn_tables
+                .get(name)
+                .map(|t| t.pk.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let checked: Vec<usize> = (0..columns.len())
+            .filter(|i| !shared || keys.contains(&columns[*i]))
+            .collect();
+        let condition = checked
+            .iter()
+            .enumerate()
+            // A null the store filled with its column's default (a NOT NULL
+            // column under INSERT OR REPLACE) is not a difference.
+            .map(|(n, i)| {
+                format!(
+                    "(?{n} IS NULL OR \"{c}\" IS ?{n})",
+                    n = n + 1,
+                    c = columns[*i]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = format!("SELECT COUNT(*) FROM \"{name}\" WHERE {condition}");
+        // An instruction with a carried outcome is checked by its outcome
+        // below: the import reconciles its live row (phase, bound turn).
+        let reconciled: Vec<&str> = bundle["instruction_outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        let id_column = columns.iter().position(|c| c == "id");
+        for row in table["rows"].as_array().into_iter().flatten() {
+            if name == "interaction_instructions"
+                && id_column
+                    .and_then(|i| row[i].as_str())
+                    .is_some_and(|id| reconciled.contains(&id))
+            {
+                continue;
+            }
+            rows += 1;
+            let all = row.as_array().context("row")?;
+            let values = checked
+                .iter()
+                .map(|i| sql_of(&all[*i]))
+                .collect::<Result<Vec<_>>>()?;
+            let found: i64 =
+                conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?;
+            if found != 1 {
+                discrepancies.push(json!({"table": name, "row": row, "found": found}));
+            }
+        }
+    }
+    // Each cross-session event resolves to this store's return for it (the
+    // same event id), with the text the other engine applied, and a
+    // completed one returned its request with that instruction; a
+    // suppressed one has none (review r9).
+    for c in bundle["cross_returns"].as_array().into_iter().flatten() {
+        let event = c["event"].as_str().unwrap_or_default();
+        let found = crate::store::cross_instruction_on(&conn, event)?;
+        let request: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT phase, json_extract(doc,'$.return_instruction') FROM interaction_session_requests WHERE id=?1",
+                rusqlite::params![c["request"].as_str().unwrap_or_default()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let ok = match (&found, c["instruction"].as_str()) {
+            (Some(i), Some(id)) => {
+                i.id == id
+                    && i.text.contains(c["text"].as_str().unwrap_or_default())
+                    && (c["completed"] != true
+                        || request
+                            .as_ref()
+                            .is_some_and(|(p, r)| p == "returned" && r.as_deref() == Some(id)))
+            }
+            (None, None) => c["suppressed"].is_string(),
+            _ => false,
+        };
+        if !ok {
+            discrepancies
+                .push(json!({"cross_return": c, "found": found.map(|i| i.id), "request": request}));
+        }
+    }
+    // Each carried instruction outcome reads back from the live row.
+    for o in bundle["instruction_outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let id = o["id"].as_str().unwrap_or_default();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.as_deref() != o["phase"].as_str() {
+            discrepancies.push(json!({"instruction": id, "expected": o["phase"], "found": found}));
+        }
+    }
+    Ok(json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies}))
 }
 
 fn private_dir(dir: &Path) -> Result<()> {
@@ -2264,6 +2740,7 @@ const USAGE: &str = "Usage:
   continuity verify BUNDLE (--config CFG | --store DB) [--exact] [--media-archive DIR] [--destination-goals FILE] [--store-only]
   continuity restore BUNDLE --into EMPTY_DIR [--destination-goals FILE] [--store-only] [--floor-gb N]
   continuity check (--config CFG | --store DB) --out SCRATCH_DIR [--native-goals FILE] [--destination-goals FILE] [--media-archive DIR] [--store-only]
+  continuity import BUNDLE (--config CFG | --store DB)
   continuity summary BUNDLE
 Every write must leave the storage floor free (default 100 GiB).";
 
@@ -2411,6 +2888,22 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
                 (None, None, true) => None,
                 _ => bail!("Select one of --topic, --session or --all\n{USAGE}"),
             };
+            // R2 with the profile (core M4, review r11): the topic's open
+            // session requests are in the ledger, by id, before it moves.
+            if let (Some(Selector::Topic { chat, thread }), Some(config)) =
+                (&selector, args.options.get("config"))
+            {
+                let config: crate::config::Config =
+                    toml::from_str(&std::fs::read_to_string(config)?)?;
+                if let Some(flag) = config.engine_flag {
+                    let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
+                    let conn = open_read_only(&store)?;
+                    let caller = crate::models::SessionKey::new(*chat, Some(*thread));
+                    for o in crate::store::open_requests_on(&conn, Some(caller))? {
+                        ledger.register_obligation(&o, crate::engine_flag::now())?;
+                    }
+                }
+            }
             let goals = native_goal_reads(&args)?;
             let mut written = Vec::new();
             let (mut with_losses, mut inconclusive) = (0, 0);
@@ -2565,6 +3058,23 @@ pub(crate) fn cli(args: &[String]) -> Result<()> {
             )?;
             print(&report);
             verdict(&report, &args)?;
+        }
+        "import" => {
+            let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;
+            // With --config, the profile's interaction routes and engine flag.
+            let config = args
+                .options
+                .get("config")
+                .map(|p| -> Result<crate::config::Config> {
+                    Ok(toml::from_str(&std::fs::read_to_string(p)?)?)
+                })
+                .transpose()?;
+            let report = import_with(&bundle, &store_path(&args)?, config.as_ref())?;
+            print(&report);
+            ensure!(
+                report["ok"] == json!(true),
+                "Continuity import is not exact"
+            );
         }
         "restore" => {
             let bundle = read_bundle(Path::new(args.positional.first().context(USAGE)?))?;

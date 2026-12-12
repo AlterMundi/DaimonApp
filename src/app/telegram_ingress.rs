@@ -1,5 +1,6 @@
 //! Gateway admission and dispatch for the optional Telegram adapter.
 use super::*;
+use crate::engine_flag::{EntryPoint, IngressKind, Route};
 use crate::{
     commands::default_bot_commands,
     store::TelegramUpdateAdmission,
@@ -249,7 +250,429 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
     Ok(())
 }
 
+/// Takes this engine's journal items (after an aborted handover or a
+/// rollback): Telegram updates run as they would have; items of entry
+/// points that retain them in this engine's store (instructions, returns,
+/// alerts, inputs) are retried from that store, where they now resolve here.
+pub(super) async fn engine_flag_loop(app: App) {
+    loop {
+        tokio::select! {
+            () = app.shared.shutdown.cancelled() => return,
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+        deliver_flag_returns(&app).await;
+        if let Err(error) = app
+            .shared
+            .engine_flag
+            .reconcile_withdrawals(&app.shared.store)
+        {
+            tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
+        }
+        deliver_obligation_events(&app).await;
+        // What this engine reserved and did not confirm (a crash between the
+        // reservation and its effect) is applied first, then new items.
+        let mut taken = app.shared.engine_flag.unapplied().unwrap_or_default();
+        let fresh = match app.shared.engine_flag.claim(50) {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!("Engine flag journal unavailable: {error:#}");
+                continue;
+            }
+        };
+        // Test hook (journeys): die once right after a reservation, before
+        // its effect.
+        if let Some(marker) =
+            std::env::var_os("TELECODEX_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from)
+        {
+            if !fresh.is_empty() && !marker.exists() {
+                let _ = std::fs::write(&marker, b"crashed after claim");
+                std::process::exit(9);
+            }
+        }
+        taken.extend(fresh);
+        // After a failure, the conversation's later items wait for the next
+        // pass: two human decisions are never inverted by a retry.
+        let mut waiting: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for item in taken {
+            if waiting.contains(item.conversation.as_str()) {
+                continue;
+            }
+            let seq = item.seq;
+            // True when the effect is durable here, or the item is refused
+            // for good; a transient failure leaves it reserved and
+            // unconfirmed, applied again on the next pass.
+            let applied = match item.entry {
+                // This engine owns the conversation and took the item: it
+                // runs here (also an original carried back by R3, which the
+                // driver journals under a carry key).
+                EntryPoint::Telegram => match serde_json::from_value::<Update>(item.payload) {
+                    Ok(update) => match app.shared.store.take_journaled_update(&update) {
+                        Ok(true) => {
+                            // Boxed: the dispatch's future is large, and this loop's task
+                            // stack must not hold it inline.
+                            Box::pin(run_update_here(&app, update)).await;
+                            true
+                        }
+                        // Already ran here, or exposed and uncertain after a
+                        // crash: never run again (C4).
+                        Ok(false) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled Telegram update not taken: {error:#}"
+                            );
+                            false
+                        }
+                    },
+                    Err(error) => {
+                        tracing::error!(
+                            seq = item.seq,
+                            "Journaled Telegram update unreadable, refused: {error:#}"
+                        );
+                        true
+                    }
+                },
+                // A web or Gateway client submission journaled during an
+                // aborted handover: submitted again, now accepted here (the
+                // client's id keeps it one original).
+                // A web control taken from the journal (sent to the other
+                // engine's web entry during a handover): applied here as the
+                // human's command in the conversation, once (its update id
+                // comes from the journal item). A control with no equivalent
+                // here is refused for good, and said so.
+                EntryPoint::Web if item.kind == IngressKind::Control => {
+                    Box::pin(engine_flag_web_control(&app, &item)).await
+                }
+                EntryPoint::Web => {
+                    let human = match routing::profile(&app.shared) {
+                        Ok(profile) => profile.human_id,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input has no entry profile: {error:#}"
+                            );
+                            continue; // not confirmed: tried again
+                        }
+                    };
+                    // This engine's own request, or the canonical fields the
+                    // other engine's web entry journaled (text, client id),
+                    // under this entry's current binding.
+                    let raw = match item.payload["submit"].as_str() {
+                        Some(raw) => Some(raw.to_string()),
+                        None => conversation_key(item.conversation.as_str()).and_then(|key| {
+                            let binding = app
+                                .shared
+                                .store
+                                .conversation_request_binding(human, key)
+                                .ok()?["binding"]
+                                .clone();
+                            let id = item.payload["client_id"].as_str()?;
+                            let text = item.payload["text"].as_str()?;
+                            Some(
+                                serde_json::json!({"binding": binding, "id": id, "text": text})
+                                    .to_string(),
+                            )
+                        }),
+                    };
+                    let Some(raw) = raw else {
+                        tracing::error!(
+                            seq = item.seq,
+                            "Journaled web input with no request or text, refused"
+                        );
+                        if let Err(error) = app.shared.engine_flag.ack(seq) {
+                            tracing::warn!(
+                                seq,
+                                "Engine flag journal item not confirmed: {error:#}"
+                            );
+                        }
+                        continue;
+                    };
+                    let verb = if item.payload["private_host_access"].as_bool() == Some(true) {
+                        "submit-human"
+                    } else {
+                        "submit"
+                    };
+                    // Applied as this engine's own reserved item (not admitted
+                    // again), and confirmed only once the input is captured
+                    // here under its id.
+                    let command = format!("{verb} {raw}");
+                    let submit = conversation_inputs::command_input(&app, human, &command);
+                    let submitted = match conversation_key(item.conversation.as_str()) {
+                        Some(key) => Box::pin(crate::engine_flag::applying(key, submit)).await,
+                        None => Box::pin(submit).await,
+                    };
+                    match submitted {
+                        Ok(result) if result["phase"] == "journaled" => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input was journaled again, not captured; kept"
+                            );
+                            false
+                        }
+                        Ok(_) => true,
+                        Err(error) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled web input not accepted yet: {error:#}"
+                            );
+                            false
+                        }
+                    }
+                }
+                // A return from outside this engine (another engine's
+                // session request, or one carried back by R3): it becomes this
+                // engine's own retained return, satisfied once.
+                // An instruction R3 hands back, proven never sent to the other
+                // engine's harness: dispatched here, as this engine's own
+                // reserved item (not admitted again).
+                _ if item.payload.get("carry_instruction").is_some() => {
+                    let carried = item.payload["carry_instruction"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let id = app
+                        .shared
+                        .store
+                        .engine_flag_instruction_id(carried)
+                        .unwrap_or_else(|_| carried.to_string());
+                    match (
+                        app.shared.store.engine_flag_instruction_requeue(&id),
+                        app.shared.store.engine_flag_instruction_human(&id),
+                    ) {
+                        (Ok(true), Ok(Some(human))) => {
+                            let target = conversation_key(item.conversation.as_str());
+                            let dispatch = routing::dispatch(&app, &id, human);
+                            let done = match target {
+                                Some(key) => {
+                                    Box::pin(crate::engine_flag::applying(key, dispatch)).await
+                                }
+                                None => Box::pin(dispatch).await,
+                            };
+                            match done {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    tracing::error!(
+                                        seq = item.seq,
+                                        "Carried instruction not dispatched yet: {error:#}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        // Already past waiting, or unknown: nothing to run.
+                        (Ok(_), Ok(_)) => true,
+                        (Err(error), _) | (_, Err(error)) => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Carried instruction not read yet: {error:#}"
+                            );
+                            false
+                        }
+                    }
+                }
+                // An attention producer's alert, inbox or mailbox item the
+                // other engine's entry received is kept the same way: as
+                // this engine's own retained return, confirmed only once
+                // retained, then handed to a turn once.
+                _ if item.kind == IngressKind::Return
+                    && item.payload.get("instruction").is_none()
+                    && item.payload.get("return").is_none()
+                    && (item.payload["text"].is_string()
+                        || item.payload["attention"]["text"].is_string()) =>
+                {
+                    let key = item
+                        .conversation
+                        .as_str()
+                        .split_once(':')
+                        .and_then(|(c, t)| {
+                            Some(SessionKey {
+                                chat_id: c.parse().ok()?,
+                                thread_id: t.parse().ok()?,
+                            })
+                        });
+                    let human = routing::profile(&app.shared)
+                        .map(|p| p.human_id)
+                        .unwrap_or(0);
+                    match key {
+                        Some(key) => {
+                            let text = item.payload["text"]
+                                .as_str()
+                                .or_else(|| item.payload["attention"]["text"].as_str())
+                                .unwrap_or_default();
+                            match app.shared.store.engine_flag_return_retain(
+                                key,
+                                human,
+                                &item.dedup,
+                                text,
+                            ) {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    tracing::error!(
+                                        seq = item.seq,
+                                        "Journaled return not retained yet: {error:#}"
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                        None => {
+                            tracing::error!(
+                                seq = item.seq,
+                                "Journaled return for an unknown conversation, refused"
+                            );
+                            true
+                        }
+                    }
+                }
+                // Instructions, this engine's own returns and alerts stay
+                // retained in its store, which retries them.
+                _ => true,
+            };
+            if !applied {
+                waiting.insert(item.conversation.as_str().to_string());
+                continue;
+            }
+            if let Err(error) = app.shared.engine_flag.ack(seq) {
+                tracing::warn!(seq, "Engine flag journal item not confirmed: {error:#}");
+            }
+        }
+    }
+}
+
+/// Core M4: the owning engine of the update's conversation, resolved from
+/// the engine flag before anything is accepted (every Telegram update, also
+/// one held for a topic's creation or a rollout window, runs through here).
+/// A human stop goes to the flag first: it aborts a handover that has not
+/// flipped, then belongs to the owner.
+fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
+    let flag = &app.shared.engine_flag;
+    if !flag.enabled() {
+        return Ok(Route::Here(None));
+    }
+    let message = update.message.as_ref().or_else(|| {
+        update
+            .callback_query
+            .as_ref()
+            .and_then(|callback| callback.message.as_ref())
+    });
+    let Some(message) = message else {
+        return Ok(Route::Here(None));
+    };
+    let key = SessionKey {
+        chat_id: message.chat.id,
+        thread_id: message.message_thread_id.unwrap_or(0),
+    };
+    let stop = update
+        .message
+        .as_ref()
+        .and_then(|message| message.text.as_deref())
+        .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+        .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
+        // A typed stop order inside an ordinary message is a stop too.
+        || update
+            .message
+            .as_ref()
+            .and_then(|message| message.text.as_deref())
+            .is_some_and(crate::stop_phrase::is_stop_order);
+    let dedup = format!("tg:{}", update.update_id);
+    let payload = || serde_json::to_value(update).unwrap_or_default();
+    if stop {
+        return flag.stop_first(key, EntryPoint::Telegram, &dedup, payload);
+    }
+    let kind = if rollout_holdable(update) {
+        IngressKind::Human
+    } else {
+        IngressKind::Control
+    };
+    flag.admit(key, EntryPoint::Telegram, kind, &dedup, payload)
+}
+
 async fn run_journaled_update(app: &App, update: Update) {
+    let route = match engine_flag_route(app, &update) {
+        Ok(route @ Route::Here(_)) => route,
+        // In the ingress journal for the owning engine: not accepted here.
+        Ok(Route::Journaled) => {
+            if let Err(error) = app.shared.store.mark_update_journaled(update.update_id) {
+                tracing::error!("Could not record a journaled Telegram update: {error:#}");
+            }
+            return;
+        }
+        Err(error) => {
+            // Nobody can tell the owner: nothing is accepted; the update
+            // stays admitted and undispatched in this engine's journal.
+            tracing::error!("Engine flag unavailable for a Telegram update: {error:#}");
+            return;
+        }
+    };
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    run_update_here(app, update).await;
+}
+
+/// Hands each retained external return of a conversation this engine owns
+/// to a turn of that conversation, once. A return that cannot be handed now
+/// stays retained and is tried again.
+async fn deliver_flag_returns(app: &App) {
+    let due = match app.shared.store.engine_flag_returns_due() {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::warn!("Retained returns unavailable: {error:#}");
+            return;
+        }
+    };
+    for (dedup, key, human, text) in due {
+        if !app.shared.engine_flag.owns(key).unwrap_or(false) {
+            continue;
+        }
+        let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
+            continue;
+        };
+        let Ok(worker) = app.worker_for(key).await else {
+            continue;
+        };
+        // Recorded before it is handed over: a crash after this point leaves
+        // it handed (never twice), as for any input exposed to a turn.
+        if !app
+            .shared
+            .store
+            .engine_flag_return_submitted(&dedup)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let queued = QueuedTurn {
+            request: TurnRequest {
+                session_key: key,
+                from_user_id: human,
+                prompt: format!(
+                    "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+                ),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            },
+            chat_kind: "conversation".into(),
+            update_id: None,
+            conversation_input: None,
+            workflow_return: None,
+            tribu_admission: None,
+            general_tribu: None,
+            general_quota: None,
+            general_goal: None,
+            goal: None,
+            nexus: None,
+            merge: None,
+            stop_resume: None,
+            interaction: None,
+            admission_epoch: epoch,
+        };
+        if worker.sender.send(queued).is_err() {
+            tracing::error!(dedup, "Retained return handed but its worker is gone");
+        }
+    }
+}
+
+/// Runs an update this engine accepted (after its owner was resolved).
+async fn run_update_here(app: &App, update: Update) {
     let id = update.update_id;
     let result = HUMAN_UPDATE_ID
         .scope(id, Box::pin(app.process_update(update)))
@@ -918,5 +1341,192 @@ mod alert_topic_tests {
             alert_document(Some(&other), 100, "Alert"),
             json!({"chat_id":100,"text":"Alert"})
         );
+    }
+}
+
+/// The conversation key of an engine flag conversation (`CHAT:THREAD`).
+fn conversation_key(conversation: &str) -> Option<SessionKey> {
+    let (c, t) = conversation.split_once(':')?;
+    Some(SessionKey {
+        chat_id: c.parse().ok()?,
+        thread_id: t.parse().ok()?,
+    })
+}
+
+/// A web control the other engine's web entry journaled, applied here as
+/// the human's own command in the conversation. True when settled (done,
+/// already done, or refused for good).
+async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEntry) -> bool {
+    let op = item.payload["op"].as_str().unwrap_or_default();
+    let objective = item.payload["objective"].as_str().unwrap_or_default();
+    let command = match op {
+        "stop" => "/stop".to_string(),
+        "set_goal" | "goal" if !objective.trim().is_empty() => format!("/goal {objective}"),
+        "pause_goal" | "pause" => "/goal pause".to_string(),
+        "resume_goal" => "/goal resume".to_string(),
+        other => {
+            tracing::error!(
+                seq = item.seq,
+                op = other,
+                "Journaled web control has no equivalent in this engine; refused (the human is told by the client's error)"
+            );
+            return true;
+        }
+    };
+    // The topic's human: the person whose command this is.
+    let Some((key, human)) = conversation_key(item.conversation.as_str())
+        .and_then(|key| Some((key, app.shared.store.session_creator(key).ok()?)))
+    else {
+        tracing::error!(
+            seq = item.seq,
+            "Journaled web control for an unknown conversation; refused"
+        );
+        return true;
+    };
+    // One update per journal item: taken once, so applied once.
+    let update_id = -1_000_000_000_i64 - i64::try_from(item.seq).unwrap_or(i64::MAX / 2);
+    // The topic's chat and sender as Telegram last gave them (its chat
+    // type included), with the command as the message text.
+    let latest: serde_json::Value = app
+        .shared
+        .store
+        .latest_topic_update(key)
+        .ok()
+        .flatten()
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default();
+    let chat = if latest["message"]["chat"].is_object() {
+        latest["message"]["chat"].clone()
+    } else {
+        serde_json::json!({"id": key.chat_id, "type": "supergroup"})
+    };
+    let from = if latest["message"]["from"]["id"] == serde_json::json!(human) {
+        latest["message"]["from"].clone()
+    } else {
+        serde_json::json!({"id": human, "is_bot": false, "first_name": "Human"})
+    };
+    let update: Update = match serde_json::from_value(serde_json::json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 0, "message_thread_id": key.thread_id,
+            "from": from,
+            "chat": chat,
+            "text": command,
+        },
+    })) {
+        Ok(update) => update,
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Journaled web control could not be read: {error:#}"
+            );
+            return true;
+        }
+    };
+    match app.shared.store.take_journaled_update(&update) {
+        Ok(true) => {
+            Box::pin(run_update_here(app, update)).await;
+            true
+        }
+        Ok(false) => true,
+        Err(error) => {
+            tracing::error!(
+                seq = item.seq,
+                "Journaled web control not taken yet: {error:#}"
+            );
+            false
+        }
+    }
+}
+
+/// Core M4 (review r8): the events of cross-session obligations whose
+/// requesting session this engine owns, applied once each: the return is
+/// admitted under the event's id, dispatched to the requester, and its
+/// instruction is the receipt recorded in the ledger. Each runs under a
+/// direct admission of the requester, so a handover waits for it.
+async fn deliver_obligation_events(app: &App) {
+    use crate::store::CrossReturn;
+    use daimon_engine_flag::EventKind;
+    let Ok(events) = app.shared.engine_flag.pending_events() else {
+        return;
+    };
+    let Some(config) = app
+        .shared
+        .config
+        .interaction
+        .as_ref()
+        .and_then(|c| app.shared.store.interaction_profile(c).ok())
+    else {
+        return;
+    };
+    for e in events {
+        let Some(requester) = conversation_key(e.obligation.requester.as_str()) else {
+            continue;
+        };
+        let route = match app.shared.engine_flag.try_direct(requester) {
+            Ok(route @ Route::Here(_)) => route,
+            _ => continue,
+        };
+        let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+        let executor = conversation_key(e.obligation.executor.as_str()).unwrap_or(requester);
+        let status = match e.kind {
+            EventKind::Completed => "Worker-declared current completed coverage.",
+            EventKind::Progress => "Worker reported progress and left this dependency open.",
+            EventKind::FinalUnconfirmed => {
+                "Native final answer retained. Task completion was not declared and the dependency stays open."
+            }
+        };
+        let text = e.body["text"].as_str().unwrap_or_default();
+        let applied = app.shared.store.engine_flag_cross_return(
+            &e.obligation.id,
+            &e.event_id,
+            e.kind == EventKind::Completed,
+            status,
+            text,
+            executor,
+            &config,
+            e.obligation.state == "withdrawn",
+        );
+        match applied {
+            Ok(CrossReturn::Suppressed(reason)) => {
+                // The native checks refused the return (a withdrawn or no
+                // longer current request): recorded as suppressed; the
+                // executor's result stays in the ledger as its evidence.
+                tracing::info!(event = %e.event_id, %reason, "Cross-engine return suppressed");
+                if let Err(error) = app
+                    .shared
+                    .engine_flag
+                    .deliver(&e.event_id, &format!("suppressed:{reason}"))
+                {
+                    tracing::warn!(event = %e.event_id, "Cross-engine receipt not recorded yet: {error:#}");
+                }
+            }
+            Ok(CrossReturn::Applied(instruction, human)) => {
+                // The return is durable here; a failed dispatch is retried by
+                // queue recovery, so the receipt stands.
+                let dispatch = routing::dispatch(app, &instruction.id, human);
+                if let Err(error) =
+                    Box::pin(crate::engine_flag::applying(requester, dispatch)).await
+                {
+                    tracing::warn!(event = %e.event_id, "Cross-engine return not dispatched yet: {error:#}");
+                }
+                // Test hook (journeys, review r9): the receipt write fails
+                // after the effect while the marker exists.
+                if std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
+                    .is_some_and(|m| std::path::Path::new(&m).exists())
+                {
+                    continue;
+                }
+                if let Err(error) = app.shared.engine_flag.deliver(&e.event_id, &instruction.id) {
+                    tracing::warn!(event = %e.event_id, "Cross-engine receipt not recorded yet: {error:#}");
+                }
+            }
+            Ok(CrossReturn::Unknown) => {
+                tracing::error!(event = %e.event_id, "Cross-engine result for a request this store does not have")
+            }
+            Err(error) => {
+                tracing::error!(event = %e.event_id, "Cross-engine result not applied yet: {error:#}")
+            }
+        }
     }
 }

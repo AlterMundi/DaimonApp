@@ -23,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 mod attention;
+mod flag;
 mod http;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +34,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use daimon_core::CoreError;
 use daimon_core::budget::{Permit, SurfaceBudget, WriteKind};
 use daimon_core::contract::ControllerOp;
 use daimon_core::engine::{Incoming, NewConversation};
@@ -83,6 +85,22 @@ struct Config {
     core: CoreTunables,
     /// Where to write readiness.
     ready_file: PathBuf,
+    /// The engine flag (M4): which engine this entry runs as and the shared
+    /// flag store. Without it every conversation is this core's.
+    #[serde(default)]
+    flag: Option<flag::FlagConfig>,
+    /// The adapters' state directory, shared by two entries that hand
+    /// conversations to each other (the native store is the body's).
+    #[serde(default)]
+    adapter_state: Option<PathBuf>,
+    /// Poll the Bot API for updates (one poller per bot); when false the
+    /// entry only publishes to it.
+    #[serde(default = "default_true")]
+    telegram_poll: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +131,7 @@ struct CoreTunables {
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
+    id_space: Option<String>,
 }
 
 struct EntryLauncher {
@@ -194,6 +213,7 @@ fn run(config: &Config) -> Result<(), String> {
             .consultation_deadline_ms
             .unwrap_or(defaults.consultation_deadline_ms),
         require_binding: config.matrix.is_some(),
+        id_space: config.core.id_space.clone().unwrap_or_default(),
         adapter: daimon_core::contract::AdapterConfig {
             routes: Vec::new(),
             placeholders: config.placeholders.clone(),
@@ -211,7 +231,7 @@ fn run(config: &Config) -> Result<(), String> {
             now,
             NewConversation {
                 id: id.clone(),
-                owner: "test-entry".into(),
+                owner: flag::LOCAL.into(),
                 participants: vec![HumanId::new(HUMAN)],
                 workspace: config
                     .dir
@@ -246,10 +266,25 @@ fn run(config: &Config) -> Result<(), String> {
     let launcher = EntryLauncher {
         default: config.adapter.clone(),
         adapters: config.adapters.clone(),
-        state_dir: config.dir.join("adapter"),
+        state_dir: config
+            .adapter_state
+            .clone()
+            .unwrap_or_else(|| config.dir.join("adapter")),
     };
+    let flag = match &config.flag {
+        Some(f) => Some(Arc::new(flag::Flag::open(f, config)?)),
+        None => None,
+    };
+    if let Some(f) = &flag {
+        flag::install(f.clone());
+    }
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
+    if let Some(f) = flag.clone() {
+        let handle = handle.clone();
+        let cfg = config.clone();
+        std::thread::spawn(move || flag::run(&handle, &cfg, &f));
+    }
     let listener = TcpListener::bind(&config.web).map_err(|e| e.to_string())?;
     let web_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let history = Arc::new(Mutex::new(load_history(&config.dir)));
@@ -257,8 +292,11 @@ fn run(config: &Config) -> Result<(), String> {
         let handle = handle.clone();
         let history = history.clone();
         let cfg = config.clone();
+        let flag = flag.clone();
         std::thread::spawn(move || {
-            http::serve(&listener, move |req| web(&handle, &cfg, &history, req));
+            http::serve(&listener, move |req| {
+                web(&handle, &cfg, flag.as_deref(), &history, req)
+            });
         });
     }
     {
@@ -271,18 +309,24 @@ fn run(config: &Config) -> Result<(), String> {
         let (h1, h2) = (handle.clone(), handle.clone());
         let cfg = config.clone();
         let api2 = api.clone();
-        std::thread::spawn(move || telegram_poll(&h1, &cfg, &api));
+        let flag = flag.clone();
         let homes: BTreeMap<String, (i64, i64)> = config
             .conversations
             .iter()
             .filter_map(|c| Some((c.id.clone(), c.telegram?)))
             .collect();
         let pacing = config.telegram_pacing_ms;
+        if config.telegram_poll {
+            std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
+        }
         std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing));
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
-        std::thread::spawn(move || attention::run(&handle, &att));
+        let flag = flag.clone();
+        let conversations: Vec<String> =
+            config.conversations.iter().map(|c| c.id.clone()).collect();
+        std::thread::spawn(move || attention::run(&handle, &att, flag.as_deref(), &conversations));
     }
     if let Some(matrix) = config.matrix.clone() {
         let handle = handle.clone();
@@ -329,10 +373,90 @@ fn call<R: Send + 'static>(
 }
 
 fn receive(handle: &HostHandle, incoming: Incoming) -> Result<OriginalId, String> {
+    receive_core(handle, incoming).map_err(|e| e.to_string())
+}
+
+/// As [`receive`], keeping the core's error (transient or refused).
+pub(crate) fn receive_core(
+    handle: &HostHandle,
+    incoming: Incoming,
+) -> Result<OriginalId, CoreError> {
     call(handle, move |core, now| core.receive(now, incoming))
-        .ok_or("host gone")?
+        .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.original)
-        .map_err(|e| e.to_string())
+}
+
+/// Runs one write of the conversation under the engine flag: directly
+/// (then the admission is released), journaled for the owner with
+/// `journal`, or refused with 503 when the flag cannot record anything.
+fn admitted(
+    flag: Option<&flag::Flag>,
+    conv: &str,
+    entry: flag::EntryPoint,
+    kind: flag::IngressKind,
+    dedup: &str,
+    payload: &Value,
+    here: impl FnOnce() -> (u16, String),
+) -> (u16, String) {
+    let Some(f) = flag else {
+        return here();
+    };
+    let a = f.try_admit(conv, entry, kind, dedup, payload);
+    match &a {
+        flag::Admit::Here(_) => {
+            let r = here();
+            f.confirm(&a);
+            r
+        }
+        flag::Admit::Journaled => ok(&json!({ "ok": true, "journaled": true })),
+        flag::Admit::Failed(e) => (503, json!({ "error": e }).to_string()),
+    }
+}
+
+/// A client id for a web message sent without one: unique in this entry.
+fn generated_client_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("entry-{}-{}-{n}", std::process::id(), Timestamp::now().0)
+}
+
+/// Releases a direct admission when dropped (every path out of a route).
+struct Release<'a>(Option<&'a flag::Flag>, Option<flag::Admit>);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        if let (Some(f), Some(a)) = (self.0, &self.1) {
+            f.confirm(a);
+        }
+    }
+}
+
+/// The conversation an original or a delivery belongs to.
+fn conversation_of(
+    handle: &HostHandle,
+    original: Option<&OriginalId>,
+    delivery: Option<&DeliveryId>,
+) -> Option<String> {
+    let (original, delivery) = (original.cloned(), delivery.cloned());
+    call(handle, move |core, _| {
+        let view = core.observe();
+        let of_original = |id: &OriginalId| {
+            view.originals
+                .iter()
+                .find(|o| &o.id == id)
+                .map(|o| o.conversation.as_str().to_string())
+        };
+        match (&original, &delivery) {
+            (Some(o), _) => of_original(o),
+            (None, Some(d)) => view
+                .deliveries
+                .iter()
+                .find(|x| &x.id == d)
+                .and_then(|x| x.covers.first().and_then(of_original)),
+            _ => None,
+        }
+    })
+    .flatten()
 }
 
 fn ok(v: &Value) -> (u16, String) {
@@ -346,6 +470,7 @@ fn bad(e: impl std::fmt::Display) -> (u16, String) {
 fn web(
     handle: &HostHandle,
     config: &Config,
+    flag: Option<&flag::Flag>,
     history: &Mutex<Vec<WebMessage>>,
     req: &http::Request,
 ) -> (u16, String) {
@@ -363,41 +488,76 @@ fn web(
             if !config.conversations.iter().any(|c| c.id == *id) {
                 return bad("unknown conversation");
             }
-            let text = body["text"].as_str().unwrap_or_default().to_string();
-            let client = body["client_id"].as_str().map(str::to_string);
-            let kind = match body["kind"].as_str() {
-                Some("voice") => InputKind::VoiceTranscript,
-                Some("file") => InputKind::File,
-                Some("quoted") => InputKind::QuotedReply {
-                    quoted: body["quoted"].as_str().unwrap_or_default().to_string(),
-                },
-                _ => InputKind::Text,
-            };
-            let audience =
-                body["audience"]
-                    .as_str()
-                    .map_or(Audience::Everyone, |h| Audience::Human {
-                        id: HumanId::new(h),
-                    });
-            let incoming = Incoming {
-                conversation: ConversationId::new(*id),
-                author: human(),
-                surface: Surface::Web,
-                kind,
-                text,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Web,
-                    conversation: (*id).to_string(),
-                    message: client.clone(),
-                },
-                audience,
-                dedup: client.map(|c| format!("web:{c}")),
-            };
-            match receive(handle, incoming) {
+            // Every web original has a stable identity from its admission:
+            // the client's id, or one given here and kept in the body, so
+            // the journal and the original carry the same key (R3 finds it).
+            let mut body = body;
+            if body["client_id"].as_str().is_none_or(str::is_empty) {
+                body["client_id"] = json!(generated_client_id());
+            }
+            let incoming = web_incoming(id, &body);
+            let mut admitted = flag::Admit::Here(None);
+            if let Some(f) = flag {
+                let dedup = incoming.dedup.clone().unwrap_or_else(|| f.unique("web"));
+                admitted = f.try_admit(
+                    id,
+                    flag::EntryPoint::Web,
+                    flag::IngressKind::Human,
+                    &dedup,
+                    &body,
+                );
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => {
+                        return ok(&json!({ "original": null, "journaled": true }));
+                    }
+                    // Nothing was recorded: the client must send it again.
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
+                }
+            }
+            let received = receive(handle, incoming);
+            if let Some(f) = flag {
+                f.confirm(&admitted);
+            }
+            match received {
                 Ok(original) => ok(&json!({ "original": original })),
                 Err(e) => bad(e),
             }
+        }
+        ("POST", ["v1", "conversations", id, "returns"]) => {
+            // A return owed to the conversation from outside this core (a
+            // session request's result, a consultation answered on the
+            // other engine): the session-request entry point.
+            let dedup = body["dedup"].as_str().unwrap_or_default().to_string();
+            let mut admitted = flag::Admit::Here(None);
+            if let Some(f) = flag {
+                admitted = f.try_admit(
+                    id,
+                    flag::EntryPoint::SessionRequest,
+                    flag::IngressKind::Return,
+                    &dedup,
+                    &body,
+                );
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => {
+                        return ok(&json!({ "original": null, "journaled": true }));
+                    }
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
+                }
+            }
+            let applied = flag::apply_return(handle, id, &body);
+            if let Some(f) = flag {
+                f.confirm(&admitted);
+            }
+            match applied {
+                Ok(original) => ok(&json!({ "original": original })),
+                Err(e) => bad(e),
+            }
+        }
+        ("POST", ["v1", "handover", op]) => flag::handover(handle, op, &body),
+        ("GET", ["v1", "handover", op, conv]) => {
+            flag::handover(handle, op, &json!({ "conversation": conv }))
         }
         ("GET", ["v1", "conversations", id, "messages"]) => {
             let list: Vec<WebMessage> = history
@@ -412,23 +572,36 @@ fn web(
             ok(&json!({ "messages": list }))
         }
         ("POST", ["v1", "conversations", id, "control"]) => {
-            let id = ConversationId::new(*id);
-            let op = body["op"].as_str().unwrap_or_default().to_string();
-            let arg = ["objective", "workspace", "harness"]
-                .iter()
-                .find_map(|k| body[*k].as_str())
-                .unwrap_or_default()
-                .to_string();
-            let seed = body["seed"].as_str().map(str::to_string);
-            let r = call(handle, move |core, now| {
-                if op == "select_harness" {
-                    return core
-                        .select_harness(now, &id, HarnessName::new(&arg), human(), seed)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
+            let (op, arg, seed) = control_request(&body);
+            let stop = op == "stop";
+            let mut admitted = flag::Admit::Here(None);
+            if let Some(f) = flag {
+                let dedup = f.unique("control");
+                admitted = if stop {
+                    f.stop_first(id, flag::EntryPoint::Web, &dedup, &body)
+                } else {
+                    f.try_admit(
+                        id,
+                        flag::EntryPoint::Web,
+                        flag::IngressKind::Control,
+                        &dedup,
+                        &body,
+                    )
+                };
+                match &admitted {
+                    flag::Admit::Here(_) => {}
+                    flag::Admit::Journaled => return ok(&json!({ "ok": true, "journaled": true })),
+                    // Nothing was recorded: not received, the client sends it again.
+                    flag::Admit::Failed(e) => return (503, json!({ "error": e }).to_string()),
                 }
-                control(core, now, &id, &op, arg)
+            }
+            let id = ConversationId::new(*id);
+            let r = call(handle, move |core, now| {
+                control_core(core, now, &id, &op, arg, seed).map_err(|e| e.to_string())
             });
+            if let Some(f) = flag {
+                f.confirm(&admitted);
+            }
             match r {
                 Some(Ok(())) => ok(&json!({ "ok": true })),
                 Some(Err(e)) => bad(e),
@@ -436,37 +609,84 @@ fn web(
             }
         }
         ("POST", ["v1", "resolve"]) => {
-            let action = match body["action"].as_str() {
-                Some("send_again" | "again") => ResolveAction::SendAgain,
-                Some("dismissed" | "dismiss") => ResolveAction::Dismissed,
-                _ => ResolveAction::Settled,
-            };
             let original = body["original"].as_str().map(OriginalId::new);
             let delivery = body["delivery"].as_str().map(DeliveryId::new);
-            let r = call(handle, move |core, now| match (original, delivery) {
-                (Some(o), _) => core.resolve(now, &o, action).map_err(|e| e.to_string()),
-                (None, Some(d)) => core
-                    .resolve_delivery(now, &d, action)
-                    .map_err(|e| e.to_string()),
-                _ => Err("original or delivery required".into()),
-            });
-            match r {
-                Some(Ok(())) => ok(&json!({ "ok": true })),
-                Some(Err(e)) => bad(e),
-                None => bad("host gone"),
-            }
+            let target = original
+                .as_ref()
+                .map(|o| o.0.clone())
+                .or_else(|| delivery.as_ref().map(|d| d.0.clone()));
+            let Some(target) = target else {
+                return bad("original or delivery required");
+            };
+            let Some(conv) = conversation_of(handle, original.as_ref(), delivery.as_ref()) else {
+                return bad("unknown original or delivery");
+            };
+            let action = body["action"].as_str().unwrap_or("settled").to_string();
+            // A resolve is a control of its conversation: the same
+            // implementation directly and from the journal.
+            let control = json!({ "op": "resolve", "target": target, "action": action });
+            let dedup = flag.map(|f| f.unique("resolve")).unwrap_or_default();
+            admitted(
+                flag,
+                &conv,
+                flag::EntryPoint::Web,
+                flag::IngressKind::Control,
+                &dedup,
+                &control,
+                || {
+                    let id = ConversationId::new(&conv);
+                    let (op, arg, seed) = control_request(&control);
+                    match call(handle, move |core, now| {
+                        control_core(core, now, &id, &op, arg, seed)
+                    }) {
+                        Some(Ok(())) => ok(&json!({ "ok": true })),
+                        Some(Err(e)) => bad(e),
+                        None => bad("host gone"),
+                    }
+                },
+            )
         }
         ("POST", ["v1", "attention"]) => {
-            let Ok(o) = serde_json::from_value::<daimon_attention::Offer>(body) else {
+            let Ok(o) = serde_json::from_value::<daimon_attention::Offer>(body.clone()) else {
                 return bad("bad offer");
             };
-            match attention::offer(handle, o) {
-                Ok(id) => ok(&json!({ "original": id })),
-                Err(e) => bad(e),
-            }
+            // An attention producer's return goes through the engine flag
+            // like any return: journaled for the owner during a handover.
+            let conv = o.conversation.clone();
+            // The module's own identity of the item: kind and producer key
+            // (an alert and a mailbox item may share a producer key).
+            let dedup = format!("attention:{}:{}", o.kind.name(), o.key);
+            let payload = json!({ "attention": body });
+            admitted(
+                flag,
+                &conv,
+                flag::EntryPoint::Alert,
+                flag::IngressKind::Return,
+                &dedup,
+                &payload,
+                || match attention::offer(handle, o) {
+                    Ok(id) => ok(&json!({ "original": id })),
+                    Err(e) => bad(e),
+                },
+            )
         }
         ("POST", ["v1", "controller"]) => {
             let conv = ConversationId::new(body["conversation"].as_str().unwrap_or_default());
+            // A controller call is answered now and cannot wait in the
+            // journal: it runs only under a direct admission (this engine
+            // owns the conversation, no handover is in progress).
+            let admission = flag.map(|f| f.try_direct(conv.as_str()));
+            match &admission {
+                None | Some(flag::Admit::Here(_)) => {}
+                Some(flag::Admit::Journaled) => {
+                    return (
+                        409,
+                        json!({ "error": "the conversation is owned by the other engine or moving" }).to_string(),
+                    );
+                }
+                Some(flag::Admit::Failed(e)) => return (503, json!({ "error": e }).to_string()),
+            }
+            let _release = Release(flag, admission.clone());
             let op: Result<ControllerOp, _> = serde_json::from_value(body["op"].clone());
             let Ok(op) = op else { return bad("bad op") };
             let r = call(handle, move |core, now| {
@@ -485,23 +705,96 @@ fn web(
     }
 }
 
-fn control(
+/// The original a web client's message makes.
+fn web_incoming(id: &str, body: &Value) -> Incoming {
+    // The old engine journals its request under "submit" with the canonical
+    // fields beside it; either form gives the same original.
+    let submit: Value = body["submit"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let body = if body["text"].is_null() && !submit.is_null() {
+        &json!({ "text": submit["text"], "client_id": body["client_id"].as_str().or(submit["id"].as_str()), "audience": body["audience"] })
+    } else {
+        body
+    };
+    let text = body["text"].as_str().unwrap_or_default().to_string();
+    let client = body["client_id"].as_str().map(str::to_string);
+    let kind = match body["kind"].as_str() {
+        Some("voice") => InputKind::VoiceTranscript,
+        Some("file") => InputKind::File,
+        Some("quoted") => InputKind::QuotedReply {
+            quoted: body["quoted"].as_str().unwrap_or_default().to_string(),
+        },
+        _ => InputKind::Text,
+    };
+    let audience = body["audience"]
+        .as_str()
+        .map_or(Audience::Everyone, |h| Audience::Human {
+            id: HumanId::new(h),
+        });
+    Incoming {
+        conversation: ConversationId::new(id),
+        author: human(),
+        surface: Surface::Web,
+        kind,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Web,
+            conversation: id.to_string(),
+            message: client.clone(),
+        },
+        audience,
+        dedup: client.map(|c| format!("web:{c}")),
+    }
+}
+
+/// One implementation of a conversation control, for a request accepted
+/// directly and for one taken from the ingress journal.
+pub(crate) fn control_core(
     core: &mut Core,
     now: Timestamp,
     id: &ConversationId,
     op: &str,
-    objective: String,
-) -> Result<(), String> {
+    arg: String,
+    seed: Option<String>,
+) -> Result<(), CoreError> {
     match op {
-        "stop" => core.stop(now, id, &human()),
+        // The withdrawal of its requests is durable first (review r11).
+        "stop" => crate::flag::withdraw_requested_by(id.as_str())
+            .map_err(CoreError::Rejected)
+            .and_then(|()| core.stop(now, id, &human())),
         "resume" => core.resume(now, id),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),
-        "set_goal" | "goal" => core.set_goal(now, id, objective, human()).map(|_| ()),
-        "relocate" => core.relocate(now, id, objective),
-        other => return Err(format!("unknown op {other}")),
+        "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
+        "relocate" => core.relocate(now, id, arg),
+        "select_harness" => core
+            .select_harness(now, id, HarnessName::new(&arg), human(), seed)
+            .map(|_| ()),
+        "resolve" => telegram_command_core(core, now, id, &format!("resolve {arg}")),
+        other => Err(CoreError::Rejected(format!("unknown op {other}"))),
     }
-    .map_err(|e| e.to_string())
+}
+
+/// A web control request's operation, argument and seed.
+pub(crate) fn control_request(body: &Value) -> (String, String, Option<String>) {
+    let op = body["op"].as_str().unwrap_or_default().to_string();
+    if op == "resolve" {
+        let arg = format!(
+            "{} {}",
+            body["target"].as_str().unwrap_or_default(),
+            body["action"].as_str().unwrap_or("settled")
+        );
+        return (op, arg, None);
+    }
+    let arg = ["objective", "workspace", "harness"]
+        .iter()
+        .find_map(|k| body[*k].as_str())
+        .unwrap_or_default()
+        .to_string();
+    (op, arg, body["seed"].as_str().map(str::to_string))
 }
 
 fn web_delivery_loop(handle: &HostHandle, history: &Mutex<Vec<WebMessage>>, dir: &std::path::Path) {
@@ -566,7 +859,68 @@ fn telegram_conversation(config: &Config, chat: i64, thread: i64) -> Option<Stri
         .map(|c| c.id.clone())
 }
 
-fn telegram_poll(handle: &HostHandle, config: &Config, api: &str) {
+/// One Telegram update as the entry understands it.
+pub(crate) enum TelegramItem {
+    /// A slash command for the conversation.
+    Command(String),
+    /// An original.
+    Original(Box<Incoming>),
+}
+
+/// Parses one Bot API update into its conversation and item.
+pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, TelegramItem)> {
+    let update_id = u["update_id"].as_i64().unwrap_or(0);
+    let m = &u["message"];
+    let chat = m["chat"]["id"].as_i64().unwrap_or(0);
+    let thread = m["message_thread_id"].as_i64().unwrap_or(0);
+    let conv = telegram_conversation(config, chat, thread)?;
+    let text = m["text"]
+        .as_str()
+        .or_else(|| m["caption"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(command) = text.strip_prefix('/') {
+        return Some((conv, TelegramItem::Command(command.to_string())));
+    }
+    let (kind, text) = if let Some(voice) = m.get("voice").filter(|v| !v.is_null()) {
+        // The fake Bot API carries the fixture transcript of the clip
+        // (the ASR of the journeys is out of scope of the core).
+        (
+            InputKind::VoiceTranscript,
+            voice["transcript"].as_str().unwrap_or_default().to_string(),
+        )
+    } else if m.get("document").is_some_and(|d| !d.is_null()) {
+        (InputKind::File, text)
+    } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
+        (
+            InputKind::QuotedReply {
+                quoted: quoted.to_string(),
+            },
+            text,
+        )
+    } else {
+        (InputKind::Text, text)
+    };
+    let incoming = Incoming {
+        conversation: ConversationId::new(&conv),
+        author: human(),
+        surface: Surface::Telegram,
+        kind,
+        text,
+        attachments: Vec::new(),
+        return_address: ReturnAddress {
+            surface: Surface::Telegram,
+            conversation: format!("{chat}:{thread}"),
+            message: m["message_id"].as_i64().map(|i| i.to_string()),
+        },
+        audience: Audience::Everyone,
+        dedup: Some(format!("tg:{update_id}")),
+    };
+    Some((conv, TelegramItem::Original(Box::new(incoming))))
+}
+
+/// Gives a Telegram item to this core.
+fn telegram_poll(handle: &HostHandle, config: &Config, flag: Option<&flag::Flag>, api: &str) {
     let mut offset = 0i64;
     loop {
         let body = json!({ "offset": offset, "timeout": 1 }).to_string();
@@ -582,67 +936,75 @@ fn telegram_poll(handle: &HostHandle, config: &Config, api: &str) {
         };
         for u in updates {
             let update_id = u["update_id"].as_i64().unwrap_or(0);
-            offset = offset.max(update_id + 1);
-            let m = &u["message"];
-            let chat = m["chat"]["id"].as_i64().unwrap_or(0);
-            let thread = m["message_thread_id"].as_i64().unwrap_or(0);
-            let Some(conv) = telegram_conversation(config, chat, thread) else {
+            let Some((conv, item)) = telegram_item(config, u) else {
+                offset = offset.max(update_id + 1);
                 continue;
             };
-            let text = m["text"]
-                .as_str()
-                .or_else(|| m["caption"].as_str())
-                .unwrap_or_default()
-                .to_string();
-            if let Some(command) = text.strip_prefix('/') {
-                telegram_command(handle, &conv, command);
-                continue;
-            }
-            let (kind, text) = if let Some(voice) = m.get("voice").filter(|v| !v.is_null()) {
-                // The fake Bot API carries the fixture transcript of the clip
-                // (the ASR of the journeys is out of scope of the core).
-                (
-                    InputKind::VoiceTranscript,
-                    voice["transcript"].as_str().unwrap_or_default().to_string(),
-                )
-            } else if m.get("document").is_some_and(|d| !d.is_null()) {
-                (InputKind::File, text)
-            } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
-                (
-                    InputKind::QuotedReply {
-                        quoted: quoted.to_string(),
+            // Every entry point resolves the owner from the engine flag.
+            let admitted = match (&item, flag) {
+                (_, None) => flag::Admit::Here(None),
+                (TelegramItem::Command(c), Some(f)) if c.split(' ').next() == Some("stop") => f
+                    .stop_first(
+                        &conv,
+                        flag::EntryPoint::Telegram,
+                        &format!("tg:{update_id}"),
+                        u,
+                    ),
+                (item, Some(f)) => f.try_admit(
+                    &conv,
+                    flag::EntryPoint::Telegram,
+                    if matches!(item, TelegramItem::Command(_)) {
+                        flag::IngressKind::Control
+                    } else {
+                        flag::IngressKind::Human
                     },
-                    text,
-                )
-            } else {
-                (InputKind::Text, text)
+                    &format!("tg:{update_id}"),
+                    u,
+                ),
             };
-            let incoming = Incoming {
-                conversation: ConversationId::new(&conv),
-                author: human(),
-                surface: Surface::Telegram,
-                kind,
-                text,
-                attachments: Vec::new(),
-                return_address: ReturnAddress {
-                    surface: Surface::Telegram,
-                    conversation: format!("{chat}:{thread}"),
-                    message: m["message_id"].as_i64().map(|i| i.to_string()),
-                },
-                audience: Audience::Everyone,
-                dedup: Some(format!("tg:{update_id}")),
-            };
-            let _ = receive(handle, incoming);
+            match &admitted {
+                flag::Admit::Here(_) => {
+                    let applied =
+                        telegram_item_applied(handle, &conv, item, format!("tg:{update_id}"));
+                    if let Some(f) = flag {
+                        f.confirm(&admitted);
+                    }
+                    match applied {
+                        Ok(()) => {}
+                        // Not durable here: the offset stays before this
+                        // update, and Telegram delivers it again.
+                        Err(e) if transient(&e) => {
+                            eprintln!("telegram: update {update_id} not applied yet: {e}");
+                            std::thread::sleep(Duration::from_millis(200));
+                            break;
+                        }
+                        Err(e) => eprintln!("telegram: update {update_id} refused: {e}"),
+                    }
+                }
+                flag::Admit::Journaled => {}
+                // Not kept anywhere: the offset stays before this update, so
+                // Telegram delivers it again (and the ones after it).
+                flag::Admit::Failed(e) => {
+                    eprintln!("engine flag: Telegram update {update_id} not admitted: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                    break;
+                }
+            }
+            offset = offset.max(update_id + 1);
         }
     }
 }
 
-fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
-    let id = ConversationId::new(conv);
+/// A Telegram command, as one core operation.
+pub(crate) fn telegram_command_core(
+    core: &mut Core,
+    now: Timestamp,
+    id: &ConversationId,
+    command: &str,
+) -> Result<(), CoreError> {
     let (name, arg) = command.split_once(' ').unwrap_or((command, ""));
-    let name = name.to_string();
     let arg = arg.trim().to_string();
-    let _ = call(handle, move |core, now| match name.as_str() {
+    match name {
         "resolve" => {
             let (target, action) = arg.split_once(' ').unwrap_or((arg.as_str(), "settled"));
             let action = match action {
@@ -652,14 +1014,49 @@ fn telegram_command(handle: &HostHandle, conv: &str, command: &str) {
             };
             if target.starts_with("d-") {
                 core.resolve_delivery(now, &DeliveryId::new(target), action)
-                    .map_err(|e| e.to_string())
             } else {
                 core.resolve(now, &OriginalId::new(target), action)
-                    .map_err(|e| e.to_string())
             }
         }
-        other => control(core, now, &id, other, arg),
-    });
+        other => control_core(core, now, id, other, arg, None),
+    }
+}
+
+/// A store that could not write now: the item is kept and tried again.
+pub(crate) fn transient(e: &CoreError) -> bool {
+    matches!(e, CoreError::Store(_) | CoreError::Io(_))
+}
+
+/// Applies one Telegram item in one core operation: an original under its
+/// update's dedup key, a command with its effect recorded under `key`
+/// (applied once, also when delivered again after a crash).
+pub(crate) fn telegram_item_applied(
+    handle: &HostHandle,
+    conv: &str,
+    item: TelegramItem,
+    key: String,
+) -> Result<(), CoreError> {
+    let id = ConversationId::new(conv);
+    // Test hook (journeys): each update's first application fails, as a
+    // store write would, after its admission.
+    let fail = std::env::var_os("DAIMON_TEST_FAIL_FIRST_TELEGRAM")
+        .map(|d| std::path::PathBuf::from(d).join(key.replace(':', "_")))
+        .filter(|m| !m.exists());
+    call(handle, move |core, now| {
+        if let Some(marker) = fail {
+            let _ = std::fs::write(marker, b"failed once");
+            core.inject_commit_failures(1);
+        }
+        match item {
+            TelegramItem::Command(command) => core
+                .apply_once(now, &key, |core, now| {
+                    telegram_command_core(core, now, &id, &command)
+                })
+                .map(|_| ()),
+            TelegramItem::Original(incoming) => core.receive(now, *incoming).map(|_| ()),
+        }
+    })
+    .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
 }
 
 fn telegram_send(

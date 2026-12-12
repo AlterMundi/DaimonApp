@@ -1,0 +1,25 @@
+[package]
+name = "daimon-continuity-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Translates one conversation between the old engine's continuity bundle (M1) and the new core's conversation bundle, both directions (core-spec M4, R2/R3)"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-continuity-bridge"
+path = "src/main.rs"
+
+[dependencies]
+daimon-core = { path = "../daimon-core" }
+serde = "1.0.228"
+serde_json = "1.0.145"
+thiserror = "2.0.18"
+# The M1 bundle's digests (sha256) and compression (gzip). Both already in
+# the lock file through the old engine. MIT OR Apache-2.0.
+sha2 = "0.10.9"
+flate2 = "1.1.9"

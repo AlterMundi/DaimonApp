@@ -442,7 +442,7 @@ jobs:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35 # the M4 steps build the new crates and run the real old-engine flips
     env:
       # Journeys run up to four Gateways at once on a four-CPU runner. Every
       # bounded boundary wait of tests/questions_io.py scales by this factor;
@@ -521,6 +521,17 @@ jobs:
       - run: python3 -B tests/single_live_voice_http_io.py target/release/telecodex
       - run: python3 -B tests/late_originals_io.py target/release/telecodex
       - run: python3 -B tests/provider_quota_io.py target/release/telecodex
+      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate)
+        run: |
+          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
+          chmod +x "$RUNNER_TEMP/flagged-telecodex"
+          for journey in stopping_io ingress_io original_delivery_io media_steer_io late_originals_io provider_quota_io routed_native_returns_io conversation_http_io session_workspace_http_io; do
+            python3 -B "tests/$journey.py" "$RUNNER_TEMP/flagged-telecodex"
+          done
+      - name: Flip of a real old-engine conversation to the new core and back (core M4 gate, R2/R3)
+        run: |
+          cargo build --locked -p daimon-test-entry -p daimon-adapter-reference -p daimon-engine-flag -p daimon-continuity-bridge
+          python3 -B tests/core_journeys/j_flip_old.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter target/release/telecodex target/debug/daimon-engine-flag target/debug/daimon-continuity-bridge
   text-io-matrix:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
@@ -602,6 +613,15 @@ jobs:
           FOREGROUND_TEST_TELEGRAM_TOPIC: '1'
           CLAUDE_TEST_SDK_PATH: /nonexistent
       - run: python3 -B tests/heartbeat_io.py target/release/telecodex --terminal-recovery
+      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate, §2.1)
+        run: |
+          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
+          chmod +x "$RUNNER_TEMP/flagged-telecodex"
+          python3 -B tests/matrix_conversation_http_io.py "$RUNNER_TEMP/flagged-telecodex"
+          python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --inbox
+          python3 -B tests/heartbeat_io.py "$RUNNER_TEMP/flagged-telecodex" --mailbox
+        env:
+          PYTHONPATH: .matrix-sdk/src:.matrix-sdk
       - run: python3 -B tests/fixture_native_idle_io.py target/release/telecodex
       - run: python3 -B tests/request_turn_lifetime_io.py target/release/telecodex
       - run: python3 -B tests/worker_release_selection_io.py
@@ -665,12 +685,18 @@ jobs:
       - run: python3 -B tests/original_delivery_io.py target/release/telecodex
       - run: python3 -B tests/workspace_settle_io.py target/release/telecodex
       - run: python3 -B tests/topic_projection_io.py target/release/telecodex --migration
+      - name: Engine-dependent journeys with the engine flag set to the old engine (core M4 gate, §2.1)
+        run: |
+          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
+          chmod +x "$RUNNER_TEMP/flagged-telecodex"
+          python3 -B tests/workspace_settle_io.py "$RUNNER_TEMP/flagged-telecodex"
+          python3 -B tests/topic_projection_io.py "$RUNNER_TEMP/flagged-telecodex" --migration
       - run: python3 -B tests/artifact_projection_io.py target/release/telecodex --external
   text-io-soak-lifecycle:
     needs: [scope, text-build]
     if: needs.scope.outputs.text == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 28
     env:
       # Journeys run up to four Gateways at once on a four-CPU runner. Every
       # bounded boundary wait of tests/questions_io.py scales by this factor;
@@ -721,6 +747,13 @@ jobs:
         run: timeout 420s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --report parity-soak-smoke.json
       - name: Run the deploy canary twice through a storeless Goose slot (isolated, fixtures only)
         run: timeout 300s python3 -B scripts/parity_soak.py target/release/telecodex --smoke --strict --faults= --canary-slot goose --report parity-soak-goose-canary.json
+      # Core M4 (§2.1): J2, the soak, with the engine flag configured and
+      # naming the old engine (every conversation), faults included.
+      - name: J2 soak smoke with the engine flag set to the old engine
+        run: |
+          sed "s|@TELECODEX@|$PWD/target/release/telecodex|" scripts/engine_flag_old.sh > "$RUNNER_TEMP/flagged-telecodex"
+          chmod +x "$RUNNER_TEMP/flagged-telecodex"
+          timeout 420s python3 -B scripts/parity_soak.py "$RUNNER_TEMP/flagged-telecodex" --smoke --strict --report parity-soak-smoke-flagged.json
       - name: Qualify independent lifecycle and presentation journeys
         run: |
           python3 - <<'PYTHON'
@@ -862,24 +895,36 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-core-rust195-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Formatting (§7.4)
-        run: cargo fmt -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
+        run: cargo fmt -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --check
       - name: Lints, clippy pedantic (§7.4)
-        run: cargo clippy --locked -p daimon-core -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
+        run: cargo clippy --locked -p daimon-core -p daimon-continuity-bridge -p daimon-engine-flag -p daimon-test-entry -p daimon-adapter-reference -p daimon-conformance -p daimon-adapter-kit -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-attention --all-targets -- -D warnings
       - name: Boundaries, harness names, unwrap, host specifics (§7.1-§7.3, §7.9)
         run: python3 -B scripts/core_boundaries.py
-      - name: Build the adapters, the test entry and the suite
-        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp
+      - name: Build the adapters, the test entry, the suite, the engine flag and the bridge
+        run: cargo build --locked -p daimon-adapter-reference -p daimon-test-entry -p daimon-conformance -p daimon-adapter-claude -p daimon-adapter-codex -p daimon-adapter-acp -p daimon-engine-flag -p daimon-continuity-bridge
       - name: Core invariants, one regression per class F1-F16, property tests (§7.5)
         run: cargo test --locked -p daimon-core
+      - name: Engine flag, R2/R3 handover, property tests (M4)
+        run: cargo test --locked -p daimon-engine-flag
+      - name: Translation between the engines' bundles (M4)
+        run: cargo test --locked -p daimon-continuity-bridge
       - name: Conformance suite, reference adapter under every profile (A.4)
         run: cargo test --locked -p daimon-conformance
-      - name: Parity journeys J1-J7, J16 through the test entry (M2 gate; J6 with the attention module, M3)
+      - name: Parity journeys J1-J7, J16 and the flip journeys through the test entry (M2, M3, M4 gates)
+        run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
+      - name: The same journeys with the engine flag set to the new engine on every entry point (M4 gate)
+        env:
+          CORE_JOURNEY_ENGINE: new
         run: python3 -B tests/core_journeys/run_all.py target/debug/daimon-test-entry target/debug/daimon-reference-adapter
       - name: tmux for the Claude console route's fixture
         run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: Conformance suite on every production adapter route (A.4, R4, M3 gate)
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
       - name: M3 journeys, J4 Claude and Codex both ways, J8-J15 per route (M3 gate)
+        run: python3 -B tests/core_routes/journeys.py target/debug
+      - name: The same M3 journeys with the engine flag set to the new engine on every entry point (M4 gate; J6, J8-J15 per route, console writer evidence)
+        env:
+          CORE_JOURNEY_ENGINE: new
         run: python3 -B tests/core_routes/journeys.py target/debug
       - name: Kit exclusivity and journal failure checks (M3 review M3-4)
         run: python3 -B tests/core_routes/kit_checks.py target/debug

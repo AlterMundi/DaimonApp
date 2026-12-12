@@ -2312,6 +2312,80 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     if i.phase != P::Queued {
         return Ok(());
     }
+    // Core M4: session requests, controller dispatches and every routed
+    // input resolve the owning engine. A journaled instruction stays queued
+    // in this store; queue recovery retries it and it runs here only once
+    // this engine owns the conversation again and took the journal item.
+    // Who asked, when a session did: the requesting session and its
+    // request, so the other engine attributes the words to that session
+    // (review r6) and the obligation has one identity in the ledger, whose
+    // events return to the requester through its owner (review r8).
+    let request = app
+        .shared
+        .store
+        .interaction_author(&i.id, i.human_id)
+        .ok()
+        .flatten()
+        .filter(|a| a["kind"] == "session_request")
+        .and_then(|a| {
+            let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
+            Some((caller, a["local_request"].as_str()?.to_string()))
+        });
+    // A request its requester withdrew (on either engine: the ledger
+    // reconciled first) is never sent, a released scheduled one included
+    // (review r11).
+    if let Some((_, obligation)) = request
+        .as_ref()
+        .filter(|_| app.shared.engine_flag.enabled())
+    {
+        app.shared
+            .engine_flag
+            .reconcile_withdrawals(&app.shared.store)?;
+        if !app.shared.store.engine_flag_request_open(obligation)? {
+            return Ok(());
+        }
+    }
+    let route = app.shared.engine_flag.admit(
+        i.target,
+        crate::engine_flag::EntryPoint::SessionRequest,
+        crate::engine_flag::IngressKind::Return,
+        &format!("instruction:{}", i.id),
+        // The text travels with the item: the new engine serves it from the
+        // journal (M5 finding: without it the new engine received an empty
+        // original).
+        || {
+            let mut payload = serde_json::json!({
+                "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
+            });
+            if let Some((caller, obligation)) = &request {
+                let title = app
+                    .shared
+                    .store
+                    .get_session(*caller)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.session_title);
+                payload["from"] =
+                    serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
+                payload["from_name"] = serde_json::json!(title);
+                payload["obligation"] = serde_json::json!(obligation);
+            }
+            payload
+        },
+    )?;
+    // Installed before anything fallible (review r11): an error below still
+    // confirms the direct admission, so this conversation's handover is
+    // never held by a handler that is gone.
+    let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+    if route == crate::engine_flag::Route::Journaled {
+        return Ok(());
+    }
+    // Test hook (journeys, review r11): fail right after the admission.
+    if std::env::var_os("TELECODEX_TEST_FAIL_AFTER_ADMIT")
+        .is_some_and(|m| std::path::Path::new(&m).exists())
+    {
+        anyhow::bail!("dispatch failed after the admission (injected)");
+    }
     let epoch = match i.admission_epoch.clone() {
         Some(epoch) => epoch,
         None => stopping::input_epoch(&app.shared, i.target)?,

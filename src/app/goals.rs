@@ -818,6 +818,11 @@ fn revoke_queued(app: &App, key: SessionKey) -> Result<()> {
     app.shared
         .store
         .interaction_withdraw_session_requests(key)?;
+    // Core M4 (review r10): the ledger learns the withdrawal now.
+    let _ = app
+        .shared
+        .engine_flag
+        .reconcile_withdrawals(&app.shared.store);
     app.shared
         .store
         .save_bot_state(&intent_key(key), &Uuid::now_v7().to_string())

@@ -12,4 +12,5 @@ marked superseded.
 | [0005](0005-reference-adapter.md) | The reference adapter is a Rust process with a fixture backend | accepted |
 | [0006](0006-plan-decisions.md) | Decisions the core plan already makes | accepted |
 | [0007](0007-only-the-consulted-obligation-waits.md) | Only the consulted obligation waits for a consultation | accepted |
+| [0008](0008-engine-flag-and-handover-journal.md) | One engine flag, one ingress journal, one conditional write (M4) | accepted |
 | [0009](0009-production-adapters.md) | Production adapters share a kit; native fixture harnesses stand in for harnesses | accepted |

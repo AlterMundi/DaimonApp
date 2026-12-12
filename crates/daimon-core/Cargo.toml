@@ -12,12 +12,15 @@ workspace = true
 
 [dependencies]
 # Already in the lock file through the old engine.
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.18"
 # JSON Schema of the adapter contract for non-Rust adapters (§7.3). MIT.
 schemars = "1.2"
+# Digest of a conversation bundle handed between engines (M4). Already in
+# the lock file through the old engine. MIT OR Apache-2.0.
+sha2 = "0.10.9"
 
 [dev-dependencies]
 # Property tests of the queue, original and turn state machines (§7.5).

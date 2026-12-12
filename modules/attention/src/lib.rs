@@ -154,12 +154,23 @@ pub fn tick(
     now: Timestamp,
     config: &Config,
 ) -> Result<Tick, daimon_core::CoreError> {
+    tick_where(core, now, config, &|_| true)
+}
+
+/// As [`tick`], writing only to conversations `allowed` names (an entry
+/// with an engine flag: the conversations this engine may write now).
+pub fn tick_where(
+    core: &mut Core,
+    now: Timestamp,
+    config: &Config,
+    allowed: &dyn Fn(&str) -> bool,
+) -> Result<Tick, daimon_core::CoreError> {
     let mut out = Tick::default();
     let view = core.observe();
     for o in view
         .originals
         .iter()
-        .filter(|o| ours(o) && o.outcome == "uncertain")
+        .filter(|o| ours(o) && o.outcome == "uncertain" && allowed(o.conversation.as_str()))
     {
         if now.0.saturating_sub(o.receipts.reception.0) >= config.stuck_after_ms {
             core.resolve(now, &o.id, ResolveAction::Dismissed)?;
@@ -169,7 +180,7 @@ pub fn tick(
     if config.heartbeat_ms == 0 {
         return Ok(out);
     }
-    for conv in &config.heartbeat {
+    for conv in config.heartbeat.iter().filter(|c| allowed(c)) {
         let beats: Vec<&OriginalView> = view
             .originals
             .iter()

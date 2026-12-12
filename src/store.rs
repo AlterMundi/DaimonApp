@@ -24,7 +24,7 @@ pub use conversation_requests::ConversationRequest;
 mod coordination_graph;
 pub(crate) use coordination_graph::OPERATION as COORDINATION_GRAPH;
 mod creation;
-pub(crate) use creation::TelegramUpdateAdmission;
+pub(crate) use creation::{TelegramUpdateAdmission, interaction_profile_on};
 mod dialogue;
 pub(crate) use dialogue::EntryExecution;
 mod goal_alerts;
@@ -112,7 +112,8 @@ mod session_requests;
 mod team_board;
 pub(crate) use session_requests::acknowledgements::ClarificationReceipt;
 pub(crate) use session_requests::{
-    MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
+    CrossReturn, MAX_CONTINUATION_BYTES, MAX_LOCAL_SESSION_DEPENDENCIES, SessionDependencyLimit,
+    cross_instruction_on, cross_return_on, open_requests_on, reconcile_requests_on,
 };
 mod workflows;
 pub(crate) use workflows::{
@@ -309,6 +310,13 @@ use crate::{
 };
 
 pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was lost";
+
+/// Core M4: retained returns from outside this engine (see
+/// `Store::engine_flag_return_retain`). One row per return; bounded by the
+/// conversation's returns.
+pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_flag_returns(
+    dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
+    text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -998,6 +1006,162 @@ impl Store {
             return Err(anyhow!("telegram update cannot start another turn"));
         }
         Ok(())
+    }
+
+    /// Core M4: an instruction R3 hands back to this engine, proven never
+    /// sent to the other engine's harness: queued again if a restart retained
+    /// it meanwhile. True when it waits to be dispatched here.
+    /// An instruction R3 hands back: its own id, or `cross:<event>` for the
+    /// return of a cross-session event R3 imported (review r9).
+    pub fn engine_flag_instruction_id(&self, carried: &str) -> Result<String> {
+        let Some(event) = carried.strip_prefix("cross:") else {
+            return Ok(carried.into());
+        };
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(cross_instruction_on(&conn, event)?.map_or_else(|| carried.into(), |i| i.id))
+    }
+
+    pub fn engine_flag_instruction_requeue(&self, instruction: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE interaction_instructions SET phase='queued', doc=json_set(doc,'$.phase','queued')
+             WHERE id=?1 AND phase='retained_unsent'",
+            params![instruction],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                params![instruction],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|p| p == "queued"))
+    }
+
+    /// The human of an instruction of this store.
+    pub fn engine_flag_instruction_human(&self, instruction: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT s.human_id FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id WHERE i.id=?1",
+                params![instruction],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Core M4: a return from outside this engine (journaled for it while
+    /// another engine owned the conversation, or carried back by R3) becomes
+    /// this engine's own retained return. Keyed by its dedup: retained once.
+    pub fn engine_flag_return_retain(
+        &self,
+        key: SessionKey,
+        human: i64,
+        dedup: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        Ok(conn.execute(
+            "INSERT OR IGNORE INTO engine_flag_returns(dedup,chat_id,thread_id,human_id,text,phase,updated_at)
+             VALUES(?1,?2,?3,?4,?5,'retained',?6)",
+            params![dedup, key.chat_id, key.thread_id, human, text, now_string()],
+        )? == 1)
+    }
+
+    /// Retained returns not yet handed to a turn (oldest first).
+    pub fn engine_flag_returns_due(&self) -> Result<Vec<(String, SessionKey, i64, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let mut q = conn.prepare(
+            "SELECT dedup,chat_id,thread_id,human_id,text FROM engine_flag_returns WHERE phase='retained' ORDER BY rowid LIMIT 16",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    SessionKey {
+                        chat_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                    },
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The return was handed to a turn: satisfied, never handed again.
+    pub fn engine_flag_return_submitted(&self, dedup: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase='submitted',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            params![dedup, now_string()],
+        )? == 1)
+    }
+
+    /// Core M4: the update went to the engine flag's ingress journal for the
+    /// conversation's owning engine. It was never exposed to a native session
+    /// here, so a restart does not mark it uncertain.
+    pub fn mark_update_journaled(&self, update_id: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "UPDATE incoming_updates SET status='journaled',updated_at=?2
+             WHERE update_id=?1 AND status IN ('received','processing')",
+            params![update_id, now_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Core M4: this engine took the update from the engine flag's journal
+    /// (it owns the conversation again, or the update was carried back from
+    /// the other engine, which never ran it): it is dispatched here now.
+    /// True when it runs now: it was journaled (never exposed here) or
+    /// carried back by R3. An update that already ran here, or was exposed
+    /// and became uncertain in a crash, does not run again (C4).
+    /// The most recent Telegram update of a topic (its chat and sender, as
+    /// Telegram gave them), for a command another engine received for it.
+    pub fn latest_topic_update(&self, key: SessionKey) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT payload_json FROM incoming_updates
+                 WHERE update_id > 0
+                   AND json_extract(payload_json,'$.message.chat.id') = ?1
+                   AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0) = ?2
+                 ORDER BY update_id DESC LIMIT 1",
+                params![key.chat_id, key.thread_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn take_journaled_update(&self, update: &crate::telegram::Update) -> Result<bool> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let payload = serde_json::to_string(update)?;
+        let taken = tx.execute(
+            "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+             VALUES(?1,?2,'processing',?3,?4)
+             ON CONFLICT(update_id) DO UPDATE SET status='processing',instance_id=?3,updated_at=?4
+             WHERE incoming_updates.status IN ('journaled','received')",
+            params![update.update_id, payload, self.instance_id, now_string()],
+        )? == 1;
+        if taken {
+            // Core M4: an update this engine takes from the ingress journal
+            // (its own, or one another engine's entry received) is admitted
+            // as the Telegram ingress admits one: its place in the ingress
+            // order and the human's stop epoch at admission, which commands
+            // such as /goal require. Kept if the ingress already wrote them.
+            tx.execute(
+                "INSERT OR IGNORE INTO original_ingress_order(channel,event_id,captured_at) VALUES('telegram',?1,?2)",
+                params![update.update_id.to_string(), now_string()],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO bot_state(key,value) SELECT ?,COALESCE(b.value,'initial') FROM (SELECT COALESCE((SELECT creator_user_id FROM sessions WHERE chat_id=COALESCE(json_extract(?,'$.message.chat.id'),json_extract(?,'$.callback_query.message.chat.id')) AND thread_id=COALESCE(json_extract(?,'$.message.message_thread_id'),json_extract(?,'$.callback_query.message.message_thread_id'),0)),COALESCE(json_extract(?,'$.message.from.id'),json_extract(?,'$.callback_query.from.id'))) AS human) s LEFT JOIN bot_state b ON b.key='stop_admission_epoch:'||s.human",params![format!("stop_input_epoch:{}",update.update_id),payload,payload,payload,payload,payload,payload])?;
+        }
+        tx.commit()?;
+        Ok(taken)
     }
 
     pub fn finish_update_dispatch(&self, update_id: i64, success: bool) -> Result<()> {
@@ -2428,6 +2592,7 @@ impl Store {
 
             ",
         )?;
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,

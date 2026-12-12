@@ -139,22 +139,29 @@ fn result_status_on(
         return Ok(Some("goal_control_confirmed"));
     }
     let (current, correction) = super::routing::delivery_freshness(conn, delivery)?;
-    if correction || (delivery.declared && (!current || !delivery.covered.contains(&helper.id))) {
+    if correction || (delivery.declared && !current) {
         return Ok(None);
     }
-    if delivery.completed {
-        return Ok(current.then_some("completed"));
-    }
-    if delivery.declared {
-        let deferred = conn.query_row(
+    let deferred = delivery.declared
+        && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM interaction_results r
              JOIN json_each(r.claim,'$.deferred') f ON f.value=?2 WHERE r.id=?1)",
             params![result, helper.id],
             |row| row.get::<_, bool>(0),
         )?;
-        if deferred {
-            return Ok(Some("progress"));
-        }
+    // The rule both engines share (review r9): the new core's emitter
+    // classifies its results with the same function.
+    use daimon_engine_flag::EventKind;
+    match daimon_engine_flag::disposition([
+        delivery.declared,
+        delivery.covered.contains(&helper.id),
+        delivery.completed,
+        deferred,
+    ]) {
+        None => return Ok(None),
+        Some(EventKind::Completed) => return Ok(current.then_some("completed")),
+        Some(EventKind::Progress) => return Ok(Some("progress")),
+        Some(EventKind::FinalUnconfirmed) => {}
     }
     // A native final item can inform its caller without claiming task completion.
     // Without a coverage claim it must match the helper's exact accepted turn.
@@ -568,6 +575,27 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
         } else {
             Ok(coordination_root_on(conn, human, &parent)?.is_some())
         };
+    }
+    if author["kind"] == "session_result" && author["cross_engine_event"].is_string() {
+        // The return of a cross-session event (review r9): its helper ran on
+        // the other engine, so only the request and the caller's parent are
+        // this store's to check. A progress or an unconfirmed final runs
+        // while the request is requested; a completion as its return.
+        let raw: String = conn.query_row(
+            "SELECT doc FROM interaction_session_requests WHERE id=?1 AND human_id=?2",
+            params![call, human],
+            |row| row.get(0),
+        )?;
+        let request: SessionRequest = serde_json::from_str(&raw)?;
+        let current = if author["dependency_status"] == "progress" {
+            phase.as_deref() == Some("requested")
+        } else {
+            phase.as_deref() == Some("returned")
+                && request.return_instruction.as_deref() == Some(i.id.as_str())
+        };
+        let parent = instruction_on(conn, &request.parent_instruction, human)?;
+        return Ok(current
+            && (parent.target_execution.is_none() || current_return_parent_on(conn, &parent)?));
     }
     if author["kind"] == "session_result"
         && matches!(
@@ -2634,6 +2662,322 @@ impl Store {
         tx.commit()?;
         Ok(Some(i))
     }
+
+    /// Core M4 (review r8): the session request a helper instruction answers
+    /// (its id, requesting session and helper target).
+    pub fn engine_flag_request_of(
+        &self,
+        request: &str,
+        delivery: &str,
+    ) -> Result<Option<SessionRequest>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM interaction_session_requests WHERE target_instruction=?1
+                    OR target_instruction=(SELECT request_id FROM interaction_deliveries WHERE id=?2) LIMIT 1",
+                [request, delivery],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+    }
+
+    /// Core M4 (review r9): the disposition of a helper's result for the
+    /// session request it answers, by the native rule (`result_status_on`),
+    /// and its logical result id. `None`: the native path returns nothing.
+    pub fn engine_flag_result_kind(
+        &self,
+        delivery: &str,
+    ) -> Result<Option<(daimon_engine_flag::EventKind, String)>> {
+        use daimon_engine_flag::EventKind;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let found: Option<(String, String, i64, String)> = conn
+            .query_row(
+                "SELECT d.doc, d.result_id, d.human_id, c.target_instruction FROM interaction_deliveries d
+                 JOIN interaction_session_requests c ON c.target_instruction=d.request_id WHERE d.id=?1",
+                [delivery],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((raw, result, human, target)) = found else {
+            return Ok(None);
+        };
+        let d: crate::interaction::Delivery = serde_json::from_str(&raw)?;
+        let helper = instruction_on(&conn, &target, human)?;
+        let kind = match result_status_on(&conn, &d, &result, &helper)? {
+            Some("progress") => EventKind::Progress,
+            Some("final_unconfirmed") => EventKind::FinalUnconfirmed,
+            Some(_) => EventKind::Completed,
+            None => return Ok(None),
+        };
+        Ok(Some((kind, result)))
+    }
+
+    /// Core M4 (review r11): `open_requests_on`.
+    pub(crate) fn engine_flag_open_requests(
+        &self,
+        caller: Option<SessionKey>,
+    ) -> Result<Vec<daimon_engine_flag::Obligation>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        open_requests_on(&conn, caller)
+    }
+
+    /// Core M4 (review r11): whether a session request may still be sent
+    /// (still `requested` here, or not this store's).
+    pub(crate) fn engine_flag_request_open(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let phase: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM interaction_session_requests WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(phase.is_none_or(|p| p == "requested"))
+    }
+
+    /// Core M4 (review r10): `reconcile_requests_on` in one transaction.
+    pub(crate) fn engine_flag_reconcile_requests(
+        &self,
+        open: &[String],
+        withdrawn: &[String],
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let stale = reconcile_requests_on(&tx, open, withdrawn)?;
+        tx.commit()?;
+        Ok(stale)
+    }
+
+    /// Core M4 (review r8, r9): an event of a cross-session obligation,
+    /// applied to the requesting session once (`cross_return_on`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn engine_flag_cross_return(
+        &self,
+        request: &str,
+        event: &str,
+        completed: bool,
+        status: &str,
+        text: &str,
+        executor: SessionKey,
+        config: &crate::interaction::InteractionConfig,
+        withdrawn: bool,
+    ) -> Result<CrossReturn> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let applied = cross_return_on(
+            &tx,
+            &self.instance_id,
+            Some(config),
+            request,
+            event,
+            completed,
+            status,
+            text,
+            executor,
+            withdrawn,
+        )?;
+        tx.commit()?;
+        Ok(applied)
+    }
+}
+
+/// Core M4 (review r10): the requests of the ledger's open obligations
+/// that this store says are no longer current (withdrawn here by a stop, or
+/// of an earlier admission epoch); and the ledger's withdrawn ones still
+/// requested here become withdrawn here. Each side learns the other's
+/// withdrawal.
+pub(crate) fn reconcile_requests_on(
+    tx: &Connection,
+    open: &[String],
+    withdrawn: &[String],
+) -> Result<Vec<String>> {
+    for id in withdrawn {
+        tx.execute(
+            "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
+            [id],
+        )?;
+    }
+    let mut stale = Vec::new();
+    for id in open {
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT phase, doc, human_id FROM interaction_session_requests WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((phase, raw, human)) = row {
+            let call: SessionRequest = serde_json::from_str(&raw)?;
+            if phase == "withdrawn"
+                || (phase == "requested" && current_epoch(tx, human)? != call.epoch)
+            {
+                stale.push(id.clone());
+            }
+        }
+    }
+    Ok(stale)
+}
+
+/// Core M4 (review r11): open session requests (`requested`), of one
+/// requester or all, as obligations of the ledger, by their ids.
+pub(crate) fn open_requests_on(
+    conn: &Connection,
+    caller: Option<SessionKey>,
+) -> Result<Vec<daimon_engine_flag::Obligation>> {
+    let mut q = conn.prepare(
+        "SELECT c.doc, i.doc FROM interaction_session_requests c
+         JOIN interaction_instructions i ON i.id=c.target_instruction
+         WHERE c.phase='requested' AND (?1 IS NULL OR (c.caller_chat=?1 AND c.caller_topic=?2))",
+    )?;
+    let rows = q.query_map(
+        params![caller.map(|k| k.chat_id), caller.map(|k| k.thread_id)],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    rows.map(|row| {
+        let (call, helper) = row?;
+        let call: SessionRequest = serde_json::from_str(&call)?;
+        let helper: Instruction = serde_json::from_str(&helper)?;
+        Ok(crate::engine_flag::obligation(
+            &call.id,
+            call.caller,
+            helper.target,
+            &helper.id,
+            &call.epoch,
+        ))
+    })
+    .collect()
+}
+
+/// What applying a cross-session event did (review r9).
+#[derive(Debug)]
+pub(crate) enum CrossReturn {
+    /// The requester's return instruction for the event (new, or the one an
+    /// earlier delivery, a retry or R2/R3 left): the receipt.
+    Applied(Box<Instruction>, i64),
+    /// The native checks refused a return (the request was withdrawn or is
+    /// no longer current): the executor's result stays its evidence.
+    Suppressed(String),
+    /// The request is not this store's.
+    Unknown,
+}
+
+/// The requester's return instruction for a cross-session event, if any:
+/// admitted under `cross:<event>` by the live receiver or R3's import.
+pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Option<Instruction>> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT i.doc FROM interaction_instructions i JOIN interaction_sources s ON s.id=i.input_id
+             WHERE s.channel='local-session-result' AND s.event_id=?1",
+            [format!("cross:{event}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+}
+
+/// Core M4 (review r8, r9): an event of a cross-session obligation, applied
+/// to the requesting session in the caller's transaction, by the live
+/// receiver and by R3's import alike. The effect an earlier application left
+/// is found first (a redelivery, a retry after a lost receipt, R2/R3 of an
+/// applied event: the same instruction, its phase kept). Otherwise the native
+/// path's checks apply (`session_return`): a request the ledger says its
+/// requester withdrew (on either engine), no longer requested here
+/// (withdrawn by a stop, or already returned) or admitted in another epoch
+/// takes no return. Else the return is admitted under `cross:<event>`; a
+/// completed event returns the request with it, a progress or an
+/// unconfirmed final leaves it open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cross_return_on(
+    tx: &Connection,
+    instance: &str,
+    config: Option<&crate::interaction::InteractionConfig>,
+    request: &str,
+    event: &str,
+    completed: bool,
+    status: &str,
+    text: &str,
+    executor: SessionKey,
+    withdrawn: bool,
+) -> Result<CrossReturn> {
+    let found: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT doc, phase, human_id FROM interaction_session_requests WHERE id=?1",
+            [request],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((raw, phase, human)) = found else {
+        return Ok(CrossReturn::Unknown);
+    };
+    if let Some(i) = cross_instruction_on(tx, event)? {
+        return Ok(CrossReturn::Applied(Box::new(i), human));
+    }
+    let mut call: SessionRequest = serde_json::from_str(&raw)?;
+    // The requester withdrew it on either engine (the ledger says so, review
+    // r10): this store's row follows, and no return is admitted.
+    if withdrawn && phase == "requested" {
+        tx.execute(
+            "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
+            [request],
+        )?;
+        return Ok(CrossReturn::Suppressed("request withdrawn".into()));
+    }
+    if phase != "requested" {
+        return Ok(CrossReturn::Suppressed(format!("request {phase}")));
+    }
+    if current_epoch(tx, human)? != call.epoch {
+        return Ok(CrossReturn::Suppressed("admission epoch changed".into()));
+    }
+    let parent = instruction_on(tx, &call.parent_instruction, human)?;
+    let route = local_portable_route(config, call.caller)?;
+    let source = SourceInput {
+        telegram_files: vec![],
+        telegram_album_members: Vec::new(),
+        tribu_source: None,
+        transcription: None,
+        channel: "local-session-result".into(),
+        event_id: format!("cross:{event}"),
+        update_id: None,
+        human_id: human,
+        target_sessions: vec![parent.target_session],
+        origin: parent.origin.clone(),
+        text: format!(
+            "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}",
+            call.id, call.target_instruction
+        ),
+    };
+    let (mut i, fresh) = super::interaction::admit_local_session_on(
+        tx,
+        &source,
+        call.caller,
+        RequestRelation::Context(parent.requests),
+        instance,
+        route,
+        &call.epoch,
+    )?;
+    if fresh {
+        save_epoch(tx, &mut i, &call.epoch)?;
+        let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
+            "cross_engine_event":event,"authorized_human":human});
+        if !completed {
+            author["dependency_status"] = json!("progress");
+        }
+        tx.execute(
+            "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+            params![i.input_id, author.to_string()],
+        )?;
+        if completed {
+            call.return_instruction = Some(i.id.clone());
+            call.phase = "returned".into();
+            // (The column and the document agree from here.)
+            tx.execute(
+                "UPDATE interaction_session_requests SET phase='returned',doc=?2 WHERE id=?1",
+                params![call.id, serde_json::to_string(&call)?],
+            )?;
+        }
+    }
+    Ok(CrossReturn::Applied(Box::new(i), human))
 }
 
 #[cfg(test)]
