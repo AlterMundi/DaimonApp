@@ -504,8 +504,13 @@ def real_daimonapp_send():
         assert during_turns() == [('completed',)], during_turns()
         assert starts() == 1, f'the message ran {starts()} times'
         assert (served(alert), served(mail)) == before_restart, 'an attention item ran again after a restart'
-        assert served(bare) == 0, 'the old engine ran the message sent without a client id'
-        assert served(text) == 0, 'the old engine ran it again'
+        # Run here means sent to the native harness; a history turn the
+        # import wrote for the new engine's answer is not a run (M5: answered
+        # web originals become history turns).
+        def runs(needle):
+            return sum(1 for m, p in list(old.packets) if m in ('turn/start', 'turn/steer') and needle in json.dumps(p))
+        assert runs(bare) == 0, 'the old engine ran the message sent without a client id'
+        assert runs(text) == 0, 'the old engine ran it again'
     finally:
         if new:
             new.close()
@@ -513,5 +518,35 @@ def real_daimonapp_send():
         tmp.cleanup()
 
 
-run([('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
+def instruction_text_travels():
+    """M5 finding: a session-request instruction the old engine journals for
+    another engine carries its text, so the new core serves it with the
+    words Alpha wrote (it received an empty original before)."""
+    from session_requests_io import Sessions  # the old engine with two topic sessions
+    tmp = tempfile.TemporaryDirectory(prefix='core-flip-instr-')
+    store = str(pathlib.Path(tmp.name) / 'flag.sqlite')
+    j = Sessions(OLD, control=True)
+    with open(j.config, 'a') as fh:
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
+    try:
+        j.prepare()
+        j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
+        j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
+        chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
+        key = f'{chat}:8'
+        # Beta is moving to the new engine: everything for it is journaled.
+        cli(FLAG, store, 'begin', key, 'new', 600000)
+        args, _ = j.request()
+        def journaled():
+            return [e for e in cli(FLAG, store, 'journal', key) if e['payload'].get('instruction')]
+        wait('the instruction journaled for the new engine', lambda: journaled(), 30)
+        item = journaled()[0]
+        assert args['text'] in (item['payload'].get('text') or ''), item
+    finally:
+        j.close()
+        tmp.cleanup()
+
+
+run([('M4 the old engine journals a session-request instruction with its text (M5 finding)', instruction_text_travels),
+     ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

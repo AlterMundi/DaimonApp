@@ -326,3 +326,47 @@ fn a_restart_under_the_handover_hold_does_not_bring_the_writer_back() {
     a.drain();
     assert!(a.started.iter().any(|(s, _)| s == &sid));
 }
+
+#[test]
+fn an_imported_retained_original_stays_as_imported_until_activation_and_then_runs_once() {
+    // M5 finding: the old engine keeps a session-request instruction
+    // `retained_unsent` until its owner recovers it, and the translation
+    // gives it retry_at 0. The retry sweep must not touch a copy under a
+    // handover or dormant hold: verify compares the copy with the bundle,
+    // and nothing of a dormant copy may change before the flip.
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = a.conversation("t", "alpha");
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("t"), "test").unwrap();
+    let kept = a.say("t", "kept and not sent");
+    let exported = a.core.export_conversation(&c("t")).unwrap();
+    let mut docs = exported.docs.clone();
+    let retained = serde_json::to_value(Phase::RetainedUnsent {
+        retry_at: Timestamp(0),
+        reason: RefusalReason::Unavailable,
+    })
+    .unwrap();
+    docs.get_mut("original")
+        .and_then(|o| o.get_mut(&kept.0))
+        .expect("the original is in the bundle")["phase"] = retained;
+    let bundle = ConversationBundle::new(c("t"), docs);
+
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    b.advance(60_000);
+    assert!(
+        b.core.verify_conversation(&bundle).unwrap().is_empty(),
+        "a dormant copy changed before the flip"
+    );
+    assert_eq!(b.outcome_of(&kept), "retained_unsent");
+    assert!(b.started.is_empty(), "nothing runs before the flip");
+
+    let t = b.t();
+    b.core.activate_conversation(t, &c("t"), "test").unwrap();
+    b.advance(10);
+    assert_eq!(b.started.len(), 1);
+    b.boot(&sid);
+    let (_, inputs) = b.start(&sid);
+    assert_eq!(inputs.iter().filter(|i| i.original == kept).count(), 1);
+}

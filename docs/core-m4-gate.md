@@ -151,6 +151,17 @@ Each blocker was reproduced before its fix, and each reproduction is now a test.
 | 2 | An alert and a mailbox item with the same producer key became one journal item | The test entry admits an attention item under the module's identity, `attention:<kind>:<key>` | `j_flip_old.py` (DaimonApp case): an alert and a mailbox item sharing a key, each delivered twice during R3: two retained returns, each handed to a turn once, unchanged after a restart |
 | — | Debug-build stack overflow | Measured under gdb and fixed: an explicit 8 MiB runtime worker stack (see review r4 point 4). It was not M4's: the old engine's own `goals_io.py` overflowed without any flag | `goals_io.py` and both `j_flip_old.py` cases pass with the debug and the release binary |
 
+## Handover fixes found by the M5 rehearsal (PR #1537), carried here
+
+Cherry-picked from `7f9ee1b7` (feat/m5-test-move) with its tests, adapted to this branch's admission code.
+
+| Finding | Fix | Evidence |
+|---|---|---|
+| The retry sweep turned an imported `retained_unsent` original into `queued` while the copy was dormant, so R2 verify failed | The sweep skips conversations under a handover or dormant hold; the original is retried once the conversation is activated | Core test `an_imported_retained_original_stays_as_imported_until_activation_and_then_runs_once` |
+| An instruction carried in the bundle and answered by the new core could run again on the old engine (C4) | R3 settles it (`accepted`) in the old store, in its row and its document | Bridge test `everything_the_contract_names_is_carried_both_ways` (instruction `in1`) |
+| Web originals and carried instructions answered by the new core were missing from the old engine's history (C2) | Each becomes a turn of the history, as a Telegram one does | Same bridge test (turns `core:o-web-w2`, `core:o-instr-in1`) |
+| An instruction journaled for the new engine carried no text | The old engine journals the instruction's text with it | `j_flip_old.py` "the old engine journals a session-request instruction with its text" |
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |
