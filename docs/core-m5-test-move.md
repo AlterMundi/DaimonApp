@@ -380,7 +380,8 @@ $G creation status-original UPDATE          # phase ready, topic THREAD
 # 2. The old engine answers there first (flagless Gateway, before anything else)
 python3 -I $PKG/scripts/m5_move.py $ST/plan.json say-old "M5 Test: reply with one short sentence."
 #    (plan.json filled from plan.json.in with KEY=CHAT:THREAD; the driver
-#     checks the delivery is verified and the turn completed)
+#     waits for the delivery to be verified; then check the answer turn
+#     completed with `$M status` and the store, before step 3)
 # 3. Flag, opted in for this topic only, on a fresh store
 T=~/.config/daimon-deploy/gateway/gateway.toml.in; cp $T $T.before-m5-rerun
 sed "s|@KEY@|CHAT:THREAD|" $ST/gateway-engine-flag.toml.in >> $T
