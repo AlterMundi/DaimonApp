@@ -102,6 +102,9 @@ def main():
         word = 'tamarindo42'
         long_answer = ' '.join(['The other engine kept the conversation.'] * 80) + f' The word is {word}.'
         said = driver('say-old', 'Which word did I teach you?', word, 'ask-w2', answer=long_answer)['result']
+        # observe-old never gives a second verdict to the same instruction.
+        again = driver('observe-old', said['instruction'], word, 'ask-w2', ok=False)['anomaly']
+        assert 'already has its verdict' in again, again
         assert said['answer'].endswith(f'The word is {word}.') and len(said['answer']) > 1600, len(said['answer'])
         # A reply without the word fails.
         missed = driver('say-old', 'And now?', word, 'ask-w2', ok=False, answer='I do not remember.')['anomaly']

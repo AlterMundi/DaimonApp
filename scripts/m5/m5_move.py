@@ -13,6 +13,7 @@
   m5_move.py PLAN.json r3            roll it back to the old engine
   m5_move.py PLAN.json control-new OP stop or resume on the new core's web entry
   m5_move.py PLAN.json say-old TEXT [EXPECT [ROLE]]  via the owner socket; its reply in the DaimonApp projection
+  m5_move.py PLAN.json observe-old INSTRUCTION [EXPECT [ROLE]]  the verdict of a sent say-old input, nothing sent
   m5_move.py PLAN.json status        owner, handover, journal and both views
 
 PLAN.json names the binaries, the flag store, the old engine's config (live)
@@ -569,19 +570,55 @@ def gateway_control(*args):
     return out['result']
 
 
+def observe_old_step(instruction, expect, role):
+    """observe-old: the verdict of a say-old input whose reading was
+    interrupted after it was sent (no new input); its request is read back
+    from the store (text and source input)."""
+    if expect is None and role in EXPECTING:
+        raise Anomaly(f'{role} needs the expected word')
+    if any(r['event'] == 'say-old' and r.get('instruction') == instruction for r in run_records()):
+        raise Anomaly('this instruction already has its verdict')
+    db = old_db()
+    try:
+        row = db.execute("SELECT json_extract(i.doc,'$.text'), x.event_id FROM interaction_instructions i"
+                         " JOIN interaction_sources x ON x.id=i.input_id WHERE i.id=?1", (instruction,)).fetchone()
+    finally:
+        db.close()
+    if not row:
+        raise Anomaly(f'unknown instruction {instruction}')
+    return observe_old(instruction, {'id': row[1], 'text': row[0]}, expect, role)
+
+
 def visible_text(item):
     """The full visible text of a presentation item: the page carries a
     preview only, so the text is read part by part (presentation part)."""
     if isinstance(item.get('text'), str):
         return item['text']
-    text, offset = '', 0
-    while offset is not None:
-        part = gateway_control('presentation', 'part', item['id'], item['revision'], str(offset))
-        if part.get('revision') != item['revision']:
-            raise Anomaly('the reply changed while it was read')
-        text += part.get('text') or ''
-        offset = part.get('next_offset')
-    return text
+    # The item's revision can change between the page and the part read
+    # (its publication state moves on, M5 re-run 2026-12-12): read the page
+    # again and restart from offset 0, a bounded number of times.
+    for _ in range(5):
+        text, offset = '', 0
+        try:
+            while offset is not None:
+                part = gateway_control('presentation', 'part', item['id'], item['revision'], str(offset))
+                if part.get('revision') != item['revision']:
+                    raise Anomaly('the reply changed while it was read')
+                text += part.get('text') or ''
+                offset = part.get('next_offset')
+            return text
+        except Anomaly as e:
+            if 'revision changed' not in str(e) and 'changed while it was read' not in str(e):
+                raise
+            time.sleep(1)
+            newest = str(2 ** 63 - 1)
+            page = gateway_control('presentation', 'before', newest, newest).get('items') or []
+            item = next((i for i in page if i.get('id') == item['id']), None)
+            if not item:
+                raise Anomaly('the reply left the projection while it was read')
+            if isinstance(item.get('text'), str):
+                return item['text']
+    raise Anomaly('the reply kept changing while it was read')
 
 
 def old_db():
@@ -613,6 +650,13 @@ def say_old(text, expect=None, role='ask'):
     instruction = (submitted.get('routing') or {}).get('instruction')
     if not instruction:
         raise Anomaly(f'not routed: {submitted.get("phase")} {submitted.get("routing")}')
+    return observe_old(instruction, request, expect, role)
+
+
+def observe_old(instruction, request, expect, role):
+    """The verdict of one say-old input already submitted (its instruction):
+    the same checks as say-old, without sending anything."""
+    import hashlib
     chat, thread = (int(x) for x in KEY.split(':'))
     newest = str(2 ** 63 - 1)
 
@@ -864,6 +908,7 @@ if __name__ == '__main__':
         result = {'preflight': preflight, 'r2': r2, 'r3': r3, 'status': status, 'run': start_run,
                   'say-new': lambda: say_new(arg(3), arg(4), arg(5) or 'ask'),
                   'say-old': lambda: say_old(arg(3), arg(4), arg(5) or 'ask'),
+                  'observe-old': lambda: observe_old_step(arg(3), arg(4), arg(5) or 'ask'),
                   'control-new': lambda: control_new(arg(3)), 'restore-check': restore_check,
                   'close': close, 'stage1': lambda: stage1(arg(3)), 'stage2': lambda: stage2(arg(3), arg(4))}[step]()
         print(json.dumps({'ok': True, 'step': step, 'result': result}, default=str))
