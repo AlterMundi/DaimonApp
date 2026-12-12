@@ -2324,7 +2324,35 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         // The text travels with the item: the new engine serves it from the
         // journal (M5 finding: without it the new engine received an empty
         // original).
-        || serde_json::json!({ "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text }),
+        || {
+            // Who asked: the origin conversation and its title, so the other
+            // engine (and its history, back here) attributes the words to
+            // that session and never to the human (review r6).
+            let caller = app
+                .shared
+                .store
+                .interaction_author(&i.id, i.human_id)
+                .ok()
+                .flatten()
+                .filter(|a| a["kind"] == "session_request")
+                .and_then(|a| serde_json::from_value::<SessionKey>(a["session"].clone()).ok());
+            let mut payload = serde_json::json!({
+                "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
+            });
+            if let Some(caller) = caller {
+                let title = app
+                    .shared
+                    .store
+                    .get_session(caller)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.session_title);
+                payload["from"] =
+                    serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
+                payload["from_name"] = serde_json::json!(title);
+            }
+            payload
+        },
     )?;
     if route == crate::engine_flag::Route::Journaled {
         return Ok(());

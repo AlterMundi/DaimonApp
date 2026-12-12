@@ -218,6 +218,14 @@ fn everything_the_contract_names_is_carried_both_ways() {
         .unwrap()
         .get_mut("o-instr-in1")
         .unwrap()["phase"] = json!({"phase": "answered"});
+    let mut answer = docs["delivery"]["d-pub5-2"].clone();
+    answer["id"] = json!("d-answer-in1");
+    answer["kind"] = json!("answer");
+    answer["covers"] = json!(["o-instr-in1"]);
+    answer["text"] = json!("checked: the result holds");
+    docs.get_mut("delivery")
+        .unwrap()
+        .insert("d-answer-in1".into(), answer);
     docs.get_mut("delivery")
         .unwrap()
         .get_mut("d-pub5-2")
@@ -284,12 +292,23 @@ fn everything_the_contract_names_is_carried_both_ways() {
         ("core:o-instr-in1", "please check the result"),
     ] {
         assert!(
-            turns
-                .iter()
-                .any(|t| t[0] == id && t[2] == prompt && t[4] == "completed"),
+            turns.iter().any(|t| t[0] == id
+                && t[2].as_str().is_some_and(|p| p.ends_with(prompt))
+                && t[4] == "completed"),
             "{id} missing from {turns:?}"
         );
     }
+    // Review r6: the instruction's words keep their author (not the human).
+    assert!(
+        turns.iter().any(|t| t[0] == "core:o-instr-in1"
+            && t[2].as_str().is_some_and(|p| p.starts_with("[from "))
+            && t[3] == "checked: the result holds"),
+        "{turns:?}"
+    );
+    assert_eq!(
+        back.bundle["instruction_outcomes"],
+        json!([{"id": "in1", "phase": "accepted"}])
+    );
     let instr = rows("interaction_instructions");
     assert!(
         instr.iter().any(|r| r[0] == "in1" && r[4] == "accepted"),
@@ -644,4 +663,99 @@ fn a_web_original_without_a_client_id_comes_back_by_its_own_id() {
             .contains("answered without a client id")
     );
     assert!(back.carry_web.is_empty());
+}
+
+/// Review r6 point 2: an instruction the new core exposed, left unanswered,
+/// interrupted or a human dismissed comes back in a phase the old engine's
+/// recovery never retries, with no history; still-queued ones stay queued.
+#[test]
+fn instructions_follow_the_same_classification_on_the_way_back() {
+    let core_bundle = old_to_core(&rich(), &target()).unwrap();
+    let base = rich();
+    for (phase, expected) in [
+        (json!({"phase": "uncertain", "since": 1}), Some("uncertain")),
+        (
+            json!({"phase": "unanswered", "turn": "t-1"}),
+            Some("uncertain"),
+        ),
+        (json!({"phase": "submitting"}), Some("uncertain")),
+        (json!({"phase": "interrupted"}), Some("cancelled")),
+        (
+            json!({"phase": "resolved", "action": "dismissed"}),
+            Some("cancelled"),
+        ),
+        (
+            json!({"phase": "resolved", "action": "settled"}),
+            Some("accepted"),
+        ),
+        (json!({"phase": "queued"}), None),
+    ] {
+        let mut docs = core_bundle.docs.clone();
+        docs.get_mut("original")
+            .unwrap()
+            .get_mut("o-instr-in1")
+            .unwrap()["phase"] = phase.clone();
+        let changed =
+            daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+        let back = core_to_old(&changed, &base, "@20").unwrap();
+        let outcomes = back.bundle["instruction_outcomes"].clone();
+        match expected {
+            Some(p) => assert_eq!(outcomes, json!([{"id": "in1", "phase": p}]), "{phase}"),
+            None => assert!(outcomes.is_null(), "{phase}: {outcomes}"),
+        }
+        // No answer was given: no history turn for it.
+        let turns = back.bundle["tables"]["turns"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !turns.iter().any(|t| t[0] == "core:o-instr-in1"),
+            "{phase}: {turns:?}"
+        );
+    }
+    let mut docs = core_bundle.docs.clone();
+    docs.get_mut("original")
+        .unwrap()
+        .get_mut("o-instr-in1")
+        .unwrap()["phase"] = json!({"phase": "invented"});
+    let changed =
+        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+    assert!(core_to_old(&changed, &base, "@20").is_err());
+}
+
+/// Review r6 point 3: a history turn another session asked for keeps its
+/// author through R3 and R2: the next engine's continuity seed names it.
+#[test]
+fn a_session_request_keeps_its_author_in_the_continuity_seed() {
+    let core_bundle = old_to_core(&rich(), &target()).unwrap();
+    let mut docs = core_bundle.docs.clone();
+    let o = docs
+        .get_mut("original")
+        .unwrap()
+        .get_mut("o-instr-in1")
+        .unwrap();
+    o["phase"] = json!({"phase": "answered"});
+    o["author"] = json!({"kind": "module", "name": "session_request from Alpha (100:7)"});
+    let mut answer = docs["delivery"]["d-pub5-2"].clone();
+    answer["id"] = json!("d-answer-in1");
+    answer["kind"] = json!("answer");
+    answer["covers"] = json!(["o-instr-in1"]);
+    answer["text"] = json!("the dependency answer");
+    docs.get_mut("delivery")
+        .unwrap()
+        .insert("d-answer-in1".into(), answer);
+    let changed =
+        daimon_core::engine::ConversationBundle::new(core_bundle.conversation.clone(), docs);
+    let mut back = core_to_old(&changed, &rich(), "@20").unwrap().bundle;
+    stamp(&mut back);
+    let again = old_to_core(&back, &target()).unwrap();
+    let seed = again.docs["session"]
+        .values()
+        .find_map(|s| s["seed"].as_str().map(str::to_owned))
+        .expect("a continuity seed");
+    assert!(
+        seed.contains("- session_request from Alpha (100:7): please check the result"),
+        "{seed}"
+    );
+    assert!(!seed.contains("- human: please check the result"), "{seed}");
 }

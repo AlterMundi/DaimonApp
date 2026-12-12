@@ -2118,6 +2118,23 @@ fn merge(conn: &mut Connection, bundle: &Value, live: bool) -> Result<Value> {
             statement.execute(rusqlite::params_from_iter(values))?;
         }
     }
+    // Core M4 (R3): the outcome of each instruction the other engine took,
+    // by its stable id, reconciled with the live row (one created after the
+    // earlier export included) in the transaction that writes its history.
+    // A row already past waiting keeps its own outcome.
+    if live {
+        for o in bundle["instruction_outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            tx.execute(
+                "UPDATE interaction_instructions SET phase=?2, doc=json_set(doc,'$.phase',?2)
+                 WHERE id=?1 AND phase IN ('queued','retained','retained_unsent','pending','received','submitting','steering')",
+                rusqlite::params![o["id"].as_str().unwrap_or_default(), o["phase"].as_str().unwrap_or_default()],
+            )?;
+        }
+    }
     for (_, sql) in &triggers {
         tx.execute_batch(sql)?;
     }
@@ -2367,6 +2384,24 @@ pub(crate) fn import(bundle: &Value, store: &Path) -> Result<Value> {
             if found != 1 {
                 discrepancies.push(json!({"table": name, "row": row, "found": found}));
             }
+        }
+    }
+    // Each carried instruction outcome reads back from the live row.
+    for o in bundle["instruction_outcomes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let id = o["id"].as_str().unwrap_or_default();
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT phase FROM interaction_instructions WHERE id=?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.as_deref() != o["phase"].as_str() {
+            discrepancies.push(json!({"instruction": id, "expected": o["phase"], "found": found}));
         }
     }
     Ok(json!({"ok": discrepancies.is_empty(), "rows": rows, "discrepancies": discrepancies}))

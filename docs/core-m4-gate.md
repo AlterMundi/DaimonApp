@@ -162,6 +162,14 @@ Cherry-picked from `7f9ee1b7` (feat/m5-test-move) with its tests, adapted to thi
 | Web originals and carried instructions answered by the new core were missing from the old engine's history (C2) | Each becomes a turn of the history, as a Telegram one does | Same bridge test (turns `core:o-web-w2`, `core:o-instr-in1`) |
 | An instruction journaled for the new engine carried no text | The old engine journals the instruction's text with it | `j_flip_old.py` "the old engine journals a session-request instruction with its text" |
 
+## Adversarial review r6 (SabioAstra, on `4fecbb0e`), how each point is resolved
+
+| # | Point | Resolution | Evidence |
+|---|---|---|---|
+| 1 | R3 lost the answer to an instruction created after the R2 export (the row was not in the base, so nothing settled it and no history was written) | R3 carries every instruction outcome by its stable id (`instruction_outcomes` in the bundle, covered by its digest). The old engine's live import reconciles it with the live row in the transaction that writes the history, and reads it back like any carried row (a discrepancy fails the import). The history turn is written whether or not the base carried the row | `j_flip_old.py` "session-request instruction": Beta moves before Alpha asks; the new core answers; after R3 the old row is `accepted`, one history turn holds the answer, and nothing runs again after a restart |
+| 2 | R3 left exposed, unanswered or interrupted instructions queued (eligible for automatic recovery) and wrote an empty history for a dismissed one | Instructions follow the same classification as every original: answered → `accepted`; resolved/settled → `accepted`; resolved/dismissed and interrupted → `cancelled`; uncertain, submitting, accepted, unanswered and reconciliation → `uncertain` (never recovered automatically); queued and retained_unsent stay as the old store has them; an unknown phase refuses. A history turn only when an answer exists | Bridge test `instructions_follow_the_same_classification_on_the_way_back` |
+| 3 | The history attributed another session's words to the human | The old engine journals the requesting session (from the request's authorship: `session_request` → caller) and its title; the new core keeps it in the original's module author (`session_request from <title> (<chat:thread>)`); R3 writes the history turn as `[from <author>] <text>`, and the continuity seed of R2 names that author instead of `human` | Bridge test `a_session_request_keeps_its_author_in_the_continuity_seed` (R3 then R2); `j_flip_old.py` checks the attributed history turn |
+
 ## §2.1 parity matrix on this branch
 
 | Journey | Flag on old engine (same build) | Flag on new engine |

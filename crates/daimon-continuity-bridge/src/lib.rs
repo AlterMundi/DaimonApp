@@ -192,10 +192,17 @@ fn seed(bundle: &Value, archived: &str) -> String {
         turns.len()
     );
     for t in turns.iter().rev().take(6).rev() {
+        // A turn another session or a module asked for keeps its author.
+        let prompt = text(t.get("prompt"));
+        let (who, said) = prompt
+            .strip_prefix("[from ")
+            .and_then(|rest| rest.split_once("] "))
+            .map_or(("human".to_string(), prompt.as_str()), |(who, said)| {
+                (who.to_string(), said)
+            });
         let _ = write!(
             out,
-            "\n- human: {}\n  answer: {}",
-            text(t.get("prompt")),
+            "\n- {who}: {said}\n  answer: {}",
             text(t.get("assistant_text"))
         );
     }
@@ -595,6 +602,33 @@ pub fn stamp(bundle: &mut Value) {
     bundle["sha256"] = json!(sha(&body));
 }
 
+/// The author of an original when it is not the human: the module (a
+/// session request names the conversation that asked) or the conversation.
+fn author_label(o: &Value) -> Option<String> {
+    match o["author"]["kind"].as_str() {
+        Some("module") => Some(text(o["author"].get("name"))),
+        Some("conversation") => Some(format!("conversation {}", text(o["author"].get("id")))),
+        _ => None,
+    }
+}
+
+/// The text of the new engine's answers to an original (empty when none).
+fn answer_of(core: &ConversationBundle, id: &str) -> String {
+    core.docs
+        .get("delivery")
+        .into_iter()
+        .flat_map(|d| d.values())
+        .filter(|d| {
+            d["kind"] == "answer"
+                && d["covers"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|x| x == id))
+        })
+        .filter_map(|d| d["text"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// The turn of the old engine's history for an original the new engine
 /// answered (C2): its text, the new engine's answer, the native session and
 /// harness the new engine used. The id is `core:<original>`; the importing
@@ -626,12 +660,19 @@ fn answer_turn(
     let harness = docs("conversation")
         .values()
         .find_map(|c| c["harness"].as_str().map(str::to_owned));
+    // Who wrote it: the human, or another session (a session request) or
+    // module, named in the prompt so a later continuity seed never puts
+    // those words in the human's mouth (review r6).
+    let prompt = match author_label(o) {
+        Some(who) => json!(format!("[from {who}] {}", text(o.get("text")))),
+        None => o["text"].clone(),
+    };
     let mut turn = Map::new();
     for (k, v) in [
         ("id", json!(format!("core:{id}"))),
         ("session_id", session.clone()),
         ("from_user_id", json!(human)),
-        ("prompt", o["text"].clone()),
+        ("prompt", prompt),
         ("review_json", json!("null")),
         ("status", json!("completed")),
         ("assistant_text", json!(answer.join("\n\n"))),
@@ -646,9 +687,10 @@ fn answer_turn(
     set_row(bundle, "turns", &turn, &["id"]);
 }
 
-/// Marks a carried session-request instruction settled (`accepted`) in the
-/// old engine's bundle, in its row and in its document.
-fn settle_instruction(bundle: &mut Value, id: &str) -> bool {
+/// Gives a carried session-request instruction its outcome in the old
+/// engine's bundle, in its row and in its document, when the base carried
+/// the row (the import reconciles a row created after the export).
+fn settle_instruction(bundle: &mut Value, id: &str, phase: &str) -> bool {
     let Some(mut row) = table_rows(bundle, "interaction_instructions")
         .into_iter()
         .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
@@ -657,14 +699,22 @@ fn settle_instruction(bundle: &mut Value, id: &str) -> bool {
     };
     if !matches!(
         row.get("phase").and_then(Value::as_str),
-        Some("queued" | "retained" | "retained_unsent" | "pending" | "received")
+        Some(
+            "queued"
+                | "retained"
+                | "retained_unsent"
+                | "pending"
+                | "received"
+                | "submitting"
+                | "steering"
+        )
     ) {
         return false;
     }
-    row.insert("phase".into(), json!("accepted"));
+    row.insert("phase".into(), json!(phase));
     let mut doc = parsed(row.get("doc"));
     if doc.is_object() {
-        doc["phase"] = json!("accepted");
+        doc["phase"] = json!(phase);
         row.insert("doc".into(), json!(doc.to_string()));
     }
     set_row(bundle, "interaction_instructions", &row, &["id"]);
@@ -1314,6 +1364,7 @@ fn carry_back(
     let chat = base["conversation"]["chat"].as_i64().unwrap_or(0);
     let thread = base["conversation"]["thread"].as_i64().unwrap_or(0);
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
+    let mut outcomes: Vec<Value> = Vec::new();
     let inputs: BTreeMap<String, Map<String, Value>> = table_rows(base, "conversation_inputs")
         .into_iter()
         .map(|r| (text(r.get("id")), r))
@@ -1371,15 +1422,37 @@ fn carry_back(
                 carry_web.push(json!({"id": id, "submit": submit.to_string()}));
             }
         } else if let Some(id) = dedup.strip_prefix("instruction:") {
-            // An instruction carried to the new engine in the bundle (not
-            // taken from the journal) that the new engine answered is
-            // settled in the old store too, so the old engine's recovery of
-            // retained instructions never runs it a second time (C4, M5
-            // finding). Any other instruction stays as the old store has it:
-            // retained ones are retried there, and one the new engine took
-            // from the journal stays journaled for good.
-            if matches!(phase, "answered" | "resolved") && settle_instruction(bundle, id) {
-                answer_turn(core, bundle, o, &session, human, now);
+            // An instruction of the old store the new engine took: the same
+            // classification as every original (review r6). Its outcome is
+            // carried by id, and the import reconciles it with the live row
+            // (one created after the R2 export included), in the transaction
+            // that writes the history. Still queued or proven unsent: the old
+            // store keeps it as it is and retries it.
+            let back = match phase {
+                "resolved" if o["phase"]["action"] == "dismissed" => Some("cancelled"),
+                "answered" | "resolved" => Some("accepted"),
+                // Exposed to the harness, or answered with nothing for its
+                // audience, or interrupted: never retried automatically.
+                "uncertain" | "submitting" | "accepted" | "unanswered" | "reconciliation" => {
+                    Some("uncertain")
+                }
+                "interrupted" => Some("cancelled"),
+                "queued" | "retained_unsent" => None,
+                other => {
+                    return Err(BridgeError::Unrepresented(format!(
+                        "instruction phase {other}"
+                    )));
+                }
+            };
+            if let Some(back) = back {
+                settle_instruction(bundle, id, back);
+                outcomes.push(json!({"id": id, "phase": back}));
+                // History only for an answer there is.
+                if back == "accepted"
+                    && !answer_of(core, o["id"].as_str().unwrap_or_default()).is_empty()
+                {
+                    answer_turn(core, bundle, o, &session, human, now);
+                }
             }
         } else if dedup.starts_with("tg:") || dedup.starts_with("general:") {
             // Telegram originals are carried above. General deliveries stay
@@ -1477,6 +1550,11 @@ fn carry_back(
                 }
             }
         }
+    }
+    // Instruction outcomes by id, reconciled by the import with the live
+    // rows (`continuity import`).
+    if !outcomes.is_empty() {
+        bundle["instruction_outcomes"] = json!(outcomes);
     }
     Ok(())
 }

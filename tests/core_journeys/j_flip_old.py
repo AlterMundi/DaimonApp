@@ -519,33 +519,103 @@ def real_daimonapp_send():
 
 
 def instruction_text_travels():
-    """M5 finding: a session-request instruction the old engine journals for
-    another engine carries its text, so the new core serves it with the
-    words Alpha wrote (it received an empty original before)."""
+    """M5 finding and review r6: a session-request instruction the old engine
+    journals for the new core carries its text and its origin; the new core
+    answers it; R3 brings the outcome back for an instruction created after
+    the R2 export (reconciled with the live row on import) and writes its
+    answer to the old engine's history under Alpha's name, never the human's.
+    It never runs again on the old engine, also after a restart."""
     from session_requests_io import Sessions  # the old engine with two topic sessions
     tmp = tempfile.TemporaryDirectory(prefix='core-flip-instr-')
-    store = str(pathlib.Path(tmp.name) / 'flag.sqlite')
+    root = pathlib.Path(tmp.name)
+    store = str(root / 'flag.sqlite')
     j = Sessions(OLD, control=True)
     with open(j.config, 'a') as fh:
         fh.write(f'\n[engine_flag]\nstore = "{store}"\n')
+    new = None
     try:
         j.prepare()
         j.admit('/self#Alpha Work on the selected task and consult Beta if useful.', topic=1)
         j.wait(lambda: j.instructions(7) and j.instructions(7)[0][1] == 'accepted')
         chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
         key = f'{chat}:8'
-        # Beta is moving to the new engine: everything for it is journaled.
-        cli(FLAG, store, 'begin', key, 'new', 600000)
+        flag = lambda *a: cli(FLAG, store, *a)
+        new = Entry(ENTRY, ADAPTER, telegram=False, telegram_poll=False,
+                    conversations=[{'id': key, 'harness': 'reference', 'telegram': [chat, 8]}],
+                    core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
+                    flag={'store': store, 'engine': 'new'})
+        # R2 for Beta, exported before Alpha asks anything.
+        h = flag('begin', key, 'new', 600000)
+        flag('at-rest', h['id'])
+        flag('writer', h['id'], 'not-declared')
+        base = root / 'base.json.gz'
+        export_old(j.root / 'state.sqlite', key, base)
+        with gzip.open(base) as fh:
+            flag('exported', h['id'], json.load(fh)['sha256'])
+        flag('positioned', h['id'])
+        core = cli(BRIDGE, 'to-core', base, key, 'reference', 'test-being', 'test-body')
+        assert new.request('POST', '/v1/handover/import', core).get('hold')
+        flag('imported', h['id'])
+        assert new.request('POST', '/v1/handover/verify', core)['clean']
+        flag('verified', h['id'], 'clean')
+        flag('flip', h['id'])
+        flag('release', h['id'])
+        # Alpha asks Beta: journaled for the new core with its text and origin.
         args, _ = j.request()
         def journaled():
-            return [e for e in cli(FLAG, store, 'journal', key) if e['payload'].get('instruction')]
+            return [e for e in flag('journal', key) if e['payload'].get('instruction')]
         wait('the instruction journaled for the new engine', lambda: journaled(), 30)
         item = journaled()[0]
         assert args['text'] in (item['payload'].get('text') or ''), item
+        assert item['payload'].get('from') == f'{chat}:7', item
+        instruction = item['payload']['instruction']
+        obs = new.wait('answered on the new core', lambda o: any(
+            x.get('dedup') == f'instruction:{instruction}' and x['outcome'] == 'settled' for x in o['originals']), timeout=30)
+        o = next(x for x in obs['originals'] if x.get('dedup') == f'instruction:{instruction}')
+        assert args['text'] in o['text'] and o['author'].get('name', '').startswith('session_request from'), o
+        # R3 back with the base exported before the instruction existed.
+        h = flag('begin', key, 'old', 600000)
+        new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
+        evidence = quiesce_new_engine(new, key, h['id'])
+        flag('at-rest', h['id'])
+        flag('writer', h['id'], evidence)
+        core = new.request('GET', f'/v1/handover/export/{key}')
+        flag('exported', h['id'], core['digest'])
+        flag('positioned', h['id'])
+        (root / 'core.json').write_text(json.dumps(core))
+        back = root / 'back.json.gz'
+        cli(BRIDGE, 'to-old', root / 'core.json', base, back)
+        report = cli(OLD, 'continuity', 'import', back, '--store', j.root / 'state.sqlite')
+        assert report['ok'] and not report['discrepancies'], report
+        flag('imported', h['id'])
+        flag('verified', h['id'], 'clean')
+        flag('flip', h['id'])
+        flag('release', h['id'])
+        def state():
+            import sqlite3
+            db = sqlite3.connect(str(j.root / 'state.sqlite'))
+            phase = db.execute('SELECT phase FROM interaction_instructions WHERE id=?', (instruction,)).fetchone()
+            turns = db.execute('SELECT prompt, assistant_text, status FROM turns WHERE prompt LIKE ?', (f'%{args["text"][:40]}%',)).fetchall()
+            return phase, turns
+        phase, turns = state()
+        assert phase == ('accepted',), phase
+        history = [t for t in turns if t[0].startswith('[from session_request from')]
+        assert len(history) == 1 and history[0][1] and history[0][2] == 'completed', turns
+        assert 'Alpha' in history[0][0] or f'{chat}:7' in history[0][0], history
+        runs_before = len(turns)
+        # The old engine never runs it again, also after a restart.
+        j.process.kill()
+        j.process.wait(10)
+        j.process = None
+        j.start()
+        time.sleep(3)
+        phase, turns = state()
+        assert phase == ('accepted',) and len(turns) == runs_before, (phase, turns)
     finally:
+        if new:
+            new.close()
         j.close()
         tmp.cleanup()
-
 
 run([('M4 the old engine journals a session-request instruction with its text (M5 finding)', instruction_text_travels),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),

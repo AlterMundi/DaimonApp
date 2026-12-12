@@ -209,11 +209,17 @@ pub(crate) fn apply_return(
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));
     }
+    // A session request names the conversation that asked (and its title):
+    // the original's author keeps it, so its history never reads as the
+    // human's words.
+    let name = match (body["from"].as_str(), body["from_name"].as_str()) {
+        (Some(from), Some(title)) => format!("session_request from {title} ({from})"),
+        (Some(from), None) => format!("session_request from {from}"),
+        _ => "session_request".to_string(),
+    };
     let incoming = Incoming {
         conversation: ConversationId::new(conv),
-        author: Author::Module {
-            name: "session_request".into(),
-        },
+        author: Author::Module { name },
         surface: Surface::Internal,
         kind: InputKind::Text,
         text,
