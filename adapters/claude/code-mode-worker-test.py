@@ -1622,6 +1622,48 @@ worker.run_turn({"workspace": str(workspace)}, "fixture-scope", str(config), {},
             self.assertEqual(socket_of(server), console.socket)
             self.assertEqual(socket_of(client), console.socket)
 
+    def test_console_start_launches_long_commands_through_a_private_script(self):
+        # tmux refuses commands longer than its message limit ("command too
+        # long"); a long standing identity in --system-prompt exceeded it
+        # (Cuevanico, 2026-12-11). The pane runs a short /bin/sh launch.sh.
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        identity = "Standing identity 'quoted' $HOME \\n " + "x" * 40_000
+        command = ["/usr/bin/claude", "--system-prompt", identity]
+        env = {"HOME": "/home/fixture", "TERM": "xterm-256color"}
+        with TemporaryDirectory(prefix="claude-console-launch-") as root:
+            worker.STATE_ROOT = Path(root)
+            console = worker.Console("launch-fixture")
+            calls = []
+            with patch.object(worker.subprocess, "run",
+                              lambda argv, **_: subprocess.CompletedProcess(argv, 0, "", "")), \
+                    patch.object(console, "server_pid", return_value=None), \
+                    patch.object(console, "owned_server", return_value=True), \
+                    patch.object(console, "server_alive", return_value=True), \
+                    patch.object(console, "clear_stale_socket"), \
+                    patch.object(console, "tmux", side_effect=lambda *args, **_: calls.append(args)):
+                console.start(command, root, env)
+            (new_session,) = [call for call in calls if call[0] == "new-session"]
+            script = console.state / "launch.sh"
+            self.assertEqual(new_session[-1], "/bin/sh " + shlex.quote(str(script)))
+            self.assertLess(len(" ".join(new_session)), 1024)
+            self.assertEqual(os.stat(script).st_mode & 0o777, 0o700)
+            first, *rest = script.read_text().splitlines()
+            self.assertEqual(shlex.split(first),
+                             ["/usr/bin/env", "-i", "HOME=/home/fixture", "TERM=xterm-256color", *command])
+            self.assertEqual(rest, ["echo CLAUDE_EXITED=$?", "sleep 300"])
+            # A restart replaces the script rather than appending to it.
+            with patch.object(worker.subprocess, "run",
+                              lambda argv, **_: subprocess.CompletedProcess(argv, 0, "", "")), \
+                    patch.object(console, "server_pid", return_value=None), \
+                    patch.object(console, "owned_server", return_value=True), \
+                    patch.object(console, "server_alive", return_value=True), \
+                    patch.object(console, "clear_stale_socket"), \
+                    patch.object(console, "tmux"):
+                console.start(["/usr/bin/claude"], root, {})
+            self.assertEqual(script.read_text().splitlines()[0], "/usr/bin/env -i /usr/bin/claude")
+
     def _modules(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         console = importlib.util.module_from_spec(spec)
