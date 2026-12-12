@@ -5059,6 +5059,100 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_incident_set_already_reviewed_is_not_offered_again() {
+        use crate::store::HeartbeatReportSource;
+        let (_db, s, entry, _) = setup();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let incident = |id: &str, summary: &str| json!({"producer_id":"services","incident_id":id,"severity":"error","summary":summary});
+        let open = |incidents: Vec<Value>| {
+            std::fs::write(
+                file.path(),
+                serde_json::to_vec(&json!({"incidents":incidents})).unwrap(),
+            )
+            .unwrap();
+        };
+        let steady = || incident("dmk-review", "waiting for confirmation");
+        open(vec![steady()]);
+        producer_configure_reports(
+            &s,
+            &entry,
+            16,
+            vec![HeartbeatReportSource {
+                id: "incidents".into(),
+                path: file.path().to_path_buf(),
+                pointers: vec!["/incidents".into()],
+            }],
+        );
+        let review = |label: &str| -> String {
+            let selected = s
+                .heartbeat_produce(100, entry.key)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label}: a batch is offered"));
+            let packet: Value = serde_json::from_str(&selected.output).unwrap();
+            let offered = packet["evidence"]["offers"][0]["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let local = turn(&s, &entry, "");
+            s.workflow_native_link_fresh(&selected.id, local).unwrap();
+            s.workflow_native_submitting(&selected.id).unwrap();
+            let physical = format!("incidents-{label}");
+            s.heartbeat_native_started(local, &physical).unwrap();
+            s.workflow_native_outcome(&selected.id, "accepted", Some(&physical))
+                .unwrap();
+            s.heartbeat_reported(
+                100,
+                entry.key,
+                "native-1",
+                &selected.id,
+                packet["evidence"]["revision"].as_str().unwrap(),
+                None,
+            )
+            .unwrap();
+            s.heartbeat_native_terminal(local, &physical, "completed")
+                .unwrap();
+            producer_edit(&s, &entry, |v| v["next_check_ms"] = json!(0));
+            offered
+        };
+        let quiet = |label: &str| {
+            assert!(
+                s.heartbeat_produce(100, entry.key).unwrap().is_none(),
+                "{label}: nothing new is offered"
+            );
+            producer_edit(&s, &entry, |v| v["next_check_ms"] = json!(0));
+        };
+        let first = review("steady");
+        // A transient incident opens: a new set, reviewed once.
+        open(vec![steady(), incident("public-access", "probe failed")]);
+        let flapped = review("flap");
+        assert_ne!(first, flapped);
+        // It closes again: the set equals the one already reviewed.
+        open(vec![steady()]);
+        quiet("back to the reviewed set");
+        // It reopens with other text, and the open incident is reworded.
+        open(vec![
+            incident("dmk-review", "could not be verified"),
+            incident("public-access", "probe timed out"),
+        ]);
+        quiet("the flapped set again, reworded");
+        open(vec![steady()]);
+        quiet("the steady set again");
+        // A genuinely new incident is offered.
+        open(vec![steady(), incident("mailbox", "dispatch unresolved")]);
+        review("new incident");
+        // A reviewed set seen again after the review window is offered again.
+        open(vec![steady()]);
+        producer_edit(&s, &entry, |v| {
+            for history in v["reviewed_reports"].as_object_mut().unwrap().values_mut() {
+                for item in history.as_array_mut().unwrap() {
+                    item[1] = json!(0);
+                }
+            }
+        });
+        assert_eq!(review("after the window"), first);
+    }
+
+    #[test]
     fn heartbeat_producer_no_news_is_model_free_durable_and_finite() {
         use crate::store::HeartbeatCommand as H;
         let (file, s, entry, _) = setup();

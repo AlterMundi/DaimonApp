@@ -221,7 +221,54 @@ pub(in crate::store) struct Parent {
     #[serde(default)]
     observation_renewal: Option<Value>,
     pub seen: BTreeMap<String, String>,
+    /// Owned-report revisions the cursor has held, each with the last time it
+    /// held it, newest last. A report that returns to one of them (an incident
+    /// set flapping back to one already reviewed) is not offered again while
+    /// that review is recent. Bounded per configured report.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reviewed_reports: BTreeMap<String, Vec<(String, i64)>>,
     pub native_returns: Vec<WorkflowReturn>,
+}
+
+/// Reviewed revisions remembered per owned report.
+const REVIEWED_REPORT_REVISIONS: usize = 8;
+/// How long a reviewed report state stays reviewed: a state seen again after
+/// this is offered again, so an old incident set that returns a day later is
+/// looked at once more.
+const REVIEWED_REPORT_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Record the owned-report revisions the cursor holds now. Called at every
+/// check before offers are filtered, so each reviewed or attempted revision is
+/// remembered, with the last time it was the reviewed state. Reports no
+/// longer selected are forgotten.
+fn remember_reviewed_reports(p: &mut Parent, now: i64) {
+    let configured: std::collections::BTreeSet<String> = p
+        .contract
+        .reports
+        .iter()
+        .map(|source| format!("report:{}", source.id))
+        .collect();
+    p.reviewed_reports.retain(|key, _| configured.contains(key));
+    for key in &configured {
+        let Some(revision) = p.seen.get(key) else {
+            continue;
+        };
+        let history = p.reviewed_reports.entry(key.clone()).or_default();
+        history.retain(|(known, _)| known != revision);
+        history.push((revision.clone(), now));
+        let excess = history.len().saturating_sub(REVIEWED_REPORT_REVISIONS);
+        history.drain(..excess);
+    }
+}
+
+/// An owned-report offer whose exact state was reviewed recently: nothing
+/// actionable is new, so no batch (and no model turn) is offered for it.
+fn reviewed_recently(p: &Parent, offer: &Offer, now: i64) -> bool {
+    p.reviewed_reports.get(&offer.key).is_some_and(|history| {
+        history.iter().any(|(revision, at)| {
+            *revision == offer.revision && now.saturating_sub(*at) < REVIEWED_REPORT_WINDOW_MS
+        })
+    })
 }
 
 const OFFER_ENVELOPE_BYTES: usize = 16384;
@@ -649,6 +696,7 @@ pub(in crate::store) fn configure_on(
             last_success_at_unix_ms: None,
             observation_renewal: None,
             seen: BTreeMap::new(),
+            reviewed_reports: BTreeMap::new(),
             native_returns: vec![],
         },
     )
@@ -1676,9 +1724,16 @@ impl Store {
                 .filter(|offer| p.seen.get(&offer.key) != Some(&offer.revision))
                 .collect();
         }
+        // An incident set equal to one already reviewed (the same incidents,
+        // states and severities; text is not part of the revision) offers
+        // nothing new, even when another set was reviewed in between.
+        remember_reviewed_reports(&mut p, now);
         lanes[2] = report_offers
             .into_iter()
-            .filter(|offer| p.seen.get(&offer.key) != Some(&offer.revision))
+            .filter(|offer| {
+                p.seen.get(&offer.key) != Some(&offer.revision)
+                    && !reviewed_recently(&p, offer, now)
+            })
             .collect();
         let mut progress_next = None;
         if c.activation.lane == HeartbeatLane::SessionProgress && p.contract.session_progress {
