@@ -295,7 +295,8 @@ def retired_before_send(binary):
     finally:j.close()
 
 
-def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False, codex_empty=False, codex_web=False):
+def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False, codex_empty=False, codex_web=False,
+                       steered=False):
     from warm_controller_io import Warm
 
     class RelayCreation(Warm):
@@ -361,6 +362,76 @@ def first_hop_creation(binary, *, unknown=False, withdrawn=False, portable=False
                     '$.native_input_accepted',json('true')) WHERE id=?""",
                     (json.dumps({"kind":"body","being_ref":"dm:being:v1:"+"A"*43,"embodiment_id":"embodiment:fixture"}), parent["instruction"]))
             assert not j.row("SELECT 1 FROM native_input_receipts WHERE update_id=?", (original,))
+        if steered:
+            import sqlite3
+            # The second original was steered into the running Claude root's
+            # turn: its receipt is the steer's (accepted on that turn under the
+            # root's anchor), never a native_input_accepted of its own.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                root = parent["instruction"]
+                turn, native, execution = db.execute(
+                    "SELECT json_extract(doc,'$.local_turn'), json_extract(doc,'$.native_thread'),"
+                    " json_extract(doc,'$.target_execution') FROM interaction_instructions WHERE id=?",
+                    (root,)).fetchone()
+                db.execute("INSERT OR REPLACE INTO bot_state(key,value) VALUES(?,?)",
+                           (f'execution_root:{turn}', json.dumps(root)))
+                steer, = db.execute("SELECT i.id FROM interaction_instructions i JOIN interaction_sources x"
+                                    " ON x.id=i.input_id WHERE x.update_id=?", (unrelated,)).fetchone()
+                db.execute("DELETE FROM interaction_direct_parents WHERE instruction=?", (steer,))
+                db.execute("DELETE FROM native_input_receipts WHERE update_id=?", (unrelated,))
+                db.execute("UPDATE incoming_updates SET status='handled',turn_id=NULL WHERE update_id=?", (unrelated,))
+                db.execute("""UPDATE interaction_instructions SET phase='accepted', doc=json_remove(json_set(doc,
+                    '$.local_turn',?,'$.native_thread',?,'$.native_turn',?,'$.target_execution',json(?)),
+                    '$.native_input_accepted') WHERE id=?""",
+                    (turn, native, f'gateway:claude:{root}', execution, steer))
+            selection = {'harness': 'codex', 'model': 'astra-fixture', 'effort': 'high'}
+            owner = {'input_ref': unrelated, 'origin_topic': 7, 'name': 'Independent Work',
+                     'reason': 'The steered original explicitly requests a separate topic.',
+                     'context_selectors': [], 'empty_profile': selection}
+            # A steer whose anchor names another root is refused, before any effect.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn','gateway:claude:other')"
+                           " WHERE id=?", (steer,))
+            refused = j.read('creation', 'empty', json.dumps(owner), ok=False)
+            assert 'no current accepted native receipt' in json.dumps(refused), refused
+            assert j.topic_calls == 0
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("UPDATE interaction_instructions SET doc=json_set(doc,'$.native_turn',?) WHERE id=?",
+                           (f'gateway:claude:{root}', steer))
+            # The receipt lasts as long as its native session (M5 review r5).
+            def later_turn(thread):
+                with sqlite3.connect(j.root / "state.sqlite") as db:
+                    return db.execute("""INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,completed_at,
+                        execution_harness,execution_generation,native_thread_id)
+                        SELECT session_id,from_user_id,'later','completed',started_at,started_at,'claude',
+                               execution_generation,? FROM turns WHERE id=?""", (thread, turn)).lastrowid
+            # A renewal recorded after the receipt's turn invalidates it at
+            # once, before any successor session answers.
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("""INSERT INTO claude_native_renewals(session_id,generation,predecessor_turn,original)
+                    SELECT session_id,execution_generation,id,'renewal-original' FROM turns WHERE id=?""", (turn,))
+            refused = j.read('creation', 'empty', json.dumps(owner), ok=False)
+            assert 'renewed' in json.dumps(refused), refused
+            assert j.topic_calls == 0
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("DELETE FROM claude_native_renewals WHERE original='renewal-original'")
+            # A successor session that already answered: refused too.
+            successor = later_turn('successor-native-session')
+            refused = j.read('creation', 'empty', json.dumps(owner), ok=False)
+            assert 'renewed' in json.dumps(refused), refused
+            assert j.topic_calls == 0
+            with sqlite3.connect(j.root / "state.sqlite") as db:
+                db.execute("DELETE FROM turns WHERE id=?", (successor,))
+            # Later turns of the same native session keep it valid.
+            later_turn(native)
+            later_turn(native)
+            created = j.read('creation', 'empty', json.dumps(owner))['result']
+            assert created['kind'] == 'created_empty_destination' and created['selector'] == 't77', created
+            assert created['binding']['model'] == 'astra-fixture'
+            assert j.topic_calls == 1
+            assert j.read('creation', 'status-original', str(unrelated))['result']['phase'] == 'ready'
+            print('PASS an original steered into a running Claude turn creates a topic by its steer receipt')
+            return
         refs = {'input_ref': original}
         args = {**refs, 'name': 'Independent Work', 'reason': 'The original explicitly requests a separate topic.',
                 'context_selectors': []}
@@ -1664,6 +1735,7 @@ if __name__=='__main__':
     first_hop_creation(binary, portable=True)
     first_hop_creation(binary, codex_empty=True)
     first_hop_creation(binary, codex_empty=True, codex_web=True)
+    first_hop_creation(binary, portable=True, codex_empty=True, steered=True)
     first_hop_creation(binary, unknown=True)
     first_hop_creation(binary, withdrawn=True)
     for harness in ("antigravity", "claude", "qwen", "minimax"):
