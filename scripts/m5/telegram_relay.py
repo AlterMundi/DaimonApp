@@ -4,7 +4,8 @@
 The test entry (the new core's host) speaks plain HTTP only. This relay listens
 on loopback, adds the bot token read from a file (it never appears in a
 command line or in the core's configuration) and forwards only the writes the
-entry makes, only to the one test conversation:
+entry makes (messages and drafts, never reactions), only to the one test
+conversation:
 
   telegram_relay.py --token-file FILE --listen 127.0.0.1:PORT --chat CHAT --thread THREAD
 
@@ -18,7 +19,9 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ALLOWED = {'sendMessage', 'sendMessageDraft', 'setMessageReaction'}
+# No reactions (M5 review r1): a reaction carries no topic, so the per-topic
+# filter below could not keep it inside the test topic.
+ALLOWED = {'sendMessage', 'sendMessageDraft'}
 
 
 def main():
@@ -58,8 +61,7 @@ def main():
             if method not in ALLOWED or not self.path.startswith('/bot/'):
                 print(json.dumps({'refused': method}), file=log)
                 return self.reply(403, {'ok': False, 'description': f'relay: {method} not allowed'})
-            if payload.get('chat_id') != a.chat or (method != 'setMessageReaction'
-                                                     and payload.get('message_thread_id') != a.thread):
+            if payload.get('chat_id') != a.chat or payload.get('message_thread_id') != a.thread:
                 print(json.dumps({'refused': method, 'reason': 'not the test conversation'}), file=log)
                 return self.reply(403, {'ok': False, 'description': 'relay: not the test conversation'})
             req = urllib.request.Request(f'https://api.telegram.org/bot{token}/{method}', data=body,

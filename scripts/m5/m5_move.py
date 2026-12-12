@@ -4,10 +4,12 @@
 
   m5_move.py PLAN.json preflight     read-only checks, no flag step
   m5_move.py PLAN.json r2            move the conversation to the new core
-  m5_move.py PLAN.json say-new TEXT  a live message on the new core's web entry
+  m5_move.py PLAN.json restore-check the topic's isolated restore, exact (before R2)
+  m5_move.py PLAN.json say-new TEXT [EXPECT]  a message on the new core; waits for its final reply
+  m5_move.py PLAN.json close         final owner old, nothing of other topics, no Telegram post
   m5_move.py PLAN.json r3            roll it back to the old engine
   m5_move.py PLAN.json control-new OP stop or resume on the new core's web entry
-  m5_move.py PLAN.json say-old TEXT  a live message on the old engine (owner socket)
+  m5_move.py PLAN.json say-old TEXT [EXPECT]  a message via the owner socket; waits for its final reply
   m5_move.py PLAN.json status        owner, handover, journal and both views
 
 PLAN.json names the binaries, the flag store, the old engine's config (live)
@@ -19,6 +21,7 @@ text or account details.
 """
 import gzip
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -173,8 +176,8 @@ def old_can_serve():
         import tomllib
         with open(PLAN['gateway_config'], 'rb') as f:
             topics = (tomllib.load(f).get('engine_flag') or {}).get('topics') or []
-        if KEY not in topics and '*' not in topics:
-            reasons.append('not opted in: [engine_flag] topics of the running Gateway lacks it')
+        if topics != [KEY]:
+            reasons.append(f'not opted in alone: [engine_flag] topics of the running Gateway is {topics}, not [{KEY!r}]')
     return {'servable': not reasons, 'reasons': reasons, 'last_turn': last and [last[0], last[1]],
             'native': 'fresh' if not native else ('resumable' if native[2] else 'unresumable')}
 
@@ -270,6 +273,11 @@ def r2():
     hid = h['id']
     record('r2.begin', handover=hid, revision=rev)
     try:
+        if LIVE:
+            # R2's explicit step (M5 review r1): the topic's open session
+            # requests enter the ledger before its owner changes.
+            prepared = cli(PLAN['gateway'], 'continuity', 'prepare-r2', '--config', PLAN['gateway_config'], '--topic', KEY)
+            record('r2.prepared', handover=hid, registered=len(prepared.get('registered', [])))
         wait('old engine at rest', lambda: old_at_rest(old_view('rest')), 600)
         flag('at-rest', hid)
         evidence = PLAN.get('writer_evidence', 'not-declared')
@@ -411,25 +419,46 @@ def r3():
     return owner()
 
 
-def say_new(text):
+def contains(text, expect):
+    return expect is None or expect.lower() in (text or '').lower()
+
+
+def say_new(text, expect=None):
+    """One message on the new core's web entry. Waits for the final visible
+    reply, linked to this original (the web answer that covers it), from
+    exactly one turn; checks its content when EXPECT is given."""
     if owner().get('engine') != 'new':
         raise Anomaly('the new core does not own the conversation')
-    before = set(new_view())
     client_id = f'm5-{uuid.uuid4()}'
     sent = http('POST', f'/v1/conversations/{KEY}/messages', {'text': text, 'client_id': client_id})
     original = sent.get('original')
     if not original:
         raise Anomaly(f'not accepted on the new core: {sent}')
 
-    def answered():
-        mine = [o for d, o in new_view().items() if d not in before]
-        return mine and all(o.get('outcome') == 'settled' and o.get('answers', 0) >= 1 for o in mine) and mine
-    mine = wait('the new core answers', answered, PLAN.get('turn_timeout', 600))
-    web = http('GET', f'/v1/conversations/{KEY}/messages')
-    web = web.get('messages', []) if isinstance(web, dict) else web
-    shown = [m for m in web if original in (m.get('covers') or []) or m.get('reply_to') == client_id]
-    record('say-new', original=original, answers=[o.get('answers') for o in mine], parts=len(shown))
-    return {'original': original, 'answer': [m.get('text') for m in shown]}
+    def final():
+        o = next((x for x in http('GET', '/v1/observe').get('originals', []) if x.get('id') == original), None)
+        if not o or o.get('outcome') != 'settled':
+            return None
+        web = http('GET', f'/v1/conversations/{KEY}/messages')
+        web = web.get('messages', []) if isinstance(web, dict) else web
+        mine = [m for m in web if m.get('kind') == 'answer' and original in (m.get('covers') or [])]
+        # Every part of its one answer is published (a reply still being
+        # written is not final).
+        if not mine or len(mine) < max(m.get('parts', 1) for m in mine):
+            return None
+        return o, mine
+    o, mine = wait('the final visible reply on the new core', final, PLAN.get('turn_timeout', 600))
+    deliveries = {m.get('delivery') for m in mine}
+    answer = '\n'.join(m.get('text') or '' for m in sorted(mine, key=lambda m: m.get('part', 0)))
+    if len(deliveries) != 1 or o.get('answers') != 1:
+        raise Anomaly(f'not exactly one visible reply: deliveries={len(deliveries)} answers={o.get("answers")}')
+    if 'daimon-result' in answer:
+        raise Anomaly('a declaration reached the visible reply')
+    if not contains(answer, expect):
+        raise Anomaly(f'the reply does not contain the expected word: {answer[:300]!r}')
+    record('say-new', original=original, client=client_id, delivery=next(iter(deliveries)), parts=len(mine),
+           expected=expect is not None, matched=contains(answer, expect))
+    return {'original': original, 'answer': answer}
 
 
 def control_new(op):
@@ -444,7 +473,13 @@ def control_new(op):
     return {'reply': out, 'stopped': conv.get('stopped'), 'stop_state': conv.get('stop_state')}
 
 
-def say_old(text):
+def say_old(text, expect=None):
+    """One input through the owner socket (as DaimonApp sends it), routed to
+    this conversation on the old engine. Waits for the final visible reply:
+    the routed instruction's own turn completed with its answer, the reply
+    linked to the instruction by that turn, exactly one answer turn; checks
+    its content when EXPECT is given."""
+    import sqlite3
     if owner().get('engine') != 'old':
         raise Anomaly('the old engine does not own the conversation')
     if not LIVE:
@@ -455,17 +490,105 @@ def say_old(text):
                'client': {'surface': 'deploy-canary'}}
     submitted = control('input', 'submit', json.dumps(request))['result']
     routing = submitted.get('routing') or {}
-    if routing.get('label') != PLAN['selector'] or not routing.get('instruction'):
-        raise Anomaly(f'not routed to {PLAN["selector"]}: {submitted.get("phase")} {routing}')
+    if not routing.get('instruction'):
+        raise Anomaly(f'not routed: {submitted.get("phase")} {routing}')
     instruction = routing['instruction']
+    import tomllib
+    with open(PLAN['gateway_config'], 'rb') as f:
+        db_path = tomllib.load(f)['db_path']
+    chat, thread = (int(x) for x in KEY.split(':'))
 
-    def delivered():
-        d = control('input', 'delivery', instruction)['result']
-        return (d.get('incorporation') or {}).get('state') == 'verified' and d
-    d = wait('the old engine answers', delivered, PLAN.get('turn_timeout', 600))
-    record('say-old', instruction=instruction, incorporation=d['incorporation']['state'],
-           publication=(d.get('publication') or {}).get('state'))
-    return {'instruction': instruction, 'delivery': d}
+    def final():
+        db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+        try:
+            row = db.execute(
+                "SELECT i.phase, json_extract(i.doc,'$.local_turn'), s.chat_id, s.thread_id FROM interaction_instructions i"
+                " JOIN sessions s ON s.id=i.session_id WHERE i.id=?1", (instruction,)).fetchone()
+            if not row or row[1] is None:
+                return None
+            if (row[2], row[3]) != (chat, thread):
+                raise Anomaly(f'routed to another topic: {row[2]}:{row[3]}')
+            turn = db.execute('SELECT status, assistant_text FROM turns WHERE id=?1', (row[1],)).fetchone()
+            if not turn or turn[0] in ('running', 'queued', 'pending'):
+                return None
+            if turn[0] != 'completed':
+                raise Anomaly(f'the answer turn ended {turn[0]}')
+            turns = db.execute("SELECT COUNT(*) FROM interaction_instructions WHERE id=?1 AND json_extract(doc,'$.local_turn') IS NOT NULL",
+                               (instruction,)).fetchone()[0]
+            return row[0], row[1], turn[1] or '', turns
+        finally:
+            db.close()
+    phase, turn, answer, turns = wait('the final reply on the old engine', final, PLAN.get('turn_timeout', 600))
+    d = control('input', 'delivery', instruction)['result']
+    # What the person sees: the answer without its declaration.
+    body = answer.split('<daimon-result>')[0].strip()
+    if turns != 1 or not body:
+        raise Anomaly(f'not exactly one visible reply (turns={turns}, empty={not body})')
+    if not contains(body, expect):
+        raise Anomaly(f'the reply does not contain the expected word: {body[:300]!r}')
+    record('say-old', instruction=instruction, turn=turn, phase=phase,
+           incorporation=(d.get('incorporation') or {}).get('state'),
+           publication=(d.get('publication') or {}).get('state'), expected=expect is not None,
+           matched=contains(body, expect))
+    return {'instruction': instruction, 'turn': turn, 'answer': body}
+
+
+def restore_check():
+    """Before R2 (M5 review r1): the topic's own isolated restore, against
+    its originals: export, restore into an empty directory, verify exactly."""
+    out = WORK / f'restore-{int(time.time() * 1000)}'
+    b, report = old_export(out.with_suffix('.json.gz'))
+    restored = cli(PLAN['gateway'], 'continuity', 'restore', out.with_suffix('.json.gz'), '--into', out, '--store-only',
+                   '--floor-gb', PLAN.get('floor_gb', 100), ok=False)
+    if not isinstance(restored, dict) or not (restored.get('verify') or {}).get('store_restored_exactly'):
+        raise Anomaly(f'the isolated restore is not exact: {str(restored)[:400]}')
+    record('restore-check', originals=len(b['contract'].get('originals', [])),
+           rows=report['bundles'][0]['summary']['rows_carried'])
+    return {'originals': len(b['contract'].get('originals', [])), 'exact': True}
+
+
+def close():
+    """At close (M5 review r1): the final owner is the old engine with no
+    handover, the originals created during the stay are in the old store,
+    nothing of other topics is in the flag store, no Telegram post went out.
+    Only then may the test engine be retired."""
+    own, handover = owner(), flag('handover', KEY)
+    if own.get('engine') != 'old' or handover:
+        raise Anomaly(f'not back on the old engine at rest: {own} {handover}')
+    owners = flag('owners') or []
+    others = [k for k, _ in owners if k != KEY]
+    journal = flag('journal', KEY) or []
+    events = obligations()
+    import sqlite3
+    with sqlite3.connect(f'file:{PLAN["flag_store"]}?mode=ro', uri=True) as db:
+        foreign = db.execute('SELECT COUNT(*) FROM obligations WHERE requester<>?1 AND executor<>?1', (KEY,)).fetchone()[0]
+        foreign += db.execute('SELECT COUNT(*) FROM journal WHERE conversation<>?1', (KEY,)).fetchone()[0]
+    stay = [d for d in (json.loads(l) for l in open(WORK / 'moves.jsonl')) if d['event'] == 'say-new']
+    b = old_view('close')
+    have = set(originals_view(b))
+    # Each message of the stay is in the old store under its web identity.
+    missing = [s['client'] for s in stay if f'conversation:{s["client"]}' not in have]
+    posts = 0
+    log = PLAN.get('relay_log')
+    if log and os.path.exists(log):
+        posts = sum(1 for l in open(log) if '"method"' in l)
+    problems = []
+    if others or foreign:
+        problems.append(f'other topics in the flag store: owners={others} rows={foreign}')
+    if journal:
+        problems.append(f'journal not empty: {len(journal)}')
+    if events['undelivered']:
+        problems.append(f'undelivered ledger events: {events["undelivered"]}')
+    if posts:
+        problems.append(f'{posts} Telegram posts went out')
+    if missing:
+        problems.append(f'originals of the stay missing in the old store: {missing}')
+    record('close', owner=own.get('engine'), revision=own.get('revision'), stay_originals=len(stay),
+           old_originals=len(have), other_topics=len(others), foreign_rows=foreign, telegram_posts=posts,
+           problems=len(problems))
+    if problems:
+        raise Anomaly('; '.join(problems))
+    return {'owner': own, 'stay_originals': len(stay), 'retire_test_engine': True}
 
 
 def status():
@@ -483,8 +606,10 @@ if __name__ == '__main__':
     step = sys.argv[2]
     try:
         result = {'preflight': preflight, 'r2': r2, 'r3': r3, 'status': status,
-                  'say-new': lambda: say_new(sys.argv[3]), 'say-old': lambda: say_old(sys.argv[3]),
-                  'control-new': lambda: control_new(sys.argv[3])}[step]()
+                  'say-new': lambda: say_new(sys.argv[3], (sys.argv[4:] or [None])[0]),
+                  'say-old': lambda: say_old(sys.argv[3], (sys.argv[4:] or [None])[0]),
+                  'control-new': lambda: control_new(sys.argv[3]), 'restore-check': restore_check,
+                  'close': close}[step]()
         print(json.dumps({'ok': True, 'step': step, 'result': result}, default=str))
     except Anomaly as e:
         print(json.dumps({'ok': False, 'step': step, 'anomaly': str(e)}))

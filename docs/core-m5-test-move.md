@@ -340,31 +340,50 @@ canary verified, watch ok. The m5 units are stopped.
 
 ## Re-run on a conversation the old engine can serve (prepared, not run)
 
-M5 is proven only when a conversation the old engine serves makes the whole
-round trip. Prerequisite: PR #1539 (the live-run findings 2-5) on master.
+M5's first stage is proven only when a conversation the old engine serves
+makes the whole round trip with its context (SabioAstra, M5 review r1).
+Prerequisite: PR #1539 on master (findings 2-5, read-only export with an
+explicit `prepare-r2`, the native receiver's rule on R3, and C3 on the way
+back: the turns the other engine served reach the old native session once,
+as attributed history, before the next turn's input).
 
 **Conversation.** A new, dedicated test topic "M5 Test" in the same chat,
-created through the Gateway's own topic-creation route with a fresh Claude
-session: the owner creation command (`creation empty`, an empty topic with
-the `claude` worker profile, no imported context). That route needs one
-real human original to attribute the creation to (`input_ref`, the
-Telegram update of the human's request, and the topic it arrived in); the
-Gateway never creates a topic without one, and none exists for this test, so
-the topic is created once Nicolás asks for it. The selector of a multiword
-title is its stable `#tTHREAD`.
+created through the Gateway's own topic-creation route (owner creation,
+`creation empty`, the `claude` worker profile, a fresh session, no imported
+context). The route attributes the creation to one real human original
+(`input_ref` and its topic); the topic is created when Nicolás asks for it.
+Its selector is the stable `#tTHREAD`.
 
-**Preflight now checks the old engine can serve it** (`old_can_serve`): the
-last turn did not fail with `topic_native_session_unavailable`, the native
-session the old engine would resume has its scope and body (turns an R3
-imported are history only and ignored), and the conversation is opted in to
-the flag in the running Gateway. R2 refuses to begin otherwise. On StopTest
-it reports: last turn 14628 failed `topic_native_session_unavailable`, not
-opted in.
+**Driver.** `say-old` and `say-new` wait for the final visible reply, linked
+to the original they sent (on the old engine: the routed instruction's own
+turn completed with its answer; on the new core: the web answer covering the
+original, every part published), require exactly one answer turn, refuse a
+declaration in the visible text and check the expected word (`EXPECT`).
+`preflight` and `r2` check that the old engine can serve the conversation
+and that it is opted in. `r2` runs `prepare-r2` after `begin`.
+`restore-check` restores the topic in isolation and verifies it exactly.
+`close` checks the end state before the test engine is retired. The relay
+forwards messages and drafts only, never reactions.
 
-**Templates** (`~/.local/state/daimon-core-m5/`): `gateway-engine-flag.toml.in`
-opts in only `@KEY@` (`topics = ["@KEY@"]`) on a fresh store
-`flag-m5-rerun.sqlite`; `entry.json.in` and `plan.json.in` take `@KEY@`,
-`@CHAT@`, `@THREAD@` (selector `t@THREAD@`), `@PKG@`, `@RELEASE@`.
+**Sequence, with the review's checks** (W1, W2: two words chosen at run
+time, never used before):
+
+| Stage | Step | Check |
+|---|---|---|
+| Before R2 | `say-old "reply with one short sentence"` | a real old-engine answer, one reply |
+| | `say-old "remember the word W1; reply OK"` | taught on the old engine |
+| | `restore-check` | the topic's isolated restore is exact |
+| | `preflight` | servable; only this topic opted in |
+| R2 | `r2` | prepared, verify clean, owner `new` revision 1, ledger receipted |
+| After R2 | `say-new "which word did I ask you to remember before? word only" W1` | the new core recalls W1 without being told |
+| | `say-new "remember the word W2; reply OK"` | taught on the new core |
+| | `control-new stop`, `control-new resume` | stopped, then serving |
+| R3 | `r3` | owner `old` revision 2, nothing lost, ledger receipted |
+| After R3 | `say-old "which word did I ask you to remember on the other engine? word only" W2` | the old engine recalls W2 (C3) |
+| Close | `close` | final owner `old`, handover released, the stay's originals in the old store, nothing of other topics in the flag store, zero Telegram posts; only then stop the units |
+
+Each question gets exactly one visible reply attributable to its turn. If
+W2 is not recalled after R3, C3 is still open and the stage fails.
 
 **Commands** (CHAT=160773344; UPDATE and ORIGIN_TOPIC from the human's
 request; THREAD from the creation result):
@@ -372,44 +391,33 @@ request; THREAD from the creation result):
 ```sh
 R=$(readlink -f /srv/development/debian/releases/daimon-gateway/current)
 G="$R/daimon-gateway --control $R/gateway.toml"
-# 1. Create the topic (Gateway's own route, fresh Claude session)
 $G creation empty '{"input_ref": UPDATE, "origin_topic": ORIGIN_TOPIC, "name": "M5 Test",
   "reason": "Dedicated test topic for the core M5 move and rollback", "empty_profile": {"harness": "claude"},
   "context_selectors": []}'
-$G creation status-original UPDATE          # phase ready, topic THREAD
-# 2. The old engine answers there first (flagless Gateway, before anything else)
-python3 -I $PKG/scripts/m5_move.py $ST/plan.json say-old "M5 Test: reply with one short sentence."
-#    (plan.json filled from plan.json.in with KEY=CHAT:THREAD; the driver
-#     waits for the delivery to be verified; then check the answer turn
-#     completed with `$M status` and the store, before step 3)
-# 3. Flag, opted in for this topic only, on a fresh store
+$G creation status-original UPDATE           # phase ready, topic THREAD
+# plan.json / entry.json from the templates with KEY=CHAT:THREAD
+M="python3 -I $PKG/scripts/m5_move.py $ST/plan.json"
+$M say-old "M5 Test: reply with one short sentence."
+$M say-old "M5 Test: remember the word W1 and reply OK." OK
+# the flag, opted in for this topic only, on a fresh store
 T=~/.config/daimon-deploy/gateway/gateway.toml.in; cp $T $T.before-m5-rerun
 sed "s|@KEY@|CHAT:THREAD|" $ST/gateway-engine-flag.toml.in >> $T
 python3 $DDIR/daimon_deploy.py gateway tag --push
 python3 $DDIR/daimon_deploy.py gateway build --tag gateway-2026.12.DD.N
 python3 $DDIR/daimon_deploy.py gateway deploy --tag gateway-2026.12.DD.N --launch   # canary verified, watch ok
-# 4. Package from master (with #1539) + this branch; entry/plan from the templates; units
+# fill plan.json again from the template: @RELEASE@ is now the flagged release
+# package from master (#1539 merged) + this branch; relay and entry units
 systemd-run --user --unit=daimon-core-m5-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
   --token-file "$TOKEN_FILE" --listen 127.0.0.1:18796 --chat CHAT --thread THREAD --log $ST/relay.log
 systemd-run --user --unit=daimon-core-m5 --collect $PKG/bin/daimon-test-entry $ST/entry.json
-# 5. The move
-M="python3 -I $PKG/scripts/m5_move.py $ST/plan.json"
-$M status; $M preflight            # old_can_serve.servable must be true
+$M restore-check; $M preflight; $M status
 $M r2
-$M say-new "M5 Test: remember the code word lapacho; reply in one sentence."
-$M say-new "M5 Test: which code word did I ask you to remember? Answer with the word only."
+$M say-new "M5 Test: which word did I ask you to remember before? Answer with the word only." W1
+$M say-new "M5 Test: remember the word W2 and reply OK." OK
 $M control-new stop; $M control-new resume
-$M say-new "M5 Test: reply with the word resumed."
 $M r3
-$M say-old "M5 Test: which code word did I ask you to remember on the new core? Answer with the word only."
-$M status
-systemctl --user stop daimon-core-m5 daimon-core-m5-relay
-# 6. Flag stays only if inert for every other conversation: owners = [the test topic];
-#    obligations rows only of the test topic. Otherwise restore $T.before-m5-rerun and redeploy.
+$M say-old "M5 Test: which word did I ask you to remember on the other engine? Answer with the word only." W2
+$M close && systemctl --user stop daimon-core-m5 daimon-core-m5-relay
+# the flag stays only if owners = [CHAT:THREAD] and nothing of other topics is in the store
+# (close checks it); otherwise restore $T.before-m5-rerun and redeploy
 ```
-
-Expected risk to watch at step 5's last message: the old engine resumes its
-own pre-move native session (R3's imported turns are history only), so the
-code word may be in its history rows but not in its native context. If so,
-that is a C3 finding (the way back needs a continuity seed for the old
-engine), recorded as such.
