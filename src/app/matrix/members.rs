@@ -118,16 +118,31 @@ pub(super) fn parse(own: &str, value: Value) -> Result<Vec<LiveTarget>> {
     Ok(targets)
 }
 
+/// The owner body as the host reads it: exactly its being and embodiment,
+/// the same closed form every other host mode receives. The configured
+/// `kind` tag is Gateway configuration, not part of the host selection, and
+/// the host refuses a selection that carries it.
+fn host_source(source: &MatrixDestination) -> Result<Value> {
+    match source {
+        MatrixDestination::Body {
+            being_ref,
+            embodiment_id,
+        } => Ok(json!({"being_ref":being_ref,"embodiment_id":embodiment_id})),
+        MatrixDestination::Being { .. } => {
+            bail!("{UNAVAILABLE}: the configured source is not an owner body")
+        }
+    }
+}
+
 /// Resolve the current members now. Used for every send; refreshes the cache.
 pub(super) async fn resolve(transport: &MatrixTransportConfig) -> Result<Vec<LiveTarget>> {
-    let resolved = host_command_mode(
-        transport,
-        &json!({"source":transport.source}),
-        Some("--members"),
-    )
-    .await
-    .map_err(|error| anyhow!("{UNAVAILABLE}: {error}"))
-    .and_then(|raw| parse(transport.source.being(), raw));
+    let resolved = match host_source(&transport.source) {
+        Ok(source) => host_command_mode(transport, &json!({"source":source}), Some("--members"))
+            .await
+            .map_err(|error| anyhow!("{UNAVAILABLE}: {error}"))
+            .and_then(|raw| parse(transport.source.being(), raw)),
+        Err(error) => Err(error),
+    };
     let key = cache_key(transport);
     let mut cache = CACHE.lock().expect("Matrix members cache poisoned");
     cache.retain(|_, (at, _)| at.elapsed() <= CACHE_TTL);
@@ -249,6 +264,8 @@ mod tests {
 import json, sys
 assert sys.argv[-1] == "--members", sys.argv
 source = json.load(sys.stdin)["source"]
+# The real operator closes the selection to exactly these fields.
+assert set(source) == {"being_ref", "embodiment_id"}, source
 with open(sys.argv[1]) as f:
     members = json.load(f)
 print(json.dumps(dict(schema="daimon-gateway.matrix-members/v1", tribe_ref="tribe:fixture", members=members)))
