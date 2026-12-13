@@ -1446,7 +1446,7 @@ async fn engine_flag_web_control(app: &App, item: &daimon_engine_flag::JournalEn
 /// direct admission of the requester, so a handover waits for it.
 async fn deliver_obligation_events(app: &App) {
     use crate::store::CrossReturn;
-    use daimon_engine_flag::EventKind;
+    use daimon_engine_flag::{EffectAdmission, EventKind};
     let Ok(events) = app.shared.engine_flag.pending_events() else {
         return;
     };
@@ -1468,6 +1468,20 @@ async fn deliver_obligation_events(app: &App) {
             _ => continue,
         };
         let _confirm = app.shared.engine_flag.confirm_on_drop(route);
+        // Under the admission, the ledger orders this event's first
+        // admission against the requester's withdrawal (cross-check item 5):
+        // withdrawn first, the local transaction suppresses it unless it
+        // already holds the return; admitted first, the return stands. The
+        // local transaction also re-checks the request and its epoch.
+        let withdrawn = match app.shared.engine_flag.admit_effect(&e.event_id) {
+            Ok(EffectAdmission::Admitted) => false,
+            Ok(EffectAdmission::Withdrawn) => true,
+            Ok(EffectAdmission::Delivered(_)) => continue,
+            Err(error) => {
+                tracing::warn!(event = %e.event_id, "Cross-engine result not admitted yet: {error:#}");
+                continue;
+            }
+        };
         let executor = conversation_key(e.obligation.executor.as_str()).unwrap_or(requester);
         let status = match e.kind {
             EventKind::Completed => "Worker-declared current completed coverage.",
@@ -1485,7 +1499,7 @@ async fn deliver_obligation_events(app: &App) {
             text,
             executor,
             &config,
-            e.obligation.state == "withdrawn",
+            withdrawn,
         );
         match applied {
             Ok(CrossReturn::Suppressed(reason)) => {

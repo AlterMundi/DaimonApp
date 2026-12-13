@@ -1,0 +1,444 @@
+//! Cross-check of the 2026-12-13 review, the flag store and obligation
+//! ledger items:
+//!
+//! - item 3: compaction never deletes a claimed journal item its engine has
+//!   not applied;
+//! - item 5: the first admission of an event's effect and the requester's
+//!   withdrawal are ordered durably; whichever came first stands;
+//! - item 8: the ledger reads `<daimon-result>` by the shared contract
+//!   (the same table the core runs);
+//! - item 9: a store created before `obligations.epoch` and
+//!   `obligations.withdrawn_at` is migrated in one transaction; foreign
+//!   keys are enforced.
+
+#[path = "../../daimon-core/tests/common/declaration_cases.rs"]
+mod cases;
+
+use daimon_engine_flag::{
+    ConversationKey, EffectAdmission, Engine, EntryPoint, EventKind, FlagStore, IngressKind,
+    Obligation, declaration, declared_disposition,
+};
+use rusqlite::Connection;
+use serde_json::json;
+
+fn alpha() -> ConversationKey {
+    ConversationKey::topic(100, 7)
+}
+
+fn obligation() -> Obligation {
+    Obligation {
+        id: "req-1".into(),
+        requester: alpha(),
+        executor: ConversationKey::topic(100, 8),
+        instruction: "in-1".into(),
+        author: json!({"kind": "session_request"}),
+        state: "open".into(),
+        epoch: "e1".into(),
+    }
+}
+
+/// A ledger with the obligation and one event of each kind given.
+fn ledger(s: &mut FlagStore, events: &[(&str, EventKind)]) {
+    s.register_obligation(&obligation(), 1).unwrap();
+    for (id, kind) in events {
+        s.emit(
+            "req-1",
+            id,
+            *kind,
+            &json!({"text": format!("result {id}")}),
+            Engine::New,
+            2,
+        )
+        .unwrap();
+    }
+}
+
+fn steps(s: &FlagStore) -> Vec<(String, Option<String>)> {
+    s.effect_order("req-1").unwrap()
+}
+
+fn step(name: &str, event: Option<&str>) -> (String, Option<String>) {
+    (name.into(), event.map(str::to_owned))
+}
+
+// ---- item 3 ----------------------------------------------------------------
+
+/// A claimed item whose effect is still pending survives compaction and a
+/// reopen, and is applied exactly once.
+#[test]
+fn compaction_keeps_a_claimed_item_until_its_engine_applied_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let k = alpha();
+    let seq = {
+        let mut s = FlagStore::open(&path).unwrap();
+        // The new engine receives it for a conversation the old one owns:
+        // journaled for the owner.
+        s.admit(
+            &k,
+            Engine::New,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            "u-1",
+            &json!({"text": "hi"}),
+            10,
+        )
+        .unwrap();
+        let taken = s.claim(Engine::Old, 20, 10).unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            s.cursor(&k, Engine::Old).unwrap(),
+            taken[0].seq,
+            "the cursor moved"
+        );
+        // Its retention has elapsed; it is claimed but not applied.
+        assert_eq!(
+            s.compact(1_000_000, 100).unwrap(),
+            0,
+            "a claimed, unapplied item stays"
+        );
+        taken[0].seq
+    };
+    let mut s = FlagStore::open(&path).unwrap();
+    // After the reopen (a crash before the effect) the engine applies it
+    // again, once.
+    let again = s.unapplied(Engine::Old).unwrap();
+    assert_eq!(again.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![seq]);
+    assert!(
+        s.claim(Engine::Old, 30, 10).unwrap().is_empty(),
+        "never claimed twice"
+    );
+    s.ack(Engine::Old, seq).unwrap();
+    assert!(s.unapplied(Engine::Old).unwrap().is_empty(), "applied once");
+    // Applied and old enough: now it goes.
+    assert_eq!(s.compact(1_000_000, 100).unwrap(), 1);
+    assert!(s.journal(&k).unwrap().is_empty());
+    assert!(s.unapplied(Engine::Old).unwrap().is_empty());
+    assert!(s.claim(Engine::Old, 40, 10).unwrap().is_empty());
+}
+
+// ---- item 5 ----------------------------------------------------------------
+
+/// Withdrawn before any admission: no effect, the suppression is recorded,
+/// the executor's result is kept as evidence.
+#[test]
+fn a_withdrawal_before_the_first_admission_suppresses_the_effect() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[("req-1:completed:o-2", EventKind::Completed)]);
+    assert_eq!(
+        s.withdraw(&alpha(), None, 5).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    let ev = "req-1:completed:o-2";
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        EffectAdmission::Withdrawn
+    );
+    // The receiver holds no effect: it records the suppression.
+    let r = s
+        .deliver(ev, Engine::Old, "suppressed:request withdrawn", 7)
+        .unwrap();
+    assert_eq!(r, "suppressed:request withdrawn");
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 8).unwrap(),
+        EffectAdmission::Delivered(r.clone()),
+        "settled once"
+    );
+    let events = s.obligation_events(&alpha()).unwrap();
+    assert_eq!(events[0].receipt.as_deref(), Some(r.as_str()));
+    assert_eq!(
+        events[0].body["text"], "result req-1:completed:o-2",
+        "the result is kept"
+    );
+    assert_eq!(
+        events[0].obligation.state, "withdrawn",
+        "a suppressed completion returns nothing"
+    );
+    assert_eq!(
+        steps(&s),
+        vec![step("withdrawn", None), step("suppressed", Some(ev))]
+    );
+}
+
+/// Delivered before the withdrawal: the effect stands and every later
+/// delivery returns the first receipt.
+#[test]
+fn a_delivery_before_the_withdrawal_keeps_its_first_receipt() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[("req-1:completed:o-2", EventKind::Completed)]);
+    let ev = "req-1:completed:o-2";
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 5).unwrap(),
+        EffectAdmission::Admitted
+    );
+    assert_eq!(s.deliver(ev, Engine::Old, "instr-9", 6).unwrap(), "instr-9");
+    assert!(
+        s.withdraw(&alpha(), None, 7).unwrap().is_empty(),
+        "already returned"
+    );
+    assert_eq!(s.deliver(ev, Engine::Old, "late", 8).unwrap(), "instr-9");
+    assert_eq!(
+        s.deliver(ev, Engine::Old, "suppressed:request withdrawn", 9)
+            .unwrap(),
+        "instr-9"
+    );
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 10).unwrap(),
+        EffectAdmission::Delivered("instr-9".into())
+    );
+    assert_eq!(s.obligation("req-1").unwrap().unwrap().state, "returned");
+    assert_eq!(steps(&s), vec![step("admitted", Some(ev))]);
+}
+
+/// Admitted, then withdrawn before the receipt (a crash between the effect
+/// and its receipt): the admission came first, so the retry applies and
+/// records it; it is never suppressed afterwards.
+#[test]
+fn an_admission_before_the_withdrawal_is_not_suppressed_by_it() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
+    let ev = "req-1:progress:1";
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 5).unwrap(),
+        EffectAdmission::Admitted
+    );
+    assert_eq!(
+        s.withdraw(&alpha(), None, 6).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 7).unwrap(),
+        EffectAdmission::Admitted
+    );
+    assert_eq!(s.deliver(ev, Engine::Old, "instr-3", 8).unwrap(), "instr-3");
+    assert_eq!(
+        s.deliver(ev, Engine::Old, "instr-4", 9).unwrap(),
+        "instr-3",
+        "first receipt"
+    );
+    assert_eq!(
+        steps(&s),
+        vec![step("admitted", Some(ev)), step("withdrawn", None)]
+    );
+}
+
+/// Only the requester's owner admits, as only it delivers.
+#[test]
+fn only_the_requesters_owner_admits_an_effect() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
+    assert!(s.admit_effect("req-1:progress:1", Engine::New, 5).is_err());
+    assert!(s.admit_effect("no-such-event", Engine::Old, 5).is_err());
+    assert!(steps(&s).is_empty());
+}
+
+/// The order is durable: after reopening, an event admitted before the
+/// withdrawal is still admitted, one that was not is suppressed.
+#[test]
+fn the_order_of_admission_and_withdrawal_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    let (first, second) = ("req-1:progress:1", "req-1:final:o-1");
+    {
+        let mut s = FlagStore::open(&path).unwrap();
+        ledger(
+            &mut s,
+            &[
+                (first, EventKind::Progress),
+                (second, EventKind::FinalUnconfirmed),
+            ],
+        );
+        assert_eq!(
+            s.admit_effect(first, Engine::Old, 5).unwrap(),
+            EffectAdmission::Admitted
+        );
+    }
+    {
+        let mut s = FlagStore::open(&path).unwrap();
+        assert_eq!(
+            s.withdraw(&alpha(), None, 6).unwrap(),
+            vec!["req-1".to_string()]
+        );
+    }
+    let mut s = FlagStore::open(&path).unwrap();
+    assert_eq!(
+        s.admit_effect(first, Engine::Old, 7).unwrap(),
+        EffectAdmission::Admitted
+    );
+    assert_eq!(
+        s.admit_effect(second, Engine::Old, 7).unwrap(),
+        EffectAdmission::Withdrawn
+    );
+    s.deliver(first, Engine::Old, "instr-1", 8).unwrap();
+    s.deliver(second, Engine::Old, "suppressed:request withdrawn", 8)
+        .unwrap();
+    assert_eq!(
+        steps(&s),
+        vec![
+            step("admitted", Some(first)),
+            step("withdrawn", None),
+            step("suppressed", Some(second))
+        ]
+    );
+}
+
+// ---- item 8 ----------------------------------------------------------------
+
+/// The ledger reads every shared case as the core does.
+#[test]
+fn the_ledger_reads_every_shared_case_by_the_contract() {
+    for case in cases::CASES {
+        let (visible, claim) = declaration(case.text);
+        assert_eq!(visible, case.visible, "{}: visible text", case.name);
+        assert_eq!(claim.is_some(), case.valid, "{}: validity", case.name);
+        let kind = declared_disposition(claim.as_ref(), &cases::NAMES, &cases::REQUESTS);
+        assert_eq!(
+            kind.map(EventKind::as_str),
+            case.disposition,
+            "{}: disposition",
+            case.name
+        );
+    }
+}
+
+// ---- item 9 ----------------------------------------------------------------
+
+/// The schema of a store created before `obligations.epoch` and
+/// `obligations.withdrawn_at`, with one obligation and a delivered event.
+fn pre_migration_store(path: &std::path::Path) {
+    let c = Connection::open(path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
+            revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+         CREATE TABLE journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+            entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+            taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
+         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta(key, value) VALUES('schema', '1');
+         CREATE TABLE obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
+            instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE TABLE obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
+            kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
+            receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
+         INSERT INTO obligations VALUES('req-1', '100:7', '100:8', 'in-1', '{}', 'open', 1);
+         INSERT INTO obligation_events VALUES('req-1:progress:1', 'req-1', 'progress', '{\"text\":\"p\"}', 'new', 2,
+            'instr-1', 'old', 3);",
+    )
+    .unwrap();
+}
+
+fn columns(c: &Connection, table: &str) -> Vec<String> {
+    let mut q = c.prepare("SELECT name FROM pragma_table_info(?1)").unwrap();
+    q.query_map([table], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_store_created_before_epoch_and_withdrawal_is_migrated_with_its_ids_and_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    pre_migration_store(&path);
+    let mut s = FlagStore::open(&path).unwrap();
+    let o = s
+        .obligation("req-1")
+        .unwrap()
+        .expect("the obligation kept its id");
+    assert_eq!((o.state.as_str(), o.epoch.as_str()), ("open", ""));
+    let events = s.obligation_events(&ConversationKey::new("100:7")).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_id, "req-1:progress:1");
+    assert_eq!(
+        events[0].receipt.as_deref(),
+        Some("instr-1"),
+        "the receipt is kept"
+    );
+    // The migrated columns work: a withdrawal and a new obligation's epoch.
+    assert_eq!(
+        s.withdraw(&ConversationKey::new("100:7"), None, 9).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    s.register_obligation(&obligation(), 10).unwrap();
+    assert_eq!(s.obligation("req-1").unwrap().unwrap().state, "withdrawn");
+    drop(s);
+    let c = Connection::open(&path).unwrap();
+    let cols = columns(&c, "obligations");
+    assert!(
+        cols.contains(&"epoch".to_string()) && cols.contains(&"withdrawn_at".to_string()),
+        "{cols:?}"
+    );
+    let at: Option<i64> = c
+        .query_row(
+            "SELECT withdrawn_at FROM obligations WHERE id = 'req-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(at, Some(9));
+    let version: String = c
+        .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, "2");
+    // Opening a migrated store again changes nothing.
+    FlagStore::open(&path).unwrap();
+}
+
+#[test]
+fn a_failed_migration_leaves_the_store_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flag.sqlite");
+    pre_migration_store(&path);
+    // The migration's last write fails.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER refuse BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+        .unwrap();
+    assert!(FlagStore::open(&path).is_err());
+    let c = Connection::open(&path).unwrap();
+    assert_eq!(
+        columns(&c, "obligations"),
+        [
+            "id",
+            "requester",
+            "executor",
+            "instruction",
+            "author",
+            "state",
+            "created_at"
+        ],
+        "no column added"
+    );
+    assert!(columns(&c, "obligation_log").is_empty(), "no table created");
+    let row: (String, String) = c
+        .query_row("SELECT o.id, e.receipt FROM obligations o JOIN obligation_events e ON e.obligation = o.id", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("req-1".to_string(), "instr-1".to_string()));
+    let version: String = c
+        .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, "1");
+}
+
+/// An event of an obligation the ledger does not hold is refused: the
+/// foreign key is enforced.
+#[test]
+fn an_event_of_an_unknown_obligation_is_refused() {
+    let mut s = FlagStore::memory().unwrap();
+    let refused = s.emit(
+        "no-such",
+        "no-such:progress:1",
+        EventKind::Progress,
+        &json!({}),
+        Engine::New,
+        1,
+    );
+    assert!(refused.is_err());
+    assert!(s.obligation_events(&alpha()).unwrap().is_empty());
+}
