@@ -635,8 +635,14 @@ def queued_instruction_runs_once_back_on_the_old_engine(stopped=False):
             j.answer(7, 'Alpha waits for Beta.')
             assert new.control(key, 'stop').get('status', 200) < 400
             new.wait('Beta stopped', lambda o: any(c['id'] == key and c['stop_state'] == 'stopped' for c in o['conversations']))
-        # R3 while it waits.
-        h = flag('begin', key, 'old', 600000)
+        # R3 while it waits; a stop still settling refuses the begin
+        # (retryable) until the new core has settled it.
+        h = cli(FLAG, store, 'begin', key, 'old', 600000, ok=False)
+        deadline = time.time() + 30
+        while 'id' not in h and 'settling' in json.dumps(h) and time.time() < deadline:
+            time.sleep(0.5)
+            h = cli(FLAG, store, 'begin', key, 'old', 600000, ok=False)
+        assert 'id' in h, h
         new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
         evidence = quiesce_new_engine(new, key, h['id'])
         flag('at-rest', h['id'])
@@ -778,13 +784,13 @@ class Sessions2:
         self.flag('release', h['id'])
         self.new.wait(f'{key} active', lambda _: self.new.request('GET', f'/v1/handover/rest/{key}')['rest'].get('worker'))
 
-    def r3(self, key, after_begin=None, retry_begin=False):
+    def r3(self, key, after_begin=None):
         """New -> old for one conversation; the import must read back clean.
-        `retry_begin`: a refused begin is retried until the current owner
-        lets the conversation go (crosscheck review)."""
-        h = cli(FLAG, self.store, 'begin', key, 'old', 600000, ok=not retry_begin)
+        A begin refused while a stop is still settling is retried, as the
+        driver does, until the current owner lets the conversation go."""
+        h = cli(FLAG, self.store, 'begin', key, 'old', 600000, ok=False)
         deadline = time.time() + 30
-        while retry_begin and 'id' not in h and time.time() < deadline:
+        while 'id' not in h and 'settling' in json.dumps(h) and time.time() < deadline:
             time.sleep(0.5)
             h = cli(FLAG, self.store, 'begin', key, 'old', 600000, ok=False)
         assert 'id' in h, h
@@ -1389,7 +1395,7 @@ def r3_waits_until_the_owner_settles_a_stop():
         first = cli(FLAG, x.store, 'begin', x.alpha, 'old', 600000, ok=False)
         assert 'settling' in json.dumps(first), first
         x.stop_fails['resolve'].unlink()
-        x.r3(x.alpha, retry_begin=True)
+        x.r3(x.alpha)
         assert not x.open_intents() and x.obligation_state(request) == 'withdrawn'
         with sqlite3.connect(x.store) as db:
             assert db.execute('SELECT COUNT(*) FROM obligations WHERE id=? AND withdrawn_at IS NOT NULL', (request,)).fetchone()[0] == 1
