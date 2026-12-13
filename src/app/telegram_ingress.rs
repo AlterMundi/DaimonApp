@@ -648,6 +648,20 @@ async fn run_journaled_update(app: &App, update: Update) {
 /// A return that cannot be handed now stays retained and is tried again;
 /// a conversation's later returns wait behind it.
 pub(super) async fn deliver_flag_returns(app: &App) {
+    // A refused return is tried again only once its topic's route changed.
+    for (dedup, key, refused_under, _) in app
+        .shared
+        .store
+        .engine_flag_returns_refused()
+        .unwrap_or_default()
+    {
+        if flag_return_route(app, key) != refused_under {
+            let _ = app
+                .shared
+                .store
+                .engine_flag_return_move(&dedup, ",refused,", "retained");
+        }
+    }
     let mut after = 0;
     let mut held: Vec<SessionKey> = Vec::new();
     loop {
@@ -690,6 +704,13 @@ async fn hand_flag_return(
     if app.shared.store.stop_fenced(key).unwrap_or(true) {
         return false;
     }
+    let prompt = format!(
+        "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+    );
+    // A portable topic takes it through its attributed route, by the same id.
+    if let Some((engine, worker)) = routing::portable_topic(&app.shared, key) {
+        return hand_portable_return(app, &dedup, key, human, &prompt, (engine, worker)).await;
+    }
     let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
         return false;
     };
@@ -709,9 +730,7 @@ async fn hand_flag_return(
         request: TurnRequest {
             session_key: key,
             from_user_id: human,
-            prompt: format!(
-                "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-            ),
+            prompt,
             runtime_instructions: None,
             attachments: vec![],
             review_mode: None,
@@ -747,106 +766,77 @@ async fn hand_flag_return(
     sent
 }
 
-/// A consultation from the new engine refused while requests across engines
-/// are off: one ledger event with the refusal; the retained row is closed.
-fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
-    use daimon_engine_flag::EventKind;
-    let Ok(Some(o)) = app.shared.engine_flag.obligation(obligation) else {
-        tracing::warn!(%obligation, "Refused consultation kept: its obligation is not in the ledger");
-        return;
-    };
-    let event = format!(
-        "{obligation}:{}:refused",
-        EventKind::FinalUnconfirmed.as_str()
-    );
-    let body = serde_json::json!({"text": "Refused, not run: this conversation is on the old engine, which does not take requests from the new engine yet."});
-    if let Err(error) =
-        app.shared
-            .engine_flag
-            .emit_obligation_event(&o, &event, EventKind::FinalUnconfirmed, &body)
-    {
-        tracing::warn!(%event, "Consultation refusal not in the ledger yet: {error:#}");
-        return;
-    }
-    let closed = app
-        .shared
-        .store
-        .engine_flag_return_submitted(dedup)
-        .and_then(|_| app.shared.store.engine_flag_return_answered(dedup));
-    if let Err(error) = closed {
-        tracing::warn!(%event, "Consultation refused but its row not closed: {error:#}");
-    }
+/// The route a topic's returns take now (a refusal is kept per route).
+fn flag_return_route(app: &App, key: SessionKey) -> String {
+    routing::portable_topic(&app.shared, key).map_or_else(
+        || "codex".into(),
+        |(engine, worker)| {
+            let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+            let handoffs = worker.supports_attributed_handoffs(engine);
+            format!("{}:{handoffs}:{limit:?}", engine.name())
+        },
+    )
 }
 
-/// Core rewrite entry (docs/core-rewrite-entry.md): a consultation the new
-/// core sent to a conversation of this engine was retained and handed to a
-/// turn (`obligation:<id>`). Once that turn has ended, its final answer is
-/// one event of the obligation in the ledger, classified by the shared rule;
-/// the new core delivers it to the asking conversation. A turn that ended
-/// without an answer returns that it could not answer, so the asking side
-/// never waits on a turn that is gone.
-fn answer_flag_obligations(app: &App) {
-    use daimon_engine_flag::EventKind;
-    let due = match app.shared.store.engine_flag_obligation_answers() {
-        Ok(due) => due,
-        Err(error) => {
-            tracing::warn!("Consultation answers unavailable: {error:#}");
-            return;
-        }
+/// A retained return to a portable topic: one attributed local input of
+/// the topic's route (`Store::engine_flag_return_instruction`), dispatched;
+/// the row is `routed` once dispatched, and that input's own transport
+/// carries its exposure. A permanent refusal records its cause and waits
+/// for a route change.
+async fn hand_portable_return(
+    app: &App,
+    dedup: &str,
+    key: SessionKey,
+    human: i64,
+    prompt: &str,
+    (engine, worker): (
+        crate::interaction::ForegroundEngine,
+        &crate::interaction::ForegroundConfig,
+    ),
+) -> bool {
+    let store = &app.shared.store;
+    let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+    let cause = if !worker.supports_attributed_handoffs(engine) {
+        Some(format!("{} takes no attributed handoffs", engine.name()))
+    } else {
+        limit.filter(|limit| prompt.len() > *limit).map(|limit| {
+            format!(
+                "the return exceeds the {limit}-byte attributed handoff limit of {}",
+                engine.name()
+            )
+        })
     };
-    for crate::store::ObligationAnswer {
-        dedup,
-        obligation,
-        turn,
-        status,
-        answer,
-    } in due
-    {
-        let Ok(Some(o)) = app.shared.engine_flag.obligation(&obligation) else {
-            tracing::warn!(%obligation, "Consultation answer kept: its obligation is not in the ledger");
-            continue;
-        };
-        // `authored`: the consulted side's answer as it wrote it (without
-        // its declaration), carried as `answer` so the requester keeps it
-        // with the consultation (#1575); absent when there was no answer.
-        let (kind, text, authored) =
-            match answer.filter(|a| status == "completed" && !a.trim().is_empty()) {
-                Some(answer) => {
-                    let (body, claim) = daimon_engine_flag::declaration(&answer);
-                    let claim = claim.as_ref();
-                    let kind = daimon_engine_flag::disposition([
-                        claim.is_some(),
-                        claim.is_some_and(|c| {
-                            c.covered.contains(&o.instruction) || c.requests.contains(&o.id)
-                        }),
-                        claim.is_some_and(|c| c.completed.contains(&o.id)),
-                        claim.is_some_and(|c| c.deferred.contains(&o.instruction)),
-                    ])
-                    .unwrap_or(EventKind::FinalUnconfirmed);
-                    let body = body.trim().to_string();
-                    (kind, body.clone(), Some(body))
-                }
-                None => (
-                    EventKind::FinalUnconfirmed,
-                    format!("The consulted conversation's turn ended {status} without an answer."),
-                    None,
-                ),
-            };
-        let event = format!("{obligation}:{}:old-turn-{turn}", kind.as_str());
-        let mut body = serde_json::json!({"text": text, "history": format!("old-turn:{turn}")});
-        if let Some(authored) = authored {
-            body["answer"] = serde_json::Value::String(authored);
-        }
-        if let Err(error) = app
-            .shared
-            .engine_flag
-            .emit_obligation_event(&o, &event, kind, &body)
+    if let Some(cause) = cause {
+        tracing::warn!(dedup, cause, "Retained return refused by its topic's route");
+        if let Err(error) =
+            store.engine_flag_return_refuse(dedup, &flag_return_route(app, key), &cause)
         {
-            tracing::warn!(%event, "Consultation answer not in the ledger yet: {error:#}");
-            continue;
+            tracing::error!(dedup, "Retained return's refusal not recorded: {error:#}");
         }
-        if let Err(error) = app.shared.store.engine_flag_return_answered(&dedup) {
-            tracing::warn!(%event, "Consultation answer recorded but not marked: {error:#}");
+        return false;
+    }
+    let admission = (engine, &worker.transport.source, worker.agy_cli);
+    let instruction =
+        match store.engine_flag_return_instruction(dedup, key, human, prompt, admission) {
+            Ok(instruction) => instruction,
+            Err(error) => {
+                tracing::warn!(
+                    dedup,
+                    "Retained return not admitted on its route yet: {error:#}"
+                );
+                return false;
+            }
+        };
+    match routing::dispatch(app, &instruction.id, human).await {
+        Ok(()) => store
+            .engine_flag_return_move(dedup, ",retained,", "routed")
+            .unwrap_or(false),
+        Err(error) => {
+            tracing::warn!(
+                dedup,
+                "Retained return's input not dispatched yet: {error:#}"
+            );
+            false
         }
     }
 }

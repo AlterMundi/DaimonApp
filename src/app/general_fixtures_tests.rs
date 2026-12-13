@@ -2696,3 +2696,110 @@ async fn claude_general_header_names_the_serving_harness_not_codex_fallback_fiel
         json!(app.shared.config.codex.default_model)
     );
 }
+
+/// A Claude topic with the engine flag engaged, and a retained return for it.
+async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, SessionKey) {
+    fixture.config.engine_flag = Some(crate::engine_flag::EngineFlagConfig {
+        store: fixture.state.join("flag.sqlite"),
+        topics: vec!["*".into()],
+    });
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(work, HUMAN, "ret:claude", text)
+        .unwrap();
+    (app, work)
+}
+
+fn flag_return_phase(fixture: &Fixture) -> String {
+    rusqlite::Connection::open(fixture._root.path().join("general.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT phase FROM engine_flag_returns WHERE dedup='ret:claude'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Cross-check r2 (b): a retained return to a Claude topic goes through the
+/// topic's attributed route, once, under its return id.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retained_return_reaches_a_claude_topic_once_through_its_attributed_route() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, _) = flagged_claude_topic(&mut fixture, "Disk almost full on the build host").await;
+    let carrying = |fixture: &Fixture| {
+        fixture
+            .starts()
+            .into_iter()
+            .filter(|s| {
+                s["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Disk almost full"))
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let start = wait_for("the return's turn on the Claude topic", || {
+        carrying(&fixture).into_iter().next()
+    })
+    .await;
+    assert_eq!(start["humanOriginal"], false, "{start}");
+    assert!(
+        start["text"].as_str().unwrap().contains("flag-return")
+            || start["text"].as_str().unwrap().contains("ret:claude"),
+        "{start}"
+    );
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(carrying(&fixture).len(), 1);
+    assert_eq!(flag_return_phase(&fixture), "routed");
+}
+
+/// Cross-check r2 (b): a return the topic's route refuses for good keeps its
+/// cause and waits; it is tried again only once the route differs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_return_its_topics_route_refuses_keeps_its_cause_and_waits_for_a_route_change() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, &"x".repeat(9000)).await;
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let (dedup, key, route, cause) = &refused[0];
+    assert_eq!((dedup.as_str(), *key), ("ret:claude", work));
+    assert!(cause.contains("8192"), "{cause}");
+    assert!(fixture.starts().is_empty());
+    // Refused under another route (as after a configuration change): tried
+    // once more, refused again under the current route, then it waits.
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    db.execute(
+        "UPDATE engine_flag_return_refusals SET route='codex', at='earlier'",
+        [],
+    )
+    .unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let (route_now, at): (String, String) = db
+        .query_row(
+            "SELECT route, at FROM engine_flag_return_refusals",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(&route_now, route);
+    assert_ne!(at, "earlier");
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    assert!(fixture.starts().is_empty());
+}
