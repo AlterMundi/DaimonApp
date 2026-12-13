@@ -65,6 +65,13 @@ class SubagentPollTest(unittest.TestCase):
             self.assertIsNone(hook.subagent_poll_decision(event))
             record([f"Task update {index}" for index in range(8)])
             self.assertEqual(hook.subagent_poll_decision(event)["repeats"], 8)
+            session = str(uuid4())
+            subagents = Path(directory) / session / "subagents"
+            subagents.mkdir(parents=True)
+            transcript.rename(subagents / transcript.name)
+            main_event = {**event, "session_id": session, "agent_id": "agent-check",
+                          "transcript_path": str(Path(directory) / (session + ".jsonl"))}
+            self.assertEqual(hook.subagent_poll_decision(main_event)["repeats"], 8)
 
 
 def marker(path, *, count=1, age=0, valid=30, human="Ana", now=None, steering=0):

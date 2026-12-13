@@ -271,10 +271,15 @@ def subagent_poll_decision(event):
     transcript = event.get("transcript_path")
     if (event.get("tool_name") != "Poll" or not isinstance(agent, str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent)
-            or not isinstance(transcript, str)
-            or Path(transcript).name != f"agent-{agent}.jsonl"):
+            or not isinstance(transcript, str)):
         return None
-    rows, _ = tail_rows(transcript, limit=128 * 1024)
+    file = Path(transcript)
+    agent_name = f"agent-{agent.removeprefix('agent-')}.jsonl"
+    if file.name != agent_name:
+        if file.suffix != ".jsonl" or file.stem != event.get("session_id"):
+            return None
+        file = file.with_suffix("") / "subagents" / agent_name
+    rows, _ = tail_rows(file, limit=128 * 1024)
     calls, results = [], {}
     for _, row in rows:
         content = (row.get("message") or {}).get("content")
