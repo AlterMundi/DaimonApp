@@ -1239,6 +1239,10 @@ fn source_admitted_on(conn: &Connection, input: &Instruction, writer: &str) -> R
             Some(author) => super::late_originals::late_packet_allowed_on(conn, input, &author)?,
             None => false,
         }
+    } else if source.channel == super::FLAG_RETURN_CHANNEL {
+        super::session_requests::author_on(conn, &input.input_id)?
+            .is_some_and(|author| author["kind"] == "attention_return")
+            && super::session_requests::session_input_allowed_on(conn, &input.id, input.human_id)?
     } else if matches!(
         source.channel.as_str(),
         "local-session" | "local-session-result"

@@ -637,6 +637,20 @@ async fn run_journaled_update(app: &App, update: Update) {
 /// A return that cannot be handed now stays retained and is tried again;
 /// a conversation's later returns wait behind it.
 pub(super) async fn deliver_flag_returns(app: &App) {
+    // A refused return is tried again only once its topic's route changed.
+    for (dedup, key, refused_under, _) in app
+        .shared
+        .store
+        .engine_flag_returns_refused()
+        .unwrap_or_default()
+    {
+        if flag_return_route(app, key) != refused_under {
+            let _ = app
+                .shared
+                .store
+                .engine_flag_return_move(&dedup, ",refused,", "retained");
+        }
+    }
     let mut after = 0;
     let mut held: Vec<SessionKey> = Vec::new();
     loop {
@@ -679,6 +693,13 @@ async fn hand_flag_return(
     if app.shared.store.stop_fenced(key).unwrap_or(true) {
         return false;
     }
+    let prompt = format!(
+        "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+    );
+    // A portable topic takes it through its attributed route, by the same id.
+    if let Some((engine, worker)) = routing::portable_topic(&app.shared, key) {
+        return hand_portable_return(app, &dedup, key, human, &prompt, (engine, worker)).await;
+    }
     let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
         return false;
     };
@@ -698,9 +719,7 @@ async fn hand_flag_return(
         request: TurnRequest {
             session_key: key,
             from_user_id: human,
-            prompt: format!(
-                "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-            ),
+            prompt,
             runtime_instructions: None,
             attachments: vec![],
             review_mode: None,
@@ -734,6 +753,81 @@ async fn hand_flag_return(
         );
     }
     sent
+}
+
+/// The route a topic's returns take now (a refusal is kept per route).
+fn flag_return_route(app: &App, key: SessionKey) -> String {
+    routing::portable_topic(&app.shared, key).map_or_else(
+        || "codex".into(),
+        |(engine, worker)| {
+            let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+            let handoffs = worker.supports_attributed_handoffs(engine);
+            format!("{}:{handoffs}:{limit:?}", engine.name())
+        },
+    )
+}
+
+/// A retained return to a portable topic: one attributed local input of
+/// the topic's route (`Store::engine_flag_return_instruction`), dispatched;
+/// the row is `routed` once dispatched, and that input's own transport
+/// carries its exposure. A permanent refusal records its cause and waits
+/// for a route change.
+async fn hand_portable_return(
+    app: &App,
+    dedup: &str,
+    key: SessionKey,
+    human: i64,
+    prompt: &str,
+    (engine, worker): (
+        crate::interaction::ForegroundEngine,
+        &crate::interaction::ForegroundConfig,
+    ),
+) -> bool {
+    let store = &app.shared.store;
+    let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+    let cause = if !worker.supports_attributed_handoffs(engine) {
+        Some(format!("{} takes no attributed handoffs", engine.name()))
+    } else {
+        limit.filter(|limit| prompt.len() > *limit).map(|limit| {
+            format!(
+                "the return exceeds the {limit}-byte attributed handoff limit of {}",
+                engine.name()
+            )
+        })
+    };
+    if let Some(cause) = cause {
+        tracing::warn!(dedup, cause, "Retained return refused by its topic's route");
+        if let Err(error) =
+            store.engine_flag_return_refuse(dedup, &flag_return_route(app, key), &cause)
+        {
+            tracing::error!(dedup, "Retained return's refusal not recorded: {error:#}");
+        }
+        return false;
+    }
+    let admission = (engine, &worker.transport.source, worker.agy_cli);
+    let instruction =
+        match store.engine_flag_return_instruction(dedup, key, human, prompt, admission) {
+            Ok(instruction) => instruction,
+            Err(error) => {
+                tracing::warn!(
+                    dedup,
+                    "Retained return not admitted on its route yet: {error:#}"
+                );
+                return false;
+            }
+        };
+    match routing::dispatch(app, &instruction.id, human).await {
+        Ok(()) => store
+            .engine_flag_return_move(dedup, ",retained,", "routed")
+            .unwrap_or(false),
+        Err(error) => {
+            tracing::warn!(
+                dedup,
+                "Retained return's input not dispatched yet: {error:#}"
+            );
+            false
+        }
+    }
 }
 
 /// Runs an update this engine accepted (after its owner was resolved).

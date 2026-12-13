@@ -251,14 +251,25 @@ pub(super) async fn process_turn(
     }
     // A retained external return passes its submission point here, after the
     // Stop and admission-epoch checks: from now on a failure may have exposed
-    // it (uncertain, never handed again). Not ours to submit: nothing runs.
-    if let Some(id) = queued.flag_return.as_deref()
-        && !shared
-            .store
-            .engine_flag_return_move(id, ",handing,queued,", "submitting")?
-    {
-        return Ok(());
-    }
+    // it (uncertain, never handed again). The hand-off's direct admission
+    // ended at the channel, so it is taken again here and held until the
+    // local turn is recorded (a handover cannot reach rest in between);
+    // refused (a handover began meanwhile) or not ours to submit: nothing
+    // runs, and the outcome keeps it retained.
+    let flag_direct = match queued.flag_return.as_deref() {
+        Some(id) => {
+            let route = shared.engine_flag.try_direct(queued.request.session_key)?;
+            if route == crate::engine_flag::Route::Journaled
+                || !shared
+                    .store
+                    .engine_flag_return_move(id, ",handing,queued,", "submitting")?
+            {
+                return Ok(());
+            }
+            Some(shared.engine_flag.confirm_on_drop(route))
+        }
+        None => None,
+    };
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
     let cancel = CancellationToken::new();
@@ -462,6 +473,7 @@ pub(super) async fn process_turn(
             queued.interaction.as_deref(),
         )?,
     };
+    drop(flag_direct);
     if let Some(id) = queued.workflow_return.as_deref() {
         shared.store.workflow_native_link_fresh(id, turn_id)?;
     }

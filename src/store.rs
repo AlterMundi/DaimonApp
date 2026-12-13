@@ -324,6 +324,17 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
+/// Retained returns a topic's route refused for good (`phase='refused'`):
+/// the cause, and the route it was refused under; retried only once the
+/// topic's route differs.
+pub(crate) const ENGINE_FLAG_RETURN_REFUSALS: &str =
+    "CREATE TABLE IF NOT EXISTS engine_flag_return_refusals(
+    dedup TEXT PRIMARY KEY, route TEXT NOT NULL, cause TEXT NOT NULL, at TEXT NOT NULL)";
+
+/// The channel of a retained return carried to a portable topic as an
+/// attributed local input (its event id is `flag-return:<dedup>`).
+pub(crate) const FLAG_RETURN_CHANNEL: &str = "local-attention-return";
+
 /// A retained return due: (rowid, dedup, conversation, human, text).
 pub type FlagReturnRow = (i64, String, SessionKey, i64, String);
 
@@ -1170,6 +1181,106 @@ impl Store {
             params![dedup, ok, unsent, now_string()],
         )?;
         Ok(())
+    }
+
+    /// A permanent refusal under `route`: the row waits, with its cause,
+    /// until the topic's route changes.
+    pub fn engine_flag_return_refuse(&self, dedup: &str, route: &str, cause: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
+        if conn.execute(
+            "UPDATE engine_flag_returns SET phase='refused',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            params![dedup, now_string()],
+        )? == 1
+        {
+            conn.execute(
+                "INSERT OR REPLACE INTO engine_flag_return_refusals VALUES(?1,?2,?3,?4)",
+                params![dedup, route, cause, now_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Refused returns: (dedup, conversation, route refused under, cause).
+    pub fn engine_flag_returns_refused(&self) -> Result<Vec<(String, SessionKey, String, String)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
+        let rows = conn
+            .prepare(
+                "SELECT r.dedup,r.chat_id,r.thread_id,f.route,f.cause FROM engine_flag_returns r
+                 JOIN engine_flag_return_refusals f ON f.dedup=r.dedup WHERE r.phase='refused' ORDER BY r.rowid",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    SessionKey {
+                        chat_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                    },
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// A retained return for a portable topic as an attributed local input
+    /// of its route (the same instruction for the same return id, so a retry
+    /// never makes a second one).
+    pub(crate) fn engine_flag_return_instruction(
+        &self,
+        dedup: &str,
+        key: SessionKey,
+        human: i64,
+        text: &str,
+        route: crate::interaction::ForegroundAdmission<'_>,
+    ) -> Result<crate::interaction::Instruction> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let epoch = stopping::admission_epoch_on(&tx, key)?;
+        let session: i64 = tx.query_row(
+            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?;
+        let source = crate::interaction::SourceInput {
+            channel: FLAG_RETURN_CHANNEL.into(),
+            event_id: format!("flag-return:{dedup}"),
+            update_id: None,
+            human_id: human,
+            target_sessions: vec![session],
+            origin: crate::interaction::ReturnRoute {
+                chat_id: key.chat_id,
+                thread_id: key.thread_id,
+                message_id: None,
+            },
+            text: text.into(),
+            telegram_files: vec![],
+            telegram_album_members: vec![],
+            tribu_source: None,
+            transcription: None,
+        };
+        let (i, fresh) = interaction::admit_local_session_on(
+            &tx,
+            &source,
+            key,
+            crate::interaction::RequestRelation::New,
+            &self.instance_id,
+            Some(route),
+            &epoch,
+        )?;
+        if fresh {
+            let author = serde_json::json!({"kind":"attention_return","authorized_human":human,"flag_return":dedup});
+            crate::interaction::portable_handoff_packet(&i, &author)?;
+            tx.execute(
+                "INSERT INTO interaction_session_authors VALUES(?1,?2)",
+                params![i.input_id, author.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(i)
     }
 
     /// On start: a return that was only in the previous process's worker

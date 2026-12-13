@@ -252,6 +252,36 @@ async fn a_return_its_worker_drops_for_a_new_admission_epoch_is_retained_and_han
 }
 
 #[tokio::test]
+async fn a_return_in_the_channel_when_a_handover_reaches_rest_never_reaches_submission_here() {
+    let (app, db, _dir, mut driver) = flagged_app();
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(A, 100, "ret:9", "ninth return")
+        .unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    let turn = receiver.try_recv().unwrap();
+    // R2 begins and reaches rest while the turn waits in the channel: the
+    // hand-off's admission is gone, so nothing holds the rest.
+    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+    driver.at_rest(&h.id, now()).unwrap();
+    let cancel = Arc::new(StdMutex::new(None));
+    let steer = Arc::new(StdMutex::new(None));
+    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+    super::flag_return_outcome(&app.shared, "ret:9", &result);
+    assert_eq!(phase(&db, "ret:9"), "retained");
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert!(queued(&mut receiver).is_empty());
+    // The handover is aborted: the return is handed once more, only once.
+    driver.abort(&h.id, "test", now()).unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    assert_eq!(queued(&mut receiver).len(), 1);
+    assert_eq!(phase(&db, "ret:9"), "queued");
+}
+
+#[tokio::test]
 async fn at_a_restart_a_return_in_the_channel_is_retained_and_one_past_submission_is_uncertain() {
     let (app, db, _dir, _driver) = flagged_app();
     let mut receiver = worker(&app, A, true).await.unwrap();
