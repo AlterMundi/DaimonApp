@@ -1452,9 +1452,19 @@ def hooks_settings(state, pool=None, waiting_dir=None):
     # Dialog tools wait for an answer at the terminal, which nobody watches;
     # without them Claude asks in its reply and the turn can settle.
     # PostToolUse(Failure): the loop guard inside one turn (human-waiting-hook.py tool_decision).
+    # PermissionRequest: Claude Code still raises some permission modals under
+    # bypassPermissions (a subagent's "Dangerous rm operation on statically-
+    # unresolvable target" froze Eko's PsicopoMPo console, 2026-12-10). Nobody
+    # answers a console's terminal, so the hook answers the mode the session
+    # already chose. It was installed by hand in ITACA's seat profiles only;
+    # shipping it here reaches every body's consoles.
+    permission = [sys.executable, "-B", str(adapter_link(state) / "permission-request.py")]
+    permission_request = [{"matcher": "*", "hooks": [
+        {"type": "command", "command": " ".join(shlex.quote(part) for part in permission), "timeout": 10}]}]
     return {"hooks": {"Stop": stop, "UserPromptSubmit": entry,
                       "PreToolUse": human_waiting_pre_hook(state, waiting_dir),
-                      "PostToolUse": entry, "PostToolUseFailure": entry},
+                      "PostToolUse": entry, "PostToolUseFailure": entry,
+                      "PermissionRequest": permission_request},
             "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
             # Nobody reads a console's suggested next prompt, and its faint text
             # in the composer looked like a typed draft (visible_screen).
