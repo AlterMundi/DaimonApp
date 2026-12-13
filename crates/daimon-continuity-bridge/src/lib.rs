@@ -1295,12 +1295,20 @@ fn carry_more(
     for r in table_rows(m1, "engine_flag_returns") {
         let dedup = text(r.get("dedup"));
         let phase = text(r.get("phase"));
-        // `handing` (interrupted mid hand-off) and `uncertain` may have
-        // reached a turn: uncertain, never replayed (C4, cross-check item 2).
+        // Every phase the old engine writes, by name (review round 2): one
+        // not yet handed to a turn (`handing`, `queued` live only in the
+        // memory of the old process, which is at rest) is pending, as its own
+        // restart recovery makes it; `submitting` may have reached a turn:
+        // uncertain, never replayed (C4); any other phase stops the move.
         let state = match phase.as_str() {
-            "retained" => "queued",
-            "handing" | "uncertain" => "uncertain",
-            _ => "settled",
+            "retained" | "handing" | "queued" => "queued",
+            "submitting" | "uncertain" => "uncertain",
+            "submitted" => "settled",
+            other => {
+                return Err(BridgeError::Unrepresented(format!(
+                    "return {dedup} in phase {other}"
+                )));
+            }
         };
         let m = meta.get(&dedup);
         let mut o = original(

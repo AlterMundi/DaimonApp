@@ -442,3 +442,59 @@ fn an_event_of_an_unknown_obligation_is_refused() {
     assert!(refused.is_err());
     assert!(s.obligation_events(&alpha()).unwrap().is_empty());
 }
+
+/// Crosscheck review round 2 (#1580 b): while a stop's withdrawal intent is
+/// open, the ledger decides nothing for the requester's events: an existing
+/// receipt is still honoured, otherwise the effect is deferred (Settling,
+/// the event stays pending) until the stop settles, then decided once.
+#[test]
+fn an_effect_waits_while_a_stop_of_its_requester_settles() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(
+        &mut s,
+        &[
+            ("req-1:progress:1", EventKind::Progress),
+            ("req-1:completed:o-2", EventKind::Completed),
+        ],
+    );
+    s.admit_effect("req-1:progress:1", Engine::Old, 3).unwrap();
+    assert_eq!(
+        s.deliver("req-1:progress:1", Engine::Old, "instr-1", 4)
+            .unwrap(),
+        "instr-1"
+    );
+    let stop = daimon_engine_flag::WithdrawalIntent {
+        id: "stop:100:7:5".into(),
+        requester: alpha(),
+        obligation: None,
+        epoch: 5,
+        handover: None,
+    };
+    s.intend_withdrawal(&stop, 5).unwrap();
+    assert_eq!(
+        s.admit_effect("req-1:progress:1", Engine::Old, 6).unwrap(),
+        EffectAdmission::Delivered("instr-1".into()),
+        "an existing receipt first"
+    );
+    let ev = "req-1:completed:o-2";
+    assert!(
+        s.admit_effect(ev, Engine::New, 6).is_err(),
+        "only the owner decides"
+    );
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        EffectAdmission::Settling
+    );
+    assert_eq!(
+        s.obligation_events(&alpha()).unwrap()[1].receipt,
+        None,
+        "still pending"
+    );
+    // The stop settles: withdrawn first, so the event is suppressed.
+    s.withdraw_intended(&stop.id, 7).unwrap();
+    s.resolve_withdrawal(&stop.id, 8).unwrap();
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 9).unwrap(),
+        EffectAdmission::Withdrawn
+    );
+}

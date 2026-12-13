@@ -82,6 +82,9 @@ pub enum EffectAdmission {
     /// `suppressed:<reason>` receipt); the event stays as the executor's
     /// evidence and nothing is executed.
     Withdrawn,
+    /// A stop of the requester is still settling (an open withdrawal intent
+    /// covers the obligation): nothing is decided, the event stays pending.
+    Settling,
 }
 
 fn log_step(
@@ -208,7 +211,7 @@ impl FlagStore {
             // An open withdrawal intent keeps its events waiting (crosscheck 6).
             if owner_in(&self.conn, r)?.engine == engine
                 && handover_of(&self.conn, r)?.is_none()
-                && !crate::intent::closes(&self.conn, &e.obligation)?
+                && !crate::intent::closes(&self.conn, &e.obligation.id)?
             {
                 out.push(e);
             }
@@ -235,6 +238,8 @@ impl FlagStore {
         };
         let admission = if admitted {
             EffectAdmission::Admitted
+        } else if crate::intent::closes(&tx, &obligation)? {
+            EffectAdmission::Settling
         } else if state == "withdrawn" {
             EffectAdmission::Withdrawn
         } else {

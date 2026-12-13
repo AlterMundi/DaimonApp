@@ -1257,9 +1257,11 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
         later.docs["original"]["o-ret-ret-9"]["phase"]["phase"],
         "answered"
     );
-    // Left mid hand-off, or uncertain, by the old engine (cross-check item
-    // 2): possibly exposed, so uncertain in the core, never replayed.
-    for left in ["handing", "uncertain"] {
+    // Every phase of the old engine's returns, by name (review round 2):
+    // not yet handed to a turn (the old process is at rest) is pending;
+    // possibly exposed is uncertain, never replayed; an unknown phase stops
+    // the move instead of a guess.
+    let at = |left: &str| {
         let mut m = back.bundle.clone();
         for row in m["tables"]["engine_flag_returns"]["rows"]
             .as_array_mut()
@@ -1270,12 +1272,23 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
             }
         }
         stamp(&mut m);
-        let o = old_to_core(&m, &target()).unwrap();
-        assert_eq!(
-            o.docs["original"]["o-ret-ret-9"]["phase"]["phase"], "uncertain",
-            "{left}"
-        );
+        old_to_core(&m, &target())
+            .map(|o| o.docs["original"]["o-ret-ret-9"]["phase"]["phase"].clone())
+    };
+    for (left, phase) in [
+        ("retained", "queued"),
+        ("handing", "queued"),
+        ("queued", "queued"),
+        ("submitting", "uncertain"),
+        ("uncertain", "uncertain"),
+        ("submitted", "answered"),
+    ] {
+        assert_eq!(at(left).unwrap(), phase, "{left}");
     }
+    assert!(matches!(
+        at("invented"),
+        Err(daimon_continuity_bridge::BridgeError::Unrepresented(_))
+    ));
 }
 
 /// Crosscheck 7e: an answer that left a session's instruction open still

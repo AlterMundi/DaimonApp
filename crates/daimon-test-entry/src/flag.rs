@@ -768,6 +768,12 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
                 }
                 Some(Ok(EffectAdmission::Admitted)) => {}
                 Some(Ok(EffectAdmission::Withdrawn)) => return Ok(Applied::Withdrawn),
+                // A stop still settling: nothing decided, the event waits.
+                Some(Ok(EffectAdmission::Settling)) => {
+                    return Ok(Applied::Unread(
+                        "a stop of the requester is settling".into(),
+                    ));
+                }
                 Some(Ok(EffectAdmission::Delivered(receipt))) => {
                     return Ok(Applied::Found(receipt));
                 }

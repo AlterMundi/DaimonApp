@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::store::i;
-use crate::{ConversationKey, FlagError, FlagStore, Obligation};
+use crate::{ConversationKey, FlagError, FlagStore};
 
 /// The table, created with the store.
 pub(crate) const INTENTS: &str =
@@ -37,15 +37,13 @@ pub struct WithdrawalIntent {
 }
 
 /// True when an open intent covers the obligation (its events wait).
-pub(crate) fn closes(conn: &Connection, o: &Obligation) -> Result<bool, FlagError> {
-    if o.state != "open" {
-        return Ok(false);
-    }
+pub(crate) fn closes(conn: &Connection, obligation: &str) -> Result<bool, FlagError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM withdrawal_intents w WHERE w.resolved_at IS NULL
-           AND w.requester = ?1 AND (w.obligation IS NULL OR w.obligation = ?2)
+        "SELECT EXISTS(SELECT 1 FROM obligations o JOIN withdrawal_intents w ON w.requester = o.requester
+           WHERE o.id = ?1 AND o.state = 'open' AND w.resolved_at IS NULL
+           AND (w.obligation IS NULL OR w.obligation = o.id)
            AND (w.handover IS NULL OR EXISTS(SELECT 1 FROM handovers h WHERE h.id = w.handover)))",
-        params![o.requester.as_str(), o.id],
+        params![obligation],
         |r| r.get(0),
     )?)
 }

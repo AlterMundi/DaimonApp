@@ -1605,7 +1605,8 @@ async fn deliver_obligation_events(app: &App) {
         let admitted = match decided {
             Ok(EffectAdmission::Admitted) => true,
             Ok(EffectAdmission::Withdrawn) => false,
-            Ok(EffectAdmission::Delivered(_)) => continue,
+            // Delivered, or a stop still settling (nothing decided): pending.
+            Ok(EffectAdmission::Delivered(_) | EffectAdmission::Settling) => continue,
             Err(error) => {
                 tracing::warn!(event = %e.event_id, "Cross-engine result not admitted yet: {error:#}");
                 continue;
