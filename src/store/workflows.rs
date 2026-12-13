@@ -5178,8 +5178,13 @@ mod tests {
         producer_edit(&s, &entry, |v| v["next_check_ms"] = json!(0));
         assert!(s.heartbeat_produce(100, entry.key).unwrap().is_none());
         let status = s.heartbeat_control(100, entry.key, H::Status).unwrap();
-        assert_eq!(status["producer"]["checks"], 2);
-        assert_eq!(status["producer"]["state"], "check_capacity");
+        // An exhausting finite observation contract renews itself (model-free)
+        // instead of silently stopping; inference resources are untouched.
+        assert_eq!(status["producer"]["state"], "configured");
+        assert_eq!(
+            status["producer"]["observation_window_renewal"]["automatic"],
+            true
+        );
         assert_eq!(status["resources"]["reserved_provider_attempts"], 0);
     }
 
@@ -6144,9 +6149,17 @@ mod tests {
             v["contract"]["expires_at_unix_ms"] = json!(0);
             v["next_check_ms"] = json!(0)
         });
-        assert!(s.heartbeat_produce(100, entry.key).unwrap().is_none());
+        // The renewed window checks again and meets the same failing source;
+        // the failure stays a failed check, never a silent stop.
+        assert!(s.heartbeat_produce(100, entry.key).is_err());
         let status = s.heartbeat_control(100, entry.key, H::Status).unwrap();
-        assert_eq!(status["producer"]["state"], "expired");
+        // An expired finite observation contract renews itself; it never
+        // stops silently and never renews inference resources.
+        assert_eq!(status["producer"]["state"], "configured");
+        assert_eq!(
+            status["producer"]["observation_window_renewal"]["automatic"],
+            true
+        );
         assert_eq!(status["resources"]["reserved_provider_attempts"], 0);
     }
 
@@ -7667,9 +7680,13 @@ mod tests {
         }
         let expired = s.heartbeat_control(100, e.key, H::Status).unwrap();
         assert_eq!(expired["producer"]["finite_review"]["state"], "expired");
-        assert_eq!(
-            expired["producer"]["contract"]["expires_at_unix_ms"],
-            resources.expires_at_unix_ms
+        // The producer's own observation window renews itself; an expired
+        // finite review keeps its own deadline and is not renewed.
+        assert!(
+            expired["producer"]["contract"]["expires_at_unix_ms"]
+                .as_i64()
+                .unwrap()
+                >= resources.expires_at_unix_ms
         );
         drop(s);
         let s = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();

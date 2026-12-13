@@ -122,7 +122,7 @@ pub(super) fn purpose_on(
     Ok(Some((source, revision)))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatInboxSource {
     pub source: crate::store::MatrixAuthor,
@@ -227,7 +227,70 @@ pub(in crate::store) struct Parent {
     /// that review is recent. Bounded per configured report.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     reviewed_reports: BTreeMap<String, Vec<(String, i64)>>,
+    /// The owner-selected inbox source successor (`heartbeat rebind-inbox`):
+    /// previous and new owner, seeded cursor and exclusions. Audit only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_rebind: Option<Value>,
+    /// Exact mailbox originals the owner excluded from automatic offers
+    /// (already answered by hand). Bounded; never a review or a reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbox_excluded: Vec<String>,
+    /// Since when a Messaging check has seen offerable inbox originals it could
+    /// not offer because the native conversation was busy. Cleared once none
+    /// wait. Bounds how long `native_busy` can hold Messaging back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    messaging_waiting_since_ms: Option<i64>,
+    /// Open lane incidents (Alerts outbox), by lane.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lane_alerts: BTreeMap<String, Value>,
+    /// Automatic recovery of broken lanes: reason, since, attempts, back-off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lane_recovery: BTreeMap<String, Value>,
+    /// Last check start per lane.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    lane_checks: BTreeMap<String, i64>,
+    /// Last batch (offer) created per lane; survives return compaction.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_offer_ms: BTreeMap<String, i64>,
     pub native_returns: Vec<WorkflowReturn>,
+}
+
+/// Messaging lane incident after this long without an offer for retained mail.
+pub(crate) const MESSAGING_STALL_ALERT_MS: i64 = 30 * 60 * 1000;
+/// After this long waiting behind a busy native conversation, Messaging takes
+/// its turn: a Claude-served general queues the batch behind the running turn.
+pub(crate) const MESSAGING_BUSY_BOUND_MS: i64 = 10 * 60 * 1000;
+/// Owner exclusions kept per producer.
+const MAX_INBOX_EXCLUSIONS: usize = 64;
+
+/// Retained inbox originals that are offerable now and not yet allocated to any
+/// retained batch. Local metadata only; no inbox I/O.
+fn unallocated_inbox_on(conn: &Connection, p: &Parent) -> Result<Vec<Offer>> {
+    let Some(source) = p.contract.matrix_inbox.as_ref() else {
+        return Ok(vec![]);
+    };
+    let offers = super::super::matrix::inbox::offers_on(
+        conn,
+        p.human,
+        p.entry,
+        source,
+        &p.seen,
+        &p.inbox_excluded,
+    )?;
+    Ok(offers
+        .into_iter()
+        .filter(|offer| {
+            !p.native_returns.iter().any(|r| {
+                r.envelope["offers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|allocated| {
+                        allocated["key"] == offer.key && allocated["revision"] == offer.revision
+                    })
+            })
+        })
+        .collect())
 }
 
 /// Reviewed revisions remembered per owned report.
@@ -773,6 +836,13 @@ pub(in crate::store) fn configure_on(
             observation_renewal: None,
             seen: BTreeMap::new(),
             reviewed_reports: BTreeMap::new(),
+            inbox_rebind: None,
+            inbox_excluded: vec![],
+            messaging_waiting_since_ms: None,
+            lane_alerts: BTreeMap::new(),
+            lane_recovery: BTreeMap::new(),
+            lane_checks: BTreeMap::new(),
+            last_offer_ms: BTreeMap::new(),
             native_returns: vec![],
         },
     )
@@ -805,22 +875,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
     // Already-retained fresh originals are canonical work even before a busy
     // entry can allocate a native return. This is local metadata, no inbox I/O.
     let unoffered_inbox =
-        state == "configured"
-            && p.contract.matrix_inbox.as_ref().is_some_and(|source| {
-                super::super::matrix::inbox::offers_on(conn, human, p.entry, source, &p.seen)
-                    .is_ok_and(|offers| {
-                        offers.iter().any(|offer| {
-                            !p.native_returns.iter().any(|r| {
-                                r.envelope["offers"].as_array().into_iter().flatten().any(
-                                    |allocated| {
-                                        allocated["key"] == offer.key
-                                            && allocated["revision"] == offer.revision
-                                    },
-                                )
-                            })
-                        })
-                    })
-            });
+        state == "configured" && unallocated_inbox_on(conn, &p).is_ok_and(|o| !o.is_empty());
     let last_attention_failure = p
         .native_returns
         .iter()
@@ -848,7 +903,7 @@ pub(super) fn status_on(conn: &Connection, human: i64, session: i64) -> Result<V
             "originals":"retained; exact attempted revisions are not automatically replayed"})
         });
     Ok(
-        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
+        json!({"state":state,"last_completed_without_review":completed_without_review,"last_attention_failure":last_attention_failure,"mode":if super::resources::continuous_on(conn, p.session, p.human)? {"continuous"} else {"finite"},"contract":p.contract,"checks":p.checks,"next_check_ms":p.next_check_ms,"cursor_entries":p.seen.len(),"retained_returns":p.native_returns.len(),"max_cursor_entries":256,"max_returns":metadata_limits(conn, &p)?.0,"max_document_bytes":metadata_limits(conn, &p)?.1,"stopped_reason":p.stopped_reason,"rearmed_after_stop":p.rearmed_after_stop,"carried_epochs":p.carried_epochs.len(),"purpose_error":purpose_on(conn, &p).err().map(|e|e.to_string()),"inactive":if matches!(state,"binding_retired"|"purpose_retired") {p.inactive.clone()} else {None},"pending":pending(&p),"unoffered_inbox":unoffered_inbox,"inbox_observation":p.inbox_state,"last_check":p.last_check,"previous_messaging_check":p.previous_messaging_check,"matrix_inbox_recovery":p.matrix_inbox_recovery,"last_success_at_unix_ms":p.last_success_at_unix_ms,"observation_window_renewal":p.observation_renewal,"inbox_rebind":p.inbox_rebind,"inbox_excluded":p.inbox_excluded.len(),"messaging_waiting_since_ms":p.messaging_waiting_since_ms,"lane_health":match control_on(conn, human, session)? {Some(control) => json!(lane_health_on(conn, &p, &control, None, Utc::now().timestamp_millis())?), None => json!({})},"finite_review":super::review::status_on(conn, &p)?,"observation_meaning":"Source checks only; not native execution, delivery or current operational readiness","sources":"selected_canonical_matrix_inbox_replies_workflows_and_owned_reports"}),
     )
 }
 pub(in crate::store) fn retained(
@@ -1196,6 +1251,426 @@ pub(super) fn renew_observation_on(
     save(conn, &p)
 }
 
+/// Owner-selected successor of the Messaging inbox owner. The being's mailbox
+/// moved to another embodiment: the producer must read that body, from an
+/// exact native sequence, without replaying what the owner already handled.
+/// Counters, cursors of the previous owner, returns and resources are kept.
+pub(super) fn rebind_inbox_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    generation: u64,
+    source: HeartbeatInboxSource,
+    after: u64,
+    mut excluded: Vec<String>,
+) -> Result<()> {
+    let (session, _) = super::super::presentation::entry_on(conn, human, entry)?;
+    let mut p = load(conn, human, session)?.context("Heartbeat producer not configured")?;
+    anyhow::ensure!(
+        bound(conn, &p)? && purpose_on(conn, &p).is_ok(),
+        "Heartbeat source binding changed"
+    );
+    excluded.sort();
+    excluded.dedup();
+    anyhow::ensure!(
+        excluded.len() <= MAX_INBOX_EXCLUSIONS
+            && excluded
+                .iter()
+                .all(|id| Uuid::parse_str(id).is_ok_and(|u| u.to_string() == *id)),
+        "Exclude at most 64 exact canonical message ids"
+    );
+    anyhow::ensure!(
+        !source.channel_id.is_empty() && source.channel_id.len() <= 128,
+        "Select one bounded inbox channel"
+    );
+    if p.contract.matrix_inbox.as_ref() == Some(&source)
+        && p.inbox_rebind.as_ref().is_some_and(|prior| {
+            prior["generation"] == generation
+                && prior["source"] == serde_json::to_value(&source).unwrap_or_default()
+                && prior["after"] == after
+                && prior["excluded"] == json!(excluded)
+        })
+    {
+        // Exact repeat after a lost acknowledgment: observe, change nothing.
+        return Ok(());
+    }
+    let previous = p
+        .contract
+        .matrix_inbox
+        .clone()
+        .context("Heartbeat producer has no Matrix inbox source")?;
+    anyhow::ensure!(
+        previous != source,
+        "The producer already reads this inbox owner"
+    );
+    anyhow::ensure!(
+        p.stopped_reason.is_none() && !pending(&p),
+        "Resolve pending heartbeat work before changing its inbox owner"
+    );
+    super::super::matrix::inbox::seed_cursor_on(
+        conn,
+        human,
+        entry,
+        &source.source,
+        &source.channel_id,
+        after,
+    )?;
+    p.inbox_rebind = Some(
+        json!({"generation":generation,"previous":previous,"source":source,
+        "after":after,"excluded":excluded,"at_unix_ms":Utc::now().timestamp_millis(),
+        "activated":false,"offers_replayed":false}),
+    );
+    p.contract.matrix_inbox = Some(source);
+    p.inbox_excluded = excluded;
+    p.inbox_state = None;
+    p.messaging_waiting_since_ms = None;
+    save(conn, &p)
+}
+
+/// Oldest retention time (ms) of mail that is offerable and still unallocated.
+fn oldest_unallocated_ms(conn: &Connection, p: &Parent) -> Result<Option<i64>> {
+    let mut oldest: Option<i64> = None;
+    for offer in unallocated_inbox_on(conn, p)? {
+        let Some(id) = offer.key.strip_prefix("matrix-inbox:") else {
+            continue;
+        };
+        let created: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM interaction_matrix_inbox
+                 WHERE entry_session=?1 AND human_id=?2 AND message_id=?3",
+                params![p.session, p.human, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(at) = created
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        {
+            let at = at.timestamp_millis();
+            oldest = Some(oldest.map_or(at, |o| o.min(at)));
+        }
+    }
+    Ok(oldest)
+}
+
+/// A lane that has not run a check for this long is stalled.
+pub(crate) const LANE_CHECK_STALE_MS: i64 = 10 * 60 * 1000;
+/// A selected source that keeps failing this long breaks its lane.
+const SOURCE_FAILING_MS: i64 = 10 * 60 * 1000;
+/// A batch retained for the idle recovery longer than this was never dispatched.
+const RETAINED_UNDISPATCHED_MS: i64 = 30 * 60 * 1000;
+/// A finite observation contract renews itself this long before it expires.
+pub(crate) const AUTO_RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
+/// Automatic recovery back-off: first retry after this, doubling up to an hour.
+const RECOVERY_BACKOFF_MS: i64 = 60 * 1000;
+const RECOVERY_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
+
+fn control_on(conn: &Connection, human: i64, session: i64) -> Result<Option<Control>> {
+    conn.query_row(
+        "SELECT value FROM bot_state WHERE key=?1",
+        [format!("heartbeat_control:{human}:{session}")],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|raw| serde_json::from_str(&raw))
+    .transpose()
+    .map_err(Into::into)
+}
+
+fn lane_name(lane: HeartbeatLane) -> String {
+    serde_json::to_value(lane)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Producer state as status reports it.
+fn producer_state_on(conn: &Connection, p: &Parent) -> Result<&'static str> {
+    let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
+    Ok(if p.stopped_reason.is_some() {
+        "stopped"
+    } else if !bound(conn, p)? {
+        "binding_retired"
+    } else if purpose_on(conn, p).is_err() {
+        "purpose_retired"
+    } else if !continuous && Utc::now().timestamp_millis() >= p.contract.expires_at_unix_ms {
+        "expired"
+    } else if !continuous && p.checks >= p.contract.max_checks {
+        "check_capacity"
+    } else if p.seen.len() >= 256 {
+        "cursor_capacity"
+    } else if p.native_returns.len() >= metadata_limits(conn, p)?.0 {
+        "receipt_capacity"
+    } else {
+        "configured"
+    })
+}
+
+/// The lanes this producer is configured and selected to run.
+fn active_lanes(p: &Parent, control: &Control) -> Vec<HeartbeatLane> {
+    if control.paused {
+        return vec![];
+    }
+    [
+        (
+            HeartbeatLane::Messaging,
+            p.contract.matrix_replies || p.contract.matrix_inbox.is_some(),
+        ),
+        (HeartbeatLane::WorkflowReturns, p.contract.workflows),
+        (HeartbeatLane::Reports, !p.contract.reports.is_empty()),
+        (HeartbeatLane::SessionProgress, p.contract.session_progress),
+    ]
+    .into_iter()
+    .filter(|(lane, configured)| *configured && lanes::selected(control, *lane).is_some())
+    .map(|(lane, _)| lane)
+    .collect()
+}
+
+fn uuid_ms(id: &str) -> Option<i64> {
+    let uuid = Uuid::parse_str(id.rsplit(':').next()?).ok()?;
+    let (secs, nanos) = uuid.get_timestamp()?.to_unix();
+    Some(secs as i64 * 1000 + i64::from(nanos / 1_000_000))
+}
+
+/// Per-lane health: last check, last offer, contract windows and the lane's
+/// liveness invariant. `configured` is the inbox owner the Gateway is
+/// configured to read (None when unknown). Model-free, local metadata only.
+fn lane_health_on(
+    conn: &Connection,
+    p: &Parent,
+    control: &Control,
+    configured: Option<&HeartbeatInboxSource>,
+    now: i64,
+) -> Result<BTreeMap<String, Value>> {
+    let state = producer_state_on(conn, p)?;
+    let continuous = super::resources::continuous_on(conn, p.session, p.human)?;
+    let resources = resources::status_on(conn, p.session, p.human).unwrap_or(Value::Null);
+    let mut health = BTreeMap::new();
+    for lane in active_lanes(p, control) {
+        let name = lane_name(lane);
+        let last_check = p.lane_checks.get(&name).copied().or_else(|| {
+            [p.last_check.as_ref(), p.previous_messaging_check.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|c| c.activation.lane == lane)
+                .map(|c| c.started_at_unix_ms)
+                .max()
+        });
+        let returned_offer = p
+            .native_returns
+            .iter()
+            .filter(|r| {
+                r.attention_activation
+                    .as_ref()
+                    .is_some_and(|a| a.lane == lane)
+            })
+            .filter_map(|r| uuid_ms(&r.id))
+            .max();
+        let last_offer = p.last_offer_ms.get(&name).copied().max(returned_offer);
+        let lane_check = [p.last_check.as_ref(), p.previous_messaging_check.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|c| c.activation.lane == lane)
+            .max_by_key(|c| c.sequence);
+        let undispatched = p.native_returns.iter().any(|r| {
+            r.attention_activation
+                .as_ref()
+                .is_some_and(|a| a.lane == lane)
+                && r.reported_revision.is_none()
+                && matches!(r.phase.as_str(), "retained_unsent" | "reserved")
+                && uuid_ms(&r.id).is_some_and(|at| now - at >= RETAINED_UNDISPATCHED_MS)
+        });
+        let mut reason: Option<&str> = None;
+        if state != "configured" {
+            reason = Some(state);
+        } else if !continuous && p.contract.expires_at_unix_ms - now < AUTO_RENEW_BEFORE_MS / 24 {
+            // Automatic renewal runs a day ahead; an hour left means it failed.
+            reason = Some("contract_expiring");
+        } else if !matches!(
+            resources["state"].as_str(),
+            Some("available" | "rate_limited")
+        ) {
+            reason = Some("inference_resources_unavailable");
+        } else if lane == HeartbeatLane::Messaging
+            && let (Some(configured), Some(current)) =
+                (configured, p.contract.matrix_inbox.as_ref())
+            && configured != current
+        {
+            reason = Some("inbox_source_mismatch");
+        } else if lane == HeartbeatLane::Messaging
+            && oldest_unallocated_ms(conn, p)?
+                .is_some_and(|oldest| now - oldest >= MESSAGING_STALL_ALERT_MS)
+        {
+            // Liveness invariant: input taken => an offer within the bound.
+            reason = Some("input_taken_without_offer");
+        } else if lane_check.is_some_and(|c| c.outcome == "failed")
+            && p.last_success_at_unix_ms
+                .is_none_or(|at| now - at >= SOURCE_FAILING_MS)
+        {
+            reason = Some("source_failing");
+        } else if undispatched {
+            reason = Some("retained_batch_undispatched");
+        } else if last_check.is_some_and(|at| now - at >= LANE_CHECK_STALE_MS) {
+            // No evidence yet (a fresh producer) is not a stall.
+            reason = Some("checks_stalled");
+        }
+        health.insert(
+            name.clone(),
+            json!({"invariant":if reason.is_some() {"broken"} else {"ok"},"reason":reason,
+                "last_check_at_unix_ms":last_check,"last_offer_at_unix_ms":last_offer,
+                "last_check_outcome":lane_check.map(|c|c.outcome.clone()),
+                "waiting_since_unix_ms":if lane == HeartbeatLane::Messaging {p.messaging_waiting_since_ms} else {None},
+                "observation_expires_at_unix_ms":if continuous {None} else {Some(p.contract.expires_at_unix_ms)},
+                "resources_state":resources["state"],
+                "resources_expires_at_unix_ms":resources["contract"]["expires_at_unix_ms"],
+                "mode":if continuous {"continuous"} else {"finite"},
+                "recovery":p.lane_recovery.get(&name),
+                "alert":p.lane_alerts.get(&name)}),
+        );
+    }
+    Ok(health)
+}
+
+/// Renew a finite observation contract a day before it expires (or once it has
+/// expired): a new seven-day window and, when needed, up to 1024 more checks.
+/// Model-free; inference resources are never renewed here (that is spending
+/// authority) and an expiring account is reported as a broken lane instead.
+fn auto_renew_observation_on(conn: &Connection, p: &mut Parent, now: i64) -> Result<bool> {
+    if super::resources::continuous_on(conn, p.session, p.human)?
+        || p.stopped_reason.is_some()
+        || !bound(conn, p)?
+    {
+        return Ok(false);
+    }
+    let expiring = p.contract.expires_at_unix_ms - now < AUTO_RENEW_BEFORE_MS;
+    let remaining = p.contract.max_checks.saturating_sub(p.checks);
+    let exhausting = remaining < 64;
+    if !expiring && !exhausting {
+        return Ok(false);
+    }
+    let previous = (p.contract.expires_at_unix_ms, p.contract.max_checks);
+    if expiring {
+        p.contract.expires_at_unix_ms = now + 7 * 86400 * 1000 - 60_000;
+    }
+    if exhausting {
+        p.contract.max_checks = p.checks.saturating_add(1024);
+    }
+    tracing::info!(
+        previous_expiry = previous.0,
+        expiry = p.contract.expires_at_unix_ms,
+        "Heartbeat observation contract renewed itself"
+    );
+    p.observation_renewal = Some(json!({"automatic":true,"at_unix_ms":now,
+        "previous_expires_at_unix_ms":previous.0,"expires_at_unix_ms":p.contract.expires_at_unix_ms,
+        "previous_max_checks":previous.1,"max_checks":p.contract.max_checks,
+        "execution_permission_changed":false,"activated":false}));
+    Ok(true)
+}
+
+/// One automatic recovery attempt for a broken lane, with exponential back-off.
+/// Only model-free, authority-free repairs run here; the rest stay alerts.
+fn recover_lane_on(
+    conn: &Connection,
+    p: &mut Parent,
+    lane: &str,
+    reason: &str,
+    configured: Option<&HeartbeatInboxSource>,
+    now: i64,
+) -> Result<()> {
+    let record = p.lane_recovery.get(lane).cloned().unwrap_or(Value::Null);
+    if record["reason"] != reason {
+        // Broken since now: recovery starts only after the lane's bound, so an
+        // owner's own repair (pause, rebind with exclusions) goes first.
+        let grace = if reason == "inbox_source_mismatch" {
+            MESSAGING_STALL_ALERT_MS
+        } else {
+            LANE_CHECK_STALE_MS
+        };
+        p.lane_recovery.insert(
+            lane.to_owned(),
+            json!({"reason":reason,"since_unix_ms":now,"attempts":0,
+                "next_attempt_at_unix_ms":now + grace,"result":null,"error":null}),
+        );
+        return Ok(());
+    }
+    if record["next_attempt_at_unix_ms"]
+        .as_i64()
+        .is_some_and(|at| now < at)
+    {
+        return Ok(());
+    }
+    let attempts = record["attempts"].as_u64().unwrap_or(0) + 1;
+    let outcome: Result<&str> = match reason {
+        "inbox_source_mismatch" => match configured {
+            // The mailbox moved: read the configured owner from its own start.
+            Some(source) if !pending(p) => {
+                let session = p.session;
+                let human = p.human;
+                let entry = p.entry;
+                save(conn, p)?;
+                let recovery = p.lane_recovery.clone();
+                let result = if executions::unresolved_on(conn, human, entry)? {
+                    Err(anyhow::anyhow!("Heartbeat execution unresolved"))
+                } else {
+                    rebind_inbox_on(conn, human, entry, 0, source.clone(), 0, vec![])
+                };
+                if result.is_ok()
+                    && let Some(fresh) = load(conn, human, session)?
+                {
+                    *p = fresh;
+                    p.lane_recovery = recovery;
+                    if let Some(receipt) = p.inbox_rebind.as_mut() {
+                        receipt["automatic"] = json!(true);
+                    }
+                }
+                result.map(|()| "rebound_to_configured_inbox")
+            }
+            _ => Err(anyhow::anyhow!("pending heartbeat work blocks the rebind")),
+        },
+        // Make the lane's next check due now; a live loop serves it at once.
+        "checks_stalled"
+        | "source_failing"
+        | "input_taken_without_offer"
+        | "retained_batch_undispatched"
+        | "expired"
+        | "check_capacity" => {
+            p.next_check_ms = 0;
+            if reason == "input_taken_without_offer" {
+                p.next_activation = 0;
+            }
+            if matches!(reason, "expired" | "check_capacity") {
+                auto_renew_observation_on(conn, p, now)?;
+            }
+            Ok("check_made_due")
+        }
+        _ => Err(anyhow::anyhow!("requires owner action")),
+    };
+    let backoff = RECOVERY_BACKOFF_MS
+        .saturating_mul(1 << (attempts.min(16) - 1))
+        .min(RECOVERY_BACKOFF_MAX_MS);
+    let (result, error) = match outcome {
+        Ok(result) => (Some(result), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    if let Some(error) = &error {
+        tracing::warn!(
+            lane,
+            reason,
+            attempts,
+            error,
+            "Heartbeat lane recovery failed"
+        );
+    } else {
+        tracing::warn!(lane, reason, attempts, "Heartbeat lane recovery attempted");
+    }
+    p.lane_recovery.insert(
+        lane.to_owned(),
+        json!({"reason":reason,"since_unix_ms":record["since_unix_ms"],"attempts":attempts,"last_attempt_at_unix_ms":now,
+            "next_attempt_at_unix_ms":now + backoff,"result":result,"error":error}),
+    );
+    Ok(())
+}
+
 /// One extra admission of a proven-unsent original, explicitly selected by the
 /// owner renewal. The lifetime attempt counter advances; no automatic reset.
 // One retained permission per explicit production selection. It never resets a
@@ -1509,6 +1984,8 @@ impl Store {
             p.stopped_reason = None;
         }
         let now = Utc::now().timestamp_millis();
+        // A finite observation contract renews itself before it expires.
+        auto_renew_observation_on(&tx, &mut p, now)?;
         if p.stopped_reason.is_some()
             || executions::unresolved_on(&tx, human, entry)?
             || now < p.next_check_ms
@@ -1552,6 +2029,7 @@ impl Store {
         {
             p.previous_messaging_check = p.last_check.take();
         }
+        p.lane_checks.insert(lane_name(activation.lane), now);
         p.last_check = Some(CheckObservation {
             sequence: p.checks,
             generation: control.generation,
@@ -1746,6 +2224,13 @@ impl Store {
         if error.is_none() {
             p.last_success_at_unix_ms = Some(now);
         }
+        if c.activation.lane == HeartbeatLane::Messaging {
+            // How long retained mail has waited for an offer. The app bounds
+            // native_busy with it, and the Messaging alert reads it.
+            let waiting = error.is_none() && !unallocated_inbox_on(&tx, &p)?.is_empty();
+            p.messaging_waiting_since_ms =
+                waiting.then(|| p.messaging_waiting_since_ms.unwrap_or(now));
+        }
         if (!allow_attention && !retaining_review)
             || !resources::status_on(&tx, session, human)
                 .is_ok_and(|status| status["state"] == "available")
@@ -1828,8 +2313,14 @@ impl Store {
         }
         if let Some(source) = &c.matrix_inbox {
             if p.inbox_state.as_deref() == Some("available") {
-                lanes[3] =
-                    super::super::matrix::inbox::offers_on(&tx, human, entry, source, &p.seen)?;
+                lanes[3] = super::super::matrix::inbox::offers_on(
+                    &tx,
+                    human,
+                    entry,
+                    source,
+                    &p.seen,
+                    &p.inbox_excluded,
+                )?;
             }
             // Source health belongs to the bounded observation/status plane.
             // Failure/recovery alone is not new work and must not reserve a
@@ -1913,6 +2404,10 @@ impl Store {
             attention_generation: r.attention_generation,
         };
         p.native_returns.push(r);
+        p.last_offer_ms.insert(lane_name(c.activation.lane), now);
+        if c.activation.lane == HeartbeatLane::Messaging && !retaining_review {
+            p.messaging_waiting_since_ms = None;
+        }
         // Reserve room for this receipt's ACK and at most four new cursor keys.
         if serde_json::to_vec(&p)?.len() > metadata_limits(&tx, &p)?.1 - 1024 {
             p.native_returns.pop();
@@ -1962,6 +2457,198 @@ impl Store {
         save(&tx, &p)?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+impl Store {
+    /// Owner-console only (`heartbeat rebind-inbox`): read the configured inbox
+    /// owner from an exact native sequence. Requires the exact paused generation
+    /// and no unresolved execution; resume stays a separate owner action.
+    pub(crate) fn heartbeat_rebind_inbox(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        generation: u64,
+        source: HeartbeatInboxSource,
+        after: u64,
+        excluded: Vec<String>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (session, _) = super::super::presentation::entry_on(&tx, human, entry)?;
+        let control: Control = tx
+            .query_row(
+                "SELECT value FROM bot_state WHERE key=?1",
+                [format!("heartbeat_control:{human}:{session}")],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|raw| serde_json::from_str(&raw))??;
+        anyhow::ensure!(
+            control.paused && control.generation == generation,
+            "Pause and select the exact heartbeat generation before changing the inbox owner"
+        );
+        anyhow::ensure!(
+            !executions::unresolved_on(&tx, human, entry)?,
+            "Heartbeat execution unresolved"
+        );
+        rebind_inbox_on(&tx, human, entry, generation, source, after, excluded)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Since when retained mail has waited behind a busy native conversation.
+    pub(crate) fn heartbeat_messaging_waiting_since(
+        &self,
+        human: i64,
+        entry: SessionKey,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (session, _) = super::super::presentation::entry_on(&conn, human, entry)?;
+        Ok(load(&conn, human, session)?.and_then(|p| p.messaging_waiting_since_ms))
+    }
+
+    /// Self-healing, called by the heartbeat tick before its check: renew an
+    /// expiring observation contract, and give each lane broken past its bound
+    /// one model-free recovery attempt with exponential back-off.
+    pub(crate) fn heartbeat_lane_recover(
+        &self,
+        human: i64,
+        entry: SessionKey,
+        configured: Option<&HeartbeatInboxSource>,
+        now: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Ok((session, _)) = super::super::presentation::entry_on(&tx, human, entry) else {
+            return Ok(());
+        };
+        let (Some(mut p), Some(control)) =
+            (load(&tx, human, session)?, control_on(&tx, human, session)?)
+        else {
+            return Ok(());
+        };
+        if control.paused {
+            return Ok(());
+        }
+        auto_renew_observation_on(&tx, &mut p, now)?;
+        let health = lane_health_on(&tx, &p, &control, configured, now)?;
+        for (lane, value) in &health {
+            match value["reason"].as_str() {
+                Some(reason) => recover_lane_on(&tx, &mut p, lane, reason, configured, now)?,
+                None => {
+                    p.lane_recovery.remove(lane);
+                }
+            }
+        }
+        p.lane_recovery.retain(|lane, _| health.contains_key(lane));
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One incident per broken lane through the existing Alerts outbox: opened
+    /// when a lane's liveness invariant breaks (input taken without an offer,
+    /// checks stalled, source failing, moved inbox, expiring or unavailable
+    /// contracts), resolved automatically once the lane is healthy again.
+    pub(crate) fn heartbeat_lane_alerts_prepare(
+        &self,
+        settings: &crate::config::GoalRecoveryAlerts,
+        human: i64,
+        entry: SessionKey,
+        configured: Option<&HeartbeatInboxSource>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let Ok((session, _)) = super::super::presentation::entry_on(&tx, human, entry) else {
+            return Ok(0);
+        };
+        let Some(mut p) = load(&tx, human, session)? else {
+            return Ok(0);
+        };
+        let health = match control_on(&tx, human, session)? {
+            Some(control) => lane_health_on(&tx, &p, &control, configured, now_ms)?,
+            None => BTreeMap::new(),
+        };
+        let now = now_ms / 1000;
+        let mut payloads = vec![];
+        let lanes: std::collections::BTreeSet<String> =
+            health.keys().chain(p.lane_alerts.keys()).cloned().collect();
+        for lane in lanes {
+            let reason = health.get(&lane).and_then(|h| h["reason"].as_str());
+            match (reason, p.lane_alerts.get(&lane).cloned()) {
+                (Some(reason), None) => {
+                    let incident = format!("heartbeat-{lane}-{session}-{now_ms}");
+                    p.lane_alerts.insert(
+                        lane.clone(),
+                        json!({"incident_id":incident,"reason":reason,"opened_at_unix_ms":now_ms}),
+                    );
+                    let summary = match reason {
+                        "inbox_source_mismatch" => format!(
+                            "The heartbeat {lane} lane reads a different inbox body than the one configured for this daimon, so new mail cannot become offers."
+                        ),
+                        "input_taken_without_offer" => format!(
+                            "Mail from another daimon was taken more than 30 minutes ago but the heartbeat {lane} lane has not offered it."
+                        ),
+                        "checks_stalled" => format!(
+                            "The heartbeat {lane} lane has not run a check for more than 10 minutes."
+                        ),
+                        "source_failing" => format!(
+                            "The heartbeat {lane} lane source has failed for more than 10 minutes."
+                        ),
+                        "retained_batch_undispatched" => format!(
+                            "A heartbeat {lane} batch has waited more than 30 minutes without reaching the conversation."
+                        ),
+                        "contract_expiring" => format!(
+                            "The heartbeat {lane} observation contract is about to expire and did not renew itself."
+                        ),
+                        "inference_resources_unavailable" => format!(
+                            "The heartbeat {lane} lane has no available inference resources."
+                        ),
+                        other => format!("The heartbeat {lane} lane is not operational: {other}."),
+                    };
+                    payloads.push(json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
+                        "incident_id":incident,"operation_id":incident,"revision":1,
+                        "receiving_scope":settings.receiving_scope,"phase":format!("heartbeat_{lane}"),
+                        "resource_ref":settings.resource_ref,"severity":"warning",
+                        "problem_code":"dispatch_unresolved","summary":summary,
+                        "action":"Read heartbeat status (producer.lane_health). The Gateway retries model-free recovery with back-off; inbox moves wait 30 minutes for an owner rebind-inbox. Work is kept; no reply or work was started.",
+                        "source_at":now,"updated_at":now,"processing_state":"open","work_preserved":true}));
+                }
+                (None, Some(open)) => {
+                    p.lane_alerts.remove(&lane);
+                    let incident = open["incident_id"].as_str().unwrap_or_default().to_owned();
+                    payloads.push(json!({"schema":"daimon-alerts/v1","producer_id":settings.producer_id,
+                        "incident_id":incident,"operation_id":incident,"revision":2,
+                        "receiving_scope":settings.receiving_scope,"phase":format!("heartbeat_{lane}"),
+                        "resource_ref":settings.resource_ref,"severity":"warning",
+                        "problem_code":"dispatch_unresolved",
+                        "summary":format!("The heartbeat {lane} lane is operational again."),
+                        "action":"No action is needed. This notice started no work.",
+                        "source_at":open["opened_at_unix_ms"].as_i64().unwrap_or(now_ms) / 1000,
+                        "updated_at":now,"processing_state":"resolved","work_preserved":true}));
+                }
+                _ => {}
+            }
+        }
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let mut prepared = 0;
+        for payload in payloads {
+            prepared += tx.execute(
+                "INSERT OR IGNORE INTO goal_recovery_alert_outbox VALUES(?1,?2,?3,?4,NULL)",
+                params![
+                    settings.producer_id,
+                    payload["incident_id"].as_str(),
+                    payload["revision"].as_i64(),
+                    payload.to_string()
+                ],
+            )?;
+        }
+        save(&tx, &p)?;
+        tx.commit()?;
+        Ok(prepared)
     }
 }
 
@@ -3179,6 +3866,8 @@ mod inbox_tests {
             let conn = s.conn.lock().unwrap();
             let mut p = load(&conn, 100, c.session).unwrap().unwrap();
             p.contract.expires_at_unix_ms = expired;
+            // Explicit owner renewal replaces any earlier automatic receipt.
+            p.observation_renewal = None;
             p.native_returns[0].phase = "uncertain".into();
             save(&conn, &p).unwrap();
             serde_json::to_value(p).unwrap()
@@ -3238,6 +3927,8 @@ mod inbox_tests {
             let mut p = load(&conn, 100, c.session).unwrap().unwrap();
             p.checks = p.contract.max_checks;
             p.native_returns[0].phase = "uncertain".into();
+            // Explicit owner renewal replaces any earlier automatic receipt.
+            p.observation_renewal = None;
             save(&conn, &p).unwrap();
             serde_json::to_value(p).unwrap()
         };
@@ -3333,6 +4024,8 @@ mod inbox_tests {
             resources::reserve_on(&tx, session, 100).unwrap();
             let mut p = load(&tx, 100, session).unwrap().unwrap();
             p.contract.expires_at_unix_ms = expired;
+            // Explicit owner renewal replaces any earlier automatic receipt.
+            p.observation_renewal = None;
             p.native_returns[0].phase = "retained_unsent".into();
             p.native_returns[0].attempts = 3;
             p.native_returns[0].retry_after = None;
@@ -4011,5 +4704,452 @@ mod inbox_tests {
             "adapter_unavailable"
         );
         assert_eq!(status["producer"]["retained_returns"], before);
+    }
+
+    fn moved(source: &HeartbeatInboxSource) -> HeartbeatInboxSource {
+        let mut moved = source.clone();
+        moved.source.embodiment_id = "embodiment:mailbox-holder".into();
+        moved
+    }
+    fn alert_settings() -> crate::config::GoalRecoveryAlerts {
+        crate::config::GoalRecoveryAlerts {
+            command: vec!["/bin/true".into()],
+            human_id: 100,
+            producer_id: "gateway".into(),
+            receiving_scope: "receiver".into(),
+            resource_ref: "general-conversation".into(),
+            after_seconds: 600,
+        }
+    }
+    fn outbox(s: &Store) -> Vec<Value> {
+        let conn = s.conn.lock().unwrap();
+        let mut q = conn
+            .prepare("SELECT payload FROM goal_recovery_alert_outbox ORDER BY rowid")
+            .unwrap();
+        q.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|raw| serde_json::from_str(&raw.unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn rebind_inbox_reads_the_moved_mailbox_from_an_exact_sequence_without_replaying_exclusions() {
+        // Production 2026-12-13: compaii@itaca moved to the Claude body; the
+        // producer kept reading the Codex body's empty inbox for a week.
+        let (_f, s, e, source) = setup();
+        let target = moved(&source);
+        let answered = Uuid::now_v7().to_string();
+        let running = s.heartbeat_control(100, e, H::Status).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            s.heartbeat_rebind_inbox(100, e, running, target.clone(), 5200, vec![])
+                .is_err(),
+            "An active heartbeat cannot change its inbox owner"
+        );
+        let generation = s.heartbeat_control(100, e, H::Pause).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            s.heartbeat_rebind_inbox(100, e, generation, source.clone(), 0, vec![])
+                .is_err(),
+            "Rebinding to the same owner is refused"
+        );
+        assert!(
+            s.heartbeat_rebind_inbox(100, e, generation, target.clone(), 5200, vec!["x".into()])
+                .is_err(),
+            "Exclusions are exact canonical message ids"
+        );
+        s.heartbeat_rebind_inbox(
+            100,
+            e,
+            generation,
+            target.clone(),
+            5200,
+            vec![answered.clone()],
+        )
+        .unwrap();
+        // A lost acknowledgment repeats exactly; nothing changes.
+        s.heartbeat_rebind_inbox(
+            100,
+            e,
+            generation,
+            target.clone(),
+            5200,
+            vec![answered.clone()],
+        )
+        .unwrap();
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(status["admission_paused"], true, "Rebind never resumes");
+        assert_eq!(
+            status["producer"]["contract"]["matrix_inbox"],
+            serde_json::to_value(&target).unwrap()
+        );
+        assert_eq!(status["producer"]["inbox_rebind"]["after"], 5200);
+        assert_eq!(
+            status["producer"]["inbox_rebind"]["previous"],
+            serde_json::to_value(&source).unwrap()
+        );
+        assert_eq!(status["producer"]["inbox_excluded"], 1);
+        s.heartbeat_control(100, e, H::Resume { generation })
+            .unwrap();
+
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        assert!(c.matrix_inbox.as_ref() == Some(&target));
+        let selected = selection(&s, e, &target);
+        assert_eq!(
+            selected.after, 5200,
+            "The new owner starts at the seeded sequence"
+        );
+        let (mut first, mut second, mut excluded) = (item(5201), item(5202), item(5203));
+        for mail in [&mut first, &mut second, &mut excluded] {
+            mail["author"]["embodiment_id"] = json!("embodiment:peer");
+        }
+        excluded["message_id"] = json!(answered);
+        let attention = s
+            .heartbeat_finish_check(
+                &c,
+                Some(Ok((
+                    selected.clone(),
+                    page(&selected, vec![first.clone(), second.clone(), excluded]),
+                ))),
+            )
+            .unwrap()
+            .expect("mail at the moved owner becomes one offer batch");
+        assert!(
+            attention
+                .output
+                .contains(first["message_id"].as_str().unwrap())
+        );
+        assert!(
+            attention
+                .output
+                .contains(second["message_id"].as_str().unwrap())
+        );
+        assert!(
+            !attention.output.contains(&answered),
+            "An original the owner already answered is never offered"
+        );
+        assert_eq!(selection(&s, e, &target).after, 5203);
+
+        // The previous owner's cursor is kept, and a seeded cursor is never rebased.
+        let generation = s.heartbeat_control(100, e, H::Pause).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        let conn = s.conn.lock().unwrap();
+        assert!(
+            super::super::super::matrix::inbox::seed_cursor_on(
+                &conn,
+                100,
+                e,
+                &target.source,
+                &target.channel_id,
+                1
+            )
+            .is_err()
+        );
+        drop(conn);
+        let _ = generation;
+    }
+
+    #[test]
+    fn messaging_wait_behind_a_busy_native_is_recorded_and_cleared_by_an_offer() {
+        let (_f, s, e, source) = setup();
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        let mail = item(1);
+        assert!(
+            s.heartbeat_finish_observation(
+                &c,
+                Some(Ok((selected.clone(), page(&selected, vec![mail.clone()])))),
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        let since = s.heartbeat_messaging_waiting_since(100, e).unwrap();
+        assert!(
+            since.is_some(),
+            "A busy native leaves retained mail waiting"
+        );
+        // A second busy check keeps the first waiting time: the bound is absolute.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        s.heartbeat_finish_observation(
+            &c,
+            Some(Ok((selected.clone(), page(&selected, vec![])))),
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), since);
+        assert!(
+            Utc::now().timestamp_millis() - since.unwrap() < MESSAGING_BUSY_BOUND_MS,
+            "The busy bound is not reached yet"
+        );
+        // Once allowed (idle or past the bound), the waiting mail is offered.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        let attention = s
+            .heartbeat_finish_observation(
+                &c,
+                Some(Ok((selected.clone(), page(&selected, vec![])))),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            attention
+                .output
+                .contains(mail["message_id"].as_str().unwrap())
+        );
+        assert_eq!(s.heartbeat_messaging_waiting_since(100, e).unwrap(), None);
+    }
+
+    #[test]
+    fn messaging_lane_alert_opens_for_a_moved_inbox_or_stalled_mail_and_resolves() {
+        let (_f, s, e, source) = setup();
+        let settings = alert_settings();
+        let now = Utc::now().timestamp_millis();
+        // The finite test contract ends within the hour: it renews itself.
+        s.heartbeat_lane_recover(100, e, Some(&source), now)
+            .unwrap();
+        // Healthy: configured owner equals the producer's; nothing waits.
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&source), now)
+                .unwrap(),
+            0
+        );
+        // The mailbox moved in configuration but the producer still reads the old body.
+        let target = moved(&source);
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&target), now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&target), now + 60_000)
+                .unwrap(),
+            0,
+            "One open incident, not one per minute"
+        );
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["lane_health"]["messaging"]["alert"]["reason"],
+            "inbox_source_mismatch"
+        );
+        // A deliberately paused Messaging lane is not an incident.
+        let generation = s.heartbeat_control(100, e, H::Pause).unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        s.heartbeat_rebind_inbox(100, e, generation, target.clone(), 0, vec![])
+            .unwrap();
+        s.heartbeat_control(100, e, H::Resume { generation })
+            .unwrap();
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&target), now + 120_000)
+                .unwrap(),
+            1
+        );
+        let sent = outbox(&s);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["processing_state"], "open");
+        assert_eq!(sent[0]["problem_code"], "dispatch_unresolved");
+        assert_eq!(sent[1]["processing_state"], "resolved");
+        assert_eq!(sent[1]["incident_id"], sent[0]["incident_id"]);
+
+        // Retained mail that is never offered (always busy) raises a stall incident
+        // only after the bound.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &target);
+        s.heartbeat_finish_observation(
+            &c,
+            Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+            false,
+        )
+        .unwrap();
+        let later = Utc::now().timestamp_millis();
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&target), later)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(
+                &settings,
+                100,
+                e,
+                Some(&target),
+                later + MESSAGING_STALL_ALERT_MS + 1000
+            )
+            .unwrap(),
+            1
+        );
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["lane_health"]["messaging"]["alert"]["reason"],
+            "input_taken_without_offer"
+        );
+        // The offer resolves it.
+        due(&s, e);
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &target);
+        assert!(
+            s.heartbeat_finish_observation(
+                &c,
+                Some(Ok((selected.clone(), page(&selected, vec![])))),
+                true
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(
+                &settings,
+                100,
+                e,
+                Some(&target),
+                Utc::now().timestamp_millis()
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(outbox(&s).last().unwrap()["processing_state"], "resolved");
+    }
+
+    fn health(s: &Store, e: SessionKey) -> Value {
+        s.heartbeat_control(100, e, H::Status).unwrap()["producer"]["lane_health"]["messaging"]
+            .clone()
+    }
+
+    #[test]
+    fn lane_health_shows_offers_and_contracts_and_a_stalled_lane_recovers_with_back_off() {
+        let (_f, s, e, source) = setup();
+        let settings = alert_settings();
+        let now = Utc::now().timestamp_millis();
+        // The finite observation contract renews itself well before expiry.
+        s.heartbeat_lane_recover(100, e, Some(&source), now)
+            .unwrap();
+        let status = s.heartbeat_control(100, e, H::Status).unwrap();
+        assert_eq!(
+            status["producer"]["observation_window_renewal"]["automatic"],
+            true
+        );
+        let h = health(&s, e);
+        assert_eq!(h["invariant"], "ok", "{h}");
+        assert!(h["observation_expires_at_unix_ms"].as_i64().unwrap() > now + 6 * 86_400_000);
+        assert!(h["last_offer_at_unix_ms"].is_null());
+        // An offer is visible as the lane's last offer.
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        s.heartbeat_finish_check(
+            &c,
+            Some(Ok((selected.clone(), page(&selected, vec![item(1)])))),
+        )
+        .unwrap()
+        .unwrap();
+        let h = health(&s, e);
+        assert!(h["last_offer_at_unix_ms"].as_i64().unwrap() >= now);
+        assert!(h["last_check_at_unix_ms"].as_i64().unwrap() >= now);
+
+        // The checks stop: a healthy-looking status must not hide it.
+        let later = now + LANE_CHECK_STALE_MS + 1000;
+        let at = |s: &Store, t: i64| {
+            s.heartbeat_lane_recover(100, e, Some(&source), t).unwrap();
+            let conn = s.conn.lock().unwrap();
+            let (session, _) = crate::store::presentation::entry_on(&conn, 100, e).unwrap();
+            load(&conn, 100, session).unwrap().unwrap()
+        };
+        // Settle the offered batch so only the stall remains.
+        {
+            let conn = s.conn.lock().unwrap();
+            let (session, _) = crate::store::presentation::entry_on(&conn, 100, e).unwrap();
+            let mut p = load(&conn, 100, session).unwrap().unwrap();
+            for r in &mut p.native_returns {
+                r.phase = "accepted_terminal_unreviewed".into();
+            }
+            p.next_check_ms = i64::MAX;
+            save(&conn, &p).unwrap();
+        }
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&source), later)
+                .unwrap(),
+            1,
+            "checks_stalled opens an incident"
+        );
+        let first = at(&s, later);
+        assert_eq!(first.lane_recovery["messaging"]["reason"], "checks_stalled");
+        assert_eq!(
+            first.lane_recovery["messaging"]["attempts"], 0,
+            "Bound first"
+        );
+        let attempt = later + LANE_CHECK_STALE_MS;
+        let p = at(&s, attempt);
+        assert_eq!(p.lane_recovery["messaging"]["attempts"], 1);
+        assert_eq!(p.lane_recovery["messaging"]["result"], "check_made_due");
+        assert_eq!(p.next_check_ms, 0, "Recovery makes the next check due now");
+        // Back-off: no second attempt before the first delay elapses.
+        assert_eq!(
+            at(&s, attempt + 1000).lane_recovery["messaging"]["attempts"],
+            1
+        );
+        let p = at(&s, attempt + RECOVERY_BACKOFF_MS);
+        assert_eq!(p.lane_recovery["messaging"]["attempts"], 2);
+        assert_eq!(
+            p.lane_recovery["messaging"]["next_attempt_at_unix_ms"],
+            attempt + RECOVERY_BACKOFF_MS + 2 * RECOVERY_BACKOFF_MS
+        );
+        // A real check restores the invariant; recovery state and the incident clear.
+        let c = s.heartbeat_begin_check(100, e).unwrap().unwrap();
+        let selected = selection(&s, e, &source);
+        s.heartbeat_finish_check(&c, Some(Ok((selected.clone(), page(&selected, vec![])))))
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        assert!(at(&s, now).lane_recovery.is_empty());
+        assert_eq!(
+            s.heartbeat_lane_alerts_prepare(&settings, 100, e, Some(&source), now)
+                .unwrap(),
+            1
+        );
+        assert_eq!(outbox(&s).last().unwrap()["processing_state"], "resolved");
+        assert_eq!(health(&s, e)["invariant"], "ok");
+    }
+
+    #[test]
+    fn a_moved_inbox_is_rebound_automatically_only_after_its_bound() {
+        let (_f, s, e, source) = setup();
+        let target = moved(&source);
+        let now = Utc::now().timestamp_millis();
+        s.heartbeat_lane_recover(100, e, Some(&target), now)
+            .unwrap();
+        let read = |s: &Store| s.heartbeat_control(100, e, H::Status).unwrap()["producer"].clone();
+        assert_eq!(
+            read(&s)["contract"]["matrix_inbox"],
+            serde_json::to_value(&source).unwrap(),
+            "The owner gets the bound to rebind with exclusions first"
+        );
+        s.heartbeat_lane_recover(100, e, Some(&target), now + MESSAGING_STALL_ALERT_MS + 1)
+            .unwrap();
+        let producer = read(&s);
+        assert_eq!(
+            producer["contract"]["matrix_inbox"],
+            serde_json::to_value(&target).unwrap()
+        );
+        assert_eq!(producer["inbox_rebind"]["automatic"], true);
+        assert_eq!(producer["inbox_rebind"]["after"], 0);
+        // A paused heartbeat is never repaired automatically.
+        let (_f, s, e, source) = setup();
+        s.heartbeat_control(100, e, H::Pause).unwrap();
+        for t in [now, now + MESSAGING_STALL_ALERT_MS + 1] {
+            s.heartbeat_lane_recover(100, e, Some(&moved(&source)), t)
+                .unwrap();
+        }
+        assert_eq!(
+            read(&s)["contract"]["matrix_inbox"],
+            serde_json::to_value(&source).unwrap()
+        );
     }
 }

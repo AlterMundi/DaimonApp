@@ -96,6 +96,30 @@ pub(super) async fn execute(
     value["executions"] =
         serde_json::to_value(app.shared.store.heartbeat_executions(human, entry, false)?)?;
     value["cancellation_observations"] = serde_json::to_value(observations)?;
+    if let Some(configured) = mailbox_source(&cfg)
+        && let Some(current) = value["producer"]["contract"].get("matrix_inbox")
+        && !current.is_null()
+    {
+        // A moved mailbox must be visible, not an endlessly healthy empty read.
+        let matches = serde_json::to_value(&configured)? == *current;
+        value["producer"]["inbox_source_matches_configuration"] = serde_json::json!(matches);
+        if !matches && let Some(messaging) = value["producer"]["lane_health"].get_mut("messaging") {
+            messaging["invariant"] = serde_json::json!("broken");
+            messaging["reason"] = serde_json::json!("inbox_source_mismatch");
+        }
+    }
+    // One summary that a dead lane cannot hide behind a healthy mailbox read.
+    let broken: Vec<String> = value["producer"]["lane_health"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, h)| h["invariant"] == "broken")
+        .map(|(lane, _)| lane.clone())
+        .collect();
+    value["heartbeat_health"] = serde_json::json!({
+        "state": if broken.is_empty() { "healthy" } else { "degraded" },
+        "broken_lanes": broken,
+    });
     if cfg.mailbox_observation() {
         value["mailbox"] = app.shared.store.mailbox_observation_status(
             human,
@@ -240,6 +264,36 @@ pub(super) async fn owner(app: &App, human: i64, args: &str) -> Result<Value> {
         }
         return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
     }
+    if let Some(rest) = args.strip_prefix("rebind-inbox ") {
+        // The being's mailbox moved to another body: read the configured owner
+        // from an exact native sequence, excluding originals already handled.
+        let fields: Vec<_> = rest.split_whitespace().collect();
+        let (generation, after, excluded) = match fields.as_slice() {
+            [generation, after] => (generation, after, vec![]),
+            [generation, after, excluded] => (
+                generation,
+                after,
+                excluded.split(',').map(str::to_owned).collect::<Vec<_>>(),
+            ),
+            _ => bail!("Expected heartbeat rebind-inbox GENERATION AFTER [MESSAGE_ID,...]"),
+        };
+        let cfg = super::routing::profile(&app.shared)?;
+        anyhow::ensure!(
+            cfg.human_id == human,
+            "Heartbeat belongs to the configured paired human"
+        );
+        let source = mailbox_source(&cfg)
+            .context("Configure interaction.matrix_transport and matrix_inbox_channel first")?;
+        app.shared.store.heartbeat_rebind_inbox(
+            human,
+            cfg.entry(),
+            generation.parse()?,
+            source,
+            after.parse()?,
+            excluded,
+        )?;
+        return execute(app, human, cfg.entry(), HeartbeatCommand::Status).await;
+    }
     if let Some(rest) = args.strip_prefix("configure-producer ") {
         let (generation, raw) = rest
             .split_once(' ')
@@ -344,6 +398,21 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     if session.codex_thread_id.is_none() {
         return Ok(());
     }
+    // Self-healing before the check: renew an expiring observation contract
+    // and retry recovery of lanes broken past their bound, with back-off.
+    if app
+        .shared
+        .store
+        .heartbeat_lane_recover(
+            cfg.human_id,
+            cfg.entry(),
+            mailbox_source(cfg).as_ref(),
+            Utc::now().timestamp_millis(),
+        )
+        .is_err()
+    {
+        tracing::warn!("Heartbeat lane recovery remains pending");
+    }
     let Some(check): Option<crate::store::HeartbeatCheck> = app
         .shared
         .store
@@ -397,6 +466,20 @@ pub(super) async fn tick(app: &App) -> Result<()> {
     } else {
         false
     };
+    // Bounded fairness: retained mail that has waited MESSAGING_BUSY_BOUND_MS
+    // behind a busy Claude-served general takes this Messaging turn. Its batch
+    // is queued behind the running turn, never steered into it.
+    let allow_attention = allow_attention
+        || (check.matrix_inbox.is_some()
+            && super::general::claude(&app.shared, cfg.entry()).is_some()
+            && app
+                .shared
+                .store
+                .heartbeat_messaging_waiting_since(cfg.human_id, cfg.entry())?
+                .is_some_and(|since| {
+                    Utc::now().timestamp_millis().saturating_sub(since)
+                        >= crate::store::MESSAGING_BUSY_BOUND_MS
+                }));
     let selected = app
         .shared
         .store
@@ -460,7 +543,7 @@ pub(super) async fn tick(app: &App) -> Result<()> {
 }
 
 /// The configured owner inbox the mailbox observation reads.
-fn mailbox_source(
+pub(super) fn mailbox_source(
     cfg: &crate::interaction::InteractionConfig,
 ) -> Option<crate::store::HeartbeatInboxSource> {
     let (Some(channel_id), Some(transport)) = (&cfg.matrix_inbox_channel, &cfg.matrix_transport)
