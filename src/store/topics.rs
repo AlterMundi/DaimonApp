@@ -80,6 +80,16 @@ impl Store {
             doc[field] = json!({"value":value,"source":source,"update_watermark":incoming_order.or(previous_order),"observed_at":Utc::now().to_rfc3339()});
         }
         tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![state_key(key),doc.to_string()])?;
+        if name_updated && let Some(name) = name {
+            // The session title shown on every surface follows Telegram's
+            // current name, implicit or edited, unless a human chose one.
+            tx.execute(
+                "UPDATE sessions SET session_title=?3, updated_at=?4
+                 WHERE chat_id=?1 AND thread_id=?2
+                   AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='session_title_owner:'||?1||':'||?2)",
+                params![key.chat_id, key.thread_id, name, now_string()],
+            )?;
+        }
         tx.commit()?;
         Ok(name_updated)
     }
@@ -242,5 +252,66 @@ mod tests {
             store.topic_inventory(100, 7).unwrap()["items"],
             snapshot["items"]
         );
+    }
+    #[test]
+    fn observed_topic_names_become_titles_unless_a_human_chose_one() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let (implicit, explicit, summary, legacy) = (
+            SessionKey::new(100, Some(7)),
+            SessionKey::new(100, Some(8)),
+            SessionKey::new(100, Some(9)),
+            SessionKey::new(100, Some(10)),
+        );
+        for key in [implicit, explicit, summary, legacy] {
+            store.ensure_session(key, 100, &defaults).unwrap();
+        }
+        let title = |store: &Store, key| store.get_session(key).unwrap().unwrap().session_title;
+        let event = |id| json!({"kind":"telegram_update","update_id":id,"name_implicit":true});
+        store
+            .observe_topic(implicit, Some("hola"), None, Some("open"), event(1))
+            .unwrap();
+        assert_eq!(title(&store, implicit).as_deref(), Some("hola"));
+        store
+            .observe_topic(implicit, Some("Edited"), None, None, event(2))
+            .unwrap();
+        assert_eq!(title(&store, implicit).as_deref(), Some("Edited"));
+        // An older observation neither changes the catalog nor the title.
+        store
+            .observe_topic(implicit, Some("Stale"), None, None, event(1))
+            .unwrap();
+        assert_eq!(title(&store, implicit).as_deref(), Some("Edited"));
+        store
+            .set_explicit_session_title(explicit, "Chosen")
+            .unwrap();
+        store
+            .observe_topic(explicit, Some("Implicit"), None, Some("open"), event(3))
+            .unwrap();
+        assert_eq!(title(&store, explicit).as_deref(), Some("Chosen"));
+
+        // Names observed before titles followed them: a later open fills a
+        // blank title from the catalog, keeping summaries and human titles.
+        store
+            .set_session_title(summary, Some("First message"))
+            .unwrap();
+        for (key, name) in [
+            (summary, "Telegram"),
+            (legacy, "Multimedia"),
+            (explicit, "Other"),
+        ] {
+            store
+                .observe_topic(key, Some(name), None, None, event(4))
+                .unwrap();
+        }
+        store
+            .set_session_title(summary, Some("First message"))
+            .unwrap();
+        store.set_session_title(legacy, None).unwrap();
+        drop(store);
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        assert_eq!(title(&store, legacy).as_deref(), Some("Multimedia"));
+        assert_eq!(title(&store, summary).as_deref(), Some("First message"));
+        assert_eq!(title(&store, explicit).as_deref(), Some("Chosen"));
     }
 }

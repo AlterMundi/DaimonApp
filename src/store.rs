@@ -2701,6 +2701,19 @@ impl Store {
             "force_fresh_thread",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // A topic whose Telegram name was observed before session titles
+        // followed it keeps a blank title; fill only those, never a summary
+        // or a human's explicit title.
+        conn.execute(
+            "UPDATE sessions SET session_title=(SELECT json_extract(b.value,'$.name.value') FROM bot_state b
+               WHERE b.key='topic_catalog:'||sessions.chat_id||':'||sessions.thread_id)
+             WHERE thread_id>0 AND trim(coalesce(session_title,''))=''
+               AND NOT EXISTS(SELECT 1 FROM bot_state o WHERE o.key='session_title_owner:'||sessions.chat_id||':'||sessions.thread_id)
+               AND EXISTS(SELECT 1 FROM bot_state b WHERE b.key='topic_catalog:'||sessions.chat_id||':'||sessions.thread_id
+                 AND json_valid(b.value) AND json_type(b.value,'$.name.value')='text'
+                 AND trim(json_extract(b.value,'$.name.value'))<>'')",
+            [],
+        )?;
         Ok(())
     }
 

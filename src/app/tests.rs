@@ -4573,6 +4573,17 @@ async fn topic_catalog_service_events_do_not_become_native_or_router_input() {
             .unwrap()
             .is_none()
     );
+    // Gateway shows the name Telegram shows, without making it a human choice.
+    assert_eq!(
+        app.shared
+            .store
+            .get_session(SessionKey::new(100, Some(78)))
+            .unwrap()
+            .unwrap()
+            .session_title
+            .as_deref(),
+        Some("An implicit topic")
+    );
 }
 
 #[tokio::test]
