@@ -60,7 +60,7 @@ def main():
             'flag': FLAG, 'flag_store': str(root / 'flag.sqlite'), 'selector': 'Alpha', 'floor_gb': 0,
             'turn_timeout': 60}))
 
-        def driver(*args, ok=True, answer=None):
+        def driver(*args, ok=True, answer=None, kill=False):
             """One driver step; with answer, Alpha's fixture worker answers the
             turn the step's input starts."""
             starts = lambda: sum(1 for m in j.rpc if m.get('method') == 'turn/start'
@@ -76,6 +76,10 @@ def main():
                                 and j.row('SELECT status FROM turns WHERE id=?', (turn,)) == [('running',)])
                 j.wait(running)
                 time.sleep(0.5)
+                if kill:
+                    # The driver stops after the send, before it reads the reply.
+                    p.kill()
+                    p.wait(10)
                 # The worker declares this instruction's request only.
                 last = j.instructions(7)[-1]
                 requests = json.loads(last[2])['requests']
@@ -85,6 +89,8 @@ def main():
                     'id': f'answer-{n}', 'type': 'agentMessage', 'phase': 'final_answer',
                     'text': answer + '\n<daimon-result>' + json.dumps(claim) + '</daimon-result>'}})
                 j.broadcast(thread, 'turn/completed', {'turn': {'id': j.runs[thread], 'status': 'completed'}})
+            if kill:
+                return {'instruction': j.instructions(7)[-1][0]}
             stdout, stderr = p.communicate(timeout=180)
             out = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
             if (p.returncode == 0) != ok:
@@ -102,6 +108,9 @@ def main():
         word = 'tamarindo42'
         long_answer = ' '.join(['The other engine kept the conversation.'] * 80) + f' The word is {word}.'
         said = driver('say-old', 'Which word did I teach you?', word, 'ask-w2', answer=long_answer)['result']
+        # observe-old never gives a second verdict to the same instruction.
+        again = driver('observe-old', said['instruction'], word, 'ask-w2', ok=False)['anomaly']
+        assert 'no pending say-old of this run' in again, again
         assert said['answer'].endswith(f'The word is {word}.') and len(said['answer']) > 1600, len(said['answer'])
         # A reply without the word fails.
         missed = driver('say-old', 'And now?', word, 'ask-w2', ok=False, answer='I do not remember.')['anomaly']
@@ -157,6 +166,21 @@ def main():
         assert record['event'] == 'close' and record['relay_covered'] and record['telegram_posts'] == 0, record
         probes = [json.loads(l) for l in relay_log.open() if 'probe' in l]
         assert [p['probe'] for p in probes][-1] == f'/bot/close-probe-{run_id}', probes
+        # observe-old (M5 exit review): the same run recovers an input it
+        # sent whose reading stopped, and closes it; an instruction this run
+        # did not send, or one of an earlier run, is refused.
+        driver('run')
+        lost = driver('say-old', 'Which word, after the read stops?', 'ceibo7', 'ask-w2', answer='ceibo7', kill=True)
+        j.wait(lambda: j.row("SELECT t.status FROM turns t WHERE t.id=(SELECT max(id) FROM turns)") == [('completed',)])
+        stranger = driver('observe-old', said['instruction'], 'ceibo7', 'ask-w2', ok=False)['anomaly']
+        assert 'no pending say-old of this run' in stranger, stranger
+        recovered = driver('observe-old', lost['instruction'], 'ceibo7', 'ask-w2')['result']
+        assert recovered['answer'] == 'ceibo7', recovered
+        again = driver('observe-old', lost['instruction'], 'ceibo7', 'ask-w2', ok=False)['anomaly']
+        assert 'no pending say-old of this run' in again, again
+        driver('run')
+        later = driver('observe-old', lost['instruction'], 'ceibo7', 'ask-w2', ok=False)['anomaly']
+        assert 'no pending say-old of this run' in later, later
         print('PASS m5 driver: say-old and restore-check against an isolated Gateway')
     finally:
         if relay:

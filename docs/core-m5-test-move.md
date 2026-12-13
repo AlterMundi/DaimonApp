@@ -338,7 +338,40 @@ canary verified, watch ok. The m5 units are stopped.
    engine's work for every conversation (ledger mirroring), even with no
    owner record.
 
-## Re-run on a conversation the old engine can serve (prepared, not run)
+## Re-run on a conversation the old engine can serve (run 2026-12-12)
+
+**Result: the round trip passed on "M5 Test" (160773344:477938).** The run
+was 5fe23fbe-8376-4bb3-bf11-402b1fae8093, 22:25-22:59Z. W1 was `quebracho`
+and W2 was `espinillo`. Visible replies:
+
+| Engine | Step (role) | Visible reply |
+|---|---|---|
+| old | old-answer | "Hello, I'm here and ready to work in M5 Test." |
+| old | teach-w1 | "OK, I'll keep "quebracho" in mind for the rest of this session." |
+| new | ask-w1 | "quebracho" |
+| new | teach-w2 | "OK, I'll remember "espinillo."" |
+| new | stop, resume | each confirmed |
+| old, after R3 | ask-w2 | "espinillo" |
+
+- **Owner and flag store:**
+  - The owner went old r0 → new r1 (R2, hv-1-1797116295426-1) → old r2 (R3, hv-2-1797116303557-10).
+  - The flag history has 18 events: two complete handovers, no abort.
+  - The journal is empty and no handover is open.
+  - `owners` names only this topic.
+  - The ledger has 0 obligations and 0 events. No table of the fresh store holds a row of another topic.
+- **R2:** prepare-r2 registered 0 requests. The export has 37 rows and verify is clean: 2 originals, settled on both sides.
+- **R3:**
+  - It carried nothing (carry, carry_web and carry_instructions were all empty) and imported 39 rows.
+  - The stay's history (2 turns) went to the old session as continuity seed e47bf4ea, origin `engine_history`.
+  - The seed was delivered to turn 14783, which resumed the same native session (e6e11d59) as before R2 and answered W2.
+  - The seed is marked consumed lazily, at the topic's next seed read.
+- **close:** zero effects on other topics, zero Telegram posts, relay covered. The `[engine_flag]` section with this single opt-in was kept (gateway-2026.12.12.6).
+
+**What the run showed:**
+- *Claude account:* the topic's Claude session lives under the account the old engine selected (ai004), not under the templates' default. The goal read and the new core's adapter must use that config directory; preflight caught it, and nothing had moved yet.
+- *Native session on the new core:* the new core answered in a new native session (1b633c28). It did not resume e6e11d59, and recalled W1 from the imported history.
+- *Driver fix:* the first `say-old` ask-w2 read raced a revision change of its reply ("Presentation source revision changed") after the reply was visible. The driver now reads the page again and retries. A new `observe-old INSTRUCTION EXPECT ROLE` gives the verdict of an input already sent without sending anything. `say-old` records `say-old.sent` (run id, step, input UUID, text digest, expectation) before each send. `observe-old` accepts only an instruction whose source input is such a pending record of the current run with the same text, and the verdict closes the record. An instruction of an earlier run, or one already closed, is refused, and `close` refuses a run with a required input sent but left without a verdict (M5 exit review). The ask-w2 verdict above came from `observe-old`.
+- *Deploy:* the first flagged deploy (gateway-2026.12.12.5) carried a mis-quoted topic key (`"'160773344:477938'"`). It was therefore inert for every topic, and owners stayed `[]`. The template was corrected and gateway-2026.12.12.6 deployed before R2.
 
 M5's first stage is proven only when a conversation the old engine serves
 makes the whole round trip with its context (SabioAstra, M5 review r1).
