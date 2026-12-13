@@ -603,6 +603,7 @@ pub(super) async fn deliver(app: &App, selected: crate::store::ReturnDispatch) -
         worker
             .sender
             .send(QueuedTurn {
+                flag_return: None,
                 request: TurnRequest {
                     session_key: selected.entry,
                     from_user_id: selected.human,

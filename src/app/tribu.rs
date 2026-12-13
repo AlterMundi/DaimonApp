@@ -642,6 +642,7 @@ pub(super) async fn handle_socket(app: &App, request: &Value) -> Result<Value> {
         if handle
             .sender
             .send(QueuedTurn {
+                flag_return: None,
                 request,
                 chat_kind: "private".into(),
                 update_id: None,

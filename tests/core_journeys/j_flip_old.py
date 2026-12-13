@@ -505,9 +505,10 @@ def real_daimonapp_send():
             import sqlite3
             db = sqlite3.connect(str(old.root / 'state.sqlite'))
             return sorted(db.execute('select dedup, phase, text from engine_flag_returns').fetchall())
-        expected_returns = [('attention:alert:disk-r3', 'submitted', alert), ('attention:mailbox:disk-r3', 'submitted', mail)]
-        # Each is kept once and handed to a turn once (a running turn takes
-        # it as a steer); the DaimonApp message runs as its own turn.
+        # Each is kept once and handed once to the conversation's worker, where
+        # it waits behind the running turn (queued: in the worker's channel,
+        # not yet submitted); the DaimonApp message runs as its own turn.
+        expected_returns = [('attention:alert:disk-r3', 'queued', alert), ('attention:mailbox:disk-r3', 'queued', mail)]
         wait('the alert, the mailbox item and the DaimonApp message reach the old engine',
              lambda: returns() == expected_returns and served(during) == 1, 60)
         # The fixture's native harness answers the message's turn.
@@ -522,6 +523,11 @@ def real_daimonapp_send():
             db = sqlite3.connect(str(old.root / 'state.sqlite'))
             return db.execute('select status from turns where prompt like ?', (f'%{during_original["id"]}%',)).fetchall()
         wait('the DaimonApp message is answered once', lambda: during_turns() == [('completed',)], 40)
+        # Then each runs as its own turn, once, and the worker records it
+        # submitted only after that turn (never on the hand-off alone).
+        expected_returns = [(d, 'submitted', t) for d, _, t in expected_returns]
+        wait('each attention item is served by one turn and recorded submitted',
+             lambda: returns() == expected_returns and (served(alert), served(mail)) == (1, 1), 30)
         t = after['tables']['conversation_inputs']
         export_old(old.root / 'state.sqlite', key, root / 'after2.json.gz')
         with gzip.open(root / 'after2.json.gz') as fh:
