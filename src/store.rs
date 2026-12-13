@@ -2822,6 +2822,7 @@ impl Store {
             ",
         )?;
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
         conn.execute_batch(ENGINE_FLAG_HISTORY)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(

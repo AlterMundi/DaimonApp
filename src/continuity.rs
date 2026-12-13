@@ -106,6 +106,11 @@ const RULES: &[(&str, Class, &str)] = &[
         "chat_id=:c AND thread_id=:t",
     ),
     (
+        "engine_flag_return_refusals",
+        C("C4 retained returns a route refused, with their cause (core M4)"),
+        "dedup IN (SELECT dedup FROM engine_flag_returns WHERE chat_id=:c AND thread_id=:t)",
+    ),
+    (
         "engine_flag_history",
         C("C2 C3 history given back to the native session (core M5)"),
         "chat_id=:c AND thread_id=:t",
@@ -2067,6 +2072,7 @@ fn merge(
     // A table this engine creates on first use (core M4) may be carried
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURN_REFUSALS)?;
     conn.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
     conn.execute_batch(IMPORT_IDS)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
