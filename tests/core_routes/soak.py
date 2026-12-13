@@ -95,6 +95,14 @@ class Soak:
                            pacing_ms=args.pacing_ms,
                            core={'turn_deadline_ms': 20000, 'interrupt_grace_ms': 2000, 'retry_backoff_ms': 500})
         self.state = self.entry.root / 'state' / 'adapter'
+        # When the entry (re)starts, for the per-chat referee.
+        self.restarts = []
+        start = self.entry.start
+
+        def recorded_start():
+            self.restarts.append(time.monotonic())
+            start()
+        self.entry.start = recorded_start
         self.originals = []
         self.cold = set(self.routes)
         self.faults = []
@@ -395,10 +403,16 @@ class Soak:
             writes = [w for w in getattr(bot, 'writes', []) if w['x_method'] in ('sendMessage', 'sendMessageDraft')]
         by_chat = {}
         for w in sorted(writes, key=lambda w: w['t']):
-            by_chat.setdefault(w.get('chat_id'), []).append(w['t'])
-        closer = sum(1 for ts in by_chat.values() for a, b in zip(ts, ts[1:]) if (b - a) * 1000 < pacing * 0.95)
+            by_chat.setdefault(w.get('chat_id'), []).append(w)
+        restarts = getattr(self, 'restarts', [])
+        pairs = [{'chat': chat, 'gap_ms': round((b['t'] - a['t']) * 1000, 1),
+                  'methods': [a['x_method'], b['x_method']], 'at_s': round(b['t'] - self.started, 1),
+                  # The entry restarted in between: its pacing memory is new.
+                  'across_restart': any(a['t'] <= r <= b['t'] for r in restarts)}
+                 for chat, ws in by_chat.items() for a, b in zip(ws, ws[1:])
+                 if (b['t'] - a['t']) * 1000 < pacing * 0.95]
         return {'pacing_ms': pacing, 'burst': getattr(self.args, 'burst', 1), 'writes': len(writes),
-                'closer_than_pacing': closer}
+                'closer_than_pacing': len(pairs), 'closer_pairs': pairs[:20]}
 
     def threshold(self, route, measure='first_text_ms'):
         """The old engine's warm p95 on this route plus the budget: added
