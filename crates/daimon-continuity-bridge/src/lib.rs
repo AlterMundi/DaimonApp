@@ -1391,6 +1391,7 @@ fn carry_more(
         let opened = Timestamp(millis(c.get("requested_at")));
         let consultation = Consultation {
             result: Vec::new(),
+            answer: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
@@ -1411,12 +1412,7 @@ fn carry_more(
             },
             deadline: opened.plus(30 * 60 * 1000),
         };
-        put(
-            docs,
-            "consultation",
-            &consultation.id.0.clone(),
-            &consultation,
-        )?;
+        put(docs, "consultation", &format!("c-{id}"), &consultation)?;
     }
     // Deliveries per destination and part: published stays published,
     // possibly sent stays uncertain, proven unsent is pending.

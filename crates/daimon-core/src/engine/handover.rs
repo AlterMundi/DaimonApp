@@ -31,7 +31,6 @@ use crate::model::{
 };
 
 use super::Core;
-use super::turns::CORRECTIONS;
 
 /// The format name of a conversation bundle of the core.
 pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
@@ -149,6 +148,10 @@ pub struct OutboundReturn {
     pub consultation: ConsultationId,
     /// The return's text.
     pub text: String,
+    /// The answer as authored, before the human's corrections (compared
+    /// when two copies of the consultation meet).
+    #[serde(default)]
+    pub answer: Option<String>,
     /// The return original left in the retired copy (never run here).
     pub original: OriginalId,
 }
@@ -679,23 +682,22 @@ impl Core {
         Ok(here.state != Open && theirs.state == Open)
     }
 
-    /// The answer a closed consultation returned, as authored: rendered from
-    /// its result, or, for a return carried from the other engine (which
-    /// keeps no result), the text of its return original (from `docs`, or
-    /// here). The human's corrections a return carries as context are not
-    /// part of it.
+    /// The answer a closed consultation returned, as authored: the one
+    /// kept with it (before the human's corrections were appended), else
+    /// rendered from its result, else (a copy from before answers were
+    /// kept) the whole text of its return original, from `docs` or here.
     fn answer_text(&self, c: &Consultation, docs: &Docs) -> Option<String> {
-        let text = if c.result.is_empty() {
-            let rid = return_of(&c.state)?;
-            docs.get("original")
-                .and_then(|m| m.get(&rid.0))
-                .and_then(|o| o["text"].as_str().map(str::to_string))
-                .or_else(|| self.state.originals.get(rid).map(|o| o.text.clone()))?
-        } else {
-            self.rendered(c, &c.result)
-        };
-        let end = text.find(CORRECTIONS).unwrap_or(text.len());
-        Some(text[..end].to_string())
+        if let Some(answer) = &c.answer {
+            return Some(answer.clone());
+        }
+        if !c.result.is_empty() {
+            return Some(self.rendered(c, &c.result));
+        }
+        let rid = return_of(&c.state)?;
+        docs.get("original")
+            .and_then(|m| m.get(&rid.0))
+            .and_then(|o| o["text"].as_str().map(str::to_string))
+            .or_else(|| self.state.originals.get(rid).map(|o| o.text.clone()))
     }
 
     /// The consultation `id` here when another conversation here requested
@@ -950,6 +952,11 @@ impl Core {
             .filter_map(|o| {
                 o.consultation.clone().map(|consultation| OutboundReturn {
                     conversation: o.conversation.clone(),
+                    answer: self
+                        .state
+                        .consultations
+                        .get(&consultation)
+                        .and_then(|c| c.answer.clone()),
                     consultation,
                     text: o.text.clone(),
                     original: o.id.clone(),
@@ -960,12 +967,15 @@ impl Core {
 
     /// A consultation return carried from the other engine: closes the
     /// consultation here and queues its return original, exactly as a
-    /// local answer would. A second delivery changes nothing.
+    /// local answer would, and keeps the answer as authored (`answer`,
+    /// carried with it) on the consultation. A second delivery changes
+    /// nothing.
     pub fn receive_consultation_return(
         &mut self,
         now: Timestamp,
         consultation: &ConsultationId,
         text: String,
+        answer: Option<String>,
     ) -> Result<Option<OriginalId>, CoreError> {
         self.run(now, |core| {
             let Some(mut c) = core.state.consultations.get(consultation).cloned() else {
@@ -975,6 +985,7 @@ impl Core {
                 return Ok(None);
             }
             let rid = core.queue_return(&c, text);
+            c.answer = answer;
             c.state = ConsultationState::Returned {
                 original: rid.clone(),
             };

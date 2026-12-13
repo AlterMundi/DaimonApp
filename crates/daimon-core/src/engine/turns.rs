@@ -951,6 +951,7 @@ impl Core {
             return;
         }
         let text = self.rendered(&c, parts);
+        c.answer = Some(text.clone());
         let rid = self.queue_return(&c, text);
         c.result = parts.to_vec();
         c.state = ConsultationState::Returned { original: rid };

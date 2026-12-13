@@ -478,7 +478,10 @@ fn an_older_requester_bundle_keeps_the_answer_given_here_and_it_arrives_once_aft
 #[test]
 fn two_disagreeing_closed_copies_of_a_consultation_refuse_the_import() {
     let edits: [fn(&mut serde_json::Value); 2] = [
-        |c| c["result"][0]["text"] = "something else".into(),
+        |c| {
+            c["result"][0]["text"] = "something else".into();
+            c["answer"] = "something else".into();
+        },
         |c| c["state"]["state"] = "expired".into(),
     ];
     for (n, change) in edits.into_iter().enumerate() {
@@ -529,13 +532,15 @@ fn two_disagreeing_closed_copies_of_a_consultation_refuse_the_import() {
     }
 }
 
-/// Beta moved to core B with Alpha's consultation open and answered there;
-/// the answer reached Alpha here through the ingress journal as `carried`
-/// (or the default text the other engine returned), which keeps no result
-/// on the consultation. Returns Alpha's core and Beta's bundle back.
+/// Beta moved to core B with Alpha's consultation open and answered there
+/// with `authored`; the answer reached Alpha here through the ingress
+/// journal as `carried` (text and kept answer; by default what B
+/// returned), which keeps no result on the consultation. Returns Alpha's
+/// core and Beta's bundle back.
 fn answered_across_engines(
     path: &std::path::Path,
-    carried: Option<&str>,
+    authored: &str,
+    carried: Option<(&str, Option<&str>)>,
 ) -> (Sim, ConversationBundle, ConsultationId) {
     let mut a = Sim::with(spaced("a"), Store::open(path).unwrap(), caps());
     let (_, beta, _, cid) = consult(&mut a);
@@ -549,7 +554,7 @@ fn answered_across_engines(
     b.core.activate_conversation(t, &c("c2"), "test").unwrap();
     b.drain();
     b.boot(&beta);
-    b.serve(&beta, "beta answered on b");
+    b.serve(&beta, authored);
     let returned = b
         .obs()
         .originals
@@ -557,10 +562,13 @@ fn answered_across_engines(
         .find(|o| o.conversation == c("c1"))
         .expect("the return the journal carries")
         .text;
+    let kept = b.obs().consultations[0].answer.clone();
+    let (text, answer) = carried.map_or((returned, kept), |(t, a)| {
+        (t.to_string(), a.map(str::to_string))
+    });
     let t = a.t();
-    let text = carried.map_or(returned, str::to_string);
     a.core
-        .receive_consultation_return(t, &cid, text)
+        .receive_consultation_return(t, &cid, text, answer)
         .unwrap()
         .expect("Alpha receives the return");
     a.drain();
@@ -577,7 +585,8 @@ fn answered_across_engines(
 #[test]
 fn the_same_answer_under_different_local_ids_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, back, cid) = answered_across_engines(&dir.path().join("core.sqlite"), None);
+    let (mut a, back, cid) =
+        answered_across_engines(&dir.path().join("core.sqlite"), "beta answered on b", None);
     let here = a.obs().consultations[0].state.clone();
     let theirs: ConsultationState =
         serde_json::from_value(back.docs["consultation"][&cid.0]["state"].clone()).unwrap();
@@ -598,7 +607,11 @@ fn the_same_answer_under_different_local_ids_is_accepted() {
 fn a_different_answer_received_across_engines_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("core.sqlite");
-    let (mut a, back, cid) = answered_across_engines(&path, Some("a different answer"));
+    let (mut a, back, cid) = answered_across_engines(
+        &path,
+        "beta answered on b",
+        Some(("a different answer", None)),
+    );
     let found = a.core.verify_conversation(&back).unwrap();
     assert!(
         found.contains(&format!("consultation {cid} changed")),
@@ -621,6 +634,73 @@ fn a_different_answer_received_across_engines_is_a_conflict() {
         .map(|h| h.owner)
         .collect();
     assert_eq!(holds, vec![DORMANT_HOLD.to_string()]);
+    assert_eq!(returns(&a), 1);
+}
+
+/// What a return appends before the human's corrections.
+const CORRECTIONS: &str = "\n\nSince the question, the human also wrote: ";
+
+/// Refuses `back` with a conflict and leaves the target's copy here as it
+/// was, also in the store after a reopen.
+fn refused_untouched(
+    mut a: Sim,
+    path: &std::path::Path,
+    back: &ConversationBundle,
+    cid: &ConsultationId,
+) {
+    let found = a.core.verify_conversation(back).unwrap();
+    assert!(
+        found.contains(&format!("consultation {cid} changed")),
+        "{found:?}"
+    );
+    let before = a.core.export_conversation(&c("c2")).unwrap();
+    let t = a.t();
+    assert!(matches!(
+        a.core.import_conversation(t, back),
+        Err(CoreError::ConsultationConflict(ref id)) if id == cid
+    ));
+    let now = a.now + 10;
+    drop(a);
+    let a = Sim::reopen(path, spaced("a"), caps(), now);
+    assert_eq!(a.core.export_conversation(&c("c2")).unwrap(), before);
+    assert_eq!(returns(&a), 1);
+}
+
+/// Item 4 (round 3): two answers the author wrote identically up to the
+/// corrections phrase and differently after it are different answers: the
+/// answer kept with each copy (before any correction is appended) is
+/// compared, never a split of the text.
+#[test]
+fn answers_differing_after_the_corrections_phrase_are_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let ours = format!("the answer{CORRECTIONS}written by the author, one way");
+    let theirs = format!("the answer{CORRECTIONS}written by the author, another way");
+    let (a, back, cid) =
+        answered_across_engines(&path, &theirs, Some((ours.as_str(), Some(ours.as_str()))));
+    refused_untouched(a, &path, &back, &cid);
+}
+
+/// Item 4 (round 3): the same authored answer, carried with different
+/// corrections appended (the other engine's return carried the human's
+/// corrections there), is the same answer: accepted, verify clean.
+#[test]
+fn the_same_authored_answer_with_different_corrections_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let carried = format!("beta answered on b{CORRECTIONS}«a correction made there»");
+    let (mut a, back, cid) = answered_across_engines(
+        &dir.path().join("core.sqlite"),
+        "beta answered on b",
+        Some((carried.as_str(), Some("beta answered on b"))),
+    );
+    assert_eq!(
+        a.obs().consultations[0].answer.as_deref(),
+        Some("beta answered on b")
+    );
+    let t = a.t();
+    a.core.import_conversation(t, &back).unwrap();
+    assert!(a.core.verify_conversation(&back).unwrap().is_empty());
+    assert_eq!(a.obs().consultations[0].id, cid);
     assert_eq!(returns(&a), 1);
 }
 
