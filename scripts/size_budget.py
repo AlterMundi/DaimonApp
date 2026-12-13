@@ -17,9 +17,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PARTS = [
     ('core (crates/daimon-core)', ['crates/daimon-core/src'], 10_000, 'core'),
     # M4: the entry flag shared by both engines (A.5: added within budget).
-    # Raised by 100 for the withdrawal intents a stop or an R3 import writes
-    # before changing a second store (crosscheck item 6); deleted with M6.
-    ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_600, 'core'),
+    # Raised by 150 for the cross-check of 2026-12-13: the withdrawal intents
+    # a stop or an R3 import writes before changing a second store (item 6),
+    # the ordered log of first admission and withdrawal (item 5) and the
+    # transactional schema migration (item 9); deleted with M6.
+    ('engine flag (crates/daimon-engine-flag)', ['crates/daimon-engine-flag/src'], 1_650, 'core'),
     ('engine flag tests', ['crates/daimon-engine-flag/tests'], None, 'test'),
     # M4: the translation between the engines' bundles (R2/R3); it maps
     # every item the contract names, so it gets an adapter's budget. Raised
