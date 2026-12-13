@@ -936,7 +936,7 @@ impl Core {
     /// The consulted side answered: its result closes the consultation and
     /// becomes a return original of the owner, referring to the human
     /// original (never a copy of its obligation). An arbiter answers once.
-    fn consultation_return(&mut self, cid: &ConsultationId, parts: &[ResultPart]) {
+    pub(crate) fn consultation_return(&mut self, cid: &ConsultationId, parts: &[ResultPart]) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
         };
@@ -1002,7 +1002,8 @@ impl Core {
         let since: Vec<String> = question
             .as_ref()
             .map(|q| {
-                self.state
+                let mut later: Vec<&Original> = self
+                    .state
                     .originals
                     .values()
                     .filter(|o| {
@@ -1014,8 +1015,9 @@ impl Core {
                             && (o.audience == Audience::Everyone || o.audience == q.audience)
                             && o.receipts.reception >= c.opened_at
                     })
-                    .map(|o| format!("«{}»", o.text))
-                    .collect()
+                    .collect();
+                later.sort_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)));
+                later.iter().map(|o| format!("«{}»", o.text)).collect()
             })
             .unwrap_or_default();
         if !since.is_empty() {

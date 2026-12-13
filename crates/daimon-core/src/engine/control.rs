@@ -1108,13 +1108,16 @@ impl Core {
         id: &DeliveryId,
         message: Option<String>,
     ) -> Result<(), CoreError> {
-        self.delivery_transition(now, id, move |d, now| match d.state {
-            DeliveryState::Sending { .. } | DeliveryState::Uncertain { .. } => {
-                Some(DeliveryState::Published { message, at: now })
-            }
-            _ => None,
-        })?;
+        // One commit: the delivery's acknowledgement and the publication
+        // receipts of the originals it covers (and only those) are written
+        // together, so neither is durable without the other.
         self.run(now, |core| {
+            core.delivery_transition(now, id, move |d, now| match d.state {
+                DeliveryState::Sending { .. } | DeliveryState::Uncertain { .. } => {
+                    Some(DeliveryState::Published { message, at: now })
+                }
+                _ => None,
+            })?;
             let d = delivery(core, id)?;
             if d.kind == DeliveryKind::Answer {
                 for oid in &d.covers {
