@@ -151,6 +151,9 @@ export async function runAntigravityTurn({
     unavailable: 'antigravity_cli_unavailable',
     openFailure: 'antigravity_cli_session_unconfirmed',
     allowLargeCommandList: true,
+    // A loaded history replays earlier file edits in full; a large one must
+    // not make the conversation unloadable.
+    compactOversizedToolCalls: true,
     promptQuota: antigravityPromptQuota,
     quotaBeforeWork: true,
     async selectPermission({ sessionId, toolCall, options }) {
