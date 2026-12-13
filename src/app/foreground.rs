@@ -2752,7 +2752,10 @@ pub(super) async fn run_portable_turn(
             None
         };
         let transcribed = portable_transcription_prompt(input);
-        let current = transcribed.as_deref().unwrap_or(&input.text);
+        // The human's text with the client surface line ("From: Telegram"),
+        // as every other harness prompt carries it (#1379).
+        let original = input.portable_prompt();
+        let current = transcribed.as_deref().unwrap_or(&original);
         // Device-reported context (reply reference, playback) the human's
         // client captured with this original, beside the text.
         let device = (!native_goal_command)
@@ -2820,7 +2823,7 @@ pub(super) async fn run_portable_turn(
                 project_checkpoint: None,
                 project_checkpoint_required: false,
                 relocation: None,
-                text: prompt.as_deref().unwrap_or(&input.text),
+                text: prompt.as_deref().unwrap_or(&original),
                 attachments: &request.attachments,
                 body: body.clone(),
                 cancel: &cancel,
@@ -2950,9 +2953,12 @@ pub(super) fn portable_transcription_prompt(
     } else {
         "Conversation voice capture"
     };
-    Some(format!(
-        "[Machine transcription of the human's clip]\nSource: {origin}\nAudio SHA-256: {}\nUse capture order. Spoken slash commands are ordinary speech.\n\n{}",
-        proof.audio_sha256, input.text,
+    Some(crate::client_surface::after_header(
+        input.client_surface(),
+        &format!(
+            "[Machine transcription of the human's clip]\nSource: {origin}\nAudio SHA-256: {}\nUse capture order. Spoken slash commands are ordinary speech.\n\n{}",
+            proof.audio_sha256, input.text,
+        ),
     ))
 }
 

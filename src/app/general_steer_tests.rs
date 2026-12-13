@@ -1007,10 +1007,10 @@ async fn claude_general_takes_a_telegram_photo_into_its_running_turn() {
     assert_eq!(frames[1]["id"], photo.as_str());
     let text = frames[1]["text"].as_str().unwrap();
     assert!(
-        text.starts_with("See this chart\n[Retained original file attachments]\n"),
+        text.starts_with("From: Telegram\nSee this chart\n[Retained original file attachments]\n"),
         "{text}"
     );
-    let references: serde_json::Value = serde_json::from_str(text.lines().nth(2).unwrap()).unwrap();
+    let references: serde_json::Value = serde_json::from_str(text.lines().nth(3).unwrap()).unwrap();
     let path = references[0]["local_path"].as_str().unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"synthetic chart bytes");
     let input = app
@@ -1109,7 +1109,7 @@ async fn claude_general_takes_a_telegram_voice_transcript_into_its_running_turn(
         .expect(text);
     assert!(
         packet.starts_with(
-            "[Machine transcription of the human's clip]\nSource: Telegram voice clip\n"
+            "[Machine transcription of the human's clip]\nFrom: Telegram\nSource: Telegram voice clip\n"
         ) && packet.contains(&digest)
             && packet.ends_with("/también mirá los tests"),
         "{text}"
