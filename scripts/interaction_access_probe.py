@@ -3,13 +3,16 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import http.client
 from html.parser import HTMLParser
 import json
 import re
 import secrets
 import signal
+import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 MAX_TARGETS = 16
@@ -30,6 +33,89 @@ BINDING_FAILURES = {
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
+
+
+class OriginConnection:
+    """Reuse one keep-alive connection for every request of one origin's pass.
+
+    A pass makes eight sequential requests. Opening a TCP and TLS session for
+    each costs several round trips per request, so a distant Home spent most
+    of its bounded pass in handshakes and a single lost SYN could exhaust it.
+    Redirects are never followed and no proxy is used.
+    """
+
+    def __init__(self, origin):
+        parts = urllib.parse.urlsplit(origin)
+        if parts.scheme not in ("http", "https") or not parts.hostname or parts.path not in ("", "/"):
+            raise ValueError("origin required")
+        self.origin = origin.rstrip("/")
+        self.secure = parts.scheme == "https"
+        self.host, self.port = parts.hostname, parts.port
+        self.connection = None
+        self.reused = False
+
+    def open(self, request, timeout):
+        url = request.full_url
+        if not url.startswith(self.origin + "/"):
+            raise ValueError("request outside the probed origin")
+        target = url[len(self.origin):]
+        headers = dict(request.header_items())
+        try:
+            return self._send(target, headers, timeout)
+        except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+            # The server may close an idle kept-alive connection; retry once
+            # on a fresh one, never on a connection that was just opened.
+            if not self.reused:
+                raise
+            self.close()
+            return self._send(target, headers, timeout)
+
+    def _send(self, target, headers, timeout):
+        if self.connection is None:
+            if self.secure:
+                self.connection = http.client.HTTPSConnection(
+                    self.host, self.port, timeout=timeout, context=ssl.create_default_context())
+            else:
+                self.connection = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            self.reused = False
+        else:
+            self.reused = True
+        self.connection.timeout = timeout
+        if self.connection.sock is not None:
+            self.connection.sock.settimeout(timeout)
+        try:
+            self.connection.request("GET", target, headers=headers)
+            return KeptResponse(self, self.connection.getresponse())
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+
+class KeptResponse:
+    """The response fields the probe reads; unread bodies drop the connection."""
+
+    def __init__(self, owner, response):
+        self.owner = owner
+        self.response = response
+        self.code = response.status
+        self.headers = response.headers
+
+    def read(self, limit):
+        return self.response.read(limit)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        if not self.response.isclosed():
+            # Unread bytes would desynchronize the next request.
+            self.owner.close()
+        return False
 
 
 class EntryScripts(HTMLParser):
@@ -121,7 +207,14 @@ def sign_in_ready(opener, origin, deadline):
 
 
 def probe(origin):
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    opener = OriginConnection(origin)
+    try:
+        return probe_with(opener, origin)
+    finally:
+        opener.close()
+
+
+def probe_with(opener, origin):
     deadline = time.monotonic() + 7
     status = None
     try:
@@ -146,7 +239,7 @@ def probe(origin):
         return {"origin": origin, "state": "ready" if ready else "unexpected_entry_response",
                 "access_status": status, "entry_status": entry_status,
                 **({"sign_in": sign_in} if sign_in is not None else {})}
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return {"origin": origin, "state": "transport_unavailable", "access_status": status}
 
 
