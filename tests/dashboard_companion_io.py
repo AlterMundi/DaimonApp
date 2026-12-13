@@ -206,6 +206,27 @@ class Companion(unittest.TestCase):
             receiving.receiver=tomllib.loads(receiver_path.read_text())
             with self.assertRaises(ValueError):create_app(self.config,receiving)
 
+    def test_unchanged_receiver_bytes_are_not_parsed_again(self):
+        receiver_path=self.root/'cached-receiver.toml'
+        receiver_path.write_text('db_path="unused.sqlite"\n[session_control]\nhuman_id=100\n'
+                                 '[telegram]\nenabled=false\n[interaction]\nnote="'+'x'*4096+'"\n')
+        receiving=Provider({'receiver_config':str(receiver_path)})
+        with patch('dashboard.provider.tomllib.loads',side_effect=tomllib.loads) as parse:
+            for _ in range(5):receiving.assert_binding()
+            self.assertEqual(parse.call_count,0)
+            # Same selected authority, different bytes: parsed once, then reused.
+            receiver_path.write_text(receiver_path.read_text()+'# comment\n')
+            for _ in range(3):receiving.assert_binding()
+            self.assertEqual(parse.call_count,1)
+            receiver_path.write_text(receiver_path.read_text().replace('enabled=false','enabled=true'))
+            for _ in range(2):
+                with self.assertRaises(ProviderUnavailable):receiving.assert_binding()
+            self.assertEqual(parse.call_count,3)
+            receiver_path.write_text('not toml [')
+            with self.assertRaises(ProviderUnavailable):receiving.assert_binding()
+            receiver_path.unlink()
+            with self.assertRaises(ProviderUnavailable):receiving.assert_binding()
+
     def test_enabled_legacy_receiving_authority_keeps_its_original_bytes(self):
         receiver={'session_control':{'human_id':100},'telegram':{'api_base':'https://example.test'}}
         expected=json.dumps({'db_path':None,'session_control':receiver['session_control'],

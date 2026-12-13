@@ -697,10 +697,15 @@ class Sessions2:
         os.environ['DAIMON_TEST_WITHDRAW_FAILS'] = str(self.withdraw_fails)
         # The old engine's dispatch fails right after its admission (r11).
         self.dispatch_fails = self.root / 'dispatch-fails'
+        # Both receivers: the local effect fails right after the ledger
+        # admitted it (cross-check item 5).
+        self.effect_fails = self.root / 'effect-fails'
+        os.environ['DAIMON_TEST_EFFECT_FAILS'] = str(self.effect_fails)
         self.store = str(self.root / 'flag.sqlite')
         self.j = Sessions(OLD, control=True)
         self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails),
-                            'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails)}
+                            'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails),
+                            'DAIMON_TEST_EFFECT_FAILS': str(self.effect_fails)}
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = {topics}\n')
         self.new = None
@@ -1095,6 +1100,75 @@ def cross_request(row):
         x.close()
 
 
+def admission_won_then_stop(alpha, kind):
+    """Cross-check item 5: the ledger admits Beta's result (progress, an
+    unconfirmed final or a completion) for Alpha, Alpha's local effect fails
+    before its commit, Alpha stops (its request is withdrawn). The ledger's
+    decision stands on either engine, also when Alpha moves back (R3) before
+    the retry: the return is created once with a live receipt, read 0 times
+    while the stop holds it and once after its release (the new core's
+    resume; on the old engine a stop holds nothing past itself). Withdrawn
+    first: the r10 1 rows (0 reads, also after a resume)."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        declare = {'completed': ',declare=complete', 'progress': ',declare=defer', 'final': ''}[kind]
+        text = f'Session Alpha asks Beta for the selected dependency answer. [fixture:reply=Dependency {marker}{declare}]'
+        x.effect_fails.touch()
+        x.r2(x.beta)
+        request = x.request(text)
+        x.j.answer(7, 'Alpha waits for Beta.')
+
+        def steps():
+            with sqlite3.connect(x.store) as db:
+                return [r[0] for r in db.execute('SELECT step FROM obligation_log WHERE obligation=? ORDER BY seq', (request,))]
+        wait('the ledger admitted the result', lambda: 'admitted' in steps(), 40)
+        event = x.events(request)[0]
+        event_id = event['event_id']
+        assert event['kind'] == {'completed': 'completed', 'progress': 'progress', 'final': 'final_unconfirmed'}[kind], event
+        assert not event['receipt'], 'the effect failed: no receipt yet'
+        reads = lambda: x.old_received(marker) + x.new_received(event_id)
+        if alpha != 'old':
+            x.r2(x.alpha)
+        if alpha == 'r3':
+            # The admission recorded while Alpha was on the new core travels
+            # with the ledger; Alpha moves back, then stops there.
+            x.r3(x.alpha)
+        if alpha == 'new':
+            stopped = x.new.control(x.alpha, 'stop')
+            assert stopped.get('status', 200) < 400, stopped
+        else:
+            x.j.admit('/stop', topic=7)
+            wait('Alpha\'s request withdrawn', lambda: x.request_row(request)[0] == 'withdrawn', 15)
+        wait('the ledger withdrew it after the admission', lambda: steps() == ['admitted', 'withdrawn'], 15)
+        assert reads() == 0
+        x.effect_fails.unlink()
+        if alpha != 'new':
+            x.restart_old()
+        elif alpha == 'new':
+            x.new.restart()
+        wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        receipt = x.events(request)[0]['receipt']
+        assert not receipt.startswith('suppressed:'), (receipt, steps())
+        if alpha == 'new':
+            assert [o['id'] for o in x.new_returns(request)] == [receipt], (x.new_returns(request), receipt)
+            time.sleep(3)
+            assert reads() == 0, 'read while the stop holds it'
+            x.new.control(x.alpha, 'resume')
+        else:
+            local = x.cross_instruction(event_id)
+            assert [r[0] for r in local] == [receipt] and x.old_returns(request) == [receipt], (local, receipt)
+        wait('Alpha\'s harness reads it once after the release', lambda: reads() == 1, 30)
+        if alpha != 'new':
+            assert x.request_row(request)[0] == 'withdrawn', 'the request itself stays withdrawn'
+        time.sleep(3)
+        assert reads() == 1, reads()
+        assert steps() == ['admitted', 'withdrawn'], steps()
+    finally:
+        x.close()
+
+
 def scheduled_request_withdrawn_by_stop(moves):
     """Review r11 1: Alpha schedules a request to Beta, then stops, on the old
     engine or after moving to the new core. Beta never runs it and Alpha
@@ -1426,6 +1500,9 @@ run([('M5 r2: the portable route receives the history after R3, the original kep
      ('M5 r4: R3 reports only a seed it read back', r3_reports_only_a_seed_it_read_back),
      ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
      *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
+     *[(f'M4 admitted, effect failed, then a stop: {kind} on {alpha} runs once after the release (cross-check 5)',
+        lambda alpha=alpha, kind=kind: admission_won_then_stop(alpha, kind))
+       for alpha in ('old', 'new', 'r3') for kind in ('progress', 'final', 'completed')],
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
      ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),
      ('M4 a dispatch failing after its admission does not hold Beta\'s handover (r11 3)', failed_dispatch_does_not_hold_the_handover),

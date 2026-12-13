@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 
 use crate::{Config, bad, call, ok, telegram_item, web_incoming};
 use daimon_core::CoreError;
-use daimon_engine_flag::{EventKind, Obligation};
+use daimon_engine_flag::{EffectAdmission, EventKind, Obligation};
 
 /// The owner name a conversation carries in this core while it runs here.
 pub(crate) const LOCAL: &str = "test-entry";
@@ -137,7 +137,8 @@ fn withdraw_in_ledger(conv: &str) -> Result<(), String> {
 
 /// What a receiver found or did for one event (review r10).
 enum Applied {
-    /// The return an earlier delivery, a retry or R2 left: the receipt.
+    /// The return an earlier delivery, a retry or R2 left, or the receipt
+    /// the ledger already holds.
     Found(String),
     /// The requester withdrew the request first.
     Withdrawn,
@@ -515,17 +516,11 @@ fn disposition(
     original: &str,
 ) -> Option<(EventKind, String)> {
     let (body, claim) = daimon_engine_flag::declaration(answer);
-    let names = |ids: &[String]| {
-        ids.iter()
-            .any(|id| id == obligation || id == instruction || id == original)
-    };
-    let claim = claim.as_ref();
-    let kind = daimon_engine_flag::disposition([
-        claim.is_some(),
-        claim.is_some_and(|c| names(&c.covered)),
-        claim.is_some_and(|c| c.completed.iter().any(|id| id == obligation)),
-        claim.is_some_and(|c| names(&c.deferred)),
-    ])?;
+    let kind = daimon_engine_flag::declared_disposition(
+        claim.as_ref(),
+        &[instruction, original],
+        &[obligation],
+    )?;
     Some((kind, body.trim().to_string()))
 }
 
@@ -657,19 +652,34 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
         // otherwise the admission is serialized with the withdrawal: both
         // run under the core's lock (a stop withdraws the ledger's
         // obligations inside it, `withdraw_requested_by`).
-        let obligation = e.obligation.id.clone();
+        let event = e.event_id.clone();
         let applied = call(handle, move |core, now| {
             let dedup = incoming.dedup.clone();
             if let Some(o) = core.observe().originals.iter().find(|o| o.dedup == dedup) {
                 return Ok(Applied::Found(o.id.0.clone()));
             }
-            // The obligation by its id; unreadable, the event stays pending.
+            // The ledger's one decision for the event (cross-check item 5),
+            // which the old engine applies alike: admitted before any
+            // withdrawal, the return is created (a stop since only holds
+            // it); withdrawn first, it is suppressed. Unreadable, the event
+            // stays pending.
             let read = LEDGER
                 .get()
-                .and_then(|f| f.with(|s| s.obligation(&obligation)));
+                .and_then(|f| f.with(|s| s.admit_effect(&event, f.me, now.0)));
             match read {
-                Some(Ok(Some(o))) if o.state == "withdrawn" => return Ok(Applied::Withdrawn),
-                Some(Ok(_)) => {}
+                // Test hook (journeys, cross-check item 5): the effect fails
+                // after its admission while the marker exists.
+                Some(Ok(EffectAdmission::Admitted))
+                    if std::env::var_os("DAIMON_TEST_EFFECT_FAILS")
+                        .is_some_and(|m| std::path::Path::new(&m).exists()) =>
+                {
+                    return Ok(Applied::Unread("effect failed (injected)".into()));
+                }
+                Some(Ok(EffectAdmission::Admitted)) => {}
+                Some(Ok(EffectAdmission::Withdrawn)) => return Ok(Applied::Withdrawn),
+                Some(Ok(EffectAdmission::Delivered(receipt))) => {
+                    return Ok(Applied::Found(receipt));
+                }
                 Some(Err(e)) => return Ok(Applied::Unread(e.to_string())),
                 None => return Ok(Applied::Unread("engine flag store poisoned".into())),
             }
@@ -881,5 +891,35 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
         Some(Ok(v)) => ok(&v),
         Some(Err(e)) => bad(e),
         None => bad("host gone"),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../daimon-core/tests/common/declaration_cases.rs"]
+mod declaration_cases;
+
+#[cfg(test)]
+mod tests {
+    use super::declaration_cases::{CASES, NAMES, REQUESTS};
+
+    /// The emitter classifies every shared case as the core and the ledger
+    /// do (cross-check item 8), with the instruction and original as names
+    /// and the obligation as the request.
+    #[test]
+    fn the_emitter_reads_every_shared_case_by_the_contract() {
+        for case in CASES {
+            let got = super::disposition(case.text, REQUESTS[0], NAMES[0], NAMES[1]);
+            let kind = got.as_ref().map(|(k, _)| k.as_str());
+            assert_eq!(kind, case.disposition, "{}", case.name);
+            // An invalid block credits nothing.
+            assert!(
+                case.valid || kind == Some("final_unconfirmed"),
+                "{}",
+                case.name
+            );
+            if let Some((_, body)) = got {
+                assert_eq!(body, case.visible.trim(), "{}", case.name);
+            }
+        }
     }
 }

@@ -2151,11 +2151,10 @@ fn merge(
             .and_then(|c| c.interaction.as_ref())
             .map(|c| crate::store::interaction_profile_on(&tx, c))
             .transpose()?;
-        let mut withdrawn = Vec::new();
         if let Some(flag) = config.and_then(|c| c.engine_flag.as_ref()) {
             let mut ledger = daimon_engine_flag::FlagStore::open(&flag.store)?;
             let open = ledger.obligations_in("open")?;
-            withdrawn = ledger
+            let withdrawn: Vec<String> = ledger
                 .obligations_in("withdrawn")?
                 .into_iter()
                 .map(|o| o.id)
@@ -2168,7 +2167,6 @@ fn merge(
                     .context("obligation")?
                     .requester;
                 ledger.withdraw(requester, Some(&id), crate::engine_flag::now())?;
-                withdrawn.push(id);
             }
         }
         let mut resolved = Vec::new();
@@ -2195,7 +2193,10 @@ fn merge(
                 "",
                 c["text"].as_str().unwrap_or_default(),
                 executor,
-                withdrawn.iter().any(|w| w == request),
+                // A return the new core holds was admitted by the ledger
+                // (cross-check item 5): created here too; a withdrawal since
+                // holds its execution, as on the new core.
+                Some(true),
             )?;
             let mut r = c.clone();
             match applied {
