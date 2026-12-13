@@ -520,7 +520,7 @@ def verify(spec, tag, sleep=time.sleep):
 # ---------------------------------------------------------------- drift
 
 CODE_REF = re.compile(r"(?<![A-Za-z0-9_.~@+-])(/(?:[A-Za-z0-9_.@+-]+/)+[A-Za-z0-9_.@+-]+\.(?:py|mjs|sh))(?![A-Za-z0-9_])")
-RETAINED = (".before", ".candidate", ".pre-", ".as-activated", ".phase", "-as-run", ".bak", ".orig", ".previous",
+RETAINED = (".before", "candidate", ".pre-", ".as-activated", ".phase", "-as-run", ".bak", ".orig", ".previous",
             ".staged")
 
 
