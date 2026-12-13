@@ -1327,9 +1327,9 @@ def a_released_stop_stays_released_after_r2():
 def a_received_return_held_by_a_stop_runs_once_after_it_is_lifted():
     """Crosscheck review, #1580 item 2: Alpha, held on the new core, received
     Beta's result (unread) and was then stopped. R3 hands the return back
-    under its event id, held by the topic's stop: zero runs on the old
-    engine, also across a restart, then exactly one once the human lifts the
-    stop, and still one after another restart."""
+    under its event id, held by the topic's stop: zero runs, also across a
+    restart of the new core while stopped, then exactly one on the old
+    engine once the human lifts the stop, and still one after its restart."""
     x = Sessions2(telegram=True)
     try:
         marker = f'answer-{time.time_ns()}'
@@ -1345,12 +1345,16 @@ def a_received_return_held_by_a_stop_runs_once_after_it_is_lifted():
         assert x.new_received(event['event_id']) == 0
         assert x.new.control(x.alpha, 'stop').get('status', 200) < 400
         wait('Alpha stopped and settled', lambda: x.alpha_stopped() and not x.open_intents(), 20)
+        # A restart while it is held by the stop (the new core's: an old
+        # engine's restart retires a return whose parent turn is of an
+        # earlier generation, by the old engine's own rule).
+        x.new.restart()
+        time.sleep(3)
+        assert x.alpha_stopped() and x.new_received(event['event_id']) == 0
         x.r3(x.alpha)
         time.sleep(6)
         assert x.old_received(marker) == 0, 'ran under the stop'
-        x.restart_old()
-        time.sleep(4)
-        assert x.old_received(marker) == 0, 'ran under the stop after a restart'
+
         [(op, phase)] = topic_stop(x, 7)
         assert phase == 'stopped', phase
         x.j.admit(f'/stop release {op}', topic=7)
