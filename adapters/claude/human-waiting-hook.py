@@ -266,9 +266,55 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
 
 
+def subagent_poll_decision(event):
+    agent = event.get("agent_id")
+    transcript = event.get("transcript_path")
+    if (event.get("tool_name") != "Poll" or not isinstance(agent, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent)
+            or not isinstance(transcript, str)):
+        return None
+    file = Path(transcript)
+    agent_name = f"agent-{agent.removeprefix('agent-')}.jsonl"
+    if file.name != agent_name:
+        if file.suffix != ".jsonl" or file.stem != event.get("session_id"):
+            return None
+        file = file.with_suffix("") / "subagents" / agent_name
+    rows, _ = tail_rows(file, limit=128 * 1024)
+    calls, results = [], {}
+    for _, row in rows:
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                calls.append((block.get("id"), block.get("name")))
+            elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                results[block["tool_use_id"]] = _text(block.get("content")).strip()
+    current = event.get("tool_use_id")
+    if current and calls and calls[-1][0] == current:
+        calls.pop()
+    consecutive = []
+    for call, name in reversed(calls):
+        if name != "Poll" or not isinstance(call, str) or call not in results:
+            break
+        consecutive.append(results[call])
+        if len(consecutive) == 8:
+            break
+    if len(consecutive) < 3:
+        return None
+    unchanged = (consecutive[0].startswith("No events yet")
+                 and consecutive[:3].count(consecutive[0]) == 3)
+    if not unchanged and len(consecutive) < 8:
+        return None
+    return {"decision": "subagent_poll_stop", "tool": "Poll",
+            "repeats": 3 if unchanged else len(consecutive),
+            "reason": "The subagent has reached its consecutive polling limit. Do not poll or sleep again. "
+                      "Return your partial result and what remains pending to the parent now."}
+
+
 def pre_decision(event, state, now=None):
     if event.get("agent_id"):
-        return None  # A subagent's own tool calls never hold the main conversation.
+        return subagent_poll_decision(event)
     owed = owed_decision(event, state, now)
     if owed:
         return owed
