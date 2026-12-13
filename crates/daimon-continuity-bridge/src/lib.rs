@@ -361,7 +361,12 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             arbiter: false,
         },
     )?;
-    let mut held_by_stop = false;
+    // The topic's durable stop decides whether it is stopped (crosscheck 7a
+    // and its review): one not released holds the conversation; an original
+    // a released stop held stays unrun (never replayed), on its own.
+    let stop_op = table_rows(m1, "stop_operations")
+        .into_iter()
+        .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()));
     for u in table_rows(m1, "incoming_updates") {
         let payload = parsed(u.get("payload_json"));
         let m = &payload["message"];
@@ -398,10 +403,10 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             InputKind::Text
         };
         let status = u.get("status").and_then(Value::as_str).unwrap_or_default();
-        let state_name = outcome(status);
-        if state_name == "held" {
-            held_by_stop = true;
-        }
+        let state_name = match outcome(status) {
+            "held" if stop_op.is_none() => "interrupted",
+            other => other,
+        };
         let (phase, state) = phase_of(
             state_name,
             &format!(
@@ -483,28 +488,16 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
     }
     let address = format!("{chat}:{thread}");
     carry_more(m1, &conv, &address, &human, &mut docs)?;
-    // The topic's durable stop keeps the conversation stopped, also with
-    // nothing queued (crosscheck 7a), confirmed as the old engine saw it;
-    // so does an original held by a stop. Nothing runs until the human
-    // resumes it (C8).
-    let stop = table_rows(m1, "stop_operations")
-        .into_iter()
-        .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()))
-        .map(|s| {
-            let at = Timestamp(uuid_millis(&text(s.get("id"))));
-            StopRecord {
-                confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
-                by: human_author(s.get("human"), &human),
-                at,
-            }
-        })
-        .or_else(|| {
-            held_by_stop.then(|| StopRecord {
-                confirmed_at: Some(Timestamp(0)),
-                by: human_author(None, &human),
-                at: Timestamp(0),
-            })
-        });
+    // Stopped, also with nothing queued, confirmed as the old engine saw
+    // it: nothing runs until the human resumes it (C8).
+    let stop = stop_op.map(|s| {
+        let at = Timestamp(uuid_millis(&text(s.get("id"))));
+        StopRecord {
+            confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
+            by: human_author(s.get("human"), &human),
+            at,
+        }
+    });
     if let (Some(stop), Some(c)) = (
         stop,
         docs.get_mut("conversation")
@@ -1660,13 +1653,11 @@ fn carry_back(
             // core (review r9): R3's import applies it with the old engine's
             // own receiver function, under the same event id (an existing
             // return is found, not doubled), with its execution phase here;
-            // a return never sent to the harness runs once back there.
+            // a return never sent to the harness runs once back there, also
+            // under a stop: held unsent there until the human lifts it, as an
+            // instruction is (crosscheck 7d and its review).
             let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
-            let back = back.unwrap_or(if stopped {
-                "cancelled"
-            } else {
-                "retained_unsent"
-            });
+            let back = back.unwrap_or("retained_unsent");
             cross.push(json!({"event": event, "request": event.split(':').next(),
                 "completed": event.split(':').nth(1) == Some("completed"), "executor": o["author"]["name"],
                 "text": o["text"], "phase": back, "turn": turn}));

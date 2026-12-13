@@ -201,6 +201,10 @@ pub enum FlagError {
     /// The outgoing engine reserved journal items it has not applied yet.
     #[error("conversation {0}: journal items reserved but not applied")]
     UnappliedJournal(ConversationKey),
+    /// A stop of the conversation is still settling (an open withdrawal
+    /// intent): its owner completes it first; retry the handover then.
+    #[error("conversation {0}: a stop is still settling; retry once it is resolved")]
+    StopSettling(ConversationKey),
     /// The engine does not own the conversation, or a handover is in
     /// progress: it may not take journal items.
     #[error("{1} does not own conversation {0} now")]

@@ -751,6 +751,10 @@ impl FlagStore {
         if handover_of(&tx, key)?.is_some() {
             return Err(FlagError::HandoverInProgress(key.clone()));
         }
+        // Crosscheck review: the owner settles an open stop before it lets go.
+        if crate::intent::stop_open(&tx, key)? {
+            return Err(FlagError::StopSettling(key.clone()));
+        }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {
             id: format!("hv-{}-{}-{}", owner.revision + 1, now, n + 1),

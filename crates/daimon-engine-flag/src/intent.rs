@@ -50,6 +50,17 @@ pub(crate) fn closes(conn: &Connection, o: &Obligation) -> Result<bool, FlagErro
     )?)
 }
 
+/// True while a stop of the conversation (an intent for all its
+/// obligations) is unresolved: the owner may not change.
+pub(crate) fn stop_open(conn: &Connection, key: &ConversationKey) -> Result<bool, FlagError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM withdrawal_intents WHERE requester = ?1
+           AND obligation IS NULL AND resolved_at IS NULL)",
+        params![key.as_str()],
+        |r| r.get(0),
+    )?)
+}
+
 impl FlagStore {
     /// Records an intent (idempotent by id; the same id for another
     /// requester or obligation is a visible conflict).

@@ -650,6 +650,8 @@ async fn release_stop_held_carries(app: &App) {
         };
         let _direct = app.shared.engine_flag.confirm_on_drop(route);
         match run_carried(app, &id, Some(key)).await {
+            // Its dispatch was deferred: still held, tried again next pass.
+            Ok(()) if !matches!(app.shared.store.stop_carry_waiting(&id), Ok(false)) => {}
             Ok(()) => {
                 if let Err(error) = app.shared.store.stop_carry_released(&id) {
                     tracing::warn!(

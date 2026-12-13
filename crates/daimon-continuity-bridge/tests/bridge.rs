@@ -42,6 +42,13 @@ fn rows_of(bundle: &Value, table: &str) -> Vec<serde_json::Map<String, Value>> {
         .collect()
 }
 
+/// A stop operation of topic 100:7 in a phase.
+fn stop_op(phase: &str) -> Value {
+    let op = "0193a2b4-c5d6-7e8f-9a0b-1c2d3e4f5a6b";
+    json!({"columns": ["id", "human", "nonce", "phase", "document"], "rows": [[op, 100, "n1", phase,
+        json!({"id": op, "human": 100, "phase": phase, "targets": [{"key": {"chat_id": 100, "thread_id": 7}}]}).to_string()]]})
+}
+
 fn m1() -> Value {
     let mut b = json!({
         "format": "daimon-continuity/1",
@@ -394,13 +401,28 @@ fn a_held_original_a_goal_with_spend_and_a_partial_delivery_survive_both_ways_an
         ]]);
     }
     stamp(&mut base);
+    // The topic's stop that held it is current.
+    base["tables"]["stop_operations"] = stop_op("stopped");
+    stamp(&mut base);
     let core_bundle = old_to_core(&base, &target()).unwrap();
     let o = &core_bundle.docs["original"]["o-tg4"];
     assert_eq!(o["phase"]["phase"], "queued");
     assert_eq!(o["receipts"]["reception"], 1_796_990_400_250u64);
     assert!(
         !core_bundle.docs["conversation"]["100:7"]["stop"].is_null(),
-        "a held original keeps the conversation stopped"
+        "the current stop keeps the conversation stopped"
+    );
+    // Released before the move (review of crosscheck 7a): the operation
+    // decides; the held original stays unrun on its own, and a new message
+    // runs (`j_flip_old.py`, released stop).
+    let mut released = base.clone();
+    released["tables"]["stop_operations"] = stop_op("released");
+    stamp(&mut released);
+    let moved = old_to_core(&released, &target()).unwrap();
+    assert!(moved.docs["conversation"]["100:7"]["stop"].is_null());
+    assert_eq!(
+        moved.docs["original"]["o-tg4"]["phase"]["phase"],
+        "interrupted"
     );
     let g = &core_bundle.docs["goal"]["100:7"];
     assert_eq!(g["status"], "paused");

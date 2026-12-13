@@ -392,6 +392,19 @@ impl Store {
             })
             .collect())
     }
+    /// True while a held carried instruction has still not left waiting
+    /// (its dispatch was deferred): it stays held and is tried again.
+    pub fn stop_carry_waiting(&self, instruction: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT phase IN ('queued','retained_unsent') FROM interaction_instructions WHERE id=?1",
+                [instruction],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
     pub fn stop_carry_released(&self, instruction: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(

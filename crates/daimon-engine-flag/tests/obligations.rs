@@ -309,7 +309,14 @@ fn a_withdrawal_intent_closes_admission_until_both_sides_agree() {
         1,
         "a stop waits for its store"
     );
+    // The owner may not change while the stop settles (retryable).
+    assert!(matches!(
+        s.begin(&alpha(), Engine::New, 9, LEASE),
+        Err(FlagError::StopSettling(_))
+    ));
     s.resolve_withdrawal(&stop.id, 9).unwrap();
+    let h = s.begin(&alpha(), Engine::New, 9, LEASE).unwrap();
+    s.abort(&h.id, "the test only begins it", 9).unwrap();
     assert!(s.open_withdrawals(None).unwrap().is_empty());
     let events = s.pending_events(Engine::Old).unwrap();
     assert_eq!(events.len(), 1);
