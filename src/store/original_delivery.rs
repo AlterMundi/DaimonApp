@@ -302,7 +302,7 @@ impl Store {
                -- probes it, and stays retained while failures are recent.
                AND NOT EXISTS(SELECT 1 FROM turn_circuit_incidents c WHERE c.chat_id=t.chat_id
                    AND c.thread_id=t.thread_id AND c.resolved_at IS NULL
-                   AND c.last_failure_at>CAST(strftime('%s','now') AS INTEGER)-{probe})
+                   AND c.last_failure_at>CAST(strftime('%s','now') AS INTEGER)-({probe}))
                AND NOT EXISTS(SELECT 1 FROM native_input_receipts r WHERE r.update_id=s.update_id)
                AND (b.value IS NULL OR julianday(json_extract(b.value,'$.next_at'))<=julianday(?3))
                -- An armed rollout fence deferred this original; the successor's
@@ -314,7 +314,7 @@ impl Store {
              ORDER BY i.session_id,i.sequence LIMIT ?4",
             sources = super::routing::PAIRED_ORIGINAL_SOURCES,
             paired = super::routing::PAIRED_ORIGINAL,
-            probe = super::silence::CIRCUIT_PROBE_AFTER_SECONDS,
+            probe = super::silence::CIRCUIT_PROBE_AFTER_SQL,
         ))?;
         let rows = stmt.query_map(
             params![

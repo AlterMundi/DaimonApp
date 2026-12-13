@@ -116,8 +116,30 @@ pub(crate) fn cause_words(cause: &str, spanish: bool) -> Option<&'static str> {
 /// An open circuit is half open once this long has passed since its last
 /// failure: automatic rounds may probe it again, so retained work resumes by
 /// itself when the cause clears instead of waiting for the next human
-/// message. A failed probe counts on the same incident and restarts the wait.
+/// message. A failed probe counts on the same incident and restarts the wait,
+/// which doubles with each failure after the opening streak up to
+/// `CIRCUIT_PROBE_MAX_SECONDS`. The circuit is never abandoned, and human
+/// ingress is never withheld.
 pub(crate) const CIRCUIT_PROBE_AFTER_SECONDS: i64 = 120;
+/// The longest wait between automatic probes of a circuit that keeps failing.
+pub(crate) const CIRCUIT_PROBE_MAX_SECONDS: i64 = 3600;
+/// Failures at the default opening streak; later failures are failed probes.
+const CIRCUIT_OPENING_FAILURES: i64 = 3;
+
+/// The quiet time an open circuit with this many failures needs before the
+/// next automatic probe: 120 s, doubling per failed probe, at most an hour.
+pub(crate) fn circuit_probe_after(failures: i64) -> i64 {
+    let exponent = failures
+        .saturating_sub(CIRCUIT_OPENING_FAILURES)
+        .clamp(0, 16) as u32;
+    CIRCUIT_PROBE_AFTER_SECONDS
+        .saturating_mul(1_i64 << exponent)
+        .min(CIRCUIT_PROBE_MAX_SECONDS)
+}
+
+/// The same wait as `circuit_probe_after`, over a turn_circuit_incidents row
+/// aliased as `c`, for SQL selections of automatic work.
+pub(crate) const CIRCUIT_PROBE_AFTER_SQL: &str = "min(3600,120*(1<<min(max(c.failures-3,0),16)))";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct CircuitIncident {
@@ -630,6 +652,7 @@ impl Store {
                 "incident": c.id, "topic": c.thread_id, "producer": c.producer,
                 "opened_at": c.opened_at, "last_failure_at": c.last_failure_at,
                 "failures": c.failures,
+                "next_probe_at": c.last_failure_at + circuit_probe_after(c.failures),
             })).collect::<Vec<_>>(),
             "silent_originals": silent.len(),
             "oldest_silent_seconds": oldest,
@@ -816,6 +839,30 @@ mod tests {
         assert_eq!(closed.id, opened.id);
         assert!(store.circuit_open(key).unwrap().is_none());
         assert_eq!(store.circuits(true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_probes_double_the_wait_up_to_an_hour() {
+        let waits: Vec<i64> = (1..=10).map(circuit_probe_after).collect();
+        assert_eq!(
+            waits,
+            [120, 120, 120, 240, 480, 960, 1920, 3600, 3600, 3600]
+        );
+        assert_eq!(circuit_probe_after(i64::MAX), CIRCUIT_PROBE_MAX_SECONDS);
+        // The SQL selection uses the same schedule.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let conn = store.conn.lock().unwrap();
+        for failures in [1_i64, 3, 4, 7, 8, 176, i64::MAX] {
+            let sql: i64 = conn
+                .query_row(
+                    &format!("SELECT {CIRCUIT_PROBE_AFTER_SQL} FROM (SELECT ?1 AS failures) c"),
+                    [failures],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sql, circuit_probe_after(failures), "failures={failures}");
+        }
     }
 
     /// Acceptance (stability plan P0 "Detectar silencio y cortar tormentas"):
@@ -1180,13 +1227,32 @@ mod tests {
         )?;
         assert_eq!(projection["open_circuits"].as_array().unwrap().len(), 1);
         assert_eq!(projection["open_circuits"][0]["failures"], 176);
+        assert_eq!(
+            projection["open_circuits"][0]["next_probe_at"].as_i64(),
+            projection["open_circuits"][0]["last_failure_at"]
+                .as_i64()
+                .map(|at| at + CIRCUIT_PROBE_MAX_SECONDS),
+            "a circuit that kept failing waits the longest probe interval"
+        );
         assert_eq!(projection["silent_originals"], 0);
         // Half open: once no failure is recent, the retained originals probe
         // the circuit by themselves instead of waiting for a human message
         // (#Refactor, 2026-12-08: two originals waited 87 minutes).
+        // After 176 failures the first quiet interval no longer reopens it:
+        // the probe wait doubled up to its bound (Antigravity, 2026-12-13:
+        // about 640 automatic redeliveries into a session that could not open).
         store.conn.lock().unwrap().execute(
             "UPDATE turn_circuit_incidents SET last_failure_at=?1 WHERE resolved_at IS NULL",
             [Utc::now().timestamp() - CIRCUIT_PROBE_AFTER_SECONDS - 5],
+        )?;
+        assert!(
+            store
+                .original_delivery_candidates(100, &delivery_cutoff, None, 16)?
+                .is_empty()
+        );
+        store.conn.lock().unwrap().execute(
+            "UPDATE turn_circuit_incidents SET last_failure_at=?1 WHERE resolved_at IS NULL",
+            [Utc::now().timestamp() - CIRCUIT_PROBE_MAX_SECONDS - 5],
         )?;
         assert_eq!(
             store
