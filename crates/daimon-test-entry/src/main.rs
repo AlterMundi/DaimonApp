@@ -70,6 +70,12 @@ struct Config {
     /// draft never takes a final reply's write). See `ChatPace`.
     #[serde(default = "one")]
     telegram_burst: u32,
+    /// Under pacing, a draft is written only once it has been the turn's
+    /// latest for this long: a turn whose end follows its last draft at once
+    /// (an agent's last chunk and its end together) shows its reply without
+    /// a draft taking the chat's write first.
+    #[serde(default = "draft_settle")]
+    telegram_draft_settle_ms: u64,
     /// Project running turns' drafts to Telegram (on unless false).
     #[serde(default = "default_true")]
     telegram_drafts: bool,
@@ -105,6 +111,10 @@ struct Config {
     /// entry only publishes to it.
     #[serde(default = "default_true")]
     telegram_poll: bool,
+}
+
+fn draft_settle() -> u64 {
+    60
 }
 
 fn one() -> u32 {
@@ -335,10 +345,13 @@ fn run(config: &Config) -> Result<(), String> {
         let pacing = config.telegram_pacing_ms;
         let drafts = config.telegram_drafts;
         let burst = config.telegram_burst;
+        let settle = config.telegram_draft_settle_ms;
         if config.telegram_poll {
             std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
         }
-        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing, burst, drafts));
+        std::thread::spawn(move || {
+            telegram_send(&h2, &api2, &homes, (pacing, burst, settle), drafts);
+        });
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
@@ -1191,8 +1204,7 @@ fn telegram_send(
     handle: &HostHandle,
     api: &str,
     homes: &BTreeMap<String, (i64, i64)>,
-    pacing_ms: u64,
-    burst: u32,
+    (pacing_ms, burst, settle_ms): (u64, u32, u64),
     with_drafts: bool,
 ) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
@@ -1214,6 +1226,9 @@ fn telegram_send(
     let mut reacted_order: std::collections::VecDeque<OriginalId> =
         std::collections::VecDeque::new();
     let mut drafted: BTreeMap<String, String> = BTreeMap::new();
+    // The latest draft of each turn and since when it is the latest.
+    let mut latest: BTreeMap<String, (String, std::time::Instant)> = BTreeMap::new();
+    let settle = Duration::from_millis(if pacing_ms > 0 { settle_ms } else { 0 });
     let mut seen = wake.seen();
     loop {
         let pending = call(handle, |core, _| core.pending_deliveries(Surface::Telegram));
@@ -1304,8 +1319,22 @@ fn telegram_send(
             Vec::new()
         };
         drafted.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
+        latest.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
         for (turn, chat_thread, text) in drafts {
             if drafted.get(&turn) == Some(&text) {
+                continue;
+            }
+            let since = match latest.get(&turn) {
+                Some((t, at)) if *t == text => *at,
+                _ => {
+                    let now = std::time::Instant::now();
+                    latest.insert(turn.clone(), (text.clone(), now));
+                    now
+                }
+            };
+            if let Some(left) = settle.checked_sub(since.elapsed()).filter(|l| !l.is_zero()) {
+                pace.hold(left);
+                held = true;
                 continue;
             }
             if limited(&budget, &mut pace) {

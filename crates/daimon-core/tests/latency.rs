@@ -189,3 +189,28 @@ fn outbox_bounds_do_not_scan_a_large_outbox() {
     );
     let _ = Timestamp(0);
 }
+
+/// The outbox is compacted by its key: events older than the age bound go,
+/// and over the row bound it keeps nine tenths of the bound (so the next
+/// measure does not compact again).
+#[test]
+fn outbox_compaction_by_age_and_rows() {
+    let mut cfg = common::config();
+    cfg.outbox_max_rows = 100;
+    cfg.outbox_max_age_ms = 60_000;
+    let mut s = Sim::with(cfg, Store::memory().unwrap(), no_steer());
+    let sid = s.conversation("c1", "alpha");
+    for i in 0..60 {
+        s.say("c1", &format!("q{i}"));
+        s.serve(&sid, "a");
+    }
+    assert!(s.core.store().outbox_len().unwrap() > 100);
+    let t = s.t();
+    s.core.compact(t).unwrap();
+    assert_eq!(s.core.store().outbox_len().unwrap(), 90);
+    // Everything is older than the age bound a while later.
+    s.now += 120_000;
+    let t = s.t();
+    s.core.compact(t).unwrap();
+    assert_eq!(s.core.store().outbox_len().unwrap(), 0);
+}
