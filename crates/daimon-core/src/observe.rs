@@ -121,6 +121,7 @@ pub struct TurnView {
 impl Core {
     /// The observation view of the whole state.
     pub fn observe(&self) -> Observation {
+        self.observe_calls.set(self.observe_calls.get() + 1);
         let s = &self.state;
         let conversations = s
             .conversations

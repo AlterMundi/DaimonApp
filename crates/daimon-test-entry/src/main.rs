@@ -16,6 +16,7 @@
 //! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
+//! - `GET /v1/stats`: counters of the core's work (observation views built, store writes)
 //!
 //! Telegram commands: `/stop`, `/resume`, `/pause`, `/goal OBJECTIVE`,
 //! `/resolve ID settled|again|dismiss`.
@@ -65,6 +66,9 @@ struct Config {
     /// many milliseconds (0: only the surface budget).
     #[serde(default)]
     telegram_pacing_ms: u64,
+    /// Project running turns' drafts to Telegram (on unless false).
+    #[serde(default = "default_true")]
+    telegram_drafts: bool,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
     #[serde(default)]
     attention: Option<daimon_attention::Config>,
@@ -321,10 +325,11 @@ fn run(config: &Config) -> Result<(), String> {
             .filter_map(|c| Some((c.id.clone(), c.telegram?)))
             .collect();
         let pacing = config.telegram_pacing_ms;
+        let drafts = config.telegram_drafts;
         if config.telegram_poll {
             std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
         }
-        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing));
+        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing, drafts));
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
@@ -483,6 +488,13 @@ fn web(
     let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
     match (req.method.as_str(), parts.as_slice()) {
         ("GET", ["v1", "health"]) => ok(&json!({ "ok": true })),
+        // Counters of the core's work (the latency benchmark).
+        ("GET", ["v1", "stats"]) => {
+            match call(handle, |core, _| serde_json::to_value(core.stats())) {
+                Some(Ok(v)) => ok(&v),
+                _ => bad("stats failed"),
+            }
+        }
         ("GET", ["v1", "observe"]) => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => ok(&v),
@@ -1068,6 +1080,7 @@ fn telegram_send(
     api: &str,
     homes: &BTreeMap<String, (i64, i64)>,
     pacing_ms: u64,
+    with_drafts: bool,
 ) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
     // Optional pacing per chat, as Telegram imposes on a bot (the old engine
@@ -1151,6 +1164,9 @@ fn telegram_send(
         // Projection: the latest draft of each running turn, under the budget.
         let homes = homes.clone();
         let drafts = call(handle, move |core, _| {
+            if !with_drafts {
+                return Vec::new();
+            }
             let o = core.observe();
             o.turns
                 .iter()

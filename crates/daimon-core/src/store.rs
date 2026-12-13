@@ -20,6 +20,21 @@ const SCHEMA_VERSION: &str = "1";
 pub struct Store {
     conn: Connection,
     fail_commits: u32,
+    stats: StoreStats,
+}
+
+/// What the store wrote since it was opened (for the latency benchmark:
+/// each commit is one durable transaction, one sync under `synchronous=FULL`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StoreStats {
+    /// Transactions committed.
+    pub commits: u64,
+    /// Documents written or deleted.
+    pub docs: u64,
+    /// Outbox events written.
+    pub events: u64,
+    /// Bytes of document and event bodies written.
+    pub bytes: u64,
 }
 
 /// One document write: `None` deletes it.
@@ -56,6 +71,7 @@ impl Store {
         Ok(Self {
             conn,
             fail_commits: 0,
+            stats: StoreStats::default(),
         })
     }
 
@@ -95,7 +111,9 @@ impl Store {
             )));
         }
         let tx = self.conn.transaction()?;
+        let mut bytes = 0;
         for doc in docs {
+            bytes += doc.body.as_ref().map_or(0, String::len);
             match &doc.body {
                 Some(body) => tx.execute(
                     "INSERT INTO docs(kind, id, body) VALUES(?1, ?2, ?3) ON CONFLICT(kind, id) DO UPDATE SET body = excluded.body",
@@ -114,13 +132,24 @@ impl Store {
             )?;
         }
         for event in events {
+            let body = serde_json::to_string(event)?;
+            bytes += body.len();
             tx.execute(
                 "INSERT INTO outbox(at, body) VALUES(?1, ?2)",
-                params![event.at.0 as i64, serde_json::to_string(event)?],
+                params![event.at.0 as i64, body],
             )?;
         }
         tx.commit()?;
+        self.stats.commits += 1;
+        self.stats.docs += docs.len() as u64;
+        self.stats.events += events.len() as u64;
+        self.stats.bytes += bytes as u64;
         Ok(())
+    }
+
+    /// What this store wrote since it was opened.
+    pub fn stats(&self) -> StoreStats {
+        self.stats
     }
 
     /// Fault injection: the next `n` commits fail before writing anything.

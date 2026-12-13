@@ -383,12 +383,17 @@ class Soak:
         raise RuntimeError(f'precondition not observed: {what}')
 
     # ---- report -------------------------------------------------------
-    def threshold(self, route):
-        """The old engine's added first-text p95 (warm) on this route plus the
-        budget; ACP routes without an old route use acp-qwen's."""
+    def threshold(self, route, measure='first_text_ms'):
+        """The old engine's warm p95 on this route plus the budget: added
+        first text, admission (ingress to the harness) or the complete reply
+        (native end to the complete reply visible). ACP routes without an
+        old route use acp-qwen's."""
         base = json.loads(BASELINE.read_text())
         r = route if route in base['routes'] else base['fallback'].get(route)
-        old = (base['routes'].get(r) or {}).get('added_first_text_p95_ms', {}).get('warm')
+        if measure == 'first_text_ms':
+            old = (base['routes'].get(r) or {}).get('added_first_text_p95_ms', {}).get('warm')
+        else:
+            old = (base.get('gateway_warm_p95_ms', {}).get(r) or {}).get(measure.removesuffix('_ms'))
         return None if old is None else round(old + base['budget_ms'], 1)
 
     def report(self):
@@ -407,10 +412,18 @@ class Soak:
             verdict = []
             if n < self.args.min_samples:
                 verdict.append(f'{n} warm first-text samples, {self.args.min_samples} required')
-            if self.args.enforce_latency and (limit is None or warm is None or warm > limit):
-                verdict.append(f'warm p95 {warm} ms against {limit} ms')
+            # Admission and the complete reply are gated too (review of
+            # 2026-12-13, a): a regression in either must fail the soak.
+            limits = {m: self.threshold(r, m) for m in ('first_text_ms', 'admission_ms', 'complete_ms')}
+            for m, lim in limits.items():
+                p95 = gw['warm'][m]['p95_ms']
+                if m != 'first_text_ms' and gw['warm'][m]['n'] < self.args.min_samples:
+                    verdict.append(f"{gw['warm'][m]['n']} warm {m} samples, {self.args.min_samples} required")
+                if self.args.enforce_latency and (lim is None or p95 is None or p95 > lim):
+                    verdict.append(f'warm {m} p95 {p95} ms against {lim} ms')
             routes[r] = {
-                         'threshold_ms': limit, 'latency_ok': not verdict, 'latency_findings': verdict,'adapter': ROUTES[r][0], 'profile': ROUTES[r][1], 'originals': len(mine),
+                         'threshold_ms': limit, 'thresholds_ms': limits, 'latency_ok': not verdict,
+                         'latency_findings': verdict, 'adapter': ROUTES[r][0], 'profile': ROUTES[r][1], 'originals': len(mine),
                          'fault_originals': len(mine) - len(clean),
                          'outcomes': {str(k).lower(): sum(1 for o in mine if o['outcome'] == k) for k in ('settled', 'uncertain', 'reconciliation', None)},
                          'gateway': gw, 'added_first_text_p95_ms': {'cold': gw['cold']['first_text_ms']['p95_ms'], 'warm': warm},

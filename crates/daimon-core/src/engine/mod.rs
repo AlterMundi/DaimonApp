@@ -205,6 +205,22 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Calls of [`Core::observe`] (the full view), for the benchmark.
+    pub(crate) observe_calls: std::cell::Cell<u64>,
+}
+
+/// Counters of the core's own work since it was opened (the latency
+/// benchmark reads them to tell CPU, disk and transport apart).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CoreStats {
+    /// Full observation views built.
+    pub observe_calls: u64,
+    /// What the store wrote.
+    pub store: crate::store::StoreStats,
+    /// Originals held now (history included).
+    pub originals: u64,
+    /// Deliveries held now (history included).
+    pub deliveries: u64,
 }
 
 fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
@@ -325,6 +341,7 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            observe_calls: std::cell::Cell::new(0),
         };
         core.run(now, |core| {
             core.recover();
@@ -342,6 +359,16 @@ impl Core {
     /// The store (read access for consumers of the outbox).
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Counters of the core's work since it was opened.
+    pub fn stats(&self) -> CoreStats {
+        CoreStats {
+            observe_calls: self.observe_calls.get(),
+            store: self.store.stats(),
+            originals: self.state.originals.len() as u64,
+            deliveries: self.state.deliveries.len() as u64,
+        }
     }
 
     /// The configuration.
