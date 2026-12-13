@@ -593,6 +593,10 @@ impl Core {
             "session" => s.sessions.remove(&crate::ids::SessionId::new(id)).is_some(),
             "original" => {
                 let o = s.originals.remove(&OriginalId::new(id));
+                // The indexes drop what they held for it (review of #1579).
+                if let Some(o) = &o {
+                    s.idx.original(o, false);
+                }
                 if let Some(key) = o
                     .as_ref()
                     .and_then(|o| o.dedup.clone().map(|d| (o.conversation.clone(), d)))
@@ -602,10 +606,15 @@ impl Core {
                 o.is_some()
             }
             "attempt" => s.attempts.remove(&crate::ids::AttemptId::new(id)).is_some(),
-            "turn" => s.turns.remove(&crate::ids::TurnId::new(id)).is_some(),
+            "turn" => s
+                .turns
+                .remove(&crate::ids::TurnId::new(id))
+                .inspect(|t| s.idx.turn(t, false))
+                .is_some(),
             "delivery" => s
                 .deliveries
                 .remove(&crate::ids::DeliveryId::new(id))
+                .inspect(|d| s.idx.delivery(d, false))
                 .is_some(),
             "consultation" => s.consultations.remove(&ConsultationId::new(id)).is_some(),
             "goal" => s.goals.remove(&ConversationId::new(id)).is_some(),

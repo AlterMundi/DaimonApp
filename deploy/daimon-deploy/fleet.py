@@ -81,7 +81,7 @@ def route_argv(body, argv):
 
 
 def body_spec(body, tag=None):
-    spec = {k: v for k, v in body.items() if k not in ("command", "ssh")}
+    spec = {k: v for k, v in body.items() if k not in ("command", "ssh", "hold")}
     if tag:
         spec["tag"] = tag
     return spec
@@ -200,6 +200,8 @@ def kit_tar(package_dir, body, tag):
 
 class Fleet:
     def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now):
+        # A body with hold = "reason" (or true) is observed and alerted but never updated
+        # automatically; 'fleet update --body NAME --force' still reaches it explicitly.
         self.cfg = cfg
         self.bodies = cfg.get("bodies", [])
         names = [b.get("name") for b in self.bodies]
@@ -254,6 +256,7 @@ class Fleet:
             seen = self.observe(body)
             last = state["bodies"].get(body["name"], {})
             out["bodies"][body["name"]] = {"serving": seen.get("tag"), "app": seen.get("app_tag"),
+                                           "drift": seen.get("drift") or {},
                                            "reachable": seen["reachable"], "current": seen.get("tag") == target["tag"],
                                            "last": last, **({"error": seen["error"]} if "error" in seen else {})}
         return out
@@ -301,6 +304,8 @@ class Fleet:
             seen = self.observe(body)
             last = state["bodies"].get(name, {})
             entry = {"serving": seen.get("tag"), "reachable": seen["reachable"]}
+            if any((seen.get("drift") or {}).values()):
+                entry["drift"] = seen["drift"]
             behind = seen["reachable"] and seen.get("tag") != target["tag"]
             if not seen["reachable"]:
                 entry["outcome"] = "unreachable"
@@ -309,6 +314,10 @@ class Fleet:
                 entry["outcome"] = "current"
             elif not update:
                 entry["outcome"] = "behind"
+            elif body.get("hold") and not (force and only):
+                # Operator hold: never updated automatically; its lag stays alerted.
+                entry["outcome"] = "held"
+                entry["reason"] = "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
             elif last.get("tag") == target["tag"] and last.get("outcome") in FAILED and not force:
                 entry.update(outcome=last["outcome"], reason=last.get("reason"))  # needs an operator
             elif halted and not (force and only):
@@ -325,6 +334,10 @@ class Fleet:
                               "outcome": receipt.get("outcome"), "reason": receipt.get("reason")})
                 if receipt.get("outcome") in FAILED:
                     halted = name
+                after = self.observe(body)
+                entry.pop("drift", None)
+                if any((after.get("drift") or {}).values()):
+                    entry["drift"] = after["drift"]
             result["bodies"][name] = entry
         self.save(state)
         result["alerts"] = self.alerts(target, result["bodies"])
@@ -383,6 +396,45 @@ class Fleet:
                 published.append(f"{name}:{outcome}")
             except Exception as error:  # noqa: BLE001 - retried next run
                 failures.append(f"{name}: {type(error).__name__}")
+        for name, entry in bodies.items():
+            key = f"{name}:drift"
+            open_ = incidents.get(key)
+            found = entry.get("drift") or {}
+            counts = {k: len(v) for k, v in found.items() if v}
+            if not entry.get("reachable", True):
+                continue
+            if not counts:
+                if open_:
+                    value = dict(open_["payload"], revision=open_["revision"] + 1, updated_at=self.clock(),
+                                 processing_state="resolved", severity="info",
+                                 summary=_summary(f"Fleet body {name}: no drift from its serving release."))
+                    try:
+                        self.publish(value)
+                        incidents.pop(key)
+                        published.append(f"{key}:resolved")
+                    except Exception as error:  # noqa: BLE001
+                        failures.append(f"{key}: {type(error).__name__}")
+                continue
+            detail = "; ".join(f"{k.replace('_', ' ')}: " + ", ".join(sorted(found[k])[:3]) for k in counts)
+            summary = _summary(f"Fleet body {name} drifts from its serving release {entry.get('serving')}: {detail}")
+            if open_ and open_.get("summary") == summary:
+                continue
+            incident = open_["payload"]["incident_id"] if open_ else _incident_id(key, self.clock())
+            revision = open_["revision"] + 1 if open_ else 1
+            value = {"schema": "daimon-alerts/v1", "incident_id": incident, "operation_id": incident,
+                     "revision": revision, "phase": "fleet_drift", "severity": "warning",
+                     "problem_code": "observation_stale", "summary": summary,
+                     "action": ("Hand-installed or older copies are not carried by fleet updates. Point each one at "
+                                "the serving release (or its owning route's current release), with a backup; "
+                                "'daimon-deploy fleet status' lists them."),
+                     "source_at": open_["payload"]["source_at"] if open_ else self.clock(),
+                     "updated_at": self.clock(), "processing_state": "open", "work_preserved": True}
+            try:
+                self.publish(value)
+                incidents[key] = {"revision": revision, "payload": value, "summary": summary}
+                published.append(f"{key}:open")
+            except Exception as error:  # noqa: BLE001
+                failures.append(f"{key}: {type(error).__name__}")
         self.save(state)
         return {"published": published, "failures": failures, "open": sorted(incidents)}
 

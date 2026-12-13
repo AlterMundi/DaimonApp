@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -864,7 +865,7 @@ class FakeFleet:
         name = body["name"]
         if not self.reachable.get(name, True):
             return 255, "", "ssh: connect to host: Connection timed out"
-        return 0, json.dumps({"tag": self.serving[name]}) + "\n", ""
+        return 0, json.dumps({"tag": self.serving[name], "drift": getattr(self, "drift", {}).get(name, {})}) + "\n", ""
 
     def update(self, body, target):
         name = body["name"]
@@ -973,6 +974,87 @@ class FleetPropagation(unittest.TestCase):
             third = _fleet(tmp, fake, published).run()
             self.assertEqual(fake.updated, ["oliva", "oliva", "eko"])
             self.assertEqual(third["alerts"]["open"], [])
+
+    def test_a_held_body_is_not_updated_and_its_alert_stays_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"eko": "gateway-2026.12.10.17", "oliva": "gateway-2026.12.10.17"})
+            published = []
+            instance = _fleet(tmp, fake, published, behind_grace_minutes=0)
+            instance.bodies[1]["hold"] = "matrix transport maintenance"
+            result = instance.run()
+            self.assertEqual(fake.updated, ["eko"])  # the held body is skipped, the others proceed
+            self.assertEqual(result["bodies"]["oliva"]["outcome"], "held")
+            self.assertEqual(result["alerts"]["open"], ["oliva"])
+            self.assertIn("hold: matrix transport maintenance", published[-1]["summary"])
+            instance.run()
+            self.assertEqual(fake.updated, ["eko"])
+            self.assertEqual(len(published), 1)  # unchanged: no new revision
+            # an explicit operator update still reaches it; the alert then closes
+            instance.run(only=["oliva"], force=True)
+            self.assertEqual(fake.updated, ["eko", "oliva"])
+            self.assertEqual(published[-1]["processing_state"], "resolved")
+            self.assertNotIn("hold", fleet.body_spec(instance.bodies[1]))
+
+    def test_drift_raises_a_warning_and_closes_when_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"oliva": "gateway-2026.12.13.4"})
+            fake.drift = {"oliva": {"release_owned_copies": {"/home/agent/x/matrix_operator.py": ["~/.config/g.toml"]},
+                                    "other_releases": {}, "stale_adapter_links": {}}}
+            published = []
+            result = _fleet(tmp, fake, published).run()
+            self.assertEqual(result["alerts"]["open"], ["oliva:drift"])
+            self.assertEqual((published[-1]["phase"], published[-1]["severity"]), ("fleet_drift", "warning"))
+            self.assertIn("matrix_operator.py", published[-1]["summary"])
+            _fleet(tmp, fake, published).run()
+            self.assertEqual(len(published), 1)
+            fake.drift = {}
+            result = _fleet(tmp, fake, published).run()
+            self.assertEqual(published[-1]["processing_state"], "resolved")
+            self.assertEqual(result["alerts"]["open"], [])
+
+    def test_body_drift_finds_other_releases_copies_and_stale_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rel_root = root / "releases"
+            release = rel_root / "gateway-2026.12.13.4"
+            (release / "scripts").mkdir(parents=True)
+            (release / "scripts/matrix_operator.py").write_text("x")
+            (release / "adapters/claude").mkdir(parents=True)
+            (release / "adapters/claude/console-hook.py").write_text("x")
+            home = root / "home"
+            (home / ".config").mkdir(parents=True)
+            (home / ".config/gateway.toml").write_text(
+                f'a = ["{home}/old/matrix_operator.py", "--binding", "{home}/b.json"]\n'
+                f'b = "{rel_root}/gateway-2026.12.10.8/adapters/claude/seat-proxy.py"\n'
+                f'c = "{release}/scripts/matrix_operator.py"\n')
+            (home / ".config/settings.json").write_text(f'{{"command": "python3 {home}/libexec/console-hook.py"}}')
+            (home / ".config/gateway.toml.phaseA").write_text(f'x = "{rel_root}/gateway-2026.12.10.1/scripts/a.py"')
+            (home / ".config/notes.txt").write_text("uses scripts/matrix_operator.py relative")
+            (home / ".config/.tts-candidate-20261122.toml").write_text(f'c = "{home}/old/console-hook.py"')
+            units = home / ".config/system"
+            (units / "a.service.d").mkdir(parents=True)
+            (units / "a.service").write_text(f"ExecStart=/usr/bin/python3 {home}/libexec/matrix_operator.py\n")
+            (units / "a.service.d/50-release.conf").write_text(f"[Service]\nExecStart=\nExecStart={release}/scripts/matrix_operator.py\n")
+            (units / "bridge.service").write_text(f"ExecStart={home}/bridge/console-hook.py\n")
+            state = home / "consoles"
+            (state / "53").mkdir(parents=True)
+            (state / "53/adapter").symlink_to(f"{rel_root}/gateway-2026.12.10.1/adapters/claude")
+            original = fleet_body.REL_ROOT
+            fleet_body.REL_ROOT = rel_root
+            fleet_body.RELEASE_REF = re.compile(re.escape(str(rel_root)) + r"/(gateway-[0-9.]+?)(?=/)")
+            try:
+                found = fleet_body.drift({"home": str(home), "search": [str(home / ".config")],
+                                          "console_state": str(state), "drift_ignore": ["bridge.service"]},
+                                         "gateway-2026.12.13.4")
+            finally:
+                fleet_body.REL_ROOT = original
+                fleet_body.RELEASE_REF = re.compile(re.escape(str(original)) + r"/(gateway-[0-9.]+?)(?=/)")
+            self.assertEqual(sorted(found["release_owned_copies"]),
+                             [f"{home}/libexec/console-hook.py", f"{home}/old/matrix_operator.py"])
+            self.assertEqual(list(found["other_releases"]), ["gateway-2026.12.10.8"])
+            self.assertEqual(list(found["stale_adapter_links"]), [str(state / "53/adapter")])
 
     def test_a_busy_body_is_deferred_without_halting_the_others(self):
         with tempfile.TemporaryDirectory() as tmp:

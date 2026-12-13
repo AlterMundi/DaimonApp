@@ -45,6 +45,10 @@ class FakeBot:
         self.sent = []            # messages the bot published (what the human saw)
         self.drafts = []          # drafts shown while a turn runs
         self.reactions = []
+        self.writes = []          # every write attempt, answered or refused
+        self.limit_when = None    # predicate (method, body): answer 429 once
+        self.refuse_when = None   # predicate (method, body) -> status: refuse every time
+        self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
         self.release = threading.Event()
@@ -58,6 +62,19 @@ class FakeBot:
                 length = int(self.headers.get('Content-Length') or 0)
                 body = json.loads(self.rfile.read(length) or b'{}')
                 method = self.path.rsplit('/', 1)[-1]
+                if method in ('sendMessage', 'sendMessageDraft', 'setMessageReaction'):
+                    with bot.lock:
+                        limited = bool(bot.limit_when and bot.limit_when(method, body))
+                        if limited:
+                            bot.limit_when = None
+                        refused = bot.refuse_when(method, body) if bot.refuse_when else None
+                        bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited,
+                                               x_refused=refused))
+                    if refused:
+                        return self.reply({'ok': False, 'error_code': refused, 'description': 'Bad Request'}, refused)
+                    if limited:
+                        return self.reply({'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
+                                           'parameters': {'retry_after': bot.retry_after}}, 429)
                 if method == 'getUpdates':
                     deadline = time.time() + min(float(body.get('timeout', 0)), 1.0)
                     with bot.lock:
