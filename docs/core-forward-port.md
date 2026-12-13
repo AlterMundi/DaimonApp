@@ -37,8 +37,8 @@ checked for its format on every PR and on master. Tests:
 
 ## Ledger
 
-Inventory of 2026-12-13 (`251fece2..df06d3b4`): 23 changes to the old
-engine; 16 covered or not applicable, 7 needing a port (2 ported, 5 with an
+Inventory of 2026-12-13 (`251fece2..958f3f6e`): 24 changes to the old
+engine; 17 covered or not applicable, 7 needing a port (2 ported, 5 with an
 issue). Rows from #1560 on are added by each change's own PR (gate).
 
 | Commit | PR | Old-engine change | Status | Core coverage / reason | Core PR / issue |
@@ -66,6 +66,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `0ca42451` | #1548 | The header names the harness that serves a conversation | covered | The core's observation names a conversation's harness from its current session (`ConversationView.harness`), never from another harness's settings | |
 | `e1b3561d` | #1562 | A seat-proxied Claude worker can create empty topics | n/a | A profile check of the old creation route (`create.empty_profile_harnesses`); the core has no creation route yet (#1556) and its adapters take credentials from explicit configuration | |
 | `df06d3b4` | #1563 | session_request results return to a Claude-served general as a turn | covered | In the core a consultation's return is an original of the consulting conversation, queued and run like any other whatever its harness (F2; `engine/control.rs` `queue_return`) | |
+| `958f3f6e` | #1558 | A new topic's default harness is replaced by an available one when the default is quota-exhausted | n/a | The core never takes a harness from a default or chooses another provider on quota (A.3, F3, F9): a conversation's harness changes only by an explicit attributed `select_harness`, and quota is a `refused_before_work` kept on its session | |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
