@@ -115,12 +115,20 @@ pub(super) async fn command(
         bail!("{GLOBAL_STOP_DISABLED}");
     }
     // Core M4: owner-socket commands that name one conversation are served
-    // only by the engine that owns it.
-    if let Some(key) = owner_socket_conversation(args) {
-        if !app.shared.engine_flag.owns(key)? {
-            bail!("This conversation is served by the other engine");
+    // only by the engine that owns it, under a direct admission held until
+    // the command returns (refused while a handover is in progress,
+    // Begun..Verified): a handover cannot reach rest while one of them is
+    // producing its effect. The guard releases it on every exit.
+    let _direct = match owner_socket_conversation(args) {
+        Some(key) => {
+            let route = app.shared.engine_flag.try_direct(key)?;
+            if route == crate::engine_flag::Route::Journaled {
+                bail!("This conversation is served by the other engine or is being handed over");
+            }
+            Some(app.shared.engine_flag.confirm_on_drop(route))
         }
-    }
+        None => None,
+    };
     if let Some(selected) = args.strip_prefix("rollout ") {
         let cfg = routing::profile(&app.shared)?;
         anyhow::ensure!(cfg.human_id == human, "Rollout owner mismatch");
