@@ -29,10 +29,11 @@ use crate::ids::{
     SessionId, Timestamp, TurnId,
 };
 use crate::model::{
-    Attempt, BindingState, Consultation, Conversation, Delivery, Goal, Hold, Original, Session,
-    Turn,
+    Attempt, BindingState, Consultation, Conversation, Delivery, DeliveryState, Goal, Hold,
+    Original, Phase, Session, Turn,
 };
 use crate::store::{DocWrite, Store};
+use crate::wake::Wake;
 
 pub use control::{ControllerToken, NewConversation};
 pub use handover::{
@@ -156,6 +157,83 @@ pub(crate) struct State {
     pub counter: u64,
     /// (conversation, surface dedup key) → original; rebuilt at load.
     pub dedup: HashMap<(ConversationId, String), OriginalId>,
+    /// Indexes rebuilt at load and kept by the `put_*` writers, so the work
+    /// done on every operation and tick looks only at what is live, not at
+    /// the whole history (cross-check a1). Each iterates in id order, as the
+    /// maps they index do.
+    pub idx: Indexes,
+}
+
+/// See [`State::idx`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Indexes {
+    /// Queued originals per conversation.
+    pub queued: BTreeMap<ConversationId, BTreeSet<OriginalId>>,
+    /// Originals waiting for their retry (`retained_unsent`).
+    pub retained: BTreeSet<OriginalId>,
+    /// Live turns (preparing, running, recovering).
+    pub live_turns: BTreeSet<TurnId>,
+    /// Deliveries covering each original.
+    pub covering: HashMap<OriginalId, BTreeSet<DeliveryId>>,
+    /// Deliveries still pending.
+    pub pending: BTreeSet<DeliveryId>,
+}
+
+impl Indexes {
+    fn original(&mut self, o: &Original, add: bool) {
+        match &o.phase {
+            Phase::Queued => {
+                if add {
+                    self.queued
+                        .entry(o.conversation.clone())
+                        .or_default()
+                        .insert(o.id.clone());
+                } else if let Some(set) = self.queued.get_mut(&o.conversation) {
+                    set.remove(&o.id);
+                    if set.is_empty() {
+                        self.queued.remove(&o.conversation);
+                    }
+                }
+            }
+            Phase::RetainedUnsent { .. } => {
+                if add {
+                    self.retained.insert(o.id.clone());
+                } else {
+                    self.retained.remove(&o.id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn turn(&mut self, t: &Turn, add: bool) {
+        if add && t.is_live() {
+            self.live_turns.insert(t.id.clone());
+        } else if !add {
+            self.live_turns.remove(&t.id);
+        }
+    }
+
+    fn delivery(&mut self, d: &Delivery, add: bool) {
+        for o in &d.covers {
+            if add {
+                self.covering
+                    .entry(o.clone())
+                    .or_default()
+                    .insert(d.id.clone());
+            } else if let Some(set) = self.covering.get_mut(o) {
+                set.remove(&d.id);
+                if set.is_empty() {
+                    self.covering.remove(o);
+                }
+            }
+        }
+        if add && d.state == DeliveryState::Pending {
+            self.pending.insert(d.id.clone());
+        } else if !add {
+            self.pending.remove(&d.id);
+        }
+    }
 }
 
 /// What the core knows about a session's live worker (not stored).
@@ -205,6 +283,26 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Calls of [`Core::observe`] (the full view), for the benchmark.
+    pub(crate) observe_calls: std::cell::Cell<u64>,
+    /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
+    volatile: bool,
+    /// Bumped after every operation that changed something (a6).
+    wake: std::sync::Arc<Wake>,
+}
+
+/// Counters of the core's own work since it was opened (the latency
+/// benchmark reads them to tell CPU, disk and transport apart).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CoreStats {
+    /// Full observation views built.
+    pub observe_calls: u64,
+    /// What the store wrote.
+    pub store: crate::store::StoreStats,
+    /// Originals held now (history included).
+    pub originals: u64,
+    /// Deliveries held now (history included).
+    pub deliveries: u64,
 }
 
 fn decode<T: DeserializeOwned>(store: &Store, kind: &str) -> Result<Vec<T>, CoreError> {
@@ -236,15 +334,18 @@ impl State {
                     .dedup
                     .insert((o.conversation.clone(), key.clone()), o.id.clone());
             }
+            state.idx.original(&o, true);
             state.originals.insert(o.id.clone(), o);
         }
         for a in decode::<Attempt>(store, "attempt")? {
             state.attempts.insert(a.id.clone(), a);
         }
         for t in decode::<Turn>(store, "turn")? {
+            state.idx.turn(&t, true);
             state.turns.insert(t.id.clone(), t);
         }
         for d in decode::<Delivery>(store, "delivery")? {
+            state.idx.delivery(&d, true);
             state.deliveries.insert(d.id.clone(), d);
         }
         for c in decode::<Consultation>(store, "consultation")? {
@@ -325,6 +426,9 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            observe_calls: std::cell::Cell::new(0),
+            volatile: false,
+            wake: std::sync::Arc::default(),
         };
         core.run(now, |core| {
             core.recover();
@@ -342,6 +446,39 @@ impl Core {
     /// The store (read access for consumers of the outbox).
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Whether the indexes match the state they index (tests check it
+    /// after operations and after a reopen).
+    #[doc(hidden)]
+    pub fn indexes_consistent(&self) -> bool {
+        let mut fresh = Indexes::default();
+        for o in self.state.originals.values() {
+            fresh.original(o, true);
+        }
+        for t in self.state.turns.values() {
+            fresh.turn(t, true);
+        }
+        for d in self.state.deliveries.values() {
+            fresh.delivery(d, true);
+        }
+        fresh == self.state.idx
+    }
+
+    /// Wakes other threads after each operation that changed something, so
+    /// a consumer (a surface writer) waits for a change instead of polling.
+    pub fn wake(&self) -> std::sync::Arc<Wake> {
+        self.wake.clone()
+    }
+
+    /// Counters of the core's work since it was opened.
+    pub fn stats(&self) -> CoreStats {
+        CoreStats {
+            observe_calls: self.observe_calls.get(),
+            store: self.store.stats(),
+            originals: self.state.originals.len() as u64,
+            deliveries: self.state.deliveries.len() as u64,
+        }
     }
 
     /// The configuration.
@@ -368,9 +505,17 @@ impl Core {
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
-            self.commit().map(|()| value)
+            let changed = self.volatile || !self.dirty.is_empty() || !self.events.is_empty();
+            self.commit().map(|()| (value, changed))
         });
         self.depth = 0;
+        self.volatile = false;
+        let outcome = outcome.map(|(value, changed)| {
+            if changed {
+                self.wake.bump();
+            }
+            value
+        });
         if outcome.is_err() {
             self.meta_writes.clear();
             // One recovery for a failed operation and a failed commit: no
@@ -486,6 +631,10 @@ impl Core {
                 .dedup
                 .insert((v.conversation.clone(), key.clone()), v.id.clone());
         }
+        if let Some(old) = self.state.originals.remove(&v.id) {
+            self.state.idx.original(&old, false);
+        }
+        self.state.idx.original(&v, true);
         self.state.originals.insert(v.id.clone(), v);
     }
     pub(crate) fn put_attempt(&mut self, v: Attempt) {
@@ -494,10 +643,25 @@ impl Core {
     }
     pub(crate) fn put_turn(&mut self, v: Turn) {
         self.dirty.insert(("turn", v.id.0.clone()));
+        self.put_turn_volatile(v);
+    }
+    /// Changes a turn in memory only: what it changes is replaceable and
+    /// is not written (the drafts of a running turn, cross-check a4). It is
+    /// written with the turn's next durable change; a restart loses it.
+    pub(crate) fn put_turn_volatile(&mut self, v: Turn) {
+        if let Some(old) = self.state.turns.remove(&v.id) {
+            self.state.idx.turn(&old, false);
+        }
+        self.state.idx.turn(&v, true);
         self.state.turns.insert(v.id.clone(), v);
+        self.volatile = true;
     }
     pub(crate) fn put_delivery(&mut self, v: Delivery) {
         self.dirty.insert(("delivery", v.id.0.clone()));
+        if let Some(old) = self.state.deliveries.remove(&v.id) {
+            self.state.idx.delivery(&old, false);
+        }
+        self.state.idx.delivery(&v, true);
         self.state.deliveries.insert(v.id.clone(), v);
     }
     pub(crate) fn put_consultation(&mut self, v: Consultation) {
@@ -545,20 +709,39 @@ impl Core {
 
     /// The live turn of a session, if any (at most one).
     pub(crate) fn live_turn(&self, session: &SessionId) -> Option<Turn> {
-        self.state
-            .turns
-            .values()
+        self.live_turns()
             .find(|t| &t.session == session && t.is_live())
             .cloned()
     }
 
+    /// The live turns, in id order (indexed: a1).
+    pub(crate) fn live_turns(&self) -> impl Iterator<Item = &Turn> {
+        self.state
+            .idx
+            .live_turns
+            .iter()
+            .filter_map(|id| self.state.turns.get(id))
+    }
+
     /// The live turn of a conversation's current session.
     pub(crate) fn live_turn_of(&self, conversation: &ConversationId) -> Option<Turn> {
-        self.state
-            .turns
-            .values()
+        self.live_turns()
             .find(|t| &t.conversation == conversation && t.is_live())
             .cloned()
+    }
+
+    /// The queued originals of a conversation, in id order (indexed: a1).
+    pub(crate) fn queued_of(
+        &self,
+        conversation: &ConversationId,
+    ) -> impl Iterator<Item = &Original> {
+        self.state
+            .idx
+            .queued
+            .get(conversation)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.state.originals.get(id))
     }
 
     pub(crate) fn link(&self, session: &SessionId) -> Link {
@@ -585,7 +768,10 @@ impl Core {
             Ok(())
         })?;
         self.ticks += 1;
-        if self.ticks % 600 == 0 {
+        // Compaction by measured age and volume (a4): every 600 ticks the
+        // outbox is measured (a read), and compacted only when over a bound.
+        let (age, rows) = (self.config.outbox_max_age_ms, self.config.outbox_max_rows);
+        if self.ticks % 600 == 0 && self.store.outbox_over(now, age, rows)? {
             self.compact(now)?;
         }
         Ok(())

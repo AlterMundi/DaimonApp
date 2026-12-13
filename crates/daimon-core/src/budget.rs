@@ -108,6 +108,11 @@ impl SurfaceBudget {
             .collect()
     }
 
+    /// Until when a rate limit stops every writer, if one does now.
+    pub fn blocked(&self, now: Timestamp) -> Option<Timestamp> {
+        self.blocked_until.filter(|until| *until > now)
+    }
+
     /// The surface answered with a rate limit: every writer stops.
     pub fn rate_limited(&mut self, until: Timestamp) {
         self.blocked_until = Some(until);

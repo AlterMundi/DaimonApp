@@ -52,6 +52,47 @@ fn write_launch_script(path: &std::path::Path, cmd: &str) -> std::io::Result<()>
     out.flush()
 }
 
+/// The console's edit field on a screen: the last line that starts with
+/// its prompt (`>` or `❯`, inside a box border or not) and the lines
+/// below it up to the box's bottom border. None when no such line is
+/// shown: the field cannot be identified.
+fn edit_field(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let inner = |l: &str| l.trim_start_matches(['│', '|', ' ']).to_string();
+    let start = lines.iter().rposition(|l| {
+        let s = inner(l);
+        s == ">" || s == "❯" || s.starts_with("> ") || s.starts_with("❯ ")
+    })?;
+    let field: Vec<String> = lines[start..]
+        .iter()
+        .take_while(|l| !l.trim_start().starts_with(['─', '╰', '└']))
+        .map(|l| inner(l))
+        .collect();
+    Some(field.join("\n"))
+}
+
+/// How much of a paste the console's edit field shows: occurrences of its
+/// last characters (up to 12) and of the long-paste placeholder inside the
+/// field only (review of #1579 r2: a status line elsewhere that contains
+/// the same text is not the field). None when the field is not identified.
+fn paste_shown(screen: &[u8], text: &str) -> Option<usize> {
+    let last = text
+        .trim_end()
+        .lines()
+        .last()
+        .unwrap_or_default()
+        .trim_end();
+    let n = last.chars().count();
+    let tail: String = last.chars().skip(n.saturating_sub(12)).collect();
+    let field = edit_field(&String::from_utf8_lossy(screen))?;
+    let t = if tail.is_empty() {
+        0
+    } else {
+        field.matches(tail.as_str()).count()
+    };
+    Some(t + field.matches("[Pasted text").count())
+}
+
 /// The short command tmux runs: the shell reading the launch script.
 fn launch_command(script: &std::path::Path) -> String {
     format!("/bin/sh {}", quote(&script.display().to_string()))
@@ -299,25 +340,93 @@ impl Console {
         self.launch(kit, &ws, resume, Self::timeout(kit))
     }
 
-    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
-        let buffer = kit
-            .args
-            .state_dir
-            .join(format!("paste-{}", std::process::id()));
-        std::fs::write(&buffer, text).map_err(|e| e.to_string())?;
-        let b = buffer.display().to_string();
-        let ok = self.tmux(&["load-buffer", "-b", "gw", &b])
-            && self.tmux(&["paste-buffer", "-p", "-d", "-b", "gw", "-t", "main"]);
-        let _ = std::fs::remove_file(&buffer);
-        if !ok {
-            return Err("the console did not take the paste".into());
+    /// The console's screen now (None when tmux cannot show it).
+    fn screen(&self) -> Option<Vec<u8>> {
+        Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["capture-pane", "-p", "-t", "main"])
+            .env_clear()
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    }
+
+    /// Waits until the console's edit field shows the paste (cross-check
+    /// a5; review of #1579): the paste's last characters, or Claude Code's
+    /// placeholder for a long paste, appear in the identified edit field
+    /// ([`edit_field`]) once more than before the paste. Only that ends
+    /// the wait early; any other change of the screen (a redraw, a status
+    /// line) is not evidence, and the wait runs to `settle` (the fixed
+    /// wait it replaces). So Enter is never sent before the input field
+    /// shows the paste, unless the fallback runs out, and never later than
+    /// before.
+    fn await_paste(&self, before: Option<&[u8]>, text: &str, settle: Duration) -> &'static str {
+        let start = std::time::Instant::now();
+        let step = Duration::from_millis(5);
+        // Before the paste the field shows none of it (or what it showed).
+        let had = before.and_then(|b| paste_shown(b, text)).unwrap_or(0);
+        while start.elapsed() < settle {
+            std::thread::sleep(step);
+            let Some(now) = self.screen() else {
+                break;
+            };
+            if paste_shown(&now, text).is_some_and(|n| n > had) {
+                return "shown";
+            }
         }
+        let left = settle.saturating_sub(start.elapsed());
+        std::thread::sleep(left);
+        "timeout"
+    }
+
+    pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         let settle = kit
             .args
             .option("paste-settle-ms")
             .and_then(|v| v.parse().ok())
             .unwrap_or(150);
-        std::thread::sleep(Duration::from_millis(settle));
+        let dir = kit.args.state_dir.clone();
+        self.paste_and_enter(&dir, text, Duration::from_millis(settle))
+    }
+
+    /// Pastes `text` into the console and presses Enter once the input
+    /// field shows it (or `settle` has passed).
+    fn paste_and_enter(
+        &self,
+        dir: &std::path::Path,
+        text: &str,
+        settle: Duration,
+    ) -> Result<(), String> {
+        let buffer = dir.join(format!("paste-{}", std::process::id()));
+        std::fs::write(&buffer, text).map_err(|e| e.to_string())?;
+        let b = buffer.display().to_string();
+        // One tmux call (each costs 18 ms p50 on a loaded ITACA): the screen
+        // before the paste, then the paste.
+        let before = Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["capture-pane", "-p", "-t", "main", ";"])
+            .args(["load-buffer", "-b", "gw", &b, ";"])
+            .args(["paste-buffer", "-p", "-d", "-b", "gw", "-t", "main"])
+            .env_clear()
+            .env("TERM", "xterm-256color")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout);
+        let _ = std::fs::remove_file(&buffer);
+        if before.is_none() {
+            return Err("the console did not take the paste".into());
+        }
+        let how = self.await_paste(before.as_deref(), text, settle);
+        if how != "shown" {
+            eprintln!(
+                "console: the input field did not show the paste within {} ms; Enter follows",
+                settle.as_millis()
+            );
+        }
         if self.tmux(&["send-keys", "-t", "main", "Enter"]) {
             Ok(())
         } else {
@@ -504,6 +613,92 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+
+    /// Review of #1579 (r1 and r2), P1: a visible change of the screen
+    /// before the console has read a multi-line paste is not evidence that
+    /// it took the paste, even a status line that shows the paste's own
+    /// text. The console here redraws such a status line at once, reads the
+    /// paste 100 ms later and drops an Enter that came before it drew the
+    /// paste in its edit field (as a busy console can lose it): exactly one
+    /// complete original must arrive, within a 500 ms wait.
+    #[test]
+    fn an_unrelated_redraw_does_not_send_enter_early() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            eprintln!("tmux not installed: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("console-redraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let got = dir.join("submitted.txt");
+        let app = dir.join("app.py");
+        let script = r"
+import os, sys, termios, time, tty
+out = sys.argv[1]
+fd = 0
+tty.setraw(fd)
+w = lambda s: (sys.stdout.write(s), sys.stdout.flush())
+w('\x1b[?2004h\r\nstatus: idle\r\n> ')
+first = os.read(fd, 1)               # the paste starts arriving
+# An unrelated redraw that even contains the pasted text's end.
+w('\x1b[2A\r\x1b[2Kstatus: busy with line 5 of the note\x1b[2B\r> ')
+time.sleep(0.1)                      # busy: the paste waits (under 150 ms)
+buf = first
+while True:
+    import select
+    r, _, _ = select.select([fd], [], [], 0.05)
+    if not r: break
+    buf += os.read(fd, 65536)
+end = buf.find(b'\x1b[201~')
+paste = buf[:end].replace(b'\x1b[200~', b'').replace(b'\r', b'\n') if end >= 0 else buf
+rest = buf[end + 6:] if end >= 0 else b''
+# An Enter that came before the paste was drawn is lost.
+w('\r\x1b[2K> [Pasted text #1 +%d lines]' % (paste.count(b'\n') + 1))
+while True:
+    ch = os.read(fd, 1)
+    if ch == b'\r':
+        with open(out, 'ab') as f:
+            f.write(b'[' + paste + b']\n')
+";
+        assert!(std::fs::write(&app, script).is_ok());
+        let console = super::Console {
+            tmux: "tmux".into(),
+            socket: dir.join("t.sock"),
+            ..super::Console::default()
+        };
+        let cmd = format!("python3 {} {}", app.display(), got.display());
+        assert!(console.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "main",
+            "-x",
+            "100",
+            "-y",
+            "30",
+            &cmd
+        ]));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let text = (0..6)
+            .map(|i| format!("line {i} of the note"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let r = console.paste_and_enter(&dir, &text, std::time::Duration::from_millis(500));
+        assert!(r.is_ok(), "{r:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !got.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let submitted = std::fs::read_to_string(&got).unwrap_or_default();
+        console.tmux(&["kill-server"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(submitted, format!("[{text}]\n"), "one complete original");
+    }
 
     /// Old engine #1531: a standing identity longer than tmux's message
     /// limit still launches, because tmux gets only "/bin/sh <script>".

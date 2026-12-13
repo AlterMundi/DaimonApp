@@ -1083,8 +1083,10 @@ impl Core {
     pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
         let mut out: Vec<Delivery> = self
             .state
-            .deliveries
-            .values()
+            .idx
+            .pending
+            .iter()
+            .filter_map(|id| self.state.deliveries.get(id))
             .filter(|d| d.destination.surface == surface && d.state == DeliveryState::Pending)
             .cloned()
             .collect();

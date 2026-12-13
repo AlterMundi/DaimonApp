@@ -214,6 +214,34 @@ pub trait Backend {
     fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
         Some(0)
     }
+    /// An identifiable native entry the last [`Backend::anchor`] stands
+    /// after (Claude Code: the last entry's uuid), where the history has
+    /// one. Recovery then places the anchor by this entry, not by the
+    /// number it recorded, so a history rewritten in between cannot move an
+    /// earlier entry after it.
+    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
+        None
+    }
+    /// True when anchors are placed only by their reference
+    /// ([`Backend::anchor_id`]): an attempt recorded without one (an old
+    /// journal, a boundary that could not be identified) has no known
+    /// position and stays unconfirmed.
+    fn anchors_by_reference(&self) -> bool {
+        false
+    }
+    /// The native history and the position now of each anchor reference
+    /// (same scale; None when it cannot be verified), from one read.
+    fn history_with_anchors(
+        &mut self,
+        kit: &mut Kit,
+        journal: &Journal,
+        refs: &[String],
+    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
+        (
+            self.history(kit, journal),
+            refs.iter().map(|_| None).collect(),
+        )
+    }
     /// The prompts the native history shows as received, with their
     /// positions (same scale as [`Backend::anchor`]).
     fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
@@ -396,10 +424,48 @@ impl Kit {
         }
     }
 
+    /// The harness version, asked of the executable once per executable
+    /// and configuration (cross-check a6): a worker start reuses the answer
+    /// while the executable file (device, inode, size, modification time),
+    /// its version arguments (and the files they name) and its environment
+    /// are the same. The key holds a hash of the environment, never its
+    /// values. Measured on ITACA: `claude --version` 10 ms, `codex
+    /// --version` 30 ms, so the gain is that much per worker start.
     fn run_version(&self) -> String {
         let Some(program) = &self.args.native else {
             return "unknown".into();
         };
+        let cache = self.args.state_dir.join("version-cache.json");
+        let key = version_key(program, &self.args.version_args, &self.args.env);
+        let mut known: std::collections::BTreeMap<String, String> = std::fs::read(&cache)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if let Some(v) = key.as_ref().and_then(|k| known.get(k)) {
+            return v.clone();
+        }
+        let version = self.ask_version(program);
+        if let Some(k) = key.filter(|_| version != "unknown") {
+            known.insert(k, version.clone());
+            // Bounded: only the latest few executables are remembered.
+            while known.len() > 16 {
+                let Some(first) = known.keys().next().cloned() else {
+                    break;
+                };
+                known.remove(&first);
+            }
+            let tmp = cache.with_extension("tmp");
+            if serde_json::to_vec(&known)
+                .ok()
+                .is_some_and(|b| std::fs::write(&tmp, b).is_ok())
+            {
+                let _ = std::fs::rename(&tmp, &cache);
+            }
+        }
+        version
+    }
+
+    fn ask_version(&self, program: &str) -> String {
         Command::new(program)
             .args(&self.args.version_args)
             .env_clear()
@@ -644,6 +710,46 @@ pub fn credit(
             a.ack = Some(SteerAck::Incorporated);
         }
     }
+}
+
+/// The version cache's key for an executable and its configuration: None
+/// when the executable cannot be identified (then the version is asked).
+fn version_key(program: &str, args: &[String], env: &[(String, String)]) -> Option<String> {
+    use std::hash::{Hash as _, Hasher as _};
+    use std::os::unix::fs::MetadataExt as _;
+    let path = if program.contains('/') {
+        PathBuf::from(program)
+    } else {
+        let search = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())?;
+        std::env::split_paths(search)
+            .map(|d| d.join(program))
+            .find(|p| p.is_file())?
+    };
+    let path = std::fs::canonicalize(path).ok()?;
+    let m = std::fs::metadata(&path).ok()?;
+    let mut h = std::hash::DefaultHasher::new();
+    args.hash(&mut h);
+    env.hash(&mut h);
+    // A path the version command is given is part of its configuration:
+    // its identity is in the key too (a changed file asks again).
+    for a in args {
+        if let Ok(am) = std::fs::metadata(a) {
+            (am.dev(), am.ino(), am.len(), am.mtime(), am.mtime_nsec()).hash(&mut h);
+        }
+    }
+    Some(format!(
+        "{}|{}:{}:{}:{}.{}|{:016x}",
+        path.display(),
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        h.finish()
+    ))
 }
 
 fn directive(inputs: &[TurnInput], name: &str) -> Option<String> {
@@ -1010,7 +1116,24 @@ impl<B: Backend> Driver<B> {
             self.b.reset(&mut self.kit);
         }
         let journal = self.journal.clone();
-        let history = self.b.history(&mut self.kit, &journal);
+        // The history and every anchor reference from one read: anchors
+        // with a reference are placed by it (unknown if it cannot be
+        // verified); the recorded numbers are kept as they were.
+        let refs: Vec<String> = self
+            .journal
+            .turns
+            .iter()
+            .flat_map(|t| &t.attempts)
+            .filter_map(|a| a.anchor_id.clone())
+            .collect();
+        let (history, placed) = self.b.history_with_anchors(&mut self.kit, &journal, &refs);
+        let by_reference = self.b.anchors_by_reference();
+        let resolved: HashMap<String, Option<u64>> = refs.into_iter().zip(placed).collect();
+        let anchor_of = |a: &JAttempt| match &a.anchor_id {
+            Some(r) => resolved.get(r).copied().flatten(),
+            None if by_reference => None,
+            None => a.anchor,
+        };
         let mut used = vec![false; history.len()];
         let claims: Vec<(String, Option<u64>, AttemptId)> = self
             .journal
@@ -1018,14 +1141,21 @@ impl<B: Backend> Driver<B> {
             .iter()
             .flat_map(|t| &t.attempts)
             .filter(|a| a.steer && a.ack != Some(SteerAck::Declined))
-            .map(|a| (render::norm(&a.text), a.anchor, a.attempt.clone()))
+            .map(|a| (render::norm(&a.text), anchor_of(a), a.attempt.clone()))
             .collect();
         let mut out = Vec::new();
         for t in &mut self.journal.turns {
             if !(recovering.contains(&t.turn) || t.unreported) {
                 continue;
             }
+            let recorded: Vec<Option<u64>> = t.attempts.iter().map(|a| a.anchor).collect();
+            for a in &mut t.attempts {
+                a.anchor = anchor_of(a);
+            }
             credit(&history, &mut used, &claims, &mut t.attempts);
+            for (a, at) in t.attempts.iter_mut().zip(recorded) {
+                a.anchor = at;
+            }
             t.unreported = false;
             out.push(Journal::evidence(t));
         }
@@ -1080,6 +1210,7 @@ impl<B: Backend> Driver<B> {
                     steer: false,
                     ack: None,
                     anchor: None,
+                    anchor_id: None,
                 })
                 .collect(),
             outcome: None,
@@ -1114,8 +1245,12 @@ impl<B: Backend> Driver<B> {
         }
         self.journal.busy = Some(turn.clone());
         let anchor = self.b.anchor(&mut self.kit);
+        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
-            t.attempts.iter_mut().for_each(|a| a.anchor = anchor);
+            t.attempts.iter_mut().for_each(|a| {
+                a.anchor = anchor;
+                a.anchor_id.clone_from(&anchor_id);
+            });
         }
         if !self.save() {
             // The journal could not record the exposure: the prompt is not sent.
@@ -1149,6 +1284,7 @@ impl<B: Backend> Driver<B> {
         }
         let text = render::input(&input);
         let anchor = self.b.anchor(&mut self.kit);
+        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
             t.attempts.push(JAttempt {
                 attempt: input.attempt.clone(),
@@ -1156,6 +1292,7 @@ impl<B: Backend> Driver<B> {
                 steer: true,
                 ack: None,
                 anchor,
+                anchor_id,
             });
         }
         if !self.save() {

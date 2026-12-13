@@ -21,6 +21,27 @@ pub struct Store {
     conn: Connection,
     fail_commits: u32,
     pass_commits: u32,
+    stats: StoreStats,
+}
+
+/// What the store wrote since it was opened (for the latency benchmark:
+/// each commit is one durable transaction, one sync under `synchronous=FULL`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StoreStats {
+    /// Transactions committed.
+    pub commits: u64,
+    /// Documents written or deleted.
+    pub docs: u64,
+    /// Outbox events written.
+    pub events: u64,
+    /// Bytes of document and event bodies written.
+    pub bytes: u64,
+    /// Outbox compactions run (only when the outbox was over a bound).
+    pub compactions: u64,
+    /// Outbox rows they dropped.
+    pub compacted_rows: u64,
+    /// Time they took, in microseconds.
+    pub compaction_us: u64,
 }
 
 /// One document write: `None` deletes it.
@@ -58,6 +79,7 @@ impl Store {
             conn,
             fail_commits: 0,
             pass_commits: 0,
+            stats: StoreStats::default(),
         })
     }
 
@@ -99,7 +121,9 @@ impl Store {
             )));
         }
         let tx = self.conn.transaction()?;
+        let mut bytes = 0;
         for doc in docs {
+            bytes += doc.body.as_ref().map_or(0, String::len);
             match &doc.body {
                 Some(body) => tx.execute(
                     "INSERT INTO docs(kind, id, body) VALUES(?1, ?2, ?3) ON CONFLICT(kind, id) DO UPDATE SET body = excluded.body",
@@ -118,13 +142,24 @@ impl Store {
             )?;
         }
         for event in events {
+            let body = serde_json::to_string(event)?;
+            bytes += body.len();
             tx.execute(
                 "INSERT INTO outbox(at, body) VALUES(?1, ?2)",
-                params![event.at.0 as i64, serde_json::to_string(event)?],
+                params![event.at.0 as i64, body],
             )?;
         }
         tx.commit()?;
+        self.stats.commits += 1;
+        self.stats.docs += docs.len() as u64;
+        self.stats.events += events.len() as u64;
+        self.stats.bytes += bytes as u64;
         Ok(())
+    }
+
+    /// What this store wrote since it was opened.
+    pub fn stats(&self) -> StoreStats {
+        self.stats
     }
 
     /// Fault injection: the next `n` commits fail before writing anything.
@@ -162,6 +197,23 @@ impl Store {
         Ok(out)
     }
 
+    /// The first and last sequence numbers in the outbox (0 when empty): a
+    /// consumer whose cursor is before `first - 1` missed compacted events
+    /// and rebuilds its state by id.
+    pub fn outbox_bounds(&self) -> Result<(u64, u64), CoreError> {
+        let (first, last): (i64, i64) = self.conn.query_row(
+            // Two lookups on the key, not one scan (review of #1579: 13.2 ms
+            // at 100,000 rows together, 0.004 ms apart).
+            "SELECT COALESCE((SELECT MIN(seq) FROM outbox), 0), COALESCE((SELECT MAX(seq) FROM outbox), 0)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            u64::try_from(first).unwrap_or(0),
+            u64::try_from(last).unwrap_or(0),
+        ))
+    }
+
     /// Rows in the outbox.
     pub fn outbox_len(&self) -> Result<u64, CoreError> {
         let n: i64 = self
@@ -170,22 +222,63 @@ impl Store {
         Ok(u64::try_from(n).unwrap_or(0))
     }
 
-    /// Bounds the outbox: drops events older than `max_age_ms` and keeps at
-    /// most `max_rows` of the newest. Returns the rows dropped.
+    /// Whether the outbox is over a bound now (measured: its oldest event's
+    /// age and its row count), so a compaction has something to drop. A
+    /// read; nothing is written.
+    pub fn outbox_over(
+        &self,
+        now: Timestamp,
+        max_age_ms: u64,
+        max_rows: u64,
+    ) -> Result<bool, CoreError> {
+        let (rows, oldest): (i64, Option<i64>) = self.conn.query_row(
+            "SELECT COALESCE((SELECT MAX(seq) FROM outbox) - (SELECT MIN(seq) FROM outbox) + 1, 0), (SELECT at FROM outbox ORDER BY seq LIMIT 1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let cutoff = now.0.saturating_sub(max_age_ms) as i64;
+        Ok(u64::try_from(rows).unwrap_or(0) > max_rows || oldest.is_some_and(|at| at < cutoff))
+    }
+
+    /// Bounds the outbox: drops events older than `max_age_ms` and, when
+    /// over `max_rows`, keeps nine tenths of that many of the newest.
+    /// Returns the rows dropped.
     pub fn compact_outbox(
         &mut self,
         now: Timestamp,
         max_age_ms: u64,
         max_rows: u64,
     ) -> Result<u64, CoreError> {
+        let started = std::time::Instant::now();
         let cutoff = now.0.saturating_sub(max_age_ms) as i64;
         let tx = self.conn.transaction()?;
-        let aged = tx.execute("DELETE FROM outbox WHERE at < ?1", params![cutoff])?;
-        let over = tx.execute(
-            "DELETE FROM outbox WHERE seq <= (SELECT MAX(seq) FROM outbox) - ?1",
-            params![max_rows as i64],
+        // Events are written in time order: the aged ones are those before
+        // the first young one, found from the start of the key (no scan of
+        // the whole table; measured 14 ms at 100,000 rows by `at`).
+        let aged = tx.execute(
+            "DELETE FROM outbox WHERE seq < COALESCE((SELECT seq FROM outbox WHERE at >= ?1 ORDER BY seq LIMIT 1), (SELECT MAX(seq) FROM outbox) + 1)",
+            params![cutoff],
         )?;
+        // Over the row bound, down to nine tenths of it, so the next
+        // compaction is not due at the next measure.
+        let rows: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT MAX(seq) FROM outbox) - (SELECT MIN(seq) FROM outbox) + 1, 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        let over = if u64::try_from(rows).unwrap_or(0) > max_rows {
+            tx.execute(
+                "DELETE FROM outbox WHERE seq <= (SELECT MAX(seq) FROM outbox) - ?1",
+                params![(max_rows - max_rows / 10) as i64],
+            )?
+        } else {
+            0
+        };
         tx.commit()?;
+        self.stats.compactions += 1;
+        self.stats.compacted_rows += (aged + over) as u64;
+        self.stats.compaction_us +=
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((aged + over) as u64)
     }
 
