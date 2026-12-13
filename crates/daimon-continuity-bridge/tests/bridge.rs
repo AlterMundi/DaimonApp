@@ -1282,6 +1282,8 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
         ("submitting", "uncertain"),
         ("uncertain", "uncertain"),
         ("submitted", "answered"),
+        ("routed", "answered"),
+        ("refused", "retained_unsent"),
     ] {
         assert_eq!(at(left).unwrap(), phase, "{left}");
     }

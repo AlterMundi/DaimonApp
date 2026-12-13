@@ -1303,7 +1303,11 @@ fn carry_more(
         let state = match phase.as_str() {
             "retained" | "handing" | "queued" => "queued",
             "submitting" | "uncertain" => "uncertain",
-            "submitted" => "settled",
+            // `routed`: now an attributed input of the topic's route, carried
+            // as that instruction. `refused` by that route before any work:
+            // kept unsent, retried (#1576).
+            "submitted" | "routed" => "settled",
+            "refused" => "retained_unsent",
             other => {
                 return Err(BridgeError::Unrepresented(format!(
                     "return {dedup} in phase {other}"
