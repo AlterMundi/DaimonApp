@@ -668,6 +668,12 @@ pub struct Consultation {
     /// received after this are carried into the return as context.
     #[serde(default)]
     pub opened_at: Timestamp,
+    /// The consulted side's answer as authored and returned (rendered for
+    /// the human original's audience, before the human's corrections are
+    /// appended), kept here and carried with a return between engines: two
+    /// copies of a consultation are compared by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
 }
 
 /// Goal status.

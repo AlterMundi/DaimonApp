@@ -735,6 +735,7 @@ impl Core {
             deadline: self.now.plus(self.config.consultation_deadline_ms),
             result: Vec::new(),
             opened_at: self.now,
+            answer: None,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {

@@ -256,8 +256,9 @@ pub(crate) fn apply_return(
     let text = body["text"].as_str().unwrap_or_default().to_string();
     if let Some(cid) = body["consultation"].as_str() {
         let cid = ConsultationId::new(cid);
+        let answer = body["answer"].as_str().map(str::to_string);
         return call(handle, move |core, now| {
-            core.receive_consultation_return(now, &cid, text)
+            core.receive_consultation_return(now, &cid, text, answer)
         })
         .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
         .map(|r| r.map(|o| o.0));
@@ -776,7 +777,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             if forwarded.contains(&dedup) {
                 continue;
             }
-            let payload = json!({ "consultation": r.consultation, "text": r.text, "dedup": dedup });
+            let payload = json!({ "consultation": r.consultation, "text": r.text, "answer": r.answer, "dedup": dedup });
             match flag.try_admit(
                 r.conversation.as_str(),
                 EntryPoint::SessionRequest,
