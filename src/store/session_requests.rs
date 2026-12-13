@@ -745,7 +745,9 @@ fn bound_turn_on(
 // original and its final native item. These receipts authorize returning
 // existing evidence only. They do not reopen the original for new work.
 fn current_return_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
-    if current_bound_turn_on(conn, instruction)? {
+    if current_bound_turn_on(conn, instruction)?
+        || general_claude_return_parent_on(conn, instruction)?
+    {
         return Ok(true);
     }
     if instruction.phase != crate::interaction::TransportPhase::Accepted {
@@ -781,6 +783,32 @@ fn current_return_parent_on(conn: &Connection, instruction: &Instruction) -> Res
         |row| row.get(0),
     )?;
     Ok(retained && super::interaction::target_execution_allowed_on(conn, instruction)?)
+}
+
+/// The Claude-served general's own original: the direct parent its Claude
+/// turn accepted (`general_claude_direct_parent`). The instruction keeps the
+/// general's retained binding anchor while the turn runs on Claude's native
+/// session, so the bound-turn rule cannot see it; it stays a return parent
+/// while that turn is running or completed and the anchor is unchanged.
+fn general_claude_return_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+    if instruction.phase != crate::interaction::TransportPhase::Accepted {
+        return Ok(false);
+    }
+    let held: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents d
+            JOIN turns t ON t.id=?2 AND t.session_id=?3
+            JOIN sessions s ON s.id=t.session_id
+            WHERE d.instruction=?1 AND s.codex_thread_id=?4 AND s.force_fresh_thread=0
+              AND t.execution_harness='claude' AND t.status IN ('running','completed'))",
+        params![
+            instruction.id,
+            instruction.local_turn,
+            instruction.target_session,
+            instruction.native_thread
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(held && super::interaction::target_execution_allowed_on(conn, instruction)?)
 }
 
 type RelayedTelegramOriginal = (SourceInput, crate::telegram::Message, Value);

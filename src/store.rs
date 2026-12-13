@@ -49,7 +49,7 @@ mod execution;
 mod general_deliveries;
 pub(crate) use general_deliveries::{
     GENERAL_ANCHOR_PREFIX, GOAL_KIND, GeneralDeliveryRecord, GeneralRunningSource,
-    MAX_GENERAL_DELIVERY_BYTES, TRIBU_KIND, general_delivery_id,
+    MAX_GENERAL_DELIVERY_BYTES, SESSION_RETURN_KIND, TRIBU_KIND, general_delivery_id,
 };
 
 tokio::task_local! {

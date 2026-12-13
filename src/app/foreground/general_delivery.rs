@@ -64,6 +64,9 @@ pub(in crate::app) enum GeneralSource<'a> {
     Goal { id: &'a str },
     /// A Gateway alert for the daimon about one of its topics (the delivery id).
     Alert { id: &'a str },
+    /// A session_request result returned to the general (the delivery id; its
+    /// source is the carrier instruction).
+    SessionReturn { id: &'a str },
 }
 
 pub(in crate::app) async fn run_general_delivery(
@@ -102,19 +105,25 @@ pub(in crate::app) async fn run_general_delivery(
             None,
             crate::store::general_delivery_id(crate::store::QUOTA_KIND, &local.to_string(), 1),
         ),
-        GeneralSource::Goal { id } | GeneralSource::Alert { id } => (None, id.to_owned()),
+        GeneralSource::Goal { id }
+        | GeneralSource::Alert { id }
+        | GeneralSource::SessionReturn { id } => (None, id.to_owned()),
     };
+    let session_return = matches!(source, GeneralSource::SessionReturn { .. });
     // A session's goal command is Claude's native goal command, which needs
     // the general's full access (as a routed session goal does).
     let goal = matches!(source, GeneralSource::Goal { .. });
     // The human's own original keeps the general's host access; a Tribu
     // original does not.
     // A topic alert keeps it too: the daimon repairs its own console.
+    // A session's returned result continues the general's own work.
     let host_access = selected.is_some()
         || goal
         || matches!(
             source,
-            GeneralSource::Quota { .. } | GeneralSource::Alert { .. }
+            GeneralSource::Quota { .. }
+                | GeneralSource::Alert { .. }
+                | GeneralSource::SessionReturn { .. }
         );
     let record = store
         .general_delivery(&id)?
@@ -289,6 +298,9 @@ pub(in crate::app) async fn run_general_delivery(
     }
     log_topic_continuation_failure(local, ForegroundEngine::Claude, &outcome);
     let phase = store.general_delivery_finish(&id, local, &outcome)?;
+    if session_return {
+        settle_session_return(store, &record, local, &physical, &phase);
+    }
     let (receipt, native) = match phase.as_str() {
         "delivered" => (
             "accepted",
@@ -317,6 +329,33 @@ pub(in crate::app) async fn run_general_delivery(
     }
     super::super::topic_publications::wake(app.shared.clone(), request.session_key);
     Ok(())
+}
+
+/// The carrier instruction of a session_request result follows its delivery:
+/// accepted with the general's turn once delivered, uncertain when it may have
+/// reached the native session, known unsent otherwise (the owner's retry
+/// requeues the same delivery; nothing uncertain is resent).
+fn settle_session_return(
+    store: &crate::store::Store,
+    record: &crate::store::GeneralDeliveryRecord,
+    local: i64,
+    physical: &str,
+    phase: &str,
+) {
+    use crate::interaction::TransportPhase as P;
+    let steps: &[(P, Option<&str>)] = match phase {
+        "delivered" => &[(P::Submitting, None), (P::Accepted, Some(physical))],
+        "uncertain" => &[(P::Submitting, None), (P::Uncertain, None)],
+        _ => &[(P::RetainedUnsent, None)],
+    };
+    for (step, native_turn) in steps {
+        if let Err(error) =
+            store.interaction_transport(&record.source, record.human, local, *step, *native_turn)
+        {
+            tracing::warn!(instruction = %record.source, %error, "Session return receipt not settled");
+            return;
+        }
+    }
 }
 
 /// The topic coordinate a Claude-served general names, so a console keeps one

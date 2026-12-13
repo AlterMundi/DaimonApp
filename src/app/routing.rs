@@ -2229,7 +2229,12 @@ pub(super) fn dispatch_admission_allowed(
         .target_execution
         .as_ref()
         .and_then(|binding| binding.body.as_ref().map(|body| (binding.harness, body)));
-    if route != selected
+    // A session's result returned to a Claude-served general is bound to the
+    // general's retained anchor, not to its Claude route: the general delivery
+    // journal carries it (`general::deliver_session_return`).
+    let general_return = super::general::claude(shared, i.target).is_some()
+        && shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result";
+    if (route != selected && !general_return)
         || (!local_started && !shared.store.interaction_target_execution_allowed(i)?)
         || !shared
             .store
@@ -2420,6 +2425,15 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         tracing::info!(instruction = %i.id, "Automatic round withheld by the topic circuit");
         return Ok(());
     }
+    let channel = app.shared.store.interaction_source(&i.id, human)?.channel;
+    // A session's result returned to a Claude-served general is one attributed
+    // delivery of the general's native session (as routed and workflow returns
+    // are), never a turn of its retained Codex binding.
+    if channel == "local-session-result" && super::general::claude(&app.shared, i.target).is_some()
+    {
+        // Boxed: dispatch's own future stays small for its many callers.
+        return Box::pin(super::general::deliver_session_return(app, &i)).await;
+    }
     // The silence supervisor owns the waiting status when it is enabled.
     let supervised = app
         .shared
@@ -2429,14 +2443,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         .is_some_and(|cfg| cfg.supervision.enabled);
     let report_wait = !supervised
         && !direct_portable_topic(&i)
-        && !matches!(
-            app.shared
-                .store
-                .interaction_source(&i.id, human)?
-                .channel
-                .as_str(),
-            "local-session" | "local-session-result"
-        );
+        && !matches!(channel.as_str(), "local-session" | "local-session-result");
     let action = reserve_run(&app.shared, &i);
     if report_wait && !action.as_ref().is_some_and(|active| active.is_some()) {
         let shared = app.shared.clone();
