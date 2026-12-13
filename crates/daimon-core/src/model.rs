@@ -130,6 +130,63 @@ pub struct Attachment {
     pub digest: String,
 }
 
+/// What a surface gave with an original beyond its text and files (review
+/// crosscheck 7f), kept from ingress as received: the original can then be
+/// handed back to another engine whole, and a move that cannot do so says
+/// what it would lose. The core never reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SurfaceEnvelope {
+    /// The surface's kind of conversation (Telegram: `private`, `group`,
+    /// `supergroup`, `channel`).
+    pub chat_type: Option<String>,
+    /// A forum topic of a group.
+    #[serde(default)]
+    pub forum_topic: bool,
+    /// The surface's references to the original's files (Telegram:
+    /// `file_id`, `file_unique_id`, kind, name, media type, size).
+    #[serde(default)]
+    pub files: Vec<serde_json::Value>,
+    /// The surface's own payload, as received (Telegram: the update).
+    pub raw: serde_json::Value,
+}
+
+impl SurfaceEnvelope {
+    /// A Telegram update's envelope: its chat type, whether it is a forum
+    /// topic's message, and every file it refers to.
+    #[must_use]
+    pub fn telegram(update: &serde_json::Value) -> Self {
+        let m = &update["message"];
+        let mut files = Vec::new();
+        for kind in [
+            "photo",
+            "document",
+            "voice",
+            "audio",
+            "video",
+            "video_note",
+            "animation",
+            "sticker",
+        ] {
+            let found = match &m[kind] {
+                serde_json::Value::Array(sizes) => sizes.clone(),
+                f if f.is_object() => vec![f.clone()],
+                _ => Vec::new(),
+            };
+            for f in found.into_iter().filter(|f| f["file_id"].is_string()) {
+                files.push(serde_json::json!({"kind": kind, "file_id": f["file_id"],
+                    "file_unique_id": f["file_unique_id"], "file_name": f["file_name"],
+                    "mime_type": f["mime_type"], "file_size": f["file_size"]}));
+            }
+        }
+        Self {
+            chat_type: m["chat"]["type"].as_str().map(str::to_owned),
+            forum_topic: m["is_topic_message"] == true || m["chat"]["is_forum"] == true,
+            files,
+            raw: update.clone(),
+        }
+    }
+}
+
 /// The three receipts of an original.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Receipts {
@@ -297,6 +354,9 @@ pub struct Original {
     pub declined_by: Vec<TurnId>,
     /// Surface-side deduplication key.
     pub dedup: Option<String>,
+    /// The surface's envelope, from ingress (crosscheck 7f).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SurfaceEnvelope>,
 }
 
 /// How an attempt reached the harness.

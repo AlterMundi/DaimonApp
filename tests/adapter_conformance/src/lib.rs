@@ -313,6 +313,7 @@ impl Ctx {
                     },
                     audience,
                     dedup: Some(format!("u{seq}")),
+                    envelope: None,
                 },
             )
             .map_err(|e| e.to_string())?;

@@ -27,20 +27,33 @@ pub struct StopOperation {
     pub human: i64,
     pub phase: String,
     pub targets: Vec<StopTarget>,
+    /// `topic`: it holds its targets alone (crosscheck 7a); otherwise every
+    /// topic of its human.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 pub(super) fn admission_epoch_on(conn: &Connection, key: SessionKey) -> Result<String> {
     Ok(conn.query_row("SELECT COALESCE(b.value,'initial') FROM sessions s LEFT JOIN bot_state b ON b.key='stop_admission_epoch:'||s.creator_user_id WHERE s.chat_id=? AND s.thread_id=?",params![key.chat_id,key.thread_id],|r|r.get(0))?)
 }
 
+/// A Stop that holds the session `s`: one of its human's every topic, or
+/// one of this topic alone (`scope: topic`, written when a stopped
+/// conversation comes back from the new core, crosscheck 7a).
+pub(super) const FENCED: &str = "EXISTS(SELECT 1 FROM stop_operations o WHERE o.human=s.creator_user_id
+    AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded')
+    AND (json_extract(o.document,'$.scope') IS NOT 'topic' OR EXISTS(SELECT 1 FROM json_each(o.document,'$.targets') x
+      WHERE json_extract(x.value,'$.key.chat_id')=s.chat_id AND json_extract(x.value,'$.key.thread_id')=s.thread_id)))";
+
 pub(super) fn fenced_on(conn: &Connection, key: SessionKey) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded'))",params![key.chat_id,key.thread_id],|r|r.get(0))?)
+    Ok(conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=? AND s.thread_id=? AND {FENCED})"),params![key.chat_id,key.thread_id],|r|r.get(0))?)
 }
 impl Store {
     /// The newest Stop that still fences this conversation, if any.
     pub fn stop_holding(&self, key: SessionKey) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT o.id FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded') ORDER BY o.rowid DESC LIMIT 1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
+        Ok(conn.query_row("SELECT o.id FROM sessions s JOIN stop_operations o ON o.human=s.creator_user_id WHERE s.chat_id=? AND s.thread_id=? AND o.phase NOT IN ('resumed','resumed_with_failures','released','superseded')
+            AND (json_extract(o.document,'$.scope') IS NOT 'topic' OR EXISTS(SELECT 1 FROM json_each(o.document,'$.targets') x WHERE json_extract(x.value,'$.key.chat_id')=s.chat_id AND json_extract(x.value,'$.key.thread_id')=s.thread_id)) ORDER BY o.rowid DESC LIMIT 1",params![key.chat_id,key.thread_id],|r|r.get(0)).optional()?)
     }
     pub(super) fn init_stopping(&self) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS stop_operations(id TEXT PRIMARY KEY,human INTEGER NOT NULL,nonce TEXT NOT NULL,phase TEXT NOT NULL,document TEXT NOT NULL,UNIQUE(human,nonce));")?;
@@ -62,7 +75,7 @@ impl Store {
         if !allowed {
             anyhow::bail!("Stop owner is not allowed");
         }
-        let existing:Option<(String,String,String)>=tx.query_row("SELECT document,phase,nonce FROM stop_operations WHERE human=? AND (nonce=? OR phase NOT IN ('resumed','resumed_with_failures','released','superseded')) ORDER BY CASE WHEN nonce=? THEN 0 ELSE 1 END,rowid DESC LIMIT 1",params![human,nonce,nonce],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let existing:Option<(String,String,String)>=tx.query_row("SELECT document,phase,nonce FROM stop_operations WHERE human=? AND (nonce=? OR (phase NOT IN ('resumed','resumed_with_failures','released','superseded') AND json_extract(document,'$.scope') IS NOT 'topic')) ORDER BY CASE WHEN nonce=? THEN 0 ELSE 1 END,rowid DESC LIMIT 1",params![human,nonce,nonce],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         if let Some((doc, phase, prior_nonce)) = existing {
             let mut old: StopOperation = serde_json::from_str(&doc)?;
             old.phase = phase;
@@ -102,6 +115,7 @@ impl Store {
             human,
             phase: "stopping".into(),
             targets,
+            scope: None,
         };
         tx.execute(
             "INSERT INTO stop_operations VALUES(?,?,?,?,?)",
@@ -353,6 +367,39 @@ impl Store {
             },
         )
     }
+    /// Crosscheck 7d: an instruction R3 carried back while its topic's Stop
+    /// holds it waits here, unsent (`retained_unsent`), until the human lifts
+    /// that stop; it then runs once (`stop_held_carries`).
+    pub fn stop_hold_carry(&self, instruction: &str, key: SessionKey) -> Result<()> {
+        self.save_bot_state(
+            &format!("stop_held_carry:{instruction}"),
+            &format!("{}:{}", key.chat_id, key.thread_id),
+        )
+    }
+    pub fn stop_held_carries(&self) -> Result<Vec<(String, SessionKey)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut q = conn.prepare(
+            "SELECT substr(key,17),value FROM bot_state WHERE key LIKE 'stop_held_carry:%' ORDER BY rowid",
+        )?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, k)| {
+                let (c, t) = k.split_once(':')?;
+                Some((i, SessionKey::new(c.parse().ok()?, Some(t.parse().ok()?))))
+            })
+            .collect())
+    }
+    pub fn stop_carry_released(&self, instruction: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute(
+            "DELETE FROM bot_state WHERE key=?",
+            [format!("stop_held_carry:{instruction}")],
+        )?;
+        Ok(())
+    }
     pub fn stop_metadata(&self, human: i64) -> Result<Value> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut q=conn.prepare("SELECT id,phase FROM stop_operations WHERE human=? AND phase NOT IN ('resumed','resumed_with_failures','released','superseded') ORDER BY rowid DESC")?;
@@ -483,5 +530,70 @@ mod tests {
             "resumed_with_failures"
         );
         assert!(!store.stop_fenced(key).unwrap()); // An accepted failed turn is never replayed.
+    }
+    /// Crosscheck 7a and 7c: a stop R3 writes for one topic (a stop of the
+    /// new engine) holds that topic alone, survives a restart, never stands in
+    /// for a new stop of every topic, keeps its scope through the
+    /// coordinator's own writes, and holds the topic's retained returns
+    /// until it is lifted; then each is selected and handed once.
+    #[test]
+    fn a_stop_of_one_topic_holds_that_topic_alone_and_its_retained_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("stop.sqlite");
+        let store = Store::open(&db, &[100], &defaults()).unwrap();
+        let (stopped, other) = (SessionKey::new(100, Some(7)), SessionKey::new(100, Some(8)));
+        store.ensure_session(stopped, 100, &defaults()).unwrap();
+        store.ensure_session(other, 100, &defaults()).unwrap();
+        let id = "core-stop-100-7-5";
+        let doc = json!({"id": id, "human": 100, "phase": "stopped", "scope": "topic", "targets": [{
+            "key": {"chat_id": 100, "thread_id": 7}, "native": null, "was_busy": false, "before": null,
+            "paused": null, "phase": "native_stopped", "reason": "stopped on the new engine",
+            "resume_turn": null, "physical": null}]});
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES(?1,100,?1,'stopped',?2)",
+            params![id, doc.to_string()],
+        ).unwrap();
+        store
+            .engine_flag_return_retain(stopped, 100, "ret:a", "for the stopped topic")
+            .unwrap();
+        store
+            .engine_flag_return_retain(other, 100, "ret:b", "for the other topic")
+            .unwrap();
+        let due = |s: &Store| -> Vec<String> {
+            s.engine_flag_returns_due()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.0)
+                .collect()
+        };
+        assert!(store.stop_fenced(stopped).unwrap());
+        assert!(!store.stop_fenced(other).unwrap());
+        assert_eq!(store.stop_holding(stopped).unwrap().as_deref(), Some(id));
+        assert_eq!(due(&store), vec!["ret:b".to_string()]);
+        drop(store);
+        let store = Store::open(&db, &[100], &defaults()).unwrap();
+        assert!(store.stop_fenced(stopped).unwrap() && !store.stop_fenced(other).unwrap());
+        assert_eq!(due(&store), vec!["ret:b".to_string()]);
+        // A stop of every topic is a new operation, not this one.
+        let (mut all, fresh) = store.stop_begin(100, "every-topic").unwrap();
+        assert!(fresh && all.id != id && store.stop_fenced(other).unwrap());
+        all.phase = "released".into();
+        store.stop_save(&all, "stopping").unwrap();
+        // Lifted by the human: its scope kept through the coordinator's write.
+        let mut op = store.stop_read(100, id).unwrap();
+        assert_eq!(op.scope.as_deref(), Some("topic"));
+        op.phase = "resuming".into();
+        store.stop_save(&op, "stopped").unwrap();
+        assert!(
+            !store.stop_fenced(other).unwrap(),
+            "a resuming topic stop holds its topic alone"
+        );
+        op.phase = "released".into();
+        store.stop_save(&op, "resuming").unwrap();
+        assert!(!store.stop_fenced(stopped).unwrap());
+        assert_eq!(due(&store), vec!["ret:a".to_string(), "ret:b".to_string()]);
+        assert!(store.engine_flag_return_submitted("ret:a").unwrap());
+        assert!(!store.engine_flag_return_submitted("ret:a").unwrap());
+        assert_eq!(due(&store), vec!["ret:b".to_string()]);
     }
 }

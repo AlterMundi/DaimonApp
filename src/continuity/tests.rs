@@ -1241,3 +1241,177 @@ fn a_live_import_never_touches_another_conversation_and_is_idempotent() {
         "the import reverted the person's shared row"
     );
 }
+
+/// Crosscheck 7b: the arbiter writes a consultation's `requested_at` as
+/// integer Unix seconds, and the export carries it as stored; the bridge's
+/// one time conversion reads exactly this shape
+/// (`an_exported_consultation_opens_and_expires_at_its_real_times`).
+#[test]
+fn the_exported_consultation_time_is_integer_seconds() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("origin.sqlite");
+    let before = chrono::Utc::now().timestamp();
+    let a = originals(root.path(), &db, 7);
+    let bundle = export_one(&db, a.topic);
+    let t = &bundle["tables"]["arbiter_consultations"];
+    let cols: Vec<String> = serde_json::from_value(t["columns"].clone()).unwrap();
+    let at = cols.iter().position(|c| c == "requested_at").unwrap();
+    let requested = t["rows"][0][at].as_i64().expect("an integer");
+    assert!((before..=before + 60).contains(&requested), "{requested}");
+}
+
+/// A request of Alpha (topic 7) to Beta, of an earlier admission epoch: no
+/// longer current here, open in the ledger, with Beta's result emitted.
+fn stale_request(db: &Path, ledger: &mut daimon_engine_flag::FlagStore) -> SessionKey {
+    let alpha = SessionKey::new(HUMAN, Some(7));
+    let doc = json!({"id": "req-1", "human": HUMAN, "caller": alpha, "caller_native": NATIVE,
+        "caller_turn": "t1", "parent_instruction": "p1", "target_instruction": "beta-1",
+        "epoch": "an-earlier-epoch", "return_instruction": null, "phase": "requested"});
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO interaction_session_requests(id,human_id,caller_chat,caller_topic,parent_instruction,target_instruction,phase,doc)
+             VALUES('req-1',?1,?2,?3,'p1','beta-1','requested',?4)",
+            rusqlite::params![HUMAN, alpha.chat_id, alpha.thread_id, doc.to_string()],
+        )
+        .unwrap();
+    let requester = daimon_engine_flag::ConversationKey::topic(alpha.chat_id, alpha.thread_id);
+    let o = daimon_engine_flag::Obligation {
+        id: "req-1".into(),
+        requester: requester.clone(),
+        executor: daimon_engine_flag::ConversationKey::topic(alpha.chat_id, 8),
+        instruction: "beta-1".into(),
+        author: json!({"kind": "session_request"}),
+        state: "open".into(),
+        epoch: "an-earlier-epoch".into(),
+    };
+    ledger.register_obligation(&o, 1).unwrap();
+    ledger
+        .emit(
+            "req-1",
+            "req-1:completed:x",
+            daimon_engine_flag::EventKind::Completed,
+            &json!({"text": "done"}),
+            daimon_engine_flag::Engine::New,
+            2,
+        )
+        .unwrap();
+    alpha
+}
+
+/// Crosscheck 6, R3: the import withdraws a request this store no longer
+/// holds current. Its intent is written to the ledger first; whichever
+/// write fails after it (the store's transaction, the ledger's withdrawal),
+/// no result of it is admitted while the intent is open, a retried import
+/// or the old engine's own reconciliation completes it, the ledger and this
+/// store agree and the request is withdrawn exactly once. A failed intent
+/// write changes nothing.
+#[test]
+fn an_r3_withdrawal_converges_whichever_write_fails() {
+    for fault in ["r3-intent", "r3-commit", "r3-withdraw"] {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("origin.sqlite");
+        let flag = root.path().join("flag.sqlite");
+        let a = originals(root.path(), &db, 7);
+        let mut ledger = daimon_engine_flag::FlagStore::open(&flag).unwrap();
+        stale_request(&db, &mut ledger);
+        let base = export_one(&db, a.topic);
+        let phase = || -> String {
+            Connection::open(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT phase FROM interaction_session_requests WHERE id='req-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let state =
+            |l: &daimon_engine_flag::FlagStore| l.obligation("req-1").unwrap().unwrap().state;
+        let admitted = |l: &daimon_engine_flag::FlagStore| {
+            !l.pending_events(daimon_engine_flag::Engine::Old)
+                .unwrap()
+                .is_empty()
+        };
+        R3_FAULT.with(|f| f.set(fault));
+        let mut conn = Connection::open(&db).unwrap();
+        let first = merge(&mut conn, &base, true, None, Some(&mut ledger), None);
+        R3_FAULT.with(|f| f.set(""));
+        match fault {
+            "r3-intent" => {
+                assert!(first.is_err());
+                assert!(ledger.open_withdrawals(None).unwrap().is_empty());
+                assert_eq!(
+                    (state(&ledger).as_str(), phase().as_str()),
+                    ("open", "requested")
+                );
+                assert!(admitted(&ledger), "nothing was decided: its event goes on");
+            }
+            "r3-commit" => {
+                assert!(first.is_err());
+                assert_eq!(
+                    ledger.open_withdrawals(None).unwrap().len(),
+                    1,
+                    "the intent is durable"
+                );
+                assert_eq!(
+                    (state(&ledger).as_str(), phase().as_str()),
+                    ("open", "requested")
+                );
+                assert!(
+                    !admitted(&ledger),
+                    "admission closed while the intent is open"
+                );
+            }
+            _ => {
+                first.unwrap();
+                assert_eq!(
+                    (state(&ledger).as_str(), phase().as_str()),
+                    ("open", "withdrawn")
+                );
+                assert!(
+                    !admitted(&ledger),
+                    "admission closed while the intent is open"
+                );
+            }
+        }
+        // A restart of either side: the ledger is read again from its file.
+        drop(ledger);
+        let mut ledger = daimon_engine_flag::FlagStore::open(&flag).unwrap();
+        if fault == "r3-withdraw" {
+            // The old engine's reconciliation (`reconcile_withdrawals`) finds
+            // this store's withdrawn row open in the ledger and withdraws it.
+            let requester = daimon_engine_flag::ConversationKey::topic(HUMAN, 7);
+            assert_eq!(
+                ledger.withdraw(&requester, Some("req-1"), 5).unwrap(),
+                vec!["req-1".to_string()]
+            );
+        }
+        // The retried import completes whatever is left, once.
+        let mut conn = Connection::open(&db).unwrap();
+        merge(&mut conn, &base, true, None, Some(&mut ledger), None).unwrap();
+        assert_eq!(
+            (state(&ledger).as_str(), phase().as_str()),
+            ("withdrawn", "withdrawn"),
+            "{fault}"
+        );
+        assert!(ledger.open_withdrawals(None).unwrap().is_empty(), "{fault}");
+        let events = ledger
+            .pending_events(daimon_engine_flag::Engine::Old)
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "{fault}: its event is delivered, suppressed"
+        );
+        let withdrawn: i64 = Connection::open(&flag)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM obligations WHERE id='req-1' AND withdrawn_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(withdrawn, 1, "{fault}");
+    }
+}

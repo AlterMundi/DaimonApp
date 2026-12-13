@@ -34,7 +34,7 @@ use daimon_core::model::{
     Attachment, Audience, Author, ConsultScope, Consultation, ConsultationState, Conversation,
     Delivery, DeliveryKind, DeliveryState, Embodiment, Goal, GoalStatus, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, RefusalReason, ReturnAddress, Session,
-    SessionState, Spend, StopRecord, Surface, Visibility,
+    SessionState, Spend, StopRecord, Surface, SurfaceEnvelope, Visibility,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -58,6 +58,11 @@ pub enum BridgeError {
     /// The bundle lacks something the translation needs.
     #[error("bundle lacks {0}")]
     Missing(String),
+    /// Originals the other engine could not get back whole (crosscheck 7f):
+    /// each with the fields that would be lost or differ. Reported before
+    /// anything is imported, so before the owner changes.
+    #[error("the move would lose {0:?}")]
+    Lost(Vec<(String, Vec<&'static str>)>),
 }
 
 /// Where the conversation goes in the new core: decided by the driver, never
@@ -135,40 +140,41 @@ fn outcome(state: &str) -> &'static str {
     }
 }
 
-/// Milliseconds of an RFC 3339 UTC time the old engine writes
-/// (`2026-12-11T12:02:53.311463824+00:00` or `...Z`); 0 when absent.
+/// The one conversion of every time the old engine writes (crosscheck 7b),
+/// as milliseconds: an integer is Unix seconds (`requested_at`,
+/// `answered_at`), a text RFC 3339 (`updated_at`, `completed_at`); 0 when
+/// absent or unreadable.
 fn millis(v: Option<&Value>) -> u64 {
-    let Some(s) = v.and_then(Value::as_str) else {
-        return 0;
-    };
-    let num = |a: usize, b: usize| s.get(a..b).and_then(|x| x.parse::<i64>().ok());
-    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(se)) = (
-        num(0, 4),
-        num(5, 7),
-        num(8, 10),
-        num(11, 13),
-        num(14, 16),
-        num(17, 19),
-    ) else {
-        return 0;
-    };
-    let frac: String = s
-        .get(20..)
-        .unwrap_or_default()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .take(3)
-        .collect();
-    let ms = format!("{frac:0<3}").parse::<i64>().unwrap_or(0);
-    // Days from the civil date (H. Hinnant's algorithm).
-    let y = if mo <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (mo + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(((days * 24 + h) * 60 + mi) * 60_000 + se * 1000 + ms).unwrap_or(0)
+    match v {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0).saturating_mul(1000),
+        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Old-engine stop operations that no longer hold their topics.
+const RELEASED: [&str; 4] = ["resumed", "resumed_with_failures", "released", "superseded"];
+
+/// The time a UUID v7 (a stop operation's id) was made, in milliseconds; 0
+/// for any other id.
+fn uuid_millis(id: &str) -> u64 {
+    id.get(..13)
+        .map(|s| s.replace('-', ""))
+        .and_then(|h| u64::from_str_radix(&h, 16).ok())
+        .unwrap_or(0)
+}
+
+/// The human of a row (its id), or the conversation's.
+fn human_author(h: Option<&Value>, human: &str) -> Author {
+    Author::Human {
+        id: HumanId::new(
+            h.and_then(Value::as_i64)
+                .map_or_else(|| human.to_string(), |i| i.to_string()),
+        ),
+    }
 }
 
 fn put<T: serde::Serialize>(
@@ -443,26 +449,40 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
                 attempts: Vec::new(),
                 declined_by: Vec::new(),
                 dedup: Some(format!("tg:{update}")),
+                envelope: Some(SurfaceEnvelope::telegram(&payload)),
             },
         )?;
     }
     let address = format!("{chat}:{thread}");
     carry_more(m1, &conv, &address, &human, &mut docs)?;
-    // An original held by the human's stop keeps the conversation stopped:
-    // nothing runs until the human resumes it (C8).
-    if held_by_stop {
-        if let Some(c) = docs
-            .get_mut("conversation")
-            .and_then(|m| m.get_mut(&conv.0))
-        {
-            c["stop"] = serde_json::to_value(StopRecord {
+    // The topic's durable stop keeps the conversation stopped, also with
+    // nothing queued (crosscheck 7a), confirmed as the old engine saw it;
+    // so does an original held by a stop. Nothing runs until the human
+    // resumes it (C8).
+    let stop = table_rows(m1, "stop_operations")
+        .into_iter()
+        .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()))
+        .map(|s| {
+            let at = Timestamp(uuid_millis(&text(s.get("id"))));
+            StopRecord {
+                confirmed_at: (text(s.get("phase")) == "stopped").then_some(at),
+                by: human_author(s.get("human"), &human),
+                at,
+            }
+        })
+        .or_else(|| {
+            held_by_stop.then(|| StopRecord {
                 confirmed_at: Some(Timestamp(0)),
-                by: Author::Human {
-                    id: HumanId::new(&human),
-                },
+                by: human_author(None, &human),
                 at: Timestamp(0),
-            })?;
-        }
+            })
+        });
+    if let (Some(stop), Some(c)) = (
+        stop,
+        docs.get_mut("conversation")
+            .and_then(|m| m.get_mut(&conv.0)),
+    ) {
+        c["stop"] = serde_json::to_value(stop)?;
     }
     // The native goal as M1 observed it through the adapter's read, beside
     // the Gateway's own goal row: reconciled, or the translation stops.
@@ -824,6 +844,7 @@ pub fn core_to_old(
         .collect();
     let docs = |kind: &str| core.docs.get(kind).cloned().unwrap_or_default();
     let mut carry = Vec::new();
+    let mut lost = Vec::new();
     // Stopped by the human on the new engine: still-queued originals stay
     // held by that stop in the old engine, never run on arrival (C8).
     let stopped = docs("conversation").values().any(|c| !c["stop"].is_null());
@@ -852,17 +873,34 @@ pub fn core_to_old(
                 )));
             }
         };
-        let message = o["return_address"]["message"]
-            .as_str()
-            .and_then(|m| m.parse::<i64>().ok());
-        let payload = existing.get(&update).map_or_else(
-            || {
-                json!({"update_id": update, "message": {"message_id": message, "message_thread_id": thread,
-                    "from": {"id": o["author"]["id"].as_str().and_then(|h| h.parse::<i64>().ok()).unwrap_or(human), "is_bot": false, "first_name": "Human"},
-                    "chat": {"id": chat, "type": "private"}, "text": o["text"]}, "callback_query": null})
-            },
-            |u| parsed(u.get("payload_json")),
-        );
+        // The update as the surface gave it (crosscheck 7f): the stored row,
+        // else the envelope the new engine kept from ingress; either is
+        // checked against the other, and anything missing or different is
+        // reported before the import.
+        let envelope: Option<SurfaceEnvelope> = serde_json::from_value(o["envelope"].clone())?;
+        let payload = match (existing.get(&update), &envelope) {
+            (Some(u), _) => parsed(u.get("payload_json")),
+            (None, Some(e)) => e.raw.clone(),
+            (None, None) => {
+                lost.push((text(o.get("id")), vec!["envelope", "chat.type", "files"]));
+                continue;
+            }
+        };
+        if let Some(e) = &envelope {
+            let seen = SurfaceEnvelope::telegram(&payload);
+            let differs: Vec<&'static str> = [
+                ("update_id", payload["update_id"] != json!(update)),
+                ("chat.type", seen.chat_type != e.chat_type),
+                ("forum_topic", seen.forum_topic != e.forum_topic),
+                ("files", seen.files != e.files),
+            ]
+            .into_iter()
+            .filter_map(|(f, d)| d.then_some(f))
+            .collect();
+            if !differs.is_empty() {
+                lost.push((text(o.get("id")), differs));
+            }
+        }
         let previous = existing
             .get(&update)
             .and_then(|u| u.get("status"))
@@ -889,8 +927,17 @@ pub fn core_to_old(
             answer_turn(core, &mut bundle, o, &session, human, now);
         }
     }
+    if !lost.is_empty() {
+        return Err(BridgeError::Lost(lost));
+    }
     let mut carries = Carries::default();
     carry_back(core, base, &mut bundle, now, stopped, &mut carries)?;
+    let stop = docs("conversation")
+        .values()
+        .next()
+        .map(|c| c["stop"].clone())
+        .unwrap_or_default();
+    stop_back(&stop, base, &mut bundle, (chat, thread, human));
     if let Some(g) = docs("goal").values().next() {
         let rounds = g["revision"].as_u64().unwrap_or(1).saturating_sub(1);
         // Spend and budget kept (C5).
@@ -924,6 +971,54 @@ pub fn core_to_old(
         carry_web: carries.web,
         carry_instructions: carries.instructions,
     })
+}
+
+/// The topic's durable stop on the way back (crosscheck 7a): a stop of the
+/// new engine is a stop operation of this topic alone, confirmed as the new
+/// engine confirmed it, so the old engine holds the topic (with nothing
+/// queued too) and the human resumes or releases it there. A topic resumed
+/// on the new engine releases a stop of this topic alone; one the human
+/// gave for every topic stays the old engine's to lift.
+fn stop_back(
+    stop: &Value,
+    base: &Value,
+    bundle: &mut Value,
+    (chat, thread, human): (i64, i64, i64),
+) {
+    let held = table_rows(base, "stop_operations")
+        .into_iter()
+        .rfind(|s| !RELEASED.contains(&text(s.get("phase")).as_str()));
+    let phase = if stop["confirmed_at"].is_null() {
+        "unconfirmed"
+    } else {
+        "stopped"
+    };
+    let row = match held {
+        Some(mut s) if parsed(s.get("document"))["scope"] == "topic" => {
+            let phase = if stop.is_null() { "released" } else { phase };
+            let mut doc = parsed(s.get("document"));
+            doc["phase"] = json!(phase);
+            s.insert("phase".into(), json!(phase));
+            s.insert("document".into(), json!(doc.to_string()));
+            s
+        }
+        Some(_) => return,
+        None if stop.is_null() => return,
+        None => {
+            let id = format!("core-stop-{chat}-{thread}-{}", stop["at"]);
+            let native = table_rows(base, "sessions")
+                .first()
+                .and_then(|s| s.get("codex_thread_id").cloned());
+            let target = json!({"key": {"chat_id": chat, "thread_id": thread}, "native": native,
+                "was_busy": false, "before": null, "paused": null, "phase": "native_stopped",
+                "reason": "stopped on the new engine", "resume_turn": null, "physical": null});
+            let doc = json!({"id": id, "human": human, "phase": phase, "targets": [target], "scope": "topic"});
+            obj(
+                &json!({"id": id, "human": human, "nonce": id, "phase": phase, "document": doc.to_string()}),
+            )
+        }
+    };
+    set_row(bundle, "stop_operations", &row, &["id"]);
 }
 
 /// The files an old-engine row refers to, as core attachments (the bytes
@@ -1046,6 +1141,7 @@ fn original(
         attempts: Vec::new(),
         declined_by: Vec::new(),
         dedup: Some(dedup),
+        envelope: None,
     })
 }
 
@@ -1072,12 +1168,7 @@ fn carry_more(
     human: &str,
     docs: &mut BTreeMap<String, BTreeMap<String, Value>>,
 ) -> Result<(), BridgeError> {
-    let human_author = |h: Option<&Value>| Author::Human {
-        id: HumanId::new(
-            h.and_then(Value::as_i64)
-                .map_or_else(|| human.to_string(), |i| i.to_string()),
-        ),
-    };
+    let human_author = |h: Option<&Value>| human_author(h, human);
     for input in table_rows(m1, "conversation_inputs") {
         let id = text(input.get("id"));
         let doc = parsed(input.get("doc"));
@@ -1128,8 +1219,9 @@ fn carry_more(
         let request = table_rows(m1, "interaction_session_requests")
             .into_iter()
             .find(|r| text(r.get("target_instruction")) == id);
+        // One with neither is the human's (crosscheck 7e: never a session's).
         let name = match request {
-            Some(r) => format!(
+            Some(r) => Some(format!(
                 "session_request {} from {}:{}",
                 text(r.get("id")),
                 r.get("caller_chat")
@@ -1138,9 +1230,8 @@ fn carry_more(
                 r.get("caller_topic")
                     .and_then(Value::as_i64)
                     .unwrap_or_default()
-            ),
-            None => instruction_author(m1, &text(i.get("input_id")))
-                .unwrap_or_else(|| "session_request".into()),
+            )),
+            None => instruction_author(m1, &text(i.get("input_id"))),
         };
         // A return of a cross-session event (review r9) keeps the key the
         // live receiver uses, so a retry of the event finds it here.
@@ -1155,7 +1246,10 @@ fn carry_more(
         let o = original(
             conv,
             format!("o-instr-{id}"),
-            Author::Module { name },
+            name.map_or_else(
+                || human_author(i.get("human_id")),
+                |name| Author::Module { name },
+            ),
             Surface::Internal,
             InputKind::Text,
             body,
@@ -1170,19 +1264,32 @@ fn carry_more(
         )?;
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
+    // A module's return keeps its producer, id, phase and receipts as the
+    // new engine had them, while the old engine left the row as R3 wrote it
+    // (crosscheck 7c); otherwise its phase is the old engine's.
+    let meta: BTreeMap<String, Map<String, Value>> = table_rows(m1, "engine_flag_return_meta")
+        .into_iter()
+        .map(|m| (text(m.get("dedup")), m))
+        .collect();
     for r in table_rows(m1, "engine_flag_returns") {
         let dedup = text(r.get("dedup"));
-        let state = if r.get("phase").and_then(Value::as_str) == Some("retained") {
+        let phase = text(r.get("phase"));
+        let state = if phase == "retained" {
             "queued"
         } else {
             "settled"
         };
-        let o = original(
+        let m = meta.get(&dedup);
+        let mut o = original(
             conv,
-            format!("o-ret-{}", dedup.replace(':', "-")),
-            Author::Module {
-                name: "session_request".into(),
-            },
+            m.map_or_else(
+                || format!("o-ret-{}", dedup.replace(':', "-")),
+                |m| text(m.get("id")),
+            ),
+            m.and_then(|m| serde_json::from_value(parsed(m.get("producer"))).ok())
+                .unwrap_or_else(|| Author::Module {
+                    name: "return".into(),
+                }),
             Surface::Internal,
             InputKind::Text,
             text(r.get("text")),
@@ -1195,6 +1302,11 @@ fn carry_more(
             state,
             dedup,
         )?;
+        if let Some(m) = m.filter(|m| text(m.get("written")) == phase) {
+            o.phase = serde_json::from_value(parsed(m.get("phase")))?;
+            o.receipts = serde_json::from_value(parsed(m.get("receipts")))?;
+            o.obligation = serde_json::from_value(parsed(m.get("obligation")))?;
+        }
         put(docs, "original", &o.id.0.clone(), &o)?;
     }
     for g in table_rows(m1, "general_deliveries") {
@@ -1229,9 +1341,10 @@ fn carry_more(
             )
         };
         let answered = c.get("answered_at").is_some_and(|a| !a.is_null());
+        let opened = Timestamp(millis(c.get("requested_at")));
         let consultation = Consultation {
             result: Vec::new(),
-            opened_at: Timestamp(millis(c.get("requested_at"))),
+            opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
             to: ConversationId::new(key("arbiter_chat", "arbiter_topic")),
@@ -1249,12 +1362,7 @@ fn carry_more(
             } else {
                 ConsultationState::Open
             },
-            deadline: Timestamp(
-                u64::try_from(c.get("requested_at").and_then(Value::as_i64).unwrap_or(0))
-                    .unwrap_or(0)
-                    .saturating_mul(1000)
-                    .saturating_add(30 * 60 * 1000),
-            ),
+            deadline: opened.plus(30 * 60 * 1000),
         };
         put(
             docs,
@@ -1426,12 +1534,10 @@ fn back_of_instruction(
             )));
         }
     };
-    // History for every answer there is (C2); the import binds the
-    // instruction to that turn.
-    if matches!(phase, "answered" | "resolved")
-        && back != "cancelled"
-        && !answer_of(core, original).is_empty()
-    {
+    // History for every answer there is (C2), also one that left the
+    // instruction open (crosscheck 7e); the import binds the instruction to
+    // that turn, checking it is the instruction of the same author.
+    if back != "cancelled" && !answer_of(core, original).is_empty() {
         answer_turn(core, bundle, o, session, human, now);
         return Ok((Some(back), json!(format!("core:{original}"))));
     }
@@ -1505,10 +1611,18 @@ fn carry_back(
             // (one created after the R2 export included), in the transaction
             // that writes the history. Still queued or proven unsent: the old
             // store keeps it as it is and retries it (review r7).
+            // Held by the human's stop (crosscheck 7d): on the resume list
+            // too, with the topic's stop (`stop_back`); the old engine keeps
+            // it unsent while that stop holds the topic and runs it once the
+            // human lifts it.
             let (back, turn) = back_of_instruction(core, bundle, o, &session, human, now)?;
             if let Some(back) = back {
-                outcomes.push(json!({"id": id, "phase": back, "turn": turn}));
-            } else if !stopped {
+                let mut outcome = json!({"id": id, "phase": back, "turn": turn});
+                if turn.is_string() {
+                    outcome["author"] = o["author"]["name"].clone();
+                }
+                outcomes.push(outcome);
+            } else {
                 carry_instructions.push(json!(id));
             }
         } else if let Some(event) = dedup.strip_prefix("event:") {
@@ -1546,6 +1660,13 @@ fn carry_back(
                 });
             }
             set_row(bundle, "engine_flag_returns", &row, &["dedup"]);
+            // Its producer, id, exact phase, obligation and receipts (7c).
+            let meta = obj(
+                &json!({"dedup": dedup, "chat_id": chat, "thread_id": thread,
+                "id": o["id"], "producer": o["author"].to_string(), "phase": o["phase"].to_string(),
+                "obligation": o["obligation"].to_string(), "receipts": o["receipts"].to_string(), "written": state}),
+            );
+            set_row(bundle, "engine_flag_return_meta", &meta, &["dedup"]);
         }
     }
     for d in docs("delivery").values() {

@@ -427,6 +427,7 @@ fn receive(s: &mut Sim, text: &str, surface: Surface, audience: Audience) -> Ori
                 },
                 audience,
                 dedup: Some(format!("after-the-move-{text}")),
+                envelope: None,
             },
         )
         .unwrap();

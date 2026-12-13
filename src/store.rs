@@ -1117,9 +1117,14 @@ impl Store {
     pub fn engine_flag_returns_due(&self) -> Result<Vec<(String, SessionKey, i64, String)>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
-        let mut q = conn.prepare(
-            "SELECT dedup,chat_id,thread_id,human_id,text FROM engine_flag_returns WHERE phase='retained' ORDER BY rowid LIMIT 16",
-        )?;
+        // A topic's durable Stop holds its retained returns (crosscheck 7c):
+        // none is selected until the human resumes or releases it.
+        let mut q = conn.prepare(&format!(
+            "SELECT r.dedup,r.chat_id,r.thread_id,r.human_id,r.text FROM engine_flag_returns r WHERE r.phase='retained'
+             AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=r.chat_id AND s.thread_id=r.thread_id AND {})
+             ORDER BY r.rowid LIMIT 16",
+            stopping::FENCED
+        ))?;
         let rows = q
             .query_map([], |r| {
                 Ok((
@@ -2678,6 +2683,7 @@ impl Store {
         )?;
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         conn.execute_batch(ENGINE_FLAG_HISTORY)?;
+        conn.execute_batch(crate::continuity::RETURN_META)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,
