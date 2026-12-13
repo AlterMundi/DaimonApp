@@ -96,6 +96,9 @@ pub struct Cursor {
     offset: u64,
     lines: u64,
     tail: Vec<u8>,
+    /// The uuid of the last complete entry counted that has one: what an
+    /// anchor taken now stands after (see [`position_after`]).
+    pub last_uuid: Option<String>,
     /// Bytes read so far (for the latency benchmark).
     pub bytes_read: u64,
 }
@@ -139,6 +142,7 @@ impl Cursor {
         self.path = path.to_string();
         (self.dev, self.ino, self.offset, self.lines) = (dev, ino, 0, 0);
         self.tail.clear();
+        self.last_uuid = None;
     }
 
     /// The bytes before the offset are still the ones counted.
@@ -161,6 +165,13 @@ impl Cursor {
         self.lines += new[..complete]
             .iter()
             .fold(0, |n, b| n + u64::from(*b == b'\n'));
+        if let Some(id) = new[..complete]
+            .split(|b| *b == b'\n')
+            .rev()
+            .find_map(entry_uuid)
+        {
+            self.last_uuid = Some(id);
+        }
         self.offset += complete as u64;
         let mut tail = std::mem::take(&mut self.tail);
         tail.extend_from_slice(&new[..complete]);
@@ -169,6 +180,28 @@ impl Cursor {
         self.tail = tail;
         Ok(self.lines + u64::from(complete < new.len()))
     }
+}
+
+/// The uuid of one transcript line, if it is an entry that has one.
+fn entry_uuid(line: &[u8]) -> Option<String> {
+    if line.is_empty() {
+        return None;
+    }
+    let e: Value = serde_json::from_slice(line).ok()?;
+    e["uuid"].as_str().map(str::to_string)
+}
+
+/// The position just after the entry with this uuid in the transcript now
+/// (line numbers as [`history`] gives them; the last such entry if it
+/// appears more than once). None when the transcript cannot be read or no
+/// entry has it: whatever was anchored on it stays unconfirmed.
+pub fn position_after(journal: &Journal, uuid: &str) -> Option<u64> {
+    let body = std::fs::read(journal.transcript.as_ref()?).ok()?;
+    body.split(|b| *b == b'\n')
+        .enumerate()
+        .filter(|(_, l)| entry_uuid(l).as_deref() == Some(uuid))
+        .map(|(i, _)| i as u64 + 1)
+        .last()
 }
 
 /// Moves a transcript into the project directory of another workspace
@@ -246,6 +279,82 @@ mod tests {
         assert_eq!(c.lines(p), None);
         assert!(std::fs::remove_dir(&path).is_ok());
         assert_eq!(c.lines(p), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(kind: &str, uuid: &str, text: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": kind, "uuid": uuid, "message": { "role": kind, "content": text } })
+        )
+    }
+
+    /// Review of #1579, P1: a steer is never credited from an entry that
+    /// was in the transcript before it was sent, even after a rewrite that
+    /// moves that entry past the recorded line number. The anchor is the
+    /// last entry's uuid; if that entry is gone, the attempt stays
+    /// unconfirmed. A genuine later entry is still credited.
+    #[test]
+    fn a_rewritten_transcript_never_credits_an_earlier_identical_entry() {
+        use daimon_adapter_kit::Journal;
+        use daimon_adapter_kit::driver::credit;
+        use daimon_adapter_kit::journal::JAttempt;
+        use daimon_core::contract::SteerAck;
+        use daimon_core::ids::AttemptId;
+        let dir = std::env::temp_dir().join(format!("transcript-anchor-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join("t.jsonl");
+        // Before the steer: an earlier identical prompt, then the last entry.
+        assert!(
+            std::fs::write(
+                &path,
+                entry("user", "a", "fix it") + &entry("assistant", "c", "done")
+            )
+            .is_ok()
+        );
+        let mut cursor = Cursor::default();
+        let anchor = cursor.lines(path.to_str());
+        assert_eq!((anchor, cursor.last_uuid.as_deref()), (Some(2), Some("c")));
+        let journal = Journal {
+            transcript: path.to_str().map(str::to_string),
+            ..Journal::default()
+        };
+        let credited = |at: Option<u64>| {
+            let history = super::history(&journal);
+            let mut a = vec![JAttempt {
+                attempt: AttemptId::new("a-1"),
+                text: "fix it".into(),
+                steer: true,
+                ack: None,
+                anchor: at,
+                anchor_id: Some("c".into()),
+            }];
+            let mut used = vec![false; history.len()];
+            let claims = vec![("fix it".to_string(), at, AttemptId::new("a-1"))];
+            credit(&history, &mut used, &claims, &mut a);
+            a[0].ack == Some(SteerAck::Incorporated)
+        };
+        // A rewrite moves the earlier prompt to line 2 (the recorded number)
+        // and the anchor entry after it.
+        let rewritten = entry("assistant", "d", "context")
+            + &entry("assistant", "e", "more")
+            + &entry("user", "a", "fix it")
+            + &entry("assistant", "c", "done");
+        assert!(std::fs::write(&path, &rewritten).is_ok());
+        assert!(
+            credited(anchor),
+            "the recorded number alone would credit it"
+        );
+        let placed = super::position_after(&journal, "c");
+        assert_eq!(placed, Some(4));
+        assert!(!credited(placed), "placed by its entry, nothing after it");
+        // The anchor entry is gone: unknown, unconfirmed.
+        assert!(std::fs::write(&path, entry("user", "a", "fix it")).is_ok());
+        assert_eq!(super::position_after(&journal, "c"), None);
+        assert!(!credited(None));
+        // A genuine entry after the anchor entry is credited.
+        assert!(std::fs::write(&path, rewritten + &entry("user", "f", "fix it")).is_ok());
+        assert!(credited(super::position_after(&journal, "c")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

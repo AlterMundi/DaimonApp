@@ -231,6 +231,17 @@ impl Backend for Claude {
         let path = self.transcript();
         self.1.lines(path.as_deref())
     }
+    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
+        self.1.last_uuid.clone()
+    }
+    fn resolve_anchor(
+        &mut self,
+        _kit: &mut Kit,
+        journal: &daimon_adapter_kit::Journal,
+        id: &str,
+    ) -> Option<u64> {
+        transcript::position_after(journal, id)
+    }
     fn client_gone(&mut self, kit: &mut Kit) -> bool {
         match self.mode(kit) {
             Mode::Sdk(m) => m.client_gone(),

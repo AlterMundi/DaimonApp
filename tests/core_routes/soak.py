@@ -383,6 +383,23 @@ class Soak:
         raise RuntimeError(f'precondition not observed: {what}')
 
     # ---- report -------------------------------------------------------
+    def per_chat_limit(self):
+        """The test surface as referee (review of #1579): replies and drafts
+        written to one chat closer together than the pacing. The old engine
+        writes at most once per pacing interval per chat."""
+        pacing = self.args.pacing_ms or 0
+        bot = getattr(getattr(self, 'entry', None), 'bot', None)
+        if bot is None:
+            return None
+        with bot.lock:
+            writes = [w for w in getattr(bot, 'writes', []) if w['x_method'] in ('sendMessage', 'sendMessageDraft')]
+        by_chat = {}
+        for w in sorted(writes, key=lambda w: w['t']):
+            by_chat.setdefault(w.get('chat_id'), []).append(w['t'])
+        closer = sum(1 for ts in by_chat.values() for a, b in zip(ts, ts[1:]) if (b - a) * 1000 < pacing * 0.95)
+        return {'pacing_ms': pacing, 'burst': getattr(self.args, 'burst', 1), 'writes': len(writes),
+                'closer_than_pacing': closer}
+
     def threshold(self, route, measure='first_text_ms'):
         """The old engine's warm p95 on this route plus the budget: added
         first text, admission (ingress to the harness) or the complete reply
@@ -448,6 +465,7 @@ class Soak:
                 'invariants': {**totals, 'held': all(v == 0 for v in totals.values())},
                 'steady_state_invariants': {**steady, 'held': all(v == 0 for v in steady.values())},
                 'routes': routes, 'faults': self.faults,
+                'per_chat_limit': self.per_chat_limit(),
                 'fault_invariants_held': all(f['contained'] for f in self.faults)
                 and all(any(x['kind'] == f for x in self.faults) for f in self.requested if self.fault_routes.get(f)),
                 'faults_contained': {f['kind']: f['contained'] for f in self.faults},
@@ -467,6 +485,9 @@ def main():
     p.add_argument('--pacing-ms', type=int, default=None,
                    help='Telegram writes per chat at most this often (the old engine: 1000 ms in a private chat)')
     p.add_argument('--min-samples', type=int, default=10)
+    p.add_argument('--burst', type=int, default=1,
+                   help='Telegram writes per chat in one burst: 1 is the old engine\'s limit (the parity '
+                        'soak); 2 lets a reply use a write a draft never takes (a trial of that policy)')
     p.add_argument('--disarm', default='', help='faults whose injection is skipped (negative control)')
     p.add_argument('--negative-control', action='store_true',
                    help='no steady traffic; the requested faults are disarmed; passes only if the evaluator '
@@ -485,6 +506,11 @@ def main():
         # A smoke's four-second interval would only measure the pacing queue.
         args.pacing_ms = 0 if args.smoke else 1000
     s = Soak(args)
+    if args.burst != 1:
+        s.entry.config['telegram_burst'] = args.burst
+        (s.entry.root / 'config.json').write_text(json.dumps(s.entry.config))
+        s.entry.kill(signal.SIGTERM)
+        s.entry.start()
     try:
         s.entry.wait('sessions open', lambda o: all(c['native_session'] for c in o['conversations']), timeout=60)
         s.steady(args.minutes * 60)

@@ -191,7 +191,9 @@ impl Store {
     /// and rebuilds its state by id.
     pub fn outbox_bounds(&self) -> Result<(u64, u64), CoreError> {
         let (first, last): (i64, i64) = self.conn.query_row(
-            "SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM outbox",
+            // Two lookups on the key, not one scan (review of #1579: 13.2 ms
+            // at 100,000 rows together, 0.004 ms apart).
+            "SELECT COALESCE((SELECT MIN(seq) FROM outbox), 0), COALESCE((SELECT MAX(seq) FROM outbox), 0)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -219,7 +221,7 @@ impl Store {
         max_rows: u64,
     ) -> Result<bool, CoreError> {
         let (rows, oldest): (i64, Option<i64>) = self.conn.query_row(
-            "SELECT COALESCE(MAX(seq) - MIN(seq) + 1, 0), (SELECT at FROM outbox ORDER BY seq LIMIT 1) FROM outbox",
+            "SELECT COALESCE((SELECT MAX(seq) FROM outbox) - (SELECT MIN(seq) FROM outbox) + 1, 0), (SELECT at FROM outbox ORDER BY seq LIMIT 1)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;

@@ -140,6 +140,23 @@ def seed(store, n, rng):
     return {'originals': n, 'documents': len(rows), 'cloned_from': len(groups)}
 
 
+def seed_outbox(store, rows):
+    """Fills the outbox to `rows` events (copies of the warm-up ones, dated
+    now), as a store that has served for weeks holds."""
+    db = sqlite3.connect(store)
+    bodies = [b for (b,) in db.execute('SELECT body FROM outbox ORDER BY seq')]
+    have = len(bodies)
+    if not bodies or rows <= have:
+        db.close()
+        return have
+    now = int(time.time() * 1000)
+    with db:
+        db.executemany('INSERT INTO outbox(at, body) VALUES(?, ?)',
+                       ((now, bodies[i % len(bodies)]) for i in range(rows - have)))
+    db.close()
+    return rows
+
+
 def pad_transcript(path, size, rng):
     """Puts size bytes of earlier Claude Code entries before the transcript's
     own (the file keeps its identity: rewritten in place)."""
@@ -209,6 +226,9 @@ def main():
     p.add_argument('--interval', type=float, default=10.0, help='seconds per round (one original per route)')
     p.add_argument('--pacing-ms', type=int, default=1000)
     p.add_argument('--drafts', choices=('on', 'off'), default='on')
+    p.add_argument('--burst', type=int, default=1,
+                   help='Telegram writes per chat in one burst (1: the old engine\'s limit; 2: the reply reserve)')
+    p.add_argument('--outbox-rows', type=int, default=100_000)
     p.add_argument('--warmup', type=int, default=2)
     p.add_argument('--report')
     p.add_argument('--label', default='')
@@ -219,8 +239,9 @@ def main():
     b = Bench(args)
     e = b.entry
     e.config['telegram_drafts'] = args.drafts == 'on'
+    e.config['telegram_burst'] = args.burst
     (e.root / 'config.json').write_text(json.dumps(e.config))
-    rep = {'schema': 'daimon-core.history-bench/v1', 'label': args.label, 'drafts': args.drafts,
+    rep = {'schema': 'daimon-core.history-bench/v1', 'label': args.label, 'drafts': args.drafts, 'burst': args.burst,
            'routes_measured': b.routes, 'pacing_ms': args.pacing_ms, 'interval_s': args.interval,
            'cpus': os.cpu_count()}
     try:
@@ -233,6 +254,7 @@ def main():
         e.kill(signal.SIGTERM)
         t0 = time.monotonic()
         rep['history'] = seed(e.root / 'state' / 'core.sqlite', args.originals, rng)
+        rep['outbox_rows'] = seed_outbox(e.root / 'state' / 'core.sqlite', args.outbox_rows)
         rep['transcripts'] = {str(t.relative_to(e.root)): pad_transcript(t, int(args.transcript_mb * 1e6), rng)
                               for t in sorted(e.root.rglob('projects/*/*.jsonl'))}
         rep['seed_s'] = round(time.monotonic() - t0, 1)

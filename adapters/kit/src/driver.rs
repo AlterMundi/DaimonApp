@@ -214,6 +214,20 @@ pub trait Backend {
     fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
         Some(0)
     }
+    /// An identifiable native entry the last [`Backend::anchor`] stands
+    /// after (Claude Code: the last entry's uuid), where the history has
+    /// one. Recovery then places the anchor by this entry, not by the
+    /// number it recorded, so a history rewritten in between cannot move an
+    /// earlier entry after it.
+    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
+        None
+    }
+    /// The position just after the entry `id` in the native history now
+    /// (same scale as [`Backend::history`]); None when it is not found or
+    /// the history cannot be read: the attempt then stays unconfirmed.
+    fn resolve_anchor(&mut self, _kit: &mut Kit, _journal: &Journal, _id: &str) -> Option<u64> {
+        None
+    }
     /// The prompts the native history shows as received, with their
     /// positions (same scale as [`Backend::anchor`]).
     fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
@@ -1089,6 +1103,17 @@ impl<B: Backend> Driver<B> {
         }
         let journal = self.journal.clone();
         let history = self.b.history(&mut self.kit, &journal);
+        // Anchors with an identifiable entry are placed by that entry in
+        // the history read now (unknown if it is gone); the recorded
+        // numbers are kept as they were.
+        let mut resolved: HashMap<AttemptId, Option<u64>> = HashMap::new();
+        for a in self.journal.turns.iter().flat_map(|t| &t.attempts) {
+            if let Some(id) = &a.anchor_id {
+                let at = self.b.resolve_anchor(&mut self.kit, &journal, id);
+                resolved.insert(a.attempt.clone(), at);
+            }
+        }
+        let anchor_of = |a: &JAttempt| resolved.get(&a.attempt).copied().unwrap_or(a.anchor);
         let mut used = vec![false; history.len()];
         let claims: Vec<(String, Option<u64>, AttemptId)> = self
             .journal
@@ -1096,14 +1121,21 @@ impl<B: Backend> Driver<B> {
             .iter()
             .flat_map(|t| &t.attempts)
             .filter(|a| a.steer && a.ack != Some(SteerAck::Declined))
-            .map(|a| (render::norm(&a.text), a.anchor, a.attempt.clone()))
+            .map(|a| (render::norm(&a.text), anchor_of(a), a.attempt.clone()))
             .collect();
         let mut out = Vec::new();
         for t in &mut self.journal.turns {
             if !(recovering.contains(&t.turn) || t.unreported) {
                 continue;
             }
+            let recorded: Vec<Option<u64>> = t.attempts.iter().map(|a| a.anchor).collect();
+            for a in &mut t.attempts {
+                a.anchor = anchor_of(a);
+            }
             credit(&history, &mut used, &claims, &mut t.attempts);
+            for (a, at) in t.attempts.iter_mut().zip(recorded) {
+                a.anchor = at;
+            }
             t.unreported = false;
             out.push(Journal::evidence(t));
         }
@@ -1158,6 +1190,7 @@ impl<B: Backend> Driver<B> {
                     steer: false,
                     ack: None,
                     anchor: None,
+                    anchor_id: None,
                 })
                 .collect(),
             outcome: None,
@@ -1192,8 +1225,12 @@ impl<B: Backend> Driver<B> {
         }
         self.journal.busy = Some(turn.clone());
         let anchor = self.b.anchor(&mut self.kit);
+        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
-            t.attempts.iter_mut().for_each(|a| a.anchor = anchor);
+            t.attempts.iter_mut().for_each(|a| {
+                a.anchor = anchor;
+                a.anchor_id.clone_from(&anchor_id);
+            });
         }
         if !self.save() {
             // The journal could not record the exposure: the prompt is not sent.
@@ -1227,6 +1264,7 @@ impl<B: Backend> Driver<B> {
         }
         let text = render::input(&input);
         let anchor = self.b.anchor(&mut self.kit);
+        let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
             t.attempts.push(JAttempt {
                 attempt: input.attempt.clone(),
@@ -1234,6 +1272,7 @@ impl<B: Backend> Driver<B> {
                 steer: true,
                 ack: None,
                 anchor,
+                anchor_id,
             });
         }
         if !self.save() {

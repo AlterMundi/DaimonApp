@@ -66,6 +66,10 @@ struct Config {
     /// many milliseconds (0: only the surface budget).
     #[serde(default)]
     telegram_pacing_ms: u64,
+    /// Writes per chat in one burst (1, the old engine's limit, or 2: a
+    /// draft never takes a final reply's write). See `ChatPace`.
+    #[serde(default = "one")]
+    telegram_burst: u32,
     /// Project running turns' drafts to Telegram (on unless false).
     #[serde(default = "default_true")]
     telegram_drafts: bool,
@@ -101,6 +105,10 @@ struct Config {
     /// entry only publishes to it.
     #[serde(default = "default_true")]
     telegram_poll: bool,
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn default_true() -> bool {
@@ -326,10 +334,11 @@ fn run(config: &Config) -> Result<(), String> {
             .collect();
         let pacing = config.telegram_pacing_ms;
         let drafts = config.telegram_drafts;
+        let burst = config.telegram_burst;
         if config.telegram_poll {
             std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
         }
-        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing, drafts));
+        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing, burst, drafts));
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
@@ -1062,13 +1071,18 @@ pub(crate) fn telegram_item_applied(
 }
 
 /// Telegram writes per chat (cross-check a3): replies and drafts in
-/// separate queues under one per-chat allowance. The allowance is a bucket
-/// of two writes refilled at one per `pacing_ms`; a reply needs one write,
-/// a draft needs two (and spends one), so a draft never takes the last write
-/// a final reply could use. A 429 blocks the chat for its `retry_after`.
+/// separate queues under one per-chat allowance, a bucket of `burst`
+/// writes refilled at one per `pacing_ms`. A reply needs one write; a
+/// draft needs a full bucket (and spends one). With `burst` 1 (the
+/// default) that is the old engine's limit, one write per chat per
+/// `pacing_ms`, with replies before drafts in each pass; with 2, a draft
+/// never takes the last write a final reply could use, at the price of a
+/// burst of two writes. A 429 stops every writer of the account (the shared
+/// [`SurfaceBudget`], F15), not one chat.
 struct ChatPace {
     pacing_ms: u64,
-    chats: BTreeMap<String, (f64, std::time::Instant, Option<std::time::Instant>)>,
+    capacity: f64,
+    chats: BTreeMap<String, (f64, std::time::Instant)>,
     /// The soonest a write held back now could be taken.
     soonest: Option<Duration>,
 }
@@ -1081,11 +1095,10 @@ enum Lane {
 }
 
 impl ChatPace {
-    const CAPACITY: f64 = 2.0;
-
-    fn new(pacing_ms: u64) -> Self {
+    fn new(pacing_ms: u64, burst: u32) -> Self {
         Self {
             pacing_ms,
+            capacity: f64::from(burst.clamp(1, 2)),
             chats: BTreeMap::new(),
             soonest: None,
         }
@@ -1098,24 +1111,22 @@ impl ChatPace {
 
     /// Takes a write for `chat` now if its lane may; false leaves it queued.
     fn take(&mut self, chat: &str, lane: Lane) -> bool {
-        let now = std::time::Instant::now();
-        let entry = self
-            .chats
-            .entry(chat.to_string())
-            .or_insert((Self::CAPACITY, now, None));
-        if let Some(until) = entry.2.filter(|until| now < *until) {
-            return self.hold(until - now);
-        }
         if self.pacing_ms == 0 {
             return true;
         }
+        let now = std::time::Instant::now();
+        let capacity = self.capacity;
+        let entry = self
+            .chats
+            .entry(chat.to_string())
+            .or_insert((capacity, now));
         #[allow(clippy::cast_precision_loss)]
         let refill = now.duration_since(entry.1).as_millis() as f64 / self.pacing_ms as f64;
-        entry.0 = (entry.0 + refill).min(Self::CAPACITY);
+        entry.0 = (entry.0 + refill).min(capacity);
         entry.1 = now;
         let need = match lane {
             Lane::Reply => 1.0,
-            Lane::Draft => Self::CAPACITY,
+            Lane::Draft => capacity,
         };
         if entry.0 + 1e-9 < need {
             #[allow(
@@ -1130,15 +1141,11 @@ impl ChatPace {
         true
     }
 
-    /// The surface asked to wait (429 `retry_after`, in seconds).
-    fn block(&mut self, chat: &str, seconds: u64) {
-        let until = std::time::Instant::now() + Duration::from_secs(seconds.max(1));
-        let entry =
-            self.chats
-                .entry(chat.to_string())
-                .or_insert((0.0, std::time::Instant::now(), None));
-        entry.0 = 0.0;
-        entry.2 = Some(until);
+    /// Gives back a write taken for a chat that was not made.
+    fn refund(&mut self, chat: &str) {
+        if let Some(entry) = self.chats.get_mut(chat) {
+            entry.0 = (entry.0 + 1.0).min(self.capacity);
+        }
     }
 
     /// When to try the writes held back in this pass again (and forget it).
@@ -1151,25 +1158,47 @@ impl ChatPace {
 }
 
 /// The `retry_after` of a Bot API 429 answer.
-fn retry_after(status: u16, body: &str) -> Option<u64> {
-    if status != 429 {
+fn retry_after(sent: &Sent) -> Option<u64> {
+    let Sent::Answered { status: 429, body } = sent else {
         return None;
-    }
+    };
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     Some(v["parameters"]["retry_after"].as_u64().unwrap_or(1))
 }
 
+/// The account is rate limited now: hold every writer until it lifts.
+fn limited(budget: &SurfaceBudget, pace: &mut ChatPace) -> bool {
+    let now = Timestamp::now();
+    match budget.blocked(now) {
+        Some(until) => !pace.hold(Duration::from_millis(until.0.saturating_sub(now.0).max(1))),
+        None => false,
+    }
+}
+
+/// A 429 from any writer stops them all (F15).
+fn rate_limited(budget: &mut SurfaceBudget, sent: &Sent) -> bool {
+    match retry_after(sent) {
+        Some(seconds) => {
+            budget.rate_limited(Timestamp::now().plus(seconds.max(1) * 1_000));
+            true
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn telegram_send(
     handle: &HostHandle,
     api: &str,
     homes: &BTreeMap<String, (i64, i64)>,
     pacing_ms: u64,
+    burst: u32,
     with_drafts: bool,
 ) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
-    let mut pace = ChatPace::new(pacing_ms);
+    let mut pace = ChatPace::new(pacing_ms, burst);
     // Woken by every core change (a6); the timeout only retries writes the
-    // per-chat allowance held back.
+    // per-chat allowance or a rate limit held back.
     let Some((wake, mut cursor)) = call(handle, |core, _| {
         (core.wake(), core.store().outbox_bounds().map_or(0, |b| b.1))
     }) else {
@@ -1191,8 +1220,13 @@ fn telegram_send(
         let Some(pending) = pending else {
             return;
         };
-        let mut held = false;
+        // Replies first, so when a rate limit lifts the final reply goes
+        // before any projection.
+        let mut held = limited(&budget, &mut pace);
         for d in pending {
+            if held && budget.blocked(Timestamp::now()).is_some() {
+                break;
+            }
             let chat_of = d
                 .destination
                 .conversation
@@ -1205,6 +1239,7 @@ fn telegram_send(
                 continue;
             }
             if let Permit::NotBefore(_) = budget.request(Timestamp::now(), &WriteKind::Reply) {
+                pace.refund(&chat_of);
                 held = true;
                 break;
             }
@@ -1238,12 +1273,7 @@ fn telegram_send(
                 &body.to_string(),
                 Duration::from_secs(5),
             );
-            if let Sent::Answered { status, body } = &sent
-                && let Some(wait) = retry_after(*status, body)
-            {
-                pace.block(&chat_of, wait);
-                held = true;
-            }
+            held |= rate_limited(&mut budget, &sent);
             let id = d.id.clone();
             let _ = call(handle, move |core, now| match sent {
                 Sent::Answered { status: 200, body } => {
@@ -1256,8 +1286,8 @@ fn telegram_send(
             });
         }
         // Projection: the latest draft of each running turn (stale drafts
-        // are replaced, a finished turn's are dropped), under the budget and
-        // never taking a reply's write.
+        // are replaced, a finished turn's are dropped); a draft not
+        // accepted stays owed while it is the latest.
         let homes = homes.clone();
         let drafts = if with_drafts {
             call(handle, move |core, _| {
@@ -1278,6 +1308,10 @@ fn telegram_send(
             if drafted.get(&turn) == Some(&text) {
                 continue;
             }
+            if limited(&budget, &mut pace) {
+                held = true;
+                break;
+            }
             let chat_of = chat_thread.split(':').next().unwrap_or("0").to_string();
             if !pace.take(&chat_of, Lane::Draft) {
                 held = true;
@@ -1290,6 +1324,7 @@ fn telegram_send(
                 },
             ) != Permit::Now
             {
+                pace.refund(&chat_of);
                 held = true;
                 break;
             }
@@ -1300,12 +1335,12 @@ fn telegram_send(
                          "draft_id": turn, "text": text }).to_string(),
                 Duration::from_secs(2),
             );
-            if let Sent::Answered { status, body } = &sent
-                && let Some(wait) = retry_after(*status, body)
-            {
-                pace.block(&chat_of, wait);
+            held |= rate_limited(&mut budget, &sent);
+            if matches!(sent, Sent::Answered { status: 200, .. }) {
+                drafted.insert(turn, text);
+            } else {
+                held = true;
             }
-            drafted.insert(turn, text);
         }
         // Projection: an acceptance reaction per original, found from the
         // outbox after the cursor and recovered by id (a1); if the outbox
@@ -1342,26 +1377,39 @@ fn telegram_send(
         }
         let mut keys = by_key.into_iter();
         for (key, id) in keys.by_ref() {
-            if budget.request(
-                Timestamp::now(),
-                &WriteKind::Projection { key: id.0.clone() },
-            ) != Permit::Now
+            if limited(&budget, &mut pace)
+                || budget.request(
+                    Timestamp::now(),
+                    &WriteKind::Projection { key: id.0.clone() },
+                ) != Permit::Now
             {
                 owed.push((id, Some(key)));
                 held = true;
                 break;
             }
-            let _ = http::post(
+            let sent = http::post(
                 &format!("{api}/setMessageReaction"),
                 &json!({ "original": id.0 }).to_string(),
                 Duration::from_secs(2),
             );
-            reacted.insert(id.clone());
-            reacted_order.push_back(id);
-            if reacted_order.len() > 4_096
-                && let Some(old) = reacted_order.pop_front()
-            {
-                reacted.remove(&old);
+            held |= rate_limited(&mut budget, &sent);
+            match sent {
+                Sent::Answered { status: 200, .. } => {
+                    reacted.insert(id.clone());
+                    reacted_order.push_back(id);
+                    if reacted_order.len() > 4_096
+                        && let Some(old) = reacted_order.pop_front()
+                    {
+                        reacted.remove(&old);
+                    }
+                }
+                // Not taken now (a rate limit, no answer): still owed.
+                Sent::Answered { status: 429, .. } | Sent::Refused | Sent::Unacknowledged => {
+                    owed.push((id, Some(key)));
+                    held = true;
+                }
+                // Refused for good: obsolete.
+                Sent::Answered { .. } => {}
             }
         }
         owed.extend(keys.map(|(k, id)| (id, Some(k))));

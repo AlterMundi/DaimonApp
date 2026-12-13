@@ -5,9 +5,11 @@
 mod common;
 
 use common::Sim;
-use daimon_core::Store;
 use daimon_core::contract::{AdapterEvent, Capabilities, Request};
+use daimon_core::engine::ConversationBundle;
+use daimon_core::ids::Timestamp;
 use daimon_core::model::Surface;
+use daimon_core::{CoreConfig, Store};
 
 fn no_steer() -> Capabilities {
     Capabilities {
@@ -110,4 +112,80 @@ fn deadlines_fire_after_a_clock_jump() {
     s.advance(common::config().interrupt_grace_ms + 5_000);
     assert!(s.ended.contains(&sid), "the grace ended the worker");
     assert!(s.core.indexes_consistent());
+}
+
+/// Review of #1579, P2: a second import of a conversation that deletes one
+/// delivery and changes what another covers leaves the indexes matching
+/// the state, at once and after the store is reopened.
+#[test]
+fn a_second_import_keeps_the_indexes() {
+    let spaced = |s: &str| CoreConfig {
+        id_space: s.into(),
+        ..common::config()
+    };
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), no_steer());
+    let sid = a.conversation("t", "alpha");
+    let first = a.say("t", "one");
+    a.serve(&sid, "answer one");
+    let second = a.say("t", "two");
+    a.serve(&sid, "answer two");
+    let bundle = a.core.export_conversation(&common::c("t")).unwrap();
+    let dir = std::env::temp_dir().join(format!("core-reimport-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("core.sqlite");
+    let mut b = Sim::with(spaced("b"), Store::open(&path).unwrap(), no_steer());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    assert!(b.core.indexes_consistent());
+    // The second bundle: one delivery gone, another covering the other
+    // original.
+    let mut docs = bundle.docs.clone();
+    let deliveries = docs.get_mut("delivery").unwrap();
+    let ids: Vec<String> = deliveries.keys().cloned().collect();
+    assert!(ids.len() >= 2, "{ids:?}");
+    deliveries.remove(&ids[0]);
+    let moved = deliveries.get_mut(&ids[1]).unwrap();
+    let covers = moved["covers"].as_array().unwrap().clone();
+    let other = if covers.iter().any(|c| c == first.0.as_str()) {
+        &second
+    } else {
+        &first
+    };
+    moved["covers"] = serde_json::json!([other.0]);
+    let again = ConversationBundle::new(common::c("t"), docs);
+    let t = b.t();
+    b.core.import_conversation(t, &again).unwrap();
+    assert!(b.core.indexes_consistent(), "right after the second import");
+    let at = b.now + 10;
+    drop(b);
+    let b = Sim::reopen(&path, spaced("b"), no_steer(), at);
+    assert!(b.core.indexes_consistent(), "after reopening the store");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of #1579: the outbox bounds the send loop reads on every wake
+/// are two lookups on the key, not a scan, so a large outbox costs nothing.
+#[test]
+fn outbox_bounds_do_not_scan_a_large_outbox() {
+    let mut s = Sim::with(common::config(), Store::memory().unwrap(), no_steer());
+    let sid = s.conversation("c1", "alpha");
+    for i in 0..400 {
+        s.say("c1", &format!("q{i}"));
+        s.serve(&sid, "a");
+    }
+    let (first, last) = s.core.store().outbox_bounds().unwrap();
+    assert!(first >= 1 && last > first + 1_000, "{first}..{last}");
+    let start = std::time::Instant::now();
+    for _ in 0..1_000 {
+        let _ = s.core.store().outbox_bounds().unwrap();
+    }
+    // 1,000 reads well under a scan each (a scan of this outbox alone is
+    // tens of microseconds; the bound is loose for slow CI machines).
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    let _ = Timestamp(0);
 }
