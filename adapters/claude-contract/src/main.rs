@@ -232,15 +232,18 @@ impl Backend for Claude {
         self.1.lines(path.as_deref())
     }
     fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
-        self.1.last_uuid.clone()
+        self.1.boundary()
     }
-    fn resolve_anchor(
+    fn anchors_by_reference(&self) -> bool {
+        true
+    }
+    fn history_with_anchors(
         &mut self,
         _kit: &mut Kit,
         journal: &daimon_adapter_kit::Journal,
-        id: &str,
-    ) -> Option<u64> {
-        transcript::position_after(journal, id)
+        refs: &[String],
+    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
+        transcript::history_with_anchors(journal, refs)
     }
     fn client_gone(&mut self, kit: &mut Kit) -> bool {
         match self.mode(kit) {

@@ -120,7 +120,8 @@ started, the turn showed text) never held. Faults are assigned to any
 selected route that can carry them (`acp_reconnect` to an ACP route, the rest
 to any) and the report keeps `fault_routes` and `faults_not_applicable`.
 The test entry writes to each chat under the old engine's limit, one reply
-or draft per pacing interval (`--burst 1`, the default); `--burst 2` (a
+or draft per pacing interval (`telegram_pacing_ms` 1000 unless set; 0, no
+per-chat pacing, only when set explicitly; `--burst 1`, the default); `--burst 2` (a
 draft never takes a final reply's write) is a separate trial of that policy.
 The report's `per_chat_limit` counts writes to one chat closer together than
 the pacing, with the fake Bot API as referee.

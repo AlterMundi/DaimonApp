@@ -47,6 +47,7 @@ class FakeBot:
         self.reactions = []
         self.writes = []          # every write attempt, answered or refused
         self.limit_when = None    # predicate (method, body): answer 429 once
+        self.refuse_when = None   # predicate (method, body) -> status: refuse every time
         self.retry_after = 2
         self.drop_when = None     # predicate: publish, then close without answering
         self.hold_when = None     # predicate: publish, then wait for release before closing
@@ -66,7 +67,11 @@ class FakeBot:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
                             bot.limit_when = None
-                        bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited))
+                        refused = bot.refuse_when(method, body) if bot.refuse_when else None
+                        bot.writes.append(dict(body, x_method=method, t=time.monotonic(), x_limited=limited,
+                                               x_refused=refused))
+                    if refused:
+                        return self.reply({'ok': False, 'error_code': refused, 'description': 'Bad Request'}, refused)
                     if limited:
                         return self.reply({'ok': False, 'error_code': 429, 'description': 'Too Many Requests',
                                            'parameters': {'retry_after': bot.retry_after}}, 429)

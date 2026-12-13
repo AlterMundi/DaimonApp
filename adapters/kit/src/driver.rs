@@ -222,11 +222,25 @@ pub trait Backend {
     fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
         None
     }
-    /// The position just after the entry `id` in the native history now
-    /// (same scale as [`Backend::history`]); None when it is not found or
-    /// the history cannot be read: the attempt then stays unconfirmed.
-    fn resolve_anchor(&mut self, _kit: &mut Kit, _journal: &Journal, _id: &str) -> Option<u64> {
-        None
+    /// True when anchors are placed only by their reference
+    /// ([`Backend::anchor_id`]): an attempt recorded without one (an old
+    /// journal, a boundary that could not be identified) has no known
+    /// position and stays unconfirmed.
+    fn anchors_by_reference(&self) -> bool {
+        false
+    }
+    /// The native history and the position now of each anchor reference
+    /// (same scale; None when it cannot be verified), from one read.
+    fn history_with_anchors(
+        &mut self,
+        kit: &mut Kit,
+        journal: &Journal,
+        refs: &[String],
+    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
+        (
+            self.history(kit, journal),
+            refs.iter().map(|_| None).collect(),
+        )
     }
     /// The prompts the native history shows as received, with their
     /// positions (same scale as [`Backend::anchor`]).
@@ -1102,18 +1116,24 @@ impl<B: Backend> Driver<B> {
             self.b.reset(&mut self.kit);
         }
         let journal = self.journal.clone();
-        let history = self.b.history(&mut self.kit, &journal);
-        // Anchors with an identifiable entry are placed by that entry in
-        // the history read now (unknown if it is gone); the recorded
-        // numbers are kept as they were.
-        let mut resolved: HashMap<AttemptId, Option<u64>> = HashMap::new();
-        for a in self.journal.turns.iter().flat_map(|t| &t.attempts) {
-            if let Some(id) = &a.anchor_id {
-                let at = self.b.resolve_anchor(&mut self.kit, &journal, id);
-                resolved.insert(a.attempt.clone(), at);
-            }
-        }
-        let anchor_of = |a: &JAttempt| resolved.get(&a.attempt).copied().unwrap_or(a.anchor);
+        // The history and every anchor reference from one read: anchors
+        // with a reference are placed by it (unknown if it cannot be
+        // verified); the recorded numbers are kept as they were.
+        let refs: Vec<String> = self
+            .journal
+            .turns
+            .iter()
+            .flat_map(|t| &t.attempts)
+            .filter_map(|a| a.anchor_id.clone())
+            .collect();
+        let (history, placed) = self.b.history_with_anchors(&mut self.kit, &journal, &refs);
+        let by_reference = self.b.anchors_by_reference();
+        let resolved: HashMap<String, Option<u64>> = refs.into_iter().zip(placed).collect();
+        let anchor_of = |a: &JAttempt| match &a.anchor_id {
+            Some(r) => resolved.get(r).copied().flatten(),
+            None if by_reference => None,
+            None => a.anchor,
+        };
         let mut used = vec![false; history.len()];
         let claims: Vec<(String, Option<u64>, AttemptId)> = self
             .journal

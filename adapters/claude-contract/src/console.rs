@@ -52,13 +52,30 @@ fn write_launch_script(path: &std::path::Path, cmd: &str) -> std::io::Result<()>
     out.flush()
 }
 
-/// Lines at the bottom of the screen taken as the console's input area.
-const INPUT_LINES: usize = 8;
+/// The console's edit field on a screen: the last line that starts with
+/// its prompt (`>` or `❯`, inside a box border or not) and the lines
+/// below it up to the box's bottom border. None when no such line is
+/// shown: the field cannot be identified.
+fn edit_field(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let inner = |l: &str| l.trim_start_matches(['│', '|', ' ']).to_string();
+    let start = lines.iter().rposition(|l| {
+        let s = inner(l);
+        s == ">" || s == "❯" || s.starts_with("> ") || s.starts_with("❯ ")
+    })?;
+    let field: Vec<String> = lines[start..]
+        .iter()
+        .take_while(|l| !l.trim_start().starts_with(['─', '╰', '└']))
+        .map(|l| inner(l))
+        .collect();
+    Some(field.join("\n"))
+}
 
-/// How much of a paste the console's input area shows: occurrences of its
-/// last characters (up to 12) and of the long-paste placeholder in the last
-/// non-blank lines of the screen.
-fn paste_shown(screen: &[u8], text: &str) -> usize {
+/// How much of a paste the console's edit field shows: occurrences of its
+/// last characters (up to 12) and of the long-paste placeholder inside the
+/// field only (review of #1579 r2: a status line elsewhere that contains
+/// the same text is not the field). None when the field is not identified.
+fn paste_shown(screen: &[u8], text: &str) -> Option<usize> {
     let last = text
         .trim_end()
         .lines()
@@ -67,15 +84,13 @@ fn paste_shown(screen: &[u8], text: &str) -> usize {
         .trim_end();
     let n = last.chars().count();
     let tail: String = last.chars().skip(n.saturating_sub(12)).collect();
-    let s = String::from_utf8_lossy(screen);
-    let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-    let area = lines[lines.len().saturating_sub(INPUT_LINES)..].join("\n");
+    let field = edit_field(&String::from_utf8_lossy(screen))?;
     let t = if tail.is_empty() {
         0
     } else {
-        area.matches(tail.as_str()).count()
+        field.matches(tail.as_str()).count()
     };
-    t + area.matches("[Pasted text").count()
+    Some(t + field.matches("[Pasted text").count())
 }
 
 /// The short command tmux runs: the shell reading the launch script.
@@ -338,10 +353,10 @@ impl Console {
             .map(|o| o.stdout)
     }
 
-    /// Waits until the console's input field shows the paste (cross-check
+    /// Waits until the console's edit field shows the paste (cross-check
     /// a5; review of #1579): the paste's last characters, or Claude Code's
-    /// placeholder for a long paste, appear in the input area (the last
-    /// lines of the screen) once more than before the paste. Only that ends
+    /// placeholder for a long paste, appear in the identified edit field
+    /// ([`edit_field`]) once more than before the paste. Only that ends
     /// the wait early; any other change of the screen (a redraw, a status
     /// line) is not evidence, and the wait runs to `settle` (the fixed
     /// wait it replaces). So Enter is never sent before the input field
@@ -350,16 +365,14 @@ impl Console {
     fn await_paste(&self, before: Option<&[u8]>, text: &str, settle: Duration) -> &'static str {
         let start = std::time::Instant::now();
         let step = Duration::from_millis(5);
-        let had = before.map(|b| paste_shown(b, text));
-        while let Some(had) = had {
-            if start.elapsed() >= settle {
-                break;
-            }
+        // Before the paste the field shows none of it (or what it showed).
+        let had = before.and_then(|b| paste_shown(b, text)).unwrap_or(0);
+        while start.elapsed() < settle {
             std::thread::sleep(step);
             let Some(now) = self.screen() else {
                 break;
             };
-            if paste_shown(&now, text) > had {
+            if paste_shown(&now, text).is_some_and(|n| n > had) {
                 return "shown";
             }
         }
@@ -601,12 +614,13 @@ impl Console {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    /// Review of #1579, P1: a visible change of the screen before the
-    /// console has read a multi-line paste is not evidence that it took the
-    /// paste. The console here redraws its status line at once, reads the
-    /// paste only 300 ms later and drops an Enter that came before it drew
-    /// the paste (as a busy console can lose it): exactly one complete
-    /// original must arrive.
+    /// Review of #1579 (r1 and r2), P1: a visible change of the screen
+    /// before the console has read a multi-line paste is not evidence that
+    /// it took the paste, even a status line that shows the paste's own
+    /// text. The console here redraws such a status line at once, reads the
+    /// paste 100 ms later and drops an Enter that came before it drew the
+    /// paste in its edit field (as a busy console can lose it): exactly one
+    /// complete original must arrive, within a 500 ms wait.
     #[test]
     fn an_unrelated_redraw_does_not_send_enter_early() {
         if std::process::Command::new("tmux")
@@ -630,8 +644,9 @@ tty.setraw(fd)
 w = lambda s: (sys.stdout.write(s), sys.stdout.flush())
 w('\x1b[?2004h\r\nstatus: idle\r\n> ')
 first = os.read(fd, 1)               # the paste starts arriving
-w('\x1b[2A\r\x1b[2Kstatus: busy\x1b[2B\r> ')   # an unrelated redraw
-time.sleep(0.3)                      # busy: the paste waits
+# An unrelated redraw that even contains the pasted text's end.
+w('\x1b[2A\r\x1b[2Kstatus: busy with line 5 of the note\x1b[2B\r> ')
+time.sleep(0.1)                      # busy: the paste waits (under 150 ms)
 buf = first
 while True:
     import select
@@ -672,7 +687,7 @@ while True:
             .map(|i| format!("line {i} of the note"))
             .collect::<Vec<_>>()
             .join("\n");
-        let r = console.paste_and_enter(&dir, &text, std::time::Duration::from_secs(3));
+        let r = console.paste_and_enter(&dir, &text, std::time::Duration::from_millis(500));
         assert!(r.is_ok(), "{r:?}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !got.exists() && std::time::Instant::now() < deadline {

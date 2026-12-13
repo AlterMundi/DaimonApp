@@ -63,8 +63,9 @@ struct Config {
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfigFile>,
     /// Telegram writes (replies and drafts) per chat at most once per this
-    /// many milliseconds (0: only the surface budget).
-    #[serde(default)]
+    /// many milliseconds. Omitted: 1000, the old engine's limit in a
+    /// private chat (parity); 0, only the surface budget, must be set.
+    #[serde(default = "parity_pacing")]
     telegram_pacing_ms: u64,
     /// Writes per chat in one burst (1, the old engine's limit, or 2: a
     /// draft never takes a final reply's write). See `ChatPace`.
@@ -111,6 +112,10 @@ struct Config {
     /// entry only publishes to it.
     #[serde(default = "default_true")]
     telegram_poll: bool,
+}
+
+fn parity_pacing() -> u64 {
+    1_000
 }
 
 fn draft_settle() -> u64 {
@@ -1228,6 +1233,9 @@ fn telegram_send(
     let mut drafted: BTreeMap<String, String> = BTreeMap::new();
     // The latest draft of each turn and since when it is the latest.
     let mut latest: BTreeMap<String, (String, std::time::Instant)> = BTreeMap::new();
+    // Drafts whose write failed for a passing cause: not before, and the
+    // next wait (doubling up to 30 s).
+    let mut backoff: BTreeMap<String, (std::time::Instant, Duration)> = BTreeMap::new();
     let settle = Duration::from_millis(if pacing_ms > 0 { settle_ms } else { 0 });
     let mut seen = wake.seen();
     loop {
@@ -1320,6 +1328,7 @@ fn telegram_send(
         };
         drafted.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
         latest.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
+        backoff.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
         for (turn, chat_thread, text) in drafts {
             if drafted.get(&turn) == Some(&text) {
                 continue;
@@ -1333,6 +1342,13 @@ fn telegram_send(
                 }
             };
             if let Some(left) = settle.checked_sub(since.elapsed()).filter(|l| !l.is_zero()) {
+                pace.hold(left);
+                held = true;
+                continue;
+            }
+            if let Some((until, _)) = backoff.get(&turn)
+                && let Some(left) = until.checked_duration_since(std::time::Instant::now())
+            {
                 pace.hold(left);
                 held = true;
                 continue;
@@ -1365,10 +1381,26 @@ fn telegram_send(
                 Duration::from_secs(2),
             );
             held |= rate_limited(&mut budget, &sent);
-            if matches!(sent, Sent::Answered { status: 200, .. }) {
-                drafted.insert(turn, text);
-            } else {
-                held = true;
+            match sent {
+                // Written; or refused for good (400, 403): this version of
+                // the draft is retired, a later one is tried.
+                Sent::Answered {
+                    status: 200 | 400 | 403,
+                    ..
+                } => {
+                    backoff.remove(&turn);
+                    drafted.insert(turn, text);
+                }
+                // The rate limit holds every writer (above).
+                Sent::Answered { status: 429, .. } => {}
+                // A passing failure: tried again after a growing wait.
+                _ => {
+                    let step = backoff.get(&turn).map_or(Duration::from_secs(1), |(_, s)| {
+                        (*s * 2).min(Duration::from_secs(30))
+                    });
+                    backoff.insert(turn, (std::time::Instant::now() + step, step));
+                    held = true;
+                }
             }
         }
         // Projection: an acceptance reaction per original, found from the
