@@ -2803,3 +2803,46 @@ async fn a_return_its_topics_route_refuses_keeps_its_cause_and_waits_for_a_route
     assert_eq!(flag_return_phase(&fixture), "refused");
     assert!(fixture.starts().is_empty());
 }
+
+/// Cross-check r3: the refusal's phase and its cause are one write. A
+/// failed cause write leaves the return retained (never refused without a
+/// cause, which no retry would select); the next pass refuses it properly.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refusal_whose_cause_write_fails_leaves_the_return_retained_and_retried() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, &"x".repeat(9000)).await;
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_cause BEFORE INSERT ON engine_flag_return_refusals
+         BEGIN SELECT RAISE(ABORT, 'injected cause write failure'); END;",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+        assert_eq!(flag_return_phase(&fixture), "retained");
+        assert!(
+            app.shared
+                .store
+                .engine_flag_returns_refused()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    db.execute_batch("DROP TRIGGER fail_cause").unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!((refused[0].0.as_str(), refused[0].1), ("ret:claude", work));
+    assert!(refused[0].3.contains("8192"), "{refused:?}");
+    assert!(fixture.starts().is_empty());
+    // A row an earlier build left refused without its cause is still found
+    // by the retry selection, and refused again with its cause.
+    db.execute_batch("DELETE FROM engine_flag_return_refusals")
+        .unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(flag_return_phase(&fixture), "refused");
+    let refused = app.shared.store.engine_flag_returns_refused().unwrap();
+    assert!(refused[0].3.contains("8192"), "{refused:?}");
+}

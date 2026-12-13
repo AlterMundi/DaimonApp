@@ -1190,19 +1190,23 @@ impl Store {
 
     /// A permanent refusal under `route`: the row waits, with its cause,
     /// until the topic's route changes.
+    /// Phase, cause and route in one transaction: a failed write leaves the
+    /// row retained, never refused without its cause.
     pub fn engine_flag_return_refuse(&self, dedup: &str, route: &str, cause: &str) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
-        if conn.execute(
+        let tx = conn.transaction()?;
+        if tx.execute(
             "UPDATE engine_flag_returns SET phase='refused',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
             params![dedup, now_string()],
         )? == 1
         {
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO engine_flag_return_refusals VALUES(?1,?2,?3,?4)",
                 params![dedup, route, cause, now_string()],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1213,8 +1217,8 @@ impl Store {
         conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
         let rows = conn
             .prepare(
-                "SELECT r.dedup,r.chat_id,r.thread_id,f.route,f.cause FROM engine_flag_returns r
-                 JOIN engine_flag_return_refusals f ON f.dedup=r.dedup WHERE r.phase='refused' ORDER BY r.rowid",
+                "SELECT r.dedup,r.chat_id,r.thread_id,COALESCE(f.route,''),COALESCE(f.cause,'') FROM engine_flag_returns r
+                 LEFT JOIN engine_flag_return_refusals f ON f.dedup=r.dedup WHERE r.phase='refused' ORDER BY r.rowid",
             )?
             .query_map([], |r| {
                 Ok((
