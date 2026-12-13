@@ -587,12 +587,17 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
             |row| row.get(0),
         )?;
         let request: SessionRequest = serde_json::from_str(&raw)?;
-        let current = if author["dependency_status"] == "progress" {
-            phase.as_deref() == Some("requested")
-        } else {
-            phase.as_deref() == Some("returned")
-                && request.return_instruction.as_deref() == Some(i.id.as_str())
-        };
+        // A return the ledger admitted before the request was withdrawn
+        // (cross-check item 5) runs once the stop has released, as on the
+        // new core; the request itself stays withdrawn.
+        let released = author["ledger_admitted"] == true && phase.as_deref() == Some("withdrawn");
+        let current = released
+            || if author["dependency_status"] == "progress" {
+                phase.as_deref() == Some("requested")
+            } else {
+                phase.as_deref() == Some("returned")
+                    && request.return_instruction.as_deref() == Some(i.id.as_str())
+            };
         let parent = instruction_on(conn, &request.parent_instruction, human)?;
         return Ok(current
             && (parent.target_execution.is_none() || current_return_parent_on(conn, &parent)?));
@@ -3025,6 +3030,9 @@ pub(crate) fn cross_return_on(
         save_epoch(tx, &mut i, &call.epoch)?;
         let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
             "cross_engine_event":event,"authorized_human":human});
+        if ledger == Some(true) {
+            author["ledger_admitted"] = json!(true);
+        }
         if !completed {
             author["dependency_status"] = json!("progress");
         }
