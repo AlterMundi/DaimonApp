@@ -491,9 +491,66 @@ def referenced_paths(root, proc="/proc", unit_properties=loaded_unit_properties)
     return refs.names
 
 
-def gc_plan(releases, keep_extra=()):
+def console_adapter_links(consoles):
+    """Each Claude console's adapter link (CONSOLES/<topic>/adapter) and its target."""
+    root = Path(consoles).expanduser() if consoles else None
+    if root is None or not root.is_dir():
+        return []
+    found = []
+    for entry in sorted(root.iterdir()):
+        link = entry / "adapter"
+        if entry.name.isdigit() and link.is_symlink():
+            try:
+                found.append((link, os.readlink(link)))
+            except OSError:
+                continue
+    return found
+
+
+def release_of(releases, target):
+    """The release directory name a path lies in, or None outside RELEASES."""
+    roots = {os.path.realpath(releases), str(Path(releases))}
+    for root in roots:
+        prefix = root.rstrip("/") + "/"
+        if target.startswith(prefix):
+            return target[len(prefix):].split("/", 1)[0] or None
+    return None
+
+
+def repoint_console_adapters(consoles, releases, release):
+    """Point every console adapter link that names a release at RELEASE.
+
+    A console's settings and MCP config name its stable adapter link, and the
+    console worker repoints it at the serving release on each Gateway turn. A
+    console with no Gateway turn since an earlier rollout kept that release's
+    hooks: Eko consoles 73 and 105 still ran 2026.12.09.6's loop-guard hook
+    after 12.10.17 served, and its decider failed with seat_refused (fixed in
+    #1506). Retiring such a release would leave the hooks missing; a missing
+    PreToolUse script exits 2, which blocks every tool call. Links outside
+    RELEASES are left alone."""
+    target = Path(releases) / Path(release).name / "adapters" / "claude"
+    if not target.is_dir():
+        return []
+    moved = []
+    for link, current in console_adapter_links(consoles):
+        name = release_of(releases, current)
+        if name is None or name == Path(release).name:
+            continue
+        staged = link.parent / f".adapter.deploy.{os.getpid()}"
+        with contextlib.suppress(FileNotFoundError):
+            staged.unlink()
+        os.symlink(str(target), staged)
+        os.replace(staged, link)
+        moved.append({"console": link.parent.name, "from": name})
+    return moved
+
+
+def gc_plan(releases, keep_extra=(), consoles=None):
     keep = {p.name for p in (link_target(releases, "current"), link_target(releases, "previous")) if p}
     keep |= set(keep_extra) | referenced_paths(releases)
+    # A console adapter link still naming a release keeps it: its hooks run from there.
+    keep |= {name for _, target in console_adapter_links(consoles)
+             if (name := release_of(releases, target))}
     return [p for p in release_dirs(releases) if p.name not in keep], sorted(keep)
 
 
@@ -510,8 +567,8 @@ def retire(release, retired):
     return archive
 
 
-def gc(releases, apply, keep_extra=()):
-    doomed, keep = gc_plan(releases, keep_extra)
+def gc(releases, apply, keep_extra=(), consoles=None):
+    doomed, keep = gc_plan(releases, keep_extra, consoles)
     if apply:
         for release in doomed:
             retire(release, Path(releases) / "retired")
@@ -1111,12 +1168,15 @@ class Gateway:
                               "and inspect the selector receipt", EXIT_ROLLBACK_FAILED)
             set_link(self.releases, "previous", rollback)
             set_link(self.releases, "current", release)
+            adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, release)
+            log("console adapters repointed:", adapters)
             rehearsal = account_switch_rehearsal(release)
             write_json(receipts / "account-switch-rehearsal.json", rehearsal)
             log("account switch rehearsal:", rehearsal.get("state"), rehearsal.get("switch_targets"))
-            collected = gc(self.releases, apply=True)
+            collected = gc(self.releases, apply=True, consoles=self.cfg.get("consoles"))
             history(self.releases, {**entry, "outcome": "serving", "rollback": str(rollback),
-                                    "account_switch": rehearsal.get("state"), "gc": collected})
+                                    "account_switch": rehearsal.get("state"), "gc": collected,
+                                    "console_adapters": adapters})
             subprocess.Popen([sys.executable, "-B", HERE / "cut_recovery.py", "verify", receipts / "cut-snapshot.json",
                               receipts / "cut-recovery.json", receipts / "cut-verify.json", "120"],
                              env=dict(os.environ, **cut_env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1155,8 +1215,10 @@ class Gateway:
             reason, canary_state = self.verify_serving(previous, previous / "receipts", others, watch_minutes)
             set_link(self.releases, "current", previous)
             set_link(self.releases, "previous", current)
+            adapters = repoint_console_adapters(self.cfg.get("consoles"), self.releases, previous)
             history(self.releases, {"component": self.name, "outcome": "manual_rollback", "to": str(previous),
-                                    "watch": reason or "ok", "canary": canary_state})
+                                    "watch": reason or "ok", "canary": canary_state,
+                                    "console_adapters": adapters})
             return {"serving": str(previous), "watch": reason or "ok", "canary": canary_state}
 
 
@@ -1386,7 +1448,7 @@ def main(argv=None):
                    "build": lambda: locked_build(gateway, args.tag),
                    "deploy": lambda: gateway.deploy(args.tag, drain_m, watch_m, args.dry_run),
                    "rollback": lambda: gateway.rollback(watch_m),
-                   "gc": lambda: gc(gateway.releases, args.apply),
+                   "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),
                    "rehearse": lambda: account_switch_rehearsal(link_target(gateway.releases, "current")
                                                                 or Path(gateway.live()["binary"]).parent),
