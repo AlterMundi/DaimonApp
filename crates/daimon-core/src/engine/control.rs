@@ -715,6 +715,7 @@ impl Core {
             attempts: Vec::new(),
             declined_by: Vec::new(),
             dedup: None,
+            envelope: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: request.clone(),
@@ -1207,6 +1208,7 @@ impl Core {
             attempts: Vec::new(),
             declined_by: Vec::new(),
             dedup: None,
+            envelope: None,
         });
         self.emit(EventKind::OriginalReceived {
             original: id,

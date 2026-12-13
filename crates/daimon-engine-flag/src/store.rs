@@ -286,6 +286,7 @@ impl FlagStore {
                 kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
                 receipt TEXT, delivered_by TEXT, delivered_at INTEGER);",
         )?;
+        conn.execute_batch(crate::intent::INTENTS)?;
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
             params![SCHEMA_VERSION],

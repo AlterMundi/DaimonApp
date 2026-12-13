@@ -106,32 +106,121 @@ pub(crate) fn install(flag: std::sync::Arc<Flag>) {
     let _ = LEDGER.set(flag);
 }
 
-/// A stop of a conversation withdraws the obligations it asked for: a
-/// result that arrives afterwards is suppressed, also after a resume.
-/// Called under the core's lock, before the stop: a failed write refuses
-/// the stop (review r11), so a confirmed stop always has its withdrawal.
-/// The failure is a storage failure, retryable (review r12): the journal
-/// keeps the stop pending and Telegram keeps its offset, so the same stop
-/// applies once the store recovers.
-pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
-    let failed = |e: String| CoreError::Io(std::io::Error::other(e));
-    withdraw_in_ledger(conv).map_err(failed)
+/// Test hook (journeys): true while the file the variable names exists.
+fn injected(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|m| std::path::Path::new(&m).exists())
 }
 
-fn withdraw_in_ledger(conv: &str) -> Result<(), String> {
-    // Test hook (journeys, review r11): this write fails while the marker exists.
-    if std::env::var_os("DAIMON_TEST_WITHDRAW_FAILS")
-        .is_some_and(|m| std::path::Path::new(&m).exists())
-    {
-        return Err("obligation withdrawal failed (injected)".into());
+fn storage(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// A ledger write, or a storage failure (retryable).
+fn ledger<T>(
+    hook: &str,
+    f: impl FnOnce(&mut FlagStore) -> Result<T, daimon_engine_flag::FlagError>,
+) -> Result<T, CoreError> {
+    if injected(hook) {
+        return Err(storage(format!("{hook}: ledger write failed (injected)")));
     }
-    let Some(f) = LEDGER.get() else {
-        return Ok(());
+    match LEDGER.get().and_then(|l| l.with(f)) {
+        Some(r) => r.map_err(storage),
+        None => Err(storage("engine flag store poisoned")),
+    }
+}
+
+/// A human stop (crosscheck item 6). A stop withdraws the obligations the
+/// conversation asked for (a result arriving afterwards is suppressed, also
+/// after a resume, review r10) and stops it in this core: two stores. So
+/// its intent is written first, with its id and epoch, and while it is open
+/// no result of the conversation is admitted (the ledger holds its events).
+/// Then the withdrawal, then the stop, whose confirmation is the human's
+/// "Stopped" (both sides agree by then). Any failure is a storage failure,
+/// retryable (review r12): the same open intent is completed by the next
+/// attempt of the stop (the journal keeps it pending, Telegram keeps its
+/// offset) or by [`settle_stops`] after a restart, each side once.
+pub(crate) fn stop_conversation(
+    core: &mut daimon_core::engine::Core,
+    now: Timestamp,
+    id: &ConversationId,
+) -> Result<(), CoreError> {
+    if LEDGER.get().is_none() {
+        return core.stop(now, id, &crate::human());
+    }
+    let k = key(id.as_str());
+    let open = ledger("DAIMON_TEST_STOP_INTENT_FAILS", |s| {
+        s.open_withdrawals(Some(&k))
+    })?;
+    let intent = if let Some(w) = open.into_iter().find(|w| w.obligation.is_none()) {
+        w
+    } else {
+        let w = daimon_engine_flag::WithdrawalIntent {
+            id: format!("stop:{id}:{}", now.0),
+            requester: k,
+            obligation: None,
+            epoch: now.0,
+            handover: None,
+        };
+        ledger("DAIMON_TEST_STOP_INTENT_FAILS", |s| {
+            s.intend_withdrawal(&w, self::now())
+        })?;
+        w
     };
-    match f.with(|s| s.withdraw(&key(conv), None, now())) {
-        Some(Ok(_)) => Ok(()),
-        Some(Err(e)) => Err(e.to_string()),
-        None => Err("engine flag store poisoned".into()),
+    ledger("DAIMON_TEST_WITHDRAW_FAILS", |s| {
+        s.withdraw_intended(&intent.id, self::now())
+    })?;
+    if injected("DAIMON_TEST_STOP_CORE_FAILS") {
+        core.inject_commit_failures(1);
+    }
+    core.stop(now, id, &crate::human())
+}
+
+/// A resume waits while a stop of the conversation is still settling: the
+/// stop is completed (or resolved) first, never overtaken.
+pub(crate) fn stop_settling(id: &ConversationId) -> Result<(), CoreError> {
+    let k = key(id.as_str());
+    match LEDGER
+        .get()
+        .and_then(|l| l.with(|s| s.open_withdrawals(Some(&k))))
+    {
+        None => Ok(()),
+        Some(Ok(open)) if open.iter().all(|w| w.obligation.is_some()) => Ok(()),
+        Some(Ok(_)) => Err(storage("the stop of this conversation is still settling")),
+        Some(Err(e)) => Err(storage(e)),
+    }
+}
+
+/// Completes every open stop intent of a conversation this core holds:
+/// the stop applied (each side once), then the intent resolved, after the
+/// stop is durable here. Run on every pass and after a restart.
+pub(crate) fn settle_stops(handle: &HostHandle) {
+    let Some(open) = LEDGER
+        .get()
+        .and_then(|l| l.with(|s| s.open_withdrawals(None)))
+        .and_then(Result::ok)
+    else {
+        return;
+    };
+    for w in open.into_iter().filter(|w| w.obligation.is_none()) {
+        let id = ConversationId::new(w.requester.as_str());
+        let settled = call(handle, move |core, now| {
+            let view = core.observe();
+            let Some(c) = view.conversations.iter().find(|c| c.id == id) else {
+                return Ok(());
+            };
+            if core.is_retired(&id, LOCAL) {
+                return Ok(());
+            }
+            if !c.stopped {
+                stop_conversation(core, now, &id)?;
+            }
+            ledger("DAIMON_TEST_STOP_RESOLVE_FAILS", |s| {
+                s.resolve_withdrawal(&w.id, self::now())
+            })
+        });
+        if let Some(Err(e)) = settled {
+            eprintln!("engine flag: stop not settled yet: {e}");
+        }
     }
 }
 
@@ -289,6 +378,7 @@ pub(crate) fn apply_return(
         },
         audience: Audience::Everyone,
         dedup: body["dedup"].as_str().map(str::to_string),
+        envelope: None,
     };
     crate::receive_core(handle, incoming).map(|o| Some(o.0))
 }
@@ -652,11 +742,12 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             },
             audience: Audience::Everyone,
             dedup: Some(format!("event:{}", e.event_id)),
+            envelope: None,
         };
         // The return an earlier delivery, a retry or R2 left is found first;
         // otherwise the admission is serialized with the withdrawal: both
         // run under the core's lock (a stop withdraws the ledger's
-        // obligations inside it, `withdraw_requested_by`).
+        // obligations inside it, `stop_conversation`).
         let obligation = e.obligation.id.clone();
         let applied = call(handle, move |core, now| {
             let dedup = incoming.dedup.clone();
@@ -720,6 +811,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         .and_then(Result::ok)
         .unwrap_or_default();
     apply_in_order(handle, config, flag, pending.iter(), None);
+    settle_stops(handle);
     let crash_marker =
         std::env::var_os("DAIMON_TEST_CRASH_AFTER_CLAIM").map(std::path::PathBuf::from);
     let crash_after_apply =
@@ -758,6 +850,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
                 .chain(&taken),
             crash_after_apply.as_deref(),
         );
+        settle_stops(handle);
         emit_obligation_events(handle, flag);
         deliver_obligation_events(handle, flag);
         let returns = call(handle, |core, _| core.outbound_returns(LOCAL)).unwrap_or_default();

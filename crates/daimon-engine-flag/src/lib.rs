@@ -28,6 +28,7 @@
 #![deny(missing_docs)]
 
 mod handover;
+mod intent;
 mod journal;
 mod obligation;
 mod store;
@@ -37,6 +38,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
+pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 pub use obligation::{
     Declaration, EventKind, Obligation, ObligationEvent, declaration, disposition,

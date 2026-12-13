@@ -12,7 +12,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    Turn, TurnKind, TurnState,
+    SurfaceEnvelope, Turn, TurnKind, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -36,6 +36,9 @@ pub struct Incoming {
     pub audience: Audience,
     /// Surface-side deduplication key (for example the update id).
     pub dedup: Option<String>,
+    /// The surface's envelope (crosscheck 7f).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SurfaceEnvelope>,
 }
 
 /// The result of receiving an original.
@@ -104,6 +107,7 @@ impl Core {
             attempts: Vec::new(),
             declined_by: Vec::new(),
             dedup: incoming.dedup,
+            envelope: incoming.envelope,
         };
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {

@@ -410,6 +410,7 @@ impl SeqAttachment for Sim {
                     },
                     audience: Audience::Everyone,
                     dedup: Some(format!("f{i}")),
+                    envelope: None,
                 },
             )
             .unwrap();

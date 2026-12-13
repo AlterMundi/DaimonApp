@@ -261,6 +261,7 @@ impl Sim {
                     },
                     audience,
                     dedup: Some(format!("u{}", self.seq)),
+                    envelope: None,
                 },
             )
             .unwrap();
