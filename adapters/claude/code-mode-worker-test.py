@@ -2126,6 +2126,13 @@ class ConsoleEntryProfile(unittest.TestCase):
                     load(mcpServers=bad)
             with self.assertRaises(ValueError):
                 load(strictMcpConfig="yes")
+            # An unknown key is named, so a body sees which key it must remove
+            # (Eko tried the ACP workers' bodyGuidanceFile, 2026-12-12).
+            with self.assertRaisesRegex(ValueError, r"^Invalid console profile; unknown: bodyGuidanceFile$"):
+                load(bodyGuidanceFile="/home/eko/SOUL.md")
+            path.write_text(json.dumps({k: v for k, v in base.items() if k != "model"}))
+            with self.assertRaisesRegex(ValueError, r"^Invalid console profile; missing: model$"):
+                console.load_profile(path)
 
 
 class ConsoleStandingIdentityReadback(unittest.TestCase):

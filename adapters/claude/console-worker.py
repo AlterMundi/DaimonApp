@@ -238,8 +238,16 @@ def load_profile(path):
                 "sharedSkillsDirectory", "matrixFoundation", "matrixMessaging", "matrixStatusCommand",
                 "aggressiveSteer", "aggressiveSteerVoice", "workspaceLease", "strictMcpConfig", "mcpServers",
                 "separateSeat", "humanWaitingDirectory"}
-    if required - profile.keys() or profile.keys() - required - optional:
+    if not isinstance(profile, dict):
         raise ValueError("Invalid console profile")
+    missing, unknown = required - profile.keys(), profile.keys() - required - optional
+    if missing or unknown:
+        # Name the keys: a body that tried bodyGuidanceFile (an ACP worker key)
+        # only saw "Invalid console profile" (Eko, 2026-12-12). See
+        # docs/interaction.md "Where a body's identity goes on Claude".
+        raise ValueError("Invalid console profile"
+                         + (f"; missing: {', '.join(sorted(missing))}" if missing else "")
+                         + (f"; unknown: {', '.join(sorted(unknown))}" if unknown else ""))
     if proxied:
         seat = profile["seatProxy"]
         if (not isinstance(seat, dict) or set(seat) != {"socket", "subscriptionType"}
