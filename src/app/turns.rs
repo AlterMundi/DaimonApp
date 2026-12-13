@@ -249,6 +249,16 @@ pub(super) async fn process_turn(
             return send_markdown_message(&shared.telegram,queued.request.session_key.chat_id,Some(queued.request.session_key.thread_id).filter(|id|*id!=0),"Queued goal activation was cancelled by a newer goal command. No native input was submitted.",None).await.map(|_|());
         }
     }
+    // A retained external return passes its submission point here, after the
+    // Stop and admission-epoch checks: from now on a failure may have exposed
+    // it (uncertain, never handed again). Not ours to submit: nothing runs.
+    if let Some(id) = queued.flag_return.as_deref()
+        && !shared
+            .store
+            .engine_flag_return_move(id, ",handing,queued,", "submitting")?
+    {
+        return Ok(());
+    }
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
     let cancel = CancellationToken::new();

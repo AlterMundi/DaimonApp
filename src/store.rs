@@ -324,6 +324,9 @@ pub(crate) const ENGINE_FLAG_RETURNS: &str = "CREATE TABLE IF NOT EXISTS engine_
     dedup TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, human_id INTEGER NOT NULL,
     text TEXT NOT NULL, phase TEXT NOT NULL, updated_at TEXT NOT NULL)";
 
+/// A retained return due: (rowid, dedup, conversation, human, text).
+pub type FlagReturnRow = (i64, String, SessionKey, i64, String);
+
 /// Core M5 (C3 on the way back, M5 reviews r1 and r2): the history an R3
 /// import prepared for a topic's session (the turns the other engine served),
 /// keyed by the handover. Given as context to each native input of the session
@@ -1113,65 +1116,78 @@ impl Store {
         Ok(Some(blocks.join("\n\n")))
     }
 
-    /// Retained returns not yet handed to a turn (oldest first).
-    pub fn engine_flag_returns_due(&self) -> Result<Vec<(String, SessionKey, i64, String)>> {
+    /// Retained returns not yet handed to a turn, oldest first, after
+    /// `after` (a rowid: the caller pages through all of them, so returns of
+    /// conversations it cannot serve now never starve the others).
+    pub fn engine_flag_returns_due(&self, after: i64) -> Result<Vec<FlagReturnRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         let mut q = conn.prepare(
-            "SELECT dedup,chat_id,thread_id,human_id,text FROM engine_flag_returns WHERE phase='retained' ORDER BY rowid LIMIT 16",
+            "SELECT r.rowid,r.dedup,r.chat_id,r.thread_id,r.human_id,r.text FROM engine_flag_returns r WHERE r.phase='retained'
+             AND r.rowid>?1 ORDER BY r.rowid LIMIT 16",
         )?;
         let rows = q
-            .query_map([], |r| {
+            .query_map([after], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
                     SessionKey {
-                        chat_id: r.get(1)?,
-                        thread_id: r.get(2)?,
+                        chat_id: r.get(2)?,
+                        thread_id: r.get(3)?,
                     },
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// The return, by its stable id (its dedup), is being handed to a
-    /// worker: `retained` → `handing`, recorded before the hand-off. False
-    /// when it is no longer retained.
-    pub fn engine_flag_return_handing(&self, dedup: &str) -> Result<bool> {
+    /// Moves a retained return, by its stable id (its dedup), to `to` when
+    /// its phase is one of `from` (`,a,b,`). Phases: `retained` → `handing`
+    /// (before the worker channel) → `queued` (in it, in memory) →
+    /// `submitting` (durable, before the native write) → `submitted`;
+    /// back to `retained` when known unsent, `uncertain` when possibly sent.
+    pub fn engine_flag_return_move(&self, dedup: &str, from: &str, to: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase='handing',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
-            params![dedup, now_string()],
+            "UPDATE engine_flag_returns SET phase=?3,updated_at=?4 WHERE dedup=?1 AND instr(?2,','||phase||',')>0",
+            params![dedup, from, to, now_string()],
         )? == 1)
     }
 
-    /// The hand-off's known outcome: `submitted` once the worker's channel
-    /// took it (satisfied, never handed again), or `retained` again, same
-    /// id, when the channel handed it back (known unsent).
-    pub fn engine_flag_return_settle(&self, dedup: &str, sent: bool) -> Result<bool> {
+    /// The worker's outcome of a return's turn: `submitted` after its
+    /// submission point and a completed turn; `retained` (same id) when it
+    /// never reached that point (a drop for Stop or a new admission epoch,
+    /// or any earlier refusal) or the native input was proven unsubmitted;
+    /// `uncertain` when the turn failed after the submission point.
+    pub fn engine_flag_return_outcome(&self, dedup: &str, ok: bool, unsent: bool) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let phase = if sent { "submitted" } else { "retained" };
-        Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase=?2,updated_at=?3 WHERE dedup=?1 AND phase='handing'",
-            params![dedup, phase, now_string()],
-        )? == 1)
+        conn.execute(
+            "UPDATE engine_flag_returns SET phase=CASE WHEN phase IN ('handing','queued') OR ?3 THEN 'retained'
+             WHEN ?2 THEN 'submitted' ELSE 'uncertain' END,updated_at=?4
+             WHERE dedup=?1 AND phase IN ('handing','queued','submitting')",
+            params![dedup, ok, unsent, now_string()],
+        )?;
+        Ok(())
     }
 
-    /// Returns left `handing` by an earlier pass or process (a crash or a
-    /// failed write between the hand-off and its outcome): they may have
-    /// reached a turn, so they end `uncertain`, kept, never handed again.
-    /// Their ids.
-    pub fn engine_flag_returns_uncertain(&self) -> Result<Vec<String>> {
+    /// On start: a return that was only in the previous process's worker
+    /// channel was never submitted (`retained` again, same id); one past its
+    /// submission point may have reached the native session (`uncertain`,
+    /// kept, never handed again). The uncertain ids.
+    pub fn engine_flag_returns_recover(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         let ids = conn
-            .prepare("SELECT dedup FROM engine_flag_returns WHERE phase='handing' ORDER BY rowid")?
+            .prepare(
+                "SELECT dedup FROM engine_flag_returns WHERE phase='submitting' ORDER BY rowid",
+            )?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         conn.execute(
-            "UPDATE engine_flag_returns SET phase='uncertain',updated_at=?1 WHERE phase='handing'",
+            "UPDATE engine_flag_returns SET phase=CASE phase WHEN 'submitting' THEN 'uncertain' ELSE 'retained' END,
+             updated_at=?1 WHERE phase IN ('handing','queued','submitting')",
             params![now_string()],
         )?;
         Ok(ids)

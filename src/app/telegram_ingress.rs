@@ -255,6 +255,19 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
 /// points that retain them in this engine's store (instructions, returns,
 /// alerts, inputs) are retried from that store, where they now resolve here.
 pub(super) async fn engine_flag_loop(app: App) {
+    // Returns the previous process left in its worker channel or past their
+    // submission point (see `Store::engine_flag_returns_recover`).
+    match app.shared.store.engine_flag_returns_recover() {
+        Ok(ids) => {
+            for dedup in ids {
+                tracing::warn!(
+                    dedup,
+                    "Retained return may have reached a turn before a restart; kept uncertain"
+                );
+            }
+        }
+        Err(error) => tracing::warn!("Retained returns not recovered: {error:#}"),
+    }
     loop {
         tokio::select! {
             () = app.shared.shutdown.cancelled() => return,
@@ -619,108 +632,108 @@ async fn run_journaled_update(app: &App, update: Update) {
 }
 
 /// Hands each retained external return of a conversation this engine owns
-/// to a turn of that conversation, once. A return that cannot be handed now
-/// stays retained and is tried again.
+/// to a turn of that conversation, once, by its stable id; the worker
+/// records its submission and outcome on the row (`Store::engine_flag_return_move`).
+/// A return that cannot be handed now stays retained and is tried again;
+/// a conversation's later returns wait behind it.
 pub(super) async fn deliver_flag_returns(app: &App) {
-    // Left mid hand-off by an earlier pass or process: possibly sent, so
-    // uncertain (never handed again, never dropped silently).
-    match app.shared.store.engine_flag_returns_uncertain() {
-        Ok(ids) => {
-            for dedup in ids {
-                tracing::warn!(
-                    dedup,
-                    "Retained return may have been handed before an interruption; kept uncertain"
-                );
+    let mut after = 0;
+    let mut held: Vec<SessionKey> = Vec::new();
+    loop {
+        let due = match app.shared.store.engine_flag_returns_due(after) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!("Retained returns unavailable: {error:#}");
+                return;
+            }
+        };
+        let Some(last) = due.last().map(|row| row.0) else {
+            return;
+        };
+        after = last;
+        for (_, dedup, key, human, text) in due {
+            if !held.contains(&key) && !hand_flag_return(app, dedup, key, human, &text).await {
+                held.push(key);
             }
         }
-        Err(error) => {
-            tracing::warn!("Retained returns unavailable: {error:#}");
-            return;
-        }
-    }
-    let due = match app.shared.store.engine_flag_returns_due() {
-        Ok(due) => due,
-        Err(error) => {
-            tracing::warn!("Retained returns unavailable: {error:#}");
-            return;
-        }
-    };
-    for (dedup, key, human, text) in due {
-        // A direct admission held for the whole hand-off (refused while a
-        // handover is in progress or items of it wait): a handover cannot
-        // reach rest between this check and the hand-off. Released by the
-        // guard on every path out of this iteration.
-        let route = match app.shared.engine_flag.try_direct(key) {
-            Ok(route @ Route::Here(_)) => route,
-            Ok(Route::Journaled) | Err(_) => continue,
-        };
-        let _direct = app.shared.engine_flag.confirm_on_drop(route);
-        let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
-            continue;
-        };
-        // No worker: known unsent, it stays retained.
-        let Ok(worker) = app.worker_for(key).await else {
-            continue;
-        };
-        let queued = QueuedTurn {
-            request: TurnRequest {
-                session_key: key,
-                from_user_id: human,
-                prompt: format!(
-                    "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-                ),
-                runtime_instructions: None,
-                attachments: vec![],
-                review_mode: None,
-                override_search_mode: None,
-            },
-            chat_kind: "conversation".into(),
-            update_id: None,
-            conversation_input: None,
-            workflow_return: None,
-            tribu_admission: None,
-            general_tribu: None,
-            general_quota: None,
-            general_goal: None,
-            goal: None,
-            nexus: None,
-            merge: None,
-            stop_resume: None,
-            interaction: None,
-            admission_epoch: epoch,
-        };
-        hand_flag_return(&app.shared.store, &dedup, || {
-            worker.sender.send(queued).is_ok()
-        });
     }
 }
 
-/// Hands one retained return (by its stable id) with `send`, recorded
-/// before and after: `handing` before the hand-off (a crash after this
-/// point leaves it uncertain, never handed twice), then `submitted` when
-/// the channel took it, or `retained` again, same id, when it handed it
-/// back (known unsent: tried again on a later pass).
-fn hand_flag_return(store: &crate::store::Store, dedup: &str, send: impl FnOnce() -> bool) {
-    match store.engine_flag_return_handing(dedup) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(error) => {
-            tracing::warn!(dedup, "Retained return not handed yet: {error:#}");
-            return;
-        }
+/// Hands one retained return to its conversation's worker; true when the
+/// worker's channel took it. Under a direct admission held for the whole
+/// hand-off (refused while a handover is in progress or items of the
+/// conversation wait), released by its guard on every path.
+async fn hand_flag_return(
+    app: &App,
+    dedup: String,
+    key: SessionKey,
+    human: i64,
+    text: &str,
+) -> bool {
+    let route = match app.shared.engine_flag.try_direct(key) {
+        Ok(route @ Route::Here(_)) => route,
+        Ok(Route::Journaled) | Err(_) => return false,
+    };
+    let _direct = app.shared.engine_flag.confirm_on_drop(route);
+    // A stopped conversation's returns wait for its resume.
+    if app.shared.store.stop_fenced(key).unwrap_or(true) {
+        return false;
     }
-    let sent = send();
-    if !sent {
-        tracing::warn!(dedup, "Retained return's worker is gone; kept retained");
+    let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
+        return false;
+    };
+    // No worker: known unsent, it stays retained.
+    let Ok(worker) = app.worker_for(key).await else {
+        return false;
+    };
+    let store = &app.shared.store;
+    if !store
+        .engine_flag_return_move(&dedup, ",retained,", "handing")
+        .unwrap_or(false)
+    {
+        return false;
     }
-    if let Err(error) = store.engine_flag_return_settle(dedup, sent) {
-        // Left handing: the next pass keeps it uncertain.
+    let queued = QueuedTurn {
+        flag_return: Some(dedup.clone()),
+        request: TurnRequest {
+            session_key: key,
+            from_user_id: human,
+            prompt: format!(
+                "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+            ),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        },
+        chat_kind: "conversation".into(),
+        update_id: None,
+        conversation_input: None,
+        workflow_return: None,
+        tribu_admission: None,
+        general_tribu: None,
+        general_quota: None,
+        general_goal: None,
+        goal: None,
+        nexus: None,
+        merge: None,
+        stop_resume: None,
+        interaction: None,
+        admission_epoch: epoch,
+    };
+    // The channel hands the turn back when the worker is gone: known
+    // unsent, retained again under the same id. A failed write leaves the
+    // row to the worker's outcome, or to the next start's recovery.
+    let sent = worker.sender.send(queued).is_ok();
+    let to = if sent { "queued" } else { "retained" };
+    if let Err(error) = store.engine_flag_return_move(&dedup, ",handing,", to) {
         tracing::error!(
             dedup,
             sent,
             "Retained return's hand-off not recorded: {error:#}"
         );
     }
+    sent
 }
 
 /// Runs an update this engine accepted (after its owner was resolved).

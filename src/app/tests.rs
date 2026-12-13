@@ -720,6 +720,7 @@ async fn maintenance_hold_blocks_queued_turn_and_public_admission() {
         Arc::new(StdMutex::new(None)),
         Arc::new(StdMutex::new(None)),
         QueuedTurn {
+            flag_return: None,
             request: sample_turn_request(key),
             chat_kind: "private".into(),
             update_id: None,
@@ -4111,6 +4112,7 @@ async fn retired_queue_packet_never_runs_after_stop_release() {
     let update:crate::telegram::Update=serde_json::from_value(serde_json::json!({"update_id":10,"message":{"message_id":1,"date":1,"chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Synthetic"},"message_thread_id":7,"text":"slow attachment"}})).unwrap();
     app.shared.store.admit_update(&update).unwrap();
     let packet = QueuedTurn {
+        flag_return: None,
         request: sample_turn_request(key),
         chat_kind: "private".into(),
         update_id: None,

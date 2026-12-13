@@ -638,6 +638,7 @@ async fn enqueue(
     if worker
         .sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: entry,
                 from_user_id: human,
