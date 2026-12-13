@@ -20,7 +20,7 @@ from activity_indicator import Native
 
 MAPPING = {
     'gpt-6.1-sol': 'gpt-6.2-sol', 'gpt-6-sol': 'gpt-6.2-sol',
-    'gpt-6-astra': 'gpt-6.2-astra', 'gpt-6.1-astra': 'gpt-6.2-astra',
+    'gpt-6-astra': 'gpt-6.3-astra', 'gpt-6.1-astra': 'gpt-6.3-astra', 'gpt-6.2-astra': 'gpt-6.3-astra',
 }
 SCHEMA = 'telecodex.owner-model-migration/v4'
 LIMIT = 512

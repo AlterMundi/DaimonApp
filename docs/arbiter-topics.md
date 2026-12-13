@@ -91,7 +91,7 @@ database.
 
      ```toml
      # <codex home>/sabio-astra.config.toml
-     model = "gpt-6.2-astra"
+     model = "gpt-6.3-astra"
      model_provider = "openai"
      [agents]
      default_subagent_model = "gpt-6.1-terra"

@@ -54,6 +54,19 @@ class Cases(unittest.TestCase):
         self.c.execute('UPDATE sessions SET model="gpt-6.2-astra" WHERE id=1');self.c.commit()
         with self.assertRaisesRegex(ValueError,'concurrent_model'):self.apply(self.plan)
 
+    def test_default_mapping_moves_astra_to_the_newest_release(self):
+        class Astra(Metadata):
+            def rpc(self, method, params):
+                if method == 'model/list':
+                    return {'data': [{'model': model, 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]}
+                                     for model in ('gpt-6.2-sol', 'gpt-6.3-astra')], 'nextCursor': None}
+                return super().rpc(method, params)
+        self.c.execute('UPDATE sessions SET model="gpt-6.2-astra",reasoning_effort="high" WHERE id=1');self.c.commit()
+        plan = migration.prepare(self.config, Astra(), ['pinned'])
+        self.assertEqual([(c['id'], c['target']) for c in plan['changes']], [(1, 'gpt-6.3-astra')])
+        self.assertEqual(self.apply(plan, Astra())['count'], 1)
+        self.assertEqual(self.c.execute('SELECT model,reasoning_effort FROM sessions WHERE id=1').fetchone(), ('gpt-6.3-astra', 'high'))
+
     def test_changed_native_binding_refuses(self):
         self.c.execute('UPDATE sessions SET codex_thread_id="replacement" WHERE id=1');self.c.commit()
         with self.assertRaisesRegex(ValueError,'binding_changed'):self.apply(self.plan)
