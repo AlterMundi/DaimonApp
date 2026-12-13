@@ -496,6 +496,18 @@ window.Conversation = (() => {
       const ordered=chronological.filter(box=>!attached.has(box) && !box.dataset.claudeReplyTo)
         .flatMap(box=>[box,...(groups.get(box)||[])])
         .flatMap(box=>claudeReplies.has(box.dataset.inputId)?[box,claudeReplies.get(box.dataset.inputId)]:[box]);
+      // Indent a reply only when it is placed out of order: other messages came
+      // between the message it answers and the reply itself.
+      const position=new Map(chronological.map((box,index)=>[box,index]));
+      const outOfOrder=(anchor,reply,siblings)=>chronological.slice(position.get(anchor)+1,position.get(reply))
+        .some(box=>!siblings.includes(box));
+      const nested=new Set();
+      for(const [anchor,replies] of groups)for(const reply of replies)if(outOfOrder(anchor,reply,replies))nested.add(reply);
+      for(const box of chronological){
+        const reply=claudeReplies.get(box.dataset.inputId);
+        if(reply&&reply!==box&&outOfOrder(box,reply,groups.get(box)||[]))nested.add(reply);
+      }
+      for(const box of chronological){if(nested.has(box))box.dataset.nested="true";else delete box.dataset.nested;}
       // Move existing nodes only: expanded text, media, focus and drafts stay intact.
       ordered.forEach((box,index)=>{if(timeline.children[index]!==box)timeline.insertBefore(box,timeline.children[index]||null);});
     }
