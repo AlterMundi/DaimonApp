@@ -643,7 +643,7 @@ impl TelegramClient {
 
     pub async fn send_message_draft(&self, request: SendMessageDraft) -> Result<bool> {
         let chat_id = request.chat_id;
-        self.post_outbound(chat_id, "sendMessageDraft", Some(&request))
+        self.post_outbound_lane(chat_id, "sendMessageDraft", Some(&request), true)
             .await
     }
 
@@ -923,7 +923,26 @@ impl TelegramClient {
         T: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        self.outbound.wait(chat_id).await;
+        self.post_outbound_lane(chat_id, method, payload, false)
+            .await
+    }
+
+    async fn post_outbound_lane<T, R>(
+        &self,
+        chat_id: i64,
+        method: &str,
+        payload: Option<&T>,
+        draft: bool,
+    ) -> Result<R>
+    where
+        T: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        if draft {
+            self.outbound.wait_draft(chat_id).await;
+        } else {
+            self.outbound.wait(chat_id).await;
+        }
         let result = self.post(method, payload).await;
         if let Err(error) = &result {
             self.outbound.note_retry_after(chat_id, error).await;
@@ -1435,10 +1454,18 @@ impl Default for OutboundRateLimiter {
 
 impl OutboundRateLimiter {
     async fn wait(&self, chat_id: i64) {
+        self.wait_lane(chat_id, false).await;
+    }
+
+    async fn wait_draft(&self, chat_id: i64) {
+        self.wait_lane(chat_id, true).await;
+    }
+
+    async fn wait_lane(&self, chat_id: i64, draft: bool) {
         loop {
             let next = {
                 let mut state = self.state.lock().await;
-                state.acquire(chat_id, Instant::now())
+                state.acquire_lane(chat_id, draft, Instant::now())
             };
             match next {
                 Ok(()) => return,
@@ -1468,24 +1495,49 @@ impl OutboundRateLimiter {
 struct OutboundLimiterState {
     next_global_at: Option<Instant>,
     next_chat_at: HashMap<i64, Instant>,
+    next_draft_at: HashMap<i64, Instant>,
 }
 
 impl OutboundLimiterState {
+    #[cfg(test)]
     fn acquire(&mut self, chat_id: i64, now: Instant) -> std::result::Result<(), Instant> {
-        let slot = self.next_available_at(chat_id, now);
+        self.acquire_lane(chat_id, false, now)
+    }
+
+    #[cfg(test)]
+    fn acquire_draft(&mut self, chat_id: i64, now: Instant) -> std::result::Result<(), Instant> {
+        self.acquire_lane(chat_id, true, now)
+    }
+
+    fn acquire_lane(
+        &mut self,
+        chat_id: i64,
+        draft: bool,
+        now: Instant,
+    ) -> std::result::Result<(), Instant> {
+        let slot = self.next_available_at(chat_id, draft, now);
         if slot > now {
             return Err(slot);
         }
         self.next_global_at =
             Some(now + Duration::from_millis(TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS));
-        self.next_chat_at
-            .insert(chat_id, now + outbound_interval_for_chat(chat_id));
+        let lane = if draft {
+            &mut self.next_draft_at
+        } else {
+            &mut self.next_chat_at
+        };
+        lane.insert(chat_id, now + outbound_interval_for_chat(chat_id));
         Ok(())
     }
 
-    fn next_available_at(&self, chat_id: i64, now: Instant) -> Instant {
+    fn next_available_at(&self, chat_id: i64, draft: bool, now: Instant) -> Instant {
         let next_global = self.next_global_at.unwrap_or(now);
-        let next_chat = self.next_chat_at.get(&chat_id).copied().unwrap_or(now);
+        let lane = if draft {
+            &self.next_draft_at
+        } else {
+            &self.next_chat_at
+        };
+        let next_chat = lane.get(&chat_id).copied().unwrap_or(now);
         next_global.max(next_chat).max(now)
     }
 
@@ -1494,6 +1546,8 @@ impl OutboundLimiterState {
         self.next_global_at = Some(self.next_global_at.unwrap_or(now).max(until));
         let next_chat = self.next_chat_at.entry(chat_id).or_insert(now);
         *next_chat = (*next_chat).max(until);
+        let next_draft = self.next_draft_at.entry(chat_id).or_insert(now);
+        *next_draft = (*next_draft).max(until);
     }
 }
 
@@ -2174,6 +2228,66 @@ mod rate_limit_tests {
         assert_eq!(
             state
                 .acquire(-100123, queued_at)
+                .unwrap_err()
+                .duration_since(now),
+            Duration::from_secs(8)
+        );
+    }
+
+    #[test]
+    fn outbound_limiter_draft_does_not_block_message_per_chat_window() {
+        for (chat_id, interval_ms) in [
+            (123, TELEGRAM_PRIVATE_OUTBOUND_INTERVAL_MS),
+            (-100123, TELEGRAM_GROUP_OUTBOUND_INTERVAL_MS),
+        ] {
+            let mut state = OutboundLimiterState::default();
+            let now = Instant::now();
+
+            assert_eq!(state.acquire_draft(chat_id, now), Ok(()));
+            // A final reply in the same chat only respects the 40 ms global spacing,
+            // never the draft's 1 s / 3.5 s per-chat window.
+            let msg_wait = state.acquire(chat_id, now).unwrap_err();
+            assert_eq!(
+                msg_wait.duration_since(now),
+                Duration::from_millis(TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS)
+            );
+            assert_eq!(state.acquire(chat_id, msg_wait), Ok(()));
+            // A second draft in the same chat still waits the full per-chat window.
+            let draft_wait = state.acquire_draft(chat_id, msg_wait).unwrap_err();
+            assert_eq!(
+                draft_wait.duration_since(now),
+                Duration::from_millis(interval_ms)
+            );
+        }
+    }
+
+    #[test]
+    fn outbound_limiter_message_does_not_block_draft_per_chat_window() {
+        let mut state = OutboundLimiterState::default();
+        let now = Instant::now();
+
+        assert_eq!(state.acquire(-100123, now), Ok(()));
+        let draft_wait = state.acquire_draft(-100123, now).unwrap_err();
+        assert_eq!(
+            draft_wait.duration_since(now),
+            Duration::from_millis(TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS)
+        );
+        assert_eq!(state.acquire_draft(-100123, draft_wait), Ok(()));
+    }
+
+    #[test]
+    fn outbound_limiter_backoff_applies_to_both_messages_and_drafts() {
+        let mut state = OutboundLimiterState::default();
+        let now = Instant::now();
+        state.backoff(-100123, now, 7);
+
+        assert_eq!(
+            state.acquire(-100123, now).unwrap_err().duration_since(now),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            state
+                .acquire_draft(-100123, now)
                 .unwrap_err()
                 .duration_since(now),
             Duration::from_secs(8)

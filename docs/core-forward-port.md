@@ -69,6 +69,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 | `df06d3b4` | #1563 | session_request results return to a Claude-served general as a turn | covered | In the core a consultation's return is an original of the consulting conversation, queued and run like any other whatever its harness (F2; `engine/control.rs` `queue_return`) | |
 | `958f3f6e` | #1558 | A new topic's default harness is replaced by an available one when the default is quota-exhausted | n/a | The core never takes a harness from a default or chooses another provider on quota (A.3, F3, F9): a conversation's harness changes only by an explicit attributed `select_harness`, and quota is a `refused_before_work` kept on its session | |
 | `43682a42` | #1564 | A portable conversation page bounds per-topic goal evidence (Claude general with many enrolled topics) | n/a | The core's controller has no multi-topic conversation page (its operations are goal get/set/clear and consult on the session's own conversation, A.3); the bound belongs to the old controller's read | |
+| `226b2672` | #1574 | Telegram `sendMessageDraft` uses its own per-chat pacing lane so streaming drafts do not block final replies while keeping shared 40 ms global spacing and 429 backoff | issue | The new entry (`crates/daimon-test-entry`) needs the matching draft pacing separation and test on the Refactor latency track | #1573 |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
 #1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
