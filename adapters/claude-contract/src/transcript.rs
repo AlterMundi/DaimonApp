@@ -96,9 +96,10 @@ pub struct Cursor {
     offset: u64,
     lines: u64,
     tail: Vec<u8>,
-    /// The last complete line counted: the boundary an anchor taken now
-    /// stands after (see [`Cursor::boundary`]).
-    last_line: Vec<u8>,
+    /// FNV-1a of every byte counted (the whole prefix up to the offset),
+    /// kept incrementally: what an anchor taken now stands after (see
+    /// [`Cursor::boundary`]).
+    prefix: u64,
     /// The transcript ends with an incomplete line now.
     partial: bool,
     /// The last count succeeded.
@@ -109,21 +110,16 @@ pub struct Cursor {
 
 impl Cursor {
     /// A reference to the exact boundary the last count stands at: the
-    /// offset after the last complete line, that line's length and a
-    /// stable hash of it (FNV-1a), or the start of an empty transcript.
-    /// None when the transcript ends with an incomplete line (that line
-    /// may become anything) or the count failed: what is anchored there
-    /// stays unconfirmed.
+    /// length of the whole prefix before it (every complete line) and a
+    /// stable hash of that prefix (FNV-1a, kept incrementally). None when
+    /// the transcript ends with an incomplete line (that line may become
+    /// anything) or the count failed: what is anchored there stays
+    /// unconfirmed.
     pub fn boundary(&self) -> Option<String> {
         if self.partial || !self.known {
             return None;
         }
-        Some(format!(
-            "v2:{}:{}:{:016x}",
-            self.offset,
-            self.last_line.len(),
-            fnv(&self.last_line)
-        ))
+        Some(format!("v3:{}:{:016x}", self.offset, self.prefix))
     }
 
     /// The same count as [`lines`] (a last line without its newline
@@ -168,7 +164,7 @@ impl Cursor {
         self.path = path.to_string();
         (self.dev, self.ino, self.offset, self.lines) = (dev, ino, 0, 0);
         self.tail.clear();
-        self.last_line.clear();
+        self.prefix = FNV_BASIS;
         self.partial = false;
     }
 
@@ -192,11 +188,7 @@ impl Cursor {
         self.lines += new[..complete]
             .iter()
             .fold(0, |n, b| n + u64::from(*b == b'\n'));
-        if complete > 0 {
-            let body = &new[..complete - 1];
-            let start = body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-            self.last_line = body[start..].to_vec();
-        }
+        self.prefix = fnv_more(self.prefix, &new[..complete]);
         self.partial = complete < new.len();
         self.offset += complete as u64;
         let mut tail = std::mem::take(&mut self.tail);
@@ -209,18 +201,24 @@ impl Cursor {
 }
 
 /// FNV-1a, 64 bits: stable across builds, so a journal written by one
-/// release is read by the next.
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    })
+/// release is read by the next; extendable byte by byte.
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv_more(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The user prompts and the positions of anchor references, from one read
-/// of the transcript (review of #1579 r2). A reference is placed where its
-/// boundary line is, verified at its recorded offset or else found once
-/// and only once in the file; anything else (an old journal's reference, a
-/// boundary line gone or repeated) is unknown, None.
+/// of the transcript (review of #1579 r2, r3). A reference names the whole
+/// prefix the transcript held before the send (its length and hash); it is
+/// placed only where the transcript still begins with exactly that prefix,
+/// ending at a line boundary, and its position is the number of lines in
+/// it. Prepended or rewritten history, an old journal's reference, or
+/// anything else not verifiable is unknown (None): the attempt stays
+/// unconfirmed. No line is matched on its own, so no copy of a line can
+/// stand in for the boundary.
 pub fn history_with_anchors(
     journal: &Journal,
     refs: &[String],
@@ -241,37 +239,22 @@ pub fn history_with_anchors(
         })
         .filter(|(_, t)| !t.trim().is_empty())
         .collect();
-    // Complete lines: (end offset after its newline, line bytes).
-    let mut lines = Vec::new();
-    let mut start = 0;
-    for (i, b) in body.iter().enumerate() {
-        if *b == b'\n' {
-            lines.push((i + 1, &body[start..i]));
-            start = i + 1;
-        }
-    }
     let place = |r: &String| -> Option<u64> {
         let mut parts = r.split(':');
-        if parts.next() != Some("v2") {
+        if parts.next() != Some("v3") {
             return None;
         }
-        let offset: usize = parts.next()?.parse().ok()?;
         let len: usize = parts.next()?.parse().ok()?;
         let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
-        if offset == 0 && len == 0 {
-            return Some(0);
+        if parts.next().is_some() || len > body.len() {
+            return None;
         }
-        let same = |l: &[u8]| l.len() == len && fnv(l) == hash;
-        if let Ok(i) = lines.binary_search_by_key(&offset, |(end, _)| *end)
-            && same(lines[i].1)
-        {
-            return Some(i as u64 + 1);
+        let prefix = &body[..len];
+        if len > 0 && prefix.last() != Some(&b'\n') {
+            return None;
         }
-        let mut found = lines.iter().enumerate().filter(|(_, (_, l))| same(l));
-        match (found.next(), found.next()) {
-            (Some((i, _)), None) => Some(i as u64 + 1),
-            _ => None,
-        }
+        (fnv_more(FNV_BASIS, prefix) == hash)
+            .then(|| prefix.iter().fold(0, |n, b| n + u64::from(*b == b'\n')))
     };
     (history, refs.iter().map(place).collect())
 }
@@ -361,38 +344,25 @@ mod tests {
         )
     }
 
-    /// Review of #1579 (r1 and r2), P1: a steer is credited only by an
-    /// entry after the exact boundary it was sent at. The boundary is the
-    /// last complete line then (an entry with no uuid included), found at
-    /// its offset or, after a rewrite, once in the file; one that cannot be
-    /// verified leaves the attempt unconfirmed. An earlier identical prompt
-    /// (even one written last, with no uuid) credits nothing; a later one
-    /// credits one attempt.
+    /// Review of #1579 (r1, r2, r3), P1: a steer is credited only by an
+    /// entry after the exact prefix the transcript held when it was sent.
+    /// The reference is the whole prefix (length and hash, kept
+    /// incrementally); it is verified only where the transcript still
+    /// begins with it. A rewrite that prepends context (which can move an
+    /// earlier copy of the last line to the old boundary's offset) is not
+    /// verifiable, so nothing is credited; a genuine entry after a
+    /// verified prefix credits one.
     #[test]
-    fn only_an_entry_after_the_exact_boundary_credits_a_steer() {
+    fn only_an_entry_after_the_exact_prefix_credits_a_steer() {
         use daimon_adapter_kit::Journal;
         use daimon_adapter_kit::driver::credit;
         use daimon_adapter_kit::journal::JAttempt;
         use daimon_core::contract::SteerAck;
         use daimon_core::ids::AttemptId;
         let dir = std::env::temp_dir().join(format!("transcript-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let path = dir.join("t.jsonl");
-        let bare = |text: &str| {
-            format!(
-                "{}\n",
-                serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } })
-            )
-        };
-        // Before the steer: an earlier "seguí" with a uuid, an answer, and
-        // a last "seguí" written with no uuid.
-        let before = entry("user", "a", "seguí") + &entry("assistant", "b", "ok") + &bare("seguí");
-        assert!(std::fs::write(&path, &before).is_ok());
-        let mut cursor = Cursor::default();
-        let anchor = cursor.lines(path.to_str());
-        let reference = cursor.boundary();
-        assert_eq!(anchor, Some(3));
-        assert!(reference.is_some());
         let journal = Journal {
             transcript: path.to_str().map(str::to_string),
             ..Journal::default()
@@ -415,43 +385,70 @@ mod tests {
             credit(&history, &mut used, &claims, &mut a);
             usize::from(a[0].ack == Some(SteerAck::Incorporated))
         };
+        let bare = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } })
+            )
+        };
+        // SabioAstra's case: a marker, "seguí", an identical marker.
+        let marker = entry("assistant", "m", "marker");
+        let before = marker.clone() + &bare("seguí") + &marker;
+        assert!(std::fs::write(&path, &before).is_ok());
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.lines(path.to_str()), Some(3));
+        let reference = cursor.boundary();
+        assert!(reference.as_deref().is_some_and(|r| r.starts_with("v3:")));
         assert_eq!(
             credited(reference.as_ref()),
             0,
             "nothing after the boundary yet"
         );
-        // A rewrite moves everything (the boundary line found once).
-        let rewritten = entry("assistant", "x", "context") + &before;
-        assert!(std::fs::write(&path, &rewritten).is_ok());
+        // Prepended context as long as the marker and "seguí": the first
+        // marker now sits where the last one was, the old "seguí" after it.
+        let context = format!("{}\n", "x".repeat(marker.len() + bare("seguí").len() - 1));
+        let shifted = context + &before;
+        assert!(std::fs::write(&path, &shifted).is_ok());
         assert_eq!(
             credited(reference.as_ref()),
             0,
             "the earlier seguí never credits"
         );
-        // A later verifiable entry credits one.
-        assert!(std::fs::write(&path, rewritten.clone() + &entry("user", "c", "seguí")).is_ok());
-        assert_eq!(credited(reference.as_ref()), 1);
-        // The boundary line repeated: unknown, unconfirmed.
-        assert!(
-            std::fs::write(
-                &path,
-                rewritten.clone() + &bare("seguí") + &entry("user", "d", "seguí")
-            )
-            .is_ok()
+        assert!(std::fs::write(&path, shifted + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(
+            credited(reference.as_ref()),
+            0,
+            "an unverifiable prefix credits nothing"
         );
+        // The prefix intact and a genuine entry after it: one.
+        assert!(std::fs::write(&path, before.clone() + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(credited(reference.as_ref()), 1);
+        // The prefix intact but rewritten inside (same length): nothing.
+        let edited = before.replacen("marker", "markes", 1) + &entry("user", "c", "seguí");
+        assert!(std::fs::write(&path, edited).is_ok());
         assert_eq!(credited(reference.as_ref()), 0);
-        // An old journal's reference (a uuid) cannot be verified.
-        assert_eq!(credited(Some(&"b".to_string())), 0);
+        // An incremental count gives the same reference as a fresh one.
+        assert!(std::fs::write(&path, &before).is_ok());
+        let mut grown = Cursor::default();
+        assert!(std::fs::write(&path, marker.clone()).is_ok());
+        assert_eq!(grown.lines(path.to_str()), Some(1));
+        assert!(std::fs::write(&path, &before).is_ok());
+        assert_eq!(grown.lines(path.to_str()), Some(3));
+        assert_eq!(grown.boundary(), reference);
+        // Old journals' references (a line hash, a uuid) are unconfirmed.
+        assert!(std::fs::write(&path, before.clone() + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(credited(Some(&"v2:0:0:0".to_string())), 0);
+        assert_eq!(credited(Some(&"m".to_string())), 0);
         // A partial last line at the send: no reference.
         assert!(std::fs::write(&path, before.clone() + "{\"type\":\"user\"").is_ok());
-        let mut c2 = Cursor::default();
-        assert_eq!(c2.lines(path.to_str()), Some(4));
-        assert_eq!(c2.boundary(), None);
+        let mut partial = Cursor::default();
+        assert_eq!(partial.lines(path.to_str()), Some(4));
+        assert_eq!(partial.boundary(), None);
         // An empty transcript: the start, verified.
         let empty = dir.join("e.jsonl");
-        let mut c3 = Cursor::default();
-        assert_eq!(c3.lines(empty.to_str()), Some(0));
-        assert_eq!(c3.boundary().as_deref(), Some("v2:0:0:cbf29ce484222325"));
+        let mut start = Cursor::default();
+        assert_eq!(start.lines(empty.to_str()), Some(0));
+        assert_eq!(start.boundary().as_deref(), Some("v3:0:cbf29ce484222325"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
