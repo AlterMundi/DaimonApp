@@ -33,7 +33,7 @@ export async function loadAcpSession(request, initialized, { cwd, mcpServers, se
 
 export async function runAcpTurn({
   binary, args, cwd, env, text, beforeSubmit, signal, openSession,
-  unavailable, openFailure, allowLargeCommandList = false, selectPermission, instructions, images = [],
+  unavailable, openFailure, allowLargeCommandList = false, compactOversizedToolCalls = false, selectPermission, instructions, images = [],
   onInputAccepted, onToolUpdate, interruptSignal, allowLongTurn, onPromptRequest, afterPrompt,
   startPromptRequests, preserveMessageBoundaries = false, promptQuota, quotaBeforeWork = false,
 }) {
@@ -101,7 +101,7 @@ export async function runAcpTurn({
       // Leave time for the worker to close and return its receipt to Gateway.
       cancellationDeadline = setTimeout(() => child.kill('SIGKILL'), 2_500);
     }
-    const replies = acpFrames(child.stdout, { allowLargeCommandList });
+    const replies = acpFrames(child.stdout, { allowLargeCommandList, compactOversizedToolCalls });
     let nextId = 0;
     const promptRequests = new Map();
     async function send(message, onWritten) {

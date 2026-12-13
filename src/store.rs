@@ -66,8 +66,8 @@ mod late_originals;
 mod silence;
 pub(crate) use gateway_goals::GOAL_CHANNEL;
 pub(crate) use silence::{
-    CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, WaitingOriginal,
-    cause_words, human_channel,
+    CircuitIncident, CircuitOutcome, CircuitPolicy, WaitingOriginal, cause_words,
+    circuit_probe_after, human_channel,
 };
 mod live_context;
 mod live_tasks;

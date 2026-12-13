@@ -8,8 +8,7 @@
 //! See docs/silence-supervision.md.
 use super::*;
 use crate::store::{
-    CIRCUIT_PROBE_AFTER_SECONDS, CircuitIncident, CircuitOutcome, CircuitPolicy, cause_words,
-    human_channel,
+    CircuitIncident, CircuitOutcome, CircuitPolicy, cause_words, circuit_probe_after, human_channel,
 };
 
 /// A circuit whose last failure is older than this no longer speaks for the
@@ -119,8 +118,9 @@ pub(super) fn observe(
 }
 
 /// Whether automatic rounds into this topic are withheld.
-/// After `CIRCUIT_PROBE_AFTER_SECONDS` without a new failure the circuit is half
-/// open: one automatic round may go through as a probe. A failed probe counts
+/// After `circuit_probe_after` (120 s, doubling per failed probe up to an hour)
+/// without a new failure the circuit is half open: one automatic round may go
+/// through as a probe. A failed probe counts
 /// on the same incident and closes the gate again; a completed one closes the
 /// circuit. Retained originals therefore never wait for the next human
 /// message once the cause has cleared.
@@ -135,7 +135,7 @@ pub(super) fn automatic_held(shared: &AppShared, key: SessionKey) -> bool {
 }
 
 fn probe_due(incident: &CircuitIncident, now: i64) -> bool {
-    now - incident.last_failure_at >= CIRCUIT_PROBE_AFTER_SECONDS
+    now - incident.last_failure_at >= circuit_probe_after(incident.failures)
 }
 
 /// The circuit only speaks for the session while its failures are recent.
@@ -864,5 +864,18 @@ mod tests {
         let open = incident("boom", 1_000);
         assert!(!probe_due(&open, 1_030));
         assert!(probe_due(&open, 1_000 + 120));
+        // Each failed probe doubles the quiet time, up to an hour.
+        let failing = CircuitIncident {
+            failures: 5,
+            ..open.clone()
+        };
+        assert!(!probe_due(&failing, 1_000 + 479));
+        assert!(probe_due(&failing, 1_000 + 480));
+        let storm = CircuitIncident {
+            failures: 654,
+            ..open
+        };
+        assert!(!probe_due(&storm, 1_000 + 3_599));
+        assert!(probe_due(&storm, 1_000 + 3_600));
     }
 }

@@ -75,6 +75,12 @@ While a circuit is open:
   originals, may probe it again. A failed probe counts on the same incident and
   restarts the wait; a completed one closes the circuit. Retained originals no
   longer wait for the next human message once the cause has cleared.
+- each failed probe doubles that wait (`circuit_probe_after`: 2, 4, 8, 16, 32
+  minutes, then at most an hour, `CIRCUIT_PROBE_MAX_SECONDS`). A cause that does
+  not clear by itself therefore costs about one automatic round per hour, never
+  a round every few minutes for days (the Antigravity topic, 2026-12-10..13:
+  about 640 redeliveries into a session that could not open). The circuit is
+  never abandoned, and a human message still goes through at once.
 
 A Claude Code native `/goal` that continues inside the console is not stopped by
 this circuit; only Gateway-issued rounds are.
@@ -178,7 +184,7 @@ incidents; `input circuit close TOPIC` closes one after its cause is fixed.
 `interval_seconds` (2), `status_after_seconds` (10), `failure_threshold` (3),
 `failure_window_seconds` (60) and `projection`, an owner-only path where each
 pass writes a text-free `telecodex.gateway-supervision/v1` projection (open
-circuits with counts, number of originals still silent).
+circuits with counts and `next_probe_at`, number of originals still silent).
 
 ## Independent observer
 
