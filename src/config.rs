@@ -37,6 +37,11 @@ pub struct Config {
     /// engine's and no flag store is opened.
     #[serde(default)]
     pub engine_flag: Option<crate::engine_flag::EngineFlagConfig>,
+    /// Retired: the Cluster preventive SysOps pass runs from its own daily
+    /// user timer (`daimon-cluster-preventive-sysops.timer`), not from
+    /// Heartbeat Reports. Read only so that a stale key is reported as ignored.
+    #[serde(default)]
+    pub heartbeat_preventive_sysops: Option<bool>,
 }
 
 /// Configuration consumed by the polling process. The same file may also
@@ -376,6 +381,14 @@ impl Config {
             if !profile_keys.insert(profile.key()) {
                 bail!("Duplicate native model profile for a conversation");
             }
+        }
+        if self.heartbeat_preventive_sysops.is_some() {
+            static RETIRED: std::sync::Once = std::sync::Once::new();
+            RETIRED.call_once(|| {
+                tracing::warn!(
+                    "heartbeat_preventive_sysops is ignored: the Cluster preventive SysOps pass runs from its own daily user timer (daimon-cluster-preventive-sysops.timer); remove the key"
+                )
+            });
         }
         if let Some(voice) = &self.voice {
             voice.validate()?;
@@ -871,11 +884,21 @@ mod tests {
     }
 
     #[test]
+    fn retired_preventive_sysops_key_still_parses_and_is_ignored() {
+        let config: Config = toml::from_str(
+            "heartbeat_preventive_sysops = true\n[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n",
+        )
+        .unwrap();
+        assert_eq!(config.heartbeat_preventive_sysops, Some(true));
+    }
+
+    #[test]
     fn portable_defaults_require_explicit_auxiliary_opt_in() {
         let config: Config =
             toml::from_str("[telegram]\nbot_token = 'synthetic'\n[codex]\ndefault_cwd = '/tmp'\n")
                 .unwrap();
         assert!(!config.background_maintenance);
+        assert!(config.heartbeat_preventive_sysops.is_none());
         assert!(!config.telegram.lifecycle_notifications);
         assert!(!config.telegram.capture_message_reactions);
         assert!(config.telegram.acknowledge_human_messages);
