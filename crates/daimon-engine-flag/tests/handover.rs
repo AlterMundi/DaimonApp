@@ -506,7 +506,10 @@ fn compaction_keeps_what_the_owner_has_not_taken() {
     let mut s = FlagStore::memory().unwrap();
     human(&mut s, Engine::New, "a", 1);
     human(&mut s, Engine::New, "b", 2);
-    s.claim(Engine::Old, 3, 1).unwrap();
+    let taken = s.claim(Engine::Old, 3, 1).unwrap();
+    // Claimed but not applied yet: kept (cross-check item 3).
+    assert_eq!(s.compact(1_000, 10).unwrap(), 0);
+    s.ack(Engine::Old, taken[0].seq).unwrap();
     assert_eq!(s.compact(1_000, 10).unwrap(), 1);
     assert_eq!(s.journal(&key()).unwrap().len(), 1);
     assert_eq!(Step::Flipped.previous(), Some(Step::Verified));

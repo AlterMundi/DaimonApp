@@ -22,8 +22,8 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
-    Admission, ConversationKey, Engine, EventKind, FlagStore, JournalEntry, Obligation,
-    ObligationEvent,
+    Admission, ConversationKey, EffectAdmission, Engine, EventKind, FlagStore, JournalEntry,
+    Obligation, ObligationEvent,
 };
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -398,10 +398,26 @@ impl EngineFlag {
         let open_ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
         for id in store.engine_flag_reconcile_requests(&open_ids, &withdrawn)? {
             if let Some((_, requester)) = open.iter().find(|(o, _)| *o == id) {
-                self.with(|s| s.withdraw(requester, Some(&id), now()))?;
+                self.withdraw(requester, std::slice::from_ref(&id))?;
             }
         }
         Ok(())
+    }
+
+    /// The requester withdrew these obligations (its store says so).
+    pub(crate) fn withdraw(&self, requester: &ConversationKey, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.with(|s| s.withdraw(requester, Some(id), now()))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this engine may apply an event's effect to a requester it
+    /// owns: the ledger orders its first admission against the requester's
+    /// withdrawal (cross-check item 5).
+    pub(crate) fn admit_effect(&self, event_id: &str) -> Result<EffectAdmission> {
+        self.with(|s| s.admit_effect(event_id, Engine::Old, now()))?
+            .context("Engine flag not configured")
     }
 
     /// The requester's receipt of an event (once; a second call returns the

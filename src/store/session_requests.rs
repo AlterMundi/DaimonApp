@@ -587,12 +587,17 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
             |row| row.get(0),
         )?;
         let request: SessionRequest = serde_json::from_str(&raw)?;
-        let current = if author["dependency_status"] == "progress" {
-            phase.as_deref() == Some("requested")
-        } else {
-            phase.as_deref() == Some("returned")
-                && request.return_instruction.as_deref() == Some(i.id.as_str())
-        };
+        // A return the ledger admitted before the request was withdrawn
+        // (cross-check item 5) runs once the stop has released, as on the
+        // new core; the request itself stays withdrawn.
+        let released = author["ledger_admitted"] == true && phase.as_deref() == Some("withdrawn");
+        let current = released
+            || if author["dependency_status"] == "progress" {
+                phase.as_deref() == Some("requested")
+            } else {
+                phase.as_deref() == Some("returned")
+                    && request.return_instruction.as_deref() == Some(i.id.as_str())
+            };
         let parent = instruction_on(conn, &request.parent_instruction, human)?;
         return Ok(current
             && (parent.target_execution.is_none() || current_return_parent_on(conn, &parent)?));
@@ -2819,7 +2824,7 @@ impl Store {
         text: &str,
         executor: SessionKey,
         config: &crate::interaction::InteractionConfig,
-        withdrawn: bool,
+        ledger: Option<bool>,
     ) -> Result<CrossReturn> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
@@ -2833,7 +2838,7 @@ impl Store {
             status,
             text,
             executor,
-            withdrawn,
+            ledger,
         )?;
         tx.commit()?;
         Ok(applied)
@@ -2945,6 +2950,13 @@ pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Optio
 /// takes no return. Else the return is admitted under `cross:<event>`; a
 /// completed event returns the request with it, a progress or an
 /// unconfirmed final leaves it open.
+///
+/// `ledger` is the ledger's one decision for the event (cross-check item 5,
+/// the same one the new core applies): `Some(false)`, withdrawn first, is
+/// suppressed with the same receipt on both engines; `Some(true)`, admitted
+/// first, always creates the return, and a later withdrawal or stop only
+/// holds its execution (the request keeps its phase, which
+/// `session_input_allowed_on` checks). `None`: no decision, the native checks.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cross_return_on(
     tx: &Connection,
@@ -2956,7 +2968,7 @@ pub(crate) fn cross_return_on(
     status: &str,
     text: &str,
     executor: SessionKey,
-    withdrawn: bool,
+    ledger: Option<bool>,
 ) -> Result<CrossReturn> {
     let found: Option<(String, String, i64)> = tx
         .query_row(
@@ -2974,17 +2986,17 @@ pub(crate) fn cross_return_on(
     let mut call: SessionRequest = serde_json::from_str(&raw)?;
     // The requester withdrew it on either engine (the ledger says so, review
     // r10): this store's row follows, and no return is admitted.
-    if withdrawn && phase == "requested" {
+    if ledger == Some(false) {
         tx.execute(
             "UPDATE interaction_session_requests SET phase='withdrawn' WHERE id=?1 AND phase='requested'",
             [request],
         )?;
         return Ok(CrossReturn::Suppressed("request withdrawn".into()));
     }
-    if phase != "requested" {
+    if ledger.is_none() && phase != "requested" {
         return Ok(CrossReturn::Suppressed(format!("request {phase}")));
     }
-    if current_epoch(tx, human)? != call.epoch {
+    if ledger.is_none() && current_epoch(tx, human)? != call.epoch {
         return Ok(CrossReturn::Suppressed("admission epoch changed".into()));
     }
     let parent = instruction_on(tx, &call.parent_instruction, human)?;
@@ -3018,6 +3030,9 @@ pub(crate) fn cross_return_on(
         save_epoch(tx, &mut i, &call.epoch)?;
         let mut author = json!({"kind":"session_result","session":executor,"local_request":call.id,
             "cross_engine_event":event,"authorized_human":human});
+        if ledger == Some(true) {
+            author["ledger_admitted"] = json!(true);
+        }
         if !completed {
             author["dependency_status"] = json!("progress");
         }
@@ -3025,7 +3040,7 @@ pub(crate) fn cross_return_on(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![i.input_id, author.to_string()],
         )?;
-        if completed {
+        if completed && phase == "requested" {
             call.return_instruction = Some(i.id.clone());
             call.phase = "returned".into();
             // (The column and the document agree from here.)
