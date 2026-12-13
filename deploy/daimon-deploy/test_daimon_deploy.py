@@ -129,6 +129,37 @@ class Releases(unittest.TestCase):
             self.assertIn("gateway-2026.12.06.1/receipts/cut-recovery.json", names)
             self.assertNotIn("gateway-2026.12.06.1/daimon-gateway", names)
 
+    def test_console_adapters_follow_the_serving_release_and_keep_theirs_until_then(self):
+        # Eko 2026-12-13: consoles 73 and 105 had no Gateway turn since
+        # 12.09.6 and kept its hooks while 12.10.17 served.
+        with tempfile.TemporaryDirectory() as tmp:
+            root, consoles = Path(tmp) / "releases", Path(tmp) / "consoles"
+            for n in range(1, 5):
+                (root / f"gateway-2026.12.06.{n}" / "adapters" / "claude").mkdir(parents=True)
+                (root / f"gateway-2026.12.06.{n}" / "daimon-gateway").write_bytes(b"\0")
+            (Path(tmp) / "elsewhere").mkdir()
+            links = {"73": root / "gateway-2026.12.06.1/adapters/claude",
+                     "105": root / "gateway-2026.12.06.3/adapters/claude",
+                     "14": root / "gateway-2026.12.06.4/adapters/claude",
+                     "9": Path(tmp) / "elsewhere"}
+            for topic, target in links.items():
+                (consoles / topic).mkdir(parents=True)
+                os.symlink(target, consoles / topic / "adapter")
+            dd.set_link(root, "current", root / "gateway-2026.12.06.4")
+            dd.set_link(root, "previous", root / "gateway-2026.12.06.2")
+            # Until repointed, a release a console still runs is kept.
+            self.assertEqual(dd.gc(root, apply=False, consoles=consoles)["would_remove"], [])
+            moved = dd.repoint_console_adapters(consoles, root, root / "gateway-2026.12.06.4")
+            self.assertEqual(sorted(m["console"] for m in moved), ["105", "73"])
+            for topic in ("73", "105", "14"):
+                self.assertEqual(os.readlink(consoles / topic / "adapter"),
+                                 str(root / "gateway-2026.12.06.4/adapters/claude"))
+            self.assertEqual(os.readlink(consoles / "9" / "adapter"), str(Path(tmp) / "elsewhere"))
+            self.assertEqual(dd.gc(root, apply=False, consoles=consoles)["would_remove"],
+                             ["gateway-2026.12.06.1", "gateway-2026.12.06.3"])
+            # A release without the adapter tree moves nothing.
+            self.assertEqual(dd.repoint_console_adapters(consoles, root, root / "missing"), [])
+
     def test_set_link_is_atomic_replace(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
