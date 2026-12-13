@@ -31,6 +31,7 @@ use crate::model::{
 };
 
 use super::Core;
+use super::turns::CORRECTIONS;
 
 /// The format name of a conversation bundle of the core.
 pub const BUNDLE_FORMAT: &str = "daimon-core-conversation/1";
@@ -76,28 +77,6 @@ impl ConversationBundle {
     }
 }
 
-/// Reconciles two copies of one consultation: they must name the same
-/// requester, target, original and request, and closed copies the same
-/// outcome. Returns whether `here` is strictly ahead (closed, the other
-/// still open); a disagreement is a conflict.
-fn reconcile(here: &Consultation, theirs: &Consultation) -> Result<bool, CoreError> {
-    use ConsultationState::{Expired, Open, Returned};
-    let same = (&here.from, &here.to, &here.original, &here.request)
-        == (&theirs.from, &theirs.to, &theirs.original, &theirs.request);
-    // A return carried between engines does not carry the result.
-    let agree = match (&here.state, &theirs.state) {
-        (Open, _) | (_, Open) => true,
-        (Returned { .. }, Returned { .. }) | (Expired { .. }, Expired { .. }) => {
-            here.result == theirs.result || here.result.is_empty() || theirs.result.is_empty()
-        }
-        _ => false,
-    };
-    if !(same && agree) {
-        return Err(CoreError::ConsultationConflict(here.id.clone()));
-    }
-    Ok(here.state != Open && theirs.state == Open)
-}
-
 /// The return original of a closed consultation.
 fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
     match state {
@@ -108,7 +87,10 @@ fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
     }
 }
 
-fn digest(docs: &BTreeMap<String, BTreeMap<String, Value>>) -> String {
+/// Documents by kind, then by id.
+type Docs = BTreeMap<String, BTreeMap<String, Value>>;
+
+fn digest(docs: &Docs) -> String {
     let text = serde_json::to_string(docs).unwrap_or_default();
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -622,7 +604,7 @@ impl Core {
                     continue;
                 };
                 let theirs: Consultation = serde_json::from_value(body.clone())?;
-                let ahead = reconcile(here, &theirs)?;
+                let ahead = core.reconcile(here, &theirs, &bundle.docs)?;
                 if core.requester_here("consultation", id, &conv).is_some() {
                     // Another conversation here requested it: its copy stays,
                     // and the consulted side's answer only moves it forward.
@@ -668,6 +650,52 @@ impl Core {
             });
             Ok(hold)
         })
+    }
+
+    /// Reconciles two copies of one consultation (`theirs` from `docs`):
+    /// they must name the same requester, target, original and request, and
+    /// closed copies the same outcome with the same authored answer.
+    /// Returns whether `here` is strictly ahead (closed, the other still
+    /// open); a disagreement is a conflict.
+    fn reconcile(
+        &self,
+        here: &Consultation,
+        theirs: &Consultation,
+        docs: &Docs,
+    ) -> Result<bool, CoreError> {
+        use ConsultationState::{Expired, Open, Returned};
+        let same = (&here.from, &here.to, &here.original, &here.request)
+            == (&theirs.from, &theirs.to, &theirs.original, &theirs.request);
+        let agree = match (&here.state, &theirs.state) {
+            (Open, _) | (_, Open) => true,
+            (Returned { .. }, Returned { .. }) | (Expired { .. }, Expired { .. }) => {
+                self.answer_text(here, &Docs::new()) == self.answer_text(theirs, docs)
+            }
+            _ => false,
+        };
+        if !(same && agree) {
+            return Err(CoreError::ConsultationConflict(here.id.clone()));
+        }
+        Ok(here.state != Open && theirs.state == Open)
+    }
+
+    /// The answer a closed consultation returned, as authored: rendered from
+    /// its result, or, for a return carried from the other engine (which
+    /// keeps no result), the text of its return original (from `docs`, or
+    /// here). The human's corrections a return carries as context are not
+    /// part of it.
+    fn answer_text(&self, c: &Consultation, docs: &Docs) -> Option<String> {
+        let text = if c.result.is_empty() {
+            let rid = return_of(&c.state)?;
+            docs.get("original")
+                .and_then(|m| m.get(&rid.0))
+                .and_then(|o| o["text"].as_str().map(str::to_string))
+                .or_else(|| self.state.originals.get(rid).map(|o| o.text.clone()))?
+        } else {
+            self.rendered(c, &c.result)
+        };
+        let end = text.find(CORRECTIONS).unwrap_or(text.len());
+        Some(text[..end].to_string())
     }
 
     /// The consultation `id` here when another conversation here requested
@@ -789,7 +817,7 @@ impl Core {
             for (id, body) in ids {
                 match here.get(kind).and_then(|m| m.get(id)) {
                     None => out.push(format!("{kind} {id} lost")),
-                    Some(v) if v != body && !self.ahead(kind, id, body, false) => {
+                    Some(v) if v != body && !self.ahead(kind, id, body, &bundle.docs, false) => {
                         out.push(format!("{kind} {id} changed"));
                     }
                     Some(_) => {}
@@ -803,7 +831,7 @@ impl Core {
             .get("consultation")
             .into_iter()
             .flatten()
-            .filter(|(id, body)| self.ahead("consultation", id, body, true))
+            .filter(|(id, body)| self.ahead("consultation", id, body, &bundle.docs, true))
             .filter_map(|(id, _)| self.state.consultations.get(&ConsultationId::new(id)))
             .filter_map(|c| return_of(&c.state).map(|o| o.0.clone()))
             .collect();
@@ -822,13 +850,13 @@ impl Core {
     /// A consultation that agrees with the bundle's copy and is at least as
     /// far along here (an import never moves it back). With `strictly`:
     /// closed here and still open in the bundle.
-    fn ahead(&self, kind: &str, id: &str, body: &Value, strictly: bool) -> bool {
+    fn ahead(&self, kind: &str, id: &str, body: &Value, docs: &Docs, strictly: bool) -> bool {
         let here = self.state.consultations.get(&ConsultationId::new(id));
         let theirs = serde_json::from_value::<Consultation>(body.clone()).ok();
         kind == "consultation"
             && here.zip(theirs).is_some_and(|(here, theirs)| {
                 let open = |c: &Consultation| c.state == ConsultationState::Open;
-                reconcile(here, &theirs)
+                self.reconcile(here, &theirs, docs)
                     .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
             })
     }

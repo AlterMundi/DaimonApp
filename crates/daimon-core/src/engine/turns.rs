@@ -18,6 +18,10 @@ use crate::model::{
     Turn, TurnResult, TurnState,
 };
 
+/// What a return appends to the consulted answer: the human's corrections
+/// since the question, as context.
+pub(crate) const CORRECTIONS: &str = "\n\nSince the question, the human also wrote: ";
+
 impl Core {
     /// Handles one event from a session's worker.
     pub fn on_adapter(
@@ -946,9 +950,21 @@ impl Core {
         if c.state != ConsultationState::Open {
             return;
         }
-        // Each part keeps its audience: the return carries only the parts
-        // authorized for the human original's audience (public parts when
-        // there is none); the whole result is kept on the consultation.
+        let text = self.rendered(&c, parts);
+        let rid = self.queue_return(&c, text);
+        c.result = parts.to_vec();
+        c.state = ConsultationState::Returned { original: rid };
+        self.put_consultation(c);
+        self.emit(EventKind::ConsultationClosed {
+            consultation: cid.clone(),
+        });
+    }
+
+    /// The return text of a consulted result: each part keeps its audience,
+    /// so it carries only the parts authorized for the human original's
+    /// audience (public parts when there is none); the whole result is kept
+    /// on the consultation.
+    pub(crate) fn rendered(&self, c: &crate::model::Consultation, parts: &[ResultPart]) -> String {
         let audience = c
             .original
             .as_ref()
@@ -966,13 +982,7 @@ impl Core {
                 "{text}\n\n({withheld} part(s) of the consulted answer are not authorized for this audience and were withheld.)"
             );
         }
-        let rid = self.queue_return(&c, text);
-        c.result = parts.to_vec();
-        c.state = ConsultationState::Returned { original: rid };
-        self.put_consultation(c);
-        self.emit(EventKind::ConsultationClosed {
-            consultation: cid.clone(),
-        });
+        text
     }
 
     /// No part of a result is authorized for this original's audience.
@@ -1024,10 +1034,7 @@ impl Core {
             })
             .unwrap_or_default();
         if !since.is_empty() {
-            text = format!(
-                "{text}\n\nSince the question, the human also wrote: {}",
-                since.join(" ")
-            );
+            text = format!("{text}{CORRECTIONS}{}", since.join(" "));
         }
         let human = c.original.as_ref().and_then(|h| self.original(h).ok());
         let return_address = human
