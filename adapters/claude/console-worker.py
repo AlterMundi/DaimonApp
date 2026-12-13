@@ -185,6 +185,12 @@ PASTE_DRAFT_TIMEOUT = 5
 PASTE_SUBMIT_ATTEMPTS = 3
 PASTE_SUBMIT_WAIT = 2.0
 PASTED_LABEL = "[Pasted text"
+# A composer still holding an earlier draft (an unsent paste or typed text) is
+# emptied before a new paste: pasting after it either submitted the stale draft
+# with the new input or never confirmed the paste, and every retry failed the
+# same way (Eko topic 68627, 2026-12-10: console_draft_unconfirmed x3).
+CLEAR_DRAFT_TIMEOUT = 3
+CLEARED_DRAFTS = "cleared-drafts.jsonl"
 NATIVE_ACCEPTANCE_TIMEOUT = 20
 
 
@@ -557,8 +563,37 @@ class Console:
             raise ValueError("Console session did not start inside its systemd unit")
 
 
+    def clear_draft(self, timeout=CLEAR_DRAFT_TIMEOUT):
+        """Empty an idle composer that still holds an earlier draft, so a new
+        paste is submitted alone. Escape twice clears Claude Code's composer
+        (Ctrl+U clears one line only; 2.1.346 observed). Keys are pressed only
+        on an idle console whose composer visibly holds text: never while it
+        works (Escape interrupts), over a dialog, or on an empty composer (where
+        a double Escape opens the rewind menu). The cleared text is kept in the
+        console's private state. False when the draft is still there."""
+        screen = self.screen()
+        stale = composer_draft(screen)
+        if not stale or live_working(screen) or blocking_dialog(screen):
+            return True
+        self.key("Escape")
+        time.sleep(.3)
+        self.key("Escape")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(.1)
+            screen = self.screen()
+            if "❯" in screen and not composer_draft(screen):
+                fd = os.open(self.state / CLEARED_DRAFTS,
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "a") as out:
+                    out.write(json.dumps({"at": int(time.time()), "draft": stale[:2000]}) + "\n")
+                return True
+        return False
+
     def paste(self, text):
         marker = text.split("\n", 1)[0]
+        if not self.clear_draft():
+            return False
         draft_before = self.screen().rsplit("❯", 1)[-1]
         buffer = self.state / "paste"
         buffer.write_text(text)
@@ -1827,6 +1862,19 @@ def dismiss_quota_menu(console, timeout=3):
             return True
         time.sleep(.1)
     return False
+
+
+def composer_draft(screen):
+    """The text the composer holds, "" when it is empty or not on screen: the
+    lines after the last "❯" up to the separator under the composer (its first
+    line only when no separator is drawn). The faint prompt suggestion is
+    already gone from the screen (visible_screen)."""
+    if "❯" not in screen:
+        return ""
+    after = screen.rsplit("❯", 1)[-1]
+    parts = re.split(r"(?m)^─{16,}\s*$", after, maxsplit=1)
+    text = parts[0] if len(parts) > 1 else after.split("\n", 1)[0]
+    return text.strip()
 
 
 def empty_composer(screen):
