@@ -620,6 +620,15 @@ async fn deliver_flag_returns(app: &App) {
         }
     };
     for (dedup, key, human, text) in due {
+        // A consultation from the new engine while requests across engines
+        // are off: refused before any turn takes it, with the refusal as its
+        // answer in the ledger (visible to the asking conversation).
+        if !app.shared.engine_flag.cross_engine()
+            && let Some(obligation) = dedup.strip_prefix("obligation:")
+        {
+            refuse_flag_obligation(app, &dedup, obligation);
+            continue;
+        }
         if !app.shared.engine_flag.owns(key).unwrap_or(false) {
             continue;
         }
@@ -677,6 +686,37 @@ async fn deliver_flag_returns(app: &App) {
         if worker.sender.send(queued).is_err() {
             tracing::error!(dedup, "Retained return handed but its worker is gone");
         }
+    }
+}
+
+/// A consultation from the new engine refused while requests across engines
+/// are off: one ledger event with the refusal; the retained row is closed.
+fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
+    use daimon_engine_flag::EventKind;
+    let Ok(Some(o)) = app.shared.engine_flag.obligation(obligation) else {
+        tracing::warn!(%obligation, "Refused consultation kept: its obligation is not in the ledger");
+        return;
+    };
+    let event = format!(
+        "{obligation}:{}:refused",
+        EventKind::FinalUnconfirmed.as_str()
+    );
+    let body = serde_json::json!({"text": "Refused, not run: this conversation is on the old engine, which does not take requests from the new engine yet."});
+    if let Err(error) =
+        app.shared
+            .engine_flag
+            .emit_obligation_event(&o, &event, EventKind::FinalUnconfirmed, &body)
+    {
+        tracing::warn!(%event, "Consultation refusal not in the ledger yet: {error:#}");
+        return;
+    }
+    let closed = app
+        .shared
+        .store
+        .engine_flag_return_submitted(dedup)
+        .and_then(|_| app.shared.store.engine_flag_return_answered(dedup));
+    if let Err(error) = closed {
+        tracing::warn!(%event, "Consultation refused but its row not closed: {error:#}");
     }
 }
 

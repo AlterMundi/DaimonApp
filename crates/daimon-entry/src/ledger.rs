@@ -53,11 +53,60 @@ pub(crate) fn withdraw_requested_by(conv: &str) -> Result<(), CoreError> {
     }
 }
 
-/// One pass of the ledger's work.
+/// One pass of the ledger's work. Without cross-engine coordination
+/// (`cross_engine: false`, the isolated start) nothing is forwarded: this
+/// conversation's consultations of old-engine conversations are refused by
+/// the core before they open (no reachable copy), and requests from them are
+/// refused at ingress (`refuse_request`).
 pub(crate) fn pass(handle: &HostHandle, config: &Config, flag: &Flag) {
     emit(handle, flag);
     deliver(handle, config, flag);
-    forward(handle, config, flag);
+    if config.cross_engine {
+        forward(handle, config, flag);
+    }
+}
+
+/// The text a requester receives when this conversation does not take
+/// cross-engine requests.
+pub(crate) const REFUSAL: &str = "Refused, not run: this conversation is on the new engine and does not take requests from conversations on the old engine yet. Ask the human in that conversation instead.";
+
+/// A session request that reached this entry while coordination is off (an
+/// old-engine release that does not refuse it first): one ledger event with
+/// the refusal, so the requester sees an answer; nothing runs here. True
+/// when settled.
+pub(crate) fn refuse_request(flag: &Flag, obligation: &str, payload: &Value) -> bool {
+    let event = format!(
+        "{obligation}:{}:refused",
+        EventKind::FinalUnconfirmed.as_str()
+    );
+    let body = json!({"text": REFUSAL, "refused": payload["instruction"]});
+    match flag.with(|s| {
+        if s.obligation(obligation)?.is_none() {
+            return Ok(false);
+        }
+        s.emit(
+            obligation,
+            &event,
+            EventKind::FinalUnconfirmed,
+            &body,
+            Engine::New,
+            now(),
+        )
+        .map(|_| true)
+    }) {
+        Some(Ok(true)) => true,
+        Some(Ok(false)) => {
+            eprintln!(
+                "daimon-entry: refused request {obligation} is not in the ledger; nothing to answer"
+            );
+            true
+        }
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: refusal of {obligation} not recorded yet: {e}");
+            false
+        }
+        None => false,
+    }
 }
 
 /// The obligation an attributed original answers, from its author
@@ -216,15 +265,14 @@ fn deliver(handle: &HostHandle, config: &Config, flag: &Flag) {
             // while this file exists; the next pass finds the same return.
             let lost = std::env::var_os("DAIMON_TEST_RECEIPT_FAILS")
                 .is_some_and(|m| std::path::Path::new(&m).exists());
-            if !lost {
-                if let Some(Err(err)) =
+            if !lost
+                && let Some(Err(err)) =
                     flag.with(|s| s.deliver(&e.event_id, Engine::New, receipt, now()))
-                {
-                    eprintln!(
-                        "daimon-entry: receipt of {} not recorded yet: {err}",
-                        e.event_id
-                    );
-                }
+            {
+                eprintln!(
+                    "daimon-entry: receipt of {} not recorded yet: {err}",
+                    e.event_id
+                );
             }
         } else if let Applied::Pending(why) = &applied {
             eprintln!("daimon-entry: event {} left pending: {why}", e.event_id);

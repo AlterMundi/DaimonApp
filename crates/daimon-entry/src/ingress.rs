@@ -16,7 +16,7 @@ use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, HumanId};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
-use daimon_engine_flag::{Engine, EntryPoint, IngressKind, JournalEntry};
+use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, JournalEntry};
 use serde_json::Value;
 
 use crate::{Config, Flag, call, human, ledger, now};
@@ -28,22 +28,42 @@ pub(crate) enum Item {
     Original(Box<Incoming>),
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
+    /// An operation this entry does not offer: answered with this notice at
+    /// the conversation's home, once; nothing else changes (never a stop).
+    Unavailable(String),
+    /// A session request of an old-engine conversation while cross-engine
+    /// coordination is off: refused with a visible answer to the requester
+    /// (one ledger event), never run here.
+    RefusedRequest {
+        /// The obligation.
+        obligation: String,
+    },
     /// A consultation's return carried from the old engine.
     ConsultationReturn(String, String),
     /// Nothing to do (logged with its reason).
     Refused(String),
 }
 
+/// The answer to a command this entry does not offer.
+fn unavailable(command: &str) -> Item {
+    Item::Unavailable(format!(
+        "{command} is not available in this conversation yet (it runs on the new engine). Nothing was changed; the conversation keeps serving."
+    ))
+}
+
 /// The loop: unapplied items first (a crash after the reservation), then
 /// new ones; the ledger's work after each pass.
 pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
     loop {
+        // Only this conversation's items: another conversation owned by the
+        // new engine belongs to its own entry.
+        let key = ConversationKey::new(&config.conversation.id);
         let mut items = flag
-            .with(|s| s.unapplied(Engine::New))
+            .with(|s| s.unapplied_conversation(Engine::New, &key))
             .and_then(Result::ok)
             .unwrap_or_default();
         let fresh = flag
-            .with(|s| s.claim(Engine::New, now(), 50))
+            .with(|s| s.claim_conversation(Engine::New, &key, now(), 50))
             .and_then(Result::ok)
             .unwrap_or_default();
         let known: BTreeSet<u64> = items.iter().map(|u| u.seq).collect();
@@ -53,7 +73,7 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
             if waiting.contains(e.conversation.as_str()) {
                 continue;
             }
-            if apply(handle, config, e) {
+            if apply(handle, config, flag, e) {
                 let _ = flag.with(|s| s.ack(Engine::New, e.seq));
             } else {
                 waiting.insert(e.conversation.as_str().to_string());
@@ -65,10 +85,20 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
 }
 
 /// Applies one item; true when it is settled (done, or refused for good).
-fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry) -> bool {
+fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) -> bool {
     let key = format!("journal:{}", e.seq);
     let conv = ConversationId::new(&config.conversation.id);
     let result = match item(config, e) {
+        Item::Unavailable(text) => {
+            let address = home(config, e);
+            call(handle, move |core, now| {
+                core.apply_once(now, &key, |core, now| core.notify(now, address, text))
+                    .map(|_| ())
+            })
+        }
+        Item::RefusedRequest { obligation } => {
+            return ledger::refuse_request(flag, &obligation, &e.payload);
+        }
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
         }),
@@ -106,6 +136,21 @@ fn apply(handle: &HostHandle, config: &Config, e: &JournalEntry) -> bool {
     }
 }
 
+/// The conversation's Telegram home, replying to the item's message when it
+/// is a Telegram update.
+fn home(config: &Config, e: &JournalEntry) -> ReturnAddress {
+    let m = if e.payload["message"].is_object() {
+        &e.payload["message"]
+    } else {
+        &e.payload["edited_message"]
+    };
+    ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: config.conversation.id.clone(),
+        message: m["message_id"].as_i64().map(|m| m.to_string()),
+    }
+}
+
 /// One control of the conversation. A stop withdraws the conversation's
 /// requests in the ledger first (a failed write refuses the stop, which
 /// stays in the journal and is applied once the ledger recovers).
@@ -135,22 +180,13 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
         (EntryPoint::Telegram, kind) => telegram(config, p, kind == IngressKind::Control),
         (_, IngressKind::Control) => match p["op"].as_str() {
             Some(op @ ("stop" | "resume")) => Item::Control(op.into()),
-            other => Item::Refused(format!("control {other:?} has no equivalent here")),
+            other => unavailable(&format!("The control {}", other.unwrap_or("(none)"))),
         },
+        // The old engine journals web submissions only for its entry
+        // conversation (the general), never for a topic: one that reached
+        // this topic has no answer path to the app here (refused, logged).
         (_, IngressKind::Human) => {
-            let text = p["text"].as_str().unwrap_or_default();
-            let client = p["client_id"].as_str().unwrap_or_default();
-            if text.trim().is_empty() || client.is_empty() {
-                return Item::Refused("a web submission with no text or id".into());
-            }
-            Item::Original(Box::new(original(
-                config,
-                human(config),
-                Surface::Web,
-                text,
-                None,
-                format!("web:{client}"),
-            )))
+            Item::Refused("a web submission: this entry has no path back to the app".into())
         }
         (_, IngressKind::Return) => returned(config, p),
     }
@@ -160,6 +196,9 @@ pub(crate) fn item(config: &Config, e: &JournalEntry) -> Item {
 fn returned(config: &Config, p: &Value) -> Item {
     let text = p["text"].as_str().unwrap_or_default();
     if let Some(cid) = p["consultation"].as_str() {
+        if !config.cross_engine {
+            return Item::Refused("a consultation return while coordination is off".into());
+        }
         return Item::ConsultationReturn(cid.into(), text.into());
     }
     if text.trim().is_empty() {
@@ -184,6 +223,9 @@ fn returned(config: &Config, p: &Value) -> Item {
     };
     let dedup = format!("instruction:{instruction}");
     match (p["obligation"].as_str(), p["from"].as_str()) {
+        (Some(obligation), Some(_)) if !config.cross_engine => Item::RefusedRequest {
+            obligation: obligation.into(),
+        },
         // A session request of another conversation: attributed to it, never
         // to the human; its answer returns as a ledger event (ledger.rs).
         (Some(obligation), Some(from)) => {
@@ -200,16 +242,14 @@ fn returned(config: &Config, p: &Value) -> Item {
                 dedup,
             )))
         }
-        // The human's message routed by the old engine's general (DaimonApp):
-        // a literal human original. Its answer is published on the home.
-        _ => Item::Original(Box::new(original(
-            config,
-            human(config),
-            Surface::Web,
-            text,
-            None,
-            dedup,
-        ))),
+        // The human's message routed to this topic from another surface
+        // (DaimonApp or another topic): this entry has no path to publish its
+        // answer at that origin, and answering elsewhere would be the wrong
+        // destination. The old engine cancels such routes before they reach
+        // here (`routing::dispatch`); one that does is refused and logged.
+        _ => Item::Refused(format!(
+            "a routed instruction {dedup}: no answer path to its origin"
+        )),
     }
 }
 
@@ -232,13 +272,17 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         .as_str()
         .or_else(|| m["caption"].as_str())
         .unwrap_or_default();
+    // A command carries its own operation: stop and resume are this entry's;
+    // any other is answered as unavailable, never turned into a stop.
     if let Some(command) = text.strip_prefix('/') {
         let name = command.split([' ', '@']).next().unwrap_or_default();
         if matches!(name, "stop" | "resume") {
             return Item::Control(name.into());
         }
+        return unavailable(&format!("The command /{name}"));
     }
-    // The old engine journals a stop typed inside a message as a control.
+    // A control that is not a command is a stop typed inside a message: the
+    // old engine journals the stop phrases it recognizes as controls.
     if control {
         return Item::Control("stop".into());
     }
@@ -330,7 +374,6 @@ fn original(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daimon_engine_flag::ConversationKey;
     use serde_json::json;
 
     fn config() -> Config {
@@ -430,10 +473,51 @@ mod tests {
     }
 
     #[test]
+    fn a_session_request_is_refused_while_coordination_is_off() {
+        let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "obligation": "r1"});
+        assert_eq!(
+            item(
+                &config(),
+                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
+            ),
+            Item::RefusedRequest {
+                obligation: "r1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_commands_are_answered_and_never_stop() {
+        let c = config();
+        for text in ["/status", "/pause@bot", "/goal ship it"] {
+            for kind in [IngressKind::Human, IngressKind::Control] {
+                let got = item(&c, &entry(EntryPoint::Telegram, kind, update(text)));
+                assert!(
+                    matches!(&got, Item::Unavailable(t) if t.contains("not available")),
+                    "{text}: {got:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            item(
+                &c,
+                &entry(
+                    EntryPoint::Web,
+                    IngressKind::Control,
+                    json!({"op": "pause_goal"})
+                )
+            ),
+            Item::Unavailable(_)
+        ));
+    }
+
+    #[test]
     fn a_session_request_is_attributed_to_the_asking_conversation() {
         let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "from_name": "Integradora", "obligation": "r1"});
+        let mut c = config();
+        c.cross_engine = true;
         let Item::Original(o) = item(
-            &config(),
+            &c,
             &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
         ) else {
             panic!("not an original")
@@ -449,17 +533,15 @@ mod tests {
     }
 
     #[test]
-    fn a_routed_human_message_stays_the_humans_literal_original() {
+    fn a_routed_human_message_is_never_answered_on_another_surface() {
         let p = json!({"instruction": "i2", "dedup": "instruction:i2", "text": "texto literal"});
-        let Item::Original(o) = item(
-            &config(),
-            &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
-        ) else {
-            panic!("not an original")
-        };
-        assert!(o.author.is_human());
-        assert_eq!(o.text, "texto literal");
-        assert_eq!(o.return_address.surface, Surface::Telegram);
+        assert!(matches!(
+            item(
+                &config(),
+                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
+            ),
+            Item::Refused(_)
+        ));
     }
 
     #[test]

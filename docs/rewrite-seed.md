@@ -92,9 +92,11 @@ English rendering, not Nicolás's wording):
   `/home/debian/Projects/.operations/fleet-claude-migration-20261208/`.
 - **This entry (PR of cg-361995bc):** `daimon-entry`, the old engine's
   answer to consultations from the new core, `j_rewrite_entry.py`. Its
-  known limits are in `docs/core-rewrite-entry.md` ("Limits"): DaimonApp
-  replies land on your Telegram thread, not in DaimonApp; consulting a
-  Claude-served old topic depends on #1576; no drafts, reactions or media.
+  known limits are in `docs/core-rewrite-entry.md` ("Limits"). You start
+  **isolated** (`cross_engine` off): you cannot consult old-engine topics
+  and they cannot ask you; human routes into you from DaimonApp or other
+  topics are cancelled, so the human talks to you in your Telegram thread.
+  Commands other than /stop and /resume are answered as unavailable.
 
 ## Open M6 questions (core-spec §5: delete the old engine)
 
@@ -142,11 +144,12 @@ directory: what was built, where, what was verified, what remains.
 1. Read `docs/core-rewrite-entry.md` and this entry's receipt
    (`rewrite-entry-20261213.md`), then confirm in one message that you can
    open the repo, the worktree of this PR and the reviews.
-2. Close the DaimonApp limit (Limits 1): record #Rewrite's answer to an
-   instruction routed from DaimonApp as that instruction's delivery in the
-   old engine (old-engine bug fix scope, decision 2), with a journey row in
-   `j_rewrite_entry.py` that counts one answer in DaimonApp and none
-   elsewhere.
+2. Make coordination switchable on safely (SabioAstra's #1582 item 5): persist
+   the obligation → instruction → turn link and consume that turn's result on
+   both old routes (codex and portable `routed`), and use the ledger's
+   per-event decision (#1578 `admit_effect`) for Stop and redelivery in the
+   entry; then the DaimonApp origin path (Limits 1). Each with a journey row in
+   `j_rewrite_entry.py`.
 3. Then take the next batch decision (4) to CompAII: which test and
    low-traffic topics move first, and the quiescence preflight (decision 1)
    the move needs.

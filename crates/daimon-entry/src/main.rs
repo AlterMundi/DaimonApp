@@ -85,6 +85,12 @@ pub(crate) struct Config {
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,
+    /// Requests across engines (the obligation ledger both ways). Off (the
+    /// default, the isolated start): consultations of old-engine
+    /// conversations are refused before they open and session requests from
+    /// them are refused with a visible answer; `remote` is ignored.
+    #[serde(default)]
+    pub cross_engine: bool,
 }
 
 fn pacing() -> u64 {
@@ -271,7 +277,12 @@ fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(),
             seed,
         )?;
     }
-    for r in &config.remote {
+    let remote: &[Remote] = if config.cross_engine {
+        &config.remote
+    } else {
+        &[]
+    };
+    for r in remote {
         let id = ConversationId::new(&r.id);
         match core.create_conversation(
             now,
@@ -298,11 +309,7 @@ fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(),
     core.set_reachable(
         now,
         &home,
-        config
-            .remote
-            .iter()
-            .map(|r| ConversationId::new(&r.id))
-            .collect(),
+        remote.iter().map(|r| ConversationId::new(&r.id)).collect(),
     )
 }
 
@@ -315,9 +322,39 @@ fn seed_text(config: &Config) -> Result<Option<String>, String> {
         .transpose()
 }
 
+/// The exclusive lock of one conversation key's writer.
+fn writer_lock(
+    flag_store: &std::path::Path,
+    key: &ConversationKey,
+) -> Result<std::fs::File, String> {
+    let name = format!(
+        "{}.writer-{}.lock",
+        flag_store.display(),
+        key.as_str().replace([':', '/'], "_")
+    );
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&name)
+        .map_err(|e| format!("writer lock {name}: {e}"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "another entry already serves {key} (writer lock {name}); one writer only"
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("writer lock {name}: {e}")),
+    }
+}
+
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
     let key = ConversationKey::new(&config.conversation.id);
+    // One writer per conversation key, before anything else: a second entry
+    // for the same key (whatever its directory) refuses to start. The lock
+    // lives beside the flag store both engines share and is held for the
+    // life of this process (released by the kernel when it ends).
+    let _writer = writer_lock(&config.flag_store, &key)?;
     let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
     // One writer: the flag must name this core the owner before it serves.
     let owner = store.owner(&key).map_err(|e| e.to_string())?;
@@ -330,10 +367,11 @@ fn run(config: Config) -> Result<(), String> {
     if store.handover(&key).map_err(|e| e.to_string())?.is_some() {
         return Err(format!("{key} has a handover in progress"));
     }
-    // An earlier process's handlers are gone: their direct admissions stop
-    // holding anything.
+    // An earlier process of this entry is gone (the lock says so): its direct
+    // admissions for this conversation stop holding anything. Another
+    // conversation's admissions belong to its own entry.
     store
-        .release_engine_admissions(Engine::New)
+        .release_conversation_admissions(Engine::New, &key)
         .map_err(|e| e.to_string())?;
     let flag = Arc::new(Flag(Mutex::new(store)));
     ledger::install(flag.clone());

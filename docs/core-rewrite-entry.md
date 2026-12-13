@@ -30,8 +30,14 @@ projection of a running turn), media reading (#1554), pool rotation.
 
 ## One writer
 
-The entry refuses to start unless the flag names `new` the owner of its key
-and no handover is open. The old engine never serves the key once the
+The entry takes an exclusive lock for its conversation key (a file beside the
+flag store, `<store>.writer-<key>.lock`) before it opens anything: a second
+entry for the same key refuses to start, whatever its directory. It refuses
+to start unless the flag names `new` the owner of its key and no handover is
+open. It reserves, confirms and releases journal items and direct admissions
+of its own key only (`claim_conversation`, `unapplied_conversation`,
+`release_conversation_admissions`): another conversation the new engine owns
+belongs to its own entry. The old engine never serves the key once the
 record exists (its entry points journal instead of accepting). The record is
 written right after the topic is created and before any human message
 (runbook); `assign` refuses a key with anything journaled.
@@ -41,10 +47,37 @@ written right after the topic is created and before any human message
 | Journal item (from the old engine) | Becomes |
 |---|---|
 | Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; media are answered with a note (#1554) instead of dropped |
-| `/stop`, `/resume`, a stop typed in a message (journaled as a control) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
-| Instruction routed by the old general (DaimonApp selection) | The human's literal original `instruction:ID`; answered on the Telegram home (see Limits) |
-| Session request of an old-engine conversation (`obligation`, `from`) | An original attributed to that conversation (never to the human), answered internally |
-| Consultation return (`consultation`) | Closes the consultation once |
+| `/stop`, `/resume`; a stop phrase typed in a message (the old engine journals the phrases it recognizes as a control) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
+| Any other command (`/status`, `/goal ...`) or web control | A notice at the home, once: "not available in this conversation yet ... the conversation keeps serving". Never a stop |
+| Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
+| Session request of an old-engine conversation (`obligation`, `from`) | Coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
+| Consultation return (`consultation`) | On: closes the consultation once. Off: refused |
+
+## Cross-engine coordination is a switch
+
+`cross_engine` in the entry's configuration and in the Gateway's
+`[engine_flag]` section, **off by default** (the isolated start). Off:
+
+- the old engine refuses a `session_request` to a topic another engine owns
+  before admitting it, with the reason in the tool's answer; and cancels a
+  routed instruction to such a topic before it is journaled;
+- the entry keeps no reachable copy of old-engine conversations, so the
+  core refuses #Rewrite's `consult` before it opens (the harness sees the
+  refusal); `remote` is ignored;
+- a consultation that still reaches the old engine is answered with a
+  refusal event, never handed to a turn.
+
+On, the exchange both ways below is live; SabioAstra's item 5 of the #1582
+review (a durable obligation → instruction → turn link on both old routes,
+and the ledger's per-event decision for Stop and redelivery) must be done
+before it is switched on in production.
+
+## Telegram writes
+
+The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
+known-unsent write is owed again (no connection, or a 429); anything else (a
+relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
+delivery uncertain, never re-posted by itself.
 
 A transient core failure leaves the item reserved; the conversation's later
 items wait (order kept).
@@ -80,21 +113,14 @@ journal ack across a restart (same native session, seed given once, next
 message a literal human original), Stop/Resume with a return pending.
 Results in the receipt `rewrite-entry-20261213.md`.
 
-## Limits (follow-ups, none a contract break in the isolated runs)
+## Limits (follow-ups)
 
-1. **DaimonApp replies.** A message routed to #Rewrite from DaimonApp reaches
-   it as the human's literal original, but its answer is published on
-   #Rewrite's Telegram thread, not in DaimonApp's view of the routed
-   instruction. Recording the answer as that instruction's delivery needs an
-   old-engine write path (`interaction_deliveries` for a foreign answer).
-   Until then the runbook tells the human to talk to #Rewrite in Telegram.
-2. **A Claude-served consulted topic.** `deliver_flag_returns` hands the
-   consultation to a turn with `interaction: None`; for a portable (Claude)
-   topic that is the path #1576 fixes (SabioAstra, P0 r2). Until #1576 is
-   merged, #Rewrite's `remote` list should name only topics that path
-   serves, or the consultation waits until its deadline (the core then
-   returns an expiry; nothing is lost or doubled).
-3. Projection: no drafts or reactions; media not read (#1554); no pool
-   rotation (one Claude config dir).
-4. The entry's consultation deadline is configured (`consultation_deadline_ms`);
-   an answer after it is receipted `suppressed:consultation expired`.
+1. **A human message routed to #Rewrite from DaimonApp or another topic is
+   cancelled** (its card shows it); the human writes to #Rewrite in its
+   Telegram thread. Answering at the origin needs an old-engine path that
+   records a foreign answer as the routed instruction's delivery.
+2. **Coordination on** needs review item 5 first (see above), and consulting
+   a Claude-served old topic needs #1576 (portable route of retained
+   returns).
+3. P2: drafts, reactions, account rotation; media are answered with a note
+   and not read (#1554).

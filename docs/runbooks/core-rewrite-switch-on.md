@@ -23,8 +23,11 @@ FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
   master after the merge (the usual `daimon_deploy.py gateway tag/build/deploy`).
 - The Gateway's `[engine_flag]` already names a store (today the M5 store).
   No `topics` entry is needed for #Rewrite: an owner record engages the flag
-  for its key. No Gateway restart is needed for the switch-on itself.
-- Consulting a Claude-served old topic needs #1576 (Limits 2 of the design).
+  for its key. `cross_engine` stays absent or `false` (isolated start): the
+  serving release must include this PR, which refuses requests across
+  engines before admission and cancels human routes into #Rewrite.
+- Do not enable `cross_engine` (Gateway or entry) before review item 5 of
+  #1582 and #1576 are merged.
 
 ## 1. Package
 
@@ -94,7 +97,8 @@ cat > $ST/entry.json <<EOF
     "--env", "CLAUDE_CONFIG_DIR=$SEAT", "--env", "HOME=$HOME",
     "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
   "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
-  "remote": [{"id": "$CHAT:INTEGRADORA_THREAD"}],
+  "remote": [],
+  "cross_engine": false,
   "flag_store": "$FLAG",
   "telegram": "http://127.0.0.1:18797/bot",
   "telegram_pacing_ms": 1000,
@@ -111,10 +115,9 @@ systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure $PKG/bi
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
 
-`remote` lists the old-engine topics #Rewrite may consult (the Integradora
-for requirement 3; until #1576 is merged prefer a topic the old engine serves
-without the portable route). The seed is read only when the conversation is
-created in the entry's store, i.e. on the first start.
+The seed is read only when the conversation is created in the entry's store,
+i.e. on the first start. A second entry for the same key refuses to start
+(writer lock beside the flag store).
 
 ## 5. Verify the requirements
 
@@ -136,17 +139,18 @@ created in the entry's store, i.e. on the first start.
   shows the same `native_session` for $KEY before and after; the next human
   message is an original with `author.kind = human` and its literal text.
 
-**3. A full exchange over the real route.**
-- From the Integradora, a `session_request` to #Rewrite (selector `tTHREAD`):
-  one answer returns to the Integradora; `$FLAG obligations $CHAT:INTEGRADORA_THREAD`
-  shows one event with a receipt.
-- In #Rewrite, ask it to consult the Integradora (its `consult` tool with
-  `to = $CHAT:INTEGRADORA_THREAD`): the Integradora gets one turn whose prompt
-  names `[obligation consult:$KEY:...]`, its answer becomes one event, and
-  #Rewrite answers with it. `$FLAG obligations $KEY` shows one event, receipt
-  = the return original.
-- Count what reached each harness and each destination as the isolated run
-  did (`tests/core_journeys/j_rewrite_entry.py`); write the receipt.
+**3. Isolated start (coordination off).**
+- From the Integradora, a `session_request` to #Rewrite (selector `tTHREAD`)
+  is answered `session_request_rejected` with the reason; `$FLAG journal $KEY`
+  shows no session_request item.
+- In #Rewrite, ask it to consult another topic: it answers that the
+  consultation was refused; `$FLAG journal` of that topic shows nothing.
+- `/status` in #Rewrite: one "not available" notice; the topic keeps serving.
+- A message routed to #Rewrite from DaimonApp shows as cancelled there; no
+  Telegram post in #Rewrite.
+- The exchange both ways stays for when `cross_engine` is enabled (after
+  review item 5 and #1576), measured as `tests/core_journeys/j_rewrite_entry.py`
+  does.
 
 ## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
 

@@ -11,7 +11,18 @@ daimon-entry with the reference adapter. The old engine is the only Telegram
 poller; #Rewrite's replies go through a fake Bot API standing in for the
 loopback relay.
 
-Rows:
+Rows with cross-engine coordination off (the isolated start):
+I1-I2. the Integradora's session request to #Rewrite is refused by the old
+   engine before admission (the refusal is the tool's answer); a human route
+   into #Rewrite from another surface is cancelled before it is journaled.
+I3. #Rewrite's consultation of the Integradora is refused before it opens.
+2. /status is answered as unavailable and never stops #Rewrite.
+3. a second entry for the same key refuses to start; another topic owned by
+   the new engine keeps its items untaken.
+4. a send whose answer is lost after Telegram took it: one message at the
+   receiver, the delivery uncertain, never re-posted.
+
+Rows with coordination on:
 1. exchange: the Integradora asks #Rewrite (a session request of the old
    engine) and gets one reply; then #Rewrite consults the Integradora
    (a consultation of the new core) and gets one reply. Counted: what each
@@ -95,14 +106,14 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self):
+    def __init__(self, cross_engine):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
         self.receipt_fails = self.root / 'receipt-fails'
         self.j = old_fixture()
         with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\n')
+            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ncross_engine = {str(cross_engine).lower()}\n')
         self.proc = None
         j = self.j
         j.prepare()
@@ -127,17 +138,21 @@ class Rig:
             'ready_file': str(self.root / 'ready.json'),
             'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
+            'cross_engine': cross_engine,
         }
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
         self.start()
 
+    def spawn(self, config_path):
+        env = dict(os.environ, DAIMON_TEST_RECEIPT_FAILS=str(self.receipt_fails))
+        return subprocess.Popen([ENTRY, str(config_path)], stdout=self.log, stderr=self.log, env=env)
+
     def start(self):
         ready = pathlib.Path(self.config['ready_file'])
         if ready.exists():
             ready.unlink()
-        env = dict(os.environ, DAIMON_TEST_RECEIPT_FAILS=str(self.receipt_fails))
-        self.proc = subprocess.Popen([ENTRY, str(self.root / 'entry.json')], stdout=self.log, stderr=self.log, env=env)
+        self.proc = self.spawn(self.root / 'entry.json')
         wait('the entry is ready', lambda: ready.exists() and ready.read_text().strip() or self.proc.poll() is not None, 20)
         assert self.proc.poll() is None, self.tail()
         self.status = 'http://' + json.loads(ready.read_text())['status']
@@ -342,8 +357,102 @@ def stop_with_return_pending(x):
     report('4 stop and resume with a return pending', counts)
 
 
+def isolated_start(x):
+    """Cross-engine coordination off (the isolated start): every request
+    across engines is refused before it is accepted, visibly; commands keep
+    their operation; one writer per key; no other topic's items consumed; a
+    lost send answer is never re-posted."""
+    j = x.j
+    # I1. The Integradora's session request to #Rewrite is refused by the old
+    # engine before admission, and the refusal is the tool's answer.
+    parent = j.instructions(7)[0][0]
+    ok, result = j.tool(7, 'session_request', {'parent_instruction': parent, 'request_id': f'r{time.time_ns()}',
+                                               'selector': '/self#Beta', 'text': 'Integradora asks Rewrite. [fixture:reply=x]'})
+    assert ok and result['kind'] == 'session_request_rejected' and result['admitted'] is False, result
+    # I2. A human routes a message to #Rewrite from another surface: cancelled
+    # before it is journaled; nothing reaches the new core or Telegram.
+    routed = f'routed to rewrite {time.time_ns()}'
+    j.admit(f'/self#Beta {routed}', topic=1)
+    wait('the routed instruction is cancelled', lambda: any(r[1] == 'cancelled' and routed in r[2] for r in j.instructions(8)))
+    time.sleep(2)
+    journal = cli(x.store, 'journal', x.rewrite)
+    counts_i = {'request_rejected_before_admission': True,
+                'journal_items_from_requests': sum(e['entry'] == 'session_request' for e in journal),
+                'rewrite_originals_from_routes': len(x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))),
+                'routed_instruction_phase': next(r[1] for r in j.instructions(8) if routed in r[2]),
+                'telegram_posts_of_routed': len(x.posts(routed))}
+    assert counts_i == {'request_rejected_before_admission': True, 'journal_items_from_requests': 0,
+                        'rewrite_originals_from_routes': 0, 'routed_instruction_phase': 'cancelled',
+                        'telegram_posts_of_routed': 0}, counts_i
+    report('I1-I2 requests and routes into #Rewrite refused before admission', counts_i)
+    # I3. #Rewrite's consultation of the Integradora is refused by the core
+    # before it opens (no reachable copy): its answer says so; nothing is
+    # journaled for the Integradora.
+    q = f'consult attempt {time.time_ns()}'
+    x.say(f'{q} [fixture:consult={x.alpha}]')
+    post = wait('#Rewrite answered the consultation attempt', lambda: x.posts(q) or x.posts('refused'), 30)
+    time.sleep(1)
+    counts_c = {'journal_items_for_integradora': len(cli(x.store, 'journal', x.alpha)),
+                'consultations_open': sum(c['state'] == 'open' for c in x.observe()['consultations']),
+                'answer_says_refused': any('refused' in m['text'].lower() for m in x.posts(''))}
+    assert counts_c == {'journal_items_for_integradora': 0, 'consultations_open': 0, 'answer_says_refused': True}, (counts_c, post)
+    report('I3 #Rewrite consultation of the old side refused before it opens', counts_c)
+
+    # 2. /status (and other commands) answered as unavailable; never a stop.
+    x.say('/status')
+    wait('the command is answered', lambda: x.posts('/status is not available'))
+    assert not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    after = f'after status {time.time_ns()}'
+    x.say(after)
+    wait('#Rewrite still serves', lambda: x.posts(after))
+    counts_s = {'stopped': False, 'notices': len(x.posts('/status is not available')), 'served_after': len(x.posts(after))}
+    assert counts_s == {'stopped': False, 'notices': 1, 'served_after': 1}, counts_s
+    report('2 /status leaves #Rewrite serving', counts_s)
+
+    # 3a. A second entry for the same key refuses to start (one writer).
+    second = dict(x.config, dir=str(x.root / 'second'), ready_file=str(x.root / 'second-ready.json'), status='127.0.0.1:0')
+    (x.root / 'second.json').write_text(json.dumps(second))
+    p = x.spawn(x.root / 'second.json')
+    code = p.wait(20)
+    assert code != 0 and not (x.root / 'second-ready.json').exists(), code
+    assert 'one writer only' in x.tail(), x.tail()
+    # 3b. Another topic owned by the new engine: its items are never taken
+    # by #Rewrite's entry.
+    other = f'{x.chat}:9'
+    cli(x.store, 'assign', other, 'new')
+    cli(x.store, 'admit', other, 'old', 'telegram', 'human', 'tg:other-1', json.dumps({'update_id': 1}))
+    time.sleep(3)
+    with sqlite3.connect(x.store) as db:
+        row = db.execute('SELECT taken_by, applied FROM journal WHERE conversation=?', (other,)).fetchone()
+    counts_w = {'second_entry_exit': code != 0, 'other_topic_item': list(row)}
+    assert counts_w == {'second_entry_exit': True, 'other_topic_item': [None, 0]}, counts_w
+    report('3 one writer per key; another topic untouched', counts_w)
+
+    # 4. The send's answer is lost after Telegram took it: one message at the
+    # receiver, the delivery uncertain, never posted again.
+    lost = f'lost answer {time.time_ns()}'
+    x.bot.drop_when = lambda body: lost in body.get('text', '')
+    x.say(lost)
+    wait('the reply reached the receiver', lambda: x.posts(lost))
+    time.sleep(6)
+    deliveries = [d for d in x.observe()['deliveries'] if lost in d['text']]
+    counts_l = {'messages_at_receiver': len(x.posts(lost)),
+                'deliveries_uncertain': [('uncertain' in json.dumps(d['state']).lower()) for d in deliveries]}
+    assert counts_l == {'messages_at_receiver': 1, 'deliveries_uncertain': [True]}, (counts_l, [d['state'] for d in deliveries])
+    report('4 lost send answer: one message, uncertain', counts_l)
+
+
 def main():
-    x = Rig()
+    x = Rig(cross_engine=False)
+    try:
+        isolated_start(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
+    # Coordination on: the exchange both ways (requirement 3).
+    x = Rig(cross_engine=True)
     try:
         exchange(x)
         lost_receipt(x)
@@ -351,7 +460,7 @@ def main():
         stop_with_return_pending(x)
         owners = cli(x.store, 'owners')
         assert [k for k, _ in owners] == [x.rewrite], owners
-        print('j_rewrite_entry: 4 rows passed')
+        print('j_rewrite_entry: all rows passed')
     except BaseException:
         print(x.tail())
         raise
