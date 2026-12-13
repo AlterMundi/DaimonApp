@@ -15,6 +15,7 @@ mod home_publisher;
 mod identity_prompt;
 mod interaction;
 mod limits;
+mod model_registry;
 mod models;
 mod nexus;
 mod render;

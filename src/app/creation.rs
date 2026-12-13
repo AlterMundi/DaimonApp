@@ -261,6 +261,7 @@ async fn validate_empty_codex(
                 .read_models()
                 .await
                 .map_err(|_| invalid_model())?;
+            let model = &crate::model_registry::resolve(model).map_err(|_| invalid_model())?;
             anyhow::ensure!(
                 models.iter().any(|candidate| candidate.id == *model
                     && candidate
