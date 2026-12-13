@@ -339,6 +339,13 @@ fn page_catalog(mut catalog: Value, cursor: usize, budget: usize) -> Value {
 /// conversation_part, and the cursor advances past it. Nothing is cut inside
 /// an item; only a provisional draft is shortened.
 fn bound_conversation_page(page: &mut Value, args: &ConversationReadArgs) {
+    // The per-topic goal evidence is bounded before any conversation item.
+    for counts_only in [false, true] {
+        if page.to_string().chars().count() <= PORTABLE_CONVERSATION_CHARS {
+            break;
+        }
+        bound_goal_evidence(page, counts_only);
+    }
     if let Some(draft) = page.get_mut("response_draft")
         && let Some(text) = draft["text"].as_str()
     {
@@ -413,6 +420,47 @@ fn bound_conversation_page(page: &mut Value, args: &ConversationReadArgs) {
         page["more"] = json!(true);
         page["page_bounded"] = json!(true);
     }
+}
+
+/// The per-topic goal failure evidence of a portable conversation page, once
+/// the page exceeds its reply bound: each topic with an observed failure (or
+/// unknown evidence) keeps its target, latest failure and recovery state, and
+/// the rest are counted; with `counts_only` only the counts remain. One page
+/// carries one entry per enrolled topic, so a large enrollment alone could
+/// exceed the bound. goal_inspect reads one topic in full.
+fn bound_goal_evidence(page: &mut Value, counts_only: bool) {
+    let Some(entries) = page["goal_failure_evidence"].as_array() else {
+        return;
+    };
+    let topics = page["goal_failure_evidence_bounded"]["topics"]
+        .as_u64()
+        .unwrap_or(entries.len() as u64);
+    let kept: Vec<Value> = if counts_only {
+        vec![]
+    } else {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry["availability"] != "observed" || !entry["evidence"]["latest"].is_null()
+            })
+            .map(|entry| {
+                json!({"target":entry["target"],"availability":entry["availability"],
+                    "latest":entry["evidence"]["latest"],"historical":entry["evidence"]["historical"],
+                    "recovery_enabled":entry["evidence"]["recovery"]["effective_enabled"]})
+            })
+            .collect()
+    };
+    let with_failure = if counts_only {
+        page["goal_failure_evidence_bounded"]["with_failure"]
+            .as_u64()
+            .unwrap_or(kept.len() as u64)
+    } else {
+        kept.len() as u64
+    };
+    page["goal_failure_evidence_bounded"] = json!({"topics":topics,"with_failure":with_failure,
+        "listed":kept.len(),"read":"goal_inspect with one topic's selector reads its complete goal evidence."});
+    page["goal_failure_evidence"] = Value::Array(kept);
+    page["page_bounded"] = json!(true);
 }
 
 /// The invocation as store operations see it. A Claude execution was already
@@ -1126,6 +1174,70 @@ mod foreground_tests {
         assert_eq!(item["revision"], json!(revision));
         assert_eq!(page["cursor"]["native"], 42);
         assert_eq!(page["more"], true);
+    }
+
+    #[test]
+    fn per_topic_goal_evidence_is_bounded_before_any_conversation_item() {
+        let args = ConversationReadArgs {
+            delivery: 0,
+            native: 0,
+            matrix: 0,
+            before: true,
+        };
+        // The observed shape: one summary with a recovery block per topic.
+        let evidence = |n: i64, failed: bool| {
+            let latest = if failed {
+                json!({"native_turn":format!("turn-{n}"),"observed_at":"2026-12-03T01:53:31Z",
+                    "linked_capacity_failure":false})
+            } else {
+                Value::Null
+            };
+            json!({"target":{"chat_id":1,"thread_id":n},"availability":"observed","evidence":{
+                "historical":true,"latest":latest,"native_thread":"n".repeat(36),"read_only":true,
+                "recovery":{"authorized":false,"backend":{"batch_size":4,"enabled":true,
+                    "interval_seconds":60,"meaning":"m".repeat(80)},"delegation_revision":null,
+                    "effective_enabled":false,"enabled_by_scope":false,"latest":null,
+                    "meaning":"m".repeat(110),"policy":null,"schema":"telecodex.goal-recovery-state/v1"},
+                "schema":"telecodex.goal-failure-summary/v1","target":{"chat_id":1,"thread_id":n}}})
+        };
+        let page_of = |evidence: Vec<Value>| {
+            json!({"items":[{"id":"native:1","sequence":1,"kind":"integrator_answer","text":"Hola"}],
+                "cursor":{"delivery":0,"native":1,"matrix":0},"more":false,
+                "goal_failure_evidence":evidence})
+        };
+        // 61 enrolled topics, one with a failure: the default read of a large
+        // enrollment exceeded the reply bound on its evidence alone.
+        let mut page = page_of((0..61).map(|n| evidence(n, n == 7)).collect());
+        assert!(page.to_string().chars().count() > PORTABLE_CONVERSATION_CHARS);
+        bound_conversation_page(&mut page, &args);
+        assert!(page.to_string().chars().count() <= PORTABLE_CONVERSATION_CHARS);
+        // No conversation item is lost; the failing topic keeps its evidence.
+        assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["cursor"]["native"], 1);
+        let kept = page["goal_failure_evidence"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "{page}");
+        assert_eq!(kept[0]["target"]["thread_id"], 7);
+        assert_eq!(kept[0]["latest"]["native_turn"], "turn-7");
+        assert_eq!(
+            page["goal_failure_evidence_bounded"],
+            json!({"topics":61,"with_failure":1,"listed":1,
+                "read":"goal_inspect with one topic's selector reads its complete goal evidence."})
+        );
+        assert_eq!(page["page_bounded"], true);
+        // When even the failing topics exceed the bound, only counts remain.
+        let mut page = page_of((0..120).map(|n| evidence(n, true)).collect());
+        bound_conversation_page(&mut page, &args);
+        assert!(page.to_string().chars().count() <= PORTABLE_CONVERSATION_CHARS);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["goal_failure_evidence"], json!([]));
+        assert_eq!(page["goal_failure_evidence_bounded"]["topics"], 120);
+        assert_eq!(page["goal_failure_evidence_bounded"]["with_failure"], 120);
+        assert_eq!(page["goal_failure_evidence_bounded"]["listed"], 0);
+        // A page within its bound is unchanged.
+        let mut small = page_of((0..3).map(|n| evidence(n, false)).collect());
+        let before = small.clone();
+        bound_conversation_page(&mut small, &args);
+        assert_eq!(small, before);
     }
 
     #[test]
