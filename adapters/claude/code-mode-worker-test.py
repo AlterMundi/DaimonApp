@@ -280,36 +280,82 @@ class Worker(unittest.TestCase):
                          {"resultId": final, "inputTokens": 2, "outputTokens": 5,
                           "cacheReadInputTokens": 7, "cacheCreationInputTokens": 0})
 
-    def test_console_submits_a_new_visible_draft_once(self):
+    def composer_fixture(self, module, console, draft, *, working=False, clears=True):
+        """A console whose composer holds DRAFT. Escape twice empties it when
+        CLEARS (Claude Code's clear), Escape while working would interrupt;
+        tmux pastes append a label and Enter submits the whole composer.
+        Returns (paste result, keys pressed, submitted composers)."""
+        clock = [0.0]
+        state = {"composer": draft, "escapes": 0, "keys": [], "submitted": [], "pastes": 0}
+        sep = "─" * 40
+
+        def screen():
+            spinner = "✻ Thinking…\n" if working else ""
+            return f"header\n{spinner}{sep}\n❯ {state['composer']}\n{sep}\n  ⏵⏵ bypass permissions on"
+
+        def tmux(*args, **_kwargs):
+            if args[0] == "paste-buffer":
+                state["pastes"] += 1
+                state["composer"] += f"[Pasted text #{state['pastes'] + 1} +2 lines]"
+
+        def key(name):
+            state["keys"].append(name)
+            if name == "Escape":
+                self.assertFalse(working, "Escape on a working console interrupts it")
+                state["escapes"] += 1
+                if state["escapes"] == 2 and clears:
+                    state["composer"] = ""
+            elif name == "Enter":
+                if state["composer"]:
+                    state["submitted"].append(state["composer"])
+                state["composer"] = ""
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.object(console, "screen", side_effect=screen),
+            patch.object(console, "tmux", side_effect=tmux),
+            patch.object(console, "key", side_effect=key),
+            patch.object(module.time, "sleep", side_effect=sleep),
+            patch.object(module.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            result = console.paste("[Gateway original fixture]\nWork.")
+        return result, state["keys"], state["submitted"]
+
+    def test_console_clears_a_stale_draft_before_pasting(self):
+        # Eko topic 68627, 2026-12-10: an old draft stayed in the composer and
+        # every paste after it failed with console_draft_unconfirmed. Before,
+        # an unsent paste label was also submitted together with the new input.
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         console = module.Console.__new__(module.Console)
-        packet = "[Gateway original fixture]\nWork."
-        old_draft = "❯ [Pasted text #1 +2 lines]"
-        new_draft = "❯ [Pasted text #2 +2 lines]"
         with TemporaryDirectory() as directory:
             console.state = Path(directory)
-            # Enter submits the whole composer: the earlier label leaves with it.
-            with (
-                patch.object(console, "screen",
-                             side_effect=[old_draft, old_draft, new_draft, new_draft, "❯ "]),
-                patch.object(console, "tmux"),
-                patch.object(console, "key") as key,
-                patch.object(module.time, "sleep"),
-                patch.object(module.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2, 2, 2]),
-            ):
-                self.assertTrue(console.paste(packet))
-                key.assert_called_once_with("Enter")
-            with (
-                patch.object(console, "screen", return_value=old_draft),
-                patch.object(console, "tmux"),
-                patch.object(console, "key") as key,
-                patch.object(module.time, "sleep"),
-                patch.object(module.time, "monotonic", side_effect=[0, 0, 6]),
-            ):
-                self.assertFalse(console.paste(packet))
-                key.assert_not_called()
+            # An empty composer is never touched: a double Escape there opens
+            # Claude Code's rewind menu.
+            self.assertEqual(self.composer_fixture(module, console, ""),
+                             (True, ["Enter"], ["[Pasted text #2 +2 lines]"]))
+            self.assertFalse((console.state / module.CLEARED_DRAFTS).exists())
+            # A stale paste label or typed text is cleared, then only the new
+            # paste is submitted, once. The cleared text stays in private state.
+            for stale in ("[Pasted text #1 +2 lines]", "seguí con lo de ayer\n  y después"):
+                result, keys, submitted = self.composer_fixture(module, console, stale)
+                self.assertEqual((result, keys, submitted),
+                                 (True, ["Escape", "Escape", "Enter"], ["[Pasted text #2 +2 lines]"]))
+            kept = [json.loads(line)["draft"]
+                    for line in (console.state / module.CLEARED_DRAFTS).read_text().splitlines()]
+            self.assertEqual(kept, ["[Pasted text #1 +2 lines]", "seguí con lo de ayer\n  y después"])
+            self.assertEqual(stat.S_IMODE((console.state / module.CLEARED_DRAFTS).stat().st_mode), 0o600)
+            # A draft that does not clear refuses the paste: nothing is pasted
+            # over it and nothing is submitted.
+            result, keys, submitted = self.composer_fixture(module, console, "old", clears=False)
+            self.assertEqual((result, keys, submitted), (False, ["Escape", "Escape"], []))
+            # A working console keeps its composer: no Escape, which would
+            # interrupt it; the paste goes ahead as before.
+            result, keys, _ = self.composer_fixture(module, console, "queued", working=True)
+            self.assertNotIn("Escape", keys)
 
     def paste_fixture(self, module, console, draft_before, after_paste, enters_dropped, *, repaint=None):
         """A composer that shows the paste once tmux pasted it and drops the
@@ -378,10 +424,6 @@ class Worker(unittest.TestCase):
             # A short paste shown inline counts by its visible first line.
             inline = "header\n❯ [Gateway original fixture] Work.\n  ? for shortcuts"
             self.assertEqual(self.paste_fixture(module, console, empty, inline, 1), (True, 2, 1))
-            # A stale unsent label left before the paste goes with it.
-            stale = "header\n❯ [Pasted text #1 +2 lines]\n  ? for shortcuts"
-            both = "header\n❯ [Pasted text #1 +2 lines][Pasted text #2 +2 lines]\n  ? for shortcuts"
-            self.assertEqual(self.paste_fixture(module, console, stale, both, 1), (True, 2, 1))
 
     def test_console_confirms_code_mode_only_when_selected(self):
         spec = importlib.util.spec_from_file_location("console", CONSOLE)
