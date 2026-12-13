@@ -97,7 +97,8 @@ def load_spec(value):
     home = Path(spec.setdefault("home", pwd.getpwnam(user).pw_dir))
     spec.setdefault("config", str(home / ".config/daimon-gateway/gateway.toml"))
     spec.setdefault("search", [ "/etc/systemd/system", str(home / ".config"), str(home / ".local/libexec"),
-                                str(home / ".local/state/daimon-conversation/dashboard.toml")])
+                                str(home / ".local/state/daimon-conversation/dashboard.toml"),
+                                str(home / ".claude-body/settings.json")])
     spec.setdefault("console_state", str(home / ".local/state/dm-claude-console"))
     spec.setdefault("console_profiles", str(home / ".config/dm-claude-console"))
     spec.setdefault("owner_profile", str(home / ".config/daimon-gateway/claude-owner-profile.json"))
@@ -516,11 +517,92 @@ def verify(spec, tag, sleep=time.sleep):
     return all(c["ok"] for c in checks), checks
 
 
+# ---------------------------------------------------------------- drift
+
+CODE_REF = re.compile(r"(?<![A-Za-z0-9_.~@+-])(/(?:[A-Za-z0-9_.@+-]+/)+[A-Za-z0-9_.@+-]+\.(?:py|mjs|sh))(?![A-Za-z0-9_])")
+RETAINED = (".before", ".candidate", ".pre-", ".as-activated", ".phase", "-as-run", ".bak", ".orig", ".previous",
+            ".staged")
+
+
+def retained(name):
+    return any(marker in name for marker in RETAINED) or name.endswith((".md", ".pyc", ".log", ".jsonl"))
+
+
+def overridden_exec(path):
+    """A unit whose drop-ins reset ExecStart= does not run the base file's command."""
+    path = Path(path)
+    if not path.name.endswith(".service") or not path.parent.name.startswith("system"):
+        return False
+    dropins = path.parent / (path.name + ".d")
+    return dropins.is_dir() and any(re.search(r"^ExecStart=\s*$", p.read_text(errors="ignore"), re.M)
+                                    for p in dropins.glob("*.conf") if not retained(p.name))
+RELEASE_REF = re.compile(re.escape(str(REL_ROOT)) + r"/(gateway-[0-9.]+?)(?=/)")
+
+
+def drift(spec, tag):
+    """What the fleet update does not carry: live configuration naming another release,
+    hand-installed copies of files the serving release ships, and stale console adapter
+    links. Read-only. These come from hand installs no update route touches (Oliva,
+    2026-12-13: a Nov 11 matrix_operator.py copy and a Nov 3 SDK connection)."""
+    if not tag:
+        return {}
+    release = REL_ROOT / tag
+    owned = {p.name for tree in ("adapters", "scripts") if (release / tree).is_dir()
+             for p in (release / tree).rglob("*") if p.is_file() and p.suffix in (".py", ".mjs", ".sh")}
+    other_releases, copies = {}, {}
+    ignore = spec.get("drift_ignore", [])
+    for name in live_files_matching(spec, re.compile(rb"\.(?:py|mjs|sh)")):
+        if retained(Path(name).name) or overridden_exec(name) or any(item in name for item in ignore):
+            continue
+        try:
+            text = Path(name).read_text(errors="ignore")
+        except OSError:
+            continue
+        short = name.replace(str(Path(spec["home"])), "~")
+        for match in RELEASE_REF.finditer(text):
+            if match.group(1) != tag:
+                other_releases.setdefault(match.group(1), set()).add(short)
+        for ref in CODE_REF.findall(text):
+            if not ref.startswith(str(REL_ROOT) + "/") and Path(ref).name in owned:
+                copies.setdefault(ref, set()).add(short)
+    links = {link: target for link, target in adapter_links(spec).items()
+             if not target.startswith(str(release) + "/")}
+    return {"other_releases": {k: sorted(v) for k, v in sorted(other_releases.items())},
+            "release_owned_copies": {k: sorted(v) for k, v in sorted(copies.items())},
+            "stale_adapter_links": links}
+
+
+def walk_files(root):
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d != "backups" and ".before" not in d and ".candidate" not in d
+                   and not d.startswith(".cache") and d != "__pycache__"]
+        for name in files:
+            yield Path(directory) / name
+
+
+def live_files_matching(spec, regex):
+    found = []
+    for root in spec["search"]:
+        root = Path(root)
+        for path in ([root] if root.is_file() else walk_files(root)):
+            if retained(path.name) or "__pycache__" in path.parts or path.is_symlink():
+                continue
+            try:
+                if path.stat().st_size > MAX_SCAN_BYTES:
+                    continue
+                data = path.read_bytes()
+            except OSError:
+                continue
+            if b"\0" not in data[:8192] and regex.search(data):
+                found.append(str(path))
+    return sorted(found)
+
+
 # ---------------------------------------------------------------- commands
 
 def status(spec):
     state = serving(spec)
-    return {"schema": SCHEMA, "at": now_iso(), **state,
+    return {"schema": SCHEMA, "at": now_iso(), **state, "drift": drift(spec, state["tag"]),
             "units": {u: show(u, "ActiveState") for u in [spec["gateway_unit"], *spec["watch_units"]]},
             "free_gb": free_gb(), "staged": sorted(p.name for p in REL_ROOT.iterdir() if TAG_RE.match(p.name))
             if REL_ROOT.is_dir() else []}
