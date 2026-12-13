@@ -37,6 +37,8 @@ checked for its format on every PR and on master. Tests:
 
 ## Ledger
 
+| `0d1ec689` | #1606 | Reconcile retired Claude writers before owned handoffs and stop a subagent's repeated unchanged polls | issue | Qualify these proof and hook boundaries on the new engine before cutover | #1607 |
+
 Inventory of 2026-12-13 (`251fece2..43682a42`): 25 changes to the old
 engine; 18 covered or not applicable, 7 needing a port (2 ported, 5 with an
 issue). Rows from #1560 on are added by each change's own PR (gate).
