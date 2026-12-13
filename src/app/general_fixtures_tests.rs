@@ -1350,6 +1350,55 @@ async fn claude_general_reads_its_workspace_and_manages_human_tasks() {
     assert_eq!(body(listed[1])["items"], json!([]), "{:?}", listed[1]);
 }
 
+/// With a large enrollment (61 topics, as on a real body) the Claude general's
+/// default conversation and candidates reads succeed within its reply bound:
+/// paged by default, never withheld for size.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_default_reads_fit_with_a_large_enrollment() {
+    let mut fixture = Fixture::new(false, false);
+    let targets: Vec<Value> = (0..61)
+        .map(|n| json!({"name":format!("t{}", 1000 + n),"topic_id":1000 + n,"harness":"claude"}))
+        .collect();
+    fixture.config.interaction.as_mut().unwrap().targets =
+        serde_json::from_value(json!(targets)).unwrap();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    for n in 0..61 {
+        let key = SessionKey::new(HUMAN, Some(1000 + n));
+        app.ensure_session(key, HUMAN).unwrap();
+        app.shared
+            .store
+            .set_session_codex_thread(key, &format!("codex-{n}"))
+            .unwrap();
+    }
+    fixture.script(json!([
+        ["conversation", {}],
+        ["candidates", {"mode":"inventory","selectors":[]}]
+    ]));
+    let id = human_original(&app, entry, "What is going on across my topics?").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    assert_eq!(replies.len(), 2, "{replies:#?}");
+    for reply in &replies {
+        let text = reply["text"].as_str().unwrap();
+        assert_eq!(reply["success"], true, "{} {text:.400}", reply["operation"]);
+        assert!(
+            text.chars().count() <= foreground::CONTROLLER_REPLY_CHARS,
+            "{} {}",
+            reply["operation"],
+            text.chars().count()
+        );
+    }
+    let conversation = body(reply_named(&replies, "conversation")[0]);
+    assert_eq!(
+        conversation["presentation"]["goal_failure_evidence_bounded"]["topics"], 62,
+        "{conversation:.2000}"
+    );
+    let candidates = body(reply_named(&replies, "candidates")[0]);
+    assert_eq!(candidates["total"], 61, "{candidates:.2000}");
+}
+
 /// The Claude general reads its workspace but cannot move it mid-turn: set_cwd
 /// and adopt bypass the busy and relocation fences, and checkpoint writes
 /// belong to the topic that owns the checkout.
