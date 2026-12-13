@@ -1154,51 +1154,45 @@ impl Store {
         Ok(rows)
     }
 
-    /// Core rewrite entry: consultations from the new core (retained under
-    /// `obligation:<id>`) whose turn here has ended. The turn is the
-    /// latest of the conversation whose prompt names the obligation.
-    pub fn engine_flag_obligation_answers(&self) -> Result<Vec<ObligationAnswer>> {
+    /// The return, by its stable id (its dedup), is being handed to a
+    /// worker: `retained` → `handing`, recorded before the hand-off. False
+    /// when it is no longer retained.
+    pub fn engine_flag_return_handing(&self, dedup: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase='handing',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            params![dedup, now_string()],
+        )? == 1)
+    }
+
+    /// The hand-off's known outcome: `submitted` once the worker's channel
+    /// took it (satisfied, never handed again), or `retained` again, same
+    /// id, when the channel handed it back (known unsent).
+    pub fn engine_flag_return_settle(&self, dedup: &str, sent: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let phase = if sent { "submitted" } else { "retained" };
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase=?2,updated_at=?3 WHERE dedup=?1 AND phase='handing'",
+            params![dedup, phase, now_string()],
+        )? == 1)
+    }
+
+    /// Returns left `handing` by an earlier pass or process (a crash or a
+    /// failed write between the hand-off and its outcome): they may have
+    /// reached a turn, so they end `uncertain`, kept, never handed again.
+    /// Their ids.
+    pub fn engine_flag_returns_uncertain(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
-        let mut q = conn.prepare(
-            "SELECT r.dedup, t.id, t.status, t.assistant_text
-             FROM engine_flag_returns r JOIN sessions s ON s.chat_id=r.chat_id AND s.thread_id=r.thread_id
-             JOIN turns t ON t.id=(SELECT max(t2.id) FROM turns t2 WHERE t2.session_id=s.id
-                 AND instr(t2.prompt, '[obligation ' || substr(r.dedup, 12) || ']') > 0)
-             WHERE r.phase='submitted' AND r.dedup LIKE 'obligation:%' AND t.status<>'running'
-             ORDER BY r.rowid LIMIT 16",
-        )?;
-        let rows = q
-            .query_map([], |r| {
-                let dedup: String = r.get(0)?;
-                Ok(ObligationAnswer {
-                    obligation: dedup["obligation:".len()..].to_string(),
-                    dedup,
-                    turn: r.get(1)?,
-                    status: r.get(2)?,
-                    answer: r.get(3)?,
-                })
-            })?
+        let ids = conn
+            .prepare("SELECT dedup FROM engine_flag_returns WHERE phase='handing' ORDER BY rowid")?
+            .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    /// The consultation's answer is in the ledger: never emitted again.
-    pub fn engine_flag_return_answered(&self, dedup: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase='answered',updated_at=?2 WHERE dedup=?1 AND phase='submitted'",
-            params![dedup, now_string()],
-        )? == 1)
-    }
-
-    /// The return was handed to a turn: satisfied, never handed again.
-    pub fn engine_flag_return_submitted(&self, dedup: &str) -> Result<bool> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase='submitted',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
-            params![dedup, now_string()],
-        )? == 1)
+        conn.execute(
+            "UPDATE engine_flag_returns SET phase='uncertain',updated_at=?1 WHERE phase='handing'",
+            params![now_string()],
+        )?;
+        Ok(ids)
     }
 
     /// Core M4: the update went to the engine flag's ingress journal for the

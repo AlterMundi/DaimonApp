@@ -13,6 +13,25 @@ pub(super) struct Lease {
     closed: CancellationToken,
 }
 
+/// A live controller access for tests of the controller's admission.
+#[cfg(test)]
+pub(super) fn test_lease(shared: &AppShared, token: &str, key: SessionKey, human: i64) {
+    shared
+        .controller_leases
+        .lock()
+        .expect("controller leases poisoned")
+        .insert(
+            token.into(),
+            Lease {
+                key,
+                human,
+                local_turn: 1,
+                physical: Arc::new(StdMutex::new(None)),
+                closed: CancellationToken::new(),
+            },
+        );
+}
+
 pub(super) struct Guard {
     shared: Arc<AppShared>,
     token: String,
@@ -158,10 +177,16 @@ pub(super) async fn command(app: &App, human: i64, raw: &str) -> Result<Value> {
     if human != lease.human || lease.closed.is_cancelled() {
         bail!("Live controller access closed");
     }
-    // Core M4: a controller call belongs to the session of the owning engine.
-    if !app.shared.engine_flag.owns(lease.key)? {
-        bail!("This conversation is served by the other engine");
+    // Core M4: a controller call belongs to the session of the owning engine,
+    // and it mutates that session: it holds a direct admission for its whole
+    // run (refused while a handover is in progress, Begun..Verified), so a
+    // handover cannot reach rest under it. The guard releases it on every
+    // exit, also an error or the timeout below.
+    let route = app.shared.engine_flag.try_direct(lease.key)?;
+    if route == crate::engine_flag::Route::Journaled {
+        bail!("This conversation is served by the other engine or is being handed over");
     }
+    let _direct = app.shared.engine_flag.confirm_on_drop(route);
     let execution = app
         .shared
         .store
