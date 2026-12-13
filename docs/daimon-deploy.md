@@ -263,6 +263,12 @@ infrastructure capability map and resource records, never from a historical labe
   that tag (`require_canary`, default true).
 - `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
   `--force` retries a body whose update of this tag failed.
+- Drift: `fleet status` and `fleet check` also report what a fleet update does not
+  carry: live configuration naming another release, hand-installed copies of files
+  the serving release ships, and console adapter links off the serving release
+  (`drift_ignore` lists deliberate pins). Each drifting body has one warning
+  incident until it is cleared. Oliva drifted this way (2026-12-13): relocation-time
+  hand installs that no update route ever touched.
 - `hold = "reason"` in a body's `[[fleet.bodies]]` entry keeps it out of automatic
   passes (for example during that body's own maintenance). It is still read and its
   lag stays alerted (outcome `held`); `fleet update --body NAME --force` reaches
