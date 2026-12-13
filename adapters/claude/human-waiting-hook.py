@@ -288,14 +288,22 @@ def subagent_poll_decision(event):
     current = event.get("tool_use_id")
     if current and calls and calls[-1][0] == current:
         calls.pop()
-    last = calls[-3:]
-    if len(last) != 3 or any(name != "Poll" or not isinstance(call, str) for call, name in last):
+    consecutive = []
+    for call, name in reversed(calls):
+        if name != "Poll" or not isinstance(call, str) or call not in results:
+            break
+        consecutive.append(results[call])
+        if len(consecutive) == 8:
+            break
+    if len(consecutive) < 3:
         return None
-    outputs = [results.get(call, "") for call, _ in last]
-    if not outputs[0].startswith("No events yet") or outputs.count(outputs[0]) != 3:
+    unchanged = (consecutive[0].startswith("No events yet")
+                 and consecutive[:3].count(consecutive[0]) == 3)
+    if not unchanged and len(consecutive) < 8:
         return None
-    return {"decision": "subagent_poll_stop", "tool": "Poll", "repeats": 3,
-            "reason": "Three polls returned the same pending status. Do not poll or sleep again. "
+    return {"decision": "subagent_poll_stop", "tool": "Poll",
+            "repeats": 3 if unchanged else len(consecutive),
+            "reason": "The subagent has reached its consecutive polling limit. Do not poll or sleep again. "
                       "Return your partial result and what remains pending to the parent now."}
 
 

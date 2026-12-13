@@ -61,6 +61,10 @@ class SubagentPollTest(unittest.TestCase):
             self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "Read"}))
             record([pending, pending, "A task completed."])
             self.assertIsNone(hook.subagent_poll_decision(event))
+            record([f"Task update {index}" for index in range(7)])
+            self.assertIsNone(hook.subagent_poll_decision(event))
+            record([f"Task update {index}" for index in range(8)])
+            self.assertEqual(hook.subagent_poll_decision(event)["repeats"], 8)
 
 
 def marker(path, *, count=1, age=0, valid=30, human="Ana", now=None, steering=0):

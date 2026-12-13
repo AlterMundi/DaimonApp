@@ -135,8 +135,9 @@ answer before the main conversation runs another tool.
   when one exists, else "the human". An original not yet in the transcript
   owes nothing yet. Subagents are exempt from the parent's human-waiting gate.
   Their own fourth consecutive poll is denied if the previous three returned
-  exactly the same pending status; the subagent is asked to return its partial
-  work to the parent instead of waiting. Stop is never
+  exactly the same pending status. A subagent can make at most eight consecutive
+  polls even when status text changes. The next poll asks it to return its
+  partial work to the parent instead of waiting. Stop is never
   held: the model can always answer or end the turn. The decision does not
   depend on the answer being published, so nothing waits on Gateway.
   Refusals are logged as `owed_reply` in `human-waiting-decisions.jsonl`.
