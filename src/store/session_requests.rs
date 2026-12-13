@@ -1204,10 +1204,37 @@ pub(super) fn paired_request_parent_on(conn: &Connection, child: &Instruction) -
     if author_on(conn, &child.input_id)?.is_some_and(|author| author["claude_goal"] == true) {
         return claude_goal_parent_on(conn, human, &immediate, child.target);
     }
+    if goal_round_parent_on(conn, &immediate, child)? {
+        return Ok(true);
+    }
     let Some(parent) = coordination_root_on(conn, human, &immediate)? else {
         return Ok(false);
     };
     paired_source_on(conn, &parent, child)
+}
+
+/// A Gateway goal round (a continuation or a native goal re-arm) runs with
+/// the paired host access of its own topic. A handoff it requested inherits
+/// that access, and nothing more, while the same goal is still the current
+/// one for the same paired human in the same admission epoch: clearing,
+/// pausing or replacing the goal, or a Stop, revokes it. Creating a request
+/// still needs the goal's running turn.
+fn goal_round_parent_on(
+    conn: &Connection,
+    parent: &Instruction,
+    child: &Instruction,
+) -> Result<bool> {
+    let Some(author) = author_on(conn, &parent.input_id)? else {
+        return Ok(false);
+    };
+    Ok(author["kind"] == "goal_continuation"
+        && author["authorized_human"].as_i64() == Some(child.human_id)
+        && parent.human_id == child.human_id
+        && parent.admission_epoch.is_some()
+        && parent.admission_epoch == child.admission_epoch
+        && super::routing::source_on(conn, &parent.id, parent.human_id)?.channel
+            == super::gateway_goals::GOAL_CHANNEL
+        && super::gateway_goals::continuation_allowed_on(conn, parent, &author)?)
 }
 
 fn claude_goal_parent_on(
@@ -7054,6 +7081,107 @@ mod tests {
         // The request no longer has an owned destination, so its caller
         // notice is fenced as well instead of announcing a foreign topic.
         assert!(drain_topic(&store, 7).is_empty());
+    }
+
+    #[test]
+    fn a_goal_round_handoff_keeps_host_access_while_its_goal_is_current() {
+        // ITACA, 2026-12-13: a native goal re-arm round asked the Antigravity
+        // topic for a review; the ACP topic refused it at preparation because
+        // the handoff inherited no paired host access from the goal round.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let key = SessionKey::new(100, Some(10));
+        let target = SessionKey::new(100, Some(11));
+        for topic in [key, target] {
+            store
+                .ensure_session(topic, 100, &super::super::tests::defaults())
+                .unwrap();
+        }
+        store.set_session_codex_thread(target, "native-11").unwrap();
+        let cfg: crate::interaction::InteractionConfig = serde_json::from_value(json!({
+            "human_id":100,"chat_id":100,"topic_id":1,
+            "targets":[{"topic_id":10,"name":"Refactor","harness":"claude"},
+                {"topic_id":11,"name":"Codex"}],
+            "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                    "source":{"kind":"body","being_ref":"fixture","embodiment_id":"fixture"}}}
+        }))
+        .unwrap();
+        let round = store
+            .claim_native_goal_rearm(&cfg, key, "ship it")
+            .unwrap()
+            .unwrap();
+        store.gateway_goal_dispatched(&round.id).unwrap();
+        let (local, host) = store
+            .begin_routed_portable(
+                &round,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: round.text.clone(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(host, "the goal round itself has its topic's host access");
+        let native = Uuid::now_v7().to_string();
+        assert!(store.expose_routed_portable(
+            &round, local,
+            &json!({"beingRef":"fixture","embodimentId":"fixture","incarnationId":"fixture"}),
+            &json!({"native_session_id":native,"native_session_scope":"a".repeat(64)}),
+            true, Default::default(),
+        ).unwrap());
+        let (_, child, fresh) = store
+            .interaction_session_request_scoped(
+                key,
+                100,
+                &native,
+                &round.id,
+                &round.id,
+                "review",
+                target,
+                "Please review the slice",
+                &Default::default(),
+                Some(local),
+                Some(&cfg),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(fresh);
+        let inherits = |store: &Store| {
+            let conn = store.conn.lock().unwrap();
+            let child = instruction_on(&conn, &child.id, 100).unwrap();
+            paired_request_parent_on(&conn, &child).unwrap()
+        };
+        assert!(inherits(&store));
+        // The round's turn ending does not revoke a handoff it already made.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE turns SET status='completed' WHERE id=?1", [local])
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE interaction_instructions SET phase='accepted' WHERE id=?1",
+                [&round.id],
+            )
+            .unwrap();
+        assert!(inherits(&store));
+        // Clearing the goal revokes it.
+        store
+            .gateway_goal_status(key, 100, "cleared", None)
+            .unwrap();
+        assert!(!inherits(&store));
     }
 
     #[test]
