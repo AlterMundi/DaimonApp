@@ -1074,6 +1074,24 @@ class FleetBody(unittest.TestCase):
             self.assertEqual((root / "units/gw.service").stat().st_mode & 0o777, 0o640)
             self.assertEqual((root / "units/gw.service.before-1017").read_text(), old)
 
+    def test_restore_returns_the_profile_with_its_recorded_owner_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "cfg" / "gateway.toml"
+            config.parent.mkdir()
+            config.write_text("new\n")
+            config.chmod(0o644)
+            backup = root / "bk"
+            (backup / "config-daimon-gateway").mkdir(parents=True)
+            (backup / "config-daimon-gateway" / "gateway.toml").write_text("old\n")
+            (backup / "config-daimon-gateway" / "gateway.toml").chmod(0o644)
+            (backup / "config-owner.json").write_text(json.dumps([os.getuid(), os.getgid(), 0o100600]))
+            (backup / "links.json").write_text("{}")
+            fleet_body.restore_files({"config": str(config), "service_user": "root"}, backup)
+            self.assertEqual(config.read_text(), "old\n")
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((config.stat().st_uid, config.stat().st_gid), (os.getuid(), os.getgid()))
+
     def test_create_offers_claude_with_either_authentication(self):
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "claude-owner-profile.json"

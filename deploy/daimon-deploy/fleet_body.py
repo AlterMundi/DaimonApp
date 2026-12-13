@@ -310,15 +310,22 @@ def backup(spec, files, new, links):
     (root / "files.json").write_text(json.dumps(files))
     (root / "links.json").write_text(json.dumps(links))
     config_dir = Path(spec["config"]).parent
-    shutil.copytree(config_dir, root / "config-daimon-gateway", symlinks=True)
+    # cp -a keeps owners: a root-owned copy restored over the profile locks the service user out
+    copies = [(config_dir, root / "config-daimon-gateway")]
     if Path(spec["console_profiles"]).is_dir():
-        shutil.copytree(spec["console_profiles"], root / "dm-claude-console", symlinks=True)
+        copies.append((Path(spec["console_profiles"]), root / "dm-claude-console"))
+    for source, target in copies:
+        result = run(["cp", "-a", source, target], timeout=300)
+        if result.returncode:
+            raise Failed(f"backup copy {source}: {result.stderr.strip()[-300:]}")
+    config_stat = Path(spec["config"]).stat()
+    (root / "config-owner.json").write_text(json.dumps([config_stat.st_uid, config_stat.st_gid, config_stat.st_mode]))
     journal = root / "journal.sqlite3"
     os.chown(root, owner.pw_uid, owner.pw_gid)
     result = run(as_user(spec, ["python3", "-I", "-c", BACKUP_CODE, spec["journal_db"], journal]), timeout=300)
     if result.returncode or not result.stdout.strip().endswith("ok"):
         raise Failed(f"journal backup: {(result.stdout + result.stderr).strip()[-300:]}")
-    stats = {name: list(os.stat(name)[:5]) for name in files}
+    stats = {name: [os.stat(name).st_mode, os.stat(name).st_uid, os.stat(name).st_gid] for name in files}
     (root / "stat-before.json").write_text(json.dumps(stats))
     return root, result.stdout.strip()
 
@@ -333,8 +340,11 @@ def restore_files(spec, root):
     saved = root / "config-daimon-gateway" / config.name
     if saved.exists():
         shutil.copy2(saved, config)
-        saved_stat = saved.stat()
-        os.chown(config, saved_stat.st_uid, saved_stat.st_gid)
+        owner = root / "config-owner.json"
+        uid, gid, mode = json.loads(owner.read_text()) if owner.exists() else (
+            pwd.getpwnam(spec["service_user"]).pw_uid, pwd.getpwnam(spec["service_user"]).pw_gid, 0o100600)
+        os.chown(config, uid, gid)
+        os.chmod(config, mode & 0o7777)
     for link, target in json.loads((root / "links.json").read_text()).items():
         if Path(link).is_symlink():
             set_link(link, target)
@@ -532,7 +542,8 @@ def rollback(spec, backup_root, old):
         time.sleep(5)
     state = serving(spec)
     healthy = http_ok(spec["health"]) if spec.get("health") else True
-    return state["tag"] == old and healthy, state
+    readable = run(as_user(spec, ["test", "-r", spec["config"]])).returncode == 0
+    return state["tag"] == old and healthy and readable, {**state, "config_readable": readable}
 
 
 def update(kit):
