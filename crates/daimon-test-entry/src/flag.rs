@@ -749,14 +749,23 @@ fn deliver_obligation_events(handle: &HostHandle, flag: &Flag) {
             if let Some(o) = core.observe().originals.iter().find(|o| o.dedup == dedup) {
                 return Ok(Applied::Found(o.id.0.clone()));
             }
-            // The first admission of the effect and the withdrawal are
-            // ordered in the ledger (cross-check item 5): admitted before
-            // any withdrawal, the effect is applied; withdrawn first, it is
-            // suppressed. Unreadable, the event stays pending.
+            // The ledger's one decision for the event (cross-check item 5),
+            // which the old engine applies alike: admitted before any
+            // withdrawal, the return is created (a stop since only holds
+            // it); withdrawn first, it is suppressed. Unreadable, the event
+            // stays pending.
             let read = LEDGER
                 .get()
                 .and_then(|f| f.with(|s| s.admit_effect(&event, f.me, now.0)));
             match read {
+                // Test hook (journeys, cross-check item 5): the effect fails
+                // after its admission while the marker exists.
+                Some(Ok(EffectAdmission::Admitted))
+                    if std::env::var_os("DAIMON_TEST_EFFECT_FAILS")
+                        .is_some_and(|m| std::path::Path::new(&m).exists()) =>
+                {
+                    return Ok(Applied::Unread("effect failed (injected)".into()));
+                }
                 Some(Ok(EffectAdmission::Admitted)) => {}
                 Some(Ok(EffectAdmission::Withdrawn)) => return Ok(Applied::Withdrawn),
                 Some(Ok(EffectAdmission::Delivered(receipt))) => {

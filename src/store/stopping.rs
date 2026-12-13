@@ -573,10 +573,10 @@ mod tests {
             .engine_flag_return_retain(other, 100, "ret:b", "for the other topic")
             .unwrap();
         let due = |s: &Store| -> Vec<String> {
-            s.engine_flag_returns_due()
+            s.engine_flag_returns_due(0)
                 .unwrap()
                 .into_iter()
-                .map(|r| r.0)
+                .map(|r| r.1)
                 .collect()
         };
         assert!(store.stop_fenced(stopped).unwrap());
@@ -605,9 +605,16 @@ mod tests {
         store.stop_save(&op, "resuming").unwrap();
         assert!(!store.stop_fenced(stopped).unwrap());
         assert_eq!(due(&store), vec!["ret:a".to_string(), "ret:b".to_string()]);
-        assert!(store.engine_flag_return_handing("ret:a").unwrap());
-        assert!(store.engine_flag_return_settle("ret:a", true).unwrap());
-        assert!(!store.engine_flag_return_handing("ret:a").unwrap());
+        assert!(
+            store
+                .engine_flag_return_move("ret:a", ",retained,", "handing")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .engine_flag_return_move("ret:a", ",retained,", "handing")
+                .unwrap()
+        );
         assert_eq!(due(&store), vec!["ret:b".to_string()]);
     }
 }

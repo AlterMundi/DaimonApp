@@ -1583,20 +1583,42 @@ async fn deliver_obligation_events(app: &App) {
             _ => continue,
         };
         let _confirm = app.shared.engine_flag.confirm_on_drop(route);
-        // Under the admission, the ledger orders this event's first
-        // admission against the requester's withdrawal (cross-check item 5):
-        // withdrawn first, the local transaction suppresses it unless it
-        // already holds the return; admitted first, the return stands. The
-        // local transaction also re-checks the request and its epoch.
-        let withdrawn = match app.shared.engine_flag.admit_effect(&e.event_id) {
-            Ok(EffectAdmission::Admitted) => false,
-            Ok(EffectAdmission::Withdrawn) => true,
+        // Under the admission, the ledger takes one decision per event that
+        // both engines apply alike (cross-check item 5). A withdrawal or an
+        // epoch change this store knows reaches the ledger first; then
+        // withdrawn first, the return is suppressed with the receipt the new
+        // core writes; admitted first, the return is created and a later
+        // stop only holds its execution.
+        let request = std::slice::from_ref(&e.obligation.id);
+        let decided = app
+            .shared
+            .store
+            .engine_flag_reconcile_requests(request, &[])
+            .and_then(|stale| match stale.is_empty() {
+                true => Ok(()),
+                false => app
+                    .shared
+                    .engine_flag
+                    .withdraw(&e.obligation.requester, request),
+            })
+            .and_then(|()| app.shared.engine_flag.admit_effect(&e.event_id));
+        let admitted = match decided {
+            Ok(EffectAdmission::Admitted) => true,
+            Ok(EffectAdmission::Withdrawn) => false,
             Ok(EffectAdmission::Delivered(_)) => continue,
             Err(error) => {
                 tracing::warn!(event = %e.event_id, "Cross-engine result not admitted yet: {error:#}");
                 continue;
             }
         };
+        // Test hook (journeys, cross-check item 5): the local effect fails
+        // after its admission while the marker exists.
+        if admitted
+            && std::env::var_os("DAIMON_TEST_EFFECT_FAILS")
+                .is_some_and(|m| std::path::Path::new(&m).exists())
+        {
+            continue;
+        }
         let executor = conversation_key(e.obligation.executor.as_str()).unwrap_or(requester);
         let status = match e.kind {
             EventKind::Completed => "Worker-declared current completed coverage.",
@@ -1614,7 +1636,7 @@ async fn deliver_obligation_events(app: &App) {
             text,
             executor,
             &config,
-            withdrawn,
+            Some(admitted),
         );
         match applied {
             Ok(CrossReturn::Suppressed(reason)) => {
