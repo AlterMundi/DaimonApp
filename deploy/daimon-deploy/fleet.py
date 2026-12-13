@@ -81,7 +81,7 @@ def route_argv(body, argv):
 
 
 def body_spec(body, tag=None):
-    spec = {k: v for k, v in body.items() if k not in ("command", "ssh")}
+    spec = {k: v for k, v in body.items() if k not in ("command", "ssh", "hold")}
     if tag:
         spec["tag"] = tag
     return spec
@@ -200,6 +200,8 @@ def kit_tar(package_dir, body, tag):
 
 class Fleet:
     def __init__(self, cfg, releases, route=None, publish=None, history=None, clock=_now):
+        # A body with hold = "reason" (or true) is observed and alerted but never updated
+        # automatically; 'fleet update --body NAME --force' still reaches it explicitly.
         self.cfg = cfg
         self.bodies = cfg.get("bodies", [])
         names = [b.get("name") for b in self.bodies]
@@ -309,6 +311,10 @@ class Fleet:
                 entry["outcome"] = "current"
             elif not update:
                 entry["outcome"] = "behind"
+            elif body.get("hold") and not (force and only):
+                # Operator hold: never updated automatically; its lag stays alerted.
+                entry["outcome"] = "held"
+                entry["reason"] = "hold: " + (body["hold"] if isinstance(body["hold"], str) else "set in [fleet.bodies]")
             elif last.get("tag") == target["tag"] and last.get("outcome") in FAILED and not force:
                 entry.update(outcome=last["outcome"], reason=last.get("reason"))  # needs an operator
             elif halted and not (force and only):

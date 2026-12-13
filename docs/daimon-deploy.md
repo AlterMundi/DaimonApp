@@ -263,6 +263,10 @@ infrastructure capability map and resource records, never from a historical labe
   that tag (`require_canary`, default true).
 - `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
   `--force` retries a body whose update of this tag failed.
+- `hold = "reason"` in a body's `[[fleet.bodies]]` entry keeps it out of automatic
+  passes (for example during that body's own maintenance). It is still read and its
+  lag stays alerted (outcome `held`); `fleet update --body NAME --force` reaches
+  it explicitly.
 
 A body update (`fleet_body.py`, streamed with the release package through the
 route) is the 2026-12-10 receiving procedure made release-agnostic: stage the

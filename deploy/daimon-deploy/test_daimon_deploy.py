@@ -974,6 +974,27 @@ class FleetPropagation(unittest.TestCase):
             self.assertEqual(fake.updated, ["oliva", "oliva", "eko"])
             self.assertEqual(third["alerts"]["open"], [])
 
+    def test_a_held_body_is_not_updated_and_its_alert_stays_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"eko": "gateway-2026.12.10.17", "oliva": "gateway-2026.12.10.17"})
+            published = []
+            instance = _fleet(tmp, fake, published, behind_grace_minutes=0)
+            instance.bodies[1]["hold"] = "matrix transport maintenance"
+            result = instance.run()
+            self.assertEqual(fake.updated, ["eko"])  # the held body is skipped, the others proceed
+            self.assertEqual(result["bodies"]["oliva"]["outcome"], "held")
+            self.assertEqual(result["alerts"]["open"], ["oliva"])
+            self.assertIn("hold: matrix transport maintenance", published[-1]["summary"])
+            instance.run()
+            self.assertEqual(fake.updated, ["eko"])
+            self.assertEqual(len(published), 1)  # unchanged: no new revision
+            # an explicit operator update still reaches it; the alert then closes
+            instance.run(only=["oliva"], force=True)
+            self.assertEqual(fake.updated, ["eko", "oliva"])
+            self.assertEqual(published[-1]["processing_state"], "resolved")
+            self.assertNotIn("hold", fleet.body_spec(instance.bodies[1]))
+
     def test_a_busy_body_is_deferred_without_halting_the_others(self):
         with tempfile.TemporaryDirectory() as tmp:
             _release(tmp, "gateway-2026.12.13.4")
