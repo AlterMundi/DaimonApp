@@ -76,6 +76,38 @@ impl ConversationBundle {
     }
 }
 
+/// Reconciles two copies of one consultation: they must name the same
+/// requester, target, original and request, and closed copies the same
+/// outcome. Returns whether `here` is strictly ahead (closed, the other
+/// still open); a disagreement is a conflict.
+fn reconcile(here: &Consultation, theirs: &Consultation) -> Result<bool, CoreError> {
+    use ConsultationState::{Expired, Open, Returned};
+    let same = (&here.from, &here.to, &here.original, &here.request)
+        == (&theirs.from, &theirs.to, &theirs.original, &theirs.request);
+    // A return carried between engines does not carry the result.
+    let agree = match (&here.state, &theirs.state) {
+        (Open, _) | (_, Open) => true,
+        (Returned { .. }, Returned { .. }) | (Expired { .. }, Expired { .. }) => {
+            here.result == theirs.result || here.result.is_empty() || theirs.result.is_empty()
+        }
+        _ => false,
+    };
+    if !(same && agree) {
+        return Err(CoreError::ConsultationConflict(here.id.clone()));
+    }
+    Ok(here.state != Open && theirs.state == Open)
+}
+
+/// The return original of a closed consultation.
+fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
+    match state {
+        ConsultationState::Open => None,
+        ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+            Some(original)
+        }
+    }
+}
+
 fn digest(docs: &BTreeMap<String, BTreeMap<String, Value>>) -> String {
     let text = serde_json::to_string(docs).unwrap_or_default();
     format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
@@ -547,9 +579,14 @@ impl Core {
     /// after a crash. Refused if the bundle is not intact, or if one of its
     /// ids belongs to another conversation here.
     ///
-    /// A consultation requested by another conversation here belongs to
-    /// that conversation: it is neither forgotten nor replaced, and the
-    /// bundle's part (the consulted side's answer) only moves it forward.
+    /// Consultations are reconciled by id first: two copies that disagree
+    /// (requester, target, original, request, or two different outcomes)
+    /// refuse the import with [`CoreError::ConsultationConflict`], nothing
+    /// written. A consultation requested by another conversation here
+    /// belongs to that conversation: it is neither forgotten nor replaced,
+    /// and the bundle's part (the consulted side's answer) only moves it
+    /// forward. One answered here after the bundle was taken keeps its
+    /// answer and its pending return.
     pub fn import_conversation(
         &mut self,
         now: Timestamp,
@@ -576,26 +613,46 @@ impl Core {
                     }
                 }
             }
+            // Consultations are reconciled by id before anything is replaced:
+            // two copies that disagree refuse the import, nothing written.
+            let mut keep: Vec<(&str, String)> = Vec::new();
+            let mut forward = Vec::new();
+            for (id, body) in bundle.docs.get("consultation").into_iter().flatten() {
+                let Some(here) = core.state.consultations.get(&ConsultationId::new(id)) else {
+                    continue;
+                };
+                let theirs: Consultation = serde_json::from_value(body.clone())?;
+                let ahead = reconcile(here, &theirs)?;
+                if core.requester_here("consultation", id, &conv).is_some() {
+                    // Another conversation here requested it: its copy stays,
+                    // and the consulted side's answer only moves it forward.
+                    if here.state == ConsultationState::Open
+                        && matches!(theirs.state, ConsultationState::Returned { .. })
+                    {
+                        forward.push((here.id.clone(), theirs.result));
+                    }
+                } else if !ahead {
+                    continue;
+                } else if let Some(ret) = return_of(&here.state) {
+                    // Answered here after the bundle was taken: the answer and
+                    // its pending return stay.
+                    keep.push(("original", ret.0.clone()));
+                }
+                keep.push(("consultation", id.clone()));
+            }
+            let kept = |kind: &str, id: &str| keep.iter().any(|(k, i)| *k == kind && i == id);
             for (kind, ids) in &mine {
                 for id in ids.keys() {
-                    if core.requester_here(kind, id, &conv).is_none() {
+                    if !kept(kind, id) && core.requester_here(kind, id, &conv).is_none() {
                         core.forget(kind, id);
                     }
                 }
             }
-            let mut forward = Vec::new();
             for (kind, ids) in &bundle.docs {
                 for (id, body) in ids {
-                    if let Some(here) = core.requester_here(kind, id, &conv) {
-                        let theirs: Consultation = serde_json::from_value(body.clone())?;
-                        if here.state == ConsultationState::Open
-                            && matches!(theirs.state, ConsultationState::Returned { .. })
-                        {
-                            forward.push((here.id, theirs.result));
-                        }
-                        continue;
+                    if !kept(kind, id) {
+                        core.adopt(kind, id, body)?;
                     }
-                    core.adopt(kind, id, body)?;
                 }
             }
             // The consulted side answered on the other engine: the return
@@ -638,6 +695,10 @@ impl Core {
             "session" => s.sessions.remove(&crate::ids::SessionId::new(id)).is_some(),
             "original" => {
                 let o = s.originals.remove(&OriginalId::new(id));
+                // The indexes drop what they held for it (review of #1579).
+                if let Some(o) = &o {
+                    s.idx.original(o, false);
+                }
                 if let Some(key) = o
                     .as_ref()
                     .and_then(|o| o.dedup.clone().map(|d| (o.conversation.clone(), d)))
@@ -647,10 +708,15 @@ impl Core {
                 o.is_some()
             }
             "attempt" => s.attempts.remove(&crate::ids::AttemptId::new(id)).is_some(),
-            "turn" => s.turns.remove(&crate::ids::TurnId::new(id)).is_some(),
+            "turn" => s
+                .turns
+                .remove(&crate::ids::TurnId::new(id))
+                .inspect(|t| s.idx.turn(t, false))
+                .is_some(),
             "delivery" => s
                 .deliveries
                 .remove(&crate::ids::DeliveryId::new(id))
+                .inspect(|d| s.idx.delivery(d, false))
                 .is_some(),
             "consultation" => s.consultations.remove(&ConsultationId::new(id)).is_some(),
             "goal" => s.goals.remove(&ConversationId::new(id)).is_some(),
@@ -723,16 +789,29 @@ impl Core {
             for (id, body) in ids {
                 match here.get(kind).and_then(|m| m.get(id)) {
                     None => out.push(format!("{kind} {id} lost")),
-                    Some(v) if v != body && !self.ahead(kind, id, body, &bundle.conversation) => {
+                    Some(v) if v != body && !self.ahead(kind, id, body, false) => {
                         out.push(format!("{kind} {id} changed"));
                     }
                     Some(_) => {}
                 }
             }
         }
+        // The pending return of a consultation answered here after the
+        // bundle was taken stays with it.
+        let returns: Vec<String> = bundle
+            .docs
+            .get("consultation")
+            .into_iter()
+            .flatten()
+            .filter(|(id, body)| self.ahead("consultation", id, body, true))
+            .filter_map(|(id, _)| self.state.consultations.get(&ConsultationId::new(id)))
+            .filter_map(|c| return_of(&c.state).map(|o| o.0.clone()))
+            .collect();
         for (kind, ids) in &here {
             for id in ids.keys() {
-                if !bundle.docs.get(kind).is_some_and(|m| m.contains_key(id)) {
+                if !bundle.docs.get(kind).is_some_and(|m| m.contains_key(id))
+                    && (kind != "original" || !returns.contains(id))
+                {
                     out.push(format!("{kind} {id} duplicated or added"));
                 }
             }
@@ -740,14 +819,18 @@ impl Core {
         Ok(out)
     }
 
-    /// A consultation another conversation here requested, at least as far
-    /// along here as in the bundle (an import never moves it back).
-    fn ahead(&self, kind: &str, id: &str, body: &Value, conversation: &ConversationId) -> bool {
-        let closed = |s: &ConsultationState| *s != ConsultationState::Open;
+    /// A consultation that agrees with the bundle's copy and is at least as
+    /// far along here (an import never moves it back). With `strictly`:
+    /// closed here and still open in the bundle.
+    fn ahead(&self, kind: &str, id: &str, body: &Value, strictly: bool) -> bool {
+        let here = self.state.consultations.get(&ConsultationId::new(id));
         let theirs = serde_json::from_value::<Consultation>(body.clone()).ok();
-        self.requester_here(kind, id, conversation)
-            .zip(theirs)
-            .is_some_and(|(here, theirs)| closed(&here.state) || !closed(&theirs.state))
+        kind == "consultation"
+            && here.zip(theirs).is_some_and(|(here, theirs)| {
+                let open = |c: &Consultation| c.state == ConsultationState::Open;
+                reconcile(here, &theirs)
+                    .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
+            })
     }
 
     /// The evidence taken for a handover that ended (activation or retirement).

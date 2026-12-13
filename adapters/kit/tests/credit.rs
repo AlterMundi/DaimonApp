@@ -9,6 +9,7 @@ use daimon_core::ids::AttemptId;
 
 fn steer(id: &str, text: &str, anchor: Option<u64>, ack: Option<SteerAck>) -> JAttempt {
     JAttempt {
+        anchor_id: None,
         attempt: AttemptId::new(id),
         text: text.into(),
         steer: true,

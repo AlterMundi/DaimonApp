@@ -114,7 +114,10 @@ impl Core {
                             let cut = t.progress.len() - keep;
                             t.progress.drain(..cut);
                         }
-                        self.put_turn(t);
+                        // A draft is replaceable: kept in memory, not
+                        // written (a4). Exposure, outcome, receipts and
+                        // spend stay durable.
+                        self.put_turn_volatile(t);
                     }
                 }
             }
@@ -1255,8 +1258,10 @@ impl Core {
         let now = self.now;
         let due: Vec<OriginalId> = self
             .state
-            .originals
-            .values()
+            .idx
+            .retained
+            .iter()
+            .filter_map(|id| self.state.originals.get(id))
             .filter(
                 |o| matches!(o.phase, Phase::RetainedUnsent { retry_at, .. } if retry_at <= now),
             )
@@ -1298,9 +1303,7 @@ impl Core {
             self.emit(EventKind::ConsultationClosed { consultation: cid });
         }
         let live: Vec<Turn> = self
-            .state
-            .turns
-            .values()
+            .live_turns()
             .filter(|t| {
                 t.state == TurnState::Running
                     || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())

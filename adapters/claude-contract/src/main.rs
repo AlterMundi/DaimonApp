@@ -121,7 +121,8 @@ enum Mode {
     Console(console::Console),
 }
 
-struct Claude(Option<Mode>);
+/// The mode, and where the transcript was counted up to (a2).
+struct Claude(Option<Mode>, transcript::Cursor);
 
 impl Claude {
     fn mode(&mut self, kit: &Kit) -> &mut Mode {
@@ -227,7 +228,22 @@ impl Backend for Claude {
         transcript::history(journal)
     }
     fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
-        transcript::lines(self.transcript().as_deref())
+        let path = self.transcript();
+        self.1.lines(path.as_deref())
+    }
+    fn anchor_id(&mut self, _kit: &mut Kit) -> Option<String> {
+        self.1.boundary()
+    }
+    fn anchors_by_reference(&self) -> bool {
+        true
+    }
+    fn history_with_anchors(
+        &mut self,
+        _kit: &mut Kit,
+        journal: &daimon_adapter_kit::Journal,
+        refs: &[String],
+    ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
+        transcript::history_with_anchors(journal, refs)
     }
     fn client_gone(&mut self, kit: &mut Kit) -> bool {
         match self.mode(kit) {
@@ -265,5 +281,8 @@ impl Backend for Claude {
 }
 
 fn main() {
-    std::process::exit(daimon_adapter_kit::main_with(Claude(None)));
+    std::process::exit(daimon_adapter_kit::main_with(Claude(
+        None,
+        transcript::Cursor::default(),
+    )));
 }
