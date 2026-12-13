@@ -969,6 +969,21 @@ async fn execute_worker_inner(
                 start["selectedProfile"] = json!({"model":profile.model,"effort":profile.effort});
             }
         }
+        if engine == ForegroundEngine::Muse {
+            if !attachments.is_empty() {
+                start["attachments"] = json!(
+                    attachments
+                        .iter()
+                        .map(|file| json!({
+                            "path": file.path, "mime": file.mime_type,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if let Some(path) = output_directory {
+                start["outputDirectory"] = json!(path);
+            }
+        }
         if agy.is_some() {
             if controller.is_some() {
                 start["controller"] = json!(true);
@@ -4112,7 +4127,8 @@ pub(super) async fn run_routed_portable(
             .iter()
             .any(|arg| arg == "--topic-models-v1"))
     .then_some(session.id);
-    let output_workspace = (claude_topic.is_some()
+    // A Claude topic and a Muse topic (its 3D models) return generated files.
+    let output_workspace = ((claude_topic.is_some() || engine == ForegroundEngine::Muse)
         && routed_host_access
         && paired_work
         && !crate::interaction::native_claude_goal(&input.text))
@@ -4177,7 +4193,9 @@ pub(super) async fn run_routed_portable(
         // files using the paired authority they inherit for host tools.
         anyhow::ensure!(
             request.attachments.is_empty()
-                || ((engine == ForegroundEngine::Claude || config.agy_cli)
+                || ((engine == ForegroundEngine::Claude
+                    || config.agy_cli
+                    || engine == ForegroundEngine::Muse)
                     && routed_host_access && human_authored),
             "Routed worker attachments require a paired human and an attachment-capable route"
         );

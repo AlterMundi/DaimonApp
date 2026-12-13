@@ -445,8 +445,10 @@ pub(super) async fn handle_portable_topic(
         return Ok(());
     }
     let origin = route(message);
+    // agy and Muse receive retained PNG or JPEG pictures as image parts.
+    let image_route = profile.agy_cli || engine == crate::interaction::ForegroundEngine::Muse;
     let with_files = (direct_human_attachment || (forwarded && message.has_own_attachment()))
-        && (engine == crate::interaction::ForegroundEngine::Claude || profile.agy_cli);
+        && (engine == crate::interaction::ForegroundEngine::Claude || image_route);
     let text = if with_files {
         Some(message.attachment_caption())
     } else {
@@ -535,12 +537,12 @@ pub(super) async fn handle_portable_topic(
         // Telegram gives each album member its own update and can split the
         // album across polls. Polling and journaling continue during this wait.
         tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-        let max_bytes = if profile.agy_cli {
+        let max_bytes = if image_route {
             4 * 1024 * 1024
         } else {
             2 * crate::files::MAX_BYTES
         };
-        let max_files = if profile.agy_cli {
+        let max_files = if image_route {
             crate::files::MAX_FILES
         } else {
             crate::files::MAX_TELEGRAM_ALBUM_FILES
@@ -571,7 +573,7 @@ pub(super) async fn handle_portable_topic(
             let bytes = files.iter().map(|file| file.size).sum::<u64>();
             if album_bytes + bytes > max_bytes
                 || telegram_files.len() + files.len() > max_files
-                || (profile.agy_cli
+                || (image_route
                     && files.iter().any(|file| {
                         !matches!(file.mime.as_str(), "image/png" | "image/jpeg") || file.size == 0
                     }))
@@ -584,7 +586,7 @@ pub(super) async fn handle_portable_topic(
             album.push((member.update_id, member_message));
         }
     }
-    if profile.agy_cli
+    if image_route
         && with_files
         && (telegram_files.iter().any(|file| {
             !matches!(file.mime.as_str(), "image/png" | "image/jpeg") || file.size == 0
@@ -593,7 +595,12 @@ pub(super) async fn handle_portable_topic(
         notice(
             app.shared.clone(),
             origin,
-            "Antigravity can receive PNG or JPEG images up to 4 MiB in total.".into(),
+            if profile.agy_cli {
+                "Antigravity can receive PNG or JPEG images up to 4 MiB in total."
+            } else {
+                "Muse can receive PNG or JPEG images up to 4 MiB in total."
+            }
+            .into(),
         );
         return Ok(());
     }

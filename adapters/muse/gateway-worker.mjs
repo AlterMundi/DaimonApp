@@ -1,9 +1,41 @@
 import { constants } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { access, lstat, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { retainedImages } from '../acp/images.mjs';
 import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.mjs';
 import { homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
+import { deliverReceipts, ledgerOffset, receiptsSince } from './models.mjs';
 import { museCommandId, observeMuseCapacity, runMuseTurn, validLeanResume, validSystemPromptAppend } from './turn.mjs';
+
+const GENERATION_SERVER = join(dirname(fileURLToPath(import.meta.url)), 'generation-mcp.mjs');
+
+/**
+ * Muse Code's 3D and image tools reach a subscription topic through this
+ * stdio MCP server: `muse serve` withholds them, `muse exec` offers them.
+ */
+function generationServer(profile, workspace) {
+  return { command: '/usr/bin/env', args: ['-i', 'PATH=/usr/bin:/bin', `HOME=${profile.home}`, process.execPath,
+    GENERATION_SERVER, '--binary', profile.binary, '--home', profile.home, '--model', profile.model,
+    '--workspace', workspace] };
+}
+
+/** Place the human's retained pictures in the workspace for Muse's tools. */
+async function humanImages(workspace, attachments) {
+  const images = await retainedImages(attachments);
+  const directory = join(workspace, 'telegram_images');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const paths = [];
+  for (const [index, image] of images.entries()) {
+    const name = basename(attachments[index].path) + (image.mimeType === 'image/png' ? '.png' : '.jpg');
+    const target = join(directory, name);
+    if (!(await lstat(target).catch(() => undefined))) {
+      await writeFile(target, Buffer.from(image.data, 'base64'), { flag: 'wx', mode: 0o600 });
+    }
+    paths.push('telegram_images/' + name);
+  }
+  return { images, paths };
+}
 
 const schema = 'daimon-gateway.muse-turn/v1';
 
@@ -45,7 +77,9 @@ async function main() {
       'workspace', 'resumeNativeSessionId',
       ...(Object.hasOwn(start ?? {}, 'standingIdentity') ? ['standingIdentity'] : []),
       ...(Object.hasOwn(start ?? {}, 'leanResume') ? ['leanResume'] : []),
-      ...(Object.hasOwn(start ?? {}, 'topicId') ? ['topicId'] : [])])
+      ...(Object.hasOwn(start ?? {}, 'topicId') ? ['topicId'] : []),
+      ...(Object.hasOwn(start ?? {}, 'attachments') ? ['attachments'] : []),
+      ...(Object.hasOwn(start ?? {}, 'outputDirectory') ? ['outputDirectory'] : [])])
       || (start.topicId !== undefined && !/^[1-9][0-9]{0,18}$/.test(start.topicId ?? ''))
       || (start.standingIdentity !== undefined && !validSystemPromptAppend(start.standingIdentity))
       || (start.leanResume !== undefined
@@ -55,10 +89,29 @@ async function main() {
       || typeof start.workspace !== 'string' || !isAbsolute(start.workspace)
       || start.workspace !== await realpath(start.workspace)
       || !(await stat(start.workspace)).isDirectory()
-      || (start.resumeNativeSessionId !== null && !UUID.test(start.resumeNativeSessionId))) {
+      || (start.resumeNativeSessionId !== null && !UUID.test(start.resumeNativeSessionId))
+      || (start.outputDirectory !== undefined && (typeof start.outputDirectory !== 'string'
+        || !isAbsolute(start.outputDirectory) || !(await stat(start.outputDirectory)).isDirectory()))) {
       throw new Error('Invalid owned topic execution');
     }
     const correlation = { schema, inputId: start.inputId, sessionId: start.sessionId };
+    let attached;
+    if (start.attachments !== undefined) {
+      try {
+        attached = await humanImages(start.workspace, start.attachments);
+      } catch {
+        await writeFrame(process.stdout, { ...correlation, type: 'outcome',
+          outcome: { phase: 'not_submitted', reason: 'muse_attachment_unavailable' } }, stop.signal);
+        return;
+      }
+    }
+    const text = attached
+      ? start.text + '\n\n[Gateway: the human attached ' + attached.paths.length + ' picture(s) to this message. '
+        + 'They are shown above and saved in this workspace as ' + attached.paths.join(', ')
+        + '. For a 3D model of what one shows, pass its path as image_path to generate_3d_model.]'
+      : start.text;
+    const generation = profile.provider === 'meta' ? { muse_3d: generationServer(profile, start.workspace) } : {};
+    const ledgerStart = await ledgerOffset(start.workspace);
     // Muse refuses per-session MCP admission; the scoped Home publisher is a
     // setting of the host that serves only this topic's turn.
     const homePublisher = start.topicId === undefined ? undefined
@@ -87,12 +140,13 @@ async function main() {
     }
     const outcome = await runMuseTurn({
       ...profile, cwd: start.workspace, nativeSessionId: start.resumeNativeSessionId ?? undefined,
-      env: { HOME: profile.home, PATH: '/usr/bin:/bin' }, text: start.text,
+      env: { HOME: profile.home, PATH: '/usr/bin:/bin' }, text,
+      ...(attached ? { images: attached.images } : {}),
       commandId: museCommandId(), signal: stop.signal, timeoutMs: 15 * 60 * 1_000,
       systemPromptAppend: start.standingIdentity, leanResume: start.leanResume,
-      ...(homePublisher ? { mcpServers: { home_publisher: {
+      mcpServers: { ...generation, ...(homePublisher ? { home_publisher: {
         command: homePublisher.server.command, args: homePublisher.server.args,
-      } } } : {}),
+      } } : {}) },
       async onInputAccepted(nativeSessionId) {
         if (reportAcceptance) {
           await writeFrame(process.stdout, { ...correlation, type: 'input_accepted', nativeSessionId }, stop.signal);
@@ -130,6 +184,11 @@ async function main() {
         return true;
       },
     });
+    if (start.outputDirectory !== undefined && outcome.phase === 'completed') {
+      // The 3D packages this turn's jobs saved go back to the human as files.
+      await deliverReceipts(start.workspace, start.outputDirectory,
+        await receiptsSince(start.workspace, ledgerStart)).catch(() => []);
+    }
     await writeFrame(process.stdout, { ...correlation, type: 'outcome', outcome });
   } finally {
     clearTimeout(timer);
