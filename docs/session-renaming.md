@@ -1,7 +1,18 @@
 # Session and topic renaming
 
 Use `/rename <new name>` to update the Gateway session name and its Telegram
-work topic. For a Codex topic, the command also renames the bound native
+work topic.
+
+The daimon can do the same rename when its human asks for it: the session
+controller operation `rename` (`interaction_controller` in Claude consoles,
+listed by `capabilities`) takes `{"title": "...", "parent_instruction":
+"<the human input of this turn that asks for it>"}` and an optional
+`selector` (a stable `tID` from `targets`; default this topic). It runs the
+same path as `/rename`: explicit title, native session, Telegram topic, and a
+`rename_receipt` in the topic catalog, so Interaction and Telegram show the same
+name. It starts no model turn. Use it rather than calling Telegram's
+`editForumTopic` directly: that changes Telegram's name only, and Gateway's
+session title and Interaction keep the old one. For a Codex topic, the command also renames the bound native
 session. Names accept 1–128 characters on one line. The command starts no model
 turn and can run while work is active. An ordinary private chat without topics
 updates the session only.

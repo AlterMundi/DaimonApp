@@ -2882,6 +2882,27 @@ the supplied profile and does not contact a provider or assess the currently
 selected runtime. Keep the path and raw output in the owner's operation scope.
 To roll back the configuration, restore the previous selection.
 
+#### Where a body's identity goes on Claude
+
+The standing identity is the route for a being's identity on every Claude worker
+(SDK, console and Code Mode) and on Antigravity and Muse. Put what the being
+must always know (its name, its paired human and how to address them, who is
+who in its tribe) in the being's fields of the identity repository and render
+it with `scripts/standing_identity_render.py` as described above. A Claude console profile has no `bodyGuidanceFile`: that key belongs
+to the ACP workers (Antigravity, Qwen, MiniMax), whose CLIs have no user memory
+file of their own, and `console-worker.py --check-profile` refuses it as an
+unknown key.
+
+For body-local guidance on Claude consoles only, Claude Code also loads
+`CLAUDE.md` from the console's `configurationDirectory` as user memory in every
+topic of that body (observed on Eko, 2026-12-12, with `~/.claude-body/CLAUDE.md`).
+Use it only when that directory belongs to this body alone, as with a
+seat-proxied or unpooled body. A shared pool slot's directory serves other beings
+too. The SDK and Code Mode workers start Claude with no setting sources, so they
+do not read it; a standing identity is still needed there. Keep the file
+owner-private and short; it is read at console start, so a running console picks
+up a change at its next start.
+
 ### Native runtime fragment limits
 
 Native App Server truncates each additional-context value at 1,000 approximate
