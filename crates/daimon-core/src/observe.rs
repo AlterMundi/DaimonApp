@@ -118,7 +118,87 @@ pub struct TurnView {
     pub progress: Vec<String>,
 }
 
+/// A running turn's latest draft, for a surface's projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftView {
+    /// The turn.
+    pub turn: TurnId,
+    /// The conversation of its first original from the surface.
+    pub conversation: ConversationId,
+    /// The latest draft.
+    pub text: String,
+}
+
 impl Core {
+    /// The latest draft of each running turn that serves an original from
+    /// `surface` (the first such original names the conversation). Only
+    /// live turns are looked at (a1), not the history.
+    pub fn drafts(&self, surface: Surface) -> Vec<DraftView> {
+        self.live_turns()
+            .filter(|t| t.state == TurnState::Running)
+            .filter_map(|t| {
+                let text = t.progress.last()?.clone();
+                let first = t
+                    .originals
+                    .iter()
+                    .filter_map(|id| self.state.originals.get(id))
+                    .filter(|o| o.surface == surface)
+                    .min_by(|a, b| a.id.cmp(&b.id))?;
+                Some(DraftView {
+                    turn: t.id.clone(),
+                    conversation: first.conversation.clone(),
+                    text,
+                })
+            })
+            .collect()
+    }
+
+    /// Of these originals, the ones from `surface` the harness has
+    /// incorporated, with their surface dedup keys: recovered by id, for a
+    /// consumer woken by the outbox (a1).
+    pub fn incorporated(
+        &self,
+        ids: &[OriginalId],
+        surface: Surface,
+    ) -> Vec<(OriginalId, Option<String>)> {
+        ids.iter()
+            .filter_map(|id| self.state.originals.get(id))
+            .filter(|o| o.surface == surface && o.receipts.incorporation.is_some())
+            .map(|o| (o.id.clone(), o.dedup.clone()))
+            .collect()
+    }
+
+    /// Originals from `surface` still in progress that the harness has
+    /// incorporated: what a consumer whose outbox cursor fell behind (the
+    /// outbox was compacted past it) rebuilds from.
+    pub fn incorporated_in_progress(&self, surface: Surface) -> Vec<(OriginalId, Option<String>)> {
+        self.state
+            .originals
+            .values()
+            .filter(|o| !o.phase.is_terminal())
+            .filter(|o| o.surface == surface && o.receipts.incorporation.is_some())
+            .map(|o| (o.id.clone(), o.dedup.clone()))
+            .collect()
+    }
+
+    /// The conversation of an original, or of the first original a
+    /// delivery covers (looked up by id, not through the full view).
+    pub fn conversation_of(
+        &self,
+        original: Option<&OriginalId>,
+        delivery: Option<&crate::ids::DeliveryId>,
+    ) -> Option<ConversationId> {
+        let original = match (original, delivery) {
+            (Some(o), _) => o,
+            (None, Some(d)) => self.state.deliveries.get(d)?.covers.first()?,
+            _ => return None,
+        };
+        self.state
+            .originals
+            .get(original)
+            .map(|o| o.conversation.clone())
+    }
+
     /// The observation view of the whole state.
     pub fn observe(&self) -> Observation {
         self.observe_calls.set(self.observe_calls.get() + 1);
@@ -168,9 +248,15 @@ impl Core {
                 } else {
                     o.phase.name().to_string()
                 };
+                // Indexed by original (a1): the view no longer scans every
+                // delivery for every original.
                 let answers: BTreeSet<&TurnId> = s
-                    .deliveries
-                    .values()
+                    .idx
+                    .covering
+                    .get(&o.id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| s.deliveries.get(d))
                     .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&o.id))
                     .filter_map(|d| d.turn.as_ref())
                     .collect();

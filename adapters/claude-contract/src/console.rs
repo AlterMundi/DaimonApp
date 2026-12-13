@@ -299,6 +299,77 @@ impl Console {
         self.launch(kit, &ws, resume, Self::timeout(kit))
     }
 
+    /// The console's screen now (None when tmux cannot show it).
+    fn screen(&self) -> Option<Vec<u8>> {
+        Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["capture-pane", "-p", "-t", "main"])
+            .env_clear()
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout)
+    }
+
+    /// Waits until the console shows the paste (cross-check a5): its screen
+    /// changed from `before` and then held still for one more look, which
+    /// it does only once the application has read and drawn the whole
+    /// paste. Returns how it ended; at `settle` it gives up waiting (the
+    /// fixed wait it replaces), so Enter is never sent sooner than the
+    /// paste shows, and never later than before.
+    ///
+    /// A screen that shows the end of the paste once more than before (its
+    /// last characters, or Claude Code's placeholder for a long paste) ends
+    /// the wait at once; a changed screen that does not (a wrapped line)
+    /// must look the same twice.
+    fn await_paste(&self, before: Option<&[u8]>, text: &str, settle: Duration) -> &'static str {
+        let start = std::time::Instant::now();
+        let step = Duration::from_millis(5);
+        let tail: String = {
+            let last = text
+                .trim_end()
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .trim_end();
+            let n = last.chars().count();
+            last.chars().skip(n.saturating_sub(12)).collect()
+        };
+        // What the screen showed of it before: only more of it counts.
+        let count = |screen: &[u8]| {
+            let s = String::from_utf8_lossy(screen);
+            let t = if tail.is_empty() {
+                0
+            } else {
+                s.matches(tail.as_str()).count()
+            };
+            (t, s.matches("[Pasted text").count())
+        };
+        let had = before.map(count);
+        let mut last: Option<Vec<u8>> = None;
+        while start.elapsed() < settle {
+            std::thread::sleep(step);
+            let Some(now) = self.screen() else {
+                break;
+            };
+            let changed = before.is_some_and(|b| b != now.as_slice());
+            if changed && let Some((t0, p0)) = had {
+                let (t, p) = count(&now);
+                if (!tail.is_empty() && t > t0) || p > p0 {
+                    return "shown";
+                }
+            }
+            if changed && last.as_deref() == Some(now.as_slice()) {
+                return "shown";
+            }
+            last = changed.then_some(now);
+        }
+        let left = settle.saturating_sub(start.elapsed());
+        std::thread::sleep(left);
+        "timeout"
+    }
+
     pub fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         let buffer = kit
             .args
@@ -306,10 +377,22 @@ impl Console {
             .join(format!("paste-{}", std::process::id()));
         std::fs::write(&buffer, text).map_err(|e| e.to_string())?;
         let b = buffer.display().to_string();
-        let ok = self.tmux(&["load-buffer", "-b", "gw", &b])
-            && self.tmux(&["paste-buffer", "-p", "-d", "-b", "gw", "-t", "main"]);
+        // One tmux call (each costs 18 ms p50 on a loaded ITACA): the screen
+        // before the paste, then the paste.
+        let before = Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["capture-pane", "-p", "-t", "main", ";"])
+            .args(["load-buffer", "-b", "gw", &b, ";"])
+            .args(["paste-buffer", "-p", "-d", "-b", "gw", "-t", "main"])
+            .env_clear()
+            .env("TERM", "xterm-256color")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| o.stdout);
         let _ = std::fs::remove_file(&buffer);
-        if !ok {
+        if before.is_none() {
             return Err("the console did not take the paste".into());
         }
         let settle = kit
@@ -317,7 +400,10 @@ impl Console {
             .option("paste-settle-ms")
             .and_then(|v| v.parse().ok())
             .unwrap_or(150);
-        std::thread::sleep(Duration::from_millis(settle));
+        let how = self.await_paste(before.as_deref(), text, Duration::from_millis(settle));
+        if how != "shown" {
+            eprintln!("console: the paste did not show within {settle} ms; Enter follows");
+        }
         if self.tmux(&["send-keys", "-t", "main", "Enter"]) {
             Ok(())
         } else {

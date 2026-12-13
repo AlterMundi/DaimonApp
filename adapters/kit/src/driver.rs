@@ -396,10 +396,48 @@ impl Kit {
         }
     }
 
+    /// The harness version, asked of the executable once per executable
+    /// and configuration (cross-check a6): a worker start reuses the answer
+    /// while the executable file (device, inode, size, modification time),
+    /// its version arguments (and the files they name) and its environment
+    /// are the same. The key holds a hash of the environment, never its
+    /// values. Measured on ITACA: `claude --version` 10 ms, `codex
+    /// --version` 30 ms, so the gain is that much per worker start.
     fn run_version(&self) -> String {
         let Some(program) = &self.args.native else {
             return "unknown".into();
         };
+        let cache = self.args.state_dir.join("version-cache.json");
+        let key = version_key(program, &self.args.version_args, &self.args.env);
+        let mut known: std::collections::BTreeMap<String, String> = std::fs::read(&cache)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if let Some(v) = key.as_ref().and_then(|k| known.get(k)) {
+            return v.clone();
+        }
+        let version = self.ask_version(program);
+        if let Some(k) = key.filter(|_| version != "unknown") {
+            known.insert(k, version.clone());
+            // Bounded: only the latest few executables are remembered.
+            while known.len() > 16 {
+                let Some(first) = known.keys().next().cloned() else {
+                    break;
+                };
+                known.remove(&first);
+            }
+            let tmp = cache.with_extension("tmp");
+            if serde_json::to_vec(&known)
+                .ok()
+                .is_some_and(|b| std::fs::write(&tmp, b).is_ok())
+            {
+                let _ = std::fs::rename(&tmp, &cache);
+            }
+        }
+        version
+    }
+
+    fn ask_version(&self, program: &str) -> String {
         Command::new(program)
             .args(&self.args.version_args)
             .env_clear()
@@ -644,6 +682,46 @@ pub fn credit(
             a.ack = Some(SteerAck::Incorporated);
         }
     }
+}
+
+/// The version cache's key for an executable and its configuration: None
+/// when the executable cannot be identified (then the version is asked).
+fn version_key(program: &str, args: &[String], env: &[(String, String)]) -> Option<String> {
+    use std::hash::{Hash as _, Hasher as _};
+    use std::os::unix::fs::MetadataExt as _;
+    let path = if program.contains('/') {
+        PathBuf::from(program)
+    } else {
+        let search = env
+            .iter()
+            .find(|(k, _)| k == "PATH")
+            .map(|(_, v)| v.as_str())?;
+        std::env::split_paths(search)
+            .map(|d| d.join(program))
+            .find(|p| p.is_file())?
+    };
+    let path = std::fs::canonicalize(path).ok()?;
+    let m = std::fs::metadata(&path).ok()?;
+    let mut h = std::hash::DefaultHasher::new();
+    args.hash(&mut h);
+    env.hash(&mut h);
+    // A path the version command is given is part of its configuration:
+    // its identity is in the key too (a changed file asks again).
+    for a in args {
+        if let Ok(am) = std::fs::metadata(a) {
+            (am.dev(), am.ino(), am.len(), am.mtime(), am.mtime_nsec()).hash(&mut h);
+        }
+    }
+    Some(format!(
+        "{}|{}:{}:{}:{}.{}|{:016x}",
+        path.display(),
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        h.finish()
+    ))
 }
 
 fn directive(inputs: &[TurnInput], name: &str) -> Option<String> {

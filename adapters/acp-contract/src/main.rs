@@ -447,3 +447,25 @@ impl Backend for Acp {
 fn main() {
     std::process::exit(daimon_adapter_kit::main_with(Acp::default()));
 }
+
+#[cfg(test)]
+mod tests {
+    use daimon_adapter_kit::Backend as _;
+
+    /// Steer is declared only where the agent has a native steer with its
+    /// own receipt (`MiniMax` Code's `mcode/session/steer`, acknowledged by
+    /// its answer). No profile emulates it by interrupting and submitting
+    /// again (cross-check a6): that could repeat work already exposed.
+    #[test]
+    fn steer_only_where_the_agent_steers_natively() {
+        let acp = super::Acp::default();
+        for profile in super::AGENTS {
+            let caps = acp.capabilities(profile);
+            assert_eq!(
+                caps.map(|c| c.steer),
+                Some(profile == "minimax"),
+                "{profile}"
+            );
+        }
+    }
+}

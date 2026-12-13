@@ -35,6 +35,12 @@ pub struct StoreStats {
     pub events: u64,
     /// Bytes of document and event bodies written.
     pub bytes: u64,
+    /// Outbox compactions run (only when the outbox was over a bound).
+    pub compactions: u64,
+    /// Outbox rows they dropped.
+    pub compacted_rows: u64,
+    /// Time they took, in microseconds.
+    pub compaction_us: u64,
 }
 
 /// One document write: `None` deletes it.
@@ -180,12 +186,45 @@ impl Store {
         Ok(out)
     }
 
+    /// The first and last sequence numbers in the outbox (0 when empty): a
+    /// consumer whose cursor is before `first - 1` missed compacted events
+    /// and rebuilds its state by id.
+    pub fn outbox_bounds(&self) -> Result<(u64, u64), CoreError> {
+        let (first, last): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0) FROM outbox",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            u64::try_from(first).unwrap_or(0),
+            u64::try_from(last).unwrap_or(0),
+        ))
+    }
+
     /// Rows in the outbox.
     pub fn outbox_len(&self) -> Result<u64, CoreError> {
         let n: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))?;
         Ok(u64::try_from(n).unwrap_or(0))
+    }
+
+    /// Whether the outbox is over a bound now (measured: its oldest event's
+    /// age and its row count), so a compaction has something to drop. A
+    /// read; nothing is written.
+    pub fn outbox_over(
+        &self,
+        now: Timestamp,
+        max_age_ms: u64,
+        max_rows: u64,
+    ) -> Result<bool, CoreError> {
+        let (rows, oldest): (i64, Option<i64>) = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq) - MIN(seq) + 1, 0), (SELECT at FROM outbox ORDER BY seq LIMIT 1) FROM outbox",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let cutoff = now.0.saturating_sub(max_age_ms) as i64;
+        Ok(u64::try_from(rows).unwrap_or(0) > max_rows || oldest.is_some_and(|at| at < cutoff))
     }
 
     /// Bounds the outbox: drops events older than `max_age_ms` and keeps at
@@ -196,6 +235,7 @@ impl Store {
         max_age_ms: u64,
         max_rows: u64,
     ) -> Result<u64, CoreError> {
+        let started = std::time::Instant::now();
         let cutoff = now.0.saturating_sub(max_age_ms) as i64;
         let tx = self.conn.transaction()?;
         let aged = tx.execute("DELETE FROM outbox WHERE at < ?1", params![cutoff])?;
@@ -204,6 +244,10 @@ impl Store {
             params![max_rows as i64],
         )?;
         tx.commit()?;
+        self.stats.compactions += 1;
+        self.stats.compacted_rows += (aged + over) as u64;
+        self.stats.compaction_us +=
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((aged + over) as u64)
     }
 

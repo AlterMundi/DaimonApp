@@ -111,7 +111,10 @@ routes per chat, as the old engine does in a private chat.
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
 route's warm p95 exceeds the old engine's baseline + 250 ms (ACP routes the
-old engine did not run use `acp-qwen`'s), when a requested fault applies to a
+old engine did not run use `acp-qwen`'s) for first text, admission or the
+complete reply (since the cross-check of 2026-12-13: the baseline JSON keeps
+the old engine's gateway warm p95 of admission and of the complete reply,
+from its soak on ITACA the same day), when a requested fault applies to a
 selected route but is not observed, or when a fault's precondition (the turn
 started, the turn showed text) never held. Faults are assigned to any
 selected route that can carry them (`acp_reconnect` to an ACP route, the rest

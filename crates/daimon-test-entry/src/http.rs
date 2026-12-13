@@ -1,9 +1,34 @@
 //! A minimal HTTP/1.1 client and server over `std::net`, enough for the
-//! fake surfaces of the journeys (one request per connection, JSON bodies).
+//! fake surfaces of the journeys (JSON bodies). The client keeps a
+//! connection per host and thread for the next request when the server
+//! keeps it open (cross-check a6); the server answers one request per
+//! connection.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+thread_local! {
+    /// Open connections kept for reuse, per host (one per thread and host).
+    static KEPT: RefCell<HashMap<String, TcpStream>> = RefCell::new(HashMap::new());
+}
+
+/// A kept connection the server has not closed (nothing to read on it):
+/// otherwise it is dropped and a new one is made, before anything is sent.
+fn kept(host: &str) -> Option<TcpStream> {
+    let stream = KEPT.with(|k| k.borrow_mut().remove(host))?;
+    stream.set_nonblocking(true).ok()?;
+    let mut probe = [0u8; 1];
+    let open =
+        matches!(stream.peek(&mut probe), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+    stream.set_nonblocking(false).ok()?;
+    open.then_some(stream)
+}
+
+/// Connections made so far by this process (for tests).
+static CONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How a client request ended.
 #[derive(Debug)]
@@ -41,16 +66,23 @@ fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
     let Some((host, path)) = split_url(url) else {
         return Sent::Refused;
     };
-    let Some(addr) = host.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
-        return Sent::Refused;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return Sent::Refused;
+    let mut stream = if let Some(s) = kept(&host) {
+        s
+    } else {
+        let Some(addr) = host.to_socket_addrs().ok().and_then(|mut a| a.next()) else {
+            return Sent::Refused;
+        };
+        let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return Sent::Refused;
+        };
+        CONNECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = s.set_nodelay(true);
+        s
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
     );
     if stream
@@ -71,6 +103,8 @@ fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    // Kept only when the server speaks 1.1 and does not close it.
+    let mut keep = status_line.starts_with("HTTP/1.1");
     let mut length = None;
     loop {
         let mut line = String::new();
@@ -85,6 +119,9 @@ fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
             if k.eq_ignore_ascii_case("content-length") {
                 length = v.trim().parse::<usize>().ok();
             }
+            if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close") {
+                keep = false;
+            }
         }
     }
     let mut body = Vec::new();
@@ -97,6 +134,10 @@ fn request(method: &str, url: &str, body: &str, timeout: Duration) -> Sent {
     };
     if read.is_err() {
         return Sent::Unacknowledged;
+    }
+    if keep && length.is_some() {
+        let stream = reader.into_inner();
+        KEPT.with(|k| k.borrow_mut().insert(host, stream));
     }
     Sent::Answered {
         status,
@@ -166,4 +207,93 @@ fn handle(stream: TcpStream, handler: &dyn Fn(&Request) -> (u16, String)) -> std
         out.len()
     )?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::{CONNECTS, Sent, post};
+
+    /// A server that keeps connections open for `keep` requests each, then
+    /// closes them; returns its base URL.
+    fn server(keep: usize) -> String {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return String::new();
+        };
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default()
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let Ok(clone) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(clone);
+                    let mut out = stream;
+                    for n in 0..keep {
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(v) = line.strip_prefix("Content-Length: ") {
+                                length = v.parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                            return;
+                        }
+                        let last = n + 1 == keep;
+                        let ending = if last { "Connection: close\r\n" } else { "" };
+                        let _ = write!(
+                            out,
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{ending}\r\nok"
+                        );
+                        let _ = out.flush();
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_kept_connection_serves_the_next_request() {
+        let url = server(3);
+        let before = CONNECTS.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            assert!(matches!(
+                post(&url, "{}", Duration::from_secs(2)),
+                Sent::Answered { status: 200, .. }
+            ));
+        }
+        assert_eq!(
+            CONNECTS.load(Ordering::Relaxed) - before,
+            1,
+            "three requests, one connection"
+        );
+        // The server closed it after the third: the next request makes a
+        // new connection instead of failing on the closed one.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(matches!(
+            post(&url, "{}", Duration::from_secs(2)),
+            Sent::Answered { status: 200, .. }
+        ));
+        assert_eq!(CONNECTS.load(Ordering::Relaxed) - before, 2);
+    }
 }
