@@ -2524,3 +2524,22 @@ async fn claude_general_is_told_once_when_a_topic_console_cannot_start() {
         }
     }
 }
+
+#[tokio::test]
+async fn claude_general_header_names_the_serving_harness_not_codex_fallback_fields() {
+    let fixture = Fixture::new(false, false);
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let interaction = fixture.config.interaction.clone().unwrap();
+    let view = execution_status::workspace(&app, HUMAN, &interaction)
+        .await
+        .unwrap();
+    let runtime = &view["entry_runtime"];
+    // The entry session keeps its Codex fallback model and effort, but the
+    // header shows the harness that answers: Claude, without Codex quota.
+    assert_eq!(runtime["harness"], "claude", "{view}");
+    assert!(runtime.get("quota_source").is_none(), "{view}");
+    assert_ne!(
+        runtime["model"],
+        json!(app.shared.config.codex.default_model)
+    );
+}

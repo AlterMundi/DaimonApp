@@ -570,14 +570,24 @@ pub(super) async fn workspace(app: &App, human: i64, config: &InteractionConfig)
     }
     let codex = &app.shared.config.codex;
     let apply = |key, runtime: &mut Value| -> Result<()> {
-        if let Some((engine, _)) = config.portable_route(key)
+        // The harness that actually serves the conversation: its configured
+        // route, the general conversation's selected harness, or the harness
+        // of its current execution binding (a topic moved off Codex). The
+        // Codex session fields are only Codex's own fallback settings.
+        let binding = app.shared.store.execution_binding(key, human)?;
+        let engine = config
+            .portable_route(key)
+            .map(|(engine, _)| engine)
+            .or_else(|| config.general_claude(key).map(|_| ForegroundEngine::Claude))
+            .or_else(|| {
+                binding
+                    .as_ref()
+                    .and_then(|binding| ForegroundEngine::for_harness(binding.harness))
+            });
+        if let Some(engine) = engine
             && let Some((_, current)) = profiles.iter().find(|(candidate, _)| *candidate == engine)
         {
-            let topic_id = app
-                .shared
-                .store
-                .execution_binding(key, human)?
-                .map(|binding| binding.conversation_id);
+            let topic_id = binding.map(|binding| binding.conversation_id);
             *runtime = current.for_topic(topic_id);
             if let Some(selected) = app
                 .shared
