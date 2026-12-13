@@ -1484,6 +1484,46 @@ def r3_waits_until_the_owner_settles_a_stop():
         x.close()
 
 
+def an_admitted_return_waits_while_its_stop_settles():
+    """Review round 3, #1580: Beta's result is admitted for Alpha (on the new
+    core) but its return fails before the receipt; then Alpha's stop writes
+    its intent and the withdrawal, and its conversation write fails. While
+    the stop is unsettled the event is neither offered again nor read by
+    Alpha's harness; once it settles Alpha is stopped and the admitted
+    return is kept (admitted before the withdrawal), still unread."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.effect_fails.touch()
+        x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+
+        def admitted():
+            with sqlite3.connect(x.store) as db:
+                return db.execute("SELECT COUNT(*) FROM obligation_log WHERE obligation=? AND step='admitted'",
+                                  (request,)).fetchone()[0]
+        wait('admitted, its effect failing', lambda: admitted() == 1, 40)
+        x.stop_fails['core'].touch()
+        assert x.new.control(x.alpha, 'stop').get('status', 200) >= 400
+        assert x.open_intents() and x.obligation_state(request) == 'withdrawn'
+        x.effect_fails.unlink()
+        time.sleep(6)
+        assert not any(e['receipt'] for e in x.events(request)), x.events(request)
+        assert x.new_read(marker) == 0, 'read while the stop was settling'
+        x.stop_fails['core'].unlink()
+        wait('the stop settled', lambda: x.alpha_stopped() and not x.open_intents(), 20)
+        wait('the admitted return kept', lambda: any(e['receipt'] for e in x.events(request)), 20)
+        assert not x.events(request)[0]['receipt'].startswith('suppressed:'), x.events(request)
+        time.sleep(3)
+        assert x.new_read(marker) == 0, 'read under the stop'
+    finally:
+        x.close()
+
+
 def failed_dispatch_does_not_hold_the_handover():
     """Review r11 3: the old engine's dispatch fails right after its direct
     admission. Once the fault is gone, Beta reaches at-rest and moves
@@ -1754,6 +1794,8 @@ run([('M5 r2: the portable route receives the history after R3, the original kep
       lambda: stop_kept_while_its_withdrawal_fails('telegram')),
      *[(f'Crosscheck 6: a stop whose {w} write fails converges on both sides after a restart, one withdrawal, no return admitted meanwhile',
         lambda w=w: stop_converges_whatever_write_fails(w)) for w in ('intent', 'withdraw', 'core', 'resolve')],
+     ('Crosscheck review round 3: an admitted return is not offered or read while its stop settles, kept after it',
+      an_admitted_return_waits_while_its_stop_settles),
      ('Crosscheck review 1: a stop released on the old engine does not come back with R2; a new message runs',
       a_released_stop_stays_released_after_r2),
      ('Crosscheck review 2: a received return held by a stop runs zero times until the stop is lifted on the old engine, then once, across restarts',

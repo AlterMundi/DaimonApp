@@ -1400,3 +1400,22 @@ fn a_forum_topic_original_with_files_goes_back_whole_and_a_loss_is_reported_firs
         other => panic!("not reported: {other:?}"),
     }
 }
+
+/// Review round 3 (#1580, P1): an export taken while the old engine had
+/// already admitted a retained return as its route's instruction, its row
+/// still `retained`, would carry the return twice: R2 refuses it,
+/// retryably; once the row has moved on the same bundle shape translates.
+#[test]
+fn a_return_caught_mid_hand_off_is_refused_retryably() {
+    let mut b = rich();
+    b["tables"]["interaction_session_authors"] = json!({"columns": ["input_id", "doc"], "rows": [
+        ["s-ret", json!({"kind": "attention_return", "authorized_human": 100, "flag_return": "ret:9"}).to_string()]]});
+    stamp(&mut b);
+    assert!(matches!(
+        old_to_core(&b, &target()),
+        Err(daimon_continuity_bridge::BridgeError::Unsettled(_))
+    ));
+    b["tables"]["engine_flag_returns"]["rows"][0][5] = json!("submitted");
+    stamp(&mut b);
+    old_to_core(&b, &target()).unwrap();
+}

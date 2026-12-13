@@ -58,6 +58,9 @@ pub enum BridgeError {
     /// The bundle lacks something the translation needs.
     #[error("bundle lacks {0}")]
     Missing(String),
+    /// The old engine was caught mid-way (retryable: export again).
+    #[error("caught mid-way, export again: {0}")]
+    Unsettled(String),
     /// Originals the other engine could not get back whole (crosscheck 7f):
     /// each with the fields that would be lost or differ. Reported before
     /// anything is imported, so before the owner changes.
@@ -202,6 +205,15 @@ fn human_author(h: Option<&Value>, human: &str) -> Author {
             h.and_then(Value::as_i64)
                 .map_or_else(|| human.to_string(), |i| i.to_string()),
         ),
+    }
+}
+
+/// The conversation's own internal return address.
+fn internal(conv: &ConversationId) -> ReturnAddress {
+    ReturnAddress {
+        surface: Surface::Internal,
+        conversation: conv.0.clone(),
+        message: None,
     }
 }
 
@@ -1275,11 +1287,7 @@ fn carry_more(
             InputKind::Text,
             body,
             Vec::new(),
-            ReturnAddress {
-                surface: Surface::Internal,
-                conversation: conv.0.clone(),
-                message: None,
-            },
+            internal(conv),
             outcome(i.get("phase").and_then(Value::as_str).unwrap_or_default()),
             event.map_or_else(|| format!("instruction:{id}"), |e| format!("event:{e}")),
         )?;
@@ -1292,6 +1300,7 @@ fn carry_more(
         .into_iter()
         .map(|m| (text(m.get("dedup")), m))
         .collect();
+    let authors = table_rows(m1, "interaction_session_authors");
     for r in table_rows(m1, "engine_flag_returns") {
         let dedup = text(r.get("dedup"));
         let phase = text(r.get("phase"));
@@ -1314,6 +1323,17 @@ fn carry_more(
                 )));
             }
         };
+        // Already admitted as a portable instruction (its own original)
+        // while the row is still pending: a snapshot taken mid-way.
+        if state == "queued"
+            && authors
+                .iter()
+                .any(|a| parsed(a.get("doc"))["flag_return"] == dedup.as_str())
+        {
+            return Err(BridgeError::Unsettled(format!(
+                "return {dedup} handed to its route"
+            )));
+        }
         let m = meta.get(&dedup);
         let mut o = original(
             conv,
@@ -1329,11 +1349,7 @@ fn carry_more(
             InputKind::Text,
             text(r.get("text")),
             Vec::new(),
-            ReturnAddress {
-                surface: Surface::Internal,
-                conversation: conv.0.clone(),
-                message: None,
-            },
+            internal(conv),
             state,
             dedup,
         )?;
@@ -1356,11 +1372,7 @@ fn carry_more(
             InputKind::Text,
             text(g.get("body")),
             Vec::new(),
-            ReturnAddress {
-                surface: Surface::Internal,
-                conversation: conv.0.clone(),
-                message: None,
-            },
+            internal(conv),
             outcome(g.get("phase").and_then(Value::as_str).unwrap_or_default()),
             format!("general:{id}"),
         )?;

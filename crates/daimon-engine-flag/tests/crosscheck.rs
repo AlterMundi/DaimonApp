@@ -498,3 +498,44 @@ fn an_effect_waits_while_a_stop_of_its_requester_settles() {
         EffectAdmission::Withdrawn
     );
 }
+
+/// Review round 3 (#1580): an event admitted before a stop, with no receipt
+/// yet, while the stop's intent is open and its withdrawal already written:
+/// it is neither offered nor admitted again until the stop settles; then
+/// the durable order (admitted first) stands.
+#[test]
+fn an_admitted_event_waits_while_its_stop_settles_after_the_withdrawal() {
+    let mut s = FlagStore::memory().unwrap();
+    ledger(&mut s, &[("req-1:progress:1", EventKind::Progress)]);
+    let ev = "req-1:progress:1";
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 3).unwrap(),
+        EffectAdmission::Admitted
+    );
+    let stop = daimon_engine_flag::WithdrawalIntent {
+        id: "stop:100:7:4".into(),
+        requester: alpha(),
+        obligation: None,
+        epoch: 4,
+        handover: None,
+    };
+    s.intend_withdrawal(&stop, 4).unwrap();
+    assert_eq!(
+        s.withdraw_intended(&stop.id, 5).unwrap(),
+        vec!["req-1".to_string()]
+    );
+    assert!(
+        s.pending_events(Engine::Old).unwrap().is_empty(),
+        "held back"
+    );
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 6).unwrap(),
+        EffectAdmission::Settling
+    );
+    s.resolve_withdrawal(&stop.id, 7).unwrap();
+    assert_eq!(s.pending_events(Engine::Old).unwrap().len(), 1);
+    assert_eq!(
+        s.admit_effect(ev, Engine::Old, 8).unwrap(),
+        EffectAdmission::Admitted
+    );
+}

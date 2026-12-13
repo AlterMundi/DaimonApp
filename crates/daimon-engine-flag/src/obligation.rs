@@ -236,10 +236,13 @@ impl FlagStore {
             Ok(event) => event,
             Err(receipt) => return Ok(EffectAdmission::Delivered(receipt)),
         };
-        let admission = if admitted {
-            EffectAdmission::Admitted
-        } else if crate::intent::closes(&tx, &obligation)? {
+        // A stop still settling decides nothing, also for an event admitted
+        // earlier (review round 3): then the durable order of admission and
+        // withdrawal.
+        let admission = if crate::intent::closes(&tx, &obligation)? {
             EffectAdmission::Settling
+        } else if admitted {
+            EffectAdmission::Admitted
         } else if state == "withdrawn" {
             EffectAdmission::Withdrawn
         } else {
