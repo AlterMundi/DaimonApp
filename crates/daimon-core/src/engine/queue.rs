@@ -243,9 +243,7 @@ impl Core {
             }
         }
         let recovering: Vec<TurnId> = self
-            .state
-            .turns
-            .values()
+            .live_turns()
             .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
             .map(|t| t.id.clone())
             .collect();
@@ -331,9 +329,7 @@ impl Core {
     /// by audience, so only originals of the first one's audience go together.
     fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
-            .state
-            .originals
-            .values()
+            .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
         if separate {
@@ -460,9 +456,7 @@ impl Core {
         }
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
         let candidates: Vec<Original> = self
-            .state
-            .originals
-            .values()
+            .queued_of(conv)
             .filter(|o| {
                 &o.conversation == conv
                     && o.phase == Phase::Queued

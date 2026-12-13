@@ -16,6 +16,7 @@
 //! - `POST /v1/attention` `{conversation, kind: heartbeat|alert|inbox|mailbox, key, text}`: an attention return
 //! - `POST /v1/controller` `{conversation, op}`: a controller call outside any turn
 //! - `GET /v1/observe`: the engine-neutral observation view
+//! - `GET /v1/stats`: counters of the core's work (observation views built, store writes)
 //!
 //! Telegram commands: `/stop`, `/resume`, `/pause`, `/goal OBJECTIVE`,
 //! `/resolve ID settled|again|dismiss`.
@@ -62,9 +63,23 @@ struct Config {
     #[serde(default)]
     adapters: BTreeMap<String, AdapterConfigFile>,
     /// Telegram writes (replies and drafts) per chat at most once per this
-    /// many milliseconds (0: only the surface budget).
-    #[serde(default)]
+    /// many milliseconds. Omitted: 1000, the old engine's limit in a
+    /// private chat (parity); 0, only the surface budget, must be set.
+    #[serde(default = "parity_pacing")]
     telegram_pacing_ms: u64,
+    /// Writes per chat in one burst (1, the old engine's limit, or 2: a
+    /// draft never takes a final reply's write). See `ChatPace`.
+    #[serde(default = "one")]
+    telegram_burst: u32,
+    /// Under pacing, a draft is written only once it has been the turn's
+    /// latest for this long: a turn whose end follows its last draft at once
+    /// (an agent's last chunk and its end together) shows its reply without
+    /// a draft taking the chat's write first.
+    #[serde(default = "draft_settle")]
+    telegram_draft_settle_ms: u64,
+    /// Project running turns' drafts to Telegram (on unless false).
+    #[serde(default = "default_true")]
+    telegram_drafts: bool,
     /// The attention module (heartbeat, alerts, inbox, mailbox; J6).
     #[serde(default)]
     attention: Option<daimon_attention::Config>,
@@ -97,6 +112,18 @@ struct Config {
     /// entry only publishes to it.
     #[serde(default = "default_true")]
     telegram_poll: bool,
+}
+
+fn parity_pacing() -> u64 {
+    1_000
+}
+
+fn draft_settle() -> u64 {
+    60
+}
+
+fn one() -> u32 {
+    1
 }
 
 fn default_true() -> bool {
@@ -321,10 +348,15 @@ fn run(config: &Config) -> Result<(), String> {
             .filter_map(|c| Some((c.id.clone(), c.telegram?)))
             .collect();
         let pacing = config.telegram_pacing_ms;
+        let drafts = config.telegram_drafts;
+        let burst = config.telegram_burst;
+        let settle = config.telegram_draft_settle_ms;
         if config.telegram_poll {
             std::thread::spawn(move || telegram_poll(&h1, &cfg, flag.as_deref(), &api));
         }
-        std::thread::spawn(move || telegram_send(&h2, &api2, &homes, pacing));
+        std::thread::spawn(move || {
+            telegram_send(&h2, &api2, &homes, (pacing, burst, settle), drafts);
+        });
     }
     if let Some(att) = config.attention.clone() {
         let handle = handle.clone();
@@ -444,22 +476,8 @@ fn conversation_of(
 ) -> Option<String> {
     let (original, delivery) = (original.cloned(), delivery.cloned());
     call(handle, move |core, _| {
-        let view = core.observe();
-        let of_original = |id: &OriginalId| {
-            view.originals
-                .iter()
-                .find(|o| &o.id == id)
-                .map(|o| o.conversation.as_str().to_string())
-        };
-        match (&original, &delivery) {
-            (Some(o), _) => of_original(o),
-            (None, Some(d)) => view
-                .deliveries
-                .iter()
-                .find(|x| &x.id == d)
-                .and_then(|x| x.covers.first().and_then(of_original)),
-            _ => None,
-        }
+        core.conversation_of(original.as_ref(), delivery.as_ref())
+            .map(|c| c.as_str().to_string())
     })
     .flatten()
 }
@@ -483,6 +501,13 @@ fn web(
     let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
     match (req.method.as_str(), parts.as_slice()) {
         ("GET", ["v1", "health"]) => ok(&json!({ "ok": true })),
+        // Counters of the core's work (the latency benchmark).
+        ("GET", ["v1", "stats"]) => {
+            match call(handle, |core, _| serde_json::to_value(core.stats())) {
+                Some(Ok(v)) => ok(&v),
+                _ => bad("stats failed"),
+            }
+        }
         ("GET", ["v1", "observe"]) => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => ok(&v),
@@ -1063,37 +1088,168 @@ pub(crate) fn telegram_item_applied(
     .unwrap_or_else(|| Err(CoreError::Rejected("host gone".into())))
 }
 
+/// Telegram writes per chat (cross-check a3): replies and drafts in
+/// separate queues under one per-chat allowance, a bucket of `burst`
+/// writes refilled at one per `pacing_ms`. A reply needs one write; a
+/// draft needs a full bucket (and spends one). With `burst` 1 (the
+/// default) that is the old engine's limit, one write per chat per
+/// `pacing_ms`, with replies before drafts in each pass; with 2, a draft
+/// never takes the last write a final reply could use, at the price of a
+/// burst of two writes. A 429 stops every writer of the account (the shared
+/// [`SurfaceBudget`], F15), not one chat.
+struct ChatPace {
+    pacing_ms: u64,
+    capacity: f64,
+    chats: BTreeMap<String, (f64, std::time::Instant)>,
+    /// The soonest a write held back now could be taken.
+    soonest: Option<Duration>,
+}
+
+/// What a write is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    Reply,
+    Draft,
+}
+
+impl ChatPace {
+    fn new(pacing_ms: u64, burst: u32) -> Self {
+        Self {
+            pacing_ms,
+            capacity: f64::from(burst.clamp(1, 2)),
+            chats: BTreeMap::new(),
+            soonest: None,
+        }
+    }
+
+    fn hold(&mut self, wait: Duration) -> bool {
+        self.soonest = Some(self.soonest.map_or(wait, |s| s.min(wait)));
+        false
+    }
+
+    /// Takes a write for `chat` now if its lane may; false leaves it queued.
+    fn take(&mut self, chat: &str, lane: Lane) -> bool {
+        if self.pacing_ms == 0 {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let capacity = self.capacity;
+        let entry = self
+            .chats
+            .entry(chat.to_string())
+            .or_insert((capacity, now));
+        #[allow(clippy::cast_precision_loss)]
+        let refill = now.duration_since(entry.1).as_millis() as f64 / self.pacing_ms as f64;
+        entry.0 = (entry.0 + refill).min(capacity);
+        entry.1 = now;
+        let need = match lane {
+            Lane::Reply => 1.0,
+            Lane::Draft => capacity,
+        };
+        if entry.0 + 1e-9 < need {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let wait = ((need - entry.0) * self.pacing_ms as f64).ceil() as u64;
+            return self.hold(Duration::from_millis(wait.max(1)));
+        }
+        entry.0 -= 1.0;
+        true
+    }
+
+    /// Gives back a write taken for a chat that was not made.
+    fn refund(&mut self, chat: &str) {
+        if let Some(entry) = self.chats.get_mut(chat) {
+            entry.0 = (entry.0 + 1.0).min(self.capacity);
+        }
+    }
+
+    /// When to try the writes held back in this pass again (and forget it).
+    fn next_try(&mut self) -> Duration {
+        self.soonest
+            .take()
+            .unwrap_or(Duration::from_millis(50))
+            .clamp(Duration::from_millis(1), Duration::from_secs(1))
+    }
+}
+
+/// The `retry_after` of a Bot API 429 answer.
+fn retry_after(sent: &Sent) -> Option<u64> {
+    let Sent::Answered { status: 429, body } = sent else {
+        return None;
+    };
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    Some(v["parameters"]["retry_after"].as_u64().unwrap_or(1))
+}
+
+/// The account is rate limited now: hold every writer until it lifts.
+fn limited(budget: &SurfaceBudget, pace: &mut ChatPace) -> bool {
+    let now = Timestamp::now();
+    match budget.blocked(now) {
+        Some(until) => !pace.hold(Duration::from_millis(until.0.saturating_sub(now.0).max(1))),
+        None => false,
+    }
+}
+
+/// A 429 from any writer stops them all (F15).
+fn rate_limited(budget: &mut SurfaceBudget, sent: &Sent) -> bool {
+    match retry_after(sent) {
+        Some(seconds) => {
+            budget.rate_limited(Timestamp::now().plus(seconds.max(1) * 1_000));
+            true
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn telegram_send(
     handle: &HostHandle,
     api: &str,
     homes: &BTreeMap<String, (i64, i64)>,
-    pacing_ms: u64,
+    (pacing_ms, burst, settle_ms): (u64, u32, u64),
+    with_drafts: bool,
 ) {
     let mut budget = SurfaceBudget::new(1_000, 20, 5);
-    // Optional pacing per chat, as Telegram imposes on a bot (the old engine
-    // writes at most once a second to a private chat, drafts included).
-    let mut last: BTreeMap<String, std::time::Instant> = BTreeMap::new();
-    let mut paced = move |chat: &str| {
-        let now = std::time::Instant::now();
-        if pacing_ms > 0
-            && last
-                .get(chat)
-                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(pacing_ms))
-        {
-            return false;
-        }
-        last.insert(chat.to_string(), now);
-        true
+    let mut pace = ChatPace::new(pacing_ms, burst);
+    // Woken by every core change (a6); the timeout only retries writes the
+    // per-chat allowance or a rate limit held back.
+    let Some((wake, mut cursor)) = call(handle, |core, _| {
+        (core.wake(), core.store().outbox_bounds().map_or(0, |b| b.1))
+    }) else {
+        return;
     };
+    // Reactions owed when the entry starts: originals still in progress
+    // that the harness already took (the history needs none).
+    let mut owed: Vec<(OriginalId, Option<String>)> = call(handle, |core, _| {
+        core.incorporated_in_progress(Surface::Telegram)
+    })
+    .unwrap_or_default();
     let mut reacted: BTreeSet<OriginalId> = BTreeSet::new();
+    let mut reacted_order: std::collections::VecDeque<OriginalId> =
+        std::collections::VecDeque::new();
     let mut drafted: BTreeMap<String, String> = BTreeMap::new();
+    // The latest draft of each turn and since when it is the latest.
+    let mut latest: BTreeMap<String, (String, std::time::Instant)> = BTreeMap::new();
+    // Drafts whose write failed for a passing cause: not before, and the
+    // next wait (doubling up to 30 s).
+    let mut backoff: BTreeMap<String, (std::time::Instant, Duration)> = BTreeMap::new();
+    let settle = Duration::from_millis(if pacing_ms > 0 { settle_ms } else { 0 });
+    let mut seen = wake.seen();
     loop {
-        std::thread::sleep(Duration::from_millis(40));
-        let Some(pending) = call(handle, |core, _| core.pending_deliveries(Surface::Telegram))
-        else {
+        let pending = call(handle, |core, _| core.pending_deliveries(Surface::Telegram));
+        let Some(pending) = pending else {
             return;
         };
+        // Replies first, so when a rate limit lifts the final reply goes
+        // before any projection.
+        let mut held = limited(&budget, &mut pace);
         for d in pending {
+            if held && budget.blocked(Timestamp::now()).is_some() {
+                break;
+            }
             let chat_of = d
                 .destination
                 .conversation
@@ -1101,10 +1257,13 @@ fn telegram_send(
                 .next()
                 .unwrap_or("0")
                 .to_string();
-            if !paced(&chat_of) {
+            if !pace.take(&chat_of, Lane::Reply) {
+                held = true;
                 continue;
             }
             if let Permit::NotBefore(_) = budget.request(Timestamp::now(), &WriteKind::Reply) {
+                pace.refund(&chat_of);
+                held = true;
                 break;
             }
             let id = d.id.clone();
@@ -1137,6 +1296,7 @@ fn telegram_send(
                 &body.to_string(),
                 Duration::from_secs(5),
             );
+            held |= rate_limited(&mut budget, &sent);
             let id = d.id.clone();
             let _ = call(handle, move |core, now| match sent {
                 Sent::Answered { status: 200, body } => {
@@ -1148,33 +1308,58 @@ fn telegram_send(
                 Sent::Unacknowledged => core.delivery_unacknowledged(now, &id),
             });
         }
-        // Projection: the latest draft of each running turn, under the budget.
+        // Projection: the latest draft of each running turn (stale drafts
+        // are replaced, a finished turn's are dropped); a draft not
+        // accepted stays owed while it is the latest.
         let homes = homes.clone();
-        let drafts = call(handle, move |core, _| {
-            let o = core.observe();
-            o.turns
-                .iter()
-                .filter(|t| t.state == "running" && !t.progress.is_empty())
-                .filter_map(|t| {
-                    let first = o
-                        .originals
-                        .iter()
-                        .find(|x| t.originals.contains(&x.id) && x.surface == Surface::Telegram)?;
-                    let (chat, thread) = homes.get(first.conversation.as_str())?;
-                    Some((
-                        t.id.0.clone(),
-                        format!("{chat}:{thread}"),
-                        t.progress.last()?.clone(),
-                    ))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        let drafts = if with_drafts {
+            call(handle, move |core, _| {
+                core.drafts(Surface::Telegram)
+                    .into_iter()
+                    .filter_map(|d| {
+                        let (chat, thread) = homes.get(d.conversation.as_str())?;
+                        Some((d.turn.0, format!("{chat}:{thread}"), d.text))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        drafted.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
+        latest.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
+        backoff.retain(|turn, _| drafts.iter().any(|(t, _, _)| t == turn));
         for (turn, chat_thread, text) in drafts {
             if drafted.get(&turn) == Some(&text) {
                 continue;
             }
-            if !paced(chat_thread.split(':').next().unwrap_or("0")) {
+            let since = match latest.get(&turn) {
+                Some((t, at)) if *t == text => *at,
+                _ => {
+                    let now = std::time::Instant::now();
+                    latest.insert(turn.clone(), (text.clone(), now));
+                    now
+                }
+            };
+            if let Some(left) = settle.checked_sub(since.elapsed()).filter(|l| !l.is_zero()) {
+                pace.hold(left);
+                held = true;
+                continue;
+            }
+            if let Some((until, _)) = backoff.get(&turn)
+                && let Some(left) = until.checked_duration_since(std::time::Instant::now())
+            {
+                pace.hold(left);
+                held = true;
+                continue;
+            }
+            if limited(&budget, &mut pace) {
+                held = true;
+                break;
+            }
+            let chat_of = chat_thread.split(':').next().unwrap_or("0").to_string();
+            if !pace.take(&chat_of, Lane::Draft) {
+                held = true;
                 continue;
             }
             if budget.request(
@@ -1184,48 +1369,118 @@ fn telegram_send(
                 },
             ) != Permit::Now
             {
+                pace.refund(&chat_of);
+                held = true;
                 break;
             }
             let (chat, thread) = chat_thread.split_once(':').unwrap_or(("0", "0"));
-            let _ = http::post(
+            let sent = http::post(
                 &format!("{api}/sendMessageDraft"),
                 &json!({ "chat_id": chat.parse::<i64>().unwrap_or(0), "message_thread_id": thread.parse::<i64>().unwrap_or(0),
                          "draft_id": turn, "text": text }).to_string(),
                 Duration::from_secs(2),
             );
-            drafted.insert(turn, text);
+            held |= rate_limited(&mut budget, &sent);
+            match sent {
+                // Written; or refused for good (400, 403): this version of
+                // the draft is retired, a later one is tried.
+                Sent::Answered {
+                    status: 200 | 400 | 403,
+                    ..
+                } => {
+                    backoff.remove(&turn);
+                    drafted.insert(turn, text);
+                }
+                // The rate limit holds every writer (above).
+                Sent::Answered { status: 429, .. } => {}
+                // A passing failure: tried again after a growing wait.
+                _ => {
+                    let step = backoff.get(&turn).map_or(Duration::from_secs(1), |(_, s)| {
+                        (*s * 2).min(Duration::from_secs(30))
+                    });
+                    backoff.insert(turn, (std::time::Instant::now() + step, step));
+                    held = true;
+                }
+            }
         }
-        // Projection: an acceptance reaction per original, under the budget.
-        let accepted = call(handle, |core, _| {
-            core.observe()
-                .originals
+        // Projection: an acceptance reaction per original, found from the
+        // outbox after the cursor and recovered by id (a1); if the outbox
+        // was compacted past the cursor, from the originals in progress.
+        let after = cursor;
+        let found = call(handle, move |core, _| {
+            let (first, last) = core.store().outbox_bounds().unwrap_or((0, 0));
+            if first > after + 1 {
+                return (last, core.incorporated_in_progress(Surface::Telegram));
+            }
+            let events = core.store().events_after(after, 1_000).unwrap_or_default();
+            let next = events.last().map_or(after, |(seq, _)| *seq);
+            let ids: Vec<OriginalId> = events
                 .into_iter()
-                .filter(|o| o.surface == Surface::Telegram && o.receipts.incorporation.is_some())
-                .map(|o| (o.id, o.dedup))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+                .filter_map(|(_, e)| match e.kind {
+                    daimon_core::events::EventKind::PhaseChanged { original, .. }
+                    | daimon_core::events::EventKind::OriginalReceived { original, .. } => {
+                        Some(original)
+                    }
+                    _ => None,
+                })
+                .collect();
+            (next, core.incorporated(&ids, Surface::Telegram))
+        });
+        if let Some((next, found)) = found {
+            cursor = next;
+            owed.extend(found);
+        }
         let mut by_key: BTreeMap<String, OriginalId> = BTreeMap::new();
-        for (id, dedup) in accepted {
+        for (id, dedup) in owed.drain(..) {
             if !reacted.contains(&id) {
                 by_key.insert(dedup.unwrap_or_default(), id);
             }
         }
-        for (_, id) in by_key {
-            if budget.request(
-                Timestamp::now(),
-                &WriteKind::Projection { key: id.0.clone() },
-            ) != Permit::Now
+        let mut keys = by_key.into_iter();
+        for (key, id) in keys.by_ref() {
+            if limited(&budget, &mut pace)
+                || budget.request(
+                    Timestamp::now(),
+                    &WriteKind::Projection { key: id.0.clone() },
+                ) != Permit::Now
             {
+                owed.push((id, Some(key)));
+                held = true;
                 break;
             }
-            let _ = http::post(
+            let sent = http::post(
                 &format!("{api}/setMessageReaction"),
                 &json!({ "original": id.0 }).to_string(),
                 Duration::from_secs(2),
             );
-            reacted.insert(id);
+            held |= rate_limited(&mut budget, &sent);
+            match sent {
+                Sent::Answered { status: 200, .. } => {
+                    reacted.insert(id.clone());
+                    reacted_order.push_back(id);
+                    if reacted_order.len() > 4_096
+                        && let Some(old) = reacted_order.pop_front()
+                    {
+                        reacted.remove(&old);
+                    }
+                }
+                // Not taken now (a rate limit, no answer): still owed.
+                Sent::Answered { status: 429, .. } | Sent::Refused | Sent::Unacknowledged => {
+                    owed.push((id, Some(key)));
+                    held = true;
+                }
+                // Refused for good: obsolete.
+                Sent::Answered { .. } => {}
+            }
         }
+        owed.extend(keys.map(|(k, id)| (id, Some(k))));
+        // Wait for the next change; a write held back is tried again soon.
+        let timeout = if held {
+            pace.next_try()
+        } else {
+            Duration::from_secs(1)
+        };
+        seen = wake.wait(seen, timeout);
     }
 }
 

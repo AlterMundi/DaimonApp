@@ -32,6 +32,7 @@ pub mod ids;
 pub mod model;
 pub mod observe;
 pub mod store;
+pub mod wake;
 
 pub use engine::{Core, CoreConfig, Effect};
 pub use error::CoreError;

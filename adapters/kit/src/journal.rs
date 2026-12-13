@@ -26,6 +26,10 @@ pub struct JAttempt {
     /// unreadable), so no native entry can be attributed to it.
     #[serde(default)]
     pub anchor: Option<u64>,
+    /// The identifiable native entry the anchor stands after, where the
+    /// history has one (see `Backend::anchor_id`).
+    #[serde(default)]
+    pub anchor_id: Option<String>,
 }
 
 /// One turn.
