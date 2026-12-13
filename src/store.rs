@@ -41,6 +41,7 @@ mod heartbeat;
 #[cfg(test)]
 pub use heartbeat::HeartbeatReportSource;
 pub(crate) use heartbeat::producer::Check as HeartbeatCheck;
+pub(crate) use heartbeat::producer::MESSAGING_BUSY_BOUND_MS;
 pub use heartbeat::{
     HeartbeatCommand, HeartbeatInboxSource, HeartbeatLane, HeartbeatProducerContract,
     HeartbeatPurpose, HeartbeatResources, HeartbeatReviewContract, HeartbeatReviewTask,

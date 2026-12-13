@@ -161,6 +161,19 @@ async fn publish_alerts(
             Utc::now().timestamp_millis(),
         )?;
     }
+    // A Messaging lane that reads a moved inbox or stops offering retained
+    // mail raises one incident through the same outbox.
+    if let Some(cfg) = app.shared.config.interaction.as_ref()
+        && cfg.human_id == settings.human_id
+    {
+        app.shared.store.heartbeat_lane_alerts_prepare(
+            settings,
+            cfg.human_id,
+            cfg.entry(),
+            super::heartbeat::mailbox_source(cfg).as_ref(),
+            Utc::now().timestamp_millis(),
+        )?;
+    }
     for payload in app.shared.store.goal_recovery_alerts_due(settings)? {
         if app.shared.shutdown.is_cancelled() {
             return Ok(());

@@ -847,17 +847,65 @@ pub(in crate::store) fn source_on(
     ))
 }
 
+/// Seed the consumer cursor of a newly selected inbox owner, before its first
+/// read. An owner-selected successor (heartbeat rebind-inbox) uses this to
+/// start from an exact native sequence; an existing cursor is never rebased.
+pub(in crate::store) fn seed_cursor_on(
+    conn: &Connection,
+    human: i64,
+    entry: SessionKey,
+    owner: &MatrixAuthor,
+    channel: &str,
+    after: u64,
+) -> Result<()> {
+    author(owner)?;
+    let (session, native) = super::super::presentation::entry_on(conn, human, entry)?;
+    let selected = Selection {
+        human,
+        entry,
+        session,
+        binding: super::super::presentation::entry_binding(conn, human, entry, session)?,
+        epoch: super::super::stopping::admission_epoch_on(conn, entry)?,
+        native,
+        owner: owner.clone(),
+        channel: channel.into(),
+        after,
+    };
+    anyhow::ensure!(current(conn, &selected)?, "Inbox owner unavailable");
+    let prior: Option<String> = conn
+        .query_row(
+            "SELECT value FROM bot_state WHERE key=?1",
+            [key(&selected)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match prior {
+        Some(prior) => anyhow::ensure!(
+            prior.parse::<u64>()? == after,
+            "The selected inbox owner already has a different cursor; it is never rebased"
+        ),
+        None => {
+            conn.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2)",
+                params![key(&selected), after.to_string()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn offers_on(
     conn: &Connection,
     human: i64,
     entry: SessionKey,
     selected: &crate::store::HeartbeatInboxSource,
     seen: &std::collections::BTreeMap<String, String>,
+    excluded: &[String],
 ) -> Result<Vec<crate::store::heartbeat::producer::Offer>> {
     let (session, native) = super::super::presentation::entry_on(conn, human, entry)?;
     let binding = super::super::presentation::entry_binding(conn, human, entry, session)?;
     let epoch = super::super::stopping::admission_epoch_on(conn, entry)?;
-    let mut query=conn.prepare("SELECT m.message_id FROM interaction_matrix_inbox m WHERE m.entry_session=?1 AND m.human_id=?2 AND m.binding=?3 AND m.epoch=?4 AND m.native=?5 AND m.owner=?6 AND m.channel=?7 AND NOT EXISTS(SELECT 1 FROM json_each(?8) x WHERE x.key='matrix-inbox:'||m.message_id) AND NOT EXISTS(SELECT 1 FROM interaction_matrix_results r WHERE r.message_id=m.message_id AND r.human_id=m.human_id) AND NOT EXISTS(SELECT 1 FROM distribution_jobs j WHERE j.destination=m.entry_session AND j.human_id=m.human_id AND j.message_id=m.message_id AND j.phase='pending') AND NOT(json_extract(m.doc,'$.author.being_ref')=?9 AND json_extract(m.doc,'$.author.embodiment_id')=?10) ORDER BY m.rowid LIMIT 16")?;
+    let mut query=conn.prepare("SELECT m.message_id FROM interaction_matrix_inbox m WHERE m.entry_session=?1 AND m.human_id=?2 AND m.binding=?3 AND m.epoch=?4 AND m.native=?5 AND m.owner=?6 AND m.channel=?7 AND NOT EXISTS(SELECT 1 FROM json_each(?8) x WHERE x.key='matrix-inbox:'||m.message_id) AND NOT EXISTS(SELECT 1 FROM interaction_matrix_results r WHERE r.message_id=m.message_id AND r.human_id=m.human_id) AND NOT EXISTS(SELECT 1 FROM distribution_jobs j WHERE j.destination=m.entry_session AND j.human_id=m.human_id AND j.message_id=m.message_id AND j.phase='pending') AND NOT(json_extract(m.doc,'$.author.being_ref')=?9 AND json_extract(m.doc,'$.author.embodiment_id')=?10) AND NOT EXISTS(SELECT 1 FROM json_each(?11) e WHERE e.value=m.message_id) ORDER BY m.rowid LIMIT 16")?;
     let ids = query
         .query_map(
             params![
@@ -870,7 +918,8 @@ pub(in crate::store) fn offers_on(
                 selected.channel_id,
                 serde_json::to_string(seen)?,
                 selected.source.being_ref,
-                selected.source.embodiment_id
+                selected.source.embodiment_id,
+                serde_json::to_string(excluded)?
             ],
             |r| r.get::<_, String>(0),
         )?
@@ -1185,6 +1234,7 @@ mod mailbox_tests {
                     channel_id: "tribe".into(),
                 },
                 &Default::default(),
+                &[],
             )
             .unwrap()
             .into_iter()

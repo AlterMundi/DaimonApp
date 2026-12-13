@@ -883,3 +883,58 @@ body. Exact receiving roots and allowed tool routes, RSS/external/stored-state
 limits, startup, provider exposure, real accounting authority and full-profile
 adoption remain separate unfinished work. No profile, resource amount or lane
 is selected by this source update.
+
+
+## Self-healing lanes, liveness invariants and inbox owner moves
+
+Production 2026-12-13: the being's mailbox (`compaii@itaca`) moved to the
+Claude body on the Integradora cutover, while the producer kept reading the
+Codex body's inbox. Every read succeeded and was empty, the mailbox reported
+`healthy`, and no offer was made for a week. The finite contract fields were
+not the cause (continuous mode ignores them). Status now makes such a lane
+visible and the Gateway repairs or reports it by itself.
+
+**Lane health.** Status `producer.lane_health.<lane>` reports, for every
+configured and unpaused lane: `invariant` (`ok`/`broken`), `reason`,
+`last_check_at_unix_ms`, `last_offer_at_unix_ms`, `last_check_outcome`,
+observation and inference contract expiry, mode, `recovery` and `alert`.
+Top-level `heartbeat_health` is `healthy` only when no lane is broken, and
+`producer.inbox_source_matches_configuration` compares the producer's inbox
+owner with `interaction.matrix_transport`.
+
+**Liveness invariants** (first match wins): producer state not `configured`;
+finite observation within an hour of expiry (automatic renewal failed);
+inference resources neither available nor rate limited; Messaging reads a
+different inbox owner than configured (`inbox_source_mismatch`); Messaging
+holds taken mail with no offer for 30 minutes (`input_taken_without_offer`);
+a lane source failing for 10 minutes; a retained batch undispatched for 30
+minutes; no check of the lane for 10 minutes (`checks_stalled`).
+
+**Alerts.** Each broken lane opens one incident (`heartbeat-<lane>-…`)
+through the existing Alerts outbox (the goal-recovery adapter, every minute)
+and resolves it automatically when the invariant holds again. A notice changes
+no mail and starts no work.
+
+**Self-healing.** Each heartbeat tick first renews a finite observation
+contract a day before expiry (or once expired/near its check ceiling): a new
+seven-day window and up to 1024 more checks, recorded as an automatic
+`observation_window_renewal`. Inference resources are never renewed
+automatically (spending authority); an unavailable account is a broken lane
+and an incident. A lane broken past its bound (10 minutes; 30 minutes for an
+inbox move, so an owner `rebind-inbox` with exclusions goes first) gets one
+model-free recovery attempt with exponential back-off (1 minute doubling to
+one hour): make the lane's check due now, renew an expired observation
+window, or rebind Messaging to the configured inbox owner from that owner's
+start. A paused heartbeat or lane is never repaired automatically.
+
+**Busy bound.** Retained mail that has waited 10 minutes behind a busy
+Claude-served general takes the next Messaging check: its batch is queued
+behind the running turn, never steered into it.
+
+**Owner inbox move.** `heartbeat rebind-inbox GENERATION AFTER [ID,...]`
+(owner console only) requires the exact paused generation and no unresolved
+execution. It points the producer at the configured inbox owner, seeds that
+owner's cursor at `AFTER` (never rebasing an existing cursor) and excludes
+the listed message ids from automatic offers (already answered by hand).
+Counters, the previous owner's cursor, returns and resources are kept; resume
+is separate. An exact repeat observes the retained `inbox_rebind` receipt.

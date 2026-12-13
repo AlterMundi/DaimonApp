@@ -169,11 +169,17 @@ def qualify(binary, *, terminal_recovery=False):
         # synthetic journal, then exercise the actual owner command boundary.
         j.row("UPDATE bot_state SET value=json_set(value,'$.checks',json_extract(value,'$.contract.max_checks')) WHERE key LIKE 'heartbeat_producer:%'")
         predecessor = j.read('heartbeat', 'status')['result']
-        successor_args = ('renew-observation', str(paused['generation']), str(expiry), str(expiry + 60_000), '10')
+        # The running finite window already renewed itself before expiry
+        # (automatic, model-free); the owner successor builds on that window.
+        assert predecessor['producer']['observation_window_renewal']['automatic'] is True
+        renewed = predecessor['producer']['contract']
+        ceiling = renewed['max_checks'] + 6
+        successor_args = ('renew-observation', str(paused['generation']), str(renewed['expires_at_unix_ms']),
+                          str(renewed['expires_at_unix_ms'] + 30_000), str(ceiling))
         successor = j.read('heartbeat', *successor_args)['result']
-        assert successor['producer']['checks'] == predecessor['producer']['checks'] == 4
-        assert successor['producer']['contract']['max_checks'] == 10
-        assert successor['producer']['observation_window_renewal']['previous_max_checks'] == 4
+        assert successor['producer']['checks'] == predecessor['producer']['checks'] == renewed['max_checks']
+        assert successor['producer']['contract']['max_checks'] == ceiling
+        assert successor['producer']['observation_window_renewal']['previous_max_checks'] == renewed['max_checks']
         assert successor['resources'] == predecessor['resources']
         assert successor['admission_paused'] and successor['generation'] == paused['generation']
         repeated = j.read('heartbeat', *successor_args)['result']
