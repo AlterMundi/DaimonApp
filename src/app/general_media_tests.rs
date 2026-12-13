@@ -158,6 +158,46 @@ fn proof(telegram: bool, capture: Option<&str>) -> crate::voice::TranscriptSourc
     }
 }
 
+/// A Telegram text original of a Claude-served general reaches the worker
+/// with its surface line, as a routed topic's does (#1379 regression).
+#[cfg(unix)]
+#[tokio::test]
+async fn telegram_text_to_claude_general_carries_the_from_telegram_line() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let first = conversation_inputs::submit_general_telegram_original(
+        &f.app,
+        100,
+        5301,
+        "¿cómo va el despliegue?",
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0]["text"].as_str().unwrap(),
+        "From: Telegram\n¿cómo va el despliegue?"
+    );
+    // A slash command keeps its place, so native commands keep their meaning.
+    let command = conversation_inputs::submit_general_telegram_original(
+        &f.app,
+        100,
+        5302,
+        "/goal revisá el informe",
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let id = command["id"].as_str().unwrap().to_owned();
+    f.reply(&id).await;
+    assert_eq!(f.starts()[1]["text"], "/goal revisá el informe");
+}
+
 /// A committed Telegram voice transcript of a Claude-served general takes
 /// its Claude route once per update, with the machine-transcription
 /// attribution and the clip's proof, and is echoed as the human's voice.
@@ -206,7 +246,7 @@ async fn telegram_voice_to_claude_general_takes_the_claude_route_with_transcript
     assert_eq!(start["humanOriginal"], true);
     let text = start["text"].as_str().unwrap();
     assert!(
-        text.starts_with("[Machine transcription of the human's clip]")
+        text.starts_with("[Machine transcription of the human's clip]\nFrom: Telegram\n")
             && text.contains("Source: Telegram voice clip")
             && text.contains(&"b".repeat(64))
             && text.ends_with("/goal revisá el informe"),
@@ -457,7 +497,7 @@ async fn telegram_document_to_claude_general_reaches_the_worker_with_the_attachm
     let starts = f.starts();
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["humanOriginal"], true);
-    assert_eq!(starts[0]["text"], "Mirá las notas");
+    assert_eq!(starts[0]["text"], "From: Telegram\nMirá las notas");
     let attachments = starts[0]["attachments"].as_array().unwrap();
     assert_eq!(attachments.len(), 1);
     assert_eq!(attachments[0]["name"], "notas.txt");

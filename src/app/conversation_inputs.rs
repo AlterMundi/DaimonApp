@@ -1350,7 +1350,7 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
             format!("{prompt}{references}")
         }
     } else if input.files.is_empty() {
-        input.text.clone()
+        input.portable_prompt()
     } else {
         let Ok(references) = crate::files::rendered(&app.shared.config.db_path, &input.files)
         else {
@@ -1360,7 +1360,7 @@ fn steer_general(app: &App, input: &ConversationInput) -> Result<bool> {
         if input.text.len() + references.len() + 1024 > 16 * 1024 {
             return Ok(false);
         }
-        format!("{}{references}", input.text)
+        format!("{}{references}", input.portable_prompt())
     };
     let Some(active) = app
         .shared
@@ -1514,7 +1514,7 @@ pub(super) async fn submit_general_telegram_original(
         .general_claude(cfg.entry())
         .context("The general conversation is not served by Claude")?;
     let _ingress = app.shared.conversation_ingress.lock().await;
-    let (input, fresh) = app.shared.store.capture_portable_turn(
+    let (mut input, fresh) = app.shared.store.capture_portable_turn(
         human,
         cfg.entry(),
         &binding,
@@ -1524,6 +1524,12 @@ pub(super) async fn submit_general_telegram_original(
         None,
         files,
         voice,
+    )?;
+    // Written in Telegram: its turn says so ("From: Telegram"), as a routed
+    // topic's does. Recorded once, before the original is delivered.
+    app.shared.store.conversation_input_record_client(
+        &mut input,
+        Some(crate::client_surface::ClientSurface::TELEGRAM),
     )?;
     // An attachment joins a running turn that offered steering, as text does.
     if fresh && !steer_general(app, &input)? {
