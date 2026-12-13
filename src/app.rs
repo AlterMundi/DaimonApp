@@ -50,6 +50,7 @@ mod goals;
 mod handoff_acknowledgement;
 mod heartbeat;
 mod icons;
+mod identity_alerts;
 mod interactions;
 mod io;
 mod matrix;

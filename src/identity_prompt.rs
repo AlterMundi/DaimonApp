@@ -1,9 +1,10 @@
 //! Owner-selected standing identity, independent of native session history.
 use std::{
     fs::OpenOptions,
-    io::Read,
+    io::{Read, Write},
     os::unix::{fs::MetadataExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -11,7 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const MAX_BYTES: usize = 8 * 1024;
+/// Our own defensive limit on the owner's identity file, not a provider limit
+/// (#1602: 8 KiB silently stopped every daimon when the identity grew).
+pub(crate) const MAX_BYTES: usize = 16 * 1024;
+/// Suffix of the last identity revision that passed validation, kept beside
+/// the owner's file and served while the file itself is invalid.
+const LAST_VALID_SUFFIX: &str = ".last-valid";
 const MAX_STYLE_BYTES: usize = 2 * 1024;
 
 /// The shared conversation style every daimon receives with its standing
@@ -72,6 +78,34 @@ pub(crate) struct IdentityPromptConfig {
     /// Owner override: this file's text replaces the shared style.
     #[serde(default)]
     conversation_style_file: Option<PathBuf>,
+    /// Shared by every clone of this configuration in one Gateway process.
+    #[serde(skip)]
+    health: Arc<IdentityHealth>,
+}
+
+/// Why the owner's identity file is not served right now, and what is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct IdentityFault {
+    /// The validation failure, in plain words.
+    pub reason: String,
+    /// Digest of the invalid bytes (bounded read), or of the failure when
+    /// the file cannot be read; one incident per distinct invalid revision.
+    pub candidate: String,
+    /// Digest of the last valid identity served in its place, if any.
+    pub last_valid_sha256: Option<String>,
+}
+
+impl IdentityFault {
+    /// Stable incident name for this invalid revision.
+    pub(crate) fn incident(&self) -> String {
+        format!("standing-identity-{}", &self.candidate[..16])
+    }
+}
+
+#[derive(Debug, Default)]
+struct IdentityHealth {
+    fault: Mutex<Option<IdentityFault>>,
+    changed: tokio::sync::Notify,
 }
 
 /// The native harness receiving the standing identity, each at the highest
@@ -162,6 +196,10 @@ impl StandingIdentity {
 #[derive(Serialize)]
 pub(crate) struct IdentityPreview<'a> {
     file: &'a Path,
+    /// "file", or "last_valid" while the owner's file is invalid.
+    served_from: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fault: Option<IdentityFault>,
     /// Digest of the served text (identity and conversation style), the
     /// value each worker reads back from its harness.
     revision_sha256: String,
@@ -241,26 +279,99 @@ impl IdentityPromptConfig {
     }
 
     fn read(&self) -> Result<String> {
-        let (identity, style) = self.read_parts()?;
+        let (identity, style, _) = self.read_parts(true)?;
         Ok(compose(
             &identity,
             style.as_ref().map(|(_, text)| text.as_str()),
         ))
     }
 
+    /// The last valid revision kept beside the owner's file.
+    fn last_valid_path(&self) -> PathBuf {
+        let mut name = self.file.file_name().unwrap_or_default().to_os_string();
+        name.push(LAST_VALID_SUFFIX);
+        self.file.with_file_name(name)
+    }
+
+    /// The identity to serve: the owner's file when it is valid, otherwise
+    /// the last valid revision, with the fault that made it necessary. A
+    /// serving read (`record`) keeps the last valid revision current and
+    /// records the fault for the alert; a preview changes nothing.
+    fn identity_text(&self, record: bool) -> Result<(String, Option<IdentityFault>)> {
+        match read_owner_text(&self.file, MAX_BYTES) {
+            Ok(text) => {
+                if record {
+                    if let Err(error) = keep_last_valid(&self.last_valid_path(), &text) {
+                        tracing::warn!("Last valid standing identity not kept: {error:#}");
+                    }
+                    self.set_fault(None);
+                }
+                Ok((text, None))
+            }
+            Err(error) => {
+                let fallback = read_owner_text(&self.last_valid_path(), MAX_BYTES).ok();
+                let fault = IdentityFault {
+                    reason: format!("{error:#}"),
+                    candidate: candidate_digest(&self.file, &error),
+                    last_valid_sha256: fallback.as_deref().map(sha256_hex),
+                };
+                if record {
+                    tracing::error!(
+                        reason = %fault.reason,
+                        fallback = fault.last_valid_sha256.is_some(),
+                        "Standing identity file is invalid"
+                    );
+                    self.set_fault(Some(fault.clone()));
+                }
+                match fallback {
+                    Some(text) => Ok((text, Some(fault))),
+                    None => Err(error),
+                }
+            }
+        }
+    }
+
+    fn set_fault(&self, fault: Option<IdentityFault>) {
+        let mut current = self.health.fault.lock().expect("identity health poisoned");
+        if *current != fault {
+            *current = fault;
+            self.health.changed.notify_one();
+        }
+    }
+
+    /// Read the owner's file as a turn would, so a bad edit is found and the
+    /// last valid revision kept even while no turn runs. Returns the fault.
+    pub(crate) fn probe(&self) -> Option<IdentityFault> {
+        let _ = self.identity_text(true);
+        self.fault()
+    }
+
+    /// The current fault, as last observed by a serving read or probe.
+    pub(crate) fn fault(&self) -> Option<IdentityFault> {
+        self.health
+            .fault
+            .lock()
+            .expect("identity health poisoned")
+            .clone()
+    }
+
+    /// Resolves when a serving read finds the identity fault changed.
+    pub(crate) async fn fault_changed(&self) {
+        self.health.changed.notified().await;
+    }
+
     /// The owner's identity file and the conversation style with its source.
-    fn read_parts(&self) -> Result<(String, Option<(&'static str, String)>)> {
-        let identity = read_owner_text(&self.file, MAX_BYTES)?;
-        let style = match (&self.conversation_style_file, self.conversation_style) {
-            (_, false) => None,
-            (Some(path), true) => Some((
-                "override",
-                read_owner_text(path, MAX_STYLE_BYTES)
-                    .context("Invalid conversation style override")?,
-            )),
-            (None, true) => Some(("shared", SHARED_CONVERSATION_STYLE.to_owned())),
-        };
-        Ok((identity, style))
+    #[allow(clippy::type_complexity)]
+    fn read_parts(
+        &self,
+        record: bool,
+    ) -> Result<(
+        String,
+        Option<(&'static str, String)>,
+        Option<IdentityFault>,
+    )> {
+        let (identity, fault) = self.identity_text(record)?;
+        Ok((identity, self.style()?, fault))
     }
 
     pub(crate) fn for_claude(
@@ -330,11 +441,17 @@ impl IdentityPromptConfig {
         if !self.selects(harness, topic) {
             return Ok(None);
         }
-        let (identity, style) = self.read_parts()?;
+        let (identity, style, fault) = self.read_parts(false)?;
         let text = compose(&identity, style.as_ref().map(|(_, text)| text.as_str()));
         let first = self.identity_first(harness, topic);
         Ok(Some(IdentityPreview {
             file: &self.file,
+            served_from: if fault.is_some() {
+                "last_valid"
+            } else {
+                "file"
+            },
+            fault,
             revision_sha256: sha256_hex(&text),
             identity_sha256: sha256_hex(&identity),
             conversation_style: match &style {
@@ -375,13 +492,169 @@ fn read_owner_text(path: &Path, max: usize) -> Result<String> {
             && metadata.mode() & 0o022 == 0,
         "Standing identity must be an owner-controlled regular file"
     );
-    let mut text = String::new();
-    file.take((max + 1) as u64).read_to_string(&mut text)?;
+    let mut bytes = Vec::new();
+    file.take((max + 1) as u64).read_to_end(&mut bytes)?;
+    check_text(bytes, max, metadata.len())
+}
+
+/// The same text rules for a served file and a candidate, with the reason
+/// in plain words: valid UTF-8, no NUL, not blank, at most `max` bytes.
+fn check_text(bytes: Vec<u8>, max: usize, len: u64) -> Result<String> {
     ensure!(
-        !text.trim().is_empty() && text.len() <= max && !text.contains('\0'),
-        "Invalid standing identity text"
+        bytes.len() <= max,
+        "Invalid standing identity text: {len} bytes, over the {max}-byte limit"
+    );
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid standing identity text: not UTF-8"))?;
+    ensure!(
+        !text.contains('\0'),
+        "Invalid standing identity text: contains a NUL byte"
+    );
+    ensure!(
+        !text.trim().is_empty(),
+        "Invalid standing identity text: empty"
     );
     Ok(text)
+}
+
+/// Digest naming an invalid revision: its first bytes when readable,
+/// otherwise the failure itself.
+fn candidate_digest(path: &Path, error: &anyhow::Error) -> String {
+    let bytes = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(4 * MAX_BYTES as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+    match bytes {
+        Ok(bytes) => format!("{:x}", Sha256::digest(&bytes)),
+        Err(_) => sha256_hex(&format!("{error:#}")),
+    }
+}
+
+/// Replace `path` with `text` atomically, owner-only (0600), synced.
+fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let dir = path
+        .parent()
+        .context("Standing identity path has no folder")?;
+    let name = path
+        .file_name()
+        .context("Standing identity path has no name")?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("Could not write {}", path.display()))
+}
+
+/// Keep `text` (already validated) as the last valid revision, unless it is
+/// already that revision.
+fn keep_last_valid(path: &Path, text: &str) -> Result<()> {
+    if read_owner_text(path, MAX_BYTES).is_ok_and(|kept| kept == text) {
+        return Ok(());
+    }
+    write_atomic(path, text)
+}
+
+impl IdentityPromptConfig {
+    /// Validate a candidate identity (and the conversation style it will be
+    /// served with) without writing anything.
+    pub(crate) fn check_candidate(&self, candidate: &Path) -> Result<Value> {
+        let text = read_candidate(candidate)?;
+        let style = self.style()?;
+        let served = compose(&text, style.as_ref().map(|(_, text)| text.as_str()));
+        Ok(serde_json::json!({
+            "file": self.file,
+            "bytes": text.len(),
+            "max_bytes": MAX_BYTES,
+            "identity_sha256": sha256_hex(&text),
+            "revision_sha256": sha256_hex(&served),
+        }))
+    }
+
+    /// The only writer the owner needs: validate the candidate, keep the
+    /// current valid revision as the last valid one, replace the file
+    /// atomically, then read it back exactly as a turn would. A failure at
+    /// any step leaves a valid identity in place.
+    pub(crate) fn write_checked(&self, candidate: &Path) -> Result<Value> {
+        let mut report = self.check_candidate(candidate)?;
+        let text = read_candidate(candidate)?;
+        let previous = read_owner_text(&self.file, MAX_BYTES).ok();
+        if let Some(previous) = &previous {
+            keep_last_valid(&self.last_valid_path(), previous)?;
+        }
+        write_atomic(&self.file, &text)?;
+        match read_owner_text(&self.file, MAX_BYTES) {
+            Ok(served) if served == text => {}
+            readback => {
+                if let Some(previous) = &previous {
+                    write_atomic(&self.file, previous)?;
+                }
+                anyhow::bail!(
+                    "Standing identity readback failed after writing; previous revision restored: {}",
+                    readback
+                        .err()
+                        .map(|e| format!("{e:#}"))
+                        .unwrap_or_else(|| "content differs".into())
+                );
+            }
+        }
+        keep_last_valid(&self.last_valid_path(), &text)?;
+        report["previous_sha256"] = serde_json::json!(previous.as_deref().map(sha256_hex));
+        report["written"] = serde_json::json!(true);
+        Ok(report)
+    }
+
+    fn style(&self) -> Result<Option<(&'static str, String)>> {
+        Ok(
+            match (&self.conversation_style_file, self.conversation_style) {
+                (_, false) => None,
+                (Some(path), true) => Some((
+                    "override",
+                    read_owner_text(path, MAX_STYLE_BYTES)
+                        .context("Invalid conversation style override")?,
+                )),
+                (None, true) => Some(("shared", SHARED_CONVERSATION_STYLE.to_owned())),
+            },
+        )
+    }
+}
+
+/// A candidate may live anywhere the owner can read; it is never followed
+/// through a link and must pass the served-text rules.
+fn read_candidate(path: &Path) -> Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Candidate identity unavailable: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "Candidate identity must be a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    check_text(bytes, MAX_BYTES, metadata.len())
 }
 
 #[cfg(test)]
@@ -410,6 +683,7 @@ mod tests {
             muse_all_topics: false,
             conversation_style: false,
             conversation_style_file: None,
+            health: Default::default(),
         };
         let body = json!({"beingRef": "dm:being:v1:fixture"});
         let foreign = json!({"beingRef": "dm:being:v1:foreign"});
@@ -687,6 +961,111 @@ mod tests {
             ))
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_identity_serves_the_last_valid_revision_and_reports_the_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("STANDING-IDENTITY.md");
+        let config: IdentityPromptConfig = toml::from_str(&format!(
+            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\nconversation_style = false\n",
+            file
+        ))
+        .unwrap();
+        let body = json!({"beingRef": "dm:being:v1:fixture"});
+        // No valid revision ever seen: refused as before, but recorded.
+        std::fs::write(&file, "x".repeat(MAX_BYTES + 1)).unwrap();
+        assert!(config.for_claude(Some(1), &body).is_err());
+        let fault = config.fault().unwrap();
+        assert!(
+            fault.reason.contains("over the 16384-byte limit"),
+            "{}",
+            fault.reason
+        );
+        assert!(fault.last_valid_sha256.is_none());
+
+        // 16 KiB is accepted, and becomes the last valid revision.
+        let valid = "y".repeat(MAX_BYTES);
+        std::fs::write(&file, &valid).unwrap();
+        assert_eq!(
+            config.for_claude(Some(1), &body).unwrap().unwrap().text,
+            valid
+        );
+        assert!(config.fault().is_none());
+        let kept = dir.path().join("STANDING-IDENTITY.md.last-valid");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), valid);
+        assert_eq!(std::fs::metadata(&kept).unwrap().mode() & 0o777, 0o600);
+
+        // A bad edit: turns keep the last valid revision, the fault is loud.
+        std::fs::write(&file, "z".repeat(MAX_BYTES + 400)).unwrap();
+        assert_eq!(
+            config.for_claude(Some(1), &body).unwrap().unwrap().text,
+            valid
+        );
+        let fault = config.probe().unwrap();
+        assert_eq!(fault.last_valid_sha256, Some(sha256_hex(&valid)));
+        let preview = config.preview_claude(Some(1)).unwrap().unwrap();
+        assert_eq!(preview.served_from, "last_valid");
+        assert_eq!(preview.text, valid);
+        // A preview never replaces the kept revision.
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), valid);
+        std::fs::write(&file, "\n \n").unwrap();
+        assert!(config.probe().unwrap().reason.contains("empty"));
+
+        // Fixed: served as written, fault cleared.
+        std::fs::write(&file, "Fixed.\n").unwrap();
+        assert!(config.probe().is_none());
+        assert_eq!(
+            config.preview_claude(Some(1)).unwrap().unwrap().served_from,
+            "file"
+        );
+    }
+
+    #[test]
+    fn identity_writer_refuses_invalid_text_and_keeps_the_previous_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("STANDING-IDENTITY.md");
+        std::fs::write(&file, "Previous.\n").unwrap();
+        let config: IdentityPromptConfig = toml::from_str(&format!(
+            "being_ref = \"dm:being:v1:fixture\"\nfile = {:?}\nclaude_all_topics = true\n",
+            file
+        ))
+        .unwrap();
+        let candidate = dir.path().join("candidate.md");
+        for bad in ["x".repeat(MAX_BYTES + 1), "  \n".into(), "a\0b".into()] {
+            std::fs::write(&candidate, &bad).unwrap();
+            assert!(config.check_candidate(&candidate).is_err());
+            assert!(config.write_checked(&candidate).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
+        }
+        std::fs::write(&candidate, [0xff, 0xfe]).unwrap();
+        assert!(config.write_checked(&candidate).is_err());
+        let link = dir.path().join("link.md");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(config.check_candidate(&link).is_err());
+
+        let next = format!("{}\n", "n".repeat(MAX_BYTES - 1));
+        std::fs::write(&candidate, &next).unwrap();
+        let checked = config.check_candidate(&candidate).unwrap();
+        assert_eq!(checked["bytes"], MAX_BYTES);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Previous.\n");
+        let report = config.write_checked(&candidate).unwrap();
+        assert_eq!(report["written"], true);
+        assert_eq!(report["previous_sha256"], sha256_hex("Previous.\n"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), next);
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("STANDING-IDENTITY.md.last-valid")).unwrap(),
+            next
+        );
+        assert_eq!(
+            config
+                .preview_claude(Some(1))
+                .unwrap()
+                .unwrap()
+                .revision_sha256,
+            checked["revision_sha256"]
         );
     }
 
