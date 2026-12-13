@@ -264,10 +264,11 @@ enum Recognized {
     Nothing,
 }
 
-/// The operation in `x_control` (the old engine's own recognition); for an
-/// update journaled without it, a command read the way the old engine reads
-/// one (`normalize_command`: trimmed, case-folded, `@bot` dropped).
-fn recognized(u: &Value, text: &str) -> Recognized {
+/// The operation in `x_control`, the old engine's own recognition of a
+/// command or a typed stop. State changes only on it: an update without it is
+/// an ordinary message, whatever its text or caption says (switch-on requires
+/// a Gateway that records it; review r3).
+fn recognized(u: &Value) -> Recognized {
     let c = &u["x_control"];
     if let Some(name) = c["command"].as_str() {
         let args = c["args"].as_str().unwrap_or_default().trim().to_string();
@@ -276,15 +277,7 @@ fn recognized(u: &Value, text: &str) -> Recognized {
     if c["stop_phrase"].as_bool() == Some(true) {
         return Recognized::StopPhrase;
     }
-    let trimmed = text.trim();
-    let Some(rest) = trimmed.strip_prefix('/') else {
-        return Recognized::Nothing;
-    };
-    let (raw, args) = rest
-        .split_once(char::is_whitespace)
-        .map_or((rest, ""), |(r, a)| (r, a.trim()));
-    let name = raw.split('@').next().unwrap_or_default().to_lowercase();
-    Recognized::Command(format!("/{name}"), args.to_string())
+    Recognized::Nothing
 }
 
 /// A Telegram update journaled by the old engine for this conversation.
@@ -308,7 +301,7 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         .unwrap_or_default();
     // The operation the old engine recognized travels with the update
     // (`x_control`): applied as it is, never re-parsed into another one.
-    match recognized(u, text) {
+    match recognized(u) {
         Recognized::Command(name, args) => {
             return match (name.as_str(), args.is_empty()) {
                 ("/stop" | "/interrupt", true) => Item::Control("stop".into()),
@@ -434,7 +427,20 @@ mod tests {
         }
     }
 
+    /// An update as the old engine journals it: with `x_control` for a
+    /// command, the way its `normalize_command` reads one.
     fn update(text: &str) -> Value {
+        let mut u = raw_update(text);
+        if let Some(rest) = text.trim().strip_prefix('/') {
+            let (name, args) = rest.split_once(' ').unwrap_or((rest, ""));
+            let name = name.split('@').next().unwrap_or_default().to_lowercase();
+            u["x_control"] = json!({"command": format!("/{name}"), "args": args.trim()});
+        }
+        u
+    }
+
+    /// An update journaled without the old engine's recognition.
+    fn raw_update(text: &str) -> Value {
         json!({"update_id": 7, "message": {"message_id": 41, "chat": {"id": 100}, "message_thread_id": 8,
                "from": {"id": 100}, "text": text}})
     }
@@ -566,22 +572,40 @@ mod tests {
             ("pará todo", json!({"stop_phrase": true}), Some("stop")),
         ];
         for (text, control, want) in cases {
-            for with_control in [true, false] {
-                if !with_control && control.get("stop_phrase").is_some() {
-                    continue;
-                }
-                let u = if with_control {
-                    recognized_update(text, control.clone())
-                } else {
-                    update(text)
-                };
-                let got = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
-                match want {
-                    Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
-                    None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
-                }
+            let got = item(
+                &c,
+                &entry(
+                    EntryPoint::Telegram,
+                    IngressKind::Control,
+                    recognized_update(text, control),
+                ),
+            );
+            match want {
+                Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
+                None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
             }
         }
+        // Without the old engine's recognition, a command-looking text or
+        // caption is an ordinary message: no state change.
+        for text in ["/resume", "/stop", "/STOP", "/status"] {
+            assert!(
+                matches!(
+                    item(
+                        &c,
+                        &entry(EntryPoint::Telegram, IngressKind::Human, raw_update(text))
+                    ),
+                    Item::Original(_)
+                ),
+                "{text}"
+            );
+        }
+        let mut photo = raw_update("");
+        photo["message"]["caption"] = json!("/resume");
+        photo["message"]["photo"] = json!([{"file_id": "p"}]);
+        assert!(matches!(
+            item(&c, &entry(EntryPoint::Telegram, IngressKind::Human, photo)),
+            Item::Original(_)
+        ));
         // A control the old engine did not name changes nothing.
         assert!(matches!(
             item(

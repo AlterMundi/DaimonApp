@@ -409,15 +409,23 @@ def isolated_start(x):
         assert not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite), command
     x.say('/STOP')
     wait('/STOP stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    # A photo captioned "/resume" is an ordinary message: only an operation
+    # the old engine recognized changes state (review r3).
+    captioned = j.admit(None, topic=8, message_fields={
+        'caption': '/resume', 'photo': [{'file_id': 'p1', 'file_unique_id': 'u1', 'width': 1, 'height': 1}]})
+    wait('the captioned photo is an original of #Rewrite',
+         lambda: x.originals(lambda o: o.get('dedup') == f'tg:{captioned}'), 20)
+    time.sleep(2)
+    assert any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite), 'a caption lifted the stop'
     x.say('/resume')
     wait('/resume resumes', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))
-    counts_s = {'stopped': False, 'status_notices': len(x.posts('/status is not available')),
+    counts_s = {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': len(x.posts('/status is not available')),
                 'stop_subcommand_notices': len(x.posts('/stop status is not available')) + len(x.posts('/stop release is not available')),
                 'served_after': len(x.posts(after))}
-    assert counts_s == {'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
+    assert counts_s == {'caption_left_it_stopped': True, 'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
     report('2 /status leaves #Rewrite serving', counts_s)
 
     # 3a. A second entry for the same key refuses to start (one writer):
