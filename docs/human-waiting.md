@@ -133,7 +133,10 @@ answer before the main conversation runs another tool.
   visible text first, using [Gateway reply <id>] … [Gateway end reply <id>],
   then call the tool again." The name comes from Gateway's waiting marker
   when one exists, else "the human". An original not yet in the transcript
-  owes nothing yet. Subagents' tool calls are never refused, and Stop is never
+  owes nothing yet. Subagents are exempt from the parent's human-waiting gate.
+  Their own fourth consecutive poll is denied if the previous three returned
+  exactly the same pending status; the subagent is asked to return its partial
+  work to the parent instead of waiting. Stop is never
   held: the model can always answer or end the turn. The decision does not
   depend on the answer being published, so nothing waits on Gateway.
   Refusals are logged as `owed_reply` in `human-waiting-decisions.jsonl`.

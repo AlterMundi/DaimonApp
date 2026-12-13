@@ -266,9 +266,42 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
 
 
+def subagent_poll_decision(event):
+    agent = event.get("agent_id")
+    transcript = event.get("transcript_path")
+    if (event.get("tool_name") != "Poll" or not isinstance(agent, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent)
+            or not isinstance(transcript, str)
+            or Path(transcript).name != f"agent-{agent}.jsonl"):
+        return None
+    rows, _ = tail_rows(transcript, limit=128 * 1024)
+    calls, results = [], {}
+    for _, row in rows:
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                calls.append((block.get("id"), block.get("name")))
+            elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                results[block["tool_use_id"]] = _text(block.get("content")).strip()
+    current = event.get("tool_use_id")
+    if current and calls and calls[-1][0] == current:
+        calls.pop()
+    last = calls[-3:]
+    if len(last) != 3 or any(name != "Poll" or not isinstance(call, str) for call, name in last):
+        return None
+    outputs = [results.get(call, "") for call, _ in last]
+    if not outputs[0].startswith("No events yet") or outputs.count(outputs[0]) != 3:
+        return None
+    return {"decision": "subagent_poll_stop", "tool": "Poll", "repeats": 3,
+            "reason": "Three polls returned the same pending status. Do not poll or sleep again. "
+                      "Return your partial result and what remains pending to the parent now."}
+
+
 def pre_decision(event, state, now=None):
     if event.get("agent_id"):
-        return None  # A subagent's own tool calls never hold the main conversation.
+        return subagent_poll_decision(event)
     owed = owed_decision(event, state, now)
     if owed:
         return owed

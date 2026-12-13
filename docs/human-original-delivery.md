@@ -67,6 +67,11 @@ new original then resumes the same native session, so the transcript, context
 and goal are kept. The operator command for the same proof is
 `input reconcile-claude-terminated-writer INSTRUCTION`.
 
+An admitted local session request can use this same proof before its own
+dispatch. It remains an attributed handoff, not a paired human original, and
+does not make previously retained handoffs eligible for replay. Session results
+do not trigger this recovery.
+
 **Busy is not dead.** A live writer is never interrupted and nothing issues a
 Stop. While a turn is running, a requeued original takes the existing steer or
 queue path and arrives at the next turn boundary. A paired human's attachment

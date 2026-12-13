@@ -2969,6 +2969,24 @@ fn missing_resume_scope(outcome: &Value) -> Option<&str> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn claude_writer_recovery_source(author: Option<&Value>, human: i64) -> bool {
+    author.is_none_or(|author| {
+        author["kind"] == "session_request" && author["authorized_human"].as_i64() == Some(human)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn claude_writer_recovery_accepts_an_owned_handoff_not_a_return() {
+    assert!(claude_writer_recovery_source(None, 100));
+    let handoff = json!({"kind":"session_request","authorized_human":100});
+    assert!(claude_writer_recovery_source(Some(&handoff), 100));
+    assert!(!claude_writer_recovery_source(Some(&handoff), 101));
+    let returned = json!({"kind":"session_result","authorized_human":100});
+    assert!(!claude_writer_recovery_source(Some(&returned), 100));
+}
+
 #[cfg(test)]
 #[test]
 fn claude_missing_session_requires_attested_unsent_evidence() {
@@ -3038,7 +3056,7 @@ pub(super) async fn recover_unreleased_claude_console(
 }
 
 #[cfg(target_os = "linux")]
-/// A paired human original can repair a retired Claude writer boundary. The
+/// A paired human original or admitted handoff can repair a retired Claude writer boundary. The
 /// proof never resubmits the old root or decides its outcome: the older
 /// effect stays uncertain and only the session's resume fence is released.
 #[cfg(target_os = "linux")]
@@ -4047,10 +4065,10 @@ pub(super) async fn run_routed_portable(
         store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
     #[cfg(target_os = "linux")]
     if engine == ForegroundEngine::Claude
-        && author.is_none()
+        && claude_writer_recovery_source(author.as_ref(), input.human_id)
         && !crate::interaction::native_claude_goal(&input.text)
         && !cancel.is_cancelled()
-        && store.interaction_paired_original(&input.id, input.human_id)?
+        && (author.is_some() || store.interaction_paired_original(&input.id, input.human_id)?)
         && let Some(resident) = config.resident_worker.as_ref()
     {
         repair_claude_writer_boundary(app, resident, input.target_session, input.human_id).await;
