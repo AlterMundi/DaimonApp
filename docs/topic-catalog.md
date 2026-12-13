@@ -31,7 +31,10 @@ telecodex --control CONFIG topics list 7
 The finite inventory includes only the configured human's allowed sessions,
 with native bindings, unverified title summaries and retained Telegram facts.
 Telegram’s `is_name_implicit` flag is preserved; an implicit creation name is not
-registered as an explicit human title.
+registered as an explicit human title. An observed name that advances the
+catalog does become the session title shown in lists unless a human chose one
+with `/rename`; on open, a blank legacy title takes the retained catalog name.
+Topic folders already on disk keep their names.
 `native_execution` and `goal_state` remain `unobserved` in this metadata-only
 adapter. `bridge_busy` does not substitute for native status. Conversation
 recency is explicitly scoped to attributed bridge turns, excluding metadata
