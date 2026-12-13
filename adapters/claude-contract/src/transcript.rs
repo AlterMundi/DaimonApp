@@ -2,6 +2,7 @@
 //! the adapter follows in console mode and reads for late evidence.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
 use daimon_adapter_kit::Journal;
 use serde_json::Value;
@@ -61,7 +62,10 @@ pub fn history(journal: &Journal) -> Vec<(u64, String)> {
 }
 
 /// The number of lines a transcript holds now (the anchor of a new prompt).
-/// None when it cannot be read: the position is unknown, not zero.
+/// None when it cannot be read: the position is unknown, not zero. Reads
+/// the whole file: the oracle [`Cursor::lines`] (which the adapter uses)
+/// is checked against.
+#[cfg(test)]
 pub fn lines(path: Option<&str>) -> Option<u64> {
     match path {
         // A session with no transcript yet starts at its beginning.
@@ -71,6 +75,188 @@ pub fn lines(path: Option<&str>) -> Option<u64> {
             .ok()
             .map(|b| b.lines().count() as u64),
     }
+}
+
+/// Bytes before the cursor's offset kept to recognise the same content.
+const FINGERPRINT: usize = 64;
+
+/// Where a transcript was counted up to (cross-check a2), so a new
+/// prompt's anchor reads only what the transcript gained since the last
+/// one, not the whole file: the file's identity (path, device, inode), the
+/// offset after its last complete line, the complete lines before it and
+/// the bytes just before it. A rotation (another file at the path), a
+/// truncation, or a rewrite of the counted part (the bytes before the
+/// offset differ) starts the count again from the beginning; an error
+/// leaves the position unknown. A restart starts with an empty cursor.
+#[derive(Debug, Clone, Default)]
+pub struct Cursor {
+    path: String,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+    lines: u64,
+    tail: Vec<u8>,
+    /// FNV-1a of every byte counted (the whole prefix up to the offset),
+    /// kept incrementally: what an anchor taken now stands after (see
+    /// [`Cursor::boundary`]).
+    prefix: u64,
+    /// The transcript ends with an incomplete line now.
+    partial: bool,
+    /// The last count succeeded.
+    known: bool,
+    /// Bytes read so far (for the latency benchmark).
+    pub bytes_read: u64,
+}
+
+impl Cursor {
+    /// A reference to the exact boundary the last count stands at: the
+    /// length of the whole prefix before it (every complete line) and a
+    /// stable hash of that prefix (FNV-1a, kept incrementally). None when
+    /// the transcript ends with an incomplete line (that line may become
+    /// anything) or the count failed: what is anchored there stays
+    /// unconfirmed.
+    pub fn boundary(&self) -> Option<String> {
+        if self.partial || !self.known {
+            return None;
+        }
+        Some(format!("v3:{}:{:016x}", self.offset, self.prefix))
+    }
+
+    /// The same count as [`lines`] (a last line without its newline
+    /// counts), read incrementally.
+    pub fn lines(&mut self, path: Option<&str>) -> Option<u64> {
+        self.known = false;
+        let Some(p) = path else {
+            self.reset("", 0, 0);
+            self.known = true;
+            return Some(0);
+        };
+        let meta = match std::fs::metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.reset(p, 0, 0);
+                self.known = true;
+                return Some(0);
+            }
+            Ok(m) if m.is_file() => m,
+            _ => {
+                self.reset("", 0, 0);
+                return None;
+            }
+        };
+        let counted = self.path == p
+            && self.dev == meta.dev()
+            && self.ino == meta.ino()
+            && meta.len() >= self.offset;
+        let r = std::fs::File::open(p).and_then(|f| {
+            if !(counted && self.same_tail(&f)?) {
+                self.reset(p, meta.dev(), meta.ino());
+            }
+            self.advance(&f)
+        });
+        self.known = r.is_ok();
+        r.ok().or_else(|| {
+            self.reset("", 0, 0);
+            None
+        })
+    }
+
+    fn reset(&mut self, path: &str, dev: u64, ino: u64) {
+        self.path = path.to_string();
+        (self.dev, self.ino, self.offset, self.lines) = (dev, ino, 0, 0);
+        self.tail.clear();
+        self.prefix = FNV_BASIS;
+        self.partial = false;
+    }
+
+    /// The bytes before the offset are still the ones counted.
+    fn same_tail(&mut self, f: &std::fs::File) -> std::io::Result<bool> {
+        let mut now = vec![0; self.tail.len()];
+        let start = self.offset - self.tail.len() as u64;
+        f.read_exact_at(&mut now, start)?;
+        self.bytes_read += now.len() as u64;
+        Ok(now == self.tail)
+    }
+
+    /// Counts the complete lines after the offset and moves past them;
+    /// returns the count with a last partial line.
+    fn advance(&mut self, mut f: &std::fs::File) -> std::io::Result<u64> {
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut new = Vec::new();
+        f.read_to_end(&mut new)?;
+        self.bytes_read += new.len() as u64;
+        let complete = new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        self.lines += new[..complete]
+            .iter()
+            .fold(0, |n, b| n + u64::from(*b == b'\n'));
+        self.prefix = fnv_more(self.prefix, &new[..complete]);
+        self.partial = complete < new.len();
+        self.offset += complete as u64;
+        let mut tail = std::mem::take(&mut self.tail);
+        tail.extend_from_slice(&new[..complete]);
+        let keep = tail.len().saturating_sub(FINGERPRINT);
+        tail.drain(..keep);
+        self.tail = tail;
+        Ok(self.lines + u64::from(complete < new.len()))
+    }
+}
+
+/// FNV-1a, 64 bits: stable across builds, so a journal written by one
+/// release is read by the next; extendable byte by byte.
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv_more(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// The user prompts and the positions of anchor references, from one read
+/// of the transcript (review of #1579 r2, r3). A reference names the whole
+/// prefix the transcript held before the send (its length and hash); it is
+/// placed only where the transcript still begins with exactly that prefix,
+/// ending at a line boundary, and its position is the number of lines in
+/// it. Prepended or rewritten history, an old journal's reference, or
+/// anything else not verifiable is unknown (None): the attempt stays
+/// unconfirmed. No line is matched on its own, so no copy of a line can
+/// stand in for the boundary.
+pub fn history_with_anchors(
+    journal: &Journal,
+    refs: &[String],
+) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
+    let body = journal
+        .transcript
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok());
+    let Some(body) = body else {
+        return (Vec::new(), refs.iter().map(|_| None).collect());
+    };
+    let history = String::from_utf8_lossy(&body)
+        .lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            let e: Value = serde_json::from_str(l).ok()?;
+            (e["type"] == "user").then(|| (i as u64, text(&e["message"]["content"])))
+        })
+        .filter(|(_, t)| !t.trim().is_empty())
+        .collect();
+    let place = |r: &String| -> Option<u64> {
+        let mut parts = r.split(':');
+        if parts.next() != Some("v3") {
+            return None;
+        }
+        let len: usize = parts.next()?.parse().ok()?;
+        let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
+        if parts.next().is_some() || len > body.len() {
+            return None;
+        }
+        let prefix = &body[..len];
+        if len > 0 && prefix.last() != Some(&b'\n') {
+            return None;
+        }
+        (fnv_more(FNV_BASIS, prefix) == hash)
+            .then(|| prefix.iter().fold(0, |n, b| n + u64::from(*b == b'\n')))
+    };
+    (history, refs.iter().map(place).collect())
 }
 
 /// Moves a transcript into the project directory of another workspace
@@ -91,6 +277,181 @@ pub fn relocate(path: &str, workspace: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::Cursor;
+    use std::io::Write as _;
+
+    fn append(path: &std::path::Path, s: &str) {
+        let f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path);
+        assert!(f.and_then(|mut f| f.write_all(s.as_bytes())).is_ok());
+    }
+
+    /// The incremental count is always the whole-file count, and a
+    /// gained line costs only its own bytes.
+    #[test]
+    fn the_cursor_counts_as_the_whole_file_does() {
+        let dir = std::env::temp_dir().join(format!("transcript-cursor-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join("t.jsonl");
+        let p = path.to_str();
+        let mut c = Cursor::default();
+        // No transcript yet: the beginning.
+        assert_eq!(c.lines(p), Some(0));
+        append(&path, "{\"a\":1}\n{\"b\":2}\n");
+        assert_eq!(c.lines(p), super::lines(p));
+        let before = c.bytes_read;
+        // A partial line counts, as str::lines counts it, and is not
+        // passed until it is complete.
+        append(&path, "{\"c\":");
+        assert_eq!(c.lines(p), Some(3));
+        assert_eq!(c.lines(p), super::lines(p));
+        append(&path, "3}\n\n");
+        assert_eq!(c.lines(p), super::lines(p));
+        assert_eq!(c.lines(p), Some(4));
+        assert!(
+            c.bytes_read - before < 64 * 4 + 40,
+            "only the new bytes and the fingerprint are read"
+        );
+        // Truncation: counted again from the start.
+        assert!(std::fs::write(&path, "x\n").is_ok());
+        assert_eq!(c.lines(p), Some(1));
+        // A rewrite in place that keeps the length or grows: the counted
+        // bytes changed, so it counts again.
+        assert!(std::fs::write(&path, "y\nz\nw\n").is_ok());
+        assert_eq!(c.lines(p), Some(3));
+        // Rotation: another file at the path.
+        let other = dir.join("u.jsonl");
+        assert!(std::fs::write(&other, "1\n2\n3\n4\n5\n").is_ok());
+        assert!(std::fs::rename(&other, &path).is_ok());
+        assert_eq!(c.lines(p), Some(5));
+        // A restart: a new cursor counts the whole file once.
+        assert_eq!(Cursor::default().lines(p), Some(5));
+        // Unreadable: unknown, not zero; readable again: counted.
+        assert!(std::fs::remove_file(&path).is_ok());
+        assert!(std::fs::create_dir(&path).is_ok());
+        assert_eq!(c.lines(p), None);
+        assert!(std::fs::remove_dir(&path).is_ok());
+        assert_eq!(c.lines(p), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(kind: &str, uuid: &str, text: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": kind, "uuid": uuid, "message": { "role": kind, "content": text } })
+        )
+    }
+
+    /// Review of #1579 (r1, r2, r3), P1: a steer is credited only by an
+    /// entry after the exact prefix the transcript held when it was sent.
+    /// The reference is the whole prefix (length and hash, kept
+    /// incrementally); it is verified only where the transcript still
+    /// begins with it. A rewrite that prepends context (which can move an
+    /// earlier copy of the last line to the old boundary's offset) is not
+    /// verifiable, so nothing is credited; a genuine entry after a
+    /// verified prefix credits one.
+    #[test]
+    fn only_an_entry_after_the_exact_prefix_credits_a_steer() {
+        use daimon_adapter_kit::Journal;
+        use daimon_adapter_kit::driver::credit;
+        use daimon_adapter_kit::journal::JAttempt;
+        use daimon_core::contract::SteerAck;
+        use daimon_core::ids::AttemptId;
+        let dir = std::env::temp_dir().join(format!("transcript-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join("t.jsonl");
+        let journal = Journal {
+            transcript: path.to_str().map(str::to_string),
+            ..Journal::default()
+        };
+        // Attempts credited from one read of the transcript.
+        let credited = |reference: Option<&String>| {
+            let refs: Vec<String> = reference.into_iter().cloned().collect();
+            let (history, at) = super::history_with_anchors(&journal, &refs);
+            let at = at.first().copied().flatten();
+            let mut a = vec![JAttempt {
+                attempt: AttemptId::new("a-1"),
+                text: "seguí".into(),
+                steer: true,
+                ack: None,
+                anchor: at,
+                anchor_id: reference.cloned(),
+            }];
+            let mut used = vec![false; history.len()];
+            let claims = vec![("seguí".to_string(), at, AttemptId::new("a-1"))];
+            credit(&history, &mut used, &claims, &mut a);
+            usize::from(a[0].ack == Some(SteerAck::Incorporated))
+        };
+        let bare = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } })
+            )
+        };
+        // SabioAstra's case: a marker, "seguí", an identical marker.
+        let marker = entry("assistant", "m", "marker");
+        let before = marker.clone() + &bare("seguí") + &marker;
+        assert!(std::fs::write(&path, &before).is_ok());
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.lines(path.to_str()), Some(3));
+        let reference = cursor.boundary();
+        assert!(reference.as_deref().is_some_and(|r| r.starts_with("v3:")));
+        assert_eq!(
+            credited(reference.as_ref()),
+            0,
+            "nothing after the boundary yet"
+        );
+        // Prepended context as long as the marker and "seguí": the first
+        // marker now sits where the last one was, the old "seguí" after it.
+        let context = format!("{}\n", "x".repeat(marker.len() + bare("seguí").len() - 1));
+        let shifted = context + &before;
+        assert!(std::fs::write(&path, &shifted).is_ok());
+        assert_eq!(
+            credited(reference.as_ref()),
+            0,
+            "the earlier seguí never credits"
+        );
+        assert!(std::fs::write(&path, shifted + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(
+            credited(reference.as_ref()),
+            0,
+            "an unverifiable prefix credits nothing"
+        );
+        // The prefix intact and a genuine entry after it: one.
+        assert!(std::fs::write(&path, before.clone() + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(credited(reference.as_ref()), 1);
+        // The prefix intact but rewritten inside (same length): nothing.
+        let edited = before.replacen("marker", "markes", 1) + &entry("user", "c", "seguí");
+        assert!(std::fs::write(&path, edited).is_ok());
+        assert_eq!(credited(reference.as_ref()), 0);
+        // An incremental count gives the same reference as a fresh one.
+        assert!(std::fs::write(&path, &before).is_ok());
+        let mut grown = Cursor::default();
+        assert!(std::fs::write(&path, marker.clone()).is_ok());
+        assert_eq!(grown.lines(path.to_str()), Some(1));
+        assert!(std::fs::write(&path, &before).is_ok());
+        assert_eq!(grown.lines(path.to_str()), Some(3));
+        assert_eq!(grown.boundary(), reference);
+        // Old journals' references (a line hash, a uuid) are unconfirmed.
+        assert!(std::fs::write(&path, before.clone() + &entry("user", "c", "seguí")).is_ok());
+        assert_eq!(credited(Some(&"v2:0:0:0".to_string())), 0);
+        assert_eq!(credited(Some(&"m".to_string())), 0);
+        // A partial last line at the send: no reference.
+        assert!(std::fs::write(&path, before.clone() + "{\"type\":\"user\"").is_ok());
+        let mut partial = Cursor::default();
+        assert_eq!(partial.lines(path.to_str()), Some(4));
+        assert_eq!(partial.boundary(), None);
+        // An empty transcript: the start, verified.
+        let empty = dir.join("e.jsonl");
+        let mut start = Cursor::default();
+        assert_eq!(start.lines(empty.to_str()), Some(0));
+        assert_eq!(start.boundary().as_deref(), Some("v3:0:cbf29ce484222325"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_unreadable_transcript_has_no_position() {
         let dir = std::env::temp_dir().join(format!("transcript-test-{}", std::process::id()));
@@ -98,6 +459,7 @@ mod tests {
         // A directory where the transcript should be: it exists, it cannot be read.
         assert_eq!(super::lines(dir.to_str()), None);
         assert_eq!(super::lines(None), Some(0));
+        assert_eq!(Cursor::default().lines(dir.to_str()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

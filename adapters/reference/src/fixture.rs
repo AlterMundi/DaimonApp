@@ -32,6 +32,7 @@
 //! | `consulted_private=HUMAN` | the consulted side adds a part only HUMAN may see |
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
+//! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
 //! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
@@ -93,6 +94,7 @@ struct Directives {
     repeat_continuations: bool,
     finish_after: Option<u32>,
     steer_ack_late: bool,
+    draft: Option<String>,
 }
 
 fn parse(text: &str) -> Directives {
@@ -134,6 +136,7 @@ fn parse(text: &str) -> Directives {
                 "consulted_private" => d.consulted_private = Some(value),
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
+                "draft" => d.draft = Some(value),
                 _ => {}
             }
         }
@@ -754,6 +757,12 @@ impl Fixture {
         }
         if c.directives.env_probe {
             c.hook_output = Some(self.run_hook());
+        }
+        if let Some(text) = c.directives.draft.clone() {
+            Self::emit(&AdapterEvent::Progress {
+                turn: turn.clone(),
+                text,
+            });
         }
         let hold = c.directives.hold;
         let delay = c.directives.slow_ms.unwrap_or(40);

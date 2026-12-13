@@ -5,6 +5,8 @@ evidence that does not belong to the affected original is not evidence.
 usage: soak_evaluator_test.py
 """
 import sys
+import time
+import types
 
 from soak import Soak
 
@@ -18,7 +20,25 @@ def quota(**kw):
     return all(Soak.contained('quota_refusal', ev).values())
 
 
+def gate(admission=0.03, first_text=0.01, complete=0.02, n=12):
+    """The latency gate on one route with n warm samples of each measure:
+    True when the soak would pass it."""
+    s = Soak.__new__(Soak)
+    s.routes, s.faults, s.requested, s.fault_routes = ['claude-sdk'], [], [], {}
+    s.started, s.load_start = time.monotonic(), (0, 0, 0)
+    s.args = types.SimpleNamespace(min_samples=10, enforce_latency=True, smoke=False, interval=20, pacing_ms=1000)
+    s.originals = [{'route': 'claude-sdk', 'fault': None, 'cold': False, 'outcome': 'settled', 'violations': [],
+                    'admission_ms': admission, 'first_text_ms': first_text, 'complete_ms': complete}
+                   for _ in range(n)]
+    return s.report()['routes']['claude-sdk']['latency_ok']
+
+
 CASES = [
+    ('latency: every measure within its threshold passes', lambda: gate()),
+    ('latency: an admission regression fails the soak', lambda: not gate(admission=2.0)),
+    ('latency: a complete-reply regression fails the soak', lambda: not gate(complete=2.0)),
+    ('latency: a first-text regression fails the soak', lambda: not gate(first_text=2.0)),
+    ('latency: too few samples fail the soak', lambda: not gate(n=3)),
     ('quota: its own refusal and a notice covering it', lambda: quota()),
     ('quota: a notice covering another original is not evidence',
      lambda: not quota(notices=[{'x_kind': 'notice', 'x_covers': ['o-2'], 'text': 'Quota reached'}])),

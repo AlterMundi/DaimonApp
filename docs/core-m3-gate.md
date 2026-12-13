@@ -111,11 +111,20 @@ routes per chat, as the old engine does in a private chat.
 The soak is now a gate, not a measurement: it exits non-zero when a route has
 fewer warm first-text samples than required (10; 2 in a smoke), when a
 route's warm p95 exceeds the old engine's baseline + 250 ms (ACP routes the
-old engine did not run use `acp-qwen`'s), when a requested fault applies to a
+old engine did not run use `acp-qwen`'s) for first text, admission or the
+complete reply (since the cross-check of 2026-12-13: the baseline JSON keeps
+the old engine's gateway warm p95 of admission and of the complete reply,
+from its soak on ITACA the same day), when a requested fault applies to a
 selected route but is not observed, or when a fault's precondition (the turn
 started, the turn showed text) never held. Faults are assigned to any
 selected route that can carry them (`acp_reconnect` to an ACP route, the rest
 to any) and the report keeps `fault_routes` and `faults_not_applicable`.
+The test entry writes to each chat under the old engine's limit, one reply
+or draft per pacing interval (`telegram_pacing_ms` 1000 unless set; 0, no
+per-chat pacing, only when set explicitly; `--burst 1`, the default); `--burst 2` (a
+draft never takes a final reply's write) is a separate trial of that policy.
+The report's `per_chat_limit` counts writes to one chat closer together than
+the pacing, with the fake Bot API as referee.
 `acp_reconnect` is real: the ACP agent process is killed mid-turn (the
 connection drops); the original goes uncertain, is resolved by the human,
 never replayed, and the adapter starts a new agent on the same session, which

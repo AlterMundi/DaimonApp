@@ -401,6 +401,13 @@ class Console(Harness):
                     # tmux sends a pasted line feed as a carriage return
                     line += buf[:end].replace(b'\r', b'\n')
                     buf, paste = buf[end + 6:], None
+                    # Like Claude Code, the console draws what it read once
+                    # the whole paste is in (a long one as a placeholder).
+                    shown = line.decode(errors='replace')
+                    lines = shown.count('\n') + 1
+                    shown = f'[Pasted text #1 +{lines} lines]' if lines > 1 else shown[-60:]
+                    sys.stdout.write('\r\x1b[2K> ' + shown)
+                    sys.stdout.flush()
                     continue
                 if buf.startswith(b'\x1b[200~'):
                     buf, paste = buf[6:], True
