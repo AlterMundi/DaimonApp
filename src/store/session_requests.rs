@@ -1285,6 +1285,9 @@ pub(super) fn paired_result_parent_on(conn: &Connection, child: &Instruction) ->
     {
         return Ok(false);
     }
+    if goal_round_parent_on(conn, &parent, child)? {
+        return Ok(true);
+    }
     let Some(root) = coordination_root_on(conn, child.human_id, &parent)? else {
         return Ok(false);
     };
@@ -7084,7 +7087,7 @@ mod tests {
     }
 
     #[test]
-    fn a_goal_round_handoff_keeps_host_access_while_its_goal_is_current() {
+    fn a_goal_round_handoff_and_its_result_keep_host_access_while_its_goal_is_current() {
         // ITACA, 2026-12-13: a native goal re-arm round asked the Antigravity
         // topic for a review; the ACP topic refused it at preparation because
         // the handoff inherited no paired host access from the goal round.
@@ -7154,13 +7157,45 @@ mod tests {
             )
             .unwrap();
         assert!(fresh);
-        let inherits = |store: &Store| {
+        let (_, pending, _) = store
+            .interaction_session_request_scoped(
+                key,
+                100,
+                &native,
+                &round.id,
+                &round.id,
+                "pending",
+                target,
+                "Please check the docs",
+                &Default::default(),
+                Some(local),
+                Some(&cfg),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let inherits = |store: &Store, id: &str| {
             let conn = store.conn.lock().unwrap();
-            let child = instruction_on(&conn, &child.id, 100).unwrap();
+            let child = instruction_on(&conn, id, 100).unwrap();
             paired_request_parent_on(&conn, &child).unwrap()
         };
-        assert!(inherits(&store));
-        // The round's turn ending does not revoke a handoff it already made.
+        assert!(inherits(&store, &child.id) && inherits(&store, &pending.id));
+        // Its result returns to the goal topic with the same access.
+        let helper = store.get_session(target).unwrap().unwrap();
+        let reply = result(&store, &helper, &child);
+        let returned = store
+            .interaction_session_return_scoped(&reply.id, 100, &cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(returned.target, key);
+        let result_inherits = |store: &Store| {
+            let conn = store.conn.lock().unwrap();
+            let returned = instruction_on(&conn, &returned.id, 100).unwrap();
+            paired_result_parent_on(&conn, &returned).unwrap()
+        };
+        assert!(result_inherits(&store));
+        // The round's turn ending does not revoke a handoff or result it already made.
         store
             .conn
             .lock()
@@ -7176,12 +7211,14 @@ mod tests {
                 [&round.id],
             )
             .unwrap();
-        assert!(inherits(&store));
-        // Clearing the goal revokes it.
+        assert!(inherits(&store, &pending.id));
+        assert!(result_inherits(&store));
+        // Clearing the goal revokes both.
         store
             .gateway_goal_status(key, 100, "cleared", None)
             .unwrap();
-        assert!(!inherits(&store));
+        assert!(!inherits(&store, &pending.id));
+        assert!(!result_inherits(&store));
     }
 
     #[test]
