@@ -276,15 +276,19 @@ impl TelegramClient {
 
     /// Select the exact payload after outbound cooldown, immediately before one
     /// HTTP attempt. The controller can recheck an unsent result at this seam.
+    /// `topic` is the topic the message will be sent to: it waits for another
+    /// topic's draft preview to end first.
     pub async fn send_message_checked<F, C>(
         &self,
         chat: i64,
+        topic: Option<i64>,
         prepare: F,
     ) -> Result<Option<(Message, C)>>
     where
         F: FnOnce() -> Result<Option<(SendMessage, C)>>,
     {
         self.check_adapter()?;
+        self.outbound.settle_drafts(chat, topic).await;
         self.outbound.wait(chat).await;
         let Some((message, context)) = prepare()? else {
             return Ok(None);
@@ -296,6 +300,15 @@ impl TelegramClient {
 
     pub(crate) async fn wait_projection(&self, chat: i64) -> Result<()> {
         self.check_adapter()?;
+        self.outbound.wait(chat).await;
+        Ok(())
+    }
+
+    /// As `wait_projection`, for a new message in `topic`: first waits for
+    /// another topic's draft preview to end.
+    pub(crate) async fn wait_projection_in(&self, chat: i64, topic: Option<i64>) -> Result<()> {
+        self.check_adapter()?;
+        self.outbound.settle_drafts(chat, topic).await;
         self.outbound.wait(chat).await;
         Ok(())
     }
@@ -641,10 +654,23 @@ impl TelegramClient {
         .await
     }
 
+    /// Ok(false) without a request when another topic of the chat holds the
+    /// draft preview (see `OutboundRateLimiter::admit_draft`).
     pub async fn send_message_draft(&self, request: SendMessageDraft) -> Result<bool> {
         let chat_id = request.chat_id;
-        self.post_outbound(chat_id, "sendMessageDraft", Some(&request))
-            .await
+        self.check_adapter()?;
+        self.outbound.wait(chat_id).await;
+        if !self
+            .outbound
+            .admit_draft(chat_id, request.message_thread_id, Instant::now())
+        {
+            return Ok(false);
+        }
+        let result = self.post("sendMessageDraft", Some(&request)).await;
+        if let Err(error) = &result {
+            self.outbound.note_retry_after(chat_id, error).await;
+        }
+        result
     }
 
     pub(crate) async fn get_file(&self, file_id: &str) -> Result<File> {
@@ -923,6 +949,12 @@ impl TelegramClient {
         T: Serialize + ?Sized,
         R: DeserializeOwned,
     {
+        if creates_message(method) {
+            let thread = payload
+                .and_then(|payload| serde_json::to_value(payload).ok())
+                .and_then(|value| value.get("message_thread_id").and_then(|t| t.as_i64()));
+            self.outbound.settle_drafts(chat_id, thread).await;
+        }
         self.outbound.wait(chat_id).await;
         let result = self.post(method, payload).await;
         if let Err(error) = &result {
@@ -1161,7 +1193,7 @@ impl TelegramClient {
             if !metadata.is_file() {
                 bail!("Telegram upload requires a regular file");
             }
-            self.wait_projection(chat_id).await?;
+            self.wait_projection_in(chat_id, message_thread_id).await?;
             let result = crate::tele_daimon::projection::upload(
                 socket,
                 *bot,
@@ -1185,6 +1217,9 @@ impl TelegramClient {
         let bytes = tokio::fs::read(path)
             .await
             .with_context(|| format!("failed to read upload file {}", path.display()))?;
+        self.outbound
+            .settle_drafts(chat_id, message_thread_id)
+            .await;
         self.outbound.wait(chat_id).await;
         self.post_multipart_bytes(
             method,
@@ -1216,7 +1251,7 @@ impl TelegramClient {
     where
         F: FnOnce() -> Result<bool>,
     {
-        self.wait_projection(chat).await?;
+        self.wait_projection_in(chat, topic).await?;
         if !prepare()? {
             return Ok(None);
         }
@@ -1423,14 +1458,46 @@ impl TelegramClient {
 #[derive(Debug)]
 struct OutboundRateLimiter {
     state: Mutex<OutboundLimiterState>,
+    drafts: std::sync::Mutex<HashMap<i64, LiveDraft>>,
+    drafts_changed: tokio::sync::Notify,
 }
 
 impl Default for OutboundRateLimiter {
     fn default() -> Self {
         Self {
             state: Mutex::new(OutboundLimiterState::default()),
+            drafts: std::sync::Mutex::new(HashMap::new()),
+            drafts_changed: tokio::sync::Notify::new(),
         }
     }
+}
+
+/// Telegram shows a sendMessageDraft preview for 30 seconds after its last
+/// update, or until the bot sends a message in that chat (Bot API).
+const TELEGRAM_DRAFT_LIFETIME: Duration = Duration::from_secs(31);
+
+/// The draft preview a private chat may be showing, and in which topic.
+#[derive(Debug, Clone, Copy)]
+struct LiveDraft {
+    topic: Option<i64>,
+    until: Instant,
+    /// A message for another topic of this chat waits for this preview to end.
+    yielding: bool,
+}
+
+fn draft_topic(thread: Option<i64>) -> Option<i64> {
+    thread.filter(|thread| *thread != 0)
+}
+
+/// Methods that put a new message in a chat (and so end its draft preview).
+fn creates_message(method: &str) -> bool {
+    (method.starts_with("send")
+        && !matches!(
+            method,
+            "sendMessageDraft" | "sendRichMessageDraft" | "sendChatAction"
+        ))
+        || method.starts_with("copyMessage")
+        || method.starts_with("forwardMessage")
 }
 
 impl OutboundRateLimiter {
@@ -1448,6 +1515,65 @@ impl OutboundRateLimiter {
                         sleep(wait).await;
                     }
                 }
+            }
+        }
+    }
+
+    /// Whether a draft preview may be shown in this topic now; records it if so.
+    ///
+    /// A private chat with topics shows one bot draft at a time, and Telegram
+    /// clients display the bot's next message where that draft was, in the topic
+    /// the person is reading, whatever topic the message belongs to (a Refactor
+    /// reply seen in #Perillas that was gone on reopening it, 2026-12-13). So a
+    /// draft is refused while another topic's draft is live, and while a message
+    /// for another topic waits for this one to end.
+    fn admit_draft(&self, chat_id: i64, thread: Option<i64>, now: Instant) -> bool {
+        let topic = draft_topic(thread);
+        let mut drafts = self.drafts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = drafts.get(&chat_id)
+            && live.until > now
+            && (live.topic != topic || live.yielding)
+        {
+            return false;
+        }
+        drafts.insert(
+            chat_id,
+            LiveDraft {
+                topic,
+                until: now + TELEGRAM_DRAFT_LIFETIME,
+                yielding: false,
+            },
+        );
+        true
+    }
+
+    /// Before a message for this topic: wait while another topic of the chat
+    /// shows a draft preview (no longer than its lifetime; it is not renewed
+    /// meanwhile). A message in the draft's own topic ends the preview.
+    async fn settle_drafts(&self, chat_id: i64, thread: Option<i64>) {
+        let topic = draft_topic(thread);
+        loop {
+            let notified = self.drafts_changed.notified();
+            let wait = {
+                let mut drafts = self.drafts.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                match drafts.get_mut(&chat_id) {
+                    None => return,
+                    Some(live) if live.until > now && live.topic != topic => {
+                        live.yielding = true;
+                        live.until - now
+                    }
+                    Some(_) => {
+                        drafts.remove(&chat_id);
+                        drop(drafts);
+                        self.drafts_changed.notify_waiters();
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = sleep(wait) => {}
+                _ = notified => {}
             }
         }
     }
@@ -2269,6 +2395,149 @@ pub(crate) mod tests {
         (address, worker)
     }
 
+    /// #Perillas and #Refactor are two topics of the same private chat. A
+    /// Telegram client shows the bot's next message where a live draft was,
+    /// in the topic being read; a Refactor reply sent while #Perillas showed
+    /// its draft appeared in #Perillas (2026-12-13). A message for another
+    /// topic now waits until the draft's own topic gets its message.
+    #[tokio::test]
+    async fn a_reply_for_another_topic_never_lands_on_a_live_draft() {
+        const CHAT: i64 = 160773344;
+        const PERILLAS: i64 = 459122;
+        const REFACTOR: i64 = 444167;
+        let message = |id: i64, thread: i64| {
+            serde_json::json!({"ok":true,"result":{"message_id":id,"date":0,
+                "chat":{"id":CHAT,"type":"private"},"message_thread_id":thread}})
+        };
+        let (api, server) = serve_api(vec![
+            (200, serde_json::json!({"ok":true,"result":true})),
+            (200, message(2, PERILLAS)),
+            (200, message(3, REFACTOR)),
+        ]);
+        let client = TelegramClient::new("synthetic-token".into(), api);
+        assert!(
+            client
+                .send_message_draft(SendMessageDraft::html(
+                    CHAT,
+                    Some(PERILLAS),
+                    7,
+                    "Working…".into()
+                ))
+                .await
+                .unwrap()
+        );
+        // Another topic's draft is refused while #Perillas holds the preview.
+        assert!(
+            !client
+                .send_message_draft(SendMessageDraft::html(
+                    CHAT,
+                    Some(REFACTOR),
+                    8,
+                    "Refactor".into()
+                ))
+                .await
+                .unwrap()
+        );
+        let refactor = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .send_message(SendMessage::html(
+                        CHAT,
+                        Some(REFACTOR),
+                        "Refactor reply".into(),
+                    ))
+                    .await
+            }
+        });
+        // Past the private chat's outbound spacing: still held by the draft.
+        sleep(Duration::from_millis(1500)).await;
+        assert!(
+            !refactor.is_finished(),
+            "Refactor's reply was sent over #Perillas's draft"
+        );
+        // A held cross-topic message keeps #Perillas's draft from being renewed.
+        assert!(
+            !client
+                .send_message_draft(SendMessageDraft::html(
+                    CHAT,
+                    Some(PERILLAS),
+                    7,
+                    "more".into()
+                ))
+                .await
+                .unwrap()
+        );
+        client
+            .send_message(SendMessage::html(
+                CHAT,
+                Some(PERILLAS),
+                "Perillas answer".into(),
+            ))
+            .await
+            .unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(10), refactor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.message_thread_id, Some(REFACTOR));
+        let requests = server.join().unwrap();
+        let order: Vec<_> = requests
+            .iter()
+            .map(|(line, body)| {
+                (
+                    line.split('/')
+                        .nth(2)
+                        .unwrap()
+                        .split(' ')
+                        .next()
+                        .unwrap()
+                        .to_string(),
+                    body["message_thread_id"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("sendMessageDraft".to_string(), Some(PERILLAS)),
+                ("sendMessage".to_string(), Some(PERILLAS)),
+                ("sendMessage".to_string(), Some(REFACTOR)),
+            ]
+        );
+    }
+
+    /// A draft whose turn never sends its message still releases other topics
+    /// once Telegram has dropped it, and is not renewed while they wait.
+    #[tokio::test]
+    async fn a_waiting_topic_is_released_when_the_draft_expires() {
+        let limiter = Arc::new(OutboundRateLimiter::default());
+        let shown = Instant::now() - TELEGRAM_DRAFT_LIFETIME + Duration::from_millis(400);
+        assert!(limiter.admit_draft(100, Some(1), shown));
+        // The same topic's message does not wait; it ends the preview.
+        limiter.settle_drafts(100, Some(1)).await;
+        assert!(limiter.admit_draft(100, Some(1), shown));
+        let waiting = tokio::spawn({
+            let limiter = limiter.clone();
+            async move { limiter.settle_drafts(100, Some(2)).await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        assert!(!limiter.admit_draft(100, Some(1), Instant::now()));
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        // Other chats and topic-less private chats are independent.
+        assert!(limiter.admit_draft(100, Some(2), Instant::now()));
+        assert!(limiter.admit_draft(200, None, Instant::now()));
+        limiter.settle_drafts(200, Some(0)).await;
+        assert!(creates_message("sendPhoto") && creates_message("copyMessage"));
+        assert!(!creates_message("sendMessageDraft") && !creates_message("sendChatAction"));
+        assert!(!creates_message("editMessageText"));
+    }
+
     #[tokio::test]
     async fn scoped_publication_rechecks_after_cooldown_for_text_edits_drafts_and_uploads() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2693,7 +2962,7 @@ mod disabled_adapter_tests {
         // unsent, not an uncertain attempt or consumed publication receipt.
         assert!(
             client
-                .send_message_checked::<_, ()>(100, || panic!("reserved disabled message"))
+                .send_message_checked::<_, ()>(100, None, || panic!("reserved disabled message"))
                 .await
                 .is_err()
         );

@@ -743,7 +743,7 @@ pub(super) fn notice_topic(shared: Arc<AppShared>, key: SessionKey, text: String
             );
             match shared
                 .telegram
-                .send_message_checked(key.chat_id, || {
+                .send_message_checked(key.chat_id, msg.message_thread_id, || {
                     let Some(cfg) = shared.config.interaction.as_ref() else {
                         return Ok(None);
                     };
@@ -1190,7 +1190,7 @@ fn notice_with(
             });
             match shared
                 .telegram
-                .send_message_checked(origin.chat_id, || {
+                .send_message_checked(origin.chat_id, msg.message_thread_id, || {
                     if !notice_due(&shared, expected.as_ref())? {
                         return Ok(None);
                     }
@@ -1803,7 +1803,7 @@ fn ask_target(shared: Arc<AppShared>, id: String, human: i64, origin: ReturnRout
     tokio::spawn(async move {
         let result = shared
             .telegram
-            .send_message_checked(origin.chat_id, || {
+            .send_message_checked(origin.chat_id, Some(origin.thread_id), || {
                 if shared.store.interaction_hold_state(&id, human)?.as_deref()
                     != Some("awaiting_target")
                 {
@@ -3835,7 +3835,7 @@ fn publish(shared: Arc<AppShared>, delivery: crate::interaction::Delivery, human
                     .interaction_can_publish_part(&delivery_id, human, index as i64)
             });
             let sent = client
-                .send_message_checked(d.origin.chat_id, || {
+                .send_message_checked(d.origin.chat_id, Some(d.origin.thread_id), || {
                     let Some((fresh, text)) = shared.store.interaction_reserve_part(
                         &d.id,
                         human,
