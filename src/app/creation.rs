@@ -74,7 +74,7 @@ fn configured_worker(
     let unavailable = || {
         PreflightRejection(
             "empty_profile_unavailable",
-            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription worker. Claude, Goose, Muse, Qwen and MiniMax use their configured worker defaults.",
+            "Select an owner-configured direct worker. Antigravity requires its exact model and effort. Claude requires the paired subscription or seat-proxy worker. Claude, Goose, Muse, Qwen and MiniMax use their configured worker defaults.",
         )
     };
     let engine = ForegroundEngine::for_harness(selected.harness).ok_or_else(unavailable)?;
@@ -103,12 +103,18 @@ fn configured_worker(
                     !effort.trim().is_empty() && effort.len() <= 32 && profile["effort"] == effort
                 })
         }
+        // The paired worker signs in with its subscription account or, on a
+        // body outside the pool host, through its seat proxy (as the worker's
+        // own profile check accepts either).
         ForegroundEngine::Claude => {
             selected.model.is_none()
                 && selected.effort.is_none()
-                && profile["subscriptionEmail"]
+                && (profile["subscriptionEmail"]
                     .as_str()
                     .is_some_and(|email| !email.is_empty())
+                    || profile["seatProxy"]["socket"]
+                        .as_str()
+                        .is_some_and(|socket| !socket.is_empty()))
         }
         ForegroundEngine::Goose
         | ForegroundEngine::Muse
@@ -1450,6 +1456,37 @@ mod tests {
             creation_workspace(&cfg, &selected(Harness::Muse)).unwrap(),
             canonical
         );
+        // Claude is selectable with its paired subscription worker or with a
+        // seat-proxied worker (a body outside the pool host); a profile with
+        // neither is not.
+        let claude = root.path().join("claude-profile.json");
+        cfg.claude_foreground = Some(worker(&claude));
+        for (auth, selectable) in [
+            (json!({"subscriptionEmail":"seat@example.invalid"}), true),
+            (
+                json!({"seatProxy":{"socket":"/run/seat/claude.sock","subscriptionType":"team"},
+                    "configurationDirectory":"/home/agent/.claude-body"}),
+                true,
+            ),
+            (
+                json!({"configurationDirectory":"/home/agent/.claude-body"}),
+                false,
+            ),
+        ] {
+            let mut profile = auth.clone();
+            profile["cwd"] = json!(canonical);
+            fs::write(&claude, profile.to_string()).unwrap();
+            assert_eq!(
+                creation_workspace(&cfg, &selected(Harness::Claude)).is_ok(),
+                selectable,
+                "{auth}"
+            );
+            assert_eq!(
+                empty_profile_harnesses(&cfg).contains(&json!({"harness":"claude"})),
+                selectable,
+                "{auth}"
+            );
+        }
     }
 
     #[cfg(unix)]
