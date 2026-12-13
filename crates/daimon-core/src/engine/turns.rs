@@ -454,6 +454,38 @@ impl Core {
         }
     }
 
+    /// The wait before an original refused before work is offered again:
+    /// `retry_backoff_ms` after its first refusal, doubled for each further
+    /// refusal of the same original, at most `retry_backoff_max_ms`.
+    /// Refusals are counted from its attempts (each one's turn ended
+    /// `refused_before_work`), so the schedule survives a restart.
+    fn retry_delay(&self, oid: &OriginalId) -> u64 {
+        let refusals = self.state.originals.get(oid).map_or(0, |o| {
+            o.attempts
+                .iter()
+                .filter_map(|a| self.state.attempts.get(a))
+                .filter(|a| {
+                    a.state == AttemptState::NotSent
+                        && self.state.turns.get(&a.turn).is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                TurnState::Finished {
+                                    result: TurnResult::RefusedBeforeWork { .. },
+                                    ..
+                                }
+                            )
+                        })
+                })
+                .count()
+        });
+        let doublings = u32::try_from(refusals.saturating_sub(1))
+            .unwrap_or(u32::MAX)
+            .min(32);
+        let base = self.config.retry_backoff_ms;
+        base.saturating_mul(1u64 << doublings)
+            .min(self.config.retry_backoff_max_ms.max(base))
+    }
+
     /// Writes a turn's one result and settles what it covers. A turn that
     /// already has a result keeps it: an outcome is written once.
     #[allow(clippy::too_many_lines)]
@@ -531,9 +563,10 @@ impl Core {
                 self.answer(&turn, &parts);
             }
             TurnResult::RefusedBeforeWork { reason, reset } => {
-                let retry_at = reset.unwrap_or_else(|| self.now.plus(self.config.retry_backoff_ms));
+                let reset = *reset;
                 let mut told = Vec::new();
                 for oid in &not_sent {
+                    let retry_at = reset.unwrap_or_else(|| self.now.plus(self.retry_delay(oid)));
                     self.force_phase(
                         oid,
                         Phase::RetainedUnsent {

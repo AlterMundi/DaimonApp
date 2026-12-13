@@ -1,0 +1,33 @@
+name: Core forward-port ledger
+# Until the switch, every old-engine behaviour change must also exist in the
+# new core (docs/core-forward-port.md). Labels re-run the gate.
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+concurrency:
+  group: core-forward-port-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - name: Gate tests
+        run: python3 -B scripts/test_core_forward_port.py
+      - name: Ledger row or label for an old-engine change
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: python3 -B scripts/core_forward_port.py --base "$BASE_SHA" --head "$HEAD_SHA" --labels-json "$LABELS"
+      - name: Ledger format
+        if: github.event_name == 'push'
+        run: python3 -B scripts/core_forward_port.py --check
