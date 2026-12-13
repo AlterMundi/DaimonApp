@@ -37,9 +37,9 @@ checked for its format on every PR and on master. Tests:
 
 ## Ledger
 
-Inventory of 2026-12-13 (`251fece2..e22ae008`): 15 changes to the old
-engine; 10 covered or not applicable, 5 needing a port (2 ported, 3 with an
-issue).
+Inventory of 2026-12-13 (`251fece2..df06d3b4`): 23 changes to the old
+engine; 16 covered or not applicable, 7 needing a port (2 ported, 5 with an
+issue). Rows from #1560 on are added by each change's own PR (gate).
 
 | Commit | PR | Old-engine change | Status | Core coverage / reason | Core PR / issue |
 |---|---|---|---|---|---|
@@ -58,6 +58,16 @@ issue).
 | `fc570fde` | #1546 | Muse topics: 3D model tool, pictures, file delivery | issue | The ACP adapter registers only the `daimon` MCP server, sends no image parts, and the core has no turn output files; pictures also need the media ingress | #1555, #1554 |
 | `17536709` | #1547 | Antigravity histories stay loadable past an oversized tool call | covered | The kit reads native frames with no size bound (`adapters/kit/src/child.rs`), so a replayed oversized `tool_call` never fails `session/load`; the ACP adapter counts `tool_call` frames as work and keeps none of their content | |
 | `e22ae008` | #1549 | Circuit probe wait doubles with each failed probe, up to an hour | ported | `retained_unsent`: the wait after a refusal before work doubles with each refusal of the same original (`retry_backoff_ms`, at most `retry_backoff_max_ms` = 1 h), never abandoned; counted from the original's attempts, so it survives a restart. Tests in `crates/daimon-core/tests/forward_port.rs` | #1560 |
+| `72155e7f` | #1550 | A goal round's handoffs and results keep the host access of its goal | covered | The core has no per-original host-access gate: a continuation turn may consult (`engine/control.rs`), the consultation carries the conversation's authority, and its return comes back to the owner as an original; the ACP adapter does not refuse routed work for want of a paired original | |
+| `6fa40236` | #1551 | Claude console: clear a stale composer draft before pasting a packet | issue | `adapters/claude-contract` pastes without checking the composer; needs the same screen rule and a console-fixture test | #1566 |
+| `e3f3d43a` | #1552 | Claude console: PermissionRequest hook in every console's settings | issue | The contract's console settings carry only SessionStart, UserPromptSubmit and Stop hooks; the bridge must answer the modal with the same rule | #1566 |
+| `8c0a990b` | #1557 | Console profile error names missing and unknown keys (docs on topic rename and body identity) | n/a | Error wording of the old worker's console profile file; the contract adapter has no such file (its configuration is explicit arguments, F16) | |
+| `aade4511` | #1559 | Session titles follow observed Telegram topic names | n/a | Titles and the topic catalog are the Telegram transport's projection, not core state (§4: transports are ingress plus projections); the core keeps no session title | |
+| `0ca42451` | #1548 | The header names the harness that serves a conversation | covered | The core's observation names a conversation's harness from its current session (`ConversationView.harness`), never from another harness's settings | |
+| `e1b3561d` | #1562 | A seat-proxied Claude worker can create empty topics | n/a | A profile check of the old creation route (`create.empty_profile_harnesses`); the core has no creation route yet (#1556) and its adapters take credentials from explicit configuration | |
+| `df06d3b4` | #1563 | session_request results return to a Claude-served general as a turn | covered | In the core a consultation's return is an original of the consulting conversation, queued and run like any other whatever its harness (F2; `engine/control.rs` `queue_return`) | |
 
 Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
-#1536 (M3), #1537 (M5 test move), #1545 (M5 re-run).
+#1536 (M3), #1537 (M5 test move), #1545 (M5 re-run). Also not listed: #1553
+(`deploy/` only: the release tool repoints idle consoles' adapter links; no
+engine path).
