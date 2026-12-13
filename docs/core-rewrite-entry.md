@@ -31,7 +31,7 @@ projection of a running turn), media reading (#1554), pool rotation.
 ## One writer
 
 The entry takes an exclusive lock for its conversation key (a file beside the
-flag store, `<store>.writer-<key>.lock`) before it opens anything: a second
+flag store's canonical path, `<store>.writer-<key>.lock`, so a symlink or another spelling of the same store takes the same lock) before it opens anything: a second
 entry for the same key refuses to start, whatever its directory. It refuses
 to start unless the flag names `new` the owner of its key and no handover is
 open. It reserves, confirms and releases journal items and direct admissions
@@ -47,8 +47,8 @@ written right after the topic is created and before any human message
 | Journal item (from the old engine) | Becomes |
 |---|---|
 | Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; media are answered with a note (#1554) instead of dropped |
-| `/stop`, `/resume`; a stop phrase typed in a message (the old engine journals the phrases it recognizes as a control) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
-| Any other command (`/status`, `/goal ...`) or web control | A notice at the home, once: "not available in this conversation yet ... the conversation keeps serving". Never a stop |
+| Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
+| Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
 | Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
 | Session request of an old-engine conversation (`obligation`, `from`) | Coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
 | Consultation return (`consultation`) | On: closes the consultation once. Off: refused |

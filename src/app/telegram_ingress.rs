@@ -562,20 +562,31 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
     };
-    let stop = update
+    let text = update
         .message
         .as_ref()
-        .and_then(|message| message.text.as_deref())
-        .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+        .and_then(|message| message.text.as_deref());
+    let command =
+        text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
+    // A typed stop order inside an ordinary message is a stop too.
+    let stop_phrase = command.is_none() && text.is_some_and(crate::stop_phrase::is_stop_order);
+    let stop = command
+        .as_ref()
         .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
-        // A typed stop order inside an ordinary message is a stop too.
-        || update
-            .message
-            .as_ref()
-            .and_then(|message| message.text.as_deref())
-            .is_some_and(crate::stop_phrase::is_stop_order);
+        || stop_phrase;
     let dedup = format!("tg:{}", update.update_id);
-    let payload = || serde_json::to_value(update).unwrap_or_default();
+    // The operation this engine recognized travels with the update, so the
+    // owning engine applies exactly it (`/stop status` is not a stop; a stop
+    // phrase is), never re-parsing the text (core rewrite entry, review r2).
+    let payload = || {
+        let mut v = serde_json::to_value(update).unwrap_or_default();
+        if let Some((name, args)) = &command {
+            v["x_control"] = serde_json::json!({"command": name, "args": args});
+        } else if stop_phrase {
+            v["x_control"] = serde_json::json!({"stop_phrase": true});
+        }
+        v
+    };
     if stop {
         return flag.stop_first(key, EntryPoint::Telegram, &dedup, payload);
     }

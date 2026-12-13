@@ -253,6 +253,40 @@ fn returned(config: &Config, p: &Value) -> Item {
     }
 }
 
+/// What the old engine recognized in a Telegram update.
+#[derive(Debug, PartialEq, Eq)]
+enum Recognized {
+    /// A command for this bot: its lowercased name (`/stop`) and arguments.
+    Command(String, String),
+    /// A stop order typed inside a message.
+    StopPhrase,
+    /// Neither.
+    Nothing,
+}
+
+/// The operation in `x_control` (the old engine's own recognition); for an
+/// update journaled without it, a command read the way the old engine reads
+/// one (`normalize_command`: trimmed, case-folded, `@bot` dropped).
+fn recognized(u: &Value, text: &str) -> Recognized {
+    let c = &u["x_control"];
+    if let Some(name) = c["command"].as_str() {
+        let args = c["args"].as_str().unwrap_or_default().trim().to_string();
+        return Recognized::Command(name.to_lowercase(), args);
+    }
+    if c["stop_phrase"].as_bool() == Some(true) {
+        return Recognized::StopPhrase;
+    }
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Recognized::Nothing;
+    };
+    let (raw, args) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(r, a)| (r, a.trim()));
+    let name = raw.split('@').next().unwrap_or_default().to_lowercase();
+    Recognized::Command(format!("/{name}"), args.to_string())
+}
+
 /// A Telegram update journaled by the old engine for this conversation.
 fn telegram(config: &Config, u: &Value, control: bool) -> Item {
     let m = if u["message"].is_object() {
@@ -272,19 +306,21 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         .as_str()
         .or_else(|| m["caption"].as_str())
         .unwrap_or_default();
-    // A command carries its own operation: stop and resume are this entry's;
-    // any other is answered as unavailable, never turned into a stop.
-    if let Some(command) = text.strip_prefix('/') {
-        let name = command.split([' ', '@']).next().unwrap_or_default();
-        if matches!(name, "stop" | "resume") {
-            return Item::Control(name.into());
+    // The operation the old engine recognized travels with the update
+    // (`x_control`): applied as it is, never re-parsed into another one.
+    match recognized(u, text) {
+        Recognized::Command(name, args) => {
+            return match (name.as_str(), args.is_empty()) {
+                ("/stop" | "/interrupt", true) => Item::Control("stop".into()),
+                ("/resume", true) => Item::Control("resume".into()),
+                _ if args.is_empty() => unavailable(&format!("The command {name}")),
+                _ => unavailable(&format!("The command {name} {args}")),
+            };
         }
-        return unavailable(&format!("The command /{name}"));
-    }
-    // A control that is not a command is a stop typed inside a message: the
-    // old engine journals the stop phrases it recognizes as controls.
-    if control {
-        return Item::Control("stop".into());
+        Recognized::StopPhrase => return Item::Control("stop".into()),
+        // A control the old engine did not name: no state change.
+        Recognized::Nothing if control => return unavailable("This control"),
+        Recognized::Nothing => {}
     }
     let author = m["from"]["id"].as_i64().map_or_else(
         || human(config),
@@ -427,7 +463,7 @@ mod tests {
                 &entry(
                     EntryPoint::Telegram,
                     IngressKind::Control,
-                    update("pará todo")
+                    recognized_update("pará todo", json!({"stop_phrase": true}))
                 )
             ),
             Item::Control("stop".into())
@@ -484,6 +520,76 @@ mod tests {
                 obligation: "r1".into()
             }
         );
+    }
+
+    fn recognized_update(text: &str, control: Value) -> Value {
+        let mut u = update(text);
+        u["x_control"] = control;
+        u
+    }
+
+    #[test]
+    fn the_old_engines_recognition_is_applied_as_it_is() {
+        let c = config();
+        let cases = [
+            (
+                "/stop",
+                json!({"command": "/stop", "args": ""}),
+                Some("stop"),
+            ),
+            (
+                "/STOP",
+                json!({"command": "/stop", "args": ""}),
+                Some("stop"),
+            ),
+            (
+                " /stop ",
+                json!({"command": "/stop", "args": ""}),
+                Some("stop"),
+            ),
+            (
+                "/stop status",
+                json!({"command": "/stop", "args": "status"}),
+                None,
+            ),
+            (
+                "/stop release",
+                json!({"command": "/stop", "args": "release"}),
+                None,
+            ),
+            (" /status", json!({"command": "/status", "args": ""}), None),
+            (
+                "/resume",
+                json!({"command": "/resume", "args": ""}),
+                Some("resume"),
+            ),
+            ("pará todo", json!({"stop_phrase": true}), Some("stop")),
+        ];
+        for (text, control, want) in cases {
+            for with_control in [true, false] {
+                if !with_control && control.get("stop_phrase").is_some() {
+                    continue;
+                }
+                let u = if with_control {
+                    recognized_update(text, control.clone())
+                } else {
+                    update(text)
+                };
+                let got = item(&c, &entry(EntryPoint::Telegram, IngressKind::Control, u));
+                match want {
+                    Some(op) => assert_eq!(got, Item::Control(op.into()), "{text}"),
+                    None => assert!(matches!(&got, Item::Unavailable(_)), "{text}: {got:?}"),
+                }
+            }
+        }
+        // A control the old engine did not name changes nothing.
+        assert!(matches!(
+            item(
+                &c,
+                &entry(EntryPoint::Telegram, IngressKind::Control, update("hola"))
+            ),
+            Item::Unavailable(_)
+        ));
     }
 
     #[test]

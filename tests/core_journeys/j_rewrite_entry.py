@@ -398,24 +398,43 @@ def isolated_start(x):
     assert counts_c == {'journal_items_for_integradora': 0, 'consultations_open': 0, 'answer_says_refused': True}, (counts_c, post)
     report('I3 #Rewrite consultation of the old side refused before it opens', counts_c)
 
-    # 2. /status (and other commands) answered as unavailable; never a stop.
-    x.say('/status')
-    wait('the command is answered', lambda: x.posts('/status is not available'))
-    assert not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite)
+    # 2. /status and other commands, including /stop with a subcommand and a
+    # leading space, are answered as unavailable; never a stop. /STOP stops.
+    for command, notice in [('/status', '/status is not available'), (' /status', '/status is not available'),
+                            ('/stop status', '/stop status is not available'),
+                            ('/stop release', '/stop release is not available')]:
+        before = len(x.posts(notice))
+        x.say(command)
+        wait(f'{command!r} is answered', lambda: len(x.posts(notice)) > before)
+        assert not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite), command
+    x.say('/STOP')
+    wait('/STOP stops', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    x.say('/resume')
+    wait('/resume resumes', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     after = f'after status {time.time_ns()}'
     x.say(after)
     wait('#Rewrite still serves', lambda: x.posts(after))
-    counts_s = {'stopped': False, 'notices': len(x.posts('/status is not available')), 'served_after': len(x.posts(after))}
-    assert counts_s == {'stopped': False, 'notices': 1, 'served_after': 1}, counts_s
+    counts_s = {'stopped': False, 'status_notices': len(x.posts('/status is not available')),
+                'stop_subcommand_notices': len(x.posts('/stop status is not available')) + len(x.posts('/stop release is not available')),
+                'served_after': len(x.posts(after))}
+    assert counts_s == {'stopped': False, 'status_notices': 2, 'stop_subcommand_notices': 2, 'served_after': 1}, counts_s
     report('2 /status leaves #Rewrite serving', counts_s)
 
-    # 3a. A second entry for the same key refuses to start (one writer).
-    second = dict(x.config, dir=str(x.root / 'second'), ready_file=str(x.root / 'second-ready.json'), status='127.0.0.1:0')
-    (x.root / 'second.json').write_text(json.dumps(second))
-    p = x.spawn(x.root / 'second.json')
-    code = p.wait(20)
-    assert code != 0 and not (x.root / 'second-ready.json').exists(), code
-    assert 'one writer only' in x.tail(), x.tail()
+    # 3a. A second entry for the same key refuses to start (one writer):
+    # another work dir, and the same store by its path and by a symlink.
+    (x.root / 'links').mkdir()
+    (x.root / 'links' / 'flag-alias.sqlite').symlink_to(x.store)
+    code = None
+    for name, store in [('second', x.store), ('third', x.root / 'links' / 'flag-alias.sqlite'),
+                        ('fourth', x.root / 'links' / '..' / 'flag.sqlite')]:
+        other_cfg = dict(x.config, dir=str(x.root / name), ready_file=str(x.root / f'{name}-ready.json'),
+                         status='127.0.0.1:0', flag_store=str(store))
+        (x.root / f'{name}.json').write_text(json.dumps(other_cfg))
+        p = x.spawn(x.root / f'{name}.json')
+        code = p.wait(20)
+        assert code != 0 and not (x.root / f'{name}-ready.json').exists(), (name, code)
+    assert x.tail().count('one writer only') >= 3, x.tail()
+    assert x.proc.poll() is None   # the first entry still serves
     # 3b. Another topic owned by the new engine: its items are never taken
     # by #Rewrite's entry.
     other = f'{x.chat}:9'

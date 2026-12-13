@@ -322,11 +322,32 @@ fn seed_text(config: &Config) -> Result<Option<String>, String> {
         .transpose()
 }
 
+/// The canonical path of the flag store (its directory's, when the file does
+/// not exist yet).
+fn canonical(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    if let Ok(p) = std::fs::canonicalize(path) {
+        return Ok(p);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("flag store {} has no file name", path.display()))?;
+    std::fs::canonicalize(parent)
+        .map(|p| p.join(name))
+        .map_err(|e| format!("flag store {}: {e}", path.display()))
+}
+
 /// The exclusive lock of one conversation key's writer.
 fn writer_lock(
     flag_store: &std::path::Path,
     key: &ConversationKey,
 ) -> Result<std::fs::File, String> {
+    // The store's one name: two configured paths to the same file (a
+    // symlink, a relative path) take the same lock.
+    let flag_store = canonical(flag_store)?;
     let name = format!(
         "{}.writer-{}.lock",
         flag_store.display(),
