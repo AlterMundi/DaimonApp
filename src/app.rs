@@ -308,6 +308,9 @@ impl Drop for SteeredFiles {
 
 #[derive(Clone)]
 struct QueuedTurn {
+    /// A retained external return's stable id (`engine_flag_returns.dedup`):
+    /// the worker records its exposure and outcome on that row.
+    flag_return: Option<String>,
     request: TurnRequest,
     chat_kind: String,
     update_id: Option<i64>,
@@ -335,6 +338,21 @@ struct QueuedTurn {
 
 tokio::task_local! {
     static HUMAN_UPDATE_ID: i64;
+}
+
+/// Records a retained external return's outcome once its turn is processed
+/// (`Store::engine_flag_return_outcome`).
+fn flag_return_outcome(shared: &AppShared, id: &str, result: &Result<()>) {
+    let unsent = result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.is::<crate::codex::NativeInputNotSubmitted>());
+    if let Err(error) = shared
+        .store
+        .engine_flag_return_outcome(id, result.is_ok(), unsent)
+    {
+        tracing::error!(id, "Retained return's outcome not recorded: {error:#}");
+    }
 }
 
 /// An internal return (helper, workflow, routed or Live result) queued on a
@@ -3651,6 +3669,7 @@ impl App {
         let queued = handle
             .sender
             .send(QueuedTurn {
+                flag_return: None,
                 request,
                 chat_kind: chat_kind.to_string(),
                 update_id,
@@ -4015,6 +4034,7 @@ impl App {
                         }
                     }
                 }
+                let flag_return_id = turn.flag_return.clone();
                 let workflow_return_id = turn.workflow_return.as_ref().and_then(|id| {
                     shared
                         .store
@@ -4069,6 +4089,9 @@ impl App {
                     let _ = shared
                         .store
                         .workflow_native_outcome_attempt(&id, attempt, phase, None);
+                }
+                if let Some(id) = flag_return_id {
+                    flag_return_outcome(&shared, &id, &result);
                 }
                 if let Some(id) = merge_id {
                     let _ = shared.store.merge_finish(&id);

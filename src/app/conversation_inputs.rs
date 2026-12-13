@@ -2053,6 +2053,7 @@ fn enqueue(
     }
     sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: input.entry,
                 from_user_id: input.human,

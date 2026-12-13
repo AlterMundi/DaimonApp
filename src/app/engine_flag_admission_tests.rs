@@ -191,7 +191,8 @@ async fn a_retained_return_waits_for_a_handover_and_is_handed_once_after_it() {
     let handed = queued(&mut receiver);
     assert_eq!(handed.len(), 1);
     assert!(handed[0].contains("first return"));
-    assert_eq!(phase(&db, "ret:1"), "submitted");
+    // In the worker's channel only: not yet submitted.
+    assert_eq!(phase(&db, "ret:1"), "queued");
     released(&mut driver, A);
 }
 
@@ -215,29 +216,128 @@ async fn a_return_its_worker_handed_back_stays_retained_and_is_handed_once_later
     let handed = queued(&mut receiver);
     assert_eq!(handed.len(), 1);
     assert!(handed[0].contains("second return"));
-    assert_eq!(phase(&db, "ret:2"), "submitted");
+    assert_eq!(phase(&db, "ret:2"), "queued");
 }
 
 #[tokio::test]
-async fn a_return_interrupted_mid_hand_off_ends_uncertain_and_is_never_handed_again() {
+async fn a_return_its_worker_drops_for_a_new_admission_epoch_is_retained_and_handed_once_later() {
     let (app, db, _dir, _driver) = flagged_app();
     let mut receiver = worker(&app, A, true).await.unwrap();
     app.shared
         .store
         .engine_flag_return_retain(A, 100, "ret:3", "third return")
         .unwrap();
-    // A crash (or a failed write) between the hand-off and its outcome.
-    assert!(
-        app.shared
-            .store
-            .engine_flag_return_handing("ret:3")
-            .unwrap()
-    );
-    for _ in 0..2 {
+    telegram_ingress::deliver_flag_returns(&app).await;
+    let turn = receiver.try_recv().unwrap();
+    assert_eq!(turn.flag_return.as_deref(), Some("ret:3"));
+    assert_eq!(phase(&db, "ret:3"), "queued");
+    // A Stop between the channel and the worker gives a new admission epoch:
+    // the worker drops the turn before its submission point.
+    app.shared
+        .store
+        .save_bot_state("stop_admission_epoch:100", "after-stop")
+        .unwrap();
+    let cancel = Arc::new(StdMutex::new(None));
+    let steer = Arc::new(StdMutex::new(None));
+    let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+    super::flag_return_outcome(&app.shared, "ret:3", &result);
+    assert_eq!(phase(&db, "ret:3"), "retained");
+    for _ in 0..3 {
         telegram_ingress::deliver_flag_returns(&app).await;
     }
-    assert_eq!(phase(&db, "ret:3"), "uncertain");
-    assert!(queued(&mut receiver).is_empty());
+    let handed: Vec<QueuedTurn> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].admission_epoch, "after-stop");
+    assert_eq!(phase(&db, "ret:3"), "queued");
+}
+
+#[tokio::test]
+async fn at_a_restart_a_return_in_the_channel_is_retained_and_one_past_submission_is_uncertain() {
+    let (app, db, _dir, _driver) = flagged_app();
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let store = &app.shared.store;
+    for (dedup, text) in [("ret:4", "fourth"), ("ret:5", "fifth")] {
+        store
+            .engine_flag_return_retain(A, 100, dedup, text)
+            .unwrap();
+    }
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(queued(&mut receiver).len(), 2);
+    // The worker reached ret:5's submission point; then the process died.
+    assert!(
+        store
+            .engine_flag_return_move("ret:5", ",handing,queued,", "submitting")
+            .unwrap()
+    );
+    assert_eq!(store.engine_flag_returns_recover().unwrap(), ["ret:5"]);
+    assert_eq!(phase(&db, "ret:4"), "retained");
+    assert_eq!(phase(&db, "ret:5"), "uncertain");
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let handed = queued(&mut receiver);
+    assert_eq!(handed.len(), 1);
+    assert!(handed[0].contains("fourth"));
+}
+
+#[tokio::test]
+async fn a_return_past_its_submission_point_ends_by_its_turns_outcome() {
+    let (app, db, _dir, _driver) = flagged_app();
+    let store = &app.shared.store;
+    let cases: [(&str, Result<()>, &str); 3] = [
+        ("ret:6", Ok(()), "submitted"),
+        (
+            "ret:7",
+            Err(anyhow::anyhow!("failed after submission")),
+            "uncertain",
+        ),
+        (
+            "ret:8",
+            Err(anyhow::Error::new(crate::codex::NativeInputNotSubmitted)),
+            "retained",
+        ),
+    ];
+    for (dedup, result, expected) in cases {
+        store.engine_flag_return_retain(A, 100, dedup, "x").unwrap();
+        for (from, to) in [
+            (",retained,", "handing"),
+            (",handing,", "queued"),
+            (",queued,", "submitting"),
+        ] {
+            assert!(store.engine_flag_return_move(dedup, from, to).unwrap());
+        }
+        super::flag_return_outcome(&app.shared, dedup, &result);
+        assert_eq!(phase(&db, dedup), expected);
+    }
+}
+
+#[tokio::test]
+async fn sixteen_returns_of_conversations_not_served_here_do_not_starve_the_next() {
+    let (app, db, _dir, mut driver) = flagged_app();
+    const C: SessionKey = SessionKey {
+        chat_id: 100,
+        thread_id: 9,
+    };
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    // C is being handed over: none of its returns may be handed here.
+    driver.begin(&key(C), Engine::New, now(), 60_000).unwrap();
+    for n in 0..16 {
+        app.shared
+            .store
+            .engine_flag_return_retain(C, 100, &format!("ret:c{n:02}"), "for C")
+            .unwrap();
+    }
+    app.shared
+        .store
+        .engine_flag_return_retain(A, 100, "ret:a", "for A")
+        .unwrap();
+    telegram_ingress::deliver_flag_returns(&app).await;
+    assert_eq!(queued(&mut receiver).len(), 1);
+    assert_eq!(phase(&db, "ret:a"), "queued");
+    for n in 0..16 {
+        assert_eq!(phase(&db, &format!("ret:c{n:02}")), "retained");
+    }
 }
 
 #[tokio::test]

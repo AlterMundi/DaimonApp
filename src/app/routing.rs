@@ -2568,6 +2568,7 @@ fn queue_root(
     };
     sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: i.target,
                 from_user_id: i.human_id,
