@@ -78,6 +78,34 @@ this topic's turn. On the installed 1.4.25 canary with a trusted workspace,
 tools `publish`, `read` and `set-visibility`; without a trusted workspace
 Muse reports it `withheld`. Without a grant nothing is registered.
 
+## 3D models and pictures
+
+Muse Code 1.4.28 offers its `image_generation` and `asset_generation` (Meta
+3D) tools to a headless `muse exec` run on the subscription, but a
+`muse serve` MSP host withholds both: its recorded toolset has neither, and
+a 3D request falls back to procedural geometry. A Meta profile therefore
+registers the stdio MCP server `muse_3d` (`generation-mcp.mjs`) on each
+topic host, beside the Home publisher. Its `generate_3d_model` runs one
+bounded `muse exec` in the topic workspace with the profile's binary, home
+and model (concept image first, then one model; Nano on every plan, Pro on
+higher plans). `check_3d_job` runs `status` or `download` for an earlier
+job ID instead of generating again.
+
+Every job the service accepted is appended to
+`<workspace>/.muse-3d-jobs.jsonl` (`daimon-gateway.muse-3d-job/v1`) with its
+job ID, variant, package paths and digests, also when its files did not
+arrive. Gateway gives Muse topics the turn output directory it gives Claude
+topics; after a completed turn the worker copies each package saved during
+the turn there (the model, its job receipt, the preview, the concept image
+and the companions, at most ten files), and Gateway sends them to the
+topic as files.
+
+A PNG or JPEG picture the paired human sends to a Muse topic (4 MiB in all,
+as for Antigravity) reaches Muse as an MSP image part and is saved as
+`telegram_images/<sha256>.<ext>` in the workspace. The original names that
+path so Muse can pass it as `image_path`; the 3D skill's cleanup pass turns
+it into a render before the model is made.
+
 ## Subscription quota
 
 Meta reports an exhausted Contributor subscription as `API error 429 ...

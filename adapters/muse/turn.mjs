@@ -167,6 +167,14 @@ export function validMuseMcpServers(value) {
         && !arg.includes('\0')));
 }
 
+/** Retained human images for one original: at most eight PNG or JPEG parts. */
+function validImages(images) {
+  return Array.isArray(images) && images.length >= 1 && images.length <= 8
+    && images.every(image => image !== null && typeof image === 'object'
+      && ['image/png', 'image/jpeg'].includes(image.mimeType)
+      && typeof image.data === 'string' && image.data.length > 0);
+}
+
 function openHost({ binary, cwd, env, provider, model, unrestricted, stop, systemPromptAppend, mcpServers }) {
   const args = ['serve', '--provider', provider, '--disable-request-user-input'];
   // Muse 1.4 refuses session-level MCP admission. A host setting applies to
@@ -312,13 +320,13 @@ function subscriptionLimit(terminal) {
 export async function runMuseTurn({
   binary, cwd, env, provider = 'meta', model, nativeSessionId, commandId, text, beforeSubmit, signal,
   timeoutMs = 90_000, unrestricted = provider === 'meta', systemPromptAppend, leanResume,
-  onInputAccepted, steers, mcpServers,
+  onInputAccepted, steers, mcpServers, images,
 }) {
   if ((mcpServers !== undefined && !validMuseMcpServers(mcpServers)) || !COMMAND.test(commandId ?? '') || (nativeSessionId !== undefined && !UUID.test(nativeSessionId))
     || (systemPromptAppend !== undefined && !validSystemPromptAppend(systemPromptAppend))
     || (leanResume !== undefined && (nativeSessionId === undefined || !validLeanResume(leanResume)))
     || typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_TEXT
-    || !['meta', 'echo'].includes(provider)) {
+    || !['meta', 'echo'].includes(provider) || (images !== undefined && !validImages(images))) {
     throw new TypeError('Invalid selected Muse original');
   }
   const limit = AbortSignal.timeout(timeoutMs);
@@ -426,7 +434,9 @@ export async function runMuseTurn({
       if (packet.method === 'turn/completed') terminal = data;
     }
     const accepted = await request('turn/start', {
-      commandId, sessionId: selected, input: [{ type: 'text', text: lean ? leanText(leanResume.seed, text) : text }],
+      commandId, sessionId: selected, input: [{ type: 'text', text: lean ? leanText(leanResume.seed, text) : text },
+        // The human's retained pictures, as model-visible image parts.
+        ...(images ?? []).map(image => ({ type: 'image', mediaType: image.mimeType, base64Data: image.data }))],
     }, event);
     nativeTurn = accepted.turnId;
     if (accepted.commandId !== commandId || typeof nativeTurn !== 'string'
