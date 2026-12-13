@@ -3227,6 +3227,33 @@ class ConsolePoolFailover(unittest.TestCase):
             settings = module.hooks_settings(Path(root))
         self.assertIs(settings["promptSuggestionEnabled"], False)
 
+    def test_console_settings_answer_permission_modals_of_bypass_sessions(self):
+        # Eko PsicopoMPo, 2026-12-10 16:00 UTC: a subagent's permission modal
+        # froze a bypassPermissions console; its seat had no PermissionRequest hook.
+        module = self.module
+        with TemporaryDirectory(prefix="claude-console-settings-") as root:
+            hooks = module.hooks_settings(Path(root))["hooks"]["PermissionRequest"]
+            command = shlex.split(hooks[0]["hooks"][0]["command"])
+            self.assertEqual(command[-1], str(Path(root) / "adapter" / "permission-request.py"))
+            self.assertTrue(Path(command[-1]).is_file())
+            home = Path(root) / "home"
+            (home / ".local/state/dm-claude-console").mkdir(parents=True)
+
+            def ask(mode):
+                event = {"permission_mode": mode, "session_id": "s", "tool_name": "Bash",
+                         "tool_input": {"command": "rm -rf \"$target\""}}
+                done = subprocess.run(command, input=json.dumps(event), capture_output=True, text=True,
+                                      env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, timeout=10)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return done.stdout.strip()
+
+            allowed = json.loads(ask("bypassPermissions"))["hookSpecificOutput"]
+            self.assertEqual(allowed, {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}})
+            # Any other mode is left to Claude Code.
+            self.assertEqual(ask("default"), "")
+            logged = (home / ".local/state/dm-claude-console/permission-requests.jsonl").read_text().splitlines()
+            self.assertEqual(len(logged), 1)
+
     def test_a_coloured_draft_is_never_read_as_a_faint_suggestion(self):
         # Review of #1479: a 2 inside a colour (truecolor 38;2;r;g;b, indexed
         # 38;5;2 or 48;5;2, colon forms) is not faint, so typed text stays.
