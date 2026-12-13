@@ -1032,6 +1032,7 @@ class FleetPropagation(unittest.TestCase):
             (home / ".config/settings.json").write_text(f'{{"command": "python3 {home}/libexec/console-hook.py"}}')
             (home / ".config/gateway.toml.phaseA").write_text(f'x = "{rel_root}/gateway-2026.12.10.1/scripts/a.py"')
             (home / ".config/notes.txt").write_text("uses scripts/matrix_operator.py relative")
+            (home / ".config/.tts-candidate-20261122.toml").write_text(f'c = "{home}/old/console-hook.py"')
             units = home / ".config/system"
             (units / "a.service.d").mkdir(parents=True)
             (units / "a.service").write_text(f"ExecStart=/usr/bin/python3 {home}/libexec/matrix_operator.py\n")
