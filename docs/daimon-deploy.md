@@ -244,6 +244,54 @@ serving Gateway. TeleDaimon deploys run it after their watch too.
 `scripts/parity_soak.py` checks this canary end to end against an isolated
 Gateway on every smoke run (see [docs/parity-soak.md](parity-soak.md)).
 
+## Fleet propagation
+
+Every release the pool host serves reaches every fleet body (Nicolás, 2026-12-13).
+`daimon-deploy fleet` reads `[fleet]` and its `[[fleet.bodies]]` from the host
+configuration: one entry per body with its maintenance route (`command`, a prefix
+that runs a command as root inside the body, optionally through `ssh`), its units,
+journal, backups and per-body checks. Placement and routes come from the
+infrastructure capability map and resource records, never from a historical label.
+
+- `fleet status`: read-only; the tag each body serves (Gateway binary and App
+  working directory) against the pool host's serving tag.
+- `fleet check`: one pass. Each body behind the serving tag is updated in
+  configuration order, then verified. Runs from `daimon-deploy-fleet.service`
+  (a oneshot of the current release's `daimon_deploy.py fleet check`), which a
+  timer starts periodically and `gateway deploy` starts right after `serving`
+  when `[fleet] auto = true`. Updates wait for a verified pool-host canary of
+  that tag (`require_canary`, default true).
+- `fleet update [--body NAME] [--force]`: the same pass, limited to bodies;
+  `--force` retries a body whose update of this tag failed.
+
+A body update (`fleet_body.py`, streamed with the release package through the
+route) is the 2026-12-10 receiving procedure made release-agnostic: stage the
+immutable release and `-conversation` directories (manifests verified in the
+body), wait for zero non-terminal turns (busy is a deferral with nothing
+changed), back up every live file naming the serving release plus the Gateway
+and console configuration, console adapter links and journal, rewrite only that
+tag in those files and repoint the adapter links, run the candidate's
+`--preflight`, worker and console profile checks (a failure restores before any
+restart), restart the Gateway once, then verify: serving tag and binary sha256,
+App working directory, units, health, owner-control status reads
+(`heartbeat status`, `input workspace`) and the body's `verify` checks
+(`workspace_harness`, `matrix_members`, `create_harness`). A failed
+verification restores the backup and restarts the previous release. Profiles,
+identities, goals and journals are otherwise untouched; no input is sent or
+replayed and no global Stop is involved.
+
+A body whose update of a tag failed (`rolled_back`, `rollback_failed`,
+`prep_failed`) halts automatic updates of that tag for the remaining bodies
+until an operator runs `fleet update --body NAME`. Each body behind or failing
+has one Daimon Alerts incident through the existing producer binding
+(`[fleet] alerts`, as `loop-guard-alerts.py`): `observation_stale` after
+`behind_grace_minutes`, `observation_unreadable` when the route fails,
+`service_unavailable` (error) after a rolled-back update and
+`worker_stopped` (critical) when the rollback failed. The incident is resolved
+when a later pass reads the serving tag on that body. Receipts:
+`<state_dir>/receipts/<tag>/<body>.json` and `/root/fleet-<tag>/receipt.json` in
+the body; history lines carry `"component": "fleet"`.
+
 ## Hot fixes and drift
 
 A release directory is never edited. An adapter-only fix ships as a new tag and a

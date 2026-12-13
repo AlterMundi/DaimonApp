@@ -1414,13 +1414,51 @@ def launch(argv, unit_name):
     return {"launched": unit_name, "follow": f"journalctl --user -u {unit_name} -f"}
 
 
+def fleet_command(cfg, gateway, args):
+    """fleet status | check | update [--body NAME --force]; see fleet.py."""
+    import fleet as fleet_module  # beside this file in every release
+    section = cfg.get("fleet")
+    if not section or not section.get("bodies"):
+        raise Refused("no [[fleet.bodies]] in the host configuration")
+    if args.action not in ("status", "check", "update"):
+        raise Refused(f"fleet has no {args.action}")
+    publish = None
+    if section.get("alerts") and args.action != "status":
+        try:
+            publish = fleet_module.alerts_publisher(section["alerts"], HERE.parent.parent)
+        except Exception as error:  # noqa: BLE001 - updates still run; the missing alert route is reported
+            log("fleet alerts unavailable:", type(error).__name__)
+    fleet = fleet_module.Fleet(section, gateway.releases, publish=publish,
+                               history=lambda entry: history(gateway.releases, entry))
+    if args.action == "status":
+        return fleet.status()
+    try:
+        with fleet_module.fleet_lock(fleet.state_dir):
+            if args.action == "check":
+                return fleet.run()
+            return fleet.run(only=args.body or None, force=args.force)
+    except RuntimeError as error:
+        raise Refused(str(error), EXIT_LOCKED) from None
+
+
+def trigger_fleet(cfg, out):
+    """After a serving deploy: start the fleet unit so every body follows this release."""
+    fleet = cfg.get("fleet") or {}
+    if isinstance(out, dict) and out.get("serving") and fleet.get("auto") and fleet.get("bodies"):
+        unit = fleet.get("unit", "daimon-deploy-fleet.service")
+        started = run(["systemctl", "--user", "start", "--no-block", unit], env=user_env(), check=False, timeout=30)
+        out["fleet"] = {"unit": unit, "started": started.returncode == 0}
+        log("fleet propagation:", unit, "started" if started.returncode == 0 else started.stderr.strip()[-200:])
+    return out
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(prog="daimon-deploy", description=__doc__.splitlines()[0])
-    parser.add_argument("component", choices=("gateway", "teledaimon", "status"))
+    parser.add_argument("component", choices=("gateway", "teledaimon", "fleet", "status"))
     parser.add_argument("action", nargs="?", default="status",
                         choices=("status", "tag", "adopt", "build", "deploy", "rollback", "gc", "tidy", "rehearse",
-                                 "canary"))
+                                 "canary", "update", "check"))
     parser.add_argument("--tag")
     parser.add_argument("--push", action="store_true", help="tag: push the new tag to origin")
     parser.add_argument("--apply", action="store_true", help="adopt/gc/tidy: change files (default: plan only)")
@@ -1429,6 +1467,9 @@ def main(argv=None):
     parser.add_argument("--watch-minutes", type=float)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--launch", action="store_true", help="deploy/rollback as a transient user unit")
+    parser.add_argument("--body", action="append", default=[], help="fleet update: only these bodies")
+    parser.add_argument("--force", action="store_true",
+                        help="fleet update --body: retry a body whose update of this tag failed")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -1438,6 +1479,8 @@ def main(argv=None):
             out = {"gateway": gateway.status()}
             if "teledaimon" in cfg:
                 out["teledaimon"] = TeleDaimon(cfg["teledaimon"], cfg["gateway"]).status()
+        elif args.component == "fleet":
+            out = fleet_command(cfg, gateway, args)
         elif args.launch and args.action in ("deploy", "rollback"):
             out = launch(argv, f"daimon-deploy-{args.component}-{args.action}-{int(time.time())}")
         elif args.component == "gateway":
@@ -1446,7 +1489,7 @@ def main(argv=None):
             out = {"status": gateway.status, "tag": lambda: gateway.tag(args.push),
                    "adopt": lambda: gateway.adopt(args.rebase_from, args.apply),
                    "build": lambda: locked_build(gateway, args.tag),
-                   "deploy": lambda: gateway.deploy(args.tag, drain_m, watch_m, args.dry_run),
+                   "deploy": lambda: trigger_fleet(cfg, gateway.deploy(args.tag, drain_m, watch_m, args.dry_run)),
                    "rollback": lambda: gateway.rollback(watch_m),
                    "gc": lambda: gc(gateway.releases, args.apply, consoles=gateway.cfg.get("consoles")),
                    "tidy": lambda: tidy(gateway.unit, args.apply),

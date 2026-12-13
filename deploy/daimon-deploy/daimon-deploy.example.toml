@@ -30,3 +30,27 @@ alerts_binding = "~/.config/daimon-alerts/telecodex-grant.json"              # o
 unit = "compaii-teledaimon.service"
 dropin = "zzzzzzzzzzzzzzzz-daimon-deploy.conf"
 watch_minutes = 3
+
+[fleet]
+# Fleet propagation (docs/daimon-deploy.md#fleet-propagation)
+auto = true                                   # gateway deploy starts the fleet unit after "serving"
+unit = "daimon-deploy-fleet.service"
+state_dir = "~/.local/state/daimon-deploy/fleet"
+alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"   # existing producer binding
+behind_grace_minutes = 30
+
+[[fleet.bodies]]
+name = "example-vm"
+command = ["sudo", "-n", "incus", "exec", "dm-example", "--"]      # root inside the body
+# ssh = ["-o", "BatchMode=yes", "-i", "/home/operator/.ssh/id_ed25519", "root@host"]
+gateway_unit = "daimon-onboarding-telegram"
+stop_units = ["daimon-onboarding-teledaimon", "daimon-onboarding-telegram"]
+watch_units = ["daimon-onboarding-teledaimon"]
+app_unit = "telecodex-interaction"
+journal_db = "/home/agent/.local/state/daimon-onboarding/telegram/telegram.sqlite3"
+backups = "/home/agent/.local/state/daimon-onboarding/telegram/backups"
+user_units = true
+node = "/usr/bin/node"
+consoles = ["default-1.json"]
+health = "http://127.0.0.1:8798/health"
+verify = {workspace_harness = "claude"}

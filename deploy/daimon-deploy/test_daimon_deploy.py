@@ -815,6 +815,295 @@ class Canary(unittest.TestCase):
         process.stdout.close()
 
 
+# ---------------------------------------------------------------- fleet propagation
+
+import io  # noqa: E402
+import tarfile  # noqa: E402
+import fleet  # noqa: E402
+import fleet_body  # noqa: E402
+
+
+def _release(root, tag, canary="verified"):
+    releases = Path(root) / "releases"
+    release = releases / tag
+    for tree in ("adapters/claude", "dashboard", "deploy/daimon-deploy", "scripts/__pycache__"):
+        (release / tree).mkdir(parents=True, exist_ok=True)
+    (release / "adapters/claude/console-worker.py").write_text("print(1)\n")
+    (release / "dashboard/app.py").write_text("app\n")
+    (release / "scripts/fleet_body_check.py").write_text("check\n")
+    (release / "scripts/__pycache__/x.cpython-313.pyc").write_bytes(b"\0")
+    (release / "adapters/claude/console-worker.py.before-hotfix").write_text("old\n")
+    (release / "daimon-gateway").write_bytes(b"\x7fELF binary")
+    (release / "daimon-gateway").chmod(0o700)
+    (release / "teledaimon").symlink_to("daimon-gateway")
+    (release / "gateway.toml").write_text("secret = 'host profile'\n")
+    (release / "receipts").mkdir()
+    (release / "release.json").write_text(json.dumps({"tag": tag, "commit": "c" * 40, "sha256": "s",
+                                                      "outside_release_copies": ["/home/x"]}))
+    (release / "source-head").write_text("c" * 40 + "\n")
+    current = releases / "current"
+    if current.is_symlink():
+        current.unlink()
+    current.symlink_to(tag)
+    with open(releases / "history.jsonl", "a") as stream:
+        stream.write(json.dumps({"tag": tag, "outcome": "serving", "canary": canary,
+                                 "at": "2026-12-13T05:00:00Z"}) + "\n")
+    return releases
+
+
+class FakeFleet:
+    """Bodies serving a tag; update_body moves a body to the target unless told otherwise."""
+
+    def __init__(self, serving, outcomes=None, reachable=None):
+        self.serving = dict(serving)
+        self.outcomes = outcomes or {}
+        self.reachable = reachable or {}
+        self.updated = []
+
+    def route(self, body, argv, stdin=None, timeout=None):
+        name = body["name"]
+        if not self.reachable.get(name, True):
+            return 255, "", "ssh: connect to host: Connection timed out"
+        return 0, json.dumps({"tag": self.serving[name]}) + "\n", ""
+
+    def update(self, body, target):
+        name = body["name"]
+        self.updated.append(name)
+        outcome = self.outcomes.get(name, "serving")
+        if outcome == "serving":
+            self.serving[name] = target["tag"]
+        return {"outcome": outcome, "reason": None if outcome == "serving" else "verify failed",
+                "after": {"tag": self.serving[name]}}
+
+
+def _fleet(tmp, fake, published, clock=None, **cfg):
+    releases = Path(tmp) / "releases"
+    section = {"bodies": [{"name": n} for n in fake.serving], "state_dir": str(Path(tmp) / "state"), **cfg}
+    instance = fleet.Fleet(section, releases, route=fake.route, publish=published.append,
+                           clock=clock or (lambda: 2_000_000_000))
+    instance.update_body = fake.update
+    return instance
+
+
+class FleetRoutes(unittest.TestCase):
+    def test_local_route_prefixes_the_command(self):
+        body = {"name": "oliva", "command": ["sudo", "-n", "incus", "exec", "dm-oliva", "--"]}
+        self.assertEqual(fleet.route_argv(body, ["python3", "-I", "-", "status", "{}"]),
+                         ["sudo", "-n", "incus", "exec", "dm-oliva", "--", "python3", "-I", "-", "status", "{}"])
+
+    def test_ssh_route_quotes_the_remote_command(self):
+        body = {"name": "pixin", "ssh": ["-o", "BatchMode=yes", "debian@host"],
+                "command": ["sudo", "-n", "incus", "exec", "dm-pixin", "--"]}
+        argv = fleet.route_argv(body, ["python3", "-I", "-", "status", '{"a": "b c"}'])
+        self.assertEqual(argv[:4], ["ssh", "-o", "BatchMode=yes", "debian@host"])
+        self.assertEqual(argv[4], "sudo -n incus exec dm-pixin -- python3 -I - status '{\"a\": \"b c\"}'")
+
+    def test_body_spec_drops_the_route(self):
+        spec = fleet.body_spec({"name": "eko", "ssh": ["root@x"], "command": [], "gateway_unit": "g"}, "gateway-2026.12.13.4")
+        self.assertEqual(spec, {"name": "eko", "gateway_unit": "g", "tag": "gateway-2026.12.13.4"})
+
+
+class FleetPackage(unittest.TestCase):
+    def test_package_carries_public_trees_and_never_the_host_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = _release(tmp, "gateway-2026.12.13.4")
+            meta = fleet.package(releases / "gateway-2026.12.13.4", Path(tmp) / "pkg")
+            self.assertEqual(meta["tag"], "gateway-2026.12.13.4")
+            with tarfile.open(Path(tmp) / "pkg" / "rel.tgz") as archive:
+                names = set(archive.getnames())
+                self.assertTrue({"daimon-gateway", "teledaimon", "release.json", "source-head",
+                                 "adapters/claude/console-worker.py", "scripts/fleet_body_check.py"} <= names)
+                self.assertFalse({"gateway.toml", "receipts"} & names)
+                self.assertFalse(any("__pycache__" in n or ".before" in n for n in names))
+                self.assertTrue(all(m.uid == 0 and m.uname == "root" for m in archive.getmembers()))
+                info = json.loads(archive.extractfile("release.json").read())
+                self.assertNotIn("outside_release_copies", info)
+            with tarfile.open(Path(tmp) / "pkg" / "conv.tgz") as archive:
+                self.assertIn("dashboard/app.py", archive.getnames())
+                self.assertNotIn("daimon-gateway", archive.getnames())
+            manifest = (Path(tmp) / "pkg" / "rel.manifest").read_text()
+            self.assertIn("./daimon-gateway", manifest)
+            # the body-side check accepts the extracted package and refuses a changed file
+            out = Path(tmp) / "x"
+            out.mkdir()
+            with tarfile.open(Path(tmp) / "pkg" / "rel.tgz") as archive:
+                archive.extractall(out, filter="data")
+            fleet_body.verify_manifest(out, Path(tmp) / "pkg" / "rel.manifest")
+            (out / "dashboard/app.py").write_text("changed\n")
+            with self.assertRaises(fleet_body.Failed):
+                fleet_body.verify_manifest(out, Path(tmp) / "pkg" / "rel.manifest")
+
+
+class FleetPropagation(unittest.TestCase):
+    def test_behind_bodies_are_updated_in_order_and_current_ones_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.13.4",
+                              "pixin": "gateway-2026.12.10.17"})
+            published = []
+            result = _fleet(tmp, fake, published).run()
+            self.assertEqual(fake.updated, ["oliva", "pixin"])
+            self.assertEqual({n: b["outcome"] for n, b in result["bodies"].items()},
+                             {"oliva": "serving", "eko": "current", "pixin": "serving"})
+            self.assertEqual(published, [])
+
+    def test_a_failed_body_halts_the_tag_and_raises_an_alert_until_it_catches_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.10.17"},
+                             outcomes={"oliva": "rolled_back"})
+            published = []
+            first = _fleet(tmp, fake, published).run()
+            self.assertEqual(fake.updated, ["oliva"])  # eko is not attempted after the failure
+            self.assertEqual(first["bodies"]["eko"]["outcome"], "halted")
+            oliva = [p for p in published if p["summary"].startswith("Fleet body oliva ")]
+            self.assertEqual(len(oliva), 1)
+            self.assertEqual((oliva[0]["severity"], oliva[0]["processing_state"], oliva[0]["revision"]),
+                             ("error", "open", 1))
+            self.assertTrue(oliva[0]["work_preserved"])
+            # the next automatic pass does not retry the failed body
+            fake.outcomes = {}
+            _fleet(tmp, fake, published).run()
+            self.assertEqual(fake.updated, ["oliva"])
+            # an operator retry of that body succeeds; its incident resolves, the halt lifts
+            _fleet(tmp, fake, published).run(only=["oliva"], force=True)
+            self.assertEqual(fake.updated, ["oliva", "oliva"])
+            resolved = [p for p in published if p["incident_id"] == oliva[0]["incident_id"]][-1]
+            self.assertEqual((resolved["processing_state"], resolved["revision"]), ("resolved", 2))
+            third = _fleet(tmp, fake, published).run()
+            self.assertEqual(fake.updated, ["oliva", "oliva", "eko"])
+            self.assertEqual(third["alerts"]["open"], [])
+
+    def test_a_busy_body_is_deferred_without_halting_the_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            fake = FakeFleet({"oliva": "gateway-2026.12.10.17", "eko": "gateway-2026.12.10.17"},
+                             outcomes={"oliva": "deferred_busy"})
+            _fleet(tmp, fake, []).run()
+            self.assertEqual(fake.updated, ["oliva", "eko"])
+            fake.outcomes = {}
+            _fleet(tmp, fake, []).run()  # retried on the next pass
+            self.assertEqual(fake.updated, ["oliva", "eko", "oliva"])
+
+    def test_behind_alert_waits_for_the_grace_and_closes_on_catch_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4")
+            served = fleet._parse_iso("2026-12-13T05:00:00Z")
+            fake = FakeFleet({"eko": "gateway-2026.12.10.17"}, reachable={"eko": False})
+            published = []
+            now = [served + 60]
+            run = lambda: _fleet(tmp, fake, published, clock=lambda: now[0], behind_grace_minutes=30).run()  # noqa: E731
+            run()
+            self.assertEqual([p["problem_code"] for p in published], ["observation_unreadable"])
+            fake.reachable = {}
+            fake.outcomes = {"eko": "deferred_busy"}
+            run()  # behind within the grace: the unreachable incident is revised, not a new one
+            self.assertEqual(len({p["incident_id"] for p in published}), 1)
+            now[0] = served + 31 * 60
+            run()
+            self.assertEqual(published[-1]["problem_code"], "observation_stale")
+            self.assertEqual(published[-1]["severity"], "warning")
+            run()  # unchanged: no new revision
+            count = len(published)
+            run()
+            self.assertEqual(len(published), count)
+            fake.outcomes = {}
+            run()
+            self.assertEqual(published[-1]["processing_state"], "resolved")
+            self.assertEqual(len({p["incident_id"] for p in published}), 1)
+
+    def test_fleet_history_lines_do_not_hide_the_pool_host_canary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = _release(tmp, "gateway-2026.12.13.4")
+            with open(releases / "history.jsonl", "a") as stream:
+                stream.write(json.dumps({"component": "fleet", "body": "eko", "tag": "gateway-2026.12.13.4",
+                                         "outcome": "serving"}) + "\n")
+            target = _fleet(tmp, FakeFleet({"eko": "gateway-2026.12.13.4"}), []).target()
+            self.assertEqual((target["tag"], target["canary"]), ("gateway-2026.12.13.4", "verified"))
+
+    def test_an_unverified_pool_host_canary_holds_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _release(tmp, "gateway-2026.12.13.4", canary="failed")
+            fake = FakeFleet({"oliva": "gateway-2026.12.10.17"})
+            result = _fleet(tmp, fake, []).run()
+            self.assertEqual(fake.updated, [])
+            self.assertIn("not verified", result["held"])
+            self.assertEqual(result["bodies"]["oliva"]["outcome"], "behind")
+
+    def test_a_serving_deploy_starts_the_fleet_unit(self):
+        started = []
+        original = dd.run
+        dd.run = lambda argv, **kw: started.append(argv) or type("R", (), {"returncode": 0, "stderr": ""})()
+        try:
+            cfg = {"fleet": {"auto": True, "bodies": [{"name": "x"}]}}
+            out = dd.trigger_fleet(cfg, {"serving": "gateway-2026.12.13.4"})
+            self.assertEqual(started, [["systemctl", "--user", "start", "--no-block", "daimon-deploy-fleet.service"]])
+            self.assertTrue(out["fleet"]["started"])
+            dd.trigger_fleet({"fleet": {"auto": False, "bodies": [{"name": "x"}]}}, {"serving": "t"})
+            dd.trigger_fleet(cfg, {"dry_run": True})
+            self.assertEqual(len(started), 1)
+        finally:
+            dd.run = original
+
+
+class FleetBody(unittest.TestCase):
+    def test_tag_pattern_does_not_match_a_longer_tag(self):
+        pattern = fleet_body.tag_pattern("gateway-2026.12.10.1")
+        self.assertIsNone(pattern.search("/opt/daimon-gateway/releases/gateway-2026.12.10.17/x"))
+        self.assertTrue(pattern.search("/opt/daimon-gateway/releases/gateway-2026.12.10.1/x"))
+        self.assertTrue(pattern.search("/var/lib/daimon-app/gateway-2026.12.10.1-conversation"))
+
+    def test_live_files_skip_preimages_backups_and_binaries_and_rewrite_keeps_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old, new = "gateway-2026.12.10.17", "gateway-2026.12.13.4"
+            (root / "units").mkdir()
+            (root / "units/gw.service").write_text(f"ExecStart=/opt/daimon-gateway/releases/{old}/daimon-gateway\n")
+            (root / "units/gw.service").chmod(0o640)
+            (root / "units/gw.service.before-1017").write_text(old)
+            (root / "units/other.service").write_text("gateway-2026.12.10.1\n")
+            (root / "units/backups").mkdir()
+            (root / "units/backups/gw.service").write_text(old)
+            (root / "units/blob").write_bytes(b"\0" + old.encode())
+            (root / "units/daimon-seat-proxy-bridge.service").write_text(old)
+            spec = {"search": [str(root / "units")]}
+            files = fleet_body.live_files(spec, old)
+            self.assertEqual(files, [str(root / "units/gw.service")])
+            fleet_body.rewrite(files, old, new)
+            self.assertIn(new, (root / "units/gw.service").read_text())
+            self.assertEqual((root / "units/gw.service").stat().st_mode & 0o777, 0o640)
+            self.assertEqual((root / "units/gw.service.before-1017").read_text(), old)
+
+    def test_restore_returns_the_profile_with_its_recorded_owner_and_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "cfg" / "gateway.toml"
+            config.parent.mkdir()
+            config.write_text("new\n")
+            config.chmod(0o644)
+            backup = root / "bk"
+            (backup / "config-daimon-gateway").mkdir(parents=True)
+            (backup / "config-daimon-gateway" / "gateway.toml").write_text("old\n")
+            (backup / "config-daimon-gateway" / "gateway.toml").chmod(0o644)
+            (backup / "config-owner.json").write_text(json.dumps([os.getuid(), os.getgid(), 0o100600]))
+            (backup / "links.json").write_text("{}")
+            fleet_body.restore_files({"config": str(config), "service_user": "root"}, backup)
+            self.assertEqual(config.read_text(), "old\n")
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((config.stat().st_uid, config.stat().st_gid), (os.getuid(), os.getgid()))
+
+    def test_create_offers_claude_with_either_authentication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "claude-owner-profile.json"
+            config = Path(tmp) / "gateway.toml"
+            config.write_text(f'[interaction.claude_foreground]\nworker_command = ["node", "w.mjs", "--profile", "{profile}"]\n')
+            for value, expected in (({"seatProxy": {"socket": "/s"}}, ["claude"]),
+                                    ({"subscriptionEmail": "a@b"}, ["claude"]),
+                                    ({}, []), ({"seatProxy": {}, "subscriptionEmail": "a@b"}, [])):
+                profile.write_text(json.dumps(value))
+                self.assertEqual(fleet_body.create_harnesses({"config": str(config)}), expected, value)
+
+
 if __name__ == "__main__":
     unittest.main()
 
