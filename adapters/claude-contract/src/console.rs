@@ -33,6 +33,30 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Writes the console's launch command as a script only its owner can read
+/// or run (mode 0700). An existing file, or a link put in its place, is
+/// removed first and the script is created anew, never written through.
+fn write_launch_script(path: &std::path::Path, cmd: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(path)?;
+    writeln!(out, "{cmd}")?;
+    out.flush()
+}
+
+/// The short command tmux runs: the shell reading the launch script.
+fn launch_command(script: &std::path::Path) -> String {
+    format!("/bin/sh {}", quote(&script.display().to_string()))
+}
+
 impl Console {
     fn tmux(&self, args: &[&str]) -> bool {
         Command::new(&self.tmux)
@@ -152,6 +176,14 @@ impl Console {
             argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
         );
         let ws = workspace.display().to_string();
+        // tmux refuses a command longer than its message limit ("command too
+        // long"), which a long standing identity passed as
+        // --append-system-prompt exceeds: the command goes through a private
+        // script and tmux runs only "/bin/sh <script>" (old engine #1531,
+        // docs/core-forward-port.md).
+        let script = self.socket.with_extension("launch.sh");
+        write_launch_script(&script, &cmd).map_err(|e| format!("launch script: {e}"))?;
+        let launch = launch_command(&script);
         if !self.tmux(&[
             "new-session",
             "-d",
@@ -163,7 +195,7 @@ impl Console {
             "50",
             "-c",
             &ws,
-            &cmd,
+            &launch,
         ]) {
             return Err("tmux could not start the console".into());
         }
@@ -466,5 +498,45 @@ impl Console {
         let resume = self.transcript.is_some();
         let _ = self.launch(kit, &ws, resume, Self::timeout(kit));
         self.skip_to_end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Old engine #1531: a standing identity longer than tmux's message
+    /// limit still launches, because tmux gets only "/bin/sh <script>".
+    #[test]
+    fn the_console_launches_through_a_private_script() {
+        let dir = std::env::temp_dir().join(format!("console-launch-test-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let script = dir.join("tmux.launch.sh");
+        let identity = "x".repeat(64 * 1024);
+        let cmd = format!(
+            "exec /usr/bin/env -i 'HOME=/h' 'claude' '--append-system-prompt' {}",
+            super::quote(&identity)
+        );
+        assert!(super::write_launch_script(&script, &cmd).is_ok());
+        let launch = super::launch_command(&script);
+        assert!(launch.len() < 1024, "tmux receives a short command");
+        assert!(launch.starts_with("/bin/sh "));
+        let mode = std::fs::metadata(&script).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o700));
+        let text = std::fs::read_to_string(&script).unwrap_or_default();
+        assert_eq!(text.lines().next(), Some(cmd.as_str()));
+        // A restart replaces the script, also when a link stands in its place.
+        assert!(std::fs::remove_file(&script).is_ok());
+        assert!(std::os::unix::fs::symlink(dir.join("elsewhere"), &script).is_ok());
+        assert!(super::write_launch_script(&script, "exec true").is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&script).unwrap_or_default(),
+            "exec true\n"
+        );
+        assert!(
+            !dir.join("elsewhere").exists(),
+            "never written through a link"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

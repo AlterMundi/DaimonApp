@@ -130,6 +130,7 @@ struct CoreTunables {
     turn_deadline_ms: Option<u64>,
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
+    retry_backoff_max_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
     id_space: Option<String>,
 }
@@ -208,6 +209,10 @@ fn run(config: &Config) -> Result<(), String> {
             .core
             .retry_backoff_ms
             .unwrap_or(defaults.retry_backoff_ms),
+        retry_backoff_max_ms: config
+            .core
+            .retry_backoff_max_ms
+            .unwrap_or(defaults.retry_backoff_max_ms),
         consultation_deadline_ms: config
             .core
             .consultation_deadline_ms

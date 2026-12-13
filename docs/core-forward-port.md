@@ -1,0 +1,63 @@
+# Forward-port ledger: old engine → new core
+
+Status: **living ledger**, from the M0 merge (`251fece2`, #1529,
+2026-12-11) until the switch (core-spec §5, M6).
+
+Directive (Nicolás, 2026-12-13): every behaviour change made to the old
+engine from the start of the rewrite until the switch must also exist in the
+new core: `crates/daimon-core`, its adapters (`adapters/kit`,
+`adapters/*-contract`), its modules (`modules/attention`) and its entry
+(`crates/daimon-test-entry`, `crates/daimon-engine-flag`); the boundary is
+the one of [core-spec](core-spec.md) §4 and A.3.
+
+## How to use it
+
+One row per change to an old-engine path: `src/`, `build.rs`, `identity/`,
+`templates/`, the example configurations (`*.toml.example`), and
+`adapters/` and `modules/` except the new core's own crates (the `NEW`
+list of `scripts/core_boundaries.py`). Changes that touch only the rewrite's
+own crates, scripts and docs need no row.
+
+| Status | Means | Last column |
+|---|---|---|
+| `ported` | The same behaviour now exists in the core, with a test in a core suite | The core PR |
+| `issue` | Needs a port that is too large to do with the change; scoped issue open | The issue |
+| `covered` | The core already behaves this way (by design or by an earlier change) | — |
+| `n/a` | The behaviour has no counterpart in the core (a mechanism it drops, a test-only change, the rewrite's own tooling) | — |
+
+`covered` and `n/a` always say why. When an `issue` is done, its row
+becomes `ported` with the core PR.
+
+**Gate.** `scripts/core_forward_port.py` runs on every pull request
+(`.github/workflows/core-forward-port.yml`): a PR that changes an
+old-engine path fails unless it adds or updates a row here, or carries the
+label `no-core-forward-port` with its reason in the PR body. Every row is
+checked for its format on every PR and on master. Tests:
+`scripts/test_core_forward_port.py`.
+
+## Ledger
+
+Inventory of 2026-12-13 (`251fece2..e22ae008`): 15 changes to the old
+engine; 10 covered or not applicable, 5 needing a port (2 ported, 3 with an
+issue).
+
+| Commit | PR | Old-engine change | Status | Core coverage / reason | Core PR / issue |
+|---|---|---|---|---|---|
+| `7152f4f7` | #1531 | Goals coordinate on their own: arbiter consults from goal turns; native goal re-arm under a Gateway turn; Claude console launched through a private script | ported | Consults from a goal turn: the core's controller already accepts `consult` from a continuation turn (only an originals turn needs an original; `engine/control.rs`). Re-arm: the core runs every native continuation as its own continuation turn, checked against the goal revision (A.3), so a goal is never paused for want of a turn. Console script: ported, `adapters/claude-contract/src/console.rs` writes the launch command to a 0700 script and tmux runs `/bin/sh <script>`; test `the_console_launches_through_a_private_script` | #PRNUM |
+| `fe197af6` | #1532 | A turn's download cleanup no longer deletes retained originals | covered | The core and its adapters never delete an original's attachments; originals are immutable (A.3) and no turn cleanup touches them | |
+| `30fc1020` | #1534 | rusqlite 0.44, serde_json 1.0.157 (RustSec advisories) | covered | One `Cargo.lock` for the workspace: the core crates build with the same patched versions | |
+| `c08d5778` | #1530 | `continuity` export, verify and restore of the old store (M1) | n/a | The rewrite's own tooling (read-only on the old store); it carries old state to the core and changes no old-engine behaviour | |
+| `b04a4e49` | #1538 | Long Telegram voice clips reach Claude topics as the original file | issue | The new entry takes no Telegram media yet (voice only as a ready transcript, no attachments); the rule goes with that ingress | #1554 |
+| `99d3d06e` | #1535 | Engine flag on every old-engine entry point (M4) | covered | The rewrite's own change, made on both engines in the same PR (`daimon-engine-flag`, the test entry, the flip journeys) | |
+| `8dd5ec5f` | #1540 | Test that the Claude console launches through a private script | n/a | Test-only for #1531's old worker; the core's port has its own test (row #1531) | |
+| `9b8e0674` | #1542 | Heartbeat: an incident set already reviewed is not offered again | n/a | The core has no report-file producer; attention offers are deduplicated by producer key for the conversation's life (`modules/attention`, the core's dedup map), so a set keyed by its revision is never offered twice. (The old engine re-offers after 24 h; the core does not.) | |
+| `e8785513` | #1541 | Matrix `--members` read in the host's closed form | n/a | Neither the core nor the new entry reads Matrix membership; a Matrix module built for the core must send the closed selection `{being_ref, embodiment_id}` | |
+| `aee87bd7` | #1539 | M5 findings: flag inert without owners or opt-in, no internal answer to a person, deferred stays open, old-engine times | covered | The rewrite's own change, made on both engines in the same PR (tests in `crates/daimon-core/tests/m5_findings.rs` and the bridge) | |
+| `ef13ff40` | #1544 | Global Stop as a bounded transaction, still switched off | n/a | Global Stop is a mechanism the core does not keep (§1, F1, F4): stop is per conversation, with no admission epoch. The old route stays off (`GLOBAL_STOP_ENABLED = false`), so production behaviour did not change | |
+| `da35a5cf` | #1543 | Creation: a steered original with its steer receipt is a valid creation original; a Claude receipt lasts as long as its native session | issue | The core has no create-from-an-original route yet (M0 G22); the rule goes with it | #1556 |
+| `fc570fde` | #1546 | Muse topics: 3D model tool, pictures, file delivery | issue | The ACP adapter registers only the `daimon` MCP server, sends no image parts, and the core has no turn output files; pictures also need the media ingress | #1555, #1554 |
+| `17536709` | #1547 | Antigravity histories stay loadable past an oversized tool call | covered | The kit reads native frames with no size bound (`adapters/kit/src/child.rs`), so a replayed oversized `tool_call` never fails `session/load`; the ACP adapter counts `tool_call` frames as work and keeps none of their content | |
+| `e22ae008` | #1549 | Circuit probe wait doubles with each failed probe, up to an hour | ported | `retained_unsent`: the wait after a refusal before work doubles with each refusal of the same original (`retry_backoff_ms`, at most `retry_backoff_max_ms` = 1 h), never abandoned; counted from the original's attempts, so it survives a restart. Tests in `crates/daimon-core/tests/forward_port.rs` | #PRNUM |
+
+Not listed (the rewrite's own crates, scripts and docs only): #1533 (M2),
+#1536 (M3), #1537 (M5 test move), #1545 (M5 re-run).

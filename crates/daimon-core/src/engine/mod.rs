@@ -49,8 +49,15 @@ pub struct CoreConfig {
     pub turn_deadline_ms: u64,
     /// How long after an interrupt request the core ends the worker.
     pub interrupt_grace_ms: u64,
-    /// Retry delay of a `retained_unsent` original without a reset time.
+    /// Retry delay of a `retained_unsent` original without a reset time,
+    /// after its first refusal. It doubles with each further refusal of the
+    /// same original, up to `retry_backoff_max_ms`, so a cause that never
+    /// clears by itself is not retried at the same pace forever (old engine
+    /// #1549, docs/core-forward-port.md).
     pub retry_backoff_ms: u64,
+    /// The longest retry delay of a `retained_unsent` original. The retry
+    /// is never abandoned.
+    pub retry_backoff_max_ms: u64,
     /// How long the owner waits for a consultation.
     pub consultation_deadline_ms: u64,
     /// Sessions open only with a verified identity binding (F11).
@@ -77,6 +84,7 @@ impl Default for CoreConfig {
             turn_deadline_ms: 10 * 60 * 1000,
             interrupt_grace_ms: 5_000,
             retry_backoff_ms: 30_000,
+            retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
             require_binding: false,
             require_conformance: false,
