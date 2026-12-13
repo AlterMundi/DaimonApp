@@ -2886,8 +2886,33 @@ and steering together again.
 
 Use `daimon-gateway --identity-prompt CONFIG SESSION_ID` on the operator host to
 read the configured content, source file, SHA-256 revision and position. Use
-`matrix` in place of the session ID for the separate Claude Matrix entry. A
-null result means the supplied config does not select that route. Preview uses
+`matrix` in place of the session ID for the separate Claude Matrix entry.
+SESSION_ID is the Gateway session record ID (`sessions.id`), not the Telegram
+thread ID. A null result means the supplied config does not select that route;
+the command then says so on stderr.
+
+Write the identity file only with the validating writer:
+
+```sh
+daimon-gateway --identity-check CONFIG CANDIDATE   # validate, write nothing
+daimon-gateway --identity-write CONFIG CANDIDATE   # validate, replace, read back
+```
+
+The writer refuses text that is empty, not UTF-8, contains NUL or exceeds
+16 KiB (our own limit, not a provider's). It keeps the current valid revision as
+`<file>.last-valid`, replaces the file atomically (0600) and reads it back as a
+turn would; on a failed readback it restores the previous revision.
+
+A file edited some other way is still guarded (#1602). When it is invalid,
+every turn is served the last valid revision instead of being refused, the
+preview reports `"served_from": "last_valid"` with the fault, and the Gateway
+raises one incident per invalid revision: an Alerts incident for the human
+(`standing_identity_invalid`, when `[goal_recovery.alerts]` is configured) and
+an attributed notice to the daimon's Claude-served general. The recovery tick
+reads the file even when no turn runs, so a bad edit is found within one
+interval, and a turn that finds a new fault wakes it at once. Both are resolved
+when the file is valid again. Only when no valid revision was ever kept are
+turns retained as before. Preview uses
 the supplied profile and does not contact a provider or assess the currently
 selected runtime. Keep the path and raw output in the owner's operation scope.
 To roll back the configuration, restore the previous selection.

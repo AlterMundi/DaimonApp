@@ -103,7 +103,34 @@ async fn run() -> Result<()> {
             .map(|identity| identity.preview(harness, topic))
             .transpose()?
             .flatten();
+        if preview.is_none() {
+            // stdout stays `null` for scripts; say why on stderr.
+            eprintln!(
+                "Not selected: {} is read as a Gateway session record ID (sessions.id, not a Telegram thread ID), and this config does not give that session the standing identity on {}.",
+                args[3],
+                args.get(4).map_or("claude", String::as_str)
+            );
+        }
         println!("{}", serde_json::to_string_pretty(&preview)?);
+        return Ok(());
+    }
+    if gateway && matches!(first, Some("--identity-check" | "--identity-write")) {
+        anyhow::ensure!(
+            args.len() == 4,
+            "Usage: daimon-gateway --identity-check|--identity-write CONFIG CANDIDATE_FILE"
+        );
+        let config = config::Config::load_gateway_preflight(args[2].clone().into())?;
+        let identity = config
+            .identity_prompt
+            .as_ref()
+            .context("This config selects no standing identity")?;
+        let candidate = std::path::Path::new(&args[3]);
+        let report = if first == Some("--identity-write") {
+            identity.write_checked(candidate)?
+        } else {
+            identity.check_candidate(candidate)?
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
     if gateway && first == Some("--preflight") {

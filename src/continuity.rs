@@ -431,6 +431,7 @@ const RULES: &[(&str, Class, &str)] = &[
     ("sqlite_sequence", G, ""),
     ("provider_exhaustion", G, ""),
     ("goal_recovery_alert_outbox", G, ""),
+    ("standing_identity_alerts", G, ""),
     ("integrator_stream_backfills", G, ""),
     ("conversation_request_order", G, ""),
     ("nexus_bindings", G, ""),
