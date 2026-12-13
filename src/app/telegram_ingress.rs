@@ -260,7 +260,15 @@ pub(super) async fn engine_flag_loop(app: App) {
             () = app.shared.shutdown.cancelled() => return,
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
-        deliver_flag_returns(&app).await;
+        engine_flag_pass(&app).await;
+    }
+}
+
+/// One pass of [`engine_flag_loop`].
+pub(super) async fn engine_flag_pass(app: &App) {
+    // At the loop body's former indentation (a smaller diff).
+    {
+        deliver_flag_returns(app).await;
         if let Err(error) = app
             .shared
             .engine_flag
@@ -268,7 +276,7 @@ pub(super) async fn engine_flag_loop(app: App) {
         {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
-        deliver_obligation_events(&app).await;
+        deliver_obligation_events(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items.
         let mut taken = app.shared.engine_flag.unapplied().unwrap_or_default();
@@ -276,7 +284,7 @@ pub(super) async fn engine_flag_loop(app: App) {
             Ok(fresh) => fresh,
             Err(error) => {
                 tracing::warn!("Engine flag journal unavailable: {error:#}");
-                continue;
+                return;
             }
         };
         // Test hook (journeys): die once right after a reservation, before
@@ -310,7 +318,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                         Ok(true) => {
                             // Boxed: the dispatch's future is large, and this loop's task
                             // stack must not hold it inline.
-                            Box::pin(run_update_here(&app, update)).await;
+                            Box::pin(run_update_here(app, update)).await;
                             true
                         }
                         // Already ran here, or exposed and uncertain after a
@@ -341,7 +349,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // comes from the journal item). A control with no equivalent
                 // here is refused for good, and said so.
                 EntryPoint::Web if item.kind == IngressKind::Control => {
-                    Box::pin(engine_flag_web_control(&app, &item)).await
+                    Box::pin(engine_flag_web_control(app, &item)).await
                 }
                 EntryPoint::Web => {
                     let human = match routing::profile(&app.shared) {
@@ -351,7 +359,10 @@ pub(super) async fn engine_flag_loop(app: App) {
                                 seq = item.seq,
                                 "Journaled web input has no entry profile: {error:#}"
                             );
-                            continue; // not confirmed: tried again
+                            // Not confirmed: tried again, and the
+                            // conversation's later items wait behind it.
+                            waiting.insert(item.conversation.as_str().to_string());
+                            continue;
                         }
                     };
                     // This engine's own request, or the canonical fields the
@@ -396,7 +407,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                     // again), and confirmed only once the input is captured
                     // here under its id.
                     let command = format!("{verb} {raw}");
-                    let submit = conversation_inputs::command_input(&app, human, &command);
+                    let submit = conversation_inputs::command_input(app, human, &command);
                     let submitted = match conversation_key(item.conversation.as_str()) {
                         Some(key) => Box::pin(crate::engine_flag::applying(key, submit)).await,
                         None => Box::pin(submit).await,
@@ -440,7 +451,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                     ) {
                         (Ok(true), Ok(Some(human))) => {
                             let target = conversation_key(item.conversation.as_str());
-                            let dispatch = routing::dispatch(&app, &id, human);
+                            let dispatch = routing::dispatch(app, &id, human);
                             let done = match target {
                                 Some(key) => {
                                     Box::pin(crate::engine_flag::applying(key, dispatch)).await
@@ -610,7 +621,23 @@ async fn run_journaled_update(app: &App, update: Update) {
 /// Hands each retained external return of a conversation this engine owns
 /// to a turn of that conversation, once. A return that cannot be handed now
 /// stays retained and is tried again.
-async fn deliver_flag_returns(app: &App) {
+pub(super) async fn deliver_flag_returns(app: &App) {
+    // Left mid hand-off by an earlier pass or process: possibly sent, so
+    // uncertain (never handed again, never dropped silently).
+    match app.shared.store.engine_flag_returns_uncertain() {
+        Ok(ids) => {
+            for dedup in ids {
+                tracing::warn!(
+                    dedup,
+                    "Retained return may have been handed before an interruption; kept uncertain"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!("Retained returns unavailable: {error:#}");
+            return;
+        }
+    }
     let due = match app.shared.store.engine_flag_returns_due() {
         Ok(due) => due,
         Err(error) => {
@@ -619,25 +646,22 @@ async fn deliver_flag_returns(app: &App) {
         }
     };
     for (dedup, key, human, text) in due {
-        if !app.shared.engine_flag.owns(key).unwrap_or(false) {
-            continue;
-        }
+        // A direct admission held for the whole hand-off (refused while a
+        // handover is in progress or items of it wait): a handover cannot
+        // reach rest between this check and the hand-off. Released by the
+        // guard on every path out of this iteration.
+        let route = match app.shared.engine_flag.try_direct(key) {
+            Ok(route @ Route::Here(_)) => route,
+            Ok(Route::Journaled) | Err(_) => continue,
+        };
+        let _direct = app.shared.engine_flag.confirm_on_drop(route);
         let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
             continue;
         };
+        // No worker: known unsent, it stays retained.
         let Ok(worker) = app.worker_for(key).await else {
             continue;
         };
-        // Recorded before it is handed over: a crash after this point leaves
-        // it handed (never twice), as for any input exposed to a turn.
-        if !app
-            .shared
-            .store
-            .engine_flag_return_submitted(&dedup)
-            .unwrap_or(false)
-        {
-            continue;
-        }
         let queued = QueuedTurn {
             request: TurnRequest {
                 session_key: key,
@@ -665,9 +689,37 @@ async fn deliver_flag_returns(app: &App) {
             interaction: None,
             admission_epoch: epoch,
         };
-        if worker.sender.send(queued).is_err() {
-            tracing::error!(dedup, "Retained return handed but its worker is gone");
+        hand_flag_return(&app.shared.store, &dedup, || {
+            worker.sender.send(queued).is_ok()
+        });
+    }
+}
+
+/// Hands one retained return (by its stable id) with `send`, recorded
+/// before and after: `handing` before the hand-off (a crash after this
+/// point leaves it uncertain, never handed twice), then `submitted` when
+/// the channel took it, or `retained` again, same id, when it handed it
+/// back (known unsent: tried again on a later pass).
+fn hand_flag_return(store: &crate::store::Store, dedup: &str, send: impl FnOnce() -> bool) {
+    match store.engine_flag_return_handing(dedup) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(dedup, "Retained return not handed yet: {error:#}");
+            return;
         }
+    }
+    let sent = send();
+    if !sent {
+        tracing::warn!(dedup, "Retained return's worker is gone; kept retained");
+    }
+    if let Err(error) = store.engine_flag_return_settle(dedup, sent) {
+        // Left handing: the next pass keeps it uncertain.
+        tracing::error!(
+            dedup,
+            sent,
+            "Retained return's hand-off not recorded: {error:#}"
+        );
     }
 }
 

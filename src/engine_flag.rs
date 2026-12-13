@@ -270,6 +270,9 @@ impl EngineFlag {
     }
 
     /// True when this engine owns the conversation (always without a flag).
+    /// Only an instant's reading: a route that produces an effect holds
+    /// [`EngineFlag::try_direct`] instead (cross-check of 2026-12-13, item 2).
+    #[cfg(test)]
     pub(crate) fn owns(&self, k: SessionKey) -> Result<bool> {
         Ok(self
             .with(|s| s.owner(&key(k)))?

@@ -1136,13 +1136,45 @@ impl Store {
         Ok(rows)
     }
 
-    /// The return was handed to a turn: satisfied, never handed again.
-    pub fn engine_flag_return_submitted(&self, dedup: &str) -> Result<bool> {
+    /// The return, by its stable id (its dedup), is being handed to a
+    /// worker: `retained` → `handing`, recorded before the hand-off. False
+    /// when it is no longer retained.
+    pub fn engine_flag_return_handing(&self, dedup: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(
-            "UPDATE engine_flag_returns SET phase='submitted',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
+            "UPDATE engine_flag_returns SET phase='handing',updated_at=?2 WHERE dedup=?1 AND phase='retained'",
             params![dedup, now_string()],
         )? == 1)
+    }
+
+    /// The hand-off's known outcome: `submitted` once the worker's channel
+    /// took it (satisfied, never handed again), or `retained` again, same
+    /// id, when the channel handed it back (known unsent).
+    pub fn engine_flag_return_settle(&self, dedup: &str, sent: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let phase = if sent { "submitted" } else { "retained" };
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase=?2,updated_at=?3 WHERE dedup=?1 AND phase='handing'",
+            params![dedup, phase, now_string()],
+        )? == 1)
+    }
+
+    /// Returns left `handing` by an earlier pass or process (a crash or a
+    /// failed write between the hand-off and its outcome): they may have
+    /// reached a turn, so they end `uncertain`, kept, never handed again.
+    /// Their ids.
+    pub fn engine_flag_returns_uncertain(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let ids = conn
+            .prepare("SELECT dedup FROM engine_flag_returns WHERE phase='handing' ORDER BY rowid")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute(
+            "UPDATE engine_flag_returns SET phase='uncertain',updated_at=?1 WHERE phase='handing'",
+            params![now_string()],
+        )?;
+        Ok(ids)
     }
 
     /// Core M4: the update went to the engine flag's ingress journal for the
