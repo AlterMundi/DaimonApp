@@ -571,22 +571,35 @@ def gateway_control(*args):
 
 
 def observe_old_step(instruction, expect, role):
-    """observe-old: the verdict of a say-old input whose reading was
-    interrupted after it was sent (no new input); its request is read back
-    from the store (text and source input)."""
-    if expect is None and role in EXPECTING:
-        raise Anomaly(f'{role} needs the expected word')
-    if any(r['event'] == 'say-old' and r.get('instruction') == instruction for r in run_records()):
-        raise Anomaly('this instruction already has its verdict')
+    """observe-old: the verdict of a say-old input this run sent whose
+    reading was interrupted (no new input). It recovers the run's pending
+    'say-old.sent' record (run, step, input UUID, text digest, expectation)
+    whose input is this instruction's source, and closes it with the
+    verdict (M5 exit review)."""
+    import hashlib
+    recs = run_records()
+    run = recs[0].get('run')
     db = old_db()
     try:
-        row = db.execute("SELECT json_extract(i.doc,'$.text'), x.event_id FROM interaction_instructions i"
+        row = db.execute("SELECT json_extract(i.doc,'$.text'), x.event_id, x.channel FROM interaction_instructions i"
                          " JOIN interaction_sources x ON x.id=i.input_id WHERE i.id=?1", (instruction,)).fetchone()
     finally:
         db.close()
-    if not row:
+    if not row or row[2] != 'conversation':
         raise Anomaly(f'unknown instruction {instruction}')
-    return observe_old(instruction, {'id': row[1], 'text': row[0]}, expect, role)
+    closed = {r.get('input') for r in recs if r['event'] == 'say-old'}
+    pending = [r for r in recs if r['event'] == 'say-old.sent' and r.get('run') == run
+               and r.get('input') == row[1] and r['input'] not in closed]
+    if not pending:
+        raise Anomaly(f'no pending say-old of this run sent instruction {instruction}')
+    sent = pending[-1]
+    if hashlib.sha256((row[0] or '').encode()).hexdigest() != sent.get('text_sha256'):
+        raise Anomaly('the instruction does not carry the text this run sent')
+    if role is not None and role != 'ask' and role != sent.get('role'):
+        raise Anomaly(f'sent as {sent.get("role")}, not {role}')
+    if expect is not None and expect != sent.get('expect'):
+        raise Anomaly('the expectation differs from the one recorded at the send')
+    return observe_old(instruction, {'id': row[1], 'text': row[0]}, sent.get('expect'), sent.get('role'))
 
 
 def visible_text(item):
@@ -643,9 +656,14 @@ def say_old(text, expect=None, role='ask'):
         raise Anomaly('say-old needs the live old engine')
     if expect is None and role in EXPECTING:
         raise Anomaly(f'{role} needs the expected word')
+    run = run_records()[0].get('run')
     binding = gateway_control('presentation', 'list', '0', '0')['binding']
     request = {'id': str(uuid.uuid4()), 'binding': binding, 'text': f'#{PLAN["selector"]} {text}',
                'client': {'surface': 'deploy-canary'}}
+    # Before the send (M5 exit review): this run sends this input for this
+    # step; observe-old recovers only such a pending record.
+    record('say-old.sent', run=run, role=role, input=request['id'],
+           text_sha256=hashlib.sha256(request['text'].encode()).hexdigest(), expect=expect)
     submitted = gateway_control('input', 'submit', json.dumps(request))
     instruction = (submitted.get('routing') or {}).get('instruction')
     if not instruction:
@@ -811,6 +829,11 @@ def close():
             problems.append(f'{event} {role}: {len(got)} matched records')
         elif role in EXPECTING and not got[0].get('expected'):
             problems.append(f'{event} {role}: not checked against its word')
+    verdicts = {r.get('input') for r in recs if r['event'] == 'say-old'}
+    open_sends = [r['input'] for r in recs if r['event'] == 'say-old.sent' and r['input'] not in verdicts
+                  and r.get('role') in {role for _, role in REQUIRED}]
+    if open_sends:
+        problems.append(f'say-old inputs sent without a verdict: {open_sends}')
     stay = [r for r in recs if r['event'] == 'say-new']
     have = set(originals_view(old_view('close')))
     missing = [r['client'] for r in stay if f'conversation:{r["client"]}' not in have]
