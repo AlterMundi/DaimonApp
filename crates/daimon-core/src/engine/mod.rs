@@ -363,6 +363,8 @@ impl Core {
         }
         let mark = self.effects.len();
         let links = self.links.clone();
+        let evidence = self.handover_evidence.clone();
+        let requested = self.yield_requested.clone();
         self.depth = 1;
         let outcome = f(self).and_then(|value| {
             self.pump();
@@ -373,11 +375,14 @@ impl Core {
             self.meta_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
-            // are as they were, and the state is the committed one.
+            // are as they were, the handover evidence and yield requests are
+            // as they were, and the state is the committed one.
             self.effects.truncate(mark);
             self.events.clear();
             self.dirty.clear();
             self.links = links;
+            self.handover_evidence = evidence;
+            self.yield_requested = requested;
             self.state = State::load(&self.store)?;
         }
         outcome
@@ -408,6 +413,12 @@ impl Core {
     /// For tests of the recovery path only.
     pub fn inject_commit_failures(&mut self, n: u32) {
         self.store.fail_next_commits(n);
+    }
+
+    /// Fault injection: after `pass` more commits succeed, the next `n`
+    /// fail. For tests of the recovery path only.
+    pub fn inject_commit_failures_after(&mut self, pass: u32, n: u32) {
+        self.store.fail_commits_after(pass, n);
     }
 
     fn commit(&mut self) -> Result<(), CoreError> {

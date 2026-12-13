@@ -27,7 +27,7 @@ use crate::error::CoreError;
 use crate::events::EventKind;
 use crate::ids::{ConsultationId, ConversationId, HoldId, OriginalId, Timestamp};
 use crate::model::{
-    Author, ConsultationState, DeliveryState, Hold, HoldScope, Phase, SessionState,
+    Author, Consultation, ConsultationState, DeliveryState, Hold, HoldScope, Phase, SessionState,
 };
 
 use super::Core;
@@ -232,13 +232,16 @@ impl Core {
         now: Timestamp,
         conversation: &ConversationId,
     ) -> Result<(), CoreError> {
-        self.release_handover_holds(now, conversation)?;
-        // The conversation stays here: its worker comes back, and a writer
-        // that yielded for the handover may write again.
-        self.handover_evidence.remove(conversation);
-        let reclaim = self.yield_requested.remove(conversation).is_some();
         let conversation = conversation.clone();
+        // One operation: a failed commit leaves the holds, the evidence and
+        // the yield request as they were (Core::run), so a retry reclaims
+        // the writer.
         self.run(now, |core| {
+            core.release_handover_holds(now, &conversation)?;
+            // The conversation stays here: its worker comes back, and a
+            // writer that yielded for the handover may write again.
+            core.handover_evidence.remove(&conversation);
+            let reclaim = core.yield_requested.remove(&conversation).is_some();
             let live = core
                 .state
                 .conversations
@@ -432,29 +435,30 @@ impl Core {
                 "{conversation}: a writer yields only under a handover hold"
             )));
         }
-        self.yield_requested
-            .insert(conversation.clone(), handover.to_string());
-        let Some(sid) = conv.session else {
-            return Ok(());
-        };
-        let declared = self
-            .links
-            .get(&sid)
-            .and_then(|l| l.descriptor.as_ref())
-            .is_some_and(|d| d.capabilities.external_writer);
-        if declared {
-            let handover = handover.to_string();
-            self.run(now, |core| {
+        let conversation = conversation.clone();
+        let handover = handover.to_string();
+        // A failed commit leaves the previous yield request (Core::run).
+        self.run(now, |core| {
+            core.yield_requested
+                .insert(conversation.clone(), handover.clone());
+            let Some(sid) = conv.session else {
+                return Ok(());
+            };
+            let declared = core
+                .links
+                .get(&sid)
+                .and_then(|l| l.descriptor.as_ref())
+                .is_some_and(|d| d.capabilities.external_writer);
+            if declared {
                 core.send(
                     &sid,
                     crate::contract::Request::YieldWriter {
                         handover: Some(handover),
                     },
                 );
-                Ok(())
-            })?;
-        }
-        Ok(())
+            }
+            Ok(())
+        })
     }
 
     fn conversation_docs(
@@ -537,10 +541,15 @@ impl Core {
     }
 
     /// Imports a bundle held: the conversation's documents here (a dormant
-    /// copy from an earlier ownership included) are replaced, a handover
-    /// hold is placed and no worker is started until
-    /// [`Core::activate_conversation`]. Refused if the bundle is not intact,
-    /// or if one of its ids belongs to another conversation here.
+    /// copy from an earlier ownership included) are replaced and the
+    /// dormant hold is placed in the same commit, before any scheduling, so
+    /// no worker is started until [`Core::activate_conversation`], not even
+    /// after a crash. Refused if the bundle is not intact, or if one of its
+    /// ids belongs to another conversation here.
+    ///
+    /// A consultation requested by another conversation here belongs to
+    /// that conversation: it is neither forgotten nor replaced, and the
+    /// bundle's part (the consulted side's answer) only moves it forward.
     pub fn import_conversation(
         &mut self,
         now: Timestamp,
@@ -569,21 +578,57 @@ impl Core {
             }
             for (kind, ids) in &mine {
                 for id in ids.keys() {
-                    core.forget(kind, id);
+                    if core.requester_here(kind, id, &conv).is_none() {
+                        core.forget(kind, id);
+                    }
                 }
             }
+            let mut forward = Vec::new();
             for (kind, ids) in &bundle.docs {
                 for (id, body) in ids {
+                    if let Some(here) = core.requester_here(kind, id, &conv) {
+                        let theirs: Consultation = serde_json::from_value(body.clone())?;
+                        if here.state == ConsultationState::Open
+                            && matches!(theirs.state, ConsultationState::Returned { .. })
+                        {
+                            forward.push((here.id, theirs.result));
+                        }
+                        continue;
+                    }
                     core.adopt(kind, id, body)?;
                 }
             }
+            // The consulted side answered on the other engine: the return
+            // is queued here for its owner, exactly as a local answer.
+            for (cid, result) in forward {
+                core.consultation_return(&cid, &result);
+            }
+            let hold =
+                core.place_dormant(now, &conv, "imported by a handover; runs after the flip")?;
             core.emit(EventKind::Hold {
                 hold: HoldId::new(format!("import:{}", conv.0)),
                 change: "imported".into(),
             });
-            Ok(())
-        })?;
-        self.place_dormant(now, &conv, "imported by a handover; runs after the flip")
+            Ok(hold)
+        })
+    }
+
+    /// The consultation `id` here when another conversation here requested
+    /// it: its state is that conversation's, not the imported one's.
+    fn requester_here(
+        &self,
+        kind: &str,
+        id: &str,
+        conversation: &ConversationId,
+    ) -> Option<Consultation> {
+        if kind != "consultation" {
+            return None;
+        }
+        self.state
+            .consultations
+            .get(&ConsultationId::new(id))
+            .filter(|c| &c.from != conversation && self.state.conversations.contains_key(&c.from))
+            .cloned()
     }
 
     fn forget(&mut self, kind: &str, id: &str) {
@@ -678,7 +723,9 @@ impl Core {
             for (id, body) in ids {
                 match here.get(kind).and_then(|m| m.get(id)) {
                     None => out.push(format!("{kind} {id} lost")),
-                    Some(v) if v != body => out.push(format!("{kind} {id} changed")),
+                    Some(v) if v != body && !self.ahead(kind, id, body, &bundle.conversation) => {
+                        out.push(format!("{kind} {id} changed"));
+                    }
                     Some(_) => {}
                 }
             }
@@ -691,6 +738,16 @@ impl Core {
             }
         }
         Ok(out)
+    }
+
+    /// A consultation another conversation here requested, at least as far
+    /// along here as in the bundle (an import never moves it back).
+    fn ahead(&self, kind: &str, id: &str, body: &Value, conversation: &ConversationId) -> bool {
+        let closed = |s: &ConsultationState| *s != ConsultationState::Open;
+        let theirs = serde_json::from_value::<Consultation>(body.clone()).ok();
+        self.requester_here(kind, id, conversation)
+            .zip(theirs)
+            .is_some_and(|(here, theirs)| closed(&here.state) || !closed(&theirs.state))
     }
 
     /// The evidence taken for a handover that ended (activation or retirement).
@@ -744,9 +801,9 @@ impl Core {
         conversation: &ConversationId,
         owner: &str,
     ) -> Result<(), CoreError> {
-        self.place_dormant(now, conversation, "moved to another engine")?;
-        self.release_handover_holds(now, conversation)?;
         self.run(now, |core| {
+            core.place_dormant(now, conversation, "moved to another engine")?;
+            core.release_handover_holds(now, conversation)?;
             core.forget_evidence(conversation);
             let mut conv = core.conversation(conversation)?;
             conv.owner = owner.to_string();
