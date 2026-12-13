@@ -537,7 +537,8 @@ impl App {
             } else {
                 store.ensure_session(profile.entry(), profile.human_id, &session_defaults)?;
             }
-            // Topics first seen from now on take the owner's new-topic harness.
+            // Topics first seen from now on take the owner's new-topic harness,
+            // or another available one while its provider is exhausted.
             if let Some(policy) = crate::store::NewTopicPolicy::from_config(profile) {
                 store.set_new_topic_policy(policy)?;
             }
@@ -2942,13 +2943,18 @@ impl App {
     /// controller creation do. A folder that cannot be allocated leaves the
     /// topic in the receiving defaults; the topic still works.
     fn prepare_new_topic(&self, key: SessionKey, user: i64, title: Option<&str>) {
-        if !self.shared.store.new_topic_policy_applies(key, user)
-            && !self.own_folder_applies(key, user)
-        {
+        let folder = self.shared.store.new_topic_policy_applies(key, user)
+            || self.own_folder_applies(key, user);
+        if !folder && !self.shared.store.new_topic_record_applies(key, user) {
             return;
         }
         let prepared = (|| -> Result<()> {
             let session = self.ensure_session(key, user)?;
+            // A topic moved off an exhausted Codex default is a selected topic
+            // too; one that stays on Codex keeps the receiving defaults.
+            if !folder && self.shared.store.new_topic_harness(key, user)?.is_none() {
+                return Ok(());
+            }
             if !self.shared.store.new_topic_folder_pending(key, user)? {
                 return Ok(());
             }

@@ -9,7 +9,10 @@
 //! existing topic, and a topic created before the key keeps its harness.
 //! Explicit choices still win: a configured target or arbiter topic is never
 //! defaulted, and a creation's explicit `empty_profile` harness supersedes the
-//! record. See docs/interaction.md#default-harness-for-new-topics.
+//! record. A default harness whose provider is exhausted when the topic is
+//! first seen gives way to another available one (Codex, or Claude through its
+//! interaction-direct worker); Codex is never recorded, its choice is the
+//! absence of a record. See docs/interaction.md#default-harness-for-new-topics.
 use super::*;
 use crate::execution::Harness;
 use crate::interaction::InteractionConfig;
@@ -19,20 +22,37 @@ pub(crate) struct NewTopicPolicy {
     pub chat_id: i64,
     pub entry_topic: i64,
     pub human_id: i64,
+    /// The default harness: the selected one, or Codex when none is.
     pub harness: Harness,
+    /// The harnesses a new topic can run on, in preference order: Codex and,
+    /// with its interaction-direct worker, Claude.
+    pub available: Vec<Harness>,
     /// Topics the owner configured explicitly (targets and arbiters).
     pub explicit: Vec<i64>,
 }
 
 impl NewTopicPolicy {
-    /// The policy of a validated profile; none when new topics stay on Codex.
+    /// The policy of a validated profile; none when new topics can only run
+    /// on Codex (no harness selected and no interaction-direct Claude worker).
     pub(crate) fn from_config(cfg: &InteractionConfig) -> Option<Self> {
-        let harness = cfg.new_topic_harness().filter(|h| h.is_portable())?;
+        let harness = cfg.new_topic_harness().unwrap_or(Harness::Codex);
+        let mut available = vec![Harness::Codex];
+        if cfg
+            .claude_foreground
+            .as_ref()
+            .is_some_and(|worker| worker.interaction_direct)
+        {
+            available.push(Harness::Claude);
+        }
+        if !harness.is_portable() && available.len() == 1 {
+            return None;
+        }
         Some(Self {
             chat_id: cfg.chat_id,
             entry_topic: cfg.topic_id,
             human_id: cfg.human_id,
             harness,
+            available,
             explicit: cfg
                 .targets
                 .iter()
@@ -57,7 +77,30 @@ fn parse(value: String) -> rusqlite::Result<Harness> {
     })
 }
 
-/// Record the policy's harness for a session just inserted for `key`.
+fn exhausted_on(conn: &Connection, harness: Harness) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_exhaustion WHERE harness=?1 AND until>?2)",
+        params![harness.name(), Utc::now().timestamp()],
+        |r| r.get(0),
+    )?)
+}
+
+/// The harness of a topic first seen now: the default, unless its provider is
+/// exhausted and another available one is not; the default when none is.
+fn choose_on(conn: &Connection, policy: &NewTopicPolicy) -> Result<Harness> {
+    if !exhausted_on(conn, policy.harness)? {
+        return Ok(policy.harness);
+    }
+    for &harness in &policy.available {
+        if harness != policy.harness && !exhausted_on(conn, harness)? {
+            return Ok(harness);
+        }
+    }
+    Ok(policy.harness)
+}
+
+/// Record the chosen harness for a session just inserted for `key`. Codex
+/// is the absence of a record.
 pub(super) fn record_on(
     conn: &Connection,
     policy: &NewTopicPolicy,
@@ -65,10 +108,14 @@ pub(super) fn record_on(
     creator: i64,
     session: i64,
 ) -> Result<()> {
-    if policy.applies(key, creator) {
+    if !policy.applies(key, creator) {
+        return Ok(());
+    }
+    let harness = choose_on(conn, policy)?;
+    if harness.is_portable() {
         conn.execute(
             "INSERT OR IGNORE INTO new_topic_harness(session_id,harness,recorded_at) VALUES(?1,?2,?3)",
-            params![session, policy.harness.name(), now_string()],
+            params![session, harness.name(), now_string()],
         )?;
     }
     Ok(())
@@ -111,7 +158,16 @@ impl Store {
             .map_err(|_| anyhow!("The new-topic harness policy is already selected"))
     }
 
+    /// The owner selected a harness other than Codex for this new topic.
     pub(crate) fn new_topic_policy_applies(&self, key: SessionKey, creator: i64) -> bool {
+        self.new_topic_policy
+            .get()
+            .is_some_and(|policy| policy.harness.is_portable() && policy.applies(key, creator))
+    }
+
+    /// A harness may be recorded for this topic when its session starts,
+    /// including a quota-aware choice away from an exhausted Codex default.
+    pub(crate) fn new_topic_record_applies(&self, key: SessionKey, creator: i64) -> bool {
         self.new_topic_policy
             .get()
             .is_some_and(|policy| policy.applies(key, creator))
@@ -365,6 +421,83 @@ mod tests {
                 .native_harness(key(100, 13)),
             Some(Harness::Claude)
         );
+    }
+
+    #[test]
+    fn a_new_topic_avoids_an_exhausted_default_harness() {
+        let defaults = super::super::tests::defaults();
+        let key = |topic| SessionKey::new(100, Some(topic));
+        let open = |cfg: &InteractionConfig| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let store = Store::open(file.path(), &[100], &defaults).unwrap();
+            if let Some(policy) = NewTopicPolicy::from_config(cfg) {
+                store.set_new_topic_policy(policy).unwrap();
+            }
+            (file, store)
+        };
+        let now = Utc::now().timestamp();
+        let no_key = config(json!({"claude_foreground":claude_worker()}));
+        let claude_key =
+            config(json!({"new_topic_harness":"claude","claude_foreground":claude_worker()}));
+
+        // No key, Codex exhausted, Claude's direct worker configured: Claude.
+        let (_f, store) = open(&no_key);
+        store.ensure_session(key(20), 100, &defaults).unwrap();
+        store
+            .provider_exhaustion_record(Harness::Codex, now + 3600, "usageLimitExceeded")
+            .unwrap();
+        store.ensure_session(key(21), 100, &defaults).unwrap();
+        store.ensure_session(key(20), 100, &defaults).unwrap();
+        assert_eq!(store.new_topic_harness(key(20), 100).unwrap(), None);
+        assert_eq!(
+            store.new_topic_harness(key(21), 100).unwrap(),
+            Some(Harness::Claude)
+        );
+        // A configured target keeps its explicit choice.
+        store.ensure_session(key(9), 100, &defaults).unwrap();
+        assert_eq!(store.new_topic_harness(key(9), 100).unwrap(), None);
+        // Codex regains room: the next topic stays on Codex, 21 stays frozen.
+        store
+            .provider_exhaustion_record(Harness::Codex, now - 1, "usageLimitExceeded")
+            .unwrap();
+        store.ensure_session(key(22), 100, &defaults).unwrap();
+        assert_eq!(store.new_topic_harness(key(22), 100).unwrap(), None);
+        assert_eq!(
+            store.new_topic_harness(key(21), 100).unwrap(),
+            Some(Harness::Claude)
+        );
+        assert_eq!(
+            store.recorded_new_topic_harnesses(&no_key).unwrap(),
+            vec![Harness::Claude]
+        );
+
+        // The selected Claude is exhausted: Codex, which is no record.
+        let (_f, store) = open(&claude_key);
+        store
+            .provider_exhaustion_record(Harness::Claude, now + 3600, "claude_account_limited")
+            .unwrap();
+        store.ensure_session(key(30), 100, &defaults).unwrap();
+        assert_eq!(store.new_topic_harness(key(30), 100).unwrap(), None);
+
+        // Both exhausted: the default stands.
+        store
+            .provider_exhaustion_record(Harness::Codex, now + 3600, "usageLimitExceeded")
+            .unwrap();
+        store.ensure_session(key(31), 100, &defaults).unwrap();
+        assert_eq!(
+            store.new_topic_harness(key(31), 100).unwrap(),
+            Some(Harness::Claude)
+        );
+
+        // Codex exhausted without a Claude direct worker: nothing to choose.
+        let plain = config(json!({}));
+        assert!(NewTopicPolicy::from_config(&plain).is_none());
+        let (_f, store) = open(&plain);
+        store
+            .provider_exhaustion_record(Harness::Codex, now + 3600, "usageLimitExceeded")
+            .unwrap();
+        store.ensure_session(key(40), 100, &defaults).unwrap();
+        assert_eq!(store.new_topic_harness(key(40), 100).unwrap(), None);
     }
 
     #[test]

@@ -138,9 +138,19 @@ Explicit choices still win:
 - a native `/fork`, a `/fork` handoff and `/merge --new` carry Codex context
   into the new topic, so they keep it on Codex.
 
-There is no cross-provider fallback. Gateway refuses to start when a recorded
-topic's harness no longer has its interaction-direct worker, instead of
-running that topic on Codex.
+The choice is quota-aware. When the default for a new topic (the selected
+harness, or Codex without the key) is exhausted in `provider_exhaustion` at
+the moment Gateway first sees the topic, Gateway chooses another available,
+non-exhausted harness instead: Claude, when its interaction-direct
+`claude_foreground` is configured, or Codex (no record). This also applies
+with the key omitted. When nothing else is available the default stands. The
+choice is frozen like any other: the topic does not move back when the default
+regains quota, and existing topics never move.
+
+Beyond that first choice there is no cross-provider fallback: an exhausted
+original is never moved to another harness (docs/provider-quota.md). Gateway
+refuses to start when a recorded topic's harness no longer has its
+interaction-direct worker, instead of running that topic on Codex.
 
 A defaulted forum topic starts in its own conversation folder under
 `interaction.topic_workspace_root` (`<title>--<chat>-<thread>`), like
