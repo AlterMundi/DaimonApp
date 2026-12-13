@@ -9,13 +9,14 @@ mod common;
 
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{AdapterEvent, ControllerOp, ControllerReply, Request};
+use daimon_core::engine::ConversationBundle;
 use daimon_core::engine::{DORMANT_HOLD, HANDOVER_HOLD, Incoming, WriterYield};
 use daimon_core::ids::{ConsultationId, HumanId, OriginalId, RequestId, SessionId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, ConsultationState, DeliveryKind, DeliveryState, InputKind,
     ReturnAddress, Surface, Visibility,
 };
-use daimon_core::{CoreConfig, Store};
+use daimon_core::{CoreConfig, CoreError, Store};
 
 fn spaced(space: &str) -> CoreConfig {
     CoreConfig {
@@ -405,6 +406,127 @@ fn a_newer_answer_of_the_consulted_side_moves_the_consultation_forward() {
     assert_eq!(a.outcome_of(&ask), "settled");
     assert_eq!(a.original(&ask).answers, 1);
     assert_eq!(returns(&a), 1);
+}
+
+/// Item 4, requester side (blocking limit (a) of the PR review): Beta
+/// answers here while Alpha, the requester, is on another core; Alpha comes
+/// back with a bundle taken before that answer reached it. The import keeps
+/// Beta's answer and its pending return, verify is clean, and after a
+/// restart Alpha receives that answer exactly once.
+#[test]
+fn an_older_requester_bundle_keeps_the_answer_given_here_and_it_arrives_once_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut a = Sim::with(spaced("a"), Store::open(&path).unwrap(), caps());
+    let (alpha, beta, ask, cid) = consult(&mut a);
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("c1"), "out").unwrap();
+    let out = a.core.export_conversation(&c("c1")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &out).unwrap();
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    // Beta answers here while Alpha is away: the return waits in Alpha's
+    // dormant copy.
+    let t = a.t();
+    a.core.release_handover(t, &c("c2")).unwrap();
+    a.drain();
+    a.serve(&beta, "beta knows this");
+    assert!(matches!(
+        a.obs().consultations[0].state,
+        ConsultationState::Returned { .. }
+    ));
+    // Alpha comes back before that return reached it.
+    let t = b.t();
+    b.core.hold_for_handover(t, &c("c1"), "back").unwrap();
+    let back = b.core.export_conversation(&c("c1")).unwrap();
+    assert_eq!(back.docs["consultation"][&cid.0]["state"]["state"], "open");
+    let t = a.t();
+    a.core.import_conversation(t, &back).unwrap();
+    assert!(a.core.verify_conversation(&back).unwrap().is_empty());
+    let now = a.now + 10;
+    drop(a);
+    let mut a = Sim::reopen(&path, spaced("a"), caps(), now);
+    let consultation = a.obs().consultations[0].clone();
+    assert!(
+        matches!(consultation.state, ConsultationState::Returned { .. }),
+        "{consultation:?}"
+    );
+    assert_eq!(consultation.result[0].text, "beta knows this");
+    let t = a.t();
+    a.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    a.drain();
+    a.boot(&alpha);
+    let (turn, inputs) = a.take_prepare(&alpha).expect("the answer reaches Alpha");
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].text.contains("beta knows this"), "{inputs:?}");
+    a.event(&alpha, AdapterEvent::Prepared { turn: turn.clone() });
+    a.complete(&alpha, &turn, "the final answer");
+    assert!(a.take_prepare(&alpha).is_none(), "a second return");
+    assert_eq!(returns(&a), 1);
+    assert_eq!(a.original(&ask).answers, 1);
+}
+
+/// Item 4: two closed copies of a consultation that disagree (another
+/// result, or another outcome) are a conflict: verify reports it, and the
+/// import is refused with a typed error before the owner changes, nothing
+/// written.
+#[test]
+fn two_disagreeing_closed_copies_of_a_consultation_refuse_the_import() {
+    let edits: [fn(&mut serde_json::Value); 2] = [
+        |c| c["result"][0]["text"] = "something else".into(),
+        |c| c["state"]["state"] = "expired".into(),
+    ];
+    for (n, change) in edits.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+        let (_, beta, _, cid) = consult(&mut s);
+        let t = s.t();
+        s.core.release_handover(t, &c("c2")).unwrap();
+        s.drain();
+        s.serve(&beta, "beta knows this");
+        let t = s.t();
+        s.core.hold_for_handover(t, &c("c2"), "back").unwrap();
+        let mut docs = s.core.export_conversation(&c("c2")).unwrap().docs;
+        change(
+            docs.get_mut("consultation")
+                .unwrap()
+                .get_mut(&cid.0)
+                .unwrap(),
+        );
+        let other = ConversationBundle::new(c("c2"), docs);
+        let found = s.core.verify_conversation(&other).unwrap();
+        assert!(
+            found.contains(&format!("consultation {cid} changed")),
+            "case {n}: {found:?}"
+        );
+        let before = s.obs();
+        let t = s.t();
+        assert!(
+            matches!(
+                s.core.import_conversation(t, &other),
+                Err(CoreError::ConsultationConflict(ref id)) if id == &cid
+            ),
+            "case {n}"
+        );
+        assert_eq!(s.obs().consultations, before.consultations, "case {n}");
+        let now = s.now + 10;
+        drop(s);
+        let s = Sim::reopen(&path, config(), caps(), now);
+        let holds: Vec<String> = s
+            .core
+            .holds_of(&c("c2"))
+            .into_iter()
+            .map(|h| h.owner)
+            .collect();
+        assert_eq!(holds, vec![HANDOVER_HOLD.to_string()], "case {n}: written");
+        assert_eq!(s.obs().consultations, before.consultations, "case {n}");
+    }
 }
 
 fn receive(s: &mut Sim, text: &str, surface: Surface, audience: Audience) -> OriginalId {
