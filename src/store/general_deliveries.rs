@@ -352,6 +352,10 @@ pub(crate) const TRIBU_KIND: &str = "tribu";
 /// Claude-served general (session_goal).
 pub(crate) const GOAL_KIND: &str = "goal";
 
+/// The kind of a session_request result returned to a Claude-served general:
+/// the carrier instruction's id is its source.
+pub(crate) const SESSION_RETURN_KIND: &str = "session_return";
+
 /// What the running Claude turn of the general carries.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GeneralRunningSource {

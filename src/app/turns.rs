@@ -68,14 +68,22 @@ pub(super) async fn process_turn(
     }
     // A session's native goal command to a Claude-served general is carried
     // only by the general delivery journal.
-    // A Gateway alert for the daimon is carried by the same journal.
+    // A Gateway alert for the daimon and a session_request result returned to
+    // it are carried by the same journal.
     if let Some(id) = queued.general_goal.as_deref() {
         anyhow::ensure!(
             super::general::claude(&app.shared, queued.request.session_key).is_some(),
             "A goal command of the Claude general is not resent to another harness"
         );
+        let session_return = app
+            .shared
+            .store
+            .general_delivery(id)?
+            .is_some_and(|record| record.kind == crate::store::SESSION_RETURN_KIND);
         let source = if super::topic_failure_alerts::delivery(id) {
             super::foreground::GeneralSource::Alert { id }
+        } else if session_return {
+            super::foreground::GeneralSource::SessionReturn { id }
         } else {
             super::foreground::GeneralSource::Goal { id }
         };

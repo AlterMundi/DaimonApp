@@ -337,6 +337,73 @@ pub(super) async fn deliver_goal(
     Ok((record, fresh))
 }
 
+/// A session_request result returned to a Claude-served general: one
+/// attributed next-turn input of the general's native session, carried by the
+/// delivery journal and keyed by the return instruction (the same return is
+/// the same delivery). The instruction's execution binding is the general's
+/// retained Codex anchor, which never runs a turn for a Claude-served general.
+/// A known-unsent delivery is queued again at most three times; one that may
+/// have reached the native session is never resent.
+pub(super) async fn deliver_session_return(
+    app: &App,
+    instruction: &crate::interaction::Instruction,
+) -> Result<()> {
+    anyhow::ensure!(
+        claude(&app.shared, instruction.target).is_some(),
+        "The general conversation is not served by Claude"
+    );
+    let store = &app.shared.store;
+    let header = format!(
+        "[Gateway session return · {}]\nAttribution: a session of this being answered a request this general conversation made. \
+It is session-authored context returned to this conversation, not human speech.\n\n",
+        instruction.id,
+    );
+    let limit = crate::store::MAX_GENERAL_DELIVERY_BYTES;
+    let body = if header.len() + instruction.text.len() <= limit {
+        format!("{header}{}", instruction.text)
+    } else {
+        // Cut on a character boundary; the canonical result stays readable.
+        let note = "\n\n[Shortened to fit one delivery. Read the complete canonical result with session_receive for the local request named above.]";
+        let room = limit.saturating_sub(header.len() + note.len());
+        let end = instruction
+            .text
+            .char_indices()
+            .map(|(index, ch)| index + ch.len_utf8())
+            .take_while(|end| *end <= room)
+            .last()
+            .unwrap_or(0);
+        format!("{header}{}{note}", &instruction.text[..end])
+    };
+    let (record, _) = store.general_delivery_capture(
+        instruction.human_id,
+        instruction.target,
+        crate::store::SESSION_RETURN_KIND,
+        &instruction.id,
+        1,
+        crate::execution::Harness::Claude,
+        &body,
+    )?;
+    if !store.general_delivery_requeue_allowed(&record.id)? {
+        return Ok(());
+    }
+    let epoch = match instruction.admission_epoch.clone() {
+        Some(epoch) => epoch,
+        None => store.stop_admission_epoch(instruction.target)?,
+    };
+    enqueue(
+        app,
+        &record,
+        instruction.target,
+        instruction.human_id,
+        None,
+        None,
+        None,
+        Some(record.id.clone()),
+        epoch,
+    )
+    .await
+}
+
 /// Owner diagnostics: the selected harness and the general's retained
 /// Claude deliveries (receipts only, no content).
 pub(super) fn owner_status(app: &App, human: i64) -> Result<serde_json::Value> {

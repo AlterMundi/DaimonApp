@@ -104,8 +104,18 @@ while first["humanOriginal"] and os.path.exists(os.path.join(state, "hold")):
     time.sleep(0.05)
 while first.get("nativeGoalCommand") and os.path.exists(os.path.join(state, "hold-goal")):
     time.sleep(0.05)
+answer = "Reviewed: " + first["text"][:60]
+# While `declare` exists, a routed handoff is answered as complete.
+if os.path.exists(os.path.join(state, "declare")):
+    import re
+    current = re.search(r"Current instruction: (\S+)", first["text"])
+    addressed = re.search(r"Addressed requests: (\[[^\n]*\])", first["text"])
+    if current and addressed:
+        requests = json.loads(addressed.group(1))
+        answer += "\n<daimon-result>" + json.dumps(dict(requests=requests, covered=[current.group(1)],
+                                                         completed=requests, deferred=[])) + "</daimon-result>"
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
-                      text="Reviewed: " + first["text"][:60]))), flush=True)
+                      text=answer))), flush=True)
 "#;
 
 struct Fixture {
@@ -1023,6 +1033,100 @@ async fn claude_general_human_turn_keeps_its_coordination_powers() {
     assert_eq!(
         body(reply_named(&replies, "candidates")[0])["kind"],
         "observer_candidate_inventory"
+    );
+}
+
+/// A session_request from a Claude-served general reaches its Claude target,
+/// and the target's result returns to the general as one attributed delivery
+/// of its native session, with the saved continuation, exactly once. It is
+/// never a turn of the general's retained Codex binding, where it stayed
+/// unsent (Oliva, request 601d3a86, return 0d5a4c2f).
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_general_session_request_result_returns_as_one_delivery() {
+    let fixture = Fixture::new(false, false).with_portable_topics();
+    let entry = fixture.entry;
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    // The real cut-over: the general keeps its Codex thread as binding.
+    app.shared
+        .store
+        .set_session_codex_thread(entry, "retained-codex-thread")
+        .unwrap();
+    let work = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(work, HUMAN).unwrap();
+    // The work topic declares its answer complete, as a Claude topic does.
+    flag(&fixture.path("declare"), true);
+    fixture.script(json!([
+        ["session_request", {"request_id":"review-1","selector":"t5","text":"Please review the plan",
+            "continuation":"Tell the human what the work topic answered"}]
+    ]));
+    let id = human_original(&app, entry, "Ask the work topic to review the plan").await;
+    reply(&app, &id).await;
+    let replies = fixture.replies();
+    let request = body(reply_named(&replies, "session_request")[0]);
+    assert_eq!(request["new_admission"], true, "{request}");
+    assert_eq!(request["continuation_saved"], true, "{request}");
+    let request_id = request["request"]["id"].as_str().unwrap().to_owned();
+    // The work topic answers (the second worker start): the request returns.
+    let returned = wait_for("the work topic's result", || {
+        app.shared
+            .store
+            .interaction_session_selected(entry, HUMAN, "retained-codex-thread", &request_id)
+            .ok()
+            .filter(|call| call.phase == "returned")
+    })
+    .await;
+    let carrier = returned.return_instruction.clone().unwrap();
+    // Its result reaches the general once, as an attributed delivery.
+    let delivered = wait_for("the returned result as a general turn", || {
+        deliveries(&app, entry)
+            .into_iter()
+            .find(|d| d["kind"] == "session_return" && d["phase"] == "delivered")
+    })
+    .await;
+    assert_eq!(delivered["source"], json!(carrier), "{delivered}");
+    let starts = fixture.starts();
+    assert_eq!(starts.len(), 3, "{starts:#?}");
+    let (human, helper, back) = (&starts[0], &starts[1], &starts[2]);
+    assert!(
+        helper["text"]
+            .as_str()
+            .unwrap()
+            .contains("Please review the plan"),
+        "{helper}"
+    );
+    assert_eq!(back["humanOriginal"], false);
+    let text = back["text"].as_str().unwrap();
+    assert!(text.starts_with("[Gateway session return · "), "{text}");
+    assert!(text.contains("Reviewed: "), "{text}");
+    assert!(
+        text.contains("Tell the human what the work topic answered"),
+        "{text}"
+    );
+    // It continues the general's own native session and topic.
+    assert_eq!(back["resume"]["sessionId"], delivered["native_session"]);
+    assert_eq!(back["topicId"], human["topicId"]);
+    // The carrier instruction is settled with that turn.
+    let instruction = app
+        .shared
+        .store
+        .interaction_instruction(&carrier, HUMAN)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        instruction.phase,
+        crate::interaction::TransportPhase::Accepted
+    );
+    // A repeated dispatch of the carrier sends nothing again.
+    routing::dispatch(&app, &carrier, HUMAN).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(fixture.starts().len(), 3);
+    assert_eq!(
+        deliveries(&app, entry)
+            .iter()
+            .filter(|d| d["kind"] == "session_return")
+            .count(),
+        1
     );
 }
 
