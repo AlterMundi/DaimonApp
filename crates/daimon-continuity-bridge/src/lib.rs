@@ -147,12 +147,40 @@ fn outcome(state: &str) -> &'static str {
 fn millis(v: Option<&Value>) -> u64 {
     match v {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0).saturating_mul(1000),
-        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
+        Some(Value::String(s)) => rfc3339_millis(s)
+            .and_then(|t| u64::try_from(t).ok())
             .unwrap_or(0),
         _ => 0,
     }
+}
+
+/// An RFC 3339 time (`2026-12-11T12:02:53.311463824+00:00`, `...Z`, any
+/// offset) as Unix milliseconds. Hand-written: `chrono` is flagged
+/// unmaintained by the advisory database for the core's dependency check.
+fn rfc3339_millis(s: &str) -> Option<i64> {
+    let num = |t: &str, a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(s, 0, 4)?, num(s, 5, 7)?, num(s, 8, 10)?);
+    let (h, mi, se) = (num(s, 11, 13)?, num(s, 14, 16)?, num(s, 17, 19)?);
+    let rest = s.get(19..)?;
+    let frac = rest
+        .strip_prefix('.')
+        .map_or(0, |f| 1 + f.bytes().take_while(u8::is_ascii_digit).count());
+    let ms: i64 = format!("{:0<3}", rest.get(1..frac.min(4)).unwrap_or(""))
+        .parse()
+        .ok()?;
+    let offset = match rest.get(frac..)? {
+        "Z" | "z" => 0,
+        z if z.len() == 6 && z.starts_with(['+', '-']) => {
+            [1, -1][usize::from(z.starts_with('-'))] * (num(z, 1, 3)? * 60 + num(z, 4, 6)?)
+        }
+        _ => return None,
+    };
+    // Days from the civil date (H. Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some((((days * 24 + h) * 60 + mi - offset) * 60 + se) * 1000 + ms)
 }
 
 /// Old-engine stop operations that no longer hold their topics.
@@ -1742,3 +1770,6 @@ fn carry_back(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod test_times;
