@@ -529,6 +529,101 @@ fn two_disagreeing_closed_copies_of_a_consultation_refuse_the_import() {
     }
 }
 
+/// Beta moved to core B with Alpha's consultation open and answered there;
+/// the answer reached Alpha here through the ingress journal as `carried`
+/// (or the default text the other engine returned), which keeps no result
+/// on the consultation. Returns Alpha's core and Beta's bundle back.
+fn answered_across_engines(
+    path: &std::path::Path,
+    carried: Option<&str>,
+) -> (Sim, ConversationBundle, ConsultationId) {
+    let mut a = Sim::with(spaced("a"), Store::open(path).unwrap(), caps());
+    let (_, beta, _, cid) = consult(&mut a);
+    let out = a.core.export_conversation(&c("c2")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &out).unwrap();
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c2"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c2"), "test").unwrap();
+    b.drain();
+    b.boot(&beta);
+    b.serve(&beta, "beta answered on b");
+    let returned = b
+        .obs()
+        .originals
+        .into_iter()
+        .find(|o| o.conversation == c("c1"))
+        .expect("the return the journal carries")
+        .text;
+    let t = a.t();
+    let text = carried.map_or(returned, str::to_string);
+    a.core
+        .receive_consultation_return(t, &cid, text)
+        .unwrap()
+        .expect("Alpha receives the return");
+    a.drain();
+    let t = b.t();
+    b.core.hold_for_handover(t, &c("c2"), "back").unwrap();
+    let back = b.core.export_conversation(&c("c2")).unwrap();
+    (a, back, cid)
+}
+
+/// Item 4 (round 2): Alpha received Beta's answer through the journal under
+/// its own return id; Beta comes back carrying the same answer under
+/// another id. The authored answers agree: the import is accepted, verify is
+/// clean, and Alpha keeps its one return.
+#[test]
+fn the_same_answer_under_different_local_ids_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, back, cid) = answered_across_engines(&dir.path().join("core.sqlite"), None);
+    let here = a.obs().consultations[0].state.clone();
+    let theirs: ConsultationState =
+        serde_json::from_value(back.docs["consultation"][&cid.0]["state"].clone()).unwrap();
+    assert_ne!(here, theirs, "the two copies name different return ids");
+    let t = a.t();
+    a.core.import_conversation(t, &back).unwrap();
+    assert!(a.core.verify_conversation(&back).unwrap().is_empty());
+    assert_eq!(a.obs().consultations[0].state, here);
+    assert_eq!(returns(&a), 1);
+}
+
+/// Item 4 (round 2): Alpha received one answer through the journal while
+/// Beta's bundle carries a different one for the same consultation. The
+/// receipt keeps no result, yet the authored answers are compared: verify
+/// reports it, and the import is refused with a conflict, leaving the
+/// target's copy here untouched (the store unchanged after a reopen).
+#[test]
+fn a_different_answer_received_across_engines_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let (mut a, back, cid) = answered_across_engines(&path, Some("a different answer"));
+    let found = a.core.verify_conversation(&back).unwrap();
+    assert!(
+        found.contains(&format!("consultation {cid} changed")),
+        "{found:?}"
+    );
+    let before = a.core.export_conversation(&c("c2")).unwrap();
+    let t = a.t();
+    assert!(matches!(
+        a.core.import_conversation(t, &back),
+        Err(CoreError::ConsultationConflict(ref id)) if id == &cid
+    ));
+    let now = a.now + 10;
+    drop(a);
+    let a = Sim::reopen(&path, spaced("a"), caps(), now);
+    assert_eq!(a.core.export_conversation(&c("c2")).unwrap(), before);
+    let holds: Vec<String> = a
+        .core
+        .holds_of(&c("c2"))
+        .into_iter()
+        .map(|h| h.owner)
+        .collect();
+    assert_eq!(holds, vec![DORMANT_HOLD.to_string()]);
+    assert_eq!(returns(&a), 1);
+}
+
 fn receive(s: &mut Sim, text: &str, surface: Surface, audience: Audience) -> OriginalId {
     let t = s.t();
     let r = s
