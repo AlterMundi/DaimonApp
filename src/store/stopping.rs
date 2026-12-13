@@ -592,8 +592,9 @@ mod tests {
         store.stop_save(&op, "resuming").unwrap();
         assert!(!store.stop_fenced(stopped).unwrap());
         assert_eq!(due(&store), vec!["ret:a".to_string(), "ret:b".to_string()]);
-        assert!(store.engine_flag_return_submitted("ret:a").unwrap());
-        assert!(!store.engine_flag_return_submitted("ret:a").unwrap());
+        assert!(store.engine_flag_return_handing("ret:a").unwrap());
+        assert!(store.engine_flag_return_settle("ret:a", true).unwrap());
+        assert!(!store.engine_flag_return_handing("ret:a").unwrap());
         assert_eq!(due(&store), vec!["ret:b".to_string()]);
     }
 }

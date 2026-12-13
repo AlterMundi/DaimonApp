@@ -1274,10 +1274,12 @@ fn carry_more(
     for r in table_rows(m1, "engine_flag_returns") {
         let dedup = text(r.get("dedup"));
         let phase = text(r.get("phase"));
-        let state = if phase == "retained" {
-            "queued"
-        } else {
-            "settled"
+        // `handing` (interrupted mid hand-off) and `uncertain` may have
+        // reached a turn: uncertain, never replayed (C4, cross-check item 2).
+        let state = match phase.as_str() {
+            "retained" => "queued",
+            "handing" | "uncertain" => "uncertain",
+            _ => "settled",
         };
         let m = meta.get(&dedup);
         let mut o = original(

@@ -1235,6 +1235,25 @@ fn a_module_return_keeps_producer_phase_id_and_receipts_both_ways() {
         later.docs["original"]["o-ret-ret-9"]["phase"]["phase"],
         "answered"
     );
+    // Left mid hand-off, or uncertain, by the old engine (cross-check item
+    // 2): possibly exposed, so uncertain in the core, never replayed.
+    for left in ["handing", "uncertain"] {
+        let mut m = back.bundle.clone();
+        for row in m["tables"]["engine_flag_returns"]["rows"]
+            .as_array_mut()
+            .unwrap()
+        {
+            if row[d] == "ret:9" {
+                row[p] = json!(left);
+            }
+        }
+        stamp(&mut m);
+        let o = old_to_core(&m, &target()).unwrap();
+        assert_eq!(
+            o.docs["original"]["o-ret-ret-9"]["phase"]["phase"], "uncertain",
+            "{left}"
+        );
+    }
 }
 
 /// Crosscheck 7e: an answer that left a session's instruction open still

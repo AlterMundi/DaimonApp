@@ -461,7 +461,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
                     };
                     let done = match held {
                         Ok(true) => Ok(()),
-                        Ok(false) => run_carried(&app, &id, target).await,
+                        Ok(false) => run_carried(app, &id, target).await,
                         Err(error) => Err(error),
                     };
                     match done {
