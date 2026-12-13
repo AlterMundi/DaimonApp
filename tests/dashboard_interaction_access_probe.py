@@ -66,6 +66,54 @@ class AccessProbe(unittest.TestCase):
                     ])
                     self.assertTrue(request.call_args.kwargs["synthetic_session"])
 
+    def test_one_pass_reuses_one_connection(self):
+        bodies = {
+            "/interaction/api/interaction/access": (401, "application/json",
+                                                   b'{"detail":"Shared browser sign-in required"}', None),
+            "/interaction/": (200, "text/html", SHELL, None),
+            "/access-client.js": JS,
+            "/interaction/assets/conversation.js": JS,
+            "/interaction/assets/app.js": VERSIONED_JS,
+            "/access/status": HOME_STATUS,
+            "/access/identity": HOME_IDENTITY,
+        }
+        connections = []
+
+        class Gateway(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                super().setup()
+                connections.append(self.client_address)
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                status, media, body, etag = APP_IDENTITY if self.headers.get("Cookie") else bodies[path]
+                if path == "/access-client.js":
+                    body = b"x" * 600  # larger than the probe's prefix read
+                self.send_response(status)
+                self.send_header("Content-Type", media)
+                self.send_header("Content-Length", str(len(body)))
+                if etag:
+                    self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = probe(f"http://127.0.0.1:{server.server_port}")
+            finally:
+                server.shutdown()
+                thread.join(3)
+        self.assertEqual((result["state"], result["sign_in"]), ("ready", "ready"))
+        # Eight requests; the one partially read body is the only reconnect.
+        self.assertEqual(len(connections), 2)
+
     def test_real_http_shared_sign_in_failure_then_recovery(self):
         paths = {
             "/interaction/api/interaction/access": (

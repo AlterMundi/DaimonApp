@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::store::{handover_of, i, owner_in};
-use crate::{ConversationKey, Engine, FlagError, FlagStore};
+use crate::{ConversationKey, Engine, EventKind, FlagError, FlagStore};
 
 /// A cross-session request: the requester asked, the executor runs it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,99 +41,6 @@ pub struct Obligation {
     pub epoch: String,
 }
 
-/// The executor's disposition, as it declared it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventKind {
-    /// Progress: the dependency stays open.
-    Progress,
-    /// A final answer without a declaration of completion: delivered as
-    /// evidence; the dependency stays open.
-    FinalUnconfirmed,
-    /// A declared completion: delivered, the obligation is returned.
-    Completed,
-}
-
-impl EventKind {
-    /// Its name in event ids and the ledger.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        ["progress", "final_unconfirmed", "completed"][self as usize]
-    }
-}
-
-/// A worker's declaration (`<daimon-result>`): what its answer covered,
-/// completed and deferred. The worker's word, never native proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Declaration {
-    /// The requests it answers.
-    pub requests: Vec<String>,
-    /// The instructions it covered.
-    pub covered: Vec<String>,
-    /// Requests completed (addressing one is not completing it).
-    #[serde(default)]
-    pub completed: Vec<String>,
-    /// Instructions left open on purpose.
-    #[serde(default)]
-    pub deferred: Vec<String>,
-}
-
-/// An answer without its trailing declaration, and the declaration when it
-/// is valid: the one reader both engines use (review r9).
-#[must_use]
-pub fn declaration(text: &str) -> (&str, Option<Declaration>) {
-    let Some((body, raw)) = text
-        .trim_end()
-        .rsplit_once("\n<daimon-result>")
-        .and_then(|(body, tail)| Some((body, tail.strip_suffix("</daimon-result>")?)))
-    else {
-        return (text, None);
-    };
-    let valid = |c: &Declaration| {
-        let sizes = [
-            c.requests.len(),
-            c.covered.len(),
-            c.completed.len(),
-            c.deferred.len(),
-        ];
-        let mut ids = c
-            .requests
-            .iter()
-            .chain(&c.covered)
-            .chain(&c.completed)
-            .chain(&c.deferred);
-        !body.trim().is_empty()
-            && sizes[0] > 0
-            && sizes
-                .iter()
-                .zip([64, 128, 64, 128])
-                .all(|(n, max)| *n <= max)
-            && c.completed.iter().all(|id| c.requests.contains(id))
-            && ids.all(|id| !id.is_empty() && id.len() <= 128)
-    };
-    (
-        body.trim_end(),
-        serde_json::from_str(raw).ok().filter(valid),
-    )
-}
-
-/// The disposition of a result for the instruction it answers, by the
-/// native rule (the old engine's `result_status_on`), from `[declared,
-/// covered, completed, deferred]`: a declaration that does not cover the
-/// instruction returns nothing; a completed request is returned; a deferred
-/// instruction is progress; anything else is an unconfirmed final, evidence
-/// that leaves the dependency open.
-#[must_use]
-pub fn disposition(result: [bool; 4]) -> Option<EventKind> {
-    match result {
-        [true, false, ..] => None,
-        [_, _, true, _] => Some(EventKind::Completed),
-        [true, _, _, true] => Some(EventKind::Progress),
-        _ => Some(EventKind::FinalUnconfirmed),
-    }
-}
-
 /// One event of an obligation (the versioned envelope both engines read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationEvent {
@@ -154,6 +61,72 @@ pub struct ObligationEvent {
     pub receipt: Option<String>,
     /// The engine that delivered it.
     pub delivered_by: Option<Engine>,
+}
+
+/// What the requester's receiver may do with an event before its effect
+/// (cross-check item 5). The first admission of an event's effect and the
+/// requester's withdrawal are ordered in the ledger, each decided and
+/// recorded in one transaction ([`FlagStore::effect_order`]): whichever
+/// came first stands, across restarts and either engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectAdmission {
+    /// Already delivered: its first receipt, which never changes.
+    Delivered(String),
+    /// Admitted, now or by an earlier pass, before any withdrawal: the
+    /// receiver applies the effect (idempotently, under its key for the
+    /// event) and records its receipt, even if a withdrawal follows.
+    Admitted,
+    /// The requester withdrew the obligation before any admission of this
+    /// event. Unless the receiver already holds an effect for it (carried by
+    /// a move), it records the suppression ([`FlagStore::deliver`] with a
+    /// `suppressed:<reason>` receipt); the event stays as the executor's
+    /// evidence and nothing is executed.
+    Withdrawn,
+}
+
+fn log_step(
+    tx: &rusqlite::Transaction<'_>,
+    obligation: &str,
+    event: Option<&str>,
+    step: &str,
+    now: u64,
+) -> Result<(), FlagError> {
+    tx.execute(
+        "INSERT INTO obligation_log(obligation, event_id, step, at) VALUES(?1, ?2, ?3, ?4)",
+        params![obligation, event, step, i(now)],
+    )?;
+    Ok(())
+}
+
+type Undelivered = Result<(String, String, String, bool), String>;
+
+/// An event not yet delivered, `(obligation, kind, state, admitted)`, read for the
+/// engine that owns its requester with no handover in progress; or its
+/// first receipt (`Err`) once delivered, whoever asks.
+fn undelivered(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    by: Engine,
+) -> Result<Undelivered, FlagError> {
+    let row: Option<(String, Option<String>, String, String, String, bool)> = tx
+        .query_row(
+            "SELECT e.obligation, e.receipt, e.kind, o.requester, o.state, EXISTS(SELECT 1 FROM obligation_log l
+                WHERE l.event_id = e.event_id AND l.step = 'admitted')
+             FROM obligation_events e JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1",
+            params![event_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?;
+    let (obligation, receipt, kind, requester, state, admitted) =
+        row.ok_or_else(|| FlagError::ObligationConflict(event_id.into()))?;
+    if let Some(receipt) = receipt {
+        return Ok(Err(receipt));
+    }
+    let requester = ConversationKey::new(requester);
+    if owner_in(tx, &requester)?.engine != by || handover_of(tx, &requester)?.is_some() {
+        return Err(FlagError::Conflict(requester));
+    }
+    Ok(Ok((obligation, kind, state, admitted)))
 }
 
 impl FlagStore {
@@ -239,12 +212,59 @@ impl FlagStore {
         Ok(out)
     }
 
+    /// Decides, in one transaction, whether the requester's owner may apply
+    /// an event's effect (cross-check item 5): its first receipt once
+    /// delivered; admitted when an earlier pass admitted it or the
+    /// obligation is not withdrawn (recorded now, ordered before any later
+    /// withdrawal); withdrawn when the withdrawal came first. Only the
+    /// engine that owns the requester, with no handover in progress, asks.
+    pub fn admit_effect(
+        &mut self,
+        event_id: &str,
+        by: Engine,
+        now: u64,
+    ) -> Result<EffectAdmission, FlagError> {
+        let tx = self.tx()?;
+        let (obligation, _, state, admitted) = match undelivered(&tx, event_id, by)? {
+            Ok(event) => event,
+            Err(receipt) => return Ok(EffectAdmission::Delivered(receipt)),
+        };
+        let admission = if admitted {
+            EffectAdmission::Admitted
+        } else if state == "withdrawn" {
+            EffectAdmission::Withdrawn
+        } else {
+            log_step(&tx, &obligation, Some(event_id), "admitted", now)?;
+            EffectAdmission::Admitted
+        };
+        tx.commit()?;
+        Ok(admission)
+    }
+
+    /// The ordered record of an obligation's admissions, withdrawal and
+    /// suppressions: `(step, event)`, oldest first (`admitted`,
+    /// `withdrawn`, `suppressed`).
+    pub fn effect_order(
+        &self,
+        obligation: &str,
+    ) -> Result<Vec<(String, Option<String>)>, FlagError> {
+        let mut q = self.conn.prepare(
+            "SELECT step, event_id FROM obligation_log WHERE obligation = ?1 ORDER BY seq",
+        )?;
+        let rows = q.query_map(params![obligation], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// Records the requester's receipt of an event, once. Only the engine
     /// that owns the requester (no handover in progress) delivers; a second
     /// delivery returns the first receipt. A completed event returns the
     /// obligation, unless the requester suppressed it (a receipt
     /// `suppressed:<reason>`: the request was withdrawn or no longer current,
-    /// review r9; the event stays as the executor's evidence).
+    /// review r9; the event stays as the executor's evidence). The receipt
+    /// is ordered with the withdrawal ([`FlagStore::admit_effect`]): a
+    /// suppression is recorded as such, and a receipt naming an effect
+    /// records that effect's admission if no pass recorded it (an effect a
+    /// move carried).
     pub fn deliver(
         &mut self,
         event_id: &str,
@@ -253,30 +273,21 @@ impl FlagStore {
         now: u64,
     ) -> Result<String, FlagError> {
         let tx = self.tx()?;
-        let row: Option<(String, Option<String>, String, String)> = tx
-            .query_row(
-                "SELECT e.obligation, e.receipt, e.kind, o.requester FROM obligation_events e
-                 JOIN obligations o ON o.id = e.obligation WHERE e.event_id = ?1",
-                params![event_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let Some((obligation, existing, kind, requester)) = row else {
-            return Err(FlagError::ObligationConflict(event_id.into()));
+        let (obligation, kind, _, admitted) = match undelivered(&tx, event_id, by)? {
+            Ok(event) => event,
+            Err(first) => return Ok(first),
         };
-        if let Some(existing) = existing {
-            tx.commit()?;
-            return Ok(existing);
-        }
-        let requester = ConversationKey::new(requester);
-        if owner_in(&tx, &requester)?.engine != by || handover_of(&tx, &requester)?.is_some() {
-            return Err(FlagError::Conflict(requester));
-        }
         tx.execute(
             "UPDATE obligation_events SET receipt = ?2, delivered_by = ?3, delivered_at = ?4 WHERE event_id = ?1",
             params![event_id, receipt, by.as_str(), i(now)],
         )?;
-        if kind == EventKind::Completed.as_str() && !receipt.starts_with("suppressed:") {
+        let suppressed = receipt.starts_with("suppressed:");
+        if suppressed {
+            log_step(&tx, &obligation, Some(event_id), "suppressed", now)?;
+        } else if !admitted {
+            log_step(&tx, &obligation, Some(event_id), "admitted", now)?;
+        }
+        if kind == EventKind::Completed.as_str() && !suppressed {
             tx.execute(
                 "UPDATE obligations SET state = 'returned' WHERE id = ?1 AND state = 'open'",
                 params![obligation],
@@ -288,7 +299,9 @@ impl FlagStore {
 
     /// The requester withdrew its open obligations (all of them, or one), by
     /// a stop or because its own store says so (review r10). Returns the ids
-    /// withdrawn now. An event delivered afterwards is suppressed.
+    /// withdrawn now, each recorded in order with the admissions: an event
+    /// not admitted before it is suppressed ([`FlagStore::admit_effect`]),
+    /// one admitted before it keeps its effect and receipt.
     pub fn withdraw(
         &mut self,
         requester: &ConversationKey,
@@ -304,6 +317,9 @@ impl FlagStore {
             let rows = q.query_map(params![requester.as_str(), only, i(now)], |r| r.get(0))?;
             rows.collect::<Result<Vec<String>, _>>()?
         };
+        for id in &ids {
+            log_step(&tx, id, None, "withdrawn", now)?;
+        }
         tx.commit()?;
         Ok(ids)
     }

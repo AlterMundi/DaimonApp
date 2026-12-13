@@ -30,6 +30,10 @@
 mod handover;
 mod journal;
 mod obligation;
+// The `<daimon-result>` contract the core reads too (cross-check item 8):
+// one source, compiled into both crates, so neither depends on the other.
+#[path = "../../daimon-core/src/declaration/result.rs"]
+mod result;
 mod store;
 
 use std::fmt;
@@ -38,8 +42,14 @@ use serde::{Deserialize, Serialize};
 
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use obligation::{
-    Declaration, EventKind, Obligation, ObligationEvent, declaration, disposition,
+pub use obligation::{EffectAdmission, Obligation, ObligationEvent};
+// The shared contract: `EventKind` is its `Disposition`, `declaration` its
+// reader, `disposition` its rule (the old engine computes the rule's four
+// inputs from its records), `declared_disposition` the rule applied to a
+// declaration.
+pub use result::{
+    Declaration, Disposition as EventKind, disposition as declared_disposition,
+    rule as disposition, split as declaration,
 };
 pub use store::FlagStore;
 

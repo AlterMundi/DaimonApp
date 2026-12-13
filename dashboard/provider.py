@@ -227,6 +227,8 @@ class Provider:
         self.receiver = tomllib.loads(self.receiver_bytes.decode())
         self.selected_binding = receiving_authority(self.receiver)
         self.binding_bytes = self.selected_binding
+        # Exact receiver bytes last verified against this selected binding.
+        self.verified_receiver = (self.receiver_bytes, self.selected_binding)
         self.human = int(self.receiver['session_control']['human_id'])
         self.telegram_split_path = None
         self.telegram_split = None
@@ -243,14 +245,21 @@ class Provider:
         self.host = Host(config.get('storage', {'Host': '/'}))
 
     def assert_binding(self):
+        # Every request and receiver tick checks the binding several times; a
+        # large receiver profile (an expression pack) costs ~20 ms of pure-Python
+        # TOML parsing per check. Re-read the bytes every time but parse them
+        # only when they differ from the bytes that last matched the binding.
         try:
-            current = receiving_authority(tomllib.loads(self.receiver_path.read_text()))
+            raw = self.receiver_path.read_bytes()
+            current = (self.selected_binding if (raw, self.selected_binding) == self.verified_receiver
+                       else receiving_authority(tomllib.loads(raw.decode())))
             if self.telegram_split_path is not None and read_json(self.telegram_split_path) != self.telegram_split:
                 raise ValueError('Sessions Telegram binding changed')
         except (OSError, ValueError):
             raise ProviderUnavailable('Receiving configuration unavailable') from None
         if current != self.selected_binding:
             raise ProviderUnavailable('Receiving grant changed; operator must requalify the dashboard')
+        self.verified_receiver = (raw, current)
 
     def close(self):
         if self.native:
