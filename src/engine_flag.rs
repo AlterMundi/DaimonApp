@@ -345,6 +345,11 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// One obligation of the ledger by its id (none without a flag).
+    pub(crate) fn obligation(&self, id: &str) -> Result<Option<Obligation>> {
+        Ok(self.with(|s| s.obligation(id))?.flatten())
+    }
+
     /// Records an obligation this engine hands to the other one.
     pub(crate) fn register_obligation(&self, obligation: &Obligation) -> Result<()> {
         if !self.obligation_engaged(obligation)? {

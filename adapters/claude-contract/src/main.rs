@@ -113,6 +113,12 @@ pub fn common_args(
         a.push("--model".into());
         a.push(m.into());
     }
+    // The session's reasoning effort (low, medium, high, xhigh, max), given
+    // by the entry's configuration like the model.
+    if let Some(e) = kit.args.option("effort") {
+        a.push("--effort".into());
+        a.push(e.into());
+    }
     Ok(a)
 }
 

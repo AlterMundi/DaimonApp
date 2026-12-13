@@ -261,6 +261,7 @@ pub(super) async fn engine_flag_loop(app: App) {
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
         deliver_flag_returns(&app).await;
+        answer_flag_obligations(&app);
         if let Err(error) = app
             .shared
             .engine_flag
@@ -642,9 +643,17 @@ async fn deliver_flag_returns(app: &App) {
             request: TurnRequest {
                 session_key: key,
                 from_user_id: human,
-                prompt: format!(
-                    "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-                ),
+                // A consultation from the new core (rewrite entry): its
+                // final answer returns to the asking conversation through
+                // the obligation ledger (answer_flag_obligations).
+                prompt: match dedup.strip_prefix("obligation:") {
+                    Some(obligation) => format!(
+                        "A consultation from another conversation (attributed internal evidence, not human speech). Your final answer to this turn is returned to it. [obligation {obligation}]\n\n{text}"
+                    ),
+                    None => format!(
+                        "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+                    ),
+                },
                 runtime_instructions: None,
                 attachments: vec![],
                 review_mode: None,
@@ -667,6 +676,70 @@ async fn deliver_flag_returns(app: &App) {
         };
         if worker.sender.send(queued).is_err() {
             tracing::error!(dedup, "Retained return handed but its worker is gone");
+        }
+    }
+}
+
+/// Core rewrite entry (docs/core-rewrite-entry.md): a consultation the new
+/// core sent to a conversation of this engine was retained and handed to a
+/// turn (`obligation:<id>`). Once that turn has ended, its final answer is
+/// one event of the obligation in the ledger, classified by the shared rule;
+/// the new core delivers it to the asking conversation. A turn that ended
+/// without an answer returns that it could not answer, so the asking side
+/// never waits on a turn that is gone.
+fn answer_flag_obligations(app: &App) {
+    use daimon_engine_flag::EventKind;
+    let due = match app.shared.store.engine_flag_obligation_answers() {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::warn!("Consultation answers unavailable: {error:#}");
+            return;
+        }
+    };
+    for crate::store::ObligationAnswer {
+        dedup,
+        obligation,
+        turn,
+        status,
+        answer,
+    } in due
+    {
+        let Ok(Some(o)) = app.shared.engine_flag.obligation(&obligation) else {
+            tracing::warn!(%obligation, "Consultation answer kept: its obligation is not in the ledger");
+            continue;
+        };
+        let (kind, text) = match answer.filter(|a| status == "completed" && !a.trim().is_empty()) {
+            Some(answer) => {
+                let (body, claim) = daimon_engine_flag::declaration(&answer);
+                let claim = claim.as_ref();
+                let kind = daimon_engine_flag::disposition([
+                    claim.is_some(),
+                    claim.is_some_and(|c| {
+                        c.covered.contains(&o.instruction) || c.requests.contains(&o.id)
+                    }),
+                    claim.is_some_and(|c| c.completed.contains(&o.id)),
+                    claim.is_some_and(|c| c.deferred.contains(&o.instruction)),
+                ])
+                .unwrap_or(EventKind::FinalUnconfirmed);
+                (kind, body.trim().to_string())
+            }
+            None => (
+                EventKind::FinalUnconfirmed,
+                format!("The consulted conversation's turn ended {status} without an answer."),
+            ),
+        };
+        let event = format!("{obligation}:{}:old-turn-{turn}", kind.as_str());
+        let body = serde_json::json!({"text": text, "history": format!("old-turn:{turn}")});
+        if let Err(error) = app
+            .shared
+            .engine_flag
+            .emit_obligation_event(&o, &event, kind, &body)
+        {
+            tracing::warn!(%event, "Consultation answer not in the ledger yet: {error:#}");
+            continue;
+        }
+        if let Err(error) = app.shared.store.engine_flag_return_answered(&dedup) {
+            tracing::warn!(%event, "Consultation answer recorded but not marked: {error:#}");
         }
     }
 }

@@ -1,0 +1,91 @@
+//! Replies on the conversation's Telegram home, through the loopback Bot
+//! API relay (it holds the token and lets through only this chat and
+//! thread). One write per chat per `telegram_pacing_ms`; a 429 holds every
+//! write until it lifts. No drafts and no reactions: the projection of a
+//! running turn is not part of this entry yet.
+
+use std::time::{Duration, Instant};
+
+use daimon_core::host::HostHandle;
+use daimon_core::model::Surface;
+use serde_json::{Value, json};
+
+use crate::http::{self, Sent};
+use crate::{Config, call};
+
+/// The send loop: woken by every core change.
+pub(crate) fn run(handle: &HostHandle, config: &Config) {
+    let Some(wake) = call(handle, |core, _| core.wake()) else {
+        return;
+    };
+    let pacing = Duration::from_millis(config.telegram_pacing_ms);
+    let mut last: Option<Instant> = None;
+    let mut blocked_until: Option<Instant> = None;
+    let mut seen = wake.seen();
+    loop {
+        let pending =
+            call(handle, |core, _| core.pending_deliveries(Surface::Telegram)).unwrap_or_default();
+        let mut held = false;
+        for d in pending {
+            let now = Instant::now();
+            if blocked_until.is_some_and(|u| now < u)
+                || last.is_some_and(|l| now.duration_since(l) < pacing)
+            {
+                held = true;
+                break;
+            }
+            let id = d.id.clone();
+            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
+                return;
+            }
+            let (chat, thread) = d
+                .destination
+                .conversation
+                .split_once(':')
+                .unwrap_or(("0", "0"));
+            let mut body = json!({
+                "chat_id": chat.parse::<i64>().unwrap_or(0),
+                "message_thread_id": thread.parse::<i64>().unwrap_or(0),
+                "text": d.text,
+            });
+            if let Some(m) = d
+                .destination
+                .message
+                .as_ref()
+                .and_then(|m| m.parse::<i64>().ok())
+            {
+                body["reply_parameters"] =
+                    json!({ "message_id": m, "allow_sending_without_reply": true });
+            }
+            let sent = http::post(
+                &format!("{}/sendMessage", config.telegram),
+                &body.to_string(),
+                Duration::from_secs(10),
+            );
+            last = Some(Instant::now());
+            if let Sent::Answered { status: 429, body } = &sent {
+                let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let secs = v["parameters"]["retry_after"].as_u64().unwrap_or(1).max(1);
+                blocked_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
+            let id = d.id.clone();
+            let _ = call(handle, move |core, now| match sent {
+                Sent::Answered { status: 200, body } => {
+                    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                    let message = v["result"]["message_id"].as_i64().map(|m| m.to_string());
+                    core.delivery_published(now, &id, message)
+                }
+                // Not written: owed again.
+                Sent::Answered { .. } | Sent::Refused => core.delivery_unsent(now, &id),
+                // Written, no answer: uncertain, the human resolves it.
+                Sent::Unacknowledged => core.delivery_unacknowledged(now, &id),
+            });
+        }
+        let timeout = if held {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
+        seen = wake.wait(seen, timeout);
+    }
+}

@@ -34,6 +34,9 @@ PARTS = [
      ['adapters/kit/src', 'adapters/claude-contract/src', 'adapters/codex-contract/src', 'adapters/acp-contract/src'], 4_500, 'adapter'),
     ('module: attention (heartbeat, alerts, inbox, mailbox)', ['modules/attention/src'], 3_000, 'module'),
     ('modules together', ['modules'], 30_000, 'modules'),
+    # The production entry (docs/core-rewrite-entry.md): flag-journal ingress,
+    # Telegram replies through the relay, the obligation ledger both ways.
+    ('production entry', ['crates/daimon-entry/src'], 1_500, 'entry'),
     ('test entry (test-only)', ['crates/daimon-test-entry/src'], None, 'test'),
     ('core tests', ['crates/daimon-core/tests'], None, 'test'),
     ('conformance suite', ['tests/adapter_conformance/src', 'tests/adapter_conformance/tests'], None, 'test'),

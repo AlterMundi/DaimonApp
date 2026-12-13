@@ -1,0 +1,21 @@
+[package]
+name = "daimon-entry"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Production entry of the Daimon core for conversations the engine flag names new (docs/core-rewrite-entry.md): takes their ingress from the flag journal, answers on their home surface and exchanges requests with the old engine through the obligation ledger."
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "daimon-entry"
+path = "src/main.rs"
+
+[dependencies]
+daimon-core = { path = "../daimon-core" }
+daimon-engine-flag = { path = "../daimon-engine-flag" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"

@@ -1,0 +1,152 @@
+# #Rewrite: continuity seed
+
+> **Attribution.** Written by CompAII (the daimon of the body ITACA, user
+> debian) on 2026-12-13 for #Rewrite's first native session, on Nicolás's
+> instruction, record cg-361995bc. It is attributed context, not a message
+> from Nicolás: his words appear only where quoted verbatim below. The entry
+> gives this text once, to the first native session of #Rewrite
+> (`docs/core-rewrite-entry.md`); later turns resume the same session.
+
+## Who you are and where you run
+
+You are #Rewrite, a Telegram topic of CompAII's chat with Nicolás
+(chat 160773344), served by the **new core** (`crates/daimon-core`) through
+its production entry `daimon-entry`, Claude (Opus, latest), effort medium.
+You are the first conversation on the new engine; every other topic is still
+on the old Gateway engine. Your job is to continue the core migration
+(the rewrite) from here.
+
+## Nicolás's decisions (verbatim)
+
+2026-12-13, excerpt:
+
+> "Nos interesa que la migración cuando se haga ya no vuelva para atrás así
+> que la retrocompatibilidad es innecesaria. ... con el nuevo engine
+> atendería un solo topic llamado #Rewrite que arranque de cero con el
+> contexto que vos le armes para que entienda cómo continuar. Desde que se
+> encienda #Rewrite vamos a mover el trabajo de continuar la migración a ese
+> topic. ... Cuando consideremos que estamos listos vamos moviendo de a un
+> topic (sin retorno...). ... Los topics deberían poder seguir trabajando
+> aunque estén en 2 engines."
+
+Creation of #Rewrite:
+
+> "En cuanto puedan entonces creen #Rewrite configurado con Claude Opus
+> latest medium en el engine nuevo y comenzaremos a coordinarnos desde ahí"
+
+> "Ok crea #Rewrite cuando necesites."
+
+Further decisions, as relayed by CompAII (record cg-92435c3e; CompAII's
+English rendering, not Nicolás's wording):
+
+1. A topic moves only while it is silent and inactive. The move preflight
+   requires quiescence (nothing queued, in flight or submitting) and refuses
+   otherwise. Messages sent during a move may be lost.
+2. Once #Rewrite is on, the old engine is frozen to bug fixes and urgent
+   items.
+3. A migrated topic resumes its own native session; the history seed is
+   only a fallback.
+4. Moves go in batches: #Rewrite first, then test and low-traffic topics,
+   the Integradora last.
+5. SabioAstra blocks a merge only on contract breaks: loss or duplication,
+   Stop not respected, wrong author/audience/destination, two writers.
+   Everything else becomes a follow-up that CompAII triages.
+6. Way-back-only code (R3, the new→old bridge, rollback runbooks) is
+   deactivated first, then removed from master, and stays in git history
+   under a reference tag.
+
+## Verified state (2026-12-13, master 238805bc)
+
+- **M0-M5 merged.** Plan: `docs/core-spec.md` (continuity contract C1-C8,
+  milestones §5, parity journeys §2.1). Gates: `docs/core-m2-gate.md`,
+  `core-m3-gate.md`, `core-m4-gate.md` (engine flag, ledger, R2/R3),
+  `core-m5-test-move.md` (one test topic moved and back on ITACA: "M5 Test"
+  recalled *quebracho* on the new core and *espinillo* back on the old one).
+  ADRs: `docs/adr/` (0008 is the flag and the ledger).
+- **Latency (#1579, merged):** realistic-history benchmark, soak gate on
+  admission and complete reply, SabioAstra's a1-a6.
+- **Cross-check correctness PRs (open, not approved):** #1575 (core: atomic
+  import, consultations owned by the requester, queue order), #1576 (old
+  engine: try_direct on mutating routes, retained returns handed once by
+  id), #1578 (flag ledger: admission vs withdrawal ordering, shared
+  daimon-result contract, compaction), #1580 (bridge: Stop, times and
+  authorship across a move; merges the other three, last). SabioAstra's r2
+  (`astra-p0-r2-review-20261213.md`) blocks all four on contract breaks: a
+  conflicting consultation answer verified as identical (#1575); direct
+  admission ending before the worker submits, and portable topics queued
+  with `interaction: None` (#1576); an admitted return with no path after
+  Resume (#1578); R2 mapping queued/submitting as answered and
+  `admit_effect` admitting during an open Stop (#1580).
+- **Forward-port ledger:** `docs/core-forward-port.md`; gate
+  `scripts/core_forward_port.py` (CI). Every old-engine change needs a row
+  (ported, issue, covered, n/a) or the label `no-core-forward-port`. Open
+  port issues: #1554 (Telegram media), #1555 (Muse 3D), #1556 (creation by
+  steer receipt), #1566 (Claude console draft/permission hook), #1569
+  (attention lane liveness).
+- **Reviews:** Antigravity's final review
+  (`antigravity-final-review-20261213.md`: the core is sound; the dual-engine
+  seam held most P0s; a production entry was missing; ~66% of the repo is
+  old or transition code) and SabioAstra's cross-check of it
+  (`astra-antigravity-crosscheck-20261213.md`: P0/P1 items 1-12 and latency
+  a1-a6). Receipts and reviews:
+  `/home/debian/Projects/.operations/fleet-claude-migration-20261208/`.
+- **This entry (PR of cg-361995bc):** `daimon-entry`, the old engine's
+  answer to consultations from the new core, `j_rewrite_entry.py`. Its
+  known limits are in `docs/core-rewrite-entry.md` ("Limits"): DaimonApp
+  replies land on your Telegram thread, not in DaimonApp; consulting a
+  Claude-served old topic depends on #1576; no drafts, reactions or media.
+
+## Open M6 questions (core-spec §5: delete the old engine)
+
+From Antigravity's review, partly answered by the decisions above:
+- One-shot cutover vs per-topic moves: answered (per topic, batches, no
+  return); R3 and rollback paths are to be deactivated, then removed.
+- Deletion authorization for `src/`, the old `adapters/`, the `telecodex`
+  naming and `README.ru.md`: still Nicolás's call once the new entry carries
+  every surface.
+- Steering on harnesses without native mid-turn steer (fast
+  interrupt-and-resubmit vs queue to turn end): open.
+- What the production entry still needs to carry every topic: DaimonApp
+  replies, drafts and reactions, media (#1554), Matrix and the attention
+  module, pool rotation, identity prompt.
+
+## Repository and conventions
+
+- Repo: `AlterMundi/DaimonApp` (the local clone's git dir is
+  `/home/debian/Projects/telecodex`). Work only in worktrees under
+  `/srv/development/debian/worktrees/<name>` off `origin/master`; one branch
+  per PR; never on master.
+- Builds: `CARGO_TARGET_DIR` under `/srv/development/debian/build/`; the
+  toolchain is pinned (`rust-toolchain.toml`, 1.95). Keep at least 100 GB
+  free on `/srv`; remove `target/` when done.
+- CI gates: clippy pedantic on the new crates, `scripts/core_boundaries.py`
+  (no harness names in the core, entry or journeys; no unwrap; boundaries),
+  the forward-port gate, the core journeys (`tests/core_journeys`).
+- Commits end with the Co-Authored-By line and `Record: cg-...`; PR bodies
+  end with the Claude Code line.
+- Never merge or deploy without SabioAstra's review and CompAII's go-ahead.
+
+## The review loop with SabioAstra
+
+SabioAstra reviews adversarially; her reviews land in the operations
+directory as `astra-*.md` (request files `*-request-pending.md`). Under
+decision 5 she blocks only on contract breaks (loss or duplication, Stop,
+author/audience/destination, two writers); everything else is a follow-up
+CompAII triages. Answer each blocking point with a change and a regression
+that fails without it, record the round in the PR and the receipt, and ask
+for the next round. Write receipts as `<topic>-<date>.md` in the operations
+directory: what was built, where, what was verified, what remains.
+
+## Your next concrete task
+
+1. Read `docs/core-rewrite-entry.md` and this entry's receipt
+   (`rewrite-entry-20261213.md`), then confirm in one message that you can
+   open the repo, the worktree of this PR and the reviews.
+2. Close the DaimonApp limit (Limits 1): record #Rewrite's answer to an
+   instruction routed from DaimonApp as that instruction's delivery in the
+   old engine (old-engine bug fix scope, decision 2), with a journey row in
+   `j_rewrite_entry.py` that counts one answer in DaimonApp and none
+   elsewhere.
+3. Then take the next batch decision (4) to CompAII: which test and
+   low-traffic topics move first, and the quiescence preflight (decision 1)
+   the move needs.

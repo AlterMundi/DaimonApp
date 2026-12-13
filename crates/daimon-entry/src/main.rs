@@ -1,0 +1,387 @@
+//! # daimon-entry
+//!
+//! The production entry of the new core (docs/core-rewrite-entry.md). It
+//! serves exactly the conversations the engine flag names `new`, today one:
+//! #Rewrite. The old engine stays the only Telegram poller and the only
+//! DaimonApp backend; because the flag's owner record names the new core
+//! from the conversation's creation, every entry point of the old engine
+//! journals the conversation's ingress instead of serving it. This entry:
+//!
+//! - takes those items from the flag journal (claim, apply once, ack; after
+//!   a crash what it reserved and did not confirm is applied again);
+//! - answers on the conversation's Telegram home through a loopback Bot API
+//!   relay that holds the token;
+//! - executes session requests from old-engine conversations and returns
+//!   their results as ledger events, and sends its own consultations of
+//!   old-engine conversations as ledger obligations (the old engine answers
+//!   them as events);
+//! - refuses to start unless the flag names it the owner: one writer.
+//!
+//! There is no handover, no way back and no direct ingress: moving a
+//! conversation back is not a path this entry offers (Nicolás, 2026-12-13).
+//!
+//! `daimon-entry <config.json>`; see [`Config`]. When ready it writes
+//! `{"status": "127.0.0.1:PORT", "pid": N}` to `ready_file`.
+//! Status (loopback): `GET /v1/health`, `GET /v1/observe`.
+
+#![forbid(unsafe_code)]
+
+mod http;
+mod ingress;
+mod ledger;
+mod telegram;
+
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use daimon_core::engine::NewConversation;
+use daimon_core::host::{Host, HostHandle, Launcher};
+use daimon_core::ids::{ConversationId, HarnessName, HumanId, SessionId, SystemClock, Timestamp};
+use daimon_core::model::{Author, Embodiment};
+use daimon_core::{Core, CoreConfig, CoreError, Store};
+use daimon_engine_flag::{ConversationKey, Engine, FlagStore};
+use serde::Deserialize;
+use serde_json::json;
+
+/// The owner name of the conversation this entry serves.
+pub(crate) const LOCAL: &str = "daimon-entry";
+/// The owner name of the copies of old-engine conversations it may consult:
+/// retired here at once, never served.
+pub(crate) const REMOTE: &str = "old-engine";
+
+/// The entry's configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Config {
+    /// Core store, adapter state and the conversation's workspace.
+    pub dir: PathBuf,
+    /// The adapter executable and profile.
+    pub adapter: AdapterFile,
+    /// The conversation this entry serves.
+    pub conversation: Home,
+    /// Old-engine conversations it may consult (`CHAT:THREAD` and a name).
+    #[serde(default)]
+    pub remote: Vec<Remote>,
+    /// The engine flag store shared with the old engine.
+    pub flag_store: PathBuf,
+    /// The loopback Bot API relay base (`http://127.0.0.1:PORT/bot`).
+    pub telegram: String,
+    /// Telegram writes per chat at most once per this many milliseconds.
+    #[serde(default = "pacing")]
+    pub telegram_pacing_ms: u64,
+    /// Loopback address of the status port (`127.0.0.1:0` picks one).
+    pub status: String,
+    /// Where readiness is written.
+    pub ready_file: PathBuf,
+    /// The paired human (Telegram user id).
+    pub human: String,
+    /// Being and body names the session is served as.
+    pub being: String,
+    /// The body.
+    pub embodiment: String,
+    /// Core tunables.
+    #[serde(default)]
+    pub core: Tunables,
+}
+
+fn pacing() -> u64 {
+    1_000
+}
+
+/// The adapter a session runs with.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdapterFile {
+    program: PathBuf,
+    profile: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+/// The conversation this entry serves.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Home {
+    /// `CHAT:THREAD`, the key the flag and the old engine use.
+    pub id: String,
+    /// Its title, given to the conversations it asks.
+    pub name: String,
+    /// The harness name the adapter serves.
+    pub harness: String,
+    /// The continuity seed of its first native session (read once, when the
+    /// conversation is created here).
+    #[serde(default)]
+    pub seed_file: Option<PathBuf>,
+}
+
+impl Home {
+    /// The Telegram chat and thread of its home.
+    pub fn telegram(&self) -> Option<(i64, i64)> {
+        let (c, t) = self.id.split_once(':')?;
+        Some((c.parse().ok()?, t.parse().ok()?))
+    }
+}
+
+/// An old-engine conversation this one may consult.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Remote {
+    /// `CHAT:THREAD`.
+    pub id: String,
+}
+
+/// Core tunables (milliseconds).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_field_names)]
+pub(crate) struct Tunables {
+    turn_deadline_ms: Option<u64>,
+    interrupt_grace_ms: Option<u64>,
+    retry_backoff_ms: Option<u64>,
+    consultation_deadline_ms: Option<u64>,
+}
+
+struct EntryLauncher {
+    adapter: AdapterFile,
+    state_dir: PathBuf,
+}
+
+impl Launcher for EntryLauncher {
+    fn command(&self, _session: &SessionId, harness: &HarnessName) -> Option<Command> {
+        let mut cmd = Command::new(&self.adapter.program);
+        cmd.arg("--harness")
+            .arg(harness.as_str())
+            .arg("--profile")
+            .arg(&self.adapter.profile)
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .args(&self.adapter.args)
+            .env_clear();
+        Some(cmd)
+    }
+}
+
+/// The flag store as this entry uses it (one connection, serialized).
+pub(crate) struct Flag(Mutex<FlagStore>);
+
+impl Flag {
+    /// Runs `f` on the store; `None` when the lock is poisoned.
+    pub fn with<R>(&self, f: impl FnOnce(&mut FlagStore) -> R) -> Option<R> {
+        self.0.lock().ok().map(|mut s| f(&mut s))
+    }
+}
+
+/// Milliseconds since the epoch.
+pub(crate) fn now() -> u64 {
+    Timestamp::now().0
+}
+
+/// One core operation on the host's thread.
+pub(crate) fn call<R: Send + 'static>(
+    handle: &HostHandle,
+    f: impl FnOnce(&mut Core, Timestamp) -> R + Send + 'static,
+) -> Option<R> {
+    handle.call(move |host: &mut Host| {
+        let now = host.now();
+        f(&mut host.core, now)
+    })
+}
+
+/// The paired human as an author.
+pub(crate) fn human(config: &Config) -> Author {
+    Author::Human {
+        id: HumanId::new(&config.human),
+    }
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap_or_else(|| {
+        eprintln!("usage: daimon-entry <config.json>");
+        std::process::exit(2);
+    });
+    let config: Config = match std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("bad config: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(config) {
+        eprintln!("daimon-entry failed: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn core_config(config: &Config) -> CoreConfig {
+    let d = CoreConfig::default();
+    let t = &config.core;
+    CoreConfig {
+        turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
+        interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
+        retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
+        consultation_deadline_ms: t
+            .consultation_deadline_ms
+            .unwrap_or(d.consultation_deadline_ms),
+        // Ids never collide with the old engine's or a test entry's.
+        id_space: "e".into(),
+        ..d
+    }
+}
+
+/// Creates the served conversation (seeded, once) and the retired copies of
+/// the old-engine conversations it may consult.
+fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(), CoreError> {
+    let now = Timestamp::now();
+    let embodiment = Embodiment {
+        being: config.being.clone(),
+        embodiment: config.embodiment.clone(),
+    };
+    let home = ConversationId::new(&config.conversation.id);
+    let workspace = config.dir.join("workspace");
+    let _ = std::fs::create_dir_all(&workspace);
+    let fresh = match core.create_conversation(
+        now,
+        NewConversation {
+            id: home.clone(),
+            owner: LOCAL.into(),
+            participants: vec![HumanId::new(&config.human)],
+            workspace: workspace.display().to_string(),
+            embodiment: embodiment.clone(),
+            arbiter: false,
+        },
+    ) {
+        Ok(()) => true,
+        Err(CoreError::ConversationExists(_)) => false,
+        Err(e) => return Err(e),
+    };
+    if fresh {
+        // The seed goes to the first native session only; a restart resumes
+        // that session (the adapter's native session id is in the store).
+        core.select_harness(
+            now,
+            &home,
+            HarnessName::new(&config.conversation.harness),
+            human(config),
+            seed,
+        )?;
+    }
+    for r in &config.remote {
+        let id = ConversationId::new(&r.id);
+        match core.create_conversation(
+            now,
+            NewConversation {
+                id: id.clone(),
+                owner: REMOTE.into(),
+                participants: vec![HumanId::new(&config.human)],
+                workspace: workspace.display().to_string(),
+                embodiment: embodiment.clone(),
+                arbiter: false,
+            },
+        ) {
+            Ok(()) | Err(CoreError::ConversationExists(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let dormant = core
+            .holds_of(&id)
+            .iter()
+            .any(|h| h.owner == daimon_core::engine::DORMANT_HOLD);
+        if !dormant {
+            core.retire_conversation(now, &id, REMOTE)?;
+        }
+    }
+    core.set_reachable(
+        now,
+        &home,
+        config
+            .remote
+            .iter()
+            .map(|r| ConversationId::new(&r.id))
+            .collect(),
+    )
+}
+
+fn seed_text(config: &Config) -> Result<Option<String>, String> {
+    config
+        .conversation
+        .seed_file
+        .as_ref()
+        .map(|p| std::fs::read_to_string(p).map_err(|e| format!("seed {}: {e}", p.display())))
+        .transpose()
+}
+
+fn run(config: Config) -> Result<(), String> {
+    std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
+    let key = ConversationKey::new(&config.conversation.id);
+    let mut store = FlagStore::open(&config.flag_store).map_err(|e| e.to_string())?;
+    // One writer: the flag must name this core the owner before it serves.
+    let owner = store.owner(&key).map_err(|e| e.to_string())?;
+    if owner.engine != Engine::New {
+        return Err(format!(
+            "the engine flag names {} the owner of {key}; assign it to new first (runbook)",
+            owner.engine
+        ));
+    }
+    if store.handover(&key).map_err(|e| e.to_string())?.is_some() {
+        return Err(format!("{key} has a handover in progress"));
+    }
+    // An earlier process's handlers are gone: their direct admissions stop
+    // holding anything.
+    store
+        .release_engine_admissions(Engine::New)
+        .map_err(|e| e.to_string())?;
+    let flag = Arc::new(Flag(Mutex::new(store)));
+    ledger::install(flag.clone());
+
+    let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
+    let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
+        .map_err(|e| e.to_string())?;
+    prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
+    let launcher = EntryLauncher {
+        adapter: config.adapter.clone(),
+        state_dir: config.dir.join("adapter"),
+    };
+    let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
+    let handle = host.handle();
+    let config = Arc::new(config);
+
+    {
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || ingress::run(&handle, &config, &flag));
+    }
+    {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || telegram::run(&handle, &config));
+    }
+    let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    {
+        let handle = handle.clone();
+        std::thread::spawn(move || http::serve(&listener, move |req| status(&handle, req)));
+    }
+    let mut ready = std::fs::File::create(&config.ready_file).map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        ready,
+        "{}",
+        json!({ "status": addr.to_string(), "pid": std::process::id() })
+    );
+    host.run(|| false).map_err(|e| e.to_string())
+}
+
+fn status(handle: &HostHandle, req: &http::Request) -> (u16, String) {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/health") => (200, json!({ "ok": true }).to_string()),
+        ("GET", "/v1/observe") => {
+            match call(handle, |core, _| serde_json::to_value(core.observe())) {
+                Some(Ok(v)) => (200, v.to_string()),
+                _ => (500, json!({ "error": "observe failed" }).to_string()),
+            }
+        }
+        _ => (404, json!({ "error": "not found" }).to_string()),
+    }
+}
