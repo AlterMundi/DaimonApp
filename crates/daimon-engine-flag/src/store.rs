@@ -5,7 +5,8 @@
 //! Retention (§6.7): owner records are one row per moved conversation;
 //! handover records end at release or abort (their history is a few rows per
 //! move); journal items are deleted by [`FlagStore::compact`] once their
-//! owner has claimed them and they are older than the retention given.
+//! owner has claimed and applied them and they are older than the
+//! retention given.
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,7 +18,35 @@ use crate::handover::{Handover, Step, StopOutcome, WriterEvidence};
 use crate::journal::{Admission, EntryPoint, IngressKind, JournalEntry};
 use crate::{ConversationKey, Engine, FlagError, Owner};
 
-const SCHEMA_VERSION: &str = "1";
+/// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
+/// migrated onto stores created before them, and the ordered
+/// `obligation_log` (cross-check items 5 and 9).
+const SCHEMA_VERSION: &str = "2";
+
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
+        revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+        entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
+        taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
+     CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
+        PRIMARY KEY(conversation, engine));
+     CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
+        from_engine TEXT NOT NULL, to_engine TEXT NOT NULL, expected_revision INTEGER NOT NULL,
+        step TEXT NOT NULL, position INTEGER, bundle TEXT, writer TEXT,
+        lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+        at INTEGER NOT NULL, event TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
+        engine TEXT NOT NULL, until INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
+        instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
+        epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER);
+     CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
+        kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
+        receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
+     CREATE TABLE IF NOT EXISTS obligation_log(seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        obligation TEXT NOT NULL REFERENCES obligations(id), event_id TEXT, step TEXT NOT NULL, at INTEGER NOT NULL);";
 
 /// The flag store.
 pub struct FlagStore {
@@ -261,35 +290,40 @@ impl FlagStore {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self, FlagError> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
-                revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
-                entry TEXT NOT NULL, kind TEXT NOT NULL, dedup TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL,
-                taken_by TEXT, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(conversation, dedup));
-             CREATE TABLE IF NOT EXISTS cursors(conversation TEXT NOT NULL, engine TEXT NOT NULL, position INTEGER NOT NULL,
-                PRIMARY KEY(conversation, engine));
-             CREATE TABLE IF NOT EXISTS handovers(id TEXT NOT NULL UNIQUE, conversation TEXT PRIMARY KEY,
-                from_engine TEXT NOT NULL, to_engine TEXT NOT NULL, expected_revision INTEGER NOT NULL,
-                step TEXT NOT NULL, position INTEGER, bundle TEXT, writer TEXT,
-                lease_until INTEGER NOT NULL, started_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
-                at INTEGER NOT NULL, event TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation TEXT NOT NULL,
-                engine TEXT NOT NULL, until INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
-                instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
-                epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER);
-             CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
-                kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
-                receipt TEXT, delivered_by TEXT, delivered_at INTEGER);",
-        )?;
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema', ?1) ON CONFLICT(key) DO NOTHING",
+    /// Creates the schema, or migrates a store created by an earlier
+    /// version, in one transaction: a failure leaves the file as it was.
+    fn init(mut conn: Connection) -> Result<Self, FlagError> {
+        // Foreign keys on, and checked (the obligation events and log
+        // reference their obligation): the bundled SQLite has them on by
+        // default; another build, or a connection inside a transaction, may
+        // not (cross-check item 9).
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        if conn.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i64>(0))? != 1 {
+            return Err(FlagError::Corrupt("foreign keys are not enforced".into()));
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        // Columns added after the table was first created: `CREATE TABLE IF
+        // NOT EXISTS` leaves an existing table as it was (cross-check item
+        // 9). Existing rows, their ids and receipts, stay as they are.
+        for (column, definition) in [
+            ("epoch", "TEXT NOT NULL DEFAULT ''"),
+            ("withdrawn_at", "INTEGER"),
+        ] {
+            let sql =
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('obligations') WHERE name = ?1)";
+            if !tx.query_row(sql, [column], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE obligations ADD COLUMN {column} {definition}"
+                ))?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES('schema', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE meta.value <> excluded.value",
             params![SCHEMA_VERSION],
         )?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -678,11 +712,13 @@ impl FlagStore {
     }
 
     /// Deletes journal items older than `keep_ms` that their owner already
-    /// claimed, outside any handover. Returns how many.
+    /// claimed and applied, outside any handover. Returns how many. A
+    /// claimed item not yet applied stays: its engine applies it again
+    /// after a crash or a failed pass (cross-check item 3).
     pub fn compact(&mut self, now: u64, keep_ms: u64) -> Result<u64, FlagError> {
         let tx = self.tx()?;
         let n = tx.execute(
-            "DELETE FROM journal WHERE at < ?1
+            "DELETE FROM journal WHERE at < ?1 AND applied = 1
                AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = journal.conversation)
                AND seq <= COALESCE((SELECT position FROM cursors c WHERE c.conversation = journal.conversation
                    AND c.engine = COALESCE((SELECT engine FROM owners o WHERE o.conversation = journal.conversation), 'old')), 0)",
@@ -997,4 +1033,15 @@ impl FlagStore {
         tx.commit()?;
         Ok(())
     }
+}
+
+/// The open fails when foreign keys cannot be turned on (here: a connection
+/// already inside a transaction, where the pragma is a no-op).
+#[cfg(test)]
+#[test]
+fn a_store_without_foreign_keys_does_not_open() -> Result<(), FlagError> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;")?;
+    assert!(matches!(FlagStore::init(conn), Err(FlagError::Corrupt(_))));
+    Ok(())
 }
