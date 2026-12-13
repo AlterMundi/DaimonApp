@@ -691,10 +691,15 @@ class Sessions2:
         os.environ['DAIMON_TEST_WITHDRAW_FAILS'] = str(self.withdraw_fails)
         # The old engine's dispatch fails right after its admission (r11).
         self.dispatch_fails = self.root / 'dispatch-fails'
+        # Both receivers: the local effect fails right after the ledger
+        # admitted it (cross-check item 5).
+        self.effect_fails = self.root / 'effect-fails'
+        os.environ['DAIMON_TEST_EFFECT_FAILS'] = str(self.effect_fails)
         self.store = str(self.root / 'flag.sqlite')
         self.j = Sessions(OLD, control=True)
         self.j.extra_env = {**getattr(self.j, 'extra_env', {}), 'DAIMON_TEST_RECEIPT_FAILS': str(self.receipt_fails),
-                            'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails)}
+                            'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails),
+                            'DAIMON_TEST_EFFECT_FAILS': str(self.effect_fails)}
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = {topics}\n')
         self.new = None
@@ -1089,6 +1094,64 @@ def cross_request(row):
         x.close()
 
 
+def admission_won_then_stop(alpha):
+    """Cross-check item 5: the ledger admits Beta's result for Alpha, Alpha's
+    local effect fails before its commit, Alpha stops (its request is
+    withdrawn), its engine restarts. The ledger's decision stands on either
+    engine: the return is created once with a live receipt (not suppressed),
+    held by the stop: Alpha's harness never reads it."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        text = f'Session Alpha asks Beta for the selected dependency answer. [fixture:reply=Dependency {marker},declare=complete]'
+        x.effect_fails.touch()
+        if alpha == 'old':
+            x.r2(x.beta)
+            request = x.request(text)
+            x.j.answer(7, 'Alpha waits for Beta.')
+        else:
+            request = x.request(text)
+            x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+            x.j.answer(7, 'Alpha waits for Beta.')
+            x.r2(x.alpha)
+            x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+
+        def steps():
+            with sqlite3.connect(x.store) as db:
+                return [r[0] for r in db.execute('SELECT step FROM obligation_log WHERE obligation=? ORDER BY seq', (request,))]
+        wait('the ledger admitted the result', lambda: 'admitted' in steps(), 40)
+        event_id = x.events(request)[0]['event_id']
+        assert not x.events(request)[0]['receipt'], 'the effect failed: no receipt yet'
+        if alpha == 'old':
+            x.j.admit('/stop', topic=7)
+            wait('Alpha\'s request withdrawn', lambda: x.request_row(request)[0] == 'withdrawn', 15)
+        else:
+            stopped = x.new.control(x.alpha, 'stop')
+            assert stopped.get('status', 200) < 400, stopped
+        wait('the ledger withdrew it after the admission', lambda: steps() == ['admitted', 'withdrawn'], 15)
+        x.effect_fails.unlink()
+        if alpha == 'old':
+            x.restart_old()
+        else:
+            x.new.restart()
+        wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        receipt = x.events(request)[0]['receipt']
+        assert not receipt.startswith('suppressed:'), (receipt, steps())
+        if alpha == 'old':
+            local = x.cross_instruction(event_id)
+            assert [r[0] for r in local] == [receipt] and x.old_returns(request) == [receipt], (local, receipt)
+            assert x.request_row(request)[0] == 'withdrawn', x.request_row(request)
+        else:
+            assert [o['id'] for o in x.new_returns(request)] == [receipt], (x.new_returns(request), receipt)
+            assert x.alpha_stopped()
+        time.sleep(3)
+        assert x.old_received(marker) + x.new_received(event_id) == 0, 'the stop holds its execution'
+        assert steps() == ['admitted', 'withdrawn'], steps()
+    finally:
+        x.close()
+
+
 def scheduled_request_withdrawn_by_stop(moves):
     """Review r11 1: Alpha schedules a request to Beta, then stops, on the old
     engine or after moving to the new core. Beta never runs it and Alpha
@@ -1420,6 +1483,8 @@ run([('M5 r2: the portable route receives the history after R3, the original kep
      ('M5 r4: R3 reports only a seed it read back', r3_reports_only_a_seed_it_read_back),
      ('M5 r1: an export only reads; prepare-r2 registers the selected topic before the owner changes', export_reads_and_prepare_r2_registers),
      *[(f'M4 cross-session: {row["name"]}', lambda row=row: cross_request(row)) for row in CROSS_ROWS],
+     ('M4 admitted, effect failed, then a stop: the old engine creates the held return (cross-check 5)', lambda: admission_won_then_stop('old')),
+     ('M4 admitted, effect failed, then a stop: the new core creates the held return (cross-check 5)', lambda: admission_won_then_stop('new')),
      ('M4 a scheduled request withdrawn by a stop on the old engine never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(False)),
      ('M4 a scheduled request withdrawn by a stop after Alpha moved never runs (r11 1)', lambda: scheduled_request_withdrawn_by_stop(True)),
      ('M4 a dispatch failing after its admission does not hold Beta\'s handover (r11 3)', failed_dispatch_does_not_hold_the_handover),

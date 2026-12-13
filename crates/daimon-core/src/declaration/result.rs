@@ -9,9 +9,10 @@
 //!
 //! Reading an answer gives two outputs, kept apart:
 //!
-//! - **the text a person may see**: the answer without its trailing block.
-//!   A block in the declaration's place is protocol metadata, never shown,
-//!   whether or not it is valid;
+//! - **the text a person may see**: the answer without a terminal
+//!   `<daimon-result>…</daimon-result>` block, on its own line or glued to the
+//!   text, valid or not: protocol metadata is never shown (M5 finding 2);
+//!   the raw answer stays the caller's for diagnosis;
 //! - **the declaration that credits work**: present only when the block is
 //!   valid. An invalid block credits nothing: it never closes an obligation
 //!   or settles an instruction.
@@ -66,7 +67,7 @@ impl Disposition {
     }
 }
 
-const OPEN: &str = "\n<daimon-result>";
+const OPEN: &str = "<daimon-result>";
 const CLOSE: &str = "</daimon-result>";
 const BOUNDS: [usize; 4] = [64, 128, 64, 128];
 
@@ -91,19 +92,22 @@ fn valid(body: &str, d: &Declaration) -> bool {
 }
 
 /// The text a person may see, and the declaration when it is valid. Text
-/// without a block in the declaration's place is returned whole.
+/// that does not end with a block is returned whole.
 #[must_use]
 pub fn split(text: &str) -> (&str, Option<Declaration>) {
-    let Some((body, raw)) = text
-        .trim_end()
-        .rsplit_once(OPEN)
-        .and_then(|(body, tail)| Some((body, tail.strip_suffix(CLOSE)?)))
-    else {
+    let trimmed = text.trim_end();
+    let Some((body, raw)) = trimmed.strip_suffix(CLOSE).and_then(|rest| {
+        rest.rfind(OPEN)
+            .map(|at| (&rest[..at], &rest[at + OPEN.len()..]))
+    }) else {
         return (text, None);
     };
-    let declaration = serde_json::from_str::<Declaration>(raw)
-        .ok()
-        .filter(|d| valid(body, d));
+    // Only a block on its own line credits work.
+    let declaration = body
+        .strip_suffix('\n')
+        .and_then(|body| Some((body, serde_json::from_str::<Declaration>(raw).ok()?)))
+        .filter(|(body, d)| valid(body, d))
+        .map(|(_, d)| d);
     (body.trim_end(), declaration)
 }
 

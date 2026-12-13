@@ -398,8 +398,16 @@ impl EngineFlag {
         let open_ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
         for id in store.engine_flag_reconcile_requests(&open_ids, &withdrawn)? {
             if let Some((_, requester)) = open.iter().find(|(o, _)| *o == id) {
-                self.with(|s| s.withdraw(requester, Some(&id), now()))?;
+                self.withdraw(requester, std::slice::from_ref(&id))?;
             }
+        }
+        Ok(())
+    }
+
+    /// The requester withdrew these obligations (its store says so).
+    pub(crate) fn withdraw(&self, requester: &ConversationKey, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.with(|s| s.withdraw(requester, Some(id), now()))?;
         }
         Ok(())
     }
