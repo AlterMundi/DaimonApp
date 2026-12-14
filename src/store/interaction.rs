@@ -839,7 +839,7 @@ pub(super) fn recover_on(
                                  AND json_extract(root.doc,'$.local_turn')=t.id
                                  AND json_extract(root.doc,'$.native_thread')=t.native_thread_id
                                  AND ((root.phase='cancelled' AND json_extract(root.doc,'$.native_interrupt_confirmed')=1)
-                                   OR (root.phase='uncertain'
+                                   OR (root.phase IN ('accepted','uncertain')
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.native')=t.native_thread_id
                                       AND json_extract(root.doc,'$.native_claude_sdk_abort_observed.turn')=t.id)
                                    OR (root.phase='uncertain'

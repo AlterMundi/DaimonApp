@@ -9,9 +9,7 @@ use serde_json::{Value, json};
 
 /// Failed turns in a row (with no completed turn between them) that open an episode.
 pub(crate) const FAILURE_STREAK: usize = 3;
-/// The streak must fall within this window and be recent when first observed.
-pub(crate) const FAILURE_WINDOW_SECONDS: i64 = 3600;
-/// Only recent turns are scanned for new episodes; open episodes are always checked.
+/// Retention bound for diagnostic reason rows.
 const RECENT_TURNS: i64 = 4000;
 
 /// A bounded, path- and text-free class for a worker outcome: its reason code
@@ -103,11 +101,11 @@ impl Store {
             let mut q = tx.prepare(
                 "SELECT session_id FROM turn_failure_incidents WHERE human_id=?1 AND resolved_at IS NULL
                  UNION
-                 SELECT DISTINCT t.session_id FROM turns t JOIN sessions s ON s.id=t.session_id
-                 WHERE t.id>=(SELECT COALESCE(MAX(id),0)-?2 FROM turns)
-                   AND t.status='failed' AND s.creator_user_id=?1 AND t.from_user_id=?1",
+                 SELECT s.id FROM sessions s WHERE s.creator_user_id=?1 AND 'failed'=(
+                   SELECT t.status FROM turns t WHERE t.session_id=s.id AND t.from_user_id=?1
+                     AND t.status IN ('completed','failed') ORDER BY t.id DESC LIMIT 1)",
             )?;
-            q.query_map(params![human, RECENT_TURNS], |r| r.get(0))?
+            q.query_map([human], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
         let mut noticed = Vec::new();
@@ -172,15 +170,9 @@ impl Store {
             {
                 continue;
             }
-            let (Some(newest), Some(oldest)) = (
-                latest[0].2.as_deref().and_then(parse),
-                latest[FAILURE_STREAK - 1].2.as_deref().and_then(parse),
-            ) else {
+            let Some(oldest) = latest[FAILURE_STREAK - 1].2.as_deref().and_then(parse) else {
                 continue;
             };
-            if now - newest > FAILURE_WINDOW_SECONDS || newest - oldest > FAILURE_WINDOW_SECONDS {
-                continue;
-            }
             let first = latest[FAILURE_STREAK - 1].0;
             let last = latest[0].0;
             let reason = latest[0].3.clone().unwrap_or_else(|| "unclassified".into());
@@ -464,46 +456,35 @@ mod tests {
     }
 
     #[test]
-    fn stale_or_spread_failures_open_nothing_and_alerts_are_optional() {
+    fn sparse_consecutive_failures_open_one_incident_and_alerts_are_optional() {
         let (_file, store, session) = fixture();
         let now = Utc::now().timestamp();
         for _ in 0..3 {
             turn(&store, session, "failed", Some("console_writer_busy"));
         }
-        assert!(
-            store
-                .turn_failure_guard_prepare(100, None, now + FAILURE_WINDOW_SECONDS + 60)
-                .unwrap()
-                .is_empty(),
-            "An old streak is not announced as current"
-        );
         store
             .conn
             .lock()
             .unwrap()
             .execute(
                 "UPDATE turns SET completed_at=?1 WHERE id=(SELECT MIN(id) FROM turns)",
-                [
-                    chrono::DateTime::from_timestamp(now - 2 * FAILURE_WINDOW_SECONDS, 0)
-                        .unwrap()
-                        .to_rfc3339(),
-                ],
+                [chrono::DateTime::from_timestamp(now - 2 * 86_400, 0)
+                    .unwrap()
+                    .to_rfc3339()],
             )
             .unwrap();
-        assert!(
-            store
-                .turn_failure_guard_prepare(100, None, now)
-                .unwrap()
-                .is_empty(),
-            "Failures spread beyond the window are not one streak"
-        );
-        turn(&store, session, "failed", Some("console_writer_busy"));
         assert_eq!(
             store
                 .turn_failure_guard_prepare(100, None, now)
                 .unwrap()
                 .len(),
             1
+        );
+        assert!(
+            store
+                .turn_failure_guard_prepare(100, None, now)
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(
             count(&store, "SELECT COUNT(*) FROM goal_recovery_alert_outbox"),

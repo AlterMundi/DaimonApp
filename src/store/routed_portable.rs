@@ -2809,7 +2809,7 @@ impl Store {
                       AND ((i.phase='cancelled'
                             AND json_extract(i.doc,'$.native_interrupt_confirmed')=1
                             AND json_extract(i.doc,'$.native_thread')=ranked.native_thread_id)
-                        OR (i.phase='uncertain'
+                        OR (i.phase IN ('accepted','uncertain')
                             AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.native')=ranked.native_thread_id
                             AND json_extract(i.doc,'$.native_claude_sdk_abort_observed.turn')=ranked.id)
                         OR (i.phase='uncertain'
@@ -4036,7 +4036,9 @@ impl Store {
                    AND t.native_thread_id=latest.native_thread_id
                    AND t.execution_native_scope=latest.execution_native_scope
                    AND t.execution_generation=latest.execution_generation
-                   AND i.phase='uncertain' AND json_extract(i.doc,'$.local_turn')=t.id
+                   AND (i.phase='uncertain' OR (i.phase='accepted'
+                       AND json_extract(i.doc,'$.native_input_accepted')=1))
+                   AND json_extract(i.doc,'$.local_turn')=t.id
                    AND json_extract(i.doc,'$.native_thread')=t.native_thread_id
                    AND json_type(i.doc,'$.native_claude_resume_fenced') IS NULL
                    AND json_type(i.doc,'$.native_claude_collector_abort_boundary') IS NULL
@@ -4367,7 +4369,8 @@ impl Store {
         let changed = tx.execute(
             "UPDATE interaction_instructions AS i
              SET doc=json_set(doc,?8,json_object('native',?4,'turn',?3,'attempt',?5))
-             WHERE id=?1 AND phase='uncertain' AND session_id=?2
+             WHERE id=?1 AND session_id=?2
+               AND (phase='uncertain' OR (phase='accepted' AND ?9='native_claude_sdk_abort_observed'))
                AND json_extract(doc,'$.local_turn')=?3 AND json_extract(doc,'$.native_thread')=?4
                AND CASE ?9
                  WHEN 'native_claude_quota_resume_observed' THEN json_type(doc,'$.subscription_limit')='object'
@@ -7277,6 +7280,15 @@ mod tests {
 
     #[test]
     fn owner_recovers_an_idle_claude_queue_on_its_completed_native_session() -> Result<()> {
+        retained_claude_queue_on_its_existing_session(false)
+    }
+
+    #[test]
+    fn accepted_failed_claude_root_keeps_its_phase_and_releases_the_next_original() -> Result<()> {
+        retained_claude_queue_on_its_existing_session(true)
+    }
+
+    fn retained_claude_queue_on_its_existing_session(accepted_failed: bool) -> Result<()> {
         use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
         let file = tempfile::NamedTempFile::new()?;
         let defaults = super::super::tests::defaults();
@@ -7408,6 +7420,13 @@ mod tests {
                 None,
                 None,
             )?;
+            if accepted_failed {
+                store.conn.lock().unwrap().execute(
+                    "UPDATE interaction_instructions SET phase='accepted',
+                       doc=json_set(doc,'$.phase','accepted') WHERE id=?1",
+                    [&first.id],
+                )?;
+            }
             let candidate = store
                 .pending_claude_resume_boundary(session.id, 100)?
                 .unwrap();
@@ -7429,6 +7448,37 @@ mod tests {
                 None,
             )?;
             assert!(!store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+            if accepted_failed {
+                let accepted = store.interaction_instruction(&first.id, 100)?.unwrap();
+                assert_eq!(accepted.phase, Phase::Accepted);
+                store.reconcile_retired_claude(
+                    &accepted,
+                    local,
+                    attempt,
+                    native,
+                    &"a".repeat(64),
+                    "native_claude_sdk_abort_observed",
+                )?;
+                assert_eq!(
+                    store
+                        .interaction_instruction(&first.id, 100)?
+                        .unwrap()
+                        .phase,
+                    Phase::Accepted
+                );
+                assert!(!store.interaction_recover_telegram_owner(&first.id, 100)?);
+                assert!(store.interaction_recover_telegram_owner(&blocked.id, 100)?);
+                let ready = store.interaction_instruction(&blocked.id, 100)?.unwrap();
+                assert_eq!(ready.recovered_claude_session.as_deref(), Some(native));
+                let (new_turn, _) = store.begin_routed_portable(&ready, &request)?.unwrap();
+                assert!(
+                    store
+                        .routed_claude_continuations(new_turn, &owner, false)?
+                        .iter()
+                        .any(|entry| entry.session_id == native)
+                );
+                return Ok(());
+            }
             let receipt = ConsoleTerminalReceipt {
                 input_id: Uuid::parse_str(&first.id)?,
                 session_id: Uuid::parse_str(native)?,
