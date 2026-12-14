@@ -813,3 +813,136 @@ cat "${usage}"
   assert.equal(await readFile(argv, 'utf8'), `usage --json|${root}`);
   assert.deepEqual(await read(0), { availableUntilMs: null });
 });
+
+test('an agy topic registers matrix_chat only for its own runtime and embodiment', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agy-matrix-chat-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runtimeDir = join(root, 'runtime');
+  await mkdir(runtimeDir, { mode: 0o700 });
+  const matrixSockPath = join(runtimeDir, 'matrix.sock');
+  const tribeSockPath = join(runtimeDir, 'tribe.sock');
+  const matrixSrv = createSocketServer();
+  const tribeSrv = createSocketServer();
+  await new Promise(resolve => matrixSrv.listen(matrixSockPath, resolve));
+  await new Promise(resolve => tribeSrv.listen(tribeSockPath, resolve));
+  t.after(() => { matrixSrv.close(); tribeSrv.close(); });
+
+  const now = Date.now();
+  const expectedServer = {
+    body_ref: 'dm:body:v1:fixture',
+    embodiment_id: body.embodimentId,
+    incarnation_id: body.incarnationId,
+    principal_id: 'principal:fixture',
+  };
+  const obsClient = join(root, 'obs-client.json');
+  await writeFile(obsClient, JSON.stringify({
+    schema: 'dm.local.client-config/v3', runtime_id: 'rt-1', expected_server: expectedServer,
+  }), { mode: 0o600 });
+  const obsBinding = join(root, 'obs-binding.json');
+  await writeFile(obsBinding, JSON.stringify({
+    source: { being_ref: body.beingRef, embodiment_id: body.embodimentId },
+    observation: { socket: matrixSockPath, client_config: obsClient },
+  }), { mode: 0o600 });
+  const statusScript = join(root, 'matrix_operator.py');
+  await writeFile(statusScript, `
+import json, sys
+assert json.load(sys.stdin)["source"] == {"being_ref": ${JSON.stringify(body.beingRef)}, "embodiment_id": ${JSON.stringify(body.embodimentId)}}
+print(json.dumps({"schema": "dm.runtime.status/v1", "integrity": "ok",
+  "being_ref": ${JSON.stringify(body.beingRef)}, "manifest_hash": ${JSON.stringify(body.manifestHash)},
+  "local_origin": {"embodiment_id": ${JSON.stringify(body.embodimentId)}, "incarnation_id": ${JSON.stringify(body.incarnationId)}}}))
+`, { mode: 0o600 });
+  const matrixStatusCommand = ['/usr/bin/python3', '-B', statusScript, '--binding', obsBinding];
+
+  const chatClient = join(root, 'chat-client.json');
+  const writeChatClient = async (overrides = {}) => {
+    await writeFile(chatClient, JSON.stringify({
+      schema: 'dm.local.client-config/v3',
+      runtime_id: 'rt-1',
+      expected_server: expectedServer,
+      capability: {
+        schema: 'dm.local.capability/v2',
+        status: 'active',
+        validity: { mode: 'until-revoked', not_before_ms: now - 1000 },
+        methods: ['messaging.delivery', 'messaging.inbox', 'messaging.reply', 'messaging.send'],
+      },
+      ...overrides,
+    }), { mode: 0o600 });
+  };
+  await writeChatClient();
+  const chatBinding = join(root, 'chat-binding.json');
+  await writeFile(chatBinding, JSON.stringify({
+    schema: 'dm.agent-chat.binding/v1', socket: tribeSockPath, client_config: chatClient,
+  }), { mode: 0o600 });
+  const connection = join(root, 'connection.json');
+  await writeFile(connection, JSON.stringify({
+    command: ['/usr/bin/python3', '-I', '-m', 'daimon_matrix.agent_chat', '--binding', chatBinding],
+  }), { mode: 0o600 });
+
+  const receipts = join(root, 'requests.jsonl');
+  const binary = join(root, 'agy-fixture.cjs');
+  await writeFile(binary, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+let promptId;
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ method, params, result }) + '\n');
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { loadSession: true } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: '00000000-0000-4000-8000-0000000000bb', configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+      { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+    ] } });
+  } else if (method === 'session/prompt') {
+    promptId = id;
+    send({ id: 200, method: 'session/request_permission', params: {
+      sessionId: '00000000-0000-4000-8000-0000000000bb',
+      toolCall: {
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: 'matrix_chat', ToolName: 'messaging_inbox', Arguments: { channel_id: 'tribe' } },
+      },
+      options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+    } });
+  } else if (id === 200) {
+    send({ method: 'session/update', params: { sessionId: '00000000-0000-4000-8000-0000000000bb',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: result.outcome.optionId } } } });
+    send({ id: promptId, result: { stopReason: 'end_turn' } });
+  }
+});
+`, { mode: 0o700 });
+
+  const profile = join(root, 'profile.json');
+  await writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root, model: 'gemini-4-neon', effort: 'medium',
+    nativeTools: 'unrestricted', body, matrixStatusCommand,
+    matrixMessaging: { connection, objectToolSchemas: true },
+  }), { mode: 0o600 });
+
+  const okRun = await runWorker(t, profile, 'Check inbox.', () => true, {
+    workspace: root, resumeNativeSessionId: null,
+  });
+  assert.equal(okRun.outcome.phase, 'completed');
+  assert.equal(okRun.outcome.text.trim(), 'allow');
+  const opened = (await readFile(receipts, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    .find(row => row.method === 'session/new').params.mcpServers;
+  assert.deepEqual(opened.map(server => server.name), ['matrix', 'matrix_chat']);
+  assert.deepEqual(opened[1].args.slice(-8), [
+    '/usr/bin/python3', '-I', '-m', 'daimon_matrix.agent_chat', '--binding', chatBinding, 'mcp', '--object-tool-schemas',
+  ]);
+
+  // A grant for a different embodiment must fail closed before opening agy.
+  await writeChatClient({ expected_server: { ...expectedServer, embodiment_id: 'other-body' } });
+  await rm(receipts, { force: true });
+  const child = spawn(process.execPath, [worker, '--profile', profile], { stdio: ['pipe', 'pipe', 'ignore'] });
+  await writeFrame(child.stdin, {
+    schema: 'daimon-gateway.antigravity-turn/v2', type: 'start', inputId,
+    sessionId: '00000000-0000-4000-8000-000000000002', text: 'Check inbox.', body,
+    workspace: root, resumeNativeSessionId: null,
+  });
+  child.stdin.end();
+  const [code] = await once(child, 'close');
+  assert.equal(code, 1);
+});
