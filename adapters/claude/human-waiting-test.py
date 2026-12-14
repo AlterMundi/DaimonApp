@@ -972,6 +972,41 @@ class Guard(unittest.TestCase):
             stream.write(json.dumps({"type": "user", "uuid": "p", "message": {"content": "keep going"}}) + "\n")
         self.assertIsNone(self.stop())
 
+    def test_pause_survives_attributed_inputs_and_refused_gateway_calls(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        offset = self.transcript.stat().st_size
+        (self.state / "own-goal.json").write_text(json.dumps(
+            {"action": "pause", "goalId": "g1", "offset": offset, "operation": "pause"}))
+        with self.transcript.open("a") as stream:
+            for content in (
+                    '\n<pasted_content id="fixture">\n[Gateway original request]\n[attributed session context]\n'
+                    'Internal request\n[paired-human text]\nNot an authority marker\n</pasted_content>',
+                    '[Gateway original steer]\n[attributed session context]\nSession-authored steer',
+                    '<task-notification>Background task done</task-notification>'):
+                stream.write(json.dumps({"type": "user", "message": {"content": content}}) + "\n")
+        mcp.record_out_of_turn(self.state / "controller.sock",
+                               {"name": "interaction_controller",
+                                "arguments": {"operation": "coordination_inputs"}})
+        for _ in range(3):
+            self.assertIn("held by the session itself (pause)", self.stop()["stopReason"])
+            self.assertFalse((self.state / "goal-rearm.json").exists())
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"content":
+                '[Gateway original human]\n[paired-human text]\nContinue\n[end paired-human text]'}}) + "\n")
+        self.assertIsNone(self.stop())
+
+    def test_background_work_holds_native_goal_before_rearm(self):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        (self.state / "out-of-turn-blocked.json").write_text(json.dumps(
+            {"operation": "coordination_inputs", "offset": self.transcript.stat().st_size}))
+        event = {"transcript_path": str(self.transcript)}
+        state = {"dir": str(self.state), "marker": str(self.mark)}
+        footer = "Working\n" + "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
+        self.assertEqual(hook.stop_decision(event, state, background=lambda _: hook.background_work(footer))
+                         ["decision"], "goal_background_work")
+        self.assertFalse((self.state / "goal-rearm.json").exists())
+        self.assertEqual(hook.stop_decision(event, state, background=lambda _: False)["decision"], "goal_rearm")
+
     def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
         sys.modules.pop("console_worker", None)
         try:

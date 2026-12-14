@@ -38,6 +38,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub bounded_acp_resume: Option<&'a str>,
     pub human_original: bool,
     pub native_goal_command: bool,
+    pub native_goal_rearm: Option<&'a Value>,
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
@@ -749,6 +750,7 @@ async fn execute_worker_inner(
         bounded_acp_resume,
         human_original,
         native_goal_command,
+        native_goal_rearm,
         routed_human,
         routed_host_access,
         session_instructions,
@@ -910,6 +912,9 @@ async fn execute_worker_inner(
             start["humanOriginal"] = json!(human_original);
             if native_goal_command {
                 start["nativeGoalCommand"] = json!(true);
+            }
+            if let Some(expected) = native_goal_rearm {
+                start["nativeGoalRearm"] = expected.clone();
             }
             if routed_human {
                 start["routedHuman"] = json!(true);
@@ -2807,6 +2812,7 @@ pub(super) async fn run_portable_turn(
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -4276,6 +4282,9 @@ pub(super) async fn run_routed_portable(
         }?;
         // Only the dedicated, paired controller operation can produce a
         // session-authored native goal command.
+        let native_goal_rearm = author.as_ref().is_some_and(|a| {
+            a["kind"] == "goal_continuation" && a["native_goal_rearm"] == true
+        });
         let session_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && !transcribed_original
@@ -4283,7 +4292,7 @@ pub(super) async fn run_routed_portable(
             && author.as_ref().is_some_and(|a| {
                 (a["kind"] == "session_request" && a["claude_goal"] == true)
                     // Gateway re-arms a native goal blocked outside a Gateway turn.
-                    || (a["kind"] == "goal_continuation" && a["native_goal_rearm"] == true)
+                    || native_goal_rearm
             })
             && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
@@ -4615,6 +4624,8 @@ pub(super) async fn run_routed_portable(
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
+                    native_goal_rearm: author.as_ref().filter(|_| session_goal && native_goal_rearm)
+                        .map(|a| &a["expected_native_goal"]),
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
@@ -5130,6 +5141,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: false,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -5215,6 +5227,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: goal,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -5316,6 +5329,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: false,
                 native_goal_command: false,
+                native_goal_rearm: None,
                 routed_human: true,
                 routed_host_access: true,
                 session_instructions: None,

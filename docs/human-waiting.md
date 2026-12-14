@@ -61,7 +61,8 @@ answer" below).
   console's `human-waiting-decisions.jsonl`, without text.
 - **Stop.** The console has one Stop hook, `console-hook.py`, which logs the
   event and runs the guard's Stop side. It never blocks. When a native goal is
-  active and a queued original waits, or the session holds its own goal, it
+  active and a queued original waits, the session holds its own goal, or
+  the console reports active background work, it
   answers `continue: false` with a `[human-waiting guard]` reason. That ends
   the native `/goal` continuation (Claude Code gives `continue: false`
   precedence over the goal's own block), so the console goes idle and Gateway
@@ -182,11 +183,15 @@ own goal also when no Gateway turn holds the controller (a native goal
 continuation, a restart, a hook). For the own topic (no `selector`):
 
 - The hold (`own-goal.json` in the console state) is tied to the exact goal,
-  the uuid of the `goal_status` row that set it, and ends with the next typed
-  prompt. A new `/goal`, also the human's with the same text, or the human's
-  next message always overrides it.
+  the uuid of the `goal_status` row that set it. A new deliberate `/goal`,
+  an explicit resume (including when the awaited event arrives), or the
+  next human message overrides the hold. Session requests, their results,
+  attributed steers and native background notifications do not override it.
 - `pause` and `resume` are always applied in the console: the Stop hook ends
   every continuation of the held goal from the next Stop on.
+- Automatic re-arm checks for a hold before requesting another Gateway turn
+  and rechecks before writing to the console. A stale request must not
+  replace a held or superseded goal; active background work defers re-arm.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the

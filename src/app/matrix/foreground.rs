@@ -140,6 +140,7 @@ pub(super) async fn run_selected(
             bounded_acp_resume: None,
             human_original: attempt.human_original,
             native_goal_command: false,
+            native_goal_rearm: None,
             routed_human: false,
             routed_host_access: false,
             session_instructions: None,

@@ -7164,7 +7164,7 @@ mod tests {
         }))
         .unwrap();
         let round = store
-            .claim_native_goal_rearm(&cfg, key, "ship it")
+            .claim_native_goal_rearm(&cfg, key, "ship it", None)
             .unwrap()
             .unwrap();
         store.gateway_goal_dispatched(&round.id).unwrap();
