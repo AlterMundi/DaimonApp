@@ -3276,6 +3276,16 @@ class ConsolePoolFailover(unittest.TestCase):
             settings = module.hooks_settings(Path(root))
         self.assertIs(settings["promptSuggestionEnabled"], False)
 
+    def test_console_settings_deny_claude_ai_artifact_publication(self):
+        # 2026-12-14: consoles published results as claude.ai Artifacts instead of
+        # from the daimon's own home; the console settings remove those tools.
+        module = self.module
+        with TemporaryDirectory(prefix="claude-console-settings-") as root:
+            deny = module.hooks_settings(Path(root))["permissions"]["deny"]
+        for tool in ("Artifact", "ArtifactData", "ArtifactComments", "ArtifactCheck",
+                     "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"):
+            self.assertIn(tool, deny)
+
     def test_console_settings_answer_permission_modals_of_bypass_sessions(self):
         # Eko PsicopoMPo, 2026-12-10 16:00 UTC: a subagent's permission modal
         # froze a bypassPermissions console; its seat had no PermissionRequest hook.
