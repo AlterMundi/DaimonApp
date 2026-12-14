@@ -158,6 +158,31 @@ fn proof(telegram: bool, capture: Option<&str>) -> crate::voice::TranscriptSourc
     }
 }
 
+/// A Telegram text original sent through the general's submit-human route
+/// (the route plain Telegram text takes) carries the line too (#1612 left it
+/// out; live 2026-12-13 23:24).
+#[cfg(unix)]
+#[tokio::test]
+async fn telegram_text_through_submit_human_carries_the_from_telegram_line() {
+    let f = general(Some(crate::execution::Harness::Claude)).await;
+    let first = conversation_inputs::submit_general_telegram(
+        &f.app,
+        100,
+        5401,
+        "¿quedó codex actualizado?",
+    )
+    .await
+    .unwrap();
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert_eq!(f.reply(&id).await["claude_reply"]["text"], "Received");
+    let starts = f.starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(
+        starts[0]["text"].as_str().unwrap(),
+        "From: Telegram\n¿quedó codex actualizado?"
+    );
+}
+
 /// A Telegram text original of a Claude-served general reaches the worker
 /// with its surface line, as a routed topic's does (#1379 regression).
 #[cfg(unix)]

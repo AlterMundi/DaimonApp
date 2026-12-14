@@ -1447,7 +1447,8 @@ pub(super) async fn submit_general_telegram(
         human,
         &format!(
             "submit-human {}",
-            json!({"binding": binding, "id": id, "text": text})
+            // Written in Telegram: its turn says so ("From: Telegram").
+            json!({"binding": binding, "id": id, "text": text, "client": crate::client_surface::ClientSurface::TELEGRAM})
         ),
     )
     .await
