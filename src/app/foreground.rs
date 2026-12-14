@@ -338,11 +338,20 @@ impl WorkerProgress {
                         html_escape::encode_safe(text).into_owned(),
                     ))
                     .await;
-                if !matches!(result, Ok(true)) {
+                match result {
+                    Ok(true) => {}
+                    // Another topic of the chat holds or awaits the preview
+                    // (`OutboundRateLimiter::admit_draft`): this turn shows none.
+                    Ok(false) => {
+                        tracing::info!(local_turn, "Claude draft yielded to another topic");
+                        break;
+                    }
                     // A rejected or unconfirmed preview must never delay or
                     // replace the canonical native reply.
-                    tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
-                    break;
+                    Err(_) => {
+                        tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
+                        break;
+                    }
                 }
                 if !delivered {
                     tracing::info!(local_turn, "Telegram accepted the Claude draft");

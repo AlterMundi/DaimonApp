@@ -400,7 +400,10 @@ pub(super) async fn send(
             "TeleDaimon did not prepare the projection"
         );
         // Preserve the original cross-operation Bot API limiter during migration.
-        projection.client.wait_projection(projection.chat).await?;
+        projection
+            .client
+            .wait_projection_in(projection.chat, projection.topic)
+            .await?;
         Ok::<_, anyhow::Error>(())
     })
     .await
