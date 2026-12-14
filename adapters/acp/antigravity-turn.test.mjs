@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { frames, writeFrame } from '../worker-pipes.mjs';
-import { agyCapacityAvailable, agyQuotaReset, antigravityPromptQuota, runAntigravityTurn } from './antigravity-turn.mjs';
+import { agyCapacityAvailable, agyQuotaReset, antigravityPromptQuota, resolveMcpToolCall, runAntigravityTurn } from './antigravity-turn.mjs';
 
 const binary = process.env.AGY_TEST_AUTHENTICATED_BINARY;
 
@@ -366,4 +366,96 @@ test('agy usage names the selected model group reset and its allowance', () => {
   assert.equal(agyCapacityAvailable(exhausted, 'gemini-9'), false);
   assert.equal(agyCapacityAvailable({ ...exhausted, status: 'ERROR' }, 'gemini-4-neon'), false);
   assert.equal(agyCapacityAvailable(undefined, 'gemini-4-neon'), false);
+});
+
+test('agy resolves lazy call_mcp_tool permissions against the MCP allowlist', async t => {
+  assert.deepEqual(resolveMcpToolCall({
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: 'matrix', ToolName: 'interaction_controller', Arguments: { operation: 'capabilities', arguments: {} } },
+  }), {
+    name: 'mcp_matrix_interaction_controller',
+    rawInput: { operation: 'capabilities', arguments: {} },
+    isMcp: true,
+  });
+  assert.deepEqual(resolveMcpToolCall({
+    name: 'call_mcp_tool',
+    rawInput: { ServerName: '../bad', ToolName: 'x' },
+  }), { name: '', rawInput: undefined, isMcp: true });
+  assert.deepEqual(resolveMcpToolCall({ name: 'run_command', rawInput: { CommandLine: 'ls' } }),
+    { name: 'run_command', rawInput: { CommandLine: 'ls' }, isMcp: false });
+
+  const cwd = await mkdtemp(join(tmpdir(), 'agy-lazy-mcp-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const server = join(cwd, 'agent.cjs');
+  const sessionId = randomUUID();
+  await writeFile(server, String.raw`#!${process.execPath}
+const assert = require('node:assert/strict');
+const readline = require('node:readline');
+const sessionId = ${JSON.stringify(sessionId)};
+const expected = process.env.FIXTURE_SELECTION;
+const toolCall = JSON.parse(process.env.FIXTURE_TOOL_CALL);
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+let original;
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, result } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId, configOptions: [
+      { id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+      { id: 'thought', category: 'thought_level', currentValue: 'medium' },
+    ] } });
+  } else if (method === 'session/prompt') {
+    original = id;
+    send({ id: 100, method: 'session/request_permission', params: {
+      sessionId, toolCall,
+      options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
+    } });
+  } else if (id === 100) {
+    assert.deepEqual(result, { outcome: { outcome: 'selected', optionId: expected } });
+    send({ method: 'session/update', params: { sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } } } });
+    send({ id: original, result: { stopReason: 'end_turn' } });
+  }
+});
+`, { mode: 0o700 });
+
+  const seenPermissions = [];
+  const scenarios = [
+    {
+      nativeTools: 'sandboxed',
+      toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'matrix', ToolName: 'interaction_controller', Arguments: { operation: 'capabilities', arguments: {} } } },
+      selected: 'allow',
+    },
+    {
+      nativeTools: 'unrestricted',
+      toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'matrix_chat', ToolName: 'messaging_inbox', Arguments: { channel_id: 'tribe' } } },
+      selected: 'allow',
+    },
+    {
+      nativeTools: 'unrestricted',
+      toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'unselected', ToolName: 'shell', Arguments: {} } },
+      selected: 'reject',
+    },
+    {
+      nativeTools: 'unrestricted',
+      toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'matrix' } },
+      selected: 'reject',
+    },
+  ];
+  for (const { nativeTools, toolCall, selected } of scenarios) {
+    const outcome = await runAntigravityTurn({
+      binary: server, cwd, model: 'gemini-4-neon', effort: 'medium', nativeTools,
+      allowedTools: ['mcp_matrix_interaction_controller', 'mcp_matrix_chat_messaging_inbox'],
+      env: { ...process.env, FIXTURE_SELECTION: selected, FIXTURE_TOOL_CALL: JSON.stringify(toolCall) },
+      text: 'Test lazy MCP permission.',
+      beforeSubmit: async () => true,
+      onToolPermission: async (_id, call) => { seenPermissions.push([call.name, call.rawInput]); return true; },
+    });
+    assert.equal(outcome.phase, 'completed', outcome.reason);
+  }
+  assert.deepEqual(seenPermissions, [
+    ['mcp_matrix_interaction_controller', { operation: 'capabilities', arguments: {} }],
+    ['mcp_matrix_chat_messaging_inbox', { channel_id: 'tribe' }],
+  ]);
 });
