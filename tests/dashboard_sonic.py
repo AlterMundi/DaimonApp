@@ -304,6 +304,21 @@ topic_id=8
         self.assertEqual(rows[2]['results_review'],'unknown')
         self.assertIsNone(self.provider.native,'Metadata must not open native processes')
 
+    def test_archived_sessions_leave_the_default_list_and_return_on_restore(self):
+        # #1561: archiving hides a session from the workspace list; nothing is deleted.
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("INSERT INTO sessions VALUES(4,100,9,100,'unrouted',0,'Archived owned session')")
+            db.executescript('''CREATE TABLE session_archive(session_id INTEGER PRIMARY KEY,chat_id INTEGER,thread_id INTEGER,
+                human_id INTEGER,archived INTEGER,reason TEXT,request_id TEXT,changed_at TEXT);
+                INSERT INTO session_archive VALUES(4,100,9,100,1,'done','r1','2026-12-14T00:00:00Z');''')
+            db.commit()
+        titles=lambda:[r['title'] for r in self.client.get('/api/interaction/sessions',headers=self.owner).json()['sessions']]
+        self.assertNotIn('Archived owned session',titles())
+        self.assertIn('Worker',titles())
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE session_archive SET archived=0 WHERE session_id=4");db.commit()
+        self.assertIn('Archived owned session',titles())
+
     def test_live_owner_bound_goal_and_human_wait_are_distinct_from_foreign_unknown(self):
         items=self.sources()
         self.assertEqual(items['100:7']['goal_state'],'blocked')

@@ -414,7 +414,11 @@ class Provider:
         directory=self.config.get('activity_state_dir')
         with closing(readonly(self.receiver['db_path'])) as db:
             inventory=read_topic_inventory(db,Path(directory)/'topics.json') if directory else topic_activity_inventory(db,{})
-            owned=[v for v in inventory['items'] if v['human']==self.human]
+            # Archived sessions (#1561) stay in the store but leave the default list.
+            archived=set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_archive'").fetchone():
+                archived={r[0] for r in db.execute('SELECT session_id FROM session_archive WHERE archived=1')}
+            owned=[v for v in inventory['items'] if v['human']==self.human and v['session'] not in archived]
             if len(owned)>128 or inventory['truncated']:
                 raise ProviderUnavailable('Session inventory exceeds qualified bound')
             quota=observed_codex_weekly(db,directory)
