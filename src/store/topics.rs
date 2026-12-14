@@ -100,11 +100,11 @@ impl Store {
             return Err(anyhow!("Choose 1–365 activity days"));
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let mut query=conn.prepare("SELECT s.id,s.chat_id,s.thread_id,s.session_title,s.codex_thread_id,s.force_fresh_thread,s.busy,b.value,
+        let mut query=conn.prepare(&format!("SELECT s.id,s.chat_id,s.thread_id,s.session_title,s.codex_thread_id,s.force_fresh_thread,s.busy,b.value,
             (SELECT MAX(t.started_at) FROM turns t WHERE t.session_id=s.id AND t.from_user_id=?1)
             FROM sessions s JOIN users u ON u.tg_user_id=s.creator_user_id
             LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
-            WHERE s.creator_user_id=?1 AND u.allowed=1 ORDER BY s.id DESC LIMIT 513")?;
+            WHERE s.creator_user_id=?1 AND u.allowed=1 AND NOT {} ORDER BY s.id DESC LIMIT 513", super::session_archive::archived_condition()))?;
         let rows = query
             .query_map([human], |r| {
                 Ok((
@@ -130,6 +130,7 @@ impl Store {
                 .transpose()?;
             items.push(json!({"session":session,"key":{"chat_id":chat,"thread_id":topic},"native":native,"native_binding_current":native.is_some() && !fresh,
                 "title_summary":summary,"telegram":observed,"lifecycle":observed.as_ref().map(|v|&v["lifecycle"]["value"]).unwrap_or(&Value::Null),
+                "offer_archive":observed.as_ref().is_some_and(|v|v["lifecycle"]["value"]=="deleted"),
                 "bridge_busy":busy,"last_bridge_conversation_at":last,"activity_days":days,
                 "recent_bridge_conversation":last.as_ref().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).is_some_and(|t|t>=Utc::now()-Duration::days(days)),
                 "native_execution":"unobserved","goal_state":"unobserved",
@@ -137,7 +138,7 @@ impl Store {
         }
         Ok(
             json!({"schema":"telecodex.topic-inventory/v1","observed_at":Utc::now().to_rfc3339(),"items":items,"truncated":rows.len()>512,
-            "activity_scope":"bridge_attributed_turns","meaning":"Telegram fields retain dated provenance; absence means unknown. Bridge busy and session summaries do not certify native execution, goal state or a live Telegram title."}),
+            "activity_scope":"bridge_attributed_turns","archived":"omitted; list them with topics archived","meaning":"Telegram fields retain dated provenance; absence means unknown. offer_archive marks a topic Telegram reported deleted; it is not archived until the owner archives it. Bridge busy and session summaries do not certify native execution, goal state or a live Telegram title."}),
         )
     }
 }

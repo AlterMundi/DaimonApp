@@ -484,10 +484,10 @@ impl App {
         if !is_message_thread_not_found(error) {
             return Ok(false);
         }
-        self.shared
-            .store
-            .delete_session(SessionKey::new(chat_id, Some(thread_id)))
-            .ok();
+        self.record_topic_missing_in_telegram(
+            SessionKey::new(chat_id, Some(thread_id)),
+            "send: message thread not found",
+        );
         let fallback = html_escape::encode_safe(markdown).to_string();
         self.shared
             .telegram
@@ -510,10 +510,10 @@ impl App {
         if !is_message_thread_not_found(error) {
             return Ok(false);
         }
-        self.shared
-            .store
-            .delete_session(SessionKey::new(chat_id, Some(thread_id)))
-            .ok();
+        self.record_topic_missing_in_telegram(
+            SessionKey::new(chat_id, Some(thread_id)),
+            "send: message thread not found",
+        );
         let fallback = html_escape::encode_safe(&help.text).to_string();
         let mut request = SendMessage::html(chat_id, None, fallback);
         request.reply_markup = keyboard;

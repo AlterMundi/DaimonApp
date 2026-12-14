@@ -29,6 +29,21 @@ impl App {
             tracing::warn!("Created topic receipt could not be retained in the topic catalog");
         }
     }
+    /// Telegram answered that this topic no longer exists. Record that fact in
+    /// the topic catalog (lifecycle 'deleted'); never delete the session row,
+    /// and never archive it: archiving is the owner's exact choice (#1561).
+    pub(super) fn record_topic_missing_in_telegram(&self, key: SessionKey, evidence: &str) {
+        if let Err(error) = self.shared.store.observe_topic(
+            key,
+            None,
+            None,
+            Some("deleted"),
+            serde_json::json!({"kind":"lifecycle_receipt","operation":"telegram_missing","evidence":evidence}),
+        ) {
+            tracing::warn!(chat_id = key.chat_id, thread_id = key.thread_id, %error,
+                "Telegram topic deletion evidence could not be retained");
+        }
+    }
     pub(super) async fn catalogued_topic_lifecycle(
         &self,
         chat: i64,
@@ -200,7 +215,9 @@ impl App {
                 return Ok(true);
             }
             if is_invalid_forum_topic_error(&error) {
-                self.shared.store.delete_session(session.key)?;
+                // Deletion evidence only: the session, its history, binding and
+                // workspace stay; the owner may archive it (#1561).
+                self.record_topic_missing_in_telegram(session.key, "rename: invalid forum topic");
                 self.shared.store.audit(
                     None,
                     "forum_topic_deleted_invalid",
@@ -376,6 +393,10 @@ impl App {
                 alive.push(session);
                 continue;
             }
+            // Telegram already reported this topic deleted: kept, not probed again.
+            if self.shared.store.topic_deleted_in_telegram(session.key)? {
+                continue;
+            }
             match self
                 .shared
                 .telegram
@@ -384,7 +405,11 @@ impl App {
             {
                 Ok(_) => alive.push(session),
                 Err(error) if is_message_thread_not_found(&error) => {
-                    self.shared.store.delete_session(session.key)?;
+                    // Not alive for environment sync, but kept (#1561).
+                    self.record_topic_missing_in_telegram(
+                        session.key,
+                        "probe: message thread not found",
+                    );
                     self.shared.store.audit(
                         None,
                         "forum_topic_pruned_missing",

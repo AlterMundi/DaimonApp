@@ -98,6 +98,7 @@ mod rename;
 mod repetition_guard;
 mod routing;
 mod scoped_maintenance;
+mod session_archive;
 mod session_goal;
 mod session_requests;
 mod silence;

@@ -139,8 +139,11 @@ impl Store {
              LEFT JOIN bot_state b ON b.key='topic_catalog:'||s.chat_id||':'||s.thread_id
              WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND u.allowed=1",
         )?;
+        // Archived sessions stay routable for human input but are not offered.
+        let archived = super::session_archive::archived_threads_on(&conn, cfg.chat_id)?;
         cfg.targets
             .iter()
+            .filter(|target| !archived.contains(&target.topic_id))
             .map(|target| {
                 let label: Option<String> = title
                     .query_row(params![cfg.chat_id, target.topic_id, cfg.human_id], |row| {
@@ -2114,6 +2117,43 @@ mod tests {
         assert_eq!(labels[4]["display_name"], "Actual Topic Name");
         assert_eq!(labels[4]["stable_selector"], "t8");
         assert!(discovered.resolve("t999").is_empty());
+        // An archived session leaves the labels and still resolves for human input.
+        let scope = crate::store::ArchiveScope {
+            human: 100,
+            chats: vec![100],
+            protected: vec![],
+        };
+        store
+            .session_archive_apply(
+                &scope,
+                crate::store::ArchiveAction::Archive,
+                "labels",
+                Some("done"),
+                100,
+                &[8],
+            )
+            .unwrap();
+        let hidden = store.interaction_target_labels(&discovered).unwrap();
+        assert_eq!(hidden.len(), labels.len() - 1);
+        assert!(hidden.iter().all(|label| label["stable_selector"] != "t8"));
+        assert_eq!(
+            discovered.resolve("t8"),
+            vec![SessionKey::new(100, Some(8))]
+        );
+        store
+            .session_archive_apply(
+                &scope,
+                crate::store::ArchiveAction::Restore,
+                "labels-restore",
+                None,
+                100,
+                &[8],
+            )
+            .unwrap();
+        assert_eq!(
+            store.interaction_target_labels(&discovered).unwrap(),
+            labels
+        );
 
         let configured = SessionKey::new(100, Some(10));
         store

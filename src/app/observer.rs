@@ -493,8 +493,13 @@ fn candidates(
         }
     };
     let cfg = routing::profile(&shared)?;
-    let selected = cfg
+    let archived = shared.store.archived_threads(cfg.chat_id)?;
+    let visible = cfg
         .targets
+        .iter()
+        .filter(|t| !archived.contains(&t.topic_id))
+        .collect::<Vec<_>>();
+    let selected = visible
         .iter()
         .skip(offset)
         .take(5)
@@ -505,7 +510,7 @@ fn candidates(
             )
         })
         .collect::<Vec<_>>();
-    let more = (offset.saturating_add(5) < cfg.targets.len()).then_some(offset.saturating_add(5));
+    let more = (offset.saturating_add(5) < visible.len()).then_some(offset.saturating_add(5));
     routing::notice(shared.clone(),origin.clone(),"Inspecting up to five authorized candidates; stale or missing cards receive one bounded source refresh. Worker execution continues independently.".into());
     tokio::spawn(async move {
         use futures_util::{StreamExt, stream};
@@ -784,9 +789,11 @@ pub(super) fn tool_call(
             let text = match args.mode.as_str() {
                 "inventory" => {
                     let mut inventory = vec![];
+                    let archived = shared.store.archived_threads(cfg.chat_id)?;
                     for t in &cfg.targets {
                         let target=SessionKey::new(cfg.chat_id,Some(t.topic_id));
                         if !selected.is_empty() && !selected.contains(&target) {continue;}
+                        if archived.contains(&t.topic_id) {continue;}
                         let observed=shared.store.interaction_observation(target,human)?;
                         let card=observed.map(|o|portfolio_evidence(o,false));
                         inventory.push(serde_json::json!({"selector":format!("t{}",t.topic_id),"label":t.name,"evidence":card}));
