@@ -602,6 +602,7 @@ class Console:
         return False
 
     def paste(self, text):
+        self.paste_reached_enter = False
         marker = text.split("\n", 1)[0]
         if not self.clear_draft():
             return False
@@ -622,6 +623,7 @@ class Console:
                 if observed_at is None:
                     observed_at = now
                 elif now - observed_at >= .6:
+                    self.paste_reached_enter = True
                     return self.submit_draft(marker, draft_before)
             else:
                 observed_at = None
@@ -1141,6 +1143,47 @@ def prompt_of(row):
     if isinstance(attachment, dict) and attachment.get("type") == "queued_command":
         return attachment.get("prompt") or ""
     return None
+
+
+def exact_original_prompt(row, native, input_id):
+    if row.get("sessionId") != native or row.get("type") != "user":
+        return False
+    prompt = prompt_of(row)
+    if prompt is None:
+        return False
+    prompt = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", prompt, count=1)
+    return prompt.lstrip().split("\n", 1)[0].rstrip() == f"[Gateway original {input_id}]"
+
+
+def retained_input_receipt(path, native, input_id):
+    matches = [row.get("uuid") for row in retained_transcript_rows(path, native)
+               if exact_original_prompt(row, native, input_id)]
+    if len(matches) != 1 or not cmw.canonical_uuid(matches[0]):
+        raise ValueError("No unique native user receipt for the original")
+    return {"inputId": input_id, "sessionId": native, "rootId": matches[0]}
+
+
+def original_paste(console, packet, transcript, native, input_id):
+    if console.paste(packet) is not False:
+        return "submitted"
+    try:
+        retained_input_receipt(transcript, native, input_id)
+        return "submitted"
+    except (OSError, ValueError):
+        pass
+    if getattr(console, "paste_reached_enter", None) is not False:
+        return "uncertain"
+    screen = console.screen()
+    if ("❯" not in screen or live_working(screen) or blocking_dialog(screen)
+            or console.attached_clients() != 0):
+        return "not_submitted"
+    if console.paste(packet) is not False:
+        return "submitted"
+    try:
+        retained_input_receipt(transcript, native, input_id)
+        return "submitted"
+    except (OSError, ValueError):
+        return "not_submitted" if console.paste_reached_enter is False else "uncertain"
 
 
 def native_quota_limit(row, now=None):
@@ -3587,9 +3630,11 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 console.command(packet)
             else:
                 declare_turn_origin(profile, native, packet, human_turn)
-                if console.paste(packet) is False:
-                    return outcome({"phase": "uncertain", "sessionId": native,
-                                    "reason": "console_draft_unconfirmed"})
+                submission = original_paste(console, packet, transcript, native, start["inputId"])
+                if submission != "submitted":
+                    reason = ("console_draft_not_submitted" if submission == "not_submitted"
+                              else "console_draft_unconfirmed")
+                    return outcome({"phase": submission, "sessionId": native, "reason": reason})
         except (OSError, subprocess.SubprocessError):
             return outcome({"phase": "uncertain", "sessionId": native,
                             "reason": "console_original_write_unconfirmed"})
@@ -3928,9 +3973,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt", "--workspace-settle"}:
+        if len(sys.argv) != 3 or sys.argv[1] not in {"--profile", "--check-profile", "--terminal-receipt", "--input-receipt", "--correction-receipt", "--console-status", "--unanswered-receipt", "--workspace-settle"}:
             raise ValueError("Select an owner console profile")
-        if sys.argv[1] in {"--terminal-receipt", "--correction-receipt"}:
+        if sys.argv[1] in {"--terminal-receipt", "--input-receipt", "--correction-receipt"}:
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)
             known = {"inputId", "sessionId", "workspace"}
@@ -3939,11 +3984,14 @@ if __name__ == "__main__":
                 raise ValueError("Terminal receipt does not match the selected console")
             cfg = selected_config(profile, request["sessionId"])
             path = cmw.workspace_transcript(cfg, profile["workspace"], request["sessionId"])
-            published = {source for source, publish in interim_replies(STATE_ROOT / str(profile["topicId"])).items()
-                         if publish}
-            print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
-                                                       correction=sys.argv[1] == "--correction-receipt",
-                                                       published=published)))
+            if sys.argv[1] == "--input-receipt":
+                print(json.dumps(retained_input_receipt(path, request["sessionId"], request["inputId"])))
+            else:
+                published = {source for source, publish in interim_replies(STATE_ROOT / str(profile["topicId"])).items()
+                             if publish}
+                print(json.dumps(retained_terminal_receipt(path, request["sessionId"], request["inputId"],
+                                                           correction=sys.argv[1] == "--correction-receipt",
+                                                           published=published)))
         elif sys.argv[1] == "--unanswered-receipt":
             profile, _ = load_profile(sys.argv[2])
             request = cmw.frame(5)

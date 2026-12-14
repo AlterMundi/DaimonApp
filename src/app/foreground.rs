@@ -3077,6 +3077,9 @@ pub(super) async fn repair_claude_writer_boundary(
         .pending_claude_resume_boundary(session, human)
         .ok()
         .flatten()?;
+    if reconcile_retired_handoff(app, human, &root).await {
+        return Some("--console-input-receipt");
+    }
     let exact = if accepted {
         resident::verify_unconfirmed_claude_goal(resident, attempt, &root, &native, &scope)
             .is_ok_and(|deadline| deadline)
@@ -3105,6 +3108,28 @@ pub(super) async fn repair_claude_writer_boundary(
             None
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn reconcile_retired_handoff(app: &super::App, human: i64, id: &str) -> bool {
+    if !app
+        .shared
+        .store
+        .interaction_author(id, human)
+        .is_ok_and(|author| {
+            author.is_some_and(|value| {
+                value["kind"] == "session_request" && value["claude_goal"] != true
+            })
+        })
+    {
+        return false;
+    }
+    for flag in ["--console-terminal-receipt", "--console-input-receipt"] {
+        if recover_claude_console(app, human, id, flag).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) async fn recover_claude_console(
@@ -3284,7 +3309,11 @@ pub(super) async fn recover_claude_console(
     } else if sdk_receipt {
         None
     } else {
-        resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        let aborted = resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        anyhow::ensure!(
+            !aborted || resident::writer_unit_gone(resident, attempt).await,
+            "The aborted console collector is still present"
+        );
         None
     };
 
@@ -3363,6 +3392,16 @@ pub(super) async fn recover_claude_console(
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"accepted",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
+    if receipt_flag == "--console-input-receipt" {
+        let receipt: crate::store::ConsoleUnansweredReceipt =
+            serde_json::from_slice(&output.stdout)?;
+        store.reconcile_native_handoff_acceptance(&input, local, attempt, &receipt)?;
+        super::topic_publications::wake(app.shared.clone(), input.target);
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"accepted",
+                         "native_session":native,"reply":"unconfirmed"}),
         );
     }
     let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
@@ -3952,13 +3991,20 @@ pub(super) async fn recover_resident_turn(
     if let Some(steering) = recovered_steering {
         steering.resolve(&outcome)?;
     }
-    notice_routed_outcome(
-        app,
-        input,
-        local,
-        human_authored,
-        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
-    )?;
+    let receipt_reconciled = engine == ForegroundEngine::Claude
+        && outcome["phase"] == "uncertain"
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+        && reconcile_retired_handoff(app, input.human_id, &input.id).await;
+    if !receipt_reconciled {
+        notice_routed_outcome(
+            app,
+            input,
+            local,
+            human_authored,
+            human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
+        )?;
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);
@@ -4865,7 +4911,18 @@ pub(super) async fn run_routed_portable(
             }
         }
     }
-    notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    #[cfg(target_os = "linux")]
+    let handoff_reconciled = engine == ForegroundEngine::Claude
+        && config.resident_worker.is_some()
+        && outcome["phase"] == "uncertain"
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+        && reconcile_retired_handoff(app, input.human_id, &input.id).await;
+    #[cfg(not(target_os = "linux"))]
+    let handoff_reconciled = false;
+    if !handoff_reconciled {
+        notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);
