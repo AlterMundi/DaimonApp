@@ -1,0 +1,55 @@
+# Host configuration for scripts/model_registry.py (daily model registry pass).
+# Install as ~/.config/daimon-models/routine.toml. Paths may use ~ and @RELEASE@
+# (the serving release). Nothing here ships secrets; the alerts binding is the
+# host's existing daimon-alerts producer file.
+
+registry = "~/.config/daimon-models/registry.toml"     # the Gateway resolves families from here
+state_dir = "~/.local/state/daimon-models"               # state, receipts and backups
+release = "/srv/development/debian/releases/daimon-gateway/current"
+alerts = "~/.config/compaii-telegram/goal-recovery-alerts.json"
+harness_currency = "~/.local/state/preventive-sysops-20261122/harness-currency-current.json"
+deploy_config = "~/.config/daimon-deploy/daimon-deploy.toml"   # [[fleet.bodies]] and their routes
+
+# Catalog readers. codex: listed models; claude: the worker's alias catalog
+# (metadata only, no prompt); qwen: the configured provider catalog.
+[observe.codex]
+command = ["~/.local/bin/codex", "debug", "models"]
+[observe.claude]
+command = ["/usr/bin/node", "@RELEASE@/adapters/claude/gateway-worker.mjs", "--observe-models", "@RELEASE@/claude-owner-profile.json"]
+[observe.qwen]
+file = "~/.qwen/settings.json"
+
+# Families whose Codex topics use identity first: alert when the family moves
+# to a model without a reviewed appendix in the serving release.
+[identity_first]
+directory = "@RELEASE@/adapters/codex/identity-first"
+families = ["openai:sol"]
+
+# Native pins: files a harness reads itself, kept on the family's current model
+# (form = "alias" writes the harness alias, such as Claude's "opus").
+[[pins]]
+path = "~/.codex/config.toml"
+key = "model"
+family = "openai:sol"
+
+[[pins]]
+path = "~/.config/daimon-deploy/gateway/carry/claude-owner-profile.json"
+pointer = "/topicModels/1/model"
+family = "anthropic:fable"
+
+# Pins on every fleet body (rewritten through the body's maintenance route,
+# with a .before-model-STAMP copy). The registry itself is always propagated.
+[[fleet.pins]]
+path = "/home/agent/.codex/config.toml"
+key = "model"
+family = "openai:sol"
+
+# One-time migration to family references (model_registry.py migrate --apply),
+# after the serving release resolves families.
+[migrate]
+journal = "~/.local/state/compaii-telegram/telegram.sqlite3"
+codex_profiles = ["~/.codex/sabio-astra.config.toml", "~/.codex/sol-http.config.toml"]
+templates = [
+  {path = "~/.config/daimon-deploy/gateway/gateway.toml.in", table = "codex", key = "default_model"},
+  {path = "~/.config/daimon-deploy/gateway/gateway.toml.in", table = "interaction", key = "observer_model"},
+]

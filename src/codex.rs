@@ -110,8 +110,9 @@ impl NativeModelProfile {
             .get("model")
             .and_then(toml::Value::as_str)
             .filter(|s| !s.is_empty())
-            .context("Native model profile requires a model")?
-            .to_owned();
+            .context("Native model profile requires a model")?;
+        // A profile may name a model family; the registry resolves it here.
+        let model = crate::model_registry::resolve(model)?;
         let provider = parsed
             .get("model_provider")
             .and_then(toml::Value::as_str)
@@ -157,6 +158,11 @@ impl NativeModelProfile {
                         .with_context(|| {
                             format!("Native model profile agents.{key} must be a name")
                         })?;
+                    let value = if key == "default_subagent_model" {
+                        crate::model_registry::resolve(value)?
+                    } else {
+                        value.to_owned()
+                    };
                     selected.insert(key.into(), json!(value));
                 }
             }
@@ -1255,11 +1261,16 @@ impl CodexRunner {
                                 .is_some_and(|s| !s.is_empty()),
                         "Native model route unavailable"
                     );
+                    // A family or an older lineage pin matches the model it
+                    // resolves to; the next turn moves the thread to it.
+                    let registry = crate::model_registry::current();
+                    let same_model = |m: &str| {
+                        thread["model"].as_str().is_some_and(|native| {
+                            native == m || registry.resolve(native).ok() == registry.resolve(m).ok()
+                        })
+                    };
                     anyhow::ensure!(
-                        session
-                            .model
-                            .as_deref()
-                            .is_none_or(|m| thread["model"] == m)
+                        session.model.as_deref().is_none_or(same_model)
                             && session
                                 .reasoning_effort
                                 .as_deref()
@@ -1351,6 +1362,7 @@ impl CodexRunner {
             .map(|p| NativeModelProfile::load(&default_codex_home(), p))
             .transpose()?;
         let mut selected = session.clone();
+        selected.model = crate::model_registry::resolve_opt(session.model.as_deref())?;
         if let Some(p) = &profile {
             selected.model = Some(p.model.clone());
             selected.reasoning_effort = p.effort.clone();
@@ -1532,6 +1544,9 @@ impl CodexRunner {
         effort: Option<&str>,
     ) -> Result<(String, Vec<usize>)> {
         let last_index = context.len().checked_sub(1).context("empty source")?;
+        let mut resolved = session.clone();
+        resolved.model = crate::model_registry::resolve_opt(session.model.as_deref())?;
+        let session = &resolved;
         tokio::time::timeout(Duration::from_secs(180), async {
             let empty = tempfile::tempdir()?;
             let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
@@ -1817,6 +1832,10 @@ impl CodexRunner {
                 .map_err(|e| e.context(NativeInputNotSubmitted))?
         };
         let mut selected_session = session.clone();
+        // Model families (and older lineage pins) resolve to the registry's
+        // current model at turn start.
+        selected_session.model = crate::model_registry::resolve_opt(session.model.as_deref())
+            .map_err(|e| e.context(NativeInputNotSubmitted))?;
         if let Some(profile) = &profile {
             selected_session.model = Some(profile.model.clone());
             selected_session.reasoning_effort = profile.effort.clone();
@@ -4314,6 +4333,10 @@ impl AppServerProcess {
         extra_config: Option<&serde_json::Map<String, Value>>,
     ) -> Result<(String, Option<String>)> {
         let (method, mut params) = build_thread_request(session);
+        // Callers resolve at turn start; never send a family name to Codex.
+        if let Some(model) = params["model"].as_str() {
+            params["model"] = json!(crate::model_registry::resolve(model)?);
+        }
         if let Some(profile) = profile {
             profile.apply(&mut params);
         }
@@ -6962,6 +6985,41 @@ model = "ignored-tui-field"
         assert!(invalid.validate().is_err());
         profile.verify(&json!({"model":"fixture-model","modelProvider":"fixture-provider","reasoningEffort":"high"})).unwrap();
         assert!(profile.verify(&json!({"model":"fixture-model","modelProvider":"openai","reasoningEffort":"high"})).is_err());
+    }
+
+    #[test]
+    fn native_model_profile_resolves_model_families_from_the_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |model: &str| {
+            fs::write(
+                root.path().join("fixture.config.toml"),
+                format!(
+                    "model = \"{model}\"\nmodel_provider = \"openai\"\n[agents]\ndefault_subagent_model = \"openai:terra\"\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("openai:astra");
+        let profile = NativeModelProfile::load(root.path(), &model_profile_selector()).unwrap();
+        let astra = crate::model_registry::resolve("openai:astra").unwrap();
+        assert!(
+            astra.starts_with("gpt-") && astra.ends_with("-astra"),
+            "{astra}"
+        );
+        assert_eq!(profile.model, astra);
+        assert_eq!(
+            profile.config["agents"]["default_subagent_model"],
+            json!(crate::model_registry::resolve("openai:terra").unwrap())
+        );
+        let mut params = json!({"model": "openai:sol", "config": {}});
+        profile.apply(&mut params);
+        assert_eq!(params["model"], json!(astra));
+        write("openai:nova");
+        let missing = NativeModelProfile::load(root.path(), &model_profile_selector())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(missing.contains("openai:nova"), "{missing}");
     }
 
     #[cfg(unix)]

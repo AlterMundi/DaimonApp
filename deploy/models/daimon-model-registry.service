@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily model registry pass: move each model family to its newest usable model and propagate it
+Documentation=file://%h/Projects/telecodex/docs/model-registry.md
+# Runs from the serving Gateway release; skipped until a release ships the routine.
+ConditionPathExists=/srv/development/debian/releases/daimon-gateway/current/scripts/model_registry.py
+ConditionPathExists=%h/.config/daimon-models/routine.toml
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /srv/development/debian/releases/daimon-gateway/current/scripts/model_registry.py update --config %h/.config/daimon-models/routine.toml
+TimeoutStartSec=900
+Nice=10
+UMask=0077
