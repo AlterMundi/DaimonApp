@@ -6349,10 +6349,20 @@ mod tests {
         store
             .interaction_transport(&uncertain.id, 100, local, P::Uncertain, None)
             .unwrap();
-        assert!(
-            outcomes(&store)[2]
-                .1
-                .ends_with("will not be replayed automatically")
+        assert_eq!(
+            &outcomes(&store)[2..],
+            &[
+                (
+                    7,
+                    "✕ Request to #t8 · I couldn’t confirm it reached the conversation, so I didn’t send it again."
+                        .into()
+                ),
+                (
+                    8,
+                    "✕ Request from #t7 · I couldn’t confirm it reached the conversation, so I didn’t send it again."
+                        .into()
+                ),
+            ],
         );
         assert_eq!(outcomes(&store).len(), 4);
 
