@@ -134,13 +134,19 @@ answer before the main conversation runs another tool.
   then call the tool again." The name comes from Gateway's waiting marker
   when one exists, else "the human". An original not yet in the transcript
   owes nothing yet. Subagents are exempt from the parent's human-waiting gate.
-  Their own fourth consecutive poll is denied if the previous three returned
-  exactly the same pending status. A subagent can make at most eight consecutive
-  polls even when status text changes. The next poll asks it to return its
-  partial work to the parent instead of waiting. Stop is never
+  A dedicated `Poll` hook runs even with neither marker present. It denies
+  the fourth consecutive poll after three identical pending results, the
+  ninth after eight consecutive polls with changing results, or another poll
+  after six distinct completed polls were observed in that subagent's last
+  ten minutes. Interleaved REPL calls and duplicate journal rows do not reset
+  or inflate that window. Limits are per subagent; there is no seat hold or
+  parent cancellation. The refusal asks for partial work to be returned to
+  the parent. Stop is never
   held: the model can always answer or end the turn. The decision does not
   depend on the answer being published, so nothing waits on Gateway.
-  Refusals are logged as `owed_reply` in `human-waiting-decisions.jsonl`.
+  Refusals are logged as `owed_reply` or `subagent_poll_stop` in
+  `human-waiting-decisions.jsonl`. Existing consoles pick up the dedicated
+  matcher when they next load their console settings.
 - **Same message, one retry.** Interactive Claude Code 2.1.332 records the
   message that calls a tool only after PreToolUse returns (observed with a
   hook that waited five seconds; `claude -p` records it within about 0.1 s,

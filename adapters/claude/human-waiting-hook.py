@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 BLOCK_AFTER = 20
@@ -266,7 +267,21 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
 
 
-def subagent_poll_decision(event):
+POLL_BUDGET = 8
+POLL_WINDOW_BUDGET = 6
+POLL_WINDOW_SECONDS = 600
+POLL_TAIL_BYTES = 1024 * 1024
+POLL_ENVELOPE = re.compile(r"^<system>authentic event nonces for this delivery:[^<]*</system>\s*")
+
+
+def poll_timestamp(row):
+    try:
+        return datetime.fromisoformat(row["timestamp"]).timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def subagent_poll_decision(event, now=None):
     agent = event.get("agent_id")
     transcript = event.get("transcript_path")
     if (event.get("tool_name") != "Poll" or not isinstance(agent, str)
@@ -279,42 +294,49 @@ def subagent_poll_decision(event):
         if file.suffix != ".jsonl" or file.stem != event.get("session_id"):
             return None
         file = file.with_suffix("") / "subagents" / agent_name
-    rows, _ = tail_rows(file, limit=128 * 1024)
-    calls, results = [], {}
+    rows, _ = tail_rows(file, limit=POLL_TAIL_BYTES)
+    now = time.time() if now is None else now
+    calls, results = {}, {}
     for _, row in rows:
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else ():
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "tool_use":
-                calls.append((block.get("id"), block.get("name")))
+                if isinstance(block.get("id"), str):
+                    calls.setdefault(block["id"], block.get("name"))
             elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
-                results[block["tool_use_id"]] = _text(block.get("content")).strip()
+                call = block["tool_use_id"]
+                entered = poll_timestamp(row)
+                if call not in results or entered is not None:
+                    results[call] = (POLL_ENVELOPE.sub("", _text(block.get("content")).strip()), entered)
     current = event.get("tool_use_id")
-    if current and calls and calls[-1][0] == current:
-        calls.pop()
+    if isinstance(current, str):
+        calls.pop(current, None)
+    recent = sum(
+        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5
+        for call, (_, stamp) in results.items() if calls.get(call) == "Poll"
+    )
     consecutive = []
-    for call, name in reversed(calls):
-        if name != "Poll" or not isinstance(call, str) or call not in results:
+    for call, name in reversed(calls.items()):
+        if name != "Poll" or call not in results:
             break
-        consecutive.append(results[call])
-        if len(consecutive) == 8:
+        consecutive.append(results[call][0])
+        if len(consecutive) == POLL_BUDGET:
             break
-    if len(consecutive) < 3:
-        return None
-    unchanged = (consecutive[0].startswith("No events yet")
+    unchanged = (len(consecutive) >= 3 and consecutive[0].startswith("No events yet")
                  and consecutive[:3].count(consecutive[0]) == 3)
-    if not unchanged and len(consecutive) < 8:
+    if not unchanged and recent < POLL_WINDOW_BUDGET and len(consecutive) < POLL_BUDGET:
         return None
     return {"decision": "subagent_poll_stop", "tool": "Poll",
-            "repeats": 3 if unchanged else len(consecutive),
-            "reason": "The subagent has reached its consecutive polling limit. Do not poll or sleep again. "
+            "repeats": 3 if unchanged else max(recent, len(consecutive)),
+            "reason": "The subagent has reached its polling limit. Do not poll or sleep again. "
                       "Return your partial result and what remains pending to the parent now."}
 
 
-def pre_decision(event, state, now=None):
+def pre_decision(event, state, now=None, subagent_poll=True):
     if event.get("agent_id"):
-        return subagent_poll_decision(event)
+        return subagent_poll_decision(event, now) if subagent_poll else None
     owed = owed_decision(event, state, now)
     if owed:
         return owed
@@ -1257,8 +1279,9 @@ def main(argv, stdin=sys.stdin, stdout=sys.stdout):
     except ValueError:
         event = {}
     state = {"marker": marker, "dir": state_dir}
-    if mode == "pre":
-        decision = pre_decision(event, state)
+    if mode in ("pre", "pre-human", "pre-poll"):
+        decision = (subagent_poll_decision(event) if mode == "pre-poll"
+                    else pre_decision(event, state, subagent_poll=mode == "pre"))
         if decision:
             record(state_dir, {k: v for k, v in decision.items() if k != "reason"})
             stdout.write(json.dumps({"hookSpecificOutput": {

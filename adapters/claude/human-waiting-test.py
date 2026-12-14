@@ -34,6 +34,41 @@ forwarder = load("console_forwarder", "console-forwarder.py")
 
 
 class SubagentPollTest(unittest.TestCase):
+    def test_hook_without_human_marker_bounds_interleaved_polls_per_agent(self):
+        from datetime import datetime, timezone
+
+        worker = load("console_worker_poll", "console-worker.py")
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            transcript = state / "agent-fixture.jsonl"
+            (state / "adapter").symlink_to(HERE)
+            hooks = worker.hooks_settings(state, waiting_dir=directory)["hooks"]["PreToolUse"]
+            command = next(rule for rule in hooks if rule.get("matcher") == "Poll")["hooks"][0]["command"]
+            event = {"agent_id": "fixture", "tool_name": "Poll", "tool_use_id": "next",
+                     "transcript_path": str(transcript)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = []
+            for index in range(hook.POLL_WINDOW_BUDGET):
+                call = f"poll-{index}"
+                result = {"message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                          "content": f'<event kind="repl-eval" eval="{index}">Status</event>'}]}}
+                rows.extend([
+                    {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                    {**result, "timestamp": stamp}, result,
+                    {"message": {"content": [{"type": "tool_use", "name": "REPL", "id": f"repl-{index}"}]}},
+                ])
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows[:-4]))
+            self.assertIsNone(hook.subagent_poll_decision(event))
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            check = subprocess.run(command, shell=True, input=json.dumps(event),
+                                   capture_output=True, text=True, timeout=10, check=True)
+            self.assertEqual(json.loads(check.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(json.loads((state / "human-waiting-decisions.jsonl").read_text())["repeats"],
+                             hook.POLL_WINDOW_BUDGET)
+            self.assertIsNone(hook.subagent_poll_decision({**event, "agent_id": "other"}))
+            self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "REPL"}))
+            self.assertIsNone(hook.subagent_poll_decision(event, now=time.time() + hook.POLL_WINDOW_SECONDS + 60))
+
     def test_only_the_subagent_with_three_unchanged_polls_is_stopped(self):
         with TemporaryDirectory() as directory:
             transcript = Path(directory) / "agent-check.jsonl"
@@ -57,6 +92,9 @@ class SubagentPollTest(unittest.TestCase):
             denied = json.loads(response.getvalue())["hookSpecificOutput"]
             self.assertEqual(denied["permissionDecision"], "deny")
             self.assertIn("partial result", denied["permissionDecisionReason"])
+            record([f"<system>authentic event nonces for this delivery: {index}</system>\n{pending}"
+                    for index in range(3)])
+            self.assertEqual(hook.subagent_poll_decision(event)["repeats"], 3)
             self.assertIsNone(hook.subagent_poll_decision({**event, "agent_id": "other"}))
             self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "Read"}))
             record([pending, pending, "A task completed."])
