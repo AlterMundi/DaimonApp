@@ -1484,10 +1484,13 @@ def human_waiting_pre_hook(state, directory=None):
     script = str(adapter_link(state) / "human-waiting-hook.py")
     marker = str(human_waiting_marker(state, directory))
     owed = str(Path(state) / STEERS_OWED)
-    run = " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, "pre", marker, str(state)))
+    def run(mode):
+        return " ".join(shlex.quote(part) for part in (sys.executable, "-B", script, mode, marker, str(state)))
+
     command = "/bin/sh -c " + shlex.quote(
-        f"[ -e {shlex.quote(marker)} ] || [ -e {shlex.quote(owed)} ] || exit 0; exec {run}")
-    return [{"hooks": [{"type": "command", "command": command}]}]
+        f"[ -e {shlex.quote(marker)} ] || [ -e {shlex.quote(owed)} ] || exit 0; exec {run('pre-human')}")
+    return [{"hooks": [{"type": "command", "command": command}]},
+            {"matcher": "Poll", "hooks": [{"type": "command", "command": run("pre-poll")}]}]
 
 
 def hooks_settings(state, pool=None, waiting_dir=None):
