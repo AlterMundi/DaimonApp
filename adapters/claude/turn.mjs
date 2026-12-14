@@ -13,6 +13,9 @@ import { SESSION_GOAL } from '../session-goal.mjs';
 const SERVER = 'matrix';
 const DMK_TOOLS = ['dmk_recall', 'hmk_recall'];
 export const SKILL_NAMESPACE = 'compaii-shared';
+// Claude Code's built-in claude.ai Artifact tools publish on Anthropic's hosting.
+// A daimon publishes results from its own home (daimon-home), never there.
+export const CLAUDE_AI_PUBLICATION_TOOLS = Object.freeze(['Artifact', 'ArtifactData', 'ArtifactComments', 'ArtifactCheck']);
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const MAX_INPUT_BYTES = 16 * 1024;
 const MAX_RESULT_BYTES = 64 * 1024;
@@ -663,6 +666,7 @@ export async function runClaudeTurn({
         tools: acknowledgement ? acknowledgementTools
           : profile.nativeCatalog ? { type: 'preset', preset: 'claude_code' } : builtins,
         allowedTools: acknowledgement ? acknowledgementAllowed : allowedTools,
+        disallowedTools: [...CLAUDE_AI_PUBLICATION_TOOLS],
         ...(acknowledgement ? {
           canUseTool: async (name, input) => acknowledgementAllowed.includes(name)
             ? { behavior: 'allow', updatedInput: input }

@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createHash } from 'node:crypto';
-import { operatingAppendix, quotaStoppedAgents, runClaudeTurn, validContinuitySeed } from './turn.mjs';
+import { CLAUDE_AI_PUBLICATION_TOOLS, operatingAppendix, quotaStoppedAgents, runClaudeTurn, validContinuitySeed } from './turn.mjs';
 
 const expectedBody = { beingRef: 'fixture-being', embodimentId: 'fixture-body', incarnationId: 'fixture-live', manifestHash: 'fixture-manifest' };
 const status = {
@@ -485,6 +485,21 @@ test('identity-first mode preserves the native tool options and replaces the pre
   assert.equal(custom.resume, input.sessionId);
   for (const field of ['tools', 'allowedTools', 'mcpServers', 'permissionMode', 'settings']) {
     assert.deepEqual(custom[field], preset[field], field);
+  }
+});
+
+test('SDK turns never offer the claude.ai Artifact publication tools', async () => {
+  assert.deepEqual([...CLAUDE_AI_PUBLICATION_TOOLS], ['Artifact', 'ArtifactData', 'ArtifactComments', 'ArtifactCheck']);
+  for (const nativeCatalog of [false, true]) {
+    let disallowed;
+    await runClaudeTurn(options({
+      profile: { ...options().profile, fullAccess: true, nativeCatalog },
+      query({ options: nativeOptions }) {
+        disallowed = nativeOptions.disallowedTools;
+        throw new Error('Stop after inspecting the options');
+      },
+    })).catch(() => {});
+    assert.deepEqual(disallowed, [...CLAUDE_AI_PUBLICATION_TOOLS], String(nativeCatalog));
   }
 });
 

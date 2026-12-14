@@ -163,6 +163,9 @@ USAGE_FIELDS = (("inputTokens", "input_tokens"), ("outputTokens", "output_tokens
                 ("cacheReadInputTokens", "cache_read_input_tokens"),
                 ("cacheCreationInputTokens", "cache_creation_input_tokens"))
 TERMINAL_DIALOG_TOOLS = ("AskUserQuestion", "EnterPlanMode", "ExitPlanMode")
+# Claude Code's built-in claude.ai Artifact tools publish on Anthropic's hosting;
+# a daimon publishes results from its own home (daimon-home), never there.
+CLAUDE_AI_PUBLICATION_TOOLS = ("Artifact", "ArtifactData", "ArtifactComments", "ArtifactCheck")
 FULL_REPLY_NAME = "respuesta-completa.md"
 REPLY_FIELDS_LIMIT = 480 * 1024
 COMPLETE_TEXT_LIMIT = 256 * 1024
@@ -1473,7 +1476,7 @@ def hooks_settings(state, pool=None, waiting_dir=None):
                       "PreToolUse": human_waiting_pre_hook(state, waiting_dir),
                       "PostToolUse": entry, "PostToolUseFailure": entry,
                       "PermissionRequest": permission_request},
-            "permissions": {"deny": list(TERMINAL_DIALOG_TOOLS)},
+            "permissions": {"deny": [*TERMINAL_DIALOG_TOOLS, *CLAUDE_AI_PUBLICATION_TOOLS]},
             # Nobody reads a console's suggested next prompt, and its faint text
             # in the composer looked like a typed draft (visible_screen).
             "promptSuggestionEnabled": False,
