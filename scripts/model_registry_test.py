@@ -106,6 +106,7 @@ class Resolution(unittest.TestCase):
 class Plan(unittest.TestCase):
     def test_moves_to_newest_listed_model_and_reports_problems(self):
         registry = mr.load_registry(None)
+        registry["families"]["openai:astra"]["model"] = "gpt-6.2-astra"   # a family one version behind the catalog
         catalogs = {"codex": {"state": "observed", **mr.parse_codex(json.dumps(CODEX))},
                     "claude": {"state": "observed", **mr.parse_claude(json.dumps(CLAUDE))},
                     "qwen": {"state": "unavailable", "reason": "missing"}}
@@ -288,7 +289,7 @@ class Migrate(Fixture):
         reverted = mr.migrate(self.config, apply=True, revert=True)
         self.assertEqual(reverted["state"], "reverted")
         self.assertIn('default_model = "gpt-6.2-sol"', template.read_text())
-        self.assertIn('model = "gpt-6.2-astra"', profile.read_text())
+        self.assertIn('model = "gpt-6.3-astra"', profile.read_text())   # the family's current model
         rows = dict(sqlite3.connect(journal).execute("SELECT id, model FROM sessions"))
         self.assertEqual(rows[1], "gpt-6.2-sol")
         self.assertEqual(rows[5], "pin:gpt-6.1-sol")
