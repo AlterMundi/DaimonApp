@@ -328,6 +328,9 @@ class Receiver:
         self.cards = (Cards(self.database, load_responsibility(questbook['responsibility_file']),
                             self.scope, self.grace, self.notices)
                       if questbook is not None else None)
+        # Whether the service accepts a `withheld` receipt (contract revision 1.1);
+        # rediscovered every tick so a service upgrade is picked up without restart.
+        self.withheld_supported = None
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.tick_lock = threading.Lock()
@@ -415,6 +418,7 @@ class Receiver:
         if not self.tick_lock.acquire(blocking=False):
             return
         try:
+            self.withheld_supported = None
             self.authorized()
             status = self.client.call('GET', '/v1/status', 'Status')
             records, truncated = self.client.collection('/v1/incidents', 'IncidentPage', processing_state='open')
@@ -502,6 +506,23 @@ class Receiver:
         with self.database() as db:
             db.execute('UPDATE attempts SET state=?,updated=? WHERE delivery_id=?',
                        ('receipted', int(time.time()), delivery_id))
+
+    def withheld_receipts(self):
+        """True when the service advertises the revision 1.1 `withheld` outcome.
+
+        A pre-1.1 service answers 404 for its contract route; a deliberate hold is
+        then receipted as v1 `failed`, so a mixed deployment keeps working. Any
+        other error propagates before a claim, like a failed service call.
+        """
+        if self.withheld_supported is None:
+            try:
+                contract = self.client.call('GET', '/v1/contract', 'Contract')
+                self.withheld_supported = 'withheld' in contract['receipt_outcomes']
+            except AlertsUnavailable as error:
+                if str(error) != 'not_found':
+                    raise
+                self.withheld_supported = False
+        return self.withheld_supported
 
     def reconcile(self):
         with self.database() as db:
@@ -619,6 +640,8 @@ class Receiver:
             elif current['processing_state'] == 'resolved':
                 # Resolved with work not confirmed safe: the open notice carries that loss.
                 value = {**value, 'work_preserved': False}
+        # Decided before any local or service claim, so a failed discovery strands nothing.
+        withheld_receipt = bool(withhold) and self.withheld_receipts()
         with self.database() as db:
             db.execute("DELETE FROM attempts WHERE state='receipted' AND updated<?", (int(time.time()) - 30 * 86400,))
             db.execute('DELETE FROM withheld WHERE delivery_id NOT IN (SELECT delivery_id FROM attempts)')
@@ -644,11 +667,14 @@ class Receiver:
         self.authorized()
         if self.closed.is_set():
             return
-        # A withheld notice is never sent: v1 records it as a final non-delivery
-        # (failed, no message reference); the journal keeps the actual reason.
+        # A withheld notice is never sent. Contract revision 1.1 records it as a final
+        # `withheld` receipt with its reason code; a pre-1.1 service only knows v1, so
+        # it is a final non-delivery (failed, no message reference). Either way the
+        # journal keeps the actual reason.
         card = self.cards.pointer(value) if self.cards is not None and not withhold else None
         result = {'request_id': request_id,
-                  **({'outcome': 'failed'} if withhold
+                  **(({'outcome': 'withheld', 'withheld_reason': withhold} if withheld_receipt
+                      else {'outcome': 'failed'}) if withhold
                      else self.sender.send(value, card=card) if card else self.sender.send(value))}
         validate(result, 'ReceiptInput')
         with self.database() as db:
