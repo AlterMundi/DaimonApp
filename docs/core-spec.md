@@ -121,7 +121,7 @@ text formats.
 
 1. **Baseline (M0).** Every journey runs against the old engine at one
    recorded commit. Each one is recorded as *passes* or as a *known failure*
-   with its class (A.2, A.2.1).
+   with its class (A.2, A.2.1, A.2.2).
 2. **No regression.** The new engine must give the same baseline result for
    every journey that passes on the old engine, and must pass every known
    failure whose class it claims to remove. A known failure of the old engine
@@ -140,8 +140,8 @@ text formats.
 4. **Dropped mechanisms.** A journey that exists only for a mechanism with a
    *drop* verdict (§3) is deleted together with that mechanism, citing its M0
    row.
-5. **Every class has a journey that exercises it.** Each failure class in A.2
-   and A.2.1 is named by at least one journey below and has one core-level
+5. **Every class has a journey that exercises it.** Each failure class in A.2,
+   A.2.1 and A.2.2 is named by at least one journey below and has one core-level
    regression test from M2 on (§7.5). Most fixes of 2026-12-10 were proven by
    unit tests on old store functions, which cannot run against the new
    engine. So where a named journey does not yet reproduce its class, M1 adds
@@ -173,6 +173,7 @@ text formats.
 | J14 | A record that never settles does not exhaust a shared budget | C4 | F12 | `tests/interaction_asr.py` |
 | J15 | An adapter reaches its own services from what the contract gives it, also after a harness upgrade | C3 | F16 | Today, for Claude only: `adapters/claude/human-waiting-test.py`, `adapters/claude/seat-proxy-test.py`. From M2, the conformance case of A.4 (a fixture harness that strips the environment of the processes it launches), run for every adapter |
 | J16 | **First delivery.** A test conversation enters through DaimonApp with Telegram disabled, consults an arbiter, receives a human correction while waiting, and delivers one complete answer at the promised place; repeated with a lost acknowledgement, and (from M4) with an engine flip at that instant | C2, C4, C8 | F13, F14 | New in M2 through the test entry |
+| J17 | **Every long-running process has an owner and an expiry; none survives without renewal.** A fixture harness starts a detached child that outlives its turn; the adapter's `close` (and a session whose lease is not renewed) leaves no process behind, and restarting the core's own service stops nothing a live session still owns | C3, C5 | F17 | Today, host level only: `skills/computer-health/scripts/process-gc/test_process_gc.py` (Skills repository) for the reaper's grace period, receipts and kill switch. From M3, the conformance case of A.4 for every adapter |
 
 **Gate per step.** A step is not merged, and a milestone does not exit, until
 its gate is green. Gates run in CI on the built executable, as the journeys do
@@ -189,7 +190,7 @@ wired into production.
 | **M2** | The conformance suite (A.4) passes on the reference adapter under every profile. The core property tests pass. One core-level regression exists per class F1-F16. J1, J2 (`worker_crash`, `gateway_restart`, `quota_refusal` and a new soak fault, `lost_outcome`, added in M2), J3, J4, J5, J7 and J16 pass against the new core through the test entry with the fixture backend. |
 | **M3** | Per adapter: the suite passes for its declared profile, and J10 and J15 pass for it; J4's consultation case passes Claude → Codex and Codex → Claude on the real adapters (this also proves the Claude integrator's parity on real work). The parity soak passes on the new engine with that adapter's route (`claude-sdk`, `claude-console`, `acp-qwen`, `codex`, Goose canary): zero invariant violations, every fault held, and added first-text p95 no higher than the old engine's baseline plus the soak's 250 ms budget. |
 | **M4** | Every journey that depends on the engine (all except J10's static check and J15) runs twice on the same build: once with the engine flag set to old, once set to new. A **flip journey** also passes. In it, a conversation with a queued original, an active goal and a retained return flips old → new → old, export/verify is clean both ways, and a human stop during the flip aborts it and leaves the conversation where it was (R2, R3). The flip journey also injects a human message and a late return exactly at the owner change, and crashes the process on each side of it; outcome, also on the way back: every original kept, at most one execution of each, one writer at every instant. J16 runs with a flip at the correction. |
-| **M5** | Per conversation: export/verify, the isolated restore check (§2) and the live exchange. Per batch of moves (by body): the release in use has M4 green, and a second body can go on with its previous release during the canary. In the seven days after each batch, an incident on a moved conversation pauses further batches; the maintainer classifies it against A.2 and A.2.1; if it is in a class the new engine claims to remove, or a new class, the affected conversation rolls back through R3 (or the set of conversations that share the proven cause) until a fix and its regression test land. |
+| **M5** | Per conversation: export/verify, the isolated restore check (§2) and the live exchange. Per batch of moves (by body): the release in use has M4 green, and a second body can go on with its previous release during the canary. In the seven days after each batch, an incident on a moved conversation pauses further batches; the maintainer classifies it against A.2, A.2.1 and A.2.2; if it is in a class the new engine claims to remove, or a new class, the affected conversation rolls back through R3 (or the set of conversations that share the proven cause) until a fix and its regression test land. |
 | **M6** | Deleting old code keeps every remaining journey green against the new engine alone. A journey is removed only with a *drop* mechanism (rule 4). |
 
 ## 3. Evaluating the mechanisms
@@ -607,6 +608,23 @@ quote; #1513 kept the quote rule, because the quote was wrong only while the
 newer messages were kept out of the turn. F11 and F12(a) are probably one
 cause chain across two components; the Matrix half is daimon-matrix's own work
 under §9.
+
+### A.2.2 Failure class of 2026-12-14
+
+The 00:52 UTC restart of the native-session service on one host stopped every
+process in its cgroup. Among them were tmux sessions of a bench from
+2026-11-04, a profiling stack (`matrix437-core-profile`) and qualification
+daemons from 2026-11-22. None was in use, and nothing had recorded who owned them
+or until when. A census of the same host found about 190 failed transient units
+left behind by earlier work. The restart was the only cleanup path, and a restart
+cannot tell owned work from lost work.
+
+| # | Failure observed on 2026-12-14 | Class | Core rule (regression test, journey) |
+|---|---|---|---|
+| F17 | Long-running work (benches, profilers, qualification servers, tmux sessions) started from a shell inside another service's cgroup outlived its context by weeks; a restart of that service was what stopped it, and about 190 failed transient units stayed listed (host fix: `run-long` leases and the daily `process-gc` reaper, Skills computer-health) | Process without owner or expiry | Every process the core or an adapter starts belongs to a lease with an owner (the session) and an expiry, and runs in its own unit, never in the core's cgroup. `close`, a fence or an unrenewed lease stops it with a receipt; a restart of the core's service is never the cleanup path and never stops what a live session owns. Test: a fixture harness spawns a detached child; after `close` and after lease expiry no process of that session remains. Journey J17 |
+
+F17 came after the M2 gate, which counts F1-F16. Its core-level regression
+test lands with the adapter conformance suite in M3.
 
 ### A.3 Core objects and adapter contract
 
