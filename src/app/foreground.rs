@@ -3236,7 +3236,7 @@ pub(super) async fn recover_claude_console(
             },
         )?;
         return Ok(
-            json!({"instruction":id,"local_turn":local,"phase":"uncertain",
+            json!({"instruction":id,"local_turn":local,"phase":input.phase.as_str(),
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled",
             "proof":"terminated_writer"}),
         );

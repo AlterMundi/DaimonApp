@@ -813,9 +813,31 @@ pub(super) fn verify_terminated_claude_writer(
     let Some(start) = input.first() else {
         anyhow::bail!("The Claude writer never started");
     };
+    let resumed = start["resume"] == json!({"sessionId": native, "scope": scope});
+    let created = accepted
+        && start["resume"].is_null()
+        && start["freshNativeSessionId"] == native
+        && input.len() == 2
+        && input[1]["type"] == "submission_decision"
+        && input[1]["committed"] == true
+        && output
+            .iter()
+            .filter(|frame| frame["type"] == "prepare_submission")
+            .count()
+            == 1
+        && output.iter().any(|frame| {
+            frame["type"] == "prepare_submission"
+                && frame["nativeSessionId"] == native
+                && frame["sessionScope"] == scope
+        })
+        && output
+            .iter()
+            .filter(|frame| frame["type"] == "input_accepted")
+            .count()
+            == 1;
     ensure!(
-        start["type"] == "start" && start["resume"] == json!({"sessionId": native, "scope": scope}),
-        "The Claude writer did not resume the pinned native session"
+        start["type"] == "start" && (resumed || created),
+        "The Claude writer neither resumed nor proved creation of the pinned native session"
     );
     let observed = output
         .iter()
@@ -1901,6 +1923,34 @@ mod unreleased_console_tests {
             verify_terminated_claude_writer(&config, attempt, "other", "native", "scope", true)
                 .is_err()
         );
+        db.execute("DELETE FROM input WHERE seq=3", [])?;
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=1",
+            [frame(
+                json!({"type":"start","resume":null,"freshNativeSessionId":"native"}),
+            )],
+        )?;
+        verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)?;
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "other", true)
+                .is_err()
+        );
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=2",
+            [frame(
+                json!({"type":"submission_decision","committed":false}),
+            )],
+        )?;
+        assert!(
+            verify_terminated_claude_writer(&config, attempt, "root", "native", "scope", true)
+                .is_err()
+        );
+        db.execute(
+            "UPDATE input SET frame=?1 WHERE seq=2",
+            [frame(
+                json!({"type":"submission_decision","committed":true}),
+            )],
+        )?;
         db.execute(
             "INSERT INTO output VALUES(3,?1)",
             [frame(

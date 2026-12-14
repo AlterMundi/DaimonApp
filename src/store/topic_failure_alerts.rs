@@ -12,9 +12,6 @@ use super::*;
 pub(crate) const CONSOLE_FAILURE_STREAK: usize = 2;
 /// Any other run of failed turns uses the turn-failure guard's threshold.
 pub(crate) const FAILURE_STREAK: usize = super::turn_failure_guard::FAILURE_STREAK;
-/// The streak must be recent and fall within this window.
-pub(crate) const WINDOW_SECONDS: i64 = super::turn_failure_guard::FAILURE_WINDOW_SECONDS;
-const RECENT_TURNS: i64 = 4000;
 
 /// A failure class that means the console itself could not take the turn: it
 /// exited or failed at start, or a dialog/login held its composer.
@@ -104,11 +101,11 @@ impl Store {
             let mut q = tx.prepare(
                 "SELECT session_id FROM topic_failure_alerts WHERE human_id=?1 AND resolved_at IS NULL
                  UNION
-                 SELECT DISTINCT t.session_id FROM turns t JOIN sessions s ON s.id=t.session_id
-                 WHERE t.id>=(SELECT COALESCE(MAX(id),0)-?2 FROM turns)
-                   AND t.status='failed' AND s.creator_user_id=?1 AND t.from_user_id=?1",
+                 SELECT s.id FROM sessions s WHERE s.creator_user_id=?1 AND 'failed'=(
+                   SELECT t.status FROM turns t WHERE t.session_id=s.id AND t.from_user_id=?1
+                     AND t.status IN ('completed','failed') ORDER BY t.id DESC LIMIT 1)",
             )?;
-            q.query_map(params![human, RECENT_TURNS], |r| r.get(0))?
+            q.query_map([human], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
         for session in sessions {
@@ -181,9 +178,6 @@ impl Store {
             ) else {
                 continue;
             };
-            if now - newest > WINDOW_SECONDS || newest - oldest > WINDOW_SECONDS {
-                continue;
-            }
             let first = latest[streak - 1].0;
             tx.execute(
                 "INSERT OR IGNORE INTO topic_failure_alerts
@@ -479,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn other_failures_need_three_and_stale_or_general_failures_raise_nothing() {
+    fn other_failures_need_three_even_across_days_and_exclude_the_general() {
         let (_file, store, _topic, general) = fixture();
         let now = Utc::now().timestamp();
         turn(&store, 7, "failed", Some("console_writer_busy"));
@@ -491,13 +485,17 @@ mod tests {
                 .is_empty(),
             "Two ordinary failures are not an episode"
         );
-        assert!(
-            store
-                .topic_failure_alerts_prepare(100, Some(general), now + WINDOW_SECONDS + 60)
-                .unwrap()
-                .is_empty(),
-            "An old streak is not announced as current"
-        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET completed_at=?1 WHERE id=(SELECT MIN(id) FROM turns)",
+                [chrono::DateTime::from_timestamp(now - 86_400, 0)
+                    .unwrap()
+                    .to_rfc3339()],
+            )
+            .unwrap();
         turn(&store, 7, "failed", Some("console_writer_busy"));
         assert_eq!(
             store

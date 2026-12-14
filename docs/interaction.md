@@ -1438,6 +1438,14 @@ submitted. Broker writes outside that ledger retain their prior dispositions. Th
 The earlier work and reply remain uncertain. The command performs no native
 submission.
 
+The terminated-writer reconciliation also recognizes the first accepted turn
+of a Claude session if its broker records the exact requested fresh native
+session, matching prepared scope, one committed submission and one native
+acceptance. It keeps the original accepted and its reply unconfirmed; only a
+different, known-unsent input can continue the same native session. A topic
+failure incident counts consecutive terminal failures without a completed turn
+between them, even when those failures are separated by hours or days.
+
 When a routed turn opens live steering or releases its writer, queued
 paired originals from Telegram and Conversation are considered before
 attributed session requests and returns. Each priority keeps its existing
