@@ -1667,8 +1667,8 @@ impl SubscriptionLimit {
             .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
         {
             message.push_str(&format!(
-                " Reset at {} UTC.",
-                reset.format("%H:%M on %d %b")
+                " Reset at {} (Argentina time).",
+                crate::limits::people_time(reset).format("%H:%M on %d %b")
             ));
         }
         message

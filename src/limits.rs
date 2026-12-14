@@ -107,9 +107,21 @@ pub const LIMIT_LABELS_ES: LimitLabels = LimitLabels {
     weekdays: ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
 };
 
-/// The host's current time, in its own timezone.
+/// The timezone people in the tribe live in: Argentina (Córdoba), UTC-3,
+/// with no daylight saving. Hosts keep UTC internally; every time shown to a
+/// person is converted here (Nicolás, 2026-12-14).
+pub fn people_offset() -> FixedOffset {
+    FixedOffset::west_opt(3 * 3600).expect("UTC-3 is a valid offset")
+}
+
+/// A UTC instant in people's time.
+pub fn people_time<Tz: TimeZone>(at: DateTime<Tz>) -> DateTime<FixedOffset> {
+    at.with_timezone(&people_offset())
+}
+
+/// The current time as shown to people (Argentina, UTC-3); hosts stay in UTC.
 pub fn host_now() -> DateTime<FixedOffset> {
-    Local::now().fixed_offset()
+    people_time(Local::now())
 }
 
 pub fn format_limits_summary(snapshot: &LimitsSnapshot) -> String {
