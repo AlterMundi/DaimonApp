@@ -140,7 +140,7 @@ pub(super) async fn codex_usage_limited(shared: &Arc<AppShared>, error: &serde_j
 }
 
 /// The plain notice for a topic that waits for its own provider's quota
-/// reset, in the paired human's language, with the reset in UTC.
+/// reset, in the paired human's language, with the reset in Argentina time.
 pub(crate) fn quota_wait_text(
     language: crate::config::HumanRequestLanguage,
     harness: Harness,
@@ -175,9 +175,12 @@ pub(crate) fn quota_wait_text_with(
     } else {
         &section["en"]
     };
-    let reset = resets_at.and_then(|reset| chrono::DateTime::from_timestamp(reset, 0));
+    let reset = resets_at
+        .and_then(|reset| chrono::DateTime::from_timestamp(reset, 0))
+        .map(crate::limits::people_time);
+    let today = crate::limits::people_time(Utc::now()).date_naive();
     let template = match reset {
-        Some(reset) if reset.date_naive() != Utc::now().date_naive() => words["until_day"].as_str(),
+        Some(reset) if reset.date_naive() != today => words["until_day"].as_str(),
         Some(_) => words["until"].as_str(),
         None => words["unknown"].as_str(),
     }
@@ -224,12 +227,12 @@ fn quota_wait_text_names_the_reset_in_the_human_language() {
     }
     use crate::config::HumanRequestLanguage::{En, Es};
     let reset = (Utc::now() + chrono::Duration::days(2)).timestamp();
-    let when = chrono::DateTime::from_timestamp(reset, 0).unwrap();
+    let when = crate::limits::people_time(chrono::DateTime::from_timestamp(reset, 0).unwrap());
     let es = quota_wait_text(Es, Harness::Muse, Some(reset), true);
     assert_eq!(
         es,
         format!(
-            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} UTC. Tu mensaje quedó guardado y lo retomo automáticamente en ese momento; no hace falta que lo reenvíes.",
+            "Muse agotó su cuota de suscripción. Vuelve a estar disponible el {} a las {} (hora de Argentina). Tu mensaje quedó guardado y lo retomo automáticamente en ese momento; no hace falta que lo reenvíes.",
             when.format("%d/%m"),
             when.format("%H:%M")
         )

@@ -2054,8 +2054,8 @@ impl App {
                                     .and_then(|value| chrono::DateTime::from_timestamp(value, 0))
                                 {
                                     text.push_str(&format!(
-                                        " · resets {} UTC",
-                                        reset.format("%H:%M")
+                                        " · resets {} (Argentina)",
+                                        crate::limits::people_time(reset).format("%H:%M")
                                     ));
                                 }
                             }

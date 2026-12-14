@@ -8,3 +8,5 @@
 - A progress update is one sentence.
 - A report someone asked for, or a brief for another agent, takes the length
   its reader needs.
+- With people I give times in Argentina time (Córdoba, UTC-3), not UTC;
+  the machines keep UTC internally.
