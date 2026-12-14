@@ -176,6 +176,7 @@ impl Store {
         cfg: &crate::interaction::InteractionConfig,
         key: SessionKey,
         condition: &str,
+        expected: Option<(Uuid, u64)>,
     ) -> Result<Option<Instruction>> {
         let text = format!("/goal {}", condition.trim());
         anyhow::ensure!(
@@ -262,8 +263,11 @@ impl Store {
         if !fresh {
             return Ok(None);
         }
-        let author = json!({"kind":"goal_continuation","authorized_human":cfg.human_id,
+        let mut author = json!({"kind":"goal_continuation","authorized_human":cfg.human_id,
             "goal":id,"round":round,"goal_parent":"native-goal-rearm","native_goal_rearm":true});
+        if let Some((goal, offset)) = expected {
+            author["expected_native_goal"] = json!({"goalId":goal,"offset":offset});
+        }
         tx.execute(
             "INSERT INTO interaction_session_authors VALUES(?1,?2)",
             params![next.input_id, author.to_string()],
@@ -402,7 +406,9 @@ mod tests {
         .unwrap();
         for control in ["clear", "pause", "resume", "  "] {
             assert!(
-                store.claim_native_goal_rearm(&cfg, key, control).is_err(),
+                store
+                    .claim_native_goal_rearm(&cfg, key, control, None)
+                    .is_err(),
                 "{control}"
             );
         }
@@ -412,12 +418,12 @@ mod tests {
             .unwrap();
         assert!(
             store
-                .claim_native_goal_rearm(&cfg, codex, "ship it")
+                .claim_native_goal_rearm(&cfg, codex, "ship it", None)
                 .is_err()
         );
 
         let first = store
-            .claim_native_goal_rearm(&cfg, key, " ship it ")
+            .claim_native_goal_rearm(&cfg, key, " ship it ", Some((Uuid::nil(), 42)))
             .unwrap()
             .unwrap();
         assert_eq!(first.text, "/goal ship it");
@@ -425,6 +431,10 @@ mod tests {
         let author = store.interaction_author(&first.id, 100).unwrap().unwrap();
         assert_eq!(author["kind"], "goal_continuation");
         assert_eq!(author["native_goal_rearm"], true);
+        assert_eq!(
+            author["expected_native_goal"],
+            json!({"goalId":Uuid::nil(),"offset":42})
+        );
         assert_eq!(author["authorized_human"], 100);
         assert!(
             store
@@ -447,7 +457,7 @@ mod tests {
         // One re-arm at a time.
         assert!(
             store
-                .claim_native_goal_rearm(&cfg, key, "ship it")
+                .claim_native_goal_rearm(&cfg, key, "ship it", None)
                 .unwrap()
                 .is_none()
         );
@@ -461,7 +471,7 @@ mod tests {
             )
             .unwrap();
         let second = store
-            .claim_native_goal_rearm(&cfg, key, "ship it")
+            .claim_native_goal_rearm(&cfg, key, "ship it", None)
             .unwrap()
             .unwrap();
         assert_ne!(second.id, first.id);
@@ -481,7 +491,7 @@ mod tests {
             )
             .unwrap();
         let other = store
-            .claim_native_goal_rearm(&cfg, key, "another goal")
+            .claim_native_goal_rearm(&cfg, key, "another goal", None)
             .unwrap()
             .unwrap();
         assert!(

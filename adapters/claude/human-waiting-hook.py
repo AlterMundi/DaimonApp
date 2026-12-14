@@ -361,6 +361,7 @@ def tail_rows(transcript, limit=TAIL):
 
 
 COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
+BACKGROUND_WORK = re.compile(r"\b[1-9]\d*\s+(?:background\s+)?(?:tasks?|shells?|agents?)\b")
 
 
 def typed_prompt(row):
@@ -373,6 +374,49 @@ def typed_prompt(row):
         content = "".join(item.get("text", "") for item in content
                           if isinstance(item, dict) and item.get("type") == "text")
     return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
+
+
+def human_prompt(row):
+    if not typed_prompt(row):
+        return False
+    content = row["message"]["content"]
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content
+                          if isinstance(item, dict) and item.get("type") == "text")
+    content = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", content, count=1).lstrip()
+    if content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message")):
+        return False
+    if not content.startswith("[Gateway original "):
+        return True
+    body = content.partition("\n")[2]
+    if body.startswith("[Gateway continuity block"):
+        end = body.partition("\n[end Gateway continuity block]\n")
+        if not end[1]:
+            return False
+        body = end[2]
+    return not body.startswith("[attributed session context]") and bool(body.strip())
+
+
+def background_work(screen):
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None
+
+
+def console_background_work(state_dir):
+    topic = Path(state_dir).name
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+        return False
+    socket_path = Path(f"/tmp/tmux-{os.getuid()}") / f"dm-claude-console-{topic}"
+    if not socket_path.exists():
+        return False
+    try:
+        screen = subprocess.run(
+            ["/usr/bin/tmux", "-N", "-S", str(socket_path), "capture-pane", "-p", "-t", "main"],
+            capture_output=True, text=True, check=True, timeout=1,
+        ).stdout
+        return background_work(screen)
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def goal_state(transcript):
@@ -398,7 +442,7 @@ def goal_state(transcript):
 
 def prompt_since(transcript, offset):
     rows, _ = tail_rows(transcript)
-    return any(here >= offset and typed_prompt(row) for here, row in rows)
+    return any(here >= offset and human_prompt(row) for here, row in rows)
 
 
 def hold_current(hold, goal, transcript):
@@ -1124,7 +1168,7 @@ def request_rearm(state_dir, goal):
     """Ask the console forwarder to have Gateway re-arm this exact goal."""
     try:
         record = {"operation": str(uuid.uuid4()), "condition": goal["condition"],
-                  "goalId": goal.get("id"), "at": int(time.time())}
+                  "goalId": goal.get("id"), "offset": goal["offset"], "at": int(time.time())}
         path = Path(state_dir) / REARM
         temporary = path.with_name(f"{REARM}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(record))
@@ -1135,10 +1179,27 @@ def request_rearm(state_dir, goal):
         return False
 
 
-def stop_decision(event, state, now=None):
+def rearm_superseded(state_dir, transcript, request):
+    goal = goal_state(transcript)
+    if (not goal or goal["condition"] != request["condition"]
+            or ("goalId" in request and goal["id"] != request["goalId"])
+            or (isinstance(request.get("offset"), int) and prompt_since(transcript, request["offset"]))):
+        return True
+    hold = own_hold(state_dir, goal, transcript)
+    return hold is not None and hold["action"] != "resume"
+
+
+def stop_decision(event, state, now=None, background=console_background_work):
     goal = goal_state(event.get("transcript_path"))
     if not goal:
         return None  # No native goal: Claude stops by itself, nothing to change.
+    hold = own_hold(state["dir"], goal, event.get("transcript_path"))
+    if hold is not None and hold.get("action") != "resume":
+        return {"decision": "goal_held", "action": hold.get("action"),
+                "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
+    if background(state["dir"]):
+        return {"decision": "goal_background_work",
+                "reason": f"{GUARD_PREFIX} goal continuation held while background work is active."}
     blocked = out_of_turn_blocked(state["dir"], event.get("transcript_path"))
     if blocked:
         # Never a pause (Nicolás, 2026-12-11: autonomous work must not wait for
@@ -1159,10 +1220,6 @@ def stop_decision(event, state, now=None):
                         session=event.get("session_id"))
     if paused:
         return paused
-    hold = own_hold(state["dir"], goal, event.get("transcript_path"))
-    if hold is not None and hold.get("action") != "resume":
-        return {"decision": "goal_held", "action": hold.get("action"),
-                "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
     found = waiting(state["marker"], now)
     if found is None:
         return None

@@ -37,6 +37,7 @@ def _load_sibling(name, filename=None):
 cmw = _load_sibling("code_mode_worker", "code-mode-worker.py")
 account_pool = _load_sibling("claude_account_pool", "account-pool.py")
 forwarder = _load_sibling("console_forwarder", "console-forwarder.py")
+goal_guard = _load_sibling("human_waiting_hook", "human-waiting-hook.py")
 
 SCHEMA = cmw.SCHEMA
 STATE_ROOT = Path.home() / ".local/state/dm-claude-console"
@@ -112,7 +113,6 @@ SPINNER_LINE = re.compile(r"[·✢✳✶✻✽*]\s+\S[^…]*…")
 # A tool call still in progress under its notice ("⎿  Running…").
 RUNNING_TOOL = re.compile(r"⎿\s+running…")
 # Footer counts of work that outlives a turn ("2 background tasks", "1 shell").
-BACKGROUND_WORK = re.compile(r"\b\d+\s+(?:background\s+)?(?:tasks?|shells?|agents?)\b")
 STEER_LIMIT = 32
 QUOTA_WINDOWS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 # The refusal names a clock time, and a weekly reset more than a day away
@@ -1961,8 +1961,7 @@ def live_working(screen):
 
 def background_work(screen):
     """The footer reports background shells, tasks or agents still running."""
-    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
-    return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None
+    return goal_guard.background_work(screen)
 
 
 def idle_quota_footer(screen):
@@ -2120,7 +2119,8 @@ def prepare_steer(state, turn, message, live, goal):
     requests get their own markers; session context gets none. Neither owes."""
     sid = message["id"]
     kind = steer_author_kind(message)
-    packet = f"[Gateway original {sid}]\n{message['text']}"
+    attribution = "" if kind == "human" else "[attributed session context]\n"
+    packet = f"[Gateway original {sid}]\n{attribution}{message['text']}"
     if kind == "session_request":
         if live:
             packet += session_request_reply_instructions(sid, goal)
@@ -3580,6 +3580,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     last_accepted_at = 0.0
     try:
         try:
+            if "nativeGoalRearm" in start:
+                expected = start["nativeGoalRearm"] or {}
+                if (not goal_condition or goal_guard.rearm_superseded(
+                        console.state, transcript, {**expected, "condition": goal_condition})
+                        or background_work(console.screen())):
+                    return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
             if command_turn:
                 console.command(packet)
             else:
