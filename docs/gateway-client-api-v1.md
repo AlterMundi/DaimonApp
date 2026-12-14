@@ -351,10 +351,14 @@ access decision; the publisher only selects the actor and destination.
    is the granted topic, that the topic is still the paired human's binding at
    the same native generation, and that the paired human is still authorized.
    It then reads the being's private `dm.home-dac-publisher/v1` binding
-   (loopback Home DAC base, home, daimon actor, token) and requires Home's
+   (loopback Home DAC base, home, daimon actor, plus either `token` or an
+   absolute private `credential_file` containing `{actor,token}`) and requires Home's
    `/access/self` readback to name that daimon actor in that Home. It checks the
    grant and topic again immediately before forwarding one Home DAC action with
-   the worker's expected revision and idempotency key.
+   the worker's expected revision and idempotency key. When supported by the
+   Home publish schema, Gateway adds the bound decimal `<chat_id>-<thread_id>`
+   to the edition. It omits provenance for non-topics and legacy schemas.
+   The caller cannot set or override the field.
 4. Home decides readers and validates the publication. `hiddenOn` (`web`,
    `holodeck`) is the owner's per-surface filter from daimon-home #17: Home web
    projects the `publications` surface and the Holodeck house the
