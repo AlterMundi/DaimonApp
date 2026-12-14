@@ -43,6 +43,7 @@ issue). Rows from #1560 on are added by each change's own PR (gate).
 
 | Commit | PR | Old-engine change | Status | Core coverage / reason | Core PR / issue |
 |---|---|---|---|---|---|
+| `4f99f308` | #1627 | Keep the Claude-served general's logical anchor valid for an onward handoff and known-unsent recovery | issue | Carry the exact direct-parent, owner and current-generation validation across the new core's coordination boundary without broadening delegation | #1626 |
 | `50b9e821` | #1618 | Times shown to people in Argentina time (UTC-3), hosts keep UTC; the shared conversation style says so | issue | The core has no human-facing time texts or standing-identity serving yet; they adopt people's time and the shared style when ported | #1619 |
 | `0d1ec689` | #1606 | Reconcile retired Claude writers before owned handoffs and stop a subagent's repeated unchanged polls | issue | Qualify these proof and hook boundaries on the new engine before cutover | #1607 |
 | `e8cf8bc4` | #1622 | Reconcile an unconfirmed Claude handoff from its exact native input or terminal receipt; retry only before Enter | issue | Carry the verified input/reply split, the pre-submit-only retry, and honest outcome notices to the new engine | #1607 |

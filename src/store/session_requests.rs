@@ -751,7 +751,7 @@ fn bound_turn_on(
 // existing evidence only. They do not reopen the original for new work.
 fn current_return_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
     if current_bound_turn_on(conn, instruction)?
-        || general_claude_return_parent_on(conn, instruction)?
+        || general_claude_bound_parent_on(conn, instruction)?
     {
         return Ok(true);
     }
@@ -793,9 +793,8 @@ fn current_return_parent_on(conn: &Connection, instruction: &Instruction) -> Res
 /// The Claude-served general's own original: the direct parent its Claude
 /// turn accepted (`general_claude_direct_parent`). The instruction keeps the
 /// general's retained binding anchor while the turn runs on Claude's native
-/// session, so the bound-turn rule cannot see it; it stays a return parent
-/// while that turn is running or completed and the anchor is unchanged.
-fn general_claude_return_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
+/// session, so the ordinary bound-turn comparison cannot see it.
+fn general_claude_bound_parent_on(conn: &Connection, instruction: &Instruction) -> Result<bool> {
     if instruction.phase != crate::interaction::TransportPhase::Accepted {
         return Ok(false);
     }
@@ -803,13 +802,18 @@ fn general_claude_return_parent_on(conn: &Connection, instruction: &Instruction)
         "SELECT EXISTS(SELECT 1 FROM interaction_direct_parents d
             JOIN turns t ON t.id=?2 AND t.session_id=?3
             JOIN sessions s ON s.id=t.session_id
+            JOIN users u ON u.tg_user_id=s.creator_user_id AND u.allowed=1
+            JOIN conversation_entry_generations g ON g.session_id=s.id
             WHERE d.instruction=?1 AND s.codex_thread_id=?4 AND s.force_fresh_thread=0
+              AND s.creator_user_id=?5 AND t.from_user_id=?5
+              AND t.execution_generation=g.generation AND t.native_thread_id IS NOT NULL
               AND t.execution_harness='claude' AND t.status IN ('running','completed'))",
         params![
             instruction.id,
             instruction.local_turn,
             instruction.target_session,
-            instruction.native_thread
+            instruction.native_thread,
+            instruction.human_id
         ],
         |row| row.get(0),
     )?;
@@ -1180,7 +1184,9 @@ fn coordination_root_on(
     human: i64,
     parent: &Instruction,
 ) -> Result<Option<Instruction>> {
-    coordination_root_with(conn, human, parent, current_bound_turn_on)
+    coordination_root_with(conn, human, parent, |conn, root| {
+        Ok(current_bound_turn_on(conn, root)? || general_claude_bound_parent_on(conn, root)?)
+    })
 }
 
 fn coordination_root_with(
@@ -2386,7 +2392,7 @@ impl Store {
                 |row| row.get(0),
             )?,
         };
-        let viable: bool = tx.query_row(
+        let physically_bound: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM turns t
                 JOIN sessions s ON s.id=t.session_id
                 JOIN users u ON u.tg_user_id=s.creator_user_id
@@ -2403,7 +2409,9 @@ impl Store {
             |row| row.get(0),
         )?;
         anyhow::ensure!(
-            viable
+            (physically_bound
+                || (parent.native_thread.as_deref() == Some(call.caller_native.as_str())
+                    && general_claude_bound_parent_on(&tx, &parent)?))
                 && parent.phase == Phase::Accepted
                 && parent.target == call.caller
                 && parent.admission_epoch.as_deref() == Some(&call.epoch)
@@ -3573,28 +3581,33 @@ mod tests {
     #[test]
     fn attributed_dependency_can_target_a_portable_topic_without_telegram() {
         for paired in [false, true] {
-            check_portable_dependency(paired, false, false, None, false);
+            check_portable_dependency(paired, false, false, None, false, false);
         }
     }
 
     #[test]
     fn a_later_claude_turn_must_keep_the_original_native_scope_to_return() {
-        check_portable_dependency(false, true, false, None, false);
+        check_portable_dependency(false, true, false, None, false, false);
     }
 
     #[test]
     fn paired_claude_recovers_a_completed_canonical_dependency_once() {
-        check_portable_dependency(true, false, true, None, false);
+        check_portable_dependency(true, false, true, None, false, false);
     }
 
     #[test]
     fn selected_report_accepts_an_exact_settled_telegram_parent() {
-        check_portable_dependency(true, false, false, Some(41), false);
+        check_portable_dependency(true, false, false, Some(41), false, false);
     }
 
     #[test]
     fn a_known_unsent_early_report_uses_the_completion_format_after_cooldown() {
-        check_portable_dependency(true, false, false, None, true);
+        check_portable_dependency(true, false, false, None, true, false);
+    }
+
+    #[test]
+    fn an_onward_handoff_keeps_the_general_claude_parent_anchor() {
+        check_portable_dependency(true, false, false, None, false, true);
     }
 
     fn check_portable_dependency(
@@ -3603,6 +3616,7 @@ mod tests {
         recover_onward: bool,
         update: Option<i64>,
         cooldown: bool,
+        general_claude: bool,
     ) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
@@ -3740,6 +3754,25 @@ mod tests {
                 .unwrap();
         }
         let (call, delivered, fresh) = send("context", "A scoped context handoff", paired).unwrap();
+        if general_claude {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_direct_parents VALUES(?1)",
+                [&instruction.id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE turns SET execution_harness='claude', native_thread_id='general-claude-physical',
+                   execution_generation=(SELECT generation FROM conversation_entry_generations WHERE session_id=?2)
+                 WHERE id=?1",
+                params![parent_local, caller.id],
+            )
+            .unwrap();
+            drop(conn);
+            store
+                .record_turn_finished(parent_local, "completed", None)
+                .unwrap();
+        }
         let authorship = store
             .interaction_author(&delivered.id, 100)
             .unwrap()
@@ -3770,7 +3803,8 @@ mod tests {
             }
         );
         assert!(handoff_kinds(&store, target.id).is_empty());
-        let restart_fixture = paired && !later && !recover_onward && update.is_none() && !cooldown;
+        let restart_fixture =
+            paired && !later && !recover_onward && update.is_none() && !cooldown && !general_claude;
         if restart_fixture {
             store.conn.lock().unwrap().execute(
                 "UPDATE interaction_instructions SET instance_id='predecessor-fixture' WHERE id=?1",
@@ -4040,6 +4074,34 @@ mod tests {
             false,
         );
         assert_eq!(onward.is_ok(), paired);
+        if general_claude {
+            let (request, _, admitted) = onward.unwrap();
+            assert!(admitted);
+            assert_eq!(request.caller_native, native);
+            assert_eq!(request.parent_instruction, delivered.id);
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE turns SET execution_generation='retired-fixture' WHERE id=?1",
+                    [parent_local],
+                )
+                .unwrap();
+            assert!(
+                store
+                    .routed_portable_session_requests(
+                        target.key,
+                        100,
+                        &native,
+                        &delivered.id,
+                        local,
+                        None
+                    )
+                    .is_err()
+            );
+            return;
+        }
         if !later && !recover_onward && update.is_none() && !cooldown {
             let own_goal_as = |id, text, operation| {
                 store.interaction_session_request_scoped(

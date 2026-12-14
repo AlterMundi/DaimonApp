@@ -2455,6 +2455,12 @@ private. An explicit `true` keeps its existing refusal when these conditions
 fail; an explicit `false` is a private opt-out. Reusing a request ID without
 the flag keeps its retained choice.
 
+When the general conversation is served by Claude, its accepted direct
+parent keeps the conversation's logical anchor. Onward handoffs validate that
+anchor and the original turn's current generation instead of treating the
+anchor as a physical Claude session. They still require a current eligible
+first handoff and do not inherit permission for another onward hop.
+
 | When | Caller topic | Codex destination topic | Portable destination topic |
 | --- | --- | --- | --- |
 | Admission (same transaction) | `→ Request to #dest · queued` (or held) and the request text | `← Request from #caller · queued` and the text | Existing `portable_handoff_input` / `portable_report_request` |
