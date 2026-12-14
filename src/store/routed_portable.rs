@@ -4093,6 +4093,70 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn reconcile_native_handoff_acceptance(
+        &self,
+        input: &Instruction,
+        local: i64,
+        attempt: Uuid,
+        receipt: &ConsoleUnansweredReceipt,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = super::interaction::instruction_on(&tx, &input.id, input.human_id)?
+            .context("Retained handoff missing")?;
+        let native = receipt.session_id.to_string();
+        anyhow::ensure!(
+            current.id == receipt.input_id.to_string()
+                && current.phase == Phase::Uncertain
+                && current.local_turn == Some(local)
+                && current.native_thread.as_deref() == Some(native.as_str())
+                && !super::stopping::fenced_on(&tx, current.target)?
+                && !super::maintenance_writer_held_on(&tx, current.target)?,
+            "Handoff receipt does not match the retained attempt"
+        );
+        let changed = tx.execute(
+            "UPDATE interaction_instructions
+             SET doc=json_set(doc,'$.native_input_accepted',json('true'))
+             WHERE id=?1 AND phase='uncertain'
+               AND EXISTS(SELECT 1 FROM interaction_session_requests
+                   WHERE target_instruction=?1 AND human_id=?2 AND phase='requested')
+               AND EXISTS(SELECT 1 FROM app_instance_lock WHERE key='main' AND instance_id=?6)
+               AND EXISTS(SELECT 1 FROM turns t
+                 JOIN sessions s ON s.id=t.session_id AND s.creator_user_id=t.from_user_id
+                 JOIN users u ON u.tg_user_id=t.from_user_id AND u.allowed=1
+                 JOIN conversation_entry_generations g ON g.session_id=s.id AND g.generation=t.execution_generation
+                 JOIN bot_state root ON root.key='execution_root:'||t.id AND root.value=json_quote(?1)
+                 WHERE t.id=?3 AND t.from_user_id=?2 AND t.resident_attempt=?4 AND t.native_thread_id=?5
+                   AND t.execution_harness='claude' AND t.status='failed' AND s.busy=0
+                   AND s.force_fresh_thread=0
+                   AND NOT EXISTS(SELECT 1 FROM turns newer WHERE newer.session_id=s.id
+                     AND (newer.status='running' OR (newer.id>t.id AND newer.native_thread_id IS NOT NULL))))",
+            params![current.id,current.human_id,local,attempt.to_string(),native,self.instance_id],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "Retired handoff no longer belongs to this topic"
+        );
+        let accepted = super::interaction::transport_on(
+            &tx,
+            &current.id,
+            current.human_id,
+            local,
+            Phase::Accepted,
+            Some(&format!("gateway:claude:{}", current.id)),
+        )?;
+        tx.execute(
+            "UPDATE interaction_instructions SET doc=json_set(doc,'$.native_handoff_receipt',?2)
+             WHERE id=?1",
+            params![current.id, receipt.root_id.to_string()],
+        )?;
+        super::topic_publications::accepted_handoff_projection_on(&tx, &accepted, local)?;
+        super::topic_publications::handoff_outcome_on(&tx, &accepted, "delivered_no_reply")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn reconcile_unreleased_claude_console(
         &self,
         input: &Instruction,

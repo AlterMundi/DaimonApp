@@ -994,7 +994,7 @@ function modelCatalog(models) {
 
 async function main() {
   const [flag, path, ...extra] = process.argv.slice(2);
-  if (['--console-terminal-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
+  if (['--console-terminal-receipt', '--console-input-receipt', '--console-unanswered-receipt', '--console-correction-receipt'].includes(flag) && extra.length === 0) {
     const request = (await frames(process.stdin).next()).value;
     if (!closed(request, ['topicId', 'inputId', 'sessionId', 'workspace'])
         || !UUID.test(request.inputId) || !UUID.test(request.sessionId)
