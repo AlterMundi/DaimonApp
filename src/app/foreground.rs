@@ -848,7 +848,7 @@ async fn execute_worker_inner(
     let allow_long_claude_turn = engine == ForegroundEngine::Claude;
     let committed_long_turn = AtomicBool::new(false);
     let negotiated_interrupt = AtomicBool::new(false);
-    let deadline = tokio::time::sleep(Duration::from_secs(130));
+    let deadline = tokio::time::sleep(native_worker_deadline());
     let exchange = async {
         let mut start = json!({"schema":schema,"type":"start","inputId":id,
             "sessionId":session,"text":text,"body":body});
@@ -2212,8 +2212,27 @@ fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
     }
 }
 
+/// Gateway's bound on a native worker's preparation (130 s). Tests shorten
+/// it for their own thread only, so a worker can outlive it in real time.
+fn native_worker_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = NATIVE_WORKER_DEADLINE_FOR_TEST.with(std::cell::Cell::get) {
+        return deadline;
+    }
+    Duration::from_secs(130)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_WORKER_DEADLINE_FOR_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(all(test, unix))]
 async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
+    // Two seconds stand for the 130-second bound; the current-thread test
+    // runtime keeps the whole exchange on this thread.
+    NATIVE_WORKER_DEADLINE_FOR_TEST.with(|deadline| deadline.set(Some(Duration::from_secs(2))));
     let root = tempfile::tempdir()?;
     let script = root.path().join("worker.py");
     std::fs::write(&script, worker)?;
@@ -2271,11 +2290,10 @@ async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
     .await
 }
 
-/// The paused clock runs Gateway's 130-second bound out while the worker
-/// still works in real time, as a delegated console turn longer than the
-/// old deadline did.
+/// The worker commits within the (shortened) preparation bound and then keeps
+/// working past it, as a delegated console turn longer than 130 s did.
 #[cfg(all(test, unix))]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn committed_delegated_claude_turn_outlives_the_preparation_deadline() {
     let outcome = delegated_claude_worker_turn(
         r#"
@@ -2286,7 +2304,7 @@ native = first["freshNativeSessionId"]
 assert first["humanOriginal"] is False and "routedHostAccess" not in first
 print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
 assert json.loads(sys.stdin.readline())["committed"] is True
-time.sleep(1.5)
+time.sleep(4.5)
 print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
                                                          text="Delegated reply."))), flush=True)
 "#,
@@ -2298,13 +2316,13 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessi
 }
 
 #[cfg(all(test, unix))]
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn uncommitted_claude_preparation_keeps_its_deadline() {
     let error = delegated_claude_worker_turn(
         r#"
 import sys, time
 sys.stdin.readline()
-time.sleep(3)
+time.sleep(5)
 "#,
     )
     .await
