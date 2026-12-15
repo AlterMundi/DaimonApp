@@ -653,7 +653,9 @@ DECIDER_SYSTEM = (
     "commit, result or decision). 'progress' means each step produced something new toward the goal. "
     "The evidence field 'turn' says who started the work. If it is 'automatic' (goal continuations, goal "
     "rounds, heartbeats), answer loop when unsure. If it is 'human-started', answer progress when unsure and "
-    "answer loop only when you are confident the agent is stuck. Answer only through the structured output.")
+    "answer loop only when you are confident the agent is stuck. A single long call that awaits a build, a CI "
+    "run or background work ('minutes_in_long_single_waits') costs no tokens and is never a loop by itself; "
+    "judge the actions around it. Answer only through the structured output.")
 DECIDER_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdict", "reason"],
                   "properties": {"verdict": {"type": "string", "enum": ["progress", "loop"]},
                                  "reason": {"type": "string"}}}
@@ -1064,6 +1066,7 @@ REPEAT_FEEDBACK = 3
 REPEAT_STOP = 6
 CHECK_CALLS = 40
 CHECK_SECONDS = 20 * 60
+WAIT_GAP_SECONDS = 60
 FINGERPRINT_MIN = 20
 # Tools whose ordinary results repeat by nature (reads, waits); only the errors
 # they carry (a REPL eval's <error>) are fingerprinted.
@@ -1184,6 +1187,15 @@ def tool_decision(event, state, now=None, decide=None):
             reset_tool_guard(state["dir"], event.get("session_id"), now)
             guard = json.loads(path.read_text())
         guard["calls"] += 1
+        # A long gap since the previous call is one awaited command (a build,
+        # a CI run, a background task): it costs no model tokens, so it moves
+        # the time-based check forward instead of counting toward it.
+        last = guard.get("lastAt")
+        gap = now - last if isinstance(last, (int, float)) else 0
+        if gap >= WAIT_GAP_SECONDS:
+            guard["waited"] = guard.get("waited", 0) + gap
+            guard["nextAt"] += gap
+        guard["lastAt"] = now
         worst = (0, "", False)
         found = fingerprints(event)
         if found:
@@ -1228,6 +1240,7 @@ def tool_decision(event, state, now=None, decide=None):
     evidence["recent_tool_results"] = guard["results"]
     evidence["tool_calls_without_human"] = guard["calls"]
     evidence["minutes_without_human"] = int((now - guard["started"]) / 60)
+    evidence["minutes_in_long_single_waits"] = int(guard.get("waited", 0) / 60)
     try:
         verdict, why, slot = (decide or ask_decider)(evidence, state["dir"])
     except Unavailable:

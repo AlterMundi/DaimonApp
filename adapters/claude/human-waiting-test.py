@@ -1694,5 +1694,33 @@ class LoopGuardTerminalTest(unittest.TestCase):
         self.assertIn('"reason": "console_loop_guard_stopped"', source)
 
 
+class LongWaitTest(unittest.TestCase):
+    def test_a_long_single_wait_moves_the_time_check_instead_of_counting(self):
+        with TemporaryDirectory() as directory:
+            state = {"dir": directory, "marker": str(Path(directory) / "marker.json")}
+            asked = []
+
+            def decide(evidence, state_dir):
+                asked.append(evidence)
+                return "progress", "ok", "slot-1"
+            event = {"session_id": "s", "tool_name": "Bash", "tool_response": {"stdout": "done"},
+                     "transcript_path": str(Path(directory) / "t.jsonl")}
+            start = 1000.0
+            hook.reset_tool_guard(directory, "s", now=start)
+            self.assertIsNone(hook.tool_decision(event, state, now=start + 5, decide=decide))
+            # One awaited CI run of 50 minutes: no decider call for it.
+            self.assertIsNone(hook.tool_decision(event, state, now=start + 5 + 3000, decide=decide))
+            self.assertEqual(asked, [])
+            guard = json.loads((Path(directory) / hook.TOOL_GUARD).read_text())
+            self.assertGreaterEqual(guard["waited"], 3000)
+            # Twenty minutes of active calls after it still reach the check, with the wait reported.
+            now = start + 5 + 3000
+            for _ in range(25):
+                now += 50
+                hook.tool_decision(event, state, now=now, decide=decide)
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked[0]["minutes_in_long_single_waits"], 50)
+
+
 if __name__ == "__main__":
     unittest.main()
