@@ -414,3 +414,209 @@ async fn a_recoverable_journal_failure_holds_its_conversation_and_others_advance
         assert_eq!(returns(&db), ["mail:b1"]);
     }
 }
+
+/// A journal row of the flag store, as the test reads or damages it.
+fn flag_db(dir: &TempDir) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.path().join("flag.sqlite")).unwrap()
+}
+
+/// A Telegram API that accepts every call (a sent message is message 1), and
+/// the calls it received, in order (method and body).
+async fn telegram_stub() -> (String, Arc<StdMutex<Vec<String>>>) {
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    let log = calls.clone();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(n) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let method = text.split_whitespace().nth(1).unwrap_or_default();
+                let method = method.rsplit('/').next().unwrap_or_default().to_string();
+                let sent = text.split("\r\n\r\n").nth(1).unwrap_or_default();
+                log.lock().unwrap().push(format!("{method} {sent}"));
+                let body = r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":100,"type":"supergroup"}}}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{address}"), calls)
+}
+
+fn tg_update(k: SessionKey, update: i64, text: &str) -> Value {
+    json!({"update_id": update, "message": {
+        "message_id": update, "message_thread_id": k.thread_id,
+        "chat": {"id": k.chat_id, "type": "supergroup", "is_forum": true},
+        "from": {"id": 100, "is_bot": false, "first_name": "Human"}, "text": text}})
+}
+
+/// SabioGPT review of #1576 (blocking): when the items this engine already
+/// reserved cannot be read, a pass claims nothing new, so a later human
+/// message never passes a reserved Stop; once readable, the Stop runs first.
+#[tokio::test]
+async fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first() {
+    let (mut app, db, dir, mut driver) = flagged_app();
+    // A local Telegram API that accepts the Stop's status message.
+    let (api, calls) = telegram_stub().await;
+    Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("test-token".into(), api);
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    // A bare /stop journaled for this engine and reserved by it (claimed, not
+    // yet applied), as after a crash or an aborted outbound move.
+    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+    driver
+        .admit(
+            &key(A),
+            Engine::New,
+            EntryPoint::Telegram,
+            IngressKind::Control,
+            "tg:1",
+            &tg_update(A, 1, "/stop"),
+            now(),
+        )
+        .unwrap();
+    driver.abort(&h.id, "test", now()).unwrap();
+    let reserved = app.shared.engine_flag.claim(50).unwrap();
+    assert_eq!(reserved.len(), 1);
+    // A later human message of the same conversation, not yet claimed.
+    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+    driver
+        .admit(
+            &key(A),
+            Engine::New,
+            EntryPoint::Telegram,
+            IngressKind::Human,
+            "tg:2",
+            &tg_update(A, 2, "after the stop"),
+            now(),
+        )
+        .unwrap();
+    driver.abort(&h.id, "test", now()).unwrap();
+    // One read failure of the reserved items.
+    let flag = flag_db(&dir);
+    let entry: String = flag
+        .query_row("SELECT entry FROM journal WHERE dedup='tg:1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    flag.execute(
+        "UPDATE journal SET entry='unreadable' WHERE dedup='tg:1'",
+        [],
+    )
+    .unwrap();
+    assert!(app.shared.engine_flag.unapplied().is_err());
+    telegram_ingress::engine_flag_pass(&app).await;
+    // Zero native work: nothing claimed, taken or queued.
+    let unclaimed: Option<String> = flag
+        .query_row("SELECT taken_by FROM journal WHERE dedup='tg:2'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(unclaimed, None);
+    let taken: i64 = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM incoming_updates WHERE update_id IN (1,2)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(taken, 0);
+    assert!(queued(&mut receiver).is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    // Readable again: the Stop is applied first (its reply is the first call),
+    // then the human message.
+    flag.execute("UPDATE journal SET entry=?1 WHERE dedup='tg:1'", [&entry])
+        .unwrap();
+    telegram_ingress::engine_flag_pass(&app).await;
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert!(calls[0].contains("No active turn"), "{calls:#?}");
+    assert!(calls[1].contains("after the stop"), "{calls:#?}");
+    assert_eq!(queued(&mut receiver).len(), 1);
+    let applied: i64 = flag
+        .query_row(
+            "SELECT COUNT(*) FROM journal WHERE applied=1 AND dedup IN ('tg:1','tg:2')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(applied, 2);
+}
+
+/// SabioGPT review of #1576 (P1): a worker's direct admission for a retained
+/// return is guarded from the moment it is granted, so a phase update that
+/// fails or matches no row returns the conversation to rest at once.
+#[tokio::test]
+async fn a_failed_or_empty_submission_phase_update_releases_the_direct_admission() {
+    let (app, db, _dir, mut driver) = flagged_app();
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    for (dedup, fail) in [("ret:empty", false), ("ret:fail", true)] {
+        app.shared
+            .store
+            .engine_flag_return_retain(A, 100, dedup, "x")
+            .unwrap();
+        telegram_ingress::deliver_flag_returns(&app).await;
+        let turn = receiver.try_recv().unwrap();
+        assert_eq!(turn.flag_return.as_deref(), Some(dedup));
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        if fail {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_phase BEFORE UPDATE ON engine_flag_returns
+                 BEGIN SELECT RAISE(ABORT, 'injected phase failure'); END;",
+            )
+            .unwrap();
+        } else {
+            // Zero matched rows: the return is no longer handing or queued.
+            assert!(
+                app.shared
+                    .store
+                    .engine_flag_return_move(dedup, ",queued,", "submitted")
+                    .unwrap()
+            );
+        }
+        let cancel = Arc::new(StdMutex::new(None));
+        let steer = Arc::new(StdMutex::new(None));
+        let result = turns::process_turn(app.clone(), cancel, steer, turn, None, None).await;
+        if fail {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("injected phase failure"), "{error}");
+            conn.execute_batch("DROP TRIGGER fail_phase;").unwrap();
+        } else {
+            result.unwrap();
+        }
+        // Back to rest: a new handover reaches it.
+        released(&mut driver, A);
+        assert!(queued(&mut receiver).is_empty());
+    }
+}

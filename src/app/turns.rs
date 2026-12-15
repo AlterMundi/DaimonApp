@@ -259,14 +259,19 @@ pub(super) async fn process_turn(
     let flag_direct = match queued.flag_return.as_deref() {
         Some(id) => {
             let route = shared.engine_flag.try_direct(queued.request.session_key)?;
-            if route == crate::engine_flag::Route::Journaled
-                || !shared
-                    .store
-                    .engine_flag_return_move(id, ",handing,queued,", "submitting")?
+            if route == crate::engine_flag::Route::Journaled {
+                return Ok(());
+            }
+            // Held from the admission on: a failed phase update, or one that
+            // matches no row, releases it on the way out.
+            let direct = shared.engine_flag.confirm_on_drop(route);
+            if !shared
+                .store
+                .engine_flag_return_move(id, ",handing,queued,", "submitting")?
             {
                 return Ok(());
             }
-            Some(shared.engine_flag.confirm_on_drop(route))
+            Some(direct)
         }
         None => None,
     };
