@@ -2341,6 +2341,37 @@ fn muse_replies_require_the_selected_identity_readback() {
 }
 
 #[cfg(unix)]
+fn claude_loop_guard_stop(engine: ForegroundEngine, outcome: &Value) -> bool {
+    engine == ForegroundEngine::Claude && outcome["reason"] == "console_loop_guard_stopped"
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_claude_loop_guard_stop_closes_the_turn_as_an_interrupt() {
+    let native = "0a767c53-7740-4b98-8bab-f00b473602bb";
+    let stopped = json!({"phase":"interrupted","sessionId":native,"cancelled":[],
+        "reason":"console_loop_guard_stopped"});
+    let matches = |engine, interrupt_sent, outcome: &Value| {
+        submitted_worker_outcome_matches(engine, Some(native), None, interrupt_sent, false, outcome)
+    };
+    assert!(matches(ForegroundEngine::Claude, false, &stopped));
+    // Without the guard's reason an interrupt Gateway never sent stays unconfirmed.
+    let mut other = stopped.clone();
+    other["reason"] = json!("console_exited");
+    assert!(!matches(ForegroundEngine::Claude, false, &other));
+    other.as_object_mut().unwrap().remove("reason");
+    assert!(!matches(ForegroundEngine::Claude, false, &other));
+    assert!(matches(ForegroundEngine::Claude, true, &other));
+    // Another session, a missing receipt or another engine never qualifies.
+    let mut elsewhere = stopped.clone();
+    elsewhere["sessionId"] = json!("other");
+    assert!(!matches(ForegroundEngine::Claude, false, &elsewhere));
+    let mut unreceipted = stopped.clone();
+    unreceipted.as_object_mut().unwrap().remove("cancelled");
+    assert!(!matches(ForegroundEngine::Claude, false, &unreceipted));
+    assert!(!matches(ForegroundEngine::Qwen, false, &stopped));
+}
+
 fn submitted_worker_outcome_matches(
     engine: ForegroundEngine,
     native: Option<&str>,
@@ -2413,16 +2444,21 @@ fn submitted_worker_outcome_matches(
                     _ => false,
                 }
         }
-        Some("interrupted") if interrupt_sent => match engine {
-            ForegroundEngine::Claude => outcome["cancelled"].is_array(),
-            ForegroundEngine::Muse => false,
-            ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
-                acp_topic && outcome.get("cancelled").is_none()
+        // The loop guard's own stop (PostToolUse continue:false) ends a Claude
+        // console turn without a Stop hook: the worker closes it from the
+        // guard's record, as an interrupt Gateway did not send.
+        Some("interrupted") if interrupt_sent || claude_loop_guard_stop(engine, outcome) => {
+            match engine {
+                ForegroundEngine::Claude => outcome["cancelled"].is_array(),
+                ForegroundEngine::Muse => false,
+                ForegroundEngine::Antigravity | ForegroundEngine::Goose => {
+                    acp_topic && outcome.get("cancelled").is_none()
+                }
+                ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
+                    outcome.get("cancelled").is_none()
+                }
             }
-            ForegroundEngine::Qwen | ForegroundEngine::MiniMax => {
-                outcome.get("cancelled").is_none()
-            }
-        },
+        }
         _ => false,
     }
 }

@@ -1418,6 +1418,48 @@ def trust_workspace(config, workspace):
 HUMAN_WAITING_ROOT = Path.home() / ".local/state/dm-human-waiting"
 # The running turn's human steers that still owe a visible answer
 # (human-waiting-hook.py refuses main-thread tools until it is written).
+LOOP_GUARD_SPOOL = "loop-guard-alerts.jsonl"
+# After the loop guard's PostToolUse stop, Claude writes no Stop hook and no
+# assistant terminal; once the console settles (or after this bound) the
+# guard's own record closes the turn.
+LOOP_GUARD_SETTLE_SECONDS = 3
+LOOP_GUARD_BOUND_SECONDS = 60
+
+
+def loop_guard_offset(state):
+    try:
+        return (Path(state) / LOOP_GUARD_SPOOL).stat().st_size
+    except OSError:
+        return 0
+
+
+def loop_guard_stopped(state, offset, native):
+    """Whether the console hook recorded a loop-guard stop (tool_loop_stop) of
+    NATIVE after OFFSET in its own spool, and the new offset. The record is
+    written by Gateway's hook (human-waiting-hook.py spool_alert), so this
+    depends on nothing in Claude's transcript format."""
+    path = Path(state) / LOOP_GUARD_SPOOL
+    try:
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size < offset:
+                offset = 0  # replaced spool: read it from its start
+            stream.seek(offset)
+            raw = stream.read()
+    except OSError:
+        return False, offset
+    end = raw.rfind(b"\n") + 1
+    found = False
+    for line in raw[:end].splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("decision") == "tool_loop_stop" and entry.get("session") == native:
+            found = True
+    return found, offset + end
+
+
 STEERS_OWED = "steers-owed.json"
 STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
 # A worker that died without its finally leaves no lasting refusal.
@@ -3583,6 +3625,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     journal = Journal(transcript)
     turn_rows = journal.rows
     _, event_offset = events_since(console.state, 0)
+    guard_offset = loop_guard_offset(console.state)
+    guard_stopped_at = None
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
@@ -3947,6 +3991,23 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                 "reason": "console_correction_terminal_unconfirmed"})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
+            stopped, guard_offset = loop_guard_stopped(console.state, guard_offset, native)
+            if stopped and guard_stopped_at is None:
+                guard_stopped_at = now
+            if (guard_stopped_at is not None and root_seen and not interrupted and throttled is None
+                    and now - guard_stopped_at >= LOOP_GUARD_SETTLE_SECONDS
+                    and (idle_now(console) or now - guard_stopped_at >= LOOP_GUARD_BOUND_SECONDS)):
+                # The loop guard ended this turn (PostToolUse continue:false):
+                # Claude leaves no Stop hook and no assistant terminal. The
+                # guard's record is the terminal; the session stays resumable
+                # (Gateway stamps the boundary) and the stop was spooled for
+                # the Integradora's alert. The topic is told now, not later.
+                console_notice(profile, f"loop-guard-{start.get('inputId')}",
+                               "El turno se detuvo por el guardián de bucles (el mismo error se repetía). "
+                               "La sesión conserva su trabajo; cualquier mensaje la continúa.")
+                turn_wait_log(console.state)({"event": "loop_guard_stopped", "inputId": start.get("inputId")})
+                return outcome({"phase": "interrupted", "sessionId": native, "cancelled": [],
+                                "reason": "console_loop_guard_stopped"})
             if not console.server_alive():
                 return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
             if now >= deadline:
