@@ -484,8 +484,25 @@ fn tg_update(k: SessionKey, update: i64, text: &str) -> Value {
 /// SabioGPT review of #1576 (blocking): when the items this engine already
 /// reserved cannot be read, a pass claims nothing new, so a later human
 /// message never passes a reserved Stop; once readable, the Stop runs first.
-#[tokio::test]
-async fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first() {
+#[test]
+fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first() {
+    // The whole ingress pass (Stop, then a human turn) runs on this test's
+    // stack; debug builds need more than the 2 MiB default on CI runners.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(an_unreadable_reserved_stop_body());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn an_unreadable_reserved_stop_body() {
     let (mut app, db, dir, mut driver) = flagged_app();
     // A local Telegram API that accepts the Stop's status message.
     let (api, calls) = telegram_stub().await;
@@ -535,7 +552,7 @@ async fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first
     )
     .unwrap();
     assert!(app.shared.engine_flag.unapplied().is_err());
-    telegram_ingress::engine_flag_pass(&app).await;
+    Box::pin(telegram_ingress::engine_flag_pass(&app)).await;
     // Zero native work: nothing claimed, taken or queued.
     let unclaimed: Option<String> = flag
         .query_row("SELECT taken_by FROM journal WHERE dedup='tg:2'", [], |r| {
@@ -558,7 +575,15 @@ async fn an_unreadable_reserved_stop_holds_every_fresh_claim_and_then_runs_first
     // then the human message.
     flag.execute("UPDATE journal SET entry=?1 WHERE dedup='tg:1'", [&entry])
         .unwrap();
-    telegram_ingress::engine_flag_pass(&app).await;
+    Box::pin(telegram_ingress::engine_flag_pass(&app)).await;
+    // The human message's delivery may land after the pass returns; wait for
+    // it (bounded) instead of racing a slower runner.
+    for _ in 0..100 {
+        if calls.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let calls = calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 2, "{calls:#?}");
     assert!(calls[0].contains("No active turn"), "{calls:#?}");
