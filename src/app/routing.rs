@@ -1908,6 +1908,7 @@ fn packet(shared: &AppShared, i: &Instruction, preparing_local: Option<i64>) -> 
             | "local-goal-continuation"
             | crate::store::LATE_CHANNEL
             | "local-rollout-continuation"
+            | crate::store::FLAG_RETURN_CHANNEL
     ) && i
         .target_execution
         .as_ref()
@@ -2568,6 +2569,7 @@ fn queue_root(
     };
     sender
         .send(QueuedTurn {
+            flag_return: None,
             request: TurnRequest {
                 session_key: i.target,
                 from_user_id: i.human_id,

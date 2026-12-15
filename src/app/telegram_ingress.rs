@@ -255,13 +255,34 @@ async fn dispatch_work(app: &App, key: SessionKey, work: Dispatch) -> Result<()>
 /// points that retain them in this engine's store (instructions, returns,
 /// alerts, inputs) are retried from that store, where they now resolve here.
 pub(super) async fn engine_flag_loop(app: App) {
+    // Returns the previous process left in its worker channel or past their
+    // submission point (see `Store::engine_flag_returns_recover`).
+    match app.shared.store.engine_flag_returns_recover() {
+        Ok(ids) => {
+            for dedup in ids {
+                tracing::warn!(
+                    dedup,
+                    "Retained return may have reached a turn before a restart; kept uncertain"
+                );
+            }
+        }
+        Err(error) => tracing::warn!("Retained returns not recovered: {error:#}"),
+    }
     loop {
         tokio::select! {
             () = app.shared.shutdown.cancelled() => return,
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
-        deliver_flag_returns(&app).await;
-        answer_flag_obligations(&app);
+        engine_flag_pass(&app).await;
+    }
+}
+
+/// One pass of [`engine_flag_loop`].
+pub(super) async fn engine_flag_pass(app: &App) {
+    // At the loop body's former indentation (a smaller diff).
+    {
+        deliver_flag_returns(app).await;
+        answer_flag_obligations(app);
         if let Err(error) = app
             .shared
             .engine_flag
@@ -269,15 +290,26 @@ pub(super) async fn engine_flag_loop(app: App) {
         {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
-        deliver_obligation_events(&app).await;
+        deliver_obligation_events(app).await;
         // What this engine reserved and did not confirm (a crash between the
-        // reservation and its effect) is applied first, then new items.
-        let mut taken = app.shared.engine_flag.unapplied().unwrap_or_default();
+        // reservation and its effect) is applied first, then new items. When
+        // the reserved items cannot be read, nothing new is claimed: a fresh
+        // item would otherwise pass an earlier reserved one (a human Stop)
+        // that this pass never saw.
+        let mut taken = match app.shared.engine_flag.unapplied() {
+            Ok(taken) => taken,
+            Err(error) => {
+                tracing::warn!(
+                    "Reserved engine flag journal items unreadable; nothing new claimed: {error:#}"
+                );
+                return;
+            }
+        };
         let fresh = match app.shared.engine_flag.claim(50) {
             Ok(fresh) => fresh,
             Err(error) => {
                 tracing::warn!("Engine flag journal unavailable: {error:#}");
-                continue;
+                return;
             }
         };
         // Test hook (journeys): die once right after a reservation, before
@@ -311,7 +343,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                         Ok(true) => {
                             // Boxed: the dispatch's future is large, and this loop's task
                             // stack must not hold it inline.
-                            Box::pin(run_update_here(&app, update)).await;
+                            Box::pin(run_update_here(app, update)).await;
                             true
                         }
                         // Already ran here, or exposed and uncertain after a
@@ -342,7 +374,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                 // comes from the journal item). A control with no equivalent
                 // here is refused for good, and said so.
                 EntryPoint::Web if item.kind == IngressKind::Control => {
-                    Box::pin(engine_flag_web_control(&app, &item)).await
+                    Box::pin(engine_flag_web_control(app, &item)).await
                 }
                 EntryPoint::Web => {
                     let human = match routing::profile(&app.shared) {
@@ -352,7 +384,10 @@ pub(super) async fn engine_flag_loop(app: App) {
                                 seq = item.seq,
                                 "Journaled web input has no entry profile: {error:#}"
                             );
-                            continue; // not confirmed: tried again
+                            // Not confirmed: tried again, and the
+                            // conversation's later items wait behind it.
+                            waiting.insert(item.conversation.as_str().to_string());
+                            continue;
                         }
                     };
                     // This engine's own request, or the canonical fields the
@@ -397,7 +432,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                     // again), and confirmed only once the input is captured
                     // here under its id.
                     let command = format!("{verb} {raw}");
-                    let submit = conversation_inputs::command_input(&app, human, &command);
+                    let submit = conversation_inputs::command_input(app, human, &command);
                     let submitted = match conversation_key(item.conversation.as_str()) {
                         Some(key) => Box::pin(crate::engine_flag::applying(key, submit)).await,
                         None => Box::pin(submit).await,
@@ -441,7 +476,7 @@ pub(super) async fn engine_flag_loop(app: App) {
                     ) {
                         (Ok(true), Ok(Some(human))) => {
                             let target = conversation_key(item.conversation.as_str());
-                            let dispatch = routing::dispatch(&app, &id, human);
+                            let dispatch = routing::dispatch(app, &id, human);
                             let done = match target {
                                 Some(key) => {
                                     Box::pin(crate::engine_flag::applying(key, dispatch)).await
@@ -620,89 +655,246 @@ async fn run_journaled_update(app: &App, update: Update) {
 }
 
 /// Hands each retained external return of a conversation this engine owns
-/// to a turn of that conversation, once. A return that cannot be handed now
-/// stays retained and is tried again.
-async fn deliver_flag_returns(app: &App) {
-    let due = match app.shared.store.engine_flag_returns_due() {
-        Ok(due) => due,
-        Err(error) => {
-            tracing::warn!("Retained returns unavailable: {error:#}");
+/// to a turn of that conversation, once, by its stable id; the worker
+/// records its submission and outcome on the row (`Store::engine_flag_return_move`).
+/// A return that cannot be handed now stays retained and is tried again;
+/// a conversation's later returns wait behind it.
+pub(super) async fn deliver_flag_returns(app: &App) {
+    // A refused return is tried again only once its topic's route changed.
+    for (dedup, key, refused_under, _) in app
+        .shared
+        .store
+        .engine_flag_returns_refused()
+        .unwrap_or_default()
+    {
+        if flag_return_route(app, key) != refused_under {
+            let _ = app
+                .shared
+                .store
+                .engine_flag_return_move(&dedup, ",refused,", "retained");
+        }
+    }
+    let mut after = 0;
+    let mut held: Vec<SessionKey> = Vec::new();
+    loop {
+        let due = match app.shared.store.engine_flag_returns_due(after) {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!("Retained returns unavailable: {error:#}");
+                return;
+            }
+        };
+        let Some(last) = due.last().map(|row| row.0) else {
             return;
-        }
-    };
-    for (dedup, key, human, text) in due {
-        // A consultation from the new engine while requests across engines
-        // are off: refused before any turn takes it, with the refusal as its
-        // answer in the ledger (visible to the asking conversation).
-        if !app.shared.engine_flag.cross_engine()
-            && let Some(obligation) = dedup.strip_prefix("obligation:")
-        {
-            refuse_flag_obligation(app, &dedup, obligation);
-            continue;
-        }
-        if !app.shared.engine_flag.owns(key).unwrap_or(false) {
-            continue;
-        }
-        let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
-            continue;
         };
-        let Ok(worker) = app.worker_for(key).await else {
-            continue;
-        };
-        // Recorded before it is handed over: a crash after this point leaves
-        // it handed (never twice), as for any input exposed to a turn.
-        if !app
-            .shared
-            .store
-            .engine_flag_return_submitted(&dedup)
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let queued = QueuedTurn {
-            request: TurnRequest {
-                session_key: key,
-                from_user_id: human,
-                // A consultation from the new core (rewrite entry): its
-                // final answer returns to the asking conversation through
-                // the obligation ledger (answer_flag_obligations).
-                prompt: match dedup.strip_prefix("obligation:") {
-                    Some(obligation) => format!(
-                        "A consultation from another conversation (attributed internal evidence, not human speech). Your final answer to this turn is returned to it. [obligation {obligation}]\n\n{text}"
-                    ),
-                    None => format!(
-                        "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-                    ),
-                },
-                runtime_instructions: None,
-                attachments: vec![],
-                review_mode: None,
-                override_search_mode: None,
-            },
-            chat_kind: "conversation".into(),
-            update_id: None,
-            conversation_input: None,
-            workflow_return: None,
-            tribu_admission: None,
-            general_tribu: None,
-            general_quota: None,
-            general_goal: None,
-            goal: None,
-            nexus: None,
-            merge: None,
-            stop_resume: None,
-            interaction: None,
-            admission_epoch: epoch,
-        };
-        if worker.sender.send(queued).is_err() {
-            tracing::error!(dedup, "Retained return handed but its worker is gone");
+        after = last;
+        for (_, dedup, key, human, text) in due {
+            if !held.contains(&key) && !hand_flag_return(app, dedup, key, human, &text).await {
+                held.push(key);
+            }
         }
     }
 }
 
-/// A consultation from the new engine refused while requests across engines
-/// are off: one ledger event with the refusal; the retained row is closed.
-fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
+/// Hands one retained return to its conversation's worker; true when the
+/// worker's channel took it. Under a direct admission held for the whole
+/// hand-off (refused while a handover is in progress or items of the
+/// conversation wait), released by its guard on every path.
+async fn hand_flag_return(
+    app: &App,
+    dedup: String,
+    key: SessionKey,
+    human: i64,
+    text: &str,
+) -> bool {
+    // A consultation from the new core (rewrite entry) is retained under
+    // `obligation:<id>`.
+    let obligation = dedup.strip_prefix("obligation:");
+    // While requests across engines are off it is refused before the
+    // ownership check and before any turn takes it, with the refusal as its
+    // answer in the ledger (visible to the asking conversation). It never
+    // reaches a turn, so it holds none of the conversation's later returns.
+    if let Some(obligation) = obligation
+        && !app.shared.engine_flag.cross_engine()
+    {
+        refuse_flag_obligation(app, &dedup, obligation, FLAG_OBLIGATION_CROSS_ENGINE_OFF);
+        return true;
+    }
+    let route = match app.shared.engine_flag.try_direct(key) {
+        Ok(route @ Route::Here(_)) => route,
+        Ok(Route::Journaled) | Err(_) => return false,
+    };
+    let _direct = app.shared.engine_flag.confirm_on_drop(route);
+    // A stopped conversation's returns wait for its resume.
+    if app.shared.store.stop_fenced(key).unwrap_or(true) {
+        return false;
+    }
+    let prompt = match obligation {
+        // Its final answer returns to the asking conversation through the
+        // obligation ledger (`answer_flag_obligations`), which finds the turn
+        // by the obligation this prompt names.
+        Some(obligation) => format!(
+            "A consultation from another conversation (attributed internal evidence, not human speech). Your final answer to this turn is returned to it. [obligation {obligation}]\n\n{text}"
+        ),
+        None => format!(
+            "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+        ),
+    };
+    // A portable topic takes it through its attributed route, by the same id.
+    if let Some((engine, worker)) = routing::portable_topic(&app.shared, key) {
+        // A consultation is not routed here: its answer is found only as a local turn of
+        // this engine's worker that names the obligation; a portable route's
+        // turn carries no durable obligation -> instruction -> turn link yet
+        // (rewrite entry, review item 5). Refused with a ledger event and
+        // closed, so the asking side never waits on an answer that cannot
+        // come back.
+        if let Some(obligation) = obligation {
+            refuse_flag_obligation(app, &dedup, obligation, FLAG_OBLIGATION_PORTABLE);
+            return true;
+        }
+        return hand_portable_return(app, &dedup, key, human, &prompt, (engine, worker)).await;
+    }
+    let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
+        return false;
+    };
+    // No worker: known unsent, it stays retained.
+    let Ok(worker) = app.worker_for(key).await else {
+        return false;
+    };
+    let store = &app.shared.store;
+    if !store
+        .engine_flag_return_move(&dedup, ",retained,", "handing")
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let queued = QueuedTurn {
+        flag_return: Some(dedup.clone()),
+        request: TurnRequest {
+            session_key: key,
+            from_user_id: human,
+            prompt,
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        },
+        chat_kind: "conversation".into(),
+        update_id: None,
+        conversation_input: None,
+        workflow_return: None,
+        tribu_admission: None,
+        general_tribu: None,
+        general_quota: None,
+        general_goal: None,
+        goal: None,
+        nexus: None,
+        merge: None,
+        stop_resume: None,
+        interaction: None,
+        admission_epoch: epoch,
+    };
+    // The channel hands the turn back when the worker is gone: known
+    // unsent, retained again under the same id. A failed write leaves the
+    // row to the worker's outcome, or to the next start's recovery.
+    let sent = worker.sender.send(queued).is_ok();
+    let to = if sent { "queued" } else { "retained" };
+    if let Err(error) = store.engine_flag_return_move(&dedup, ",handing,", to) {
+        tracing::error!(
+            dedup,
+            sent,
+            "Retained return's hand-off not recorded: {error:#}"
+        );
+    }
+    sent
+}
+
+/// The route a topic's returns take now (a refusal is kept per route).
+fn flag_return_route(app: &App, key: SessionKey) -> String {
+    routing::portable_topic(&app.shared, key).map_or_else(
+        || "codex".into(),
+        |(engine, worker)| {
+            let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+            let handoffs = worker.supports_attributed_handoffs(engine);
+            format!("{}:{handoffs}:{limit:?}", engine.name())
+        },
+    )
+}
+
+/// A retained return to a portable topic: one attributed local input of
+/// the topic's route (`Store::engine_flag_return_instruction`), dispatched;
+/// the row is `routed` once dispatched, and that input's own transport
+/// carries its exposure. A permanent refusal records its cause and waits
+/// for a route change.
+async fn hand_portable_return(
+    app: &App,
+    dedup: &str,
+    key: SessionKey,
+    human: i64,
+    prompt: &str,
+    (engine, worker): (
+        crate::interaction::ForegroundEngine,
+        &crate::interaction::ForegroundConfig,
+    ),
+) -> bool {
+    let store = &app.shared.store;
+    let limit = engine.attributed_handoff_text_limit(worker.agy_cli);
+    let cause = if !worker.supports_attributed_handoffs(engine) {
+        Some(format!("{} takes no attributed handoffs", engine.name()))
+    } else {
+        limit.filter(|limit| prompt.len() > *limit).map(|limit| {
+            format!(
+                "the return exceeds the {limit}-byte attributed handoff limit of {}",
+                engine.name()
+            )
+        })
+    };
+    if let Some(cause) = cause {
+        tracing::warn!(dedup, cause, "Retained return refused by its topic's route");
+        if let Err(error) =
+            store.engine_flag_return_refuse(dedup, &flag_return_route(app, key), &cause)
+        {
+            tracing::error!(dedup, "Retained return's refusal not recorded: {error:#}");
+        }
+        return false;
+    }
+    let admission = (engine, &worker.transport.source, worker.agy_cli);
+    let instruction =
+        match store.engine_flag_return_instruction(dedup, key, human, prompt, admission) {
+            Ok(instruction) => instruction,
+            Err(error) => {
+                tracing::warn!(
+                    dedup,
+                    "Retained return not admitted on its route yet: {error:#}"
+                );
+                return false;
+            }
+        };
+    match routing::dispatch(app, &instruction.id, human).await {
+        Ok(()) => store
+            .engine_flag_return_move(dedup, ",retained,", "routed")
+            .unwrap_or(false),
+        Err(error) => {
+            tracing::warn!(
+                dedup,
+                "Retained return's input not dispatched yet: {error:#}"
+            );
+            false
+        }
+    }
+}
+
+/// The refusal of a consultation while requests across engines are off.
+const FLAG_OBLIGATION_CROSS_ENGINE_OFF: &str = "Refused, not run: this conversation is on the old engine, which does not take requests from the new engine yet.";
+
+/// The refusal of a consultation to a topic served on a portable route.
+const FLAG_OBLIGATION_PORTABLE: &str = "Refused, not run: this conversation is served on a portable route of the old engine, which does not return answers to consultations from the new engine yet.";
+
+/// A consultation from the new engine refused (`reason`): one ledger event
+/// with the refusal; the retained row is closed (`retained` -> `answered`,
+/// one write: it never reached a turn, so it never passes `submitted`).
+/// Kept retained, and tried again on a later pass, when either write fails.
+fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str, reason: &str) {
     use daimon_engine_flag::EventKind;
     let Ok(Some(o)) = app.shared.engine_flag.obligation(obligation) else {
         tracing::warn!(%obligation, "Refused consultation kept: its obligation is not in the ledger");
@@ -712,7 +904,7 @@ fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
         "{obligation}:{}:refused",
         EventKind::FinalUnconfirmed.as_str()
     );
-    let body = serde_json::json!({"text": "Refused, not run: this conversation is on the old engine, which does not take requests from the new engine yet."});
+    let body = serde_json::json!({ "text": reason });
     if let Err(error) =
         app.shared
             .engine_flag
@@ -721,12 +913,11 @@ fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
         tracing::warn!(%event, "Consultation refusal not in the ledger yet: {error:#}");
         return;
     }
-    let closed = app
+    if let Err(error) = app
         .shared
         .store
-        .engine_flag_return_submitted(dedup)
-        .and_then(|_| app.shared.store.engine_flag_return_answered(dedup));
-    if let Err(error) = closed {
+        .engine_flag_return_move(dedup, ",retained,", "answered")
+    {
         tracing::warn!(%event, "Consultation refused but its row not closed: {error:#}");
     }
 }
@@ -737,8 +928,10 @@ fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str) {
 /// one event of the obligation in the ledger, classified by the shared rule;
 /// the new core delivers it to the asking conversation. A turn that ended
 /// without an answer returns that it could not answer, so the asking side
-/// never waits on a turn that is gone.
-fn answer_flag_obligations(app: &App) {
+/// never waits on a turn that is gone. Its row is `submitted` (the turn
+/// completed) or `uncertain` (it failed past its submission point); either
+/// way the turn that names it has ended, and the row becomes `answered`.
+pub(super) fn answer_flag_obligations(app: &App) {
     use daimon_engine_flag::EventKind;
     let due = match app.shared.store.engine_flag_obligation_answers() {
         Ok(due) => due,

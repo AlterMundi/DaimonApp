@@ -549,6 +549,12 @@ pub(super) fn session_input_allowed_on(conn: &Connection, id: &str, human: i64) 
     if author["kind"] == "rollout_continuation" {
         return super::rollout_continuation::continuation_allowed_on(conn, &i, &author);
     }
+    // A retained external return (core M4): current while its admission
+    // epoch is (a Stop retires it like any input).
+    if author["kind"] == "attention_return" {
+        let epoch = current_epoch(conn, human)?;
+        return Ok(i.admission_epoch.as_deref().is_none_or(|e| e == epoch));
+    }
     let call = author["local_request"]
         .as_str()
         .context("Missing local request provenance")?;

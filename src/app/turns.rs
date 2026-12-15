@@ -249,6 +249,32 @@ pub(super) async fn process_turn(
             return send_markdown_message(&shared.telegram,queued.request.session_key.chat_id,Some(queued.request.session_key.thread_id).filter(|id|*id!=0),"Queued goal activation was cancelled by a newer goal command. No native input was submitted.",None).await.map(|_|());
         }
     }
+    // A retained external return passes its submission point here, after the
+    // Stop and admission-epoch checks: from now on a failure may have exposed
+    // it (uncertain, never handed again). The hand-off's direct admission
+    // ended at the channel, so it is taken again here and held until the
+    // local turn is recorded (a handover cannot reach rest in between);
+    // refused (a handover began meanwhile) or not ours to submit: nothing
+    // runs, and the outcome keeps it retained.
+    let flag_direct = match queued.flag_return.as_deref() {
+        Some(id) => {
+            let route = shared.engine_flag.try_direct(queued.request.session_key)?;
+            if route == crate::engine_flag::Route::Journaled {
+                return Ok(());
+            }
+            // Held from the admission on: a failed phase update, or one that
+            // matches no row, releases it on the way out.
+            let direct = shared.engine_flag.confirm_on_drop(route);
+            if !shared
+                .store
+                .engine_flag_return_move(id, ",handing,queued,", "submitting")?
+            {
+                return Ok(());
+            }
+            Some(direct)
+        }
+        None => None,
+    };
     // Waiting work has a cancellation control but no native steer channel yet.
     // Additional routed inputs stay queued until the worker is actually admitted.
     let cancel = CancellationToken::new();
@@ -452,6 +478,7 @@ pub(super) async fn process_turn(
             queued.interaction.as_deref(),
         )?,
     };
+    drop(flag_direct);
     if let Some(id) = queued.workflow_return.as_deref() {
         shared.store.workflow_native_link_fresh(id, turn_id)?;
     }
