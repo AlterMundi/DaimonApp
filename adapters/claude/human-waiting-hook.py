@@ -220,7 +220,51 @@ def refused_call_recorded(state_dir, sid, rows):
         for part in ((row.get("message") or {}).get("content") or []))
 
 
-def owed_reason(sid, live, human, retried=False):
+def refused_message_without_text(state_dir, sid, rows):
+    """Whether every recorded message that held a call refused for `sid` has no
+    visible text at all. Claude Code 2.1.346 (REPL mode) records only the tool
+    calls of a message that calls tools, dropping the text beside them, so the
+    answer the model wrote there can never reach the transcript. Refusing again
+    would block every tool for the rest of the turn."""
+    try:
+        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            raw = stream.read()
+    except OSError:
+        return False
+    calls = set()
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
+                and isinstance(entry.get("call"), str) and entry["call"]):
+            calls.add(entry["call"])
+    original = f"[Gateway original {sid}]"
+    start = None
+    for index, (_, row) in enumerate(rows):
+        prompt = _prompt_text(row)
+        if prompt and original in prompt:
+            start = index
+    if start is None:
+        return False
+    messages = set()
+    for _, row in rows[start + 1:]:
+        if row.get("type") != "assistant" or row.get("isSidechain"):
+            continue
+        message = row.get("message") or {}
+        if any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
+               for part in (message.get("content") or [])):
+            messages.add(message.get("id"))
+    if not messages or None in messages:
+        return False
+    return not any(visible_text(row) for _, row in rows
+                   if (row.get("message") or {}).get("id") in messages)
+
+
+def owed_reason(sid, live, human, retried=False, dropped=False):
     who = human or "the human"
     if live:
         how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
@@ -229,6 +273,10 @@ def owed_reason(sid, live, human, retried=False):
         how = f"answer {who} in visible text first"
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
               f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
+    if dropped:
+        return (reason + " Your refused message was recorded without its text: this harness drops text written "
+                "beside tool calls. Write the answer as a message with no tool call; ending the turn there is "
+                "fine (Stop is never held, and an active goal continues the work).")
     if retried:
         # The refused message is recorded now and held no answer that counts:
         # repeating the same call would only be refused again.
@@ -262,15 +310,46 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
         time.sleep(0.05)
     sid, live = unanswered[0]
     retried = refused_call_recorded(state["dir"], sid, rows)
+    sid, live = unanswered[0]
+    # Claude Code 2.1.346 can drop the text written beside tool calls, so an
+    # answer in such a message never counts. The steer stays held; the next
+    # refusal asks for the answer in a message with no tool call, whose text is
+    # recorded (a Stop is never held, and a goal continues the work after it).
+    dropped = refused_message_without_text(state["dir"], sid, rows)
+    retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
             "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
-            "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
+            "dropped_text": dropped,
+            "reason": owed_reason(sid, live, human_name(state["marker"]), retried, dropped)}
 
 
 POLL_BUDGET = 8
 POLL_WINDOW_BUDGET = 6
 POLL_WINDOW_SECONDS = 600
 POLL_TAIL_BYTES = 1024 * 1024
+POLL_NONCES = re.compile(r"authentic event nonces for this delivery:\s*([^<\n—]*)")
+POLL_EVENT_TAG = re.compile(r"<event\s+([^<>]*)>")
+POLL_ATTRIBUTE = re.compile(r'(\w+)="([^"]*)"')
+
+
+def poll_delivered(text):
+    """Whether a Poll result delivered an authenticated settled script result or
+    task notification: judged from the opening tags of events whose nonce the
+    delivery's first line names, never from words inside an event body."""
+    first = POLL_NONCES.search(text.split("\n", 1)[0])
+    nonces = set(first.group(1).split()) if first else set()
+    if not nonces:
+        return False
+    for tag in POLL_EVENT_TAG.finditer(text):
+        attributes = dict(POLL_ATTRIBUTE.findall(tag.group(1)))
+        if attributes.get("nonce") not in nonces:
+            continue
+        nonces.discard(attributes["nonce"])  # a nonce marks one outer event only
+        if attributes.get("kind") == "task-notification":
+            return True
+        if attributes.get("kind") == "repl-eval" and attributes.get("status") == "settled":
+            return True
+    return False
 POLL_ENVELOPE = re.compile(r"^<system>authentic event nonces for this delivery:[^<]*</system>\s*")
 
 
@@ -296,7 +375,7 @@ def subagent_poll_decision(event, now=None):
         file = file.with_suffix("") / "subagents" / agent_name
     rows, _ = tail_rows(file, limit=POLL_TAIL_BYTES)
     now = time.time() if now is None else now
-    calls, results = {}, {}
+    calls, results, delivered = {}, {}, {}
     for _, row in rows:
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else ():
@@ -309,17 +388,21 @@ def subagent_poll_decision(event, now=None):
                 call = block["tool_use_id"]
                 entered = poll_timestamp(row)
                 if call not in results or entered is not None:
-                    results[call] = (POLL_ENVELOPE.sub("", _text(block.get("content")).strip()), entered)
+                    raw_text = _text(block.get("content")).strip()
+                    results[call] = (POLL_ENVELOPE.sub("", raw_text), entered)
+                    delivered[call] = poll_delivered(raw_text)
     current = event.get("tool_use_id")
     if isinstance(current, str):
         calls.pop(current, None)
+    # A Poll that delivered a script's result or a task notification is how a
+    # REPL-mode agent receives its own work, not polling; only empty waits count.
     recent = sum(
-        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5
+        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5 and not delivered.get(call)
         for call, (_, stamp) in results.items() if calls.get(call) == "Poll"
     )
     consecutive = []
     for call, name in reversed(calls.items()):
-        if name != "Poll" or call not in results:
+        if name != "Poll" or call not in results or delivered.get(call):
             break
         consecutive.append(results[call][0])
         if len(consecutive) == POLL_BUDGET:
