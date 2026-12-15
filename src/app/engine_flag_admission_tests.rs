@@ -506,7 +506,20 @@ async fn an_unreadable_reserved_stop_body() {
     let (mut app, db, dir, mut driver) = flagged_app();
     // A local Telegram API that accepts the Stop's status message.
     let (api, calls) = telegram_stub().await;
-    Arc::get_mut(&mut app.shared).unwrap().telegram = TelegramClient::new("test-token".into(), api);
+    // A local Codex that answers its login status, so the human message's
+    // authentication check needs no host binary or credentials.
+    use std::os::unix::fs::PermissionsExt;
+    let codex_dir = tempfile::tempdir().unwrap();
+    let codex = codex_dir.path().join("codex");
+    std::fs::write(
+        &codex,
+        "#!/bin/sh\nif [ \"$1 $2\" = \"login status\" ]; then echo 'Logged in via local test'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.telegram = TelegramClient::new("test-token".into(), api);
+    shared.codex = CodexRunner::new(codex);
     let mut receiver = worker(&app, A, true).await.unwrap();
     // A bare /stop journaled for this engine and reserved by it (claimed, not
     // yet applied), as after a crash or an aborted outbound move.
