@@ -299,6 +299,16 @@ async function main(path) {
         throw new Error('Invalid Antigravity native tool selection');
       }
     }
+    if (agy && Object.hasOwn(profile, 'approvedMcpTools')) {
+      // Owner-approved MCP tools from servers Antigravity mounts itself (for
+      // example daimon_drive/*): approved without a prompt, never widened by a turn.
+      fields.push('approvedMcpTools');
+      const approved = profile.approvedMcpTools;
+      if (!Array.isArray(approved) || approved.length > 32
+          || !approved.every(name => typeof name === 'string' && /^mcp_[a-z0-9_]{1,96}\*?$/.test(name))) {
+        throw new Error('Invalid Antigravity approved MCP tool selection');
+      }
+    }
     if (agy && Object.hasOwn(profile, 'bodyGuidanceFile')) {
       fields.push('bodyGuidanceFile');
       if (!absolute(profile.bodyGuidanceFile)) throw new Error('Invalid Antigravity guidance path');
@@ -463,7 +473,8 @@ async function main(path) {
         },
         allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
-          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools],
+          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools,
+          ...(profile.approvedMcpTools ?? [])],
       } : {}),
       mcpServers: [{ name: 'matrix', command: process.execPath,
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
