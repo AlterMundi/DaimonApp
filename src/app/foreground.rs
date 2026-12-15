@@ -837,8 +837,15 @@ async fn execute_worker_inner(
     let bounded_acp = matches!(engine, ForegroundEngine::Qwen | ForegroundEngine::MiniMax);
     let controller_closed = cancel.child_token();
     let lease = controller_closed.clone().drop_guard();
-    let allow_long_claude_turn =
-        engine == ForegroundEngine::Claude && (human_original || routed_host_access);
+    // The 130-second bound covers preparation only. A committed Claude turn
+    // of any kind (a paired original, host access, or a delegated session
+    // request) belongs to its worker from then on: the console worker closes
+    // it itself at its own turn deadline with an exact outcome, the SDK worker
+    // keeps its own bound for limited turns, and an interruption or a lost
+    // worker is still observed here. Cutting a delegated turn at 130 s while
+    // its console kept working lost the reply and left the instruction
+    // accepted without an owner (local turns 16262 and 16275, 2026-12-15).
+    let allow_long_claude_turn = engine == ForegroundEngine::Claude;
     let committed_long_turn = AtomicBool::new(false);
     let negotiated_interrupt = AtomicBool::new(false);
     let deadline = tokio::time::sleep(Duration::from_secs(130));
@@ -2203,6 +2210,106 @@ fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
     {
         object.insert("text".into(), Value::String(text));
     }
+}
+
+#[cfg(all(test, unix))]
+async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
+    let root = tempfile::tempdir()?;
+    let script = root.path().join("worker.py");
+    std::fs::write(&script, worker)?;
+    let command = vec![
+        "/usr/bin/python3".to_owned(),
+        "-B".to_owned(),
+        script.display().to_string(),
+    ];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let id = uuid::Uuid::now_v7().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    execute_worker(
+        &command,
+        ForegroundEngine::Claude,
+        WorkerTurn {
+            id: &id,
+            session: &session,
+            resume: &[],
+            acp_topic: None,
+            bounded_acp_resume: None,
+            // A delegated session request: neither a paired original nor host access.
+            human_original: false,
+            native_goal_command: false,
+            native_goal_rearm: None,
+            routed_human: false,
+            routed_host_access: false,
+            session_instructions: None,
+            standing_identity: None,
+            workspace: None,
+            topic_id: None,
+            selection: None,
+            selected_profile: None,
+            output_directory: None,
+            history_seed: None,
+            continuity_seed: None,
+            continuity_history: false,
+            interruption: None,
+            project_checkpoint: None,
+            project_checkpoint_required: false,
+            relocation: None,
+            text: "Delegated synthetic request",
+            attachments: &[],
+            body: json!({"text":"Delegated synthetic request"}),
+            cancel: &cancel,
+            shutdown: &shutdown,
+            controller: None,
+            steering: None,
+            acceptance: None,
+            progress: None,
+            resident: None,
+        },
+        |_| Ok(true),
+    )
+    .await
+}
+
+/// The paused clock runs Gateway's 130-second bound out while the worker
+/// still works in real time, as a delegated console turn longer than the
+/// old deadline did.
+#[cfg(all(test, unix))]
+#[tokio::test(start_paused = true)]
+async fn committed_delegated_claude_turn_outlives_the_preparation_deadline() {
+    let outcome = delegated_claude_worker_turn(
+        r#"
+import json, sys, time
+first = json.loads(sys.stdin.readline())
+ids = {key: first[key] for key in ("schema", "inputId", "sessionId")}
+native = first["freshNativeSessionId"]
+assert first["humanOriginal"] is False and "routedHostAccess" not in first
+print(json.dumps(dict(ids, type="prepare_submission", nativeSessionId=native, sessionScope="a"*64)), flush=True)
+assert json.loads(sys.stdin.readline())["committed"] is True
+time.sleep(1.5)
+print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="completed", sessionId=native,
+                                                         text="Delegated reply."))), flush=True)
+"#,
+    )
+    .await
+    .expect("a committed delegated Claude turn keeps its worker past 130 s");
+    assert_eq!(outcome["phase"], "completed");
+    assert_eq!(outcome["text"], "Delegated reply.");
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(start_paused = true)]
+async fn uncommitted_claude_preparation_keeps_its_deadline() {
+    let error = delegated_claude_worker_turn(
+        r#"
+import sys, time
+sys.stdin.readline()
+time.sleep(3)
+"#,
+    )
+    .await
+    .expect_err("preparation stays bounded");
+    assert_eq!(error.to_string(), "native worker deadline");
 }
 
 #[cfg(test)]

@@ -380,7 +380,11 @@ existing subprocess credential protections and restricted catalog.
 
 Startup remains bounded. After the Gateway records submission,
 private full-access turns without an explicit test budget can run until Claude
-returns or the input is interrupted. Use `hostTools` to select a subset explicitly. Set
+returns or the input is interrupted. Gateway's 130-second bound
+covers preparation only: once committed, no Claude turn (a delegated session
+request included) is cut by it; the console worker closes its turn at its own
+turn deadline with an exact outcome, and the SDK worker keeps its own bound for
+limited turns. Use `hostTools` to select a subset explicitly. Set
 `hostToolDirectory` to the owner-managed directory of shared command wrappers
 to expose commands such as the existing `dmk` writer to authenticated Bash
 turns. It extends the worker's explicit system path and starts a fresh native
