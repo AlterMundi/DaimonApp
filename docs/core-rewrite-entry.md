@@ -66,7 +66,9 @@ written right after the topic is created and before any human message
   core refuses #Rewrite's `consult` before it opens (the harness sees the
   refusal); `remote` is ignored;
 - a consultation that still reaches the old engine is answered with a
-  refusal event, never handed to a turn.
+  refusal event, never handed to a turn (checked before the ownership check
+  and the direct admission; the retained row goes `retained` → `answered`
+  in one write). It holds none of the conversation's later returns.
 
 On, the exchange both ways below is live; SabioAstra's item 5 of the #1582
 review (a durable obligation → instruction → turn link on both old routes,
@@ -99,7 +101,11 @@ items wait (order kept).
   retains such an item and hands it to a turn of the target conversation; the
   turn's prompt now names the obligation, and once that turn has ended its
   final answer (or "ended without an answer") is emitted as one ledger event
-  (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The entry
+  (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The row is
+  handed like any retained return (#1576: retained → handing → queued →
+  submitting → submitted, or uncertain when the turn failed past its
+  submission point); a `submitted` or `uncertain` row whose turn ended
+  becomes `answered`. The entry
   delivers the event: the consultation closes once and its return is a turn
   of #Rewrite; the receipt is the return original. A redelivery after a lost
   receipt finds the same return. A stop withdraws the obligation first; a
@@ -120,8 +126,12 @@ Results in the receipt `rewrite-entry-20261213.md`.
    cancelled** (its card shows it); the human writes to #Rewrite in its
    Telegram thread. Answering at the origin needs an old-engine path that
    records a foreign answer as the routed instruction's delivery.
-2. **Coordination on** needs review item 5 first (see above), and consulting
-   a Claude-served old topic needs #1576 (portable route of retained
-   returns).
+2. **Coordination on** needs review item 5 first (see above). Consulting
+   an old topic served on a portable route (Claude and the other foreground
+   engines) is refused with a ledger event and closed, never routed: #1576
+   carries ordinary retained returns on that route, but the consultation's
+   answer is found only as a local Codex turn that names the obligation, and
+   the portable route has no durable obligation → instruction → turn link
+   yet (item 5).
 3. P2: drafts, reactions, account rotation; media are answered with a note
    and not read (#1554).

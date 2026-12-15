@@ -21,6 +21,11 @@ const B: SessionKey = SessionKey {
 /// An app whose engine flag engages every conversation, and the handover
 /// driver's view of the same flag store.
 fn flagged_app() -> (App, NamedTempFile, TempDir, FlagStore) {
+    flagged_app_cross(false)
+}
+
+/// As [`flagged_app`], with requests across engines on or off.
+fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagStore) {
     let (mut app, db) = super::tests::sample_app();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("flag.sqlite");
@@ -28,6 +33,7 @@ fn flagged_app() -> (App, NamedTempFile, TempDir, FlagStore) {
     shared.engine_flag = EngineFlag::open(Some(&EngineFlagConfig {
         store: path.clone(),
         topics: vec!["*".into()],
+        cross_engine,
     }))
     .unwrap();
     for k in [A, B] {
@@ -654,4 +660,175 @@ async fn a_failed_or_empty_submission_phase_update_releases_the_direct_admission
         released(&mut driver, A);
         assert!(queued(&mut receiver).is_empty());
     }
+}
+
+/// The new core's conversation that consults `A` (rewrite entry).
+const REWRITE: SessionKey = SessionKey {
+    chat_id: 100,
+    thread_id: 77,
+};
+
+/// A consultation of `A` from the new core: its obligation in the ledger,
+/// retained here under `obligation:<id>`. Its dedup.
+fn consultation(app: &App, id: &str, text: &str) -> String {
+    app.shared
+        .engine_flag
+        .register_obligation(&crate::engine_flag::obligation(
+            id,
+            REWRITE,
+            A,
+            &format!("instr-{id}"),
+            "epoch",
+        ))
+        .unwrap();
+    let dedup = format!("obligation:{id}");
+    app.shared
+        .store
+        .engine_flag_return_retain(A, 100, &dedup, text)
+        .unwrap();
+    dedup
+}
+
+/// The ledger events of obligation `id`: (event id, body).
+fn ledger_events(dir: &TempDir, id: &str) -> Vec<(String, Value)> {
+    let db = flag_db(dir);
+    let mut q = db
+        .prepare(
+            "SELECT event_id, body FROM obligation_events WHERE obligation=?1 ORDER BY event_id",
+        )
+        .unwrap();
+    q.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            serde_json::from_str(&r.get::<_, String>(1)?).unwrap(),
+        ))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+/// Rewrite entry (#1582) on #1576's hand-off: with requests across engines
+/// off, a consultation is refused before the ownership check (here, while a
+/// handover holds the conversation), with one refusal event, its row closed
+/// `retained` -> `answered`; it never reaches a worker and holds none of
+/// the conversation's later returns.
+#[tokio::test]
+async fn a_consultation_with_cross_engine_off_is_refused_before_the_ownership_check() {
+    let (app, db, dir, mut driver) = flagged_app_cross(false);
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let dedup = consultation(&app, "c1", "What is the build status?");
+    let h = driver.begin(&key(A), Engine::New, now(), 60_000).unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    assert!(queued(&mut receiver).is_empty());
+    assert_eq!(phase(&db, &dedup), "answered");
+    let events = ledger_events(&dir, "c1");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "c1:final_unconfirmed:refused");
+    assert!(
+        events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not take requests from the new engine"),
+        "{events:?}"
+    );
+    driver.abort(&h.id, "test", now()).unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(A, 100, "ret:after", "a later return")
+        .unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let handed = queued(&mut receiver);
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert!(handed[0].contains("a later return"));
+    assert_eq!(ledger_events(&dir, "c1").len(), 1);
+}
+
+/// Rewrite entry (#1582) on #1576's hand-off: with requests across engines
+/// on, a consultation is handed by its stable id with a prompt naming its
+/// obligation; once its turn ended (`submitted`, or `uncertain` after a
+/// failure past submission) its answer is one ledger event, emitted once.
+#[tokio::test]
+async fn a_consultation_with_cross_engine_on_is_answered_once_after_its_turn() {
+    let (app, db, dir, _driver) = flagged_app_cross(true);
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let store = &app.shared.store;
+    let ok = consultation(&app, "c2", "What is the build status?");
+    let failed = consultation(&app, "c3", "And the deploy?");
+    telegram_ingress::deliver_flag_returns(&app).await;
+    let handed: Vec<QueuedTurn> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+    assert_eq!(handed.len(), 2);
+    assert_eq!(handed[0].flag_return.as_deref(), Some(ok.as_str()));
+    assert!(handed[0].request.prompt.contains("[obligation c2]"));
+    assert!(
+        handed[0]
+            .request
+            .prompt
+            .contains("What is the build status?")
+    );
+    assert!(handed[1].request.prompt.contains("[obligation c3]"));
+    assert_eq!(phase(&db, &ok), "queued");
+    let session: i64 = rusqlite::Connection::open(db.path())
+        .unwrap()
+        .query_row(
+            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            [A.chat_id, A.thread_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Each turn passes its submission point, runs and ends.
+    for (turn, (status, answer, result)) in handed.iter().zip([
+        ("completed", Some("All green."), Ok(())),
+        (
+            "failed",
+            None,
+            Err(anyhow::anyhow!("failed after submission")),
+        ),
+    ]) {
+        let dedup = turn.flag_return.as_deref().unwrap();
+        assert!(
+            store
+                .engine_flag_return_move(dedup, ",queued,", "submitting")
+                .unwrap()
+        );
+        // Not answered while its turn runs.
+        telegram_ingress::answer_flag_obligations(&app);
+        assert_eq!(phase(&db, dedup), "submitting");
+        rusqlite::Connection::open(db.path())
+            .unwrap()
+            .execute(
+                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,assistant_text)
+                 VALUES(?1,100,?2,?3,'2026-12-15',?4)",
+                rusqlite::params![session, turn.request.prompt, status, answer],
+            )
+            .unwrap();
+        super::flag_return_outcome(&app.shared, dedup, &result);
+    }
+    // The completed one may already be answered (the pass above, while the
+    // second ran); the failed one ended past its submission point.
+    assert!(["submitted", "answered"].contains(&phase(&db, &ok).as_str()));
+    assert_eq!(phase(&db, &failed), "uncertain");
+    for _ in 0..3 {
+        telegram_ingress::answer_flag_obligations(&app);
+    }
+    assert_eq!(phase(&db, &ok), "answered");
+    assert_eq!(phase(&db, &failed), "answered");
+    let answered = ledger_events(&dir, "c2");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0].1["text"], "All green.");
+    assert_eq!(answered[0].1["answer"], "All green.");
+    let unanswered = ledger_events(&dir, "c3");
+    assert_eq!(unanswered.len(), 1, "{unanswered:?}");
+    assert!(
+        unanswered[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("ended failed without an answer"),
+        "{unanswered:?}"
+    );
+    assert!(unanswered[0].1.get("answer").is_none());
 }
