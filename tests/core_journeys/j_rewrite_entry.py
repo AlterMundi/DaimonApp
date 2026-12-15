@@ -42,6 +42,13 @@ Rows with coordination on:
 3. lost journal ack: a human message the entry applied is marked unapplied
    (the ack was lost) and the entry restarts: one original, answered once.
    The restart resumes the same native session; the seed was given once.
+2b. a later turn quotes the consultation (SabioAstra's #1582 review, item
+   5): the Integradora's turn for a consultation ends while its retained
+   row is held (a phase no selector reads); a human message to the
+   Integradora quoting `[obligation <id>]` runs and ends; once the row is
+   back, the answer #Rewrite reads is the
+   consultation's own turn (the one linked to it when it was recorded),
+   never the quoting turn's, and the ledger has one event for it.
 4. stop and resume with a return pending: #Rewrite consults the Integradora,
    the human stops #Rewrite, the Integradora answers: the return is
    suppressed (the ledger keeps it as evidence), never read, also after
@@ -301,6 +308,55 @@ def lost_receipt(x):
               'rewrite_harness_read_return': x.harness_read(m), 'telegram_posts': len(x.posts(m))}
     assert counts == {'returns': 1, 'receipt_is_the_return': True, 'rewrite_harness_read_return': 1, 'telegram_posts': 1}, counts
     report('2 lost ledger receipt, redelivered', counts)
+
+
+def old_turns(x, sql, args=()):
+    with sqlite3.connect(x.j.root / 'state.sqlite', timeout=20) as db:
+        return db.execute(sql, args).fetchall()
+
+
+def quoted_obligation(x):
+    j = x.j
+    q = f'question-{time.time_ns()}'
+    own = f'integradora-own-{time.time_ns()}'
+    quoted = f'integradora-quoted-{time.time_ns()}'
+    before = len(j.consulted)
+    x.say(f'Ask the Integradora {q}. [fixture:consult={x.alpha}]')
+    thread, turn, prompt = x.consulted_turn(before + 1)
+    obligation = prompt.split('[obligation ', 1)[1].split(']', 1)[0]
+    dedup = f'obligation:{obligation}'
+    # The answer is not taken while the retained row is held (a phase no
+    # selector reads, and the worker's outcome does not move): the
+    # consultation's turn and a later quoting turn both end before it is
+    # released as `submitted`, the outcome of a completed turn.
+    assert old_turns(x, "UPDATE engine_flag_returns SET phase='held' WHERE dedup=? AND phase='submitting' RETURNING dedup",
+                     (dedup,)) == [(dedup,)]
+    try:
+        j.reply(thread, turn, f'The Integradora answers {own}')
+        wait('the consultation turn ended', lambda: old_turns(
+            x, "SELECT id FROM turns WHERE status='completed' AND assistant_text LIKE ?", (f'%{own}%',)))
+        j.admit(f'Earlier you got [obligation {obligation}]; what did it ask? {quoted}', topic=7)
+        qthread, qturn, qprompt = x.consulted_turn(before + 2)
+        assert quoted in qprompt and qthread == thread, qprompt
+        j.reply(qthread, qturn, f'The quoting turn answers {quoted}')
+        wait('the quoting turn ended', lambda: old_turns(
+            x, "SELECT id FROM turns WHERE status='completed' AND assistant_text LIKE ?", (f'%The quoting turn answers {quoted}%',)))
+    finally:
+        old_turns(x, "UPDATE engine_flag_returns SET phase='submitted' WHERE dedup=? AND phase='held'", (dedup,))
+    wait('#Rewrite read the return', lambda: x.harness_read(own) >= 1, 60)
+    wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.rewrite) if e['obligation']['id'] == obligation))
+    time.sleep(2)
+    linked = old_turns(x, 'SELECT turn FROM engine_flag_return_turns WHERE dedup=?', (dedup,))
+    own_turn = old_turns(x, "SELECT id FROM turns WHERE assistant_text LIKE ?", (f'%{own}%',))
+    events = [e for e in x.events(x.rewrite) if e['obligation']['id'] == obligation]
+    counts = {'events': len(events),
+              'event_is_the_linked_turn': [e['body'].get('history') for e in events] == [f'old-turn:{own_turn[0][0]}'],
+              'linked_turn_is_the_consultation_turn': linked == own_turn,
+              'rewrite_harness_read_own': x.harness_read(own),
+              'rewrite_harness_read_quoted': x.harness_read(quoted)}
+    assert counts == {'events': 1, 'event_is_the_linked_turn': True, 'linked_turn_is_the_consultation_turn': True,
+                      'rewrite_harness_read_own': 1, 'rewrite_harness_read_quoted': 0}, counts
+    report('2b a later turn quoting the consultation is never its answer', counts)
 
 
 def lost_ack(x):
@@ -583,6 +639,7 @@ def main():
     try:
         exchange(x)
         lost_receipt(x)
+        quoted_obligation(x)
         lost_ack(x)
         stop_with_return_pending(x)
         owners = cli(x.store, 'owners')
