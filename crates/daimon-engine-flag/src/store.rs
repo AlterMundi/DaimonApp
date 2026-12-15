@@ -303,6 +303,7 @@ impl FlagStore {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(crate::intent::INTENTS)?;
         // Columns added after the table was first created: `CREATE TABLE IF
         // NOT EXISTS` leaves an existing table as it was (cross-check item
         // 9). Existing rows, their ids and receipts, stay as they are.
@@ -804,6 +805,10 @@ impl FlagStore {
         }
         if handover_of(&tx, key)?.is_some() {
             return Err(FlagError::HandoverInProgress(key.clone()));
+        }
+        // Crosscheck review: the owner settles an open stop before it lets go.
+        if crate::intent::stop_open(&tx, key)? {
+            return Err(FlagError::StopSettling(key.clone()));
         }
         let n: i64 = tx.query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
         let h = Handover {

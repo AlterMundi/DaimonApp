@@ -141,13 +141,28 @@ def j5_codex_runner():
         e.control('topic', 'pause_goal')
         u, _ = e.bot.send(*TOPIC, 'Work on it [fixture:native_goal_active]')
         tg_settled(e, u)
-        time.sleep(2.0)
+
+        def runner_turns():
+            turns = []
+            for p in (e.root / 'state' / 'adapter' / 'codex-threads').glob('*.json'):
+                try:
+                    turns += [t for t in json.loads(p.read_text())['turns'] if t.get('automatic')]
+                except ValueError:
+                    return None  # being written: read it again
+            return turns
+        # The runner's turn has ended (interrupted, or completed if nobody
+        # stopped it), not a fixed sleep: a loaded runner is slower.
+        try:
+            e.wait('the native runner tried and its turn ended',
+                   lambda _: (a := runner_turns()) and all(t['status'] != 'inProgress' for t in a), timeout=15)
+        except AssertionError:
+            pass  # the assertions below say what is missing
+        time.sleep(0.5)
         obs = e.observe()
         goal = next(g for g in obs['goals'] if g['conversation'] == 'topic')
         assert goal['status'] == 'paused', f'the pause did not hold: {goal["status"]}'
         assert not any(t['continuation'] for t in obs['turns']), 'a continuation ran without the core'
-        threads = list((e.root / 'state' / 'adapter' / 'codex-threads').glob('*.json'))
-        auto = [t for p in threads for t in json.loads(p.read_text())['turns'] if t.get('automatic')]
+        auto = runner_turns()
         assert auto, 'the native runner never tried: the case proved nothing'
         assert all(t['status'] == 'interrupted' for t in auto), [t['status'] for t in auto]
     finally:

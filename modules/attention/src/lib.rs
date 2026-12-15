@@ -143,6 +143,7 @@ pub fn offer(
             },
             audience: Audience::Everyone,
             dedup: Some(format!("{PREFIX}{}:{}", offer.kind.name(), offer.key)),
+            envelope: None,
         },
     )?;
     Ok(received.original)

@@ -291,6 +291,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
         deliver_obligation_events(app).await;
+        release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items. When
         // the reserved items cannot be read, nothing new is claimed: a fresh
@@ -461,6 +462,9 @@ pub(super) async fn engine_flag_pass(app: &App) {
                 // An instruction R3 hands back, proven never sent to the other
                 // engine's harness: dispatched here, as this engine's own
                 // reserved item (not admitted again).
+                // Held while its topic's Stop holds it (crosscheck 7d): kept
+                // unsent under that stop, and run once the human lifts it
+                // (`release_stop_held_carries`).
                 _ if item.payload.get("carry_instruction").is_some() => {
                     let carried = item.payload["carry_instruction"]
                         .as_str()
@@ -470,36 +474,27 @@ pub(super) async fn engine_flag_pass(app: &App) {
                         .store
                         .engine_flag_instruction_id(carried)
                         .unwrap_or_else(|_| carried.to_string());
-                    match (
-                        app.shared.store.engine_flag_instruction_requeue(&id),
-                        app.shared.store.engine_flag_instruction_human(&id),
-                    ) {
-                        (Ok(true), Ok(Some(human))) => {
-                            let target = conversation_key(item.conversation.as_str());
-                            let dispatch = routing::dispatch(app, &id, human);
-                            let done = match target {
-                                Some(key) => {
-                                    Box::pin(crate::engine_flag::applying(key, dispatch)).await
-                                }
-                                None => Box::pin(dispatch).await,
-                            };
-                            match done {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    tracing::error!(
-                                        seq = item.seq,
-                                        "Carried instruction not dispatched yet: {error:#}"
-                                    );
-                                    false
-                                }
+                    let target = conversation_key(item.conversation.as_str());
+                    let held = match target {
+                        Some(key) => app.shared.store.stop_fenced(key).and_then(|fenced| {
+                            if fenced {
+                                app.shared.store.stop_hold_carry(&id, key)?;
                             }
-                        }
-                        // Already past waiting, or unknown: nothing to run.
-                        (Ok(_), Ok(_)) => true,
-                        (Err(error), _) | (_, Err(error)) => {
+                            Ok(fenced)
+                        }),
+                        None => Ok(false),
+                    };
+                    let done = match held {
+                        Ok(true) => Ok(()),
+                        Ok(false) => run_carried(app, &id, target).await,
+                        Err(error) => Err(error),
+                    };
+                    match done {
+                        Ok(()) => true,
+                        Err(error) => {
                             tracing::error!(
                                 seq = item.seq,
-                                "Carried instruction not read yet: {error:#}"
+                                "Carried instruction not dispatched yet: {error:#}"
                             );
                             false
                         }
@@ -654,6 +649,61 @@ async fn run_journaled_update(app: &App, update: Update) {
     run_update_here(app, update).await;
 }
 
+/// An instruction R3 carried back (proven never sent to the other engine's
+/// harness): dispatched here once, as this engine's own reserved item.
+async fn run_carried(app: &App, id: &str, target: Option<SessionKey>) -> anyhow::Result<()> {
+    match (
+        app.shared.store.engine_flag_instruction_requeue(id)?,
+        app.shared.store.engine_flag_instruction_human(id)?,
+    ) {
+        (true, Some(human)) => {
+            let dispatch = routing::dispatch(app, id, human);
+            match target {
+                Some(key) => Box::pin(crate::engine_flag::applying(key, dispatch)).await,
+                None => Box::pin(dispatch).await,
+            }
+        }
+        // Already past waiting, or unknown: nothing to run.
+        _ => Ok(()),
+    }
+}
+
+/// Crosscheck 7d: each carried instruction its topic's Stop held runs once
+/// the human lifts that stop (resume or release), also after a restart.
+async fn release_stop_held_carries(app: &App) {
+    let Ok(held) = app.shared.store.stop_held_carries() else {
+        return;
+    };
+    for (id, key) in held {
+        if !matches!(app.shared.store.stop_fenced(key), Ok(false)) {
+            continue;
+        }
+        // The direct right held for the whole dispatch (cross-check item 2):
+        // refused while a handover is in progress, released on every path.
+        let route = match app.shared.engine_flag.try_direct(key) {
+            Ok(route @ Route::Here(_)) => route,
+            Ok(Route::Journaled) | Err(_) => continue,
+        };
+        let _direct = app.shared.engine_flag.confirm_on_drop(route);
+        match run_carried(app, &id, Some(key)).await {
+            // Its dispatch was deferred: still held, tried again next pass.
+            Ok(()) if !matches!(app.shared.store.stop_carry_waiting(&id), Ok(false)) => {}
+            Ok(()) => {
+                if let Err(error) = app.shared.store.stop_carry_released(&id) {
+                    tracing::warn!(
+                        instruction = id,
+                        "Released carried instruction still marked: {error:#}"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                instruction = id,
+                "Carried instruction not dispatched yet: {error:#}"
+            ),
+        }
+    }
+}
+
 /// Hands each retained external return of a conversation this engine owns
 /// to a turn of that conversation, once, by its stable id; the worker
 /// records its submission and outcome on the row (`Store::engine_flag_return_move`).
@@ -677,7 +727,12 @@ pub(super) async fn deliver_flag_returns(app: &App) {
     let mut after = 0;
     let mut held: Vec<SessionKey> = Vec::new();
     loop {
-        let due = match app.shared.store.engine_flag_returns_due(after) {
+        let refuse_consultations = !app.shared.engine_flag.cross_engine();
+        let due = match app
+            .shared
+            .store
+            .engine_flag_returns_due(after, refuse_consultations)
+        {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!("Retained returns unavailable: {error:#}");
@@ -1817,7 +1872,8 @@ async fn deliver_obligation_events(app: &App) {
         let admitted = match decided {
             Ok(EffectAdmission::Admitted) => true,
             Ok(EffectAdmission::Withdrawn) => false,
-            Ok(EffectAdmission::Delivered(_)) => continue,
+            // Delivered, or a stop still settling (nothing decided): pending.
+            Ok(EffectAdmission::Delivered(_) | EffectAdmission::Settling) => continue,
             Err(error) => {
                 tracing::warn!(event = %e.event_id, "Cross-engine result not admitted yet: {error:#}");
                 continue;

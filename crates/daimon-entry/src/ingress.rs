@@ -415,6 +415,8 @@ fn telegram(config: &Config, u: &Value, control: bool) -> Item {
         format!("tg:{update}"),
     );
     incoming.kind = kind;
+    // The surface's envelope (crosscheck 7f, #1580), as the test entry keeps it.
+    incoming.envelope = Some(daimon_core::model::SurfaceEnvelope::telegram(u));
     Item::Original(Box::new(incoming))
 }
 
@@ -449,6 +451,7 @@ fn original(
         },
         audience: Audience::Everyone,
         dedup: Some(dedup),
+        envelope: None,
     }
 }
 

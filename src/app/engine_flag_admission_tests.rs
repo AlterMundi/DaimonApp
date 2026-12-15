@@ -832,3 +832,40 @@ async fn a_consultation_with_cross_engine_on_is_answered_once_after_its_turn() {
     );
     assert!(unanswered[0].1.get("answer").is_none());
 }
+
+/// #1580's stop fence with #1582's refusal: while requests across engines
+/// are off, a consultation to a topic stopped here is still refused (and
+/// closed) at once, so the asking side never waits on that stop; an ordinary
+/// return of the topic stays held by the stop.
+#[tokio::test]
+async fn a_consultation_to_a_stopped_topic_is_refused_while_its_returns_wait() {
+    let (app, db, dir, _driver) = flagged_app_cross(false);
+    let mut receiver = worker(&app, A, true).await.unwrap();
+    let id = "core-stop-100-7-1";
+    let doc = json!({"id": id, "human": 100, "phase": "stopped", "scope": "topic", "targets": [{
+        "key": {"chat_id": 100, "thread_id": 7}, "native": null, "was_busy": false, "before": null,
+        "paused": null, "phase": "native_stopped", "reason": "stopped on the new engine",
+        "resume_turn": null, "physical": null}]});
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES(?1,100,?1,'stopped',?2)",
+            rusqlite::params![id, doc.to_string()],
+        )
+        .unwrap();
+    assert!(app.shared.store.stop_fenced(A).unwrap());
+    app.shared
+        .store
+        .engine_flag_return_retain(A, 100, "ret:held", "held by the stop")
+        .unwrap();
+    let dedup = consultation(&app, "c4", "Are you there?");
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    assert!(queued(&mut receiver).is_empty());
+    assert_eq!(phase(&db, &dedup), "answered");
+    assert_eq!(phase(&db, "ret:held"), "retained");
+    let events = ledger_events(&dir, "c4");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "c4:final_unconfirmed:refused");
+}

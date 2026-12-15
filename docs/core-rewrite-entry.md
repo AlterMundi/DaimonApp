@@ -68,7 +68,8 @@ written right after the topic is created and before any human message
 - a consultation that still reaches the old engine is answered with a
   refusal event, never handed to a turn (checked before the ownership check
   and the direct admission; the retained row goes `retained` → `answered`
-  in one write). It holds none of the conversation's later returns.
+  in one write), also while a Stop holds the topic's other returns (#1580).
+  It holds none of the conversation's later returns.
 
 On, the exchange both ways below is live; SabioAstra's item 5 of the #1582
 review (a durable obligation → instruction → turn link on both old routes,

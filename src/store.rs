@@ -1148,15 +1148,29 @@ impl Store {
     /// Retained returns not yet handed to a turn, oldest first, after
     /// `after` (a rowid: the caller pages through all of them, so returns of
     /// conversations it cannot serve now never starve the others).
-    pub fn engine_flag_returns_due(&self, after: i64) -> Result<Vec<FlagReturnRow>> {
+    pub fn engine_flag_returns_due(
+        &self,
+        after: i64,
+        refuse_consultations: bool,
+    ) -> Result<Vec<FlagReturnRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
-        let mut q = conn.prepare(
+        // A topic's durable Stop holds its retained returns (crosscheck 7c):
+        // none is selected until the human resumes or releases it. A
+        // consultation refused while requests across engines are off
+        // (`refuse_consultations`) is selected anyway: it is refused before
+        // any turn (rewrite entry), so the asking side is not kept waiting on
+        // a stop of the consulted topic.
+        let mut q = conn.prepare(&format!(
             "SELECT r.rowid,r.dedup,r.chat_id,r.thread_id,r.human_id,r.text FROM engine_flag_returns r WHERE r.phase='retained'
-             AND r.rowid>?1 ORDER BY r.rowid LIMIT 16",
-        )?;
+             AND r.rowid>?1
+             AND (NOT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=r.chat_id AND s.thread_id=r.thread_id AND {})
+                  OR (?2 AND r.dedup LIKE 'obligation:%'))
+             ORDER BY r.rowid LIMIT 16",
+            stopping::FENCED
+        ))?;
         let rows = q
-            .query_map([after], |r| {
+            .query_map(params![after, refuse_consultations], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -2869,6 +2883,7 @@ impl Store {
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         conn.execute_batch(ENGINE_FLAG_RETURN_REFUSALS)?;
         conn.execute_batch(ENGINE_FLAG_HISTORY)?;
+        conn.execute_batch(crate::continuity::RETURN_META)?;
         add_column_if_missing(&conn, "turns", "native_thread_id", "TEXT")?;
         add_column_if_missing(
             &conn,

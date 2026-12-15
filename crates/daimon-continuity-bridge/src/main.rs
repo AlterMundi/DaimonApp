@@ -54,7 +54,11 @@ fn run(args: &[String]) -> Result<Value, String> {
             if let Some(dir) = args.get(6) {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
                 for (key, data) in daimon_continuity_bridge::carried_files(&m1) {
-                    let bytes = decode_b64(&data).ok_or("bad file data")?;
+                    let bytes = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        data.split_whitespace().collect::<String>(),
+                    )
+                    .map_err(|e| format!("bad file data: {e}"))?;
                     let name = key.replace('/', "-");
                     std::fs::write(std::path::Path::new(dir).join(name), bytes)
                         .map_err(|e| e.to_string())?;
@@ -92,21 +96,4 @@ fn main() {
             std::process::exit(1);
         }
     }
-}
-
-fn decode_b64(s: &str) -> Option<Vec<u8>> {
-    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let mut buf = 0u32;
-    let mut n = 0;
-    for c in s.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()) {
-        let v = u32::try_from(A.iter().position(|a| *a == c)?).ok()?;
-        buf = (buf << 6) | v;
-        n += 6;
-        if n >= 8 {
-            n -= 8;
-            out.push(u8::try_from((buf >> n) & 0xff).ok()?);
-        }
-    }
-    Some(out)
 }

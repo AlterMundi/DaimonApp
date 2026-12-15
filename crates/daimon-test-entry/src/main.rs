@@ -385,7 +385,7 @@ fn embodiment() -> Embodiment {
     }
 }
 
-fn human() -> Author {
+pub(crate) fn human() -> Author {
     Author::Human {
         id: HumanId::new(HUMAN),
     }
@@ -777,6 +777,7 @@ fn web_incoming(id: &str, body: &Value) -> Incoming {
         },
         audience,
         dedup: client.map(|c| format!("web:{c}")),
+        envelope: None,
     }
 }
 
@@ -791,10 +792,10 @@ pub(crate) fn control_core(
     seed: Option<String>,
 ) -> Result<(), CoreError> {
     match op {
-        // The withdrawal of its requests is durable first (review r11).
-        "stop" => crate::flag::withdraw_requested_by(id.as_str())
-            .and_then(|()| core.stop(now, id, &human())),
-        "resume" => core.resume(now, id),
+        // Its intent and the withdrawal of its requests first (review r11,
+        // crosscheck 6); a resume never overtakes a stop still settling.
+        "stop" => crate::flag::stop_conversation(core, now, id),
+        "resume" => crate::flag::stop_settling(id).and_then(|()| core.resume(now, id)),
         "pause_goal" | "pause" => core.pause_goal(now, id, &human()),
         "resume_goal" => core.resume_goal(now, id, human()),
         "set_goal" | "goal" => core.set_goal(now, id, arg, human()).map(|_| ()),
@@ -918,7 +919,9 @@ pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, Teleg
             InputKind::VoiceTranscript,
             voice["transcript"].as_str().unwrap_or_default().to_string(),
         )
-    } else if m.get("document").is_some_and(|d| !d.is_null()) {
+    } else if m.get("document").is_some_and(|d| !d.is_null())
+        || m["photo"].as_array().is_some_and(|p| !p.is_empty())
+    {
         (InputKind::File, text)
     } else if let Some(quoted) = m["reply_to_message"]["text"].as_str() {
         (
@@ -944,6 +947,9 @@ pub(crate) fn telegram_item(config: &Config, u: &Value) -> Option<(String, Teleg
         },
         audience: Audience::Everyone,
         dedup: Some(format!("tg:{update_id}")),
+        // The update as received: chat type, forum topic, file references
+        // (crosscheck 7f), so a move back hands the original over whole.
+        envelope: Some(daimon_core::model::SurfaceEnvelope::telegram(u)),
     };
     Some((conv, TelegramItem::Original(Box::new(incoming))))
 }

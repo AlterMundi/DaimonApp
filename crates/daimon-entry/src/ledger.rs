@@ -336,6 +336,7 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
             },
             audience: Audience::Everyone,
             dedup: dedup.clone(),
+            envelope: None,
         };
         call(handle, move |core, now| {
             if let Some(o) = core

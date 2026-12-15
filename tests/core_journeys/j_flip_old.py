@@ -579,10 +579,14 @@ def journal_instruction_carries(flag, key, carried):
         flag('admit', key, 'new', 'session_request', 'return', f'carry:instruction:{i}', json.dumps({'carry_instruction': i}))
 
 
-def queued_instruction_runs_once_back_on_the_old_engine():
+def queued_instruction_runs_once_back_on_the_old_engine(stopped=False):
     """Review r7 point 2: Alpha's request reaches the new core while Beta is
     held, so it is never sent to Beta's harness there; R3 hands it back, and
-    the old engine runs it once under its own id, with one answer to Alpha."""
+    the old engine runs it once under its own id, with one answer to Alpha.
+    Crosscheck 7d (`stopped`): the human stops Beta on the new core first;
+    R3 hands the instruction back held under Beta's stop, which the old
+    engine keeps: zero runs, also across a restart, until the human lifts
+    Beta's stop there (`/stop release`), then exactly one."""
     from session_requests_io import Sessions
     tmp = tempfile.TemporaryDirectory(prefix='core-flip-queued-')
     root = pathlib.Path(tmp.name)
@@ -598,7 +602,8 @@ def queued_instruction_runs_once_back_on_the_old_engine():
         chat = j.row('SELECT chat_id FROM sessions WHERE thread_id=7')[0][0]
         key = f'{chat}:8'
         flag = lambda *a: cli(FLAG, store, *a)
-        new = Entry(ENTRY, ADAPTER, telegram=False, telegram_poll=False,
+        # Stopped, the human's confirmation goes out on Beta's Telegram.
+        new = Entry(ENTRY, ADAPTER, telegram=stopped, telegram_poll=False,
                     conversations=[{'id': key, 'harness': 'reference', 'telegram': [chat, 8]}],
                     core={'turn_deadline_ms': 8000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400, 'id_space': 'n'},
                     flag={'store': store, 'engine': 'new'})
@@ -630,8 +635,20 @@ def queued_instruction_runs_once_back_on_the_old_engine():
         obs = new.wait('queued on the new core', lambda o: any(
             x.get('dedup') == f'instruction:{instruction}' and x['outcome'] == 'queued' for x in o['originals']), timeout=30)
         queued = next(x for x in obs['originals'] if x.get('dedup') == f'instruction:{instruction}')
-        # R3 while it waits.
-        h = flag('begin', key, 'old', 600000)
+        if stopped:
+            # Alpha ends its turn (the old engine restarts below, which would
+            # end it anyway): the answer comes back as a new return.
+            j.answer(7, 'Alpha waits for Beta.')
+            assert new.control(key, 'stop').get('status', 200) < 400
+            new.wait('Beta stopped', lambda o: any(c['id'] == key and c['stop_state'] == 'stopped' for c in o['conversations']))
+        # R3 while it waits; a stop still settling refuses the begin
+        # (retryable) until the new core has settled it.
+        h = cli(FLAG, store, 'begin', key, 'old', 600000, ok=False)
+        deadline = time.time() + 30
+        while 'id' not in h and 'settling' in json.dumps(h) and time.time() < deadline:
+            time.sleep(0.5)
+            h = cli(FLAG, store, 'begin', key, 'old', 600000, ok=False)
+        assert 'id' in h, h
         new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
         evidence = quiesce_new_engine(new, key, h['id'])
         flag('at-rest', h['id'])
@@ -650,9 +667,28 @@ def queued_instruction_runs_once_back_on_the_old_engine():
         flag('verified', h['id'], 'clean')
         flag('flip', h['id'])
         flag('release', h['id'])
+        if stopped:
+            # Held by Beta's stop on the old engine: never run, also after a restart.
+            import sqlite3
+            ops = sqlite3.connect(str(j.root / 'state.sqlite')).execute(
+                "SELECT id, phase FROM stop_operations WHERE json_extract(document,'$.scope')='topic'").fetchall()
+            assert len(ops) == 1 and ops[0][1] == 'stopped', ops
+            time.sleep(6)
+            assert not j.packets.get('native-topic-8'), j.packets.get('native-topic-8')
+            j.process.kill()
+            j.process.wait(10)
+            j.process = None
+            j.start()
+            time.sleep(6)
+            assert not j.packets.get('native-topic-8'), j.packets.get('native-topic-8')
+            assert j.instructions(8)[0][1] != 'accepted', j.instructions(8)
+            # The human lifts Beta's stop there (no continuation is started).
+            j.admit(f'/stop release {ops[0][0]}', topic=8)
         # The old engine runs it under its own id; Beta answers there once.
         j.wait(lambda: j.instructions(8) and j.instructions(8)[0][1] == 'accepted')
         assert [r[0] for r in j.instructions(8)] == [instruction], j.instructions(8)
+        # Its turn started (the fixture answers the running turn).
+        j.wait(lambda: len(j.packets.get('native-topic-8', [])) == 1)
         j.answer(8, 'Selected dependency completed on the old engine.')
         def alpha_request():
             import sqlite3
@@ -695,6 +731,12 @@ class Sessions2:
         # The new core's withdrawal write fails while this file exists (r11).
         self.withdraw_fails = self.root / 'withdraw-fails'
         os.environ['DAIMON_TEST_WITHDRAW_FAILS'] = str(self.withdraw_fails)
+        # Crosscheck 6: a stop's other writes fail while these files exist:
+        # its intent, the conversation store's write, the intent's resolution.
+        self.stop_fails = {w: self.root / f'stop-{w}-fails' for w in ('intent', 'core', 'resolve')}
+        for w, path in self.stop_fails.items():
+            os.environ[f'DAIMON_TEST_STOP_{w.upper()}_FAILS'] = str(path)
+        self.stop_fails['withdraw'] = self.withdraw_fails
         # The old engine's dispatch fails right after its admission (r11).
         self.dispatch_fails = self.root / 'dispatch-fails'
         # Both receivers: the local effect fails right after the ledger
@@ -754,8 +796,15 @@ class Sessions2:
         self.new.wait(f'{key} active', lambda _: self.new.request('GET', f'/v1/handover/rest/{key}')['rest'].get('worker'))
 
     def r3(self, key, after_begin=None):
-        """New -> old for one conversation; the import must read back clean."""
-        h = self.flag('begin', key, 'old', 600000)
+        """New -> old for one conversation; the import must read back clean.
+        A begin refused while a stop is still settling is retried, as the
+        driver does, until the current owner lets the conversation go."""
+        h = cli(FLAG, self.store, 'begin', key, 'old', 600000, ok=False)
+        deadline = time.time() + 30
+        while 'id' not in h and 'settling' in json.dumps(h) and time.time() < deadline:
+            time.sleep(0.5)
+            h = cli(FLAG, self.store, 'begin', key, 'old', 600000, ok=False)
+        assert 'id' in h, h
         if after_begin:
             after_begin()
         self.new.request('POST', '/v1/handover/hold', {'conversation': key, 'handover': h['id']})
@@ -845,6 +894,17 @@ class Sessions2:
         with sqlite3.connect(self.store) as db:
             row = db.execute('SELECT state FROM obligations WHERE id=?', (request,)).fetchone()
         return row and row[0]
+
+    def open_intents(self):
+        """Withdrawal intents not yet resolved (crosscheck 6)."""
+        import sqlite3
+        with sqlite3.connect(self.store) as db:
+            return db.execute('SELECT id FROM withdrawal_intents WHERE resolved_at IS NULL').fetchall()
+
+    def stop_notices(self):
+        """The human's stop confirmations for Alpha (on whichever surface)."""
+        return [d for d in self.new.observe()['deliveries']
+                if d['text'].startswith('Stopped.') and d['destination']['conversation'] == self.alpha]
 
     def new_returns(self, request):
         return [o for o in self.new.observe()['originals'] if (o.get('dedup') or '').startswith(f'event:{request}:')]
@@ -1081,9 +1141,10 @@ def cross_request(row):
             # Beta back: the import never reverts Alpha's disposition.
             x.r3(x.beta)
             assert x.request_row(request)[:2] == (phase, ret), x.request_row(request)
-            if g('when') is None and g('declare') == 'complete' and not g('parts'):
+            if g('when') is None and g('declare') in ('complete', None) and not g('parts'):
                 # Beta's answer is its history back here, literally, and a later
-                # R2 names Alpha's session as the author of the request (r6, r7).
+                # R2 names Alpha's session as the author of the request (r6, r7),
+                # also for an answer that left the request open (crosscheck 7e).
                 history = x.j.row('SELECT prompt, assistant_text FROM turns WHERE session_id=(SELECT id FROM sessions WHERE thread_id=8)'
                                   ' AND assistant_text IS NOT NULL AND prompt=?', (text,))
                 assert len(history) == 1 and history[0][1], history
@@ -1238,6 +1299,227 @@ def stop_kept_while_its_withdrawal_fails(route):
         time.sleep(3)
         assert x.alpha_stopped() and x.obligation_state(request) == 'withdrawn'
         assert x.new_read(marker) + x.old_received(marker) == 0 and x.new_read(later) == 0
+    finally:
+        x.close()
+
+
+def stop_converges_whatever_write_fails(fault):
+    """Crosscheck 6: Alpha on the new core has an open request to Beta. The
+    human's stop has to change two stores (the ledger's withdrawal and the
+    conversation's stop); `fault` names the write that fails: its intent,
+    the withdrawal, the conversation store's write or the intent's
+    resolution (the second ledger write). While it fails, Beta's reply is
+    never admitted as a return and the human is not told "Stopped." before
+    both sides agree; the new core then restarts and
+    the fault clears: Alpha is stopped, the request withdrawn exactly once,
+    no intent left open, Beta's reply suppressed and read zero times, also
+    after restarts and a resume."""
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.stop_fails[fault].touch()
+        stop = x.new.control(x.alpha, 'stop')
+        if fault == 'intent':
+            # Nothing written: refused, nothing changed; the human asks again.
+            assert stop.get('status', 200) >= 400, stop
+            assert not x.alpha_stopped() and x.obligation_state(request) == 'open' and not x.open_intents()
+            x.stop_fails[fault].unlink()
+            stop = x.new.control(x.alpha, 'stop')
+            assert stop.get('status', 200) < 400, stop
+        else:
+            assert (stop.get('status', 200) < 400) == (fault == 'resolve'), stop
+            assert x.open_intents(), 'no durable intent'
+            # Beta answers while the stop is unsettled: no return is admitted.
+            x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+            time.sleep(6)
+            assert not any(e['receipt'] and not e['receipt'].startswith('suppressed:') for e in x.events(request)), x.events(request)
+            assert x.new_read(marker) == 0
+            if fault != 'resolve':
+                assert not x.alpha_stopped() and not x.stop_notices(), x.stop_notices()
+            else:
+                # Stopped and withdrawn; a resume waits until the stop settles.
+                assert x.new.control(x.alpha, 'resume').get('status', 200) >= 400
+            assert x.obligation_state(request) == ('open' if fault == 'withdraw' else 'withdrawn')
+            # A restart while it is unsettled, then the store recovers.
+            x.new.restart()
+            time.sleep(2)
+            assert x.open_intents()
+            x.stop_fails[fault].unlink()
+        wait('the stop settled on both sides', lambda: x.alpha_stopped() and not x.open_intents(), 30)
+        assert x.obligation_state(request) == 'withdrawn'
+        if fault == 'intent':
+            x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+        wait('Beta\'s reply received', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        assert [e['receipt'] for e in x.events(request)] == ['suppressed:request withdrawn'], x.events(request)
+        import sqlite3
+        with sqlite3.connect(x.store) as db:
+            assert db.execute('SELECT COUNT(*) FROM obligations WHERE id=? AND withdrawn_at IS NOT NULL', (request,)).fetchone()[0] == 1
+        wait('the human told it stopped', lambda: x.stop_notices(), 15)
+        assert x.new.control(x.alpha, 'resume').get('status', 200) < 400
+        x.new.restart()
+        x.restart_old()
+        time.sleep(3)
+        assert x.obligation_state(request) == 'withdrawn' and not x.open_intents()
+        assert x.new_read(marker) + x.old_received(marker) == 0
+    finally:
+        x.close()
+
+
+def topic_stop(x, thread):
+    """The stop operation of one topic in the old store (id, phase)."""
+    import sqlite3
+    return sqlite3.connect(str(x.j.root / 'state.sqlite')).execute(
+        "SELECT id, phase FROM stop_operations WHERE json_extract(document,'$.scope')='topic'"
+        " AND json_extract(document,'$.targets[0].key.thread_id')=?", (thread,)).fetchall()
+
+
+def a_released_stop_stays_released_after_r2():
+    """Crosscheck review, #1580 item 1: Alpha's topic was stopped on the old
+    engine and a message held by it, then the human released the stop. R2
+    must not stop Alpha again from that held message: the stop operation
+    decides. The held message stays unrun; a new message runs."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        held, later = f'held-{time.time_ns()}', f'later-{time.time_ns()}'
+        x.j.answer(7, 'Alpha is idle.')
+        db = sqlite3.connect(str(x.j.root / 'state.sqlite'))
+        human, native = db.execute('SELECT creator_user_id, codex_thread_id FROM sessions WHERE thread_id=7').fetchone()
+        op = 'old-topic-stop-1'
+        doc = {'id': op, 'human': human, 'phase': 'stopped', 'scope': 'topic', 'targets': [{
+            'key': {'chat_id': x.chat, 'thread_id': 7}, 'native': native, 'was_busy': False, 'before': None,
+            'paused': None, 'phase': 'native_stopped', 'reason': 'test', 'resume_turn': None, 'physical': None}]}
+        db.execute('INSERT INTO stop_operations(id,human,nonce,phase,document) VALUES(?,?,?,?,?)',
+                   (op, human, op, 'stopped', json.dumps(doc)))
+        db.commit()
+        x.j.admit(f'Sent while stopped {held}', topic=7)
+        wait('held by the stop', lambda: db.execute("SELECT count(*) FROM incoming_updates WHERE status='stop_held'"
+                                                     " AND payload_json LIKE ?", (f'%{held}%',)).fetchone()[0] == 1, 20)
+        x.j.admit(f'/stop release {op}', topic=7)
+        wait('the stop released', lambda: topic_stop(x, 7) == [(op, 'released')], 20)
+        x.r2(x.alpha)
+        assert not x.alpha_stopped(), 'R2 stopped Alpha again'
+        x.new.web_send(x.alpha, f'After the release {later}', f'later-{time.time_ns()}')
+        wait('the new message runs on the new core', lambda: x.new_read(later) == 1, 30)
+        assert x.new_read(held) == 0, 'the held message was replayed'
+    finally:
+        x.close()
+
+
+def a_received_return_held_by_a_stop_runs_once_after_it_is_lifted():
+    """Crosscheck review, #1580 item 2: Alpha, held on the new core, received
+    Beta's result (unread) and was then stopped. R3 hands the return back
+    under its event id, held by the topic's stop: zero runs, also across a
+    restart of the new core while stopped, then exactly one on the old
+    engine once the human lifts the stop, and still one after its restart."""
+    x = Sessions2(telegram=True)
+    try:
+        marker = f'answer-{time.time_ns()}'
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.new.request('POST', '/v1/handover/test-hold', {'conversation': x.alpha})
+        x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+        wait('the result reaches Alpha', lambda: any(e['receipt'] for e in x.events(request)), 40)
+        event = x.events(request)[0]
+        assert not event['receipt'].startswith('suppressed:'), event
+        assert x.new_received(event['event_id']) == 0
+        assert x.new.control(x.alpha, 'stop').get('status', 200) < 400
+        wait('Alpha stopped and settled', lambda: x.alpha_stopped() and not x.open_intents(), 20)
+        # A restart while it is held by the stop (the new core's: an old
+        # engine's restart retires a return whose parent turn is of an
+        # earlier generation, by the old engine's own rule).
+        x.new.restart()
+        time.sleep(3)
+        assert x.alpha_stopped() and x.new_received(event['event_id']) == 0
+        x.r3(x.alpha)
+        time.sleep(6)
+        assert x.old_received(marker) == 0, 'ran under the stop'
+
+        [(op, phase)] = topic_stop(x, 7)
+        assert phase == 'stopped', phase
+        x.j.admit(f'/stop release {op}', topic=7)
+        wait('read once after the stop is lifted', lambda: x.old_received(marker) == 1, 30)
+        time.sleep(3)
+        x.restart_old()
+        time.sleep(4)
+        assert x.old_received(marker) == 1, x.old_received(marker)
+    finally:
+        x.close()
+
+
+def r3_waits_until_the_owner_settles_a_stop():
+    """Crosscheck review, #1580 item 3: the last write of Alpha's stop (the
+    intent's resolution) fails and the new core restarts. R3's first begin
+    is refused, retryably, while the intent is open; the new core settles
+    it, the retry moves Alpha back with no manual step, stopped there, the
+    request withdrawn once and no intent left."""
+    import sqlite3
+    x = Sessions2(telegram=True)
+    try:
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.stop_fails['resolve'].touch()
+        assert x.new.control(x.alpha, 'stop').get('status', 200) < 400
+        wait('Alpha stopped', x.alpha_stopped, 20)
+        x.new.restart()
+        time.sleep(2)
+        assert x.open_intents()
+        first = cli(FLAG, x.store, 'begin', x.alpha, 'old', 600000, ok=False)
+        assert 'settling' in json.dumps(first), first
+        x.stop_fails['resolve'].unlink()
+        x.r3(x.alpha)
+        assert not x.open_intents() and x.obligation_state(request) == 'withdrawn'
+        with sqlite3.connect(x.store) as db:
+            assert db.execute('SELECT COUNT(*) FROM obligations WHERE id=? AND withdrawn_at IS NOT NULL', (request,)).fetchone()[0] == 1
+        assert [p for _, p in topic_stop(x, 7)] == ['stopped'], topic_stop(x, 7)
+    finally:
+        x.close()
+
+
+def an_admitted_return_waits_while_its_stop_settles():
+    """Review round 3, #1580: Beta's result is admitted for Alpha (on the new
+    core) but its return fails before the receipt; then Alpha's stop writes
+    its intent and the withdrawal, and its conversation write fails. While
+    the stop is unsettled the event is neither offered again nor read by
+    Alpha's harness; once it settles Alpha is stopped and the admitted
+    return is kept (admitted before the withdrawal), still unread."""
+    import sqlite3
+    x = Sessions2()
+    try:
+        marker = f'answer-{time.time_ns()}'
+        request = x.request('Session Alpha asks Beta for the selected dependency answer.')
+        x.j.wait(lambda: x.j.instructions(8) and x.j.instructions(8)[0][1] == 'accepted')
+        x.j.answer(7, 'Alpha waits for Beta.')
+        x.r2(x.alpha)
+        x.effect_fails.touch()
+        x.j.answer(8, f'Selected dependency completed on the old engine. {marker}')
+
+        def admitted():
+            with sqlite3.connect(x.store) as db:
+                return db.execute("SELECT COUNT(*) FROM obligation_log WHERE obligation=? AND step='admitted'",
+                                  (request,)).fetchone()[0]
+        wait('admitted, its effect failing', lambda: admitted() == 1, 40)
+        x.stop_fails['core'].touch()
+        assert x.new.control(x.alpha, 'stop').get('status', 200) >= 400
+        assert x.open_intents() and x.obligation_state(request) == 'withdrawn'
+        x.effect_fails.unlink()
+        time.sleep(6)
+        assert not any(e['receipt'] for e in x.events(request)), x.events(request)
+        assert x.new_read(marker) == 0, 'read while the stop was settling'
+        x.stop_fails['core'].unlink()
+        wait('the stop settled', lambda: x.alpha_stopped() and not x.open_intents(), 20)
+        wait('the admitted return kept', lambda: any(e['receipt'] for e in x.events(request)), 20)
+        assert not x.events(request)[0]['receipt'].startswith('suppressed:'), x.events(request)
+        time.sleep(3)
+        assert x.new_read(marker) == 0, 'read under the stop'
     finally:
         x.close()
 
@@ -1510,6 +1792,18 @@ run([('M5 r2: the portable route receives the history after R3, the original kep
       lambda: stop_kept_while_its_withdrawal_fails('journal')),
      ('M4 a direct Telegram stop whose withdrawal write fails keeps its offset and applies once the store recovers (r12)',
       lambda: stop_kept_while_its_withdrawal_fails('telegram')),
+     *[(f'Crosscheck 6: a stop whose {w} write fails converges on both sides after a restart, one withdrawal, no return admitted meanwhile',
+        lambda w=w: stop_converges_whatever_write_fails(w)) for w in ('intent', 'withdraw', 'core', 'resolve')],
+     ('Crosscheck review round 3: an admitted return is not offered or read while its stop settles, kept after it',
+      an_admitted_return_waits_while_its_stop_settles),
+     ('Crosscheck review 1: a stop released on the old engine does not come back with R2; a new message runs',
+      a_released_stop_stays_released_after_r2),
+     ('Crosscheck review 2: a received return held by a stop runs zero times until the stop is lifted on the old engine, then once, across restarts',
+      a_received_return_held_by_a_stop_runs_once_after_it_is_lifted),
+     ('Crosscheck review 3: R3 is refused, retryably, while a stop is settling; the owner settles it and R3 completes',
+      r3_waits_until_the_owner_settles_a_stop),
+     ('Crosscheck 7d: an instruction queued under a stop on the new core runs zero times before the resume on the old engine and once after, across a restart',
+      lambda: queued_instruction_runs_once_back_on_the_old_engine(stopped=True)),
      ('M4 an instruction the new core never sent runs once back on the old engine (review r7)', queued_instruction_runs_once_back_on_the_old_engine),
      ('M4 a real DaimonApp send while the new core owns the entry conversation, and back', real_daimonapp_send),
      ('M4 flip of a real old-engine conversation old -> new -> old, late message and late return at each flip, crash on each side', real_old_engine_flip)])

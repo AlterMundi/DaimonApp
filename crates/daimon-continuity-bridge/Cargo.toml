@@ -23,3 +23,7 @@ thiserror = "2.0.18"
 # the lock file through the old engine. MIT OR Apache-2.0.
 sha2 = "0.10.9"
 flate2 = "1.1.9"
+# Carried file bytes (base64), with the decoder already in the lock file
+# through the old engine. MIT OR Apache-2.0. (RFC 3339 times are parsed by
+# hand: chrono is flagged unmaintained by RustSec.)
+base64 = "0.22.1"

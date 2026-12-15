@@ -82,10 +82,13 @@ pub enum EffectAdmission {
     /// `suppressed:<reason>` receipt); the event stays as the executor's
     /// evidence and nothing is executed.
     Withdrawn,
+    /// A stop of the requester is still settling (an open withdrawal intent
+    /// covers the obligation): nothing is decided, the event stays pending.
+    Settling,
 }
 
 fn log_step(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     obligation: &str,
     event: Option<&str>,
     step: &str,
@@ -205,7 +208,11 @@ impl FlagStore {
         let mut out = Vec::new();
         for e in all {
             let r = &e.obligation.requester;
-            if owner_in(&self.conn, r)?.engine == engine && handover_of(&self.conn, r)?.is_none() {
+            // An open withdrawal intent keeps its events waiting (crosscheck 6).
+            if owner_in(&self.conn, r)?.engine == engine
+                && handover_of(&self.conn, r)?.is_none()
+                && !crate::intent::closes(&self.conn, &e.obligation.id)?
+            {
                 out.push(e);
             }
         }
@@ -229,7 +236,12 @@ impl FlagStore {
             Ok(event) => event,
             Err(receipt) => return Ok(EffectAdmission::Delivered(receipt)),
         };
-        let admission = if admitted {
+        // A stop still settling decides nothing, also for an event admitted
+        // earlier (review round 3): then the durable order of admission and
+        // withdrawal.
+        let admission = if crate::intent::closes(&tx, &obligation)? {
+            EffectAdmission::Settling
+        } else if admitted {
             EffectAdmission::Admitted
         } else if state == "withdrawn" {
             EffectAdmission::Withdrawn
@@ -309,17 +321,7 @@ impl FlagStore {
         now: u64,
     ) -> Result<Vec<String>, FlagError> {
         let tx = self.tx()?;
-        let ids = {
-            let mut q = tx.prepare(
-                "UPDATE obligations SET state = 'withdrawn', withdrawn_at = ?3
-                 WHERE requester = ?1 AND state = 'open' AND (?2 IS NULL OR id = ?2) RETURNING id",
-            )?;
-            let rows = q.query_map(params![requester.as_str(), only, i(now)], |r| r.get(0))?;
-            rows.collect::<Result<Vec<String>, _>>()?
-        };
-        for id in &ids {
-            log_step(&tx, id, None, "withdrawn", now)?;
-        }
+        let ids = withdraw_in(&tx, requester.as_str(), only, now)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -375,4 +377,28 @@ impl FlagStore {
             .map(|s| serde_json::from_str(s).map_err(FlagError::from))
             .collect()
     }
+}
+
+/// Withdraws the requester's open obligations (all, or one); an intent for
+/// exactly one of them is resolved with it (crosscheck 6).
+pub(crate) fn withdraw_in(
+    tx: &rusqlite::Connection,
+    requester: &str,
+    only: Option<&str>,
+    now: u64,
+) -> Result<Vec<String>, FlagError> {
+    let mut q = tx.prepare(
+        "UPDATE obligations SET state = 'withdrawn', withdrawn_at = ?3
+         WHERE requester = ?1 AND state = 'open' AND (?2 IS NULL OR id = ?2) RETURNING id",
+    )?;
+    let rows = q.query_map(params![requester, only, i(now)], |r| r.get(0))?;
+    let ids = rows.collect::<Result<Vec<String>, _>>()?;
+    for id in &ids {
+        log_step(tx, id, None, "withdrawn", now)?;
+        tx.execute(
+            "UPDATE withdrawal_intents SET resolved_at = ?2 WHERE obligation = ?1 AND resolved_at IS NULL",
+            params![id, i(now)],
+        )?;
+    }
+    Ok(ids)
 }
