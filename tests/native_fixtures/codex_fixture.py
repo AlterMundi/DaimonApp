@@ -224,7 +224,9 @@ class AppServer:
         consulted, hook = controller(self.mcp, d, text)
         steered = []
         hold = bool(d.get('hold'))
-        delay = float(d.get('slow') or 40) / 1000.0
+        # The runner's own turn lasts long enough for a client's interrupt to
+        # land on a loaded machine; one never interrupted still completes.
+        delay = float(d.get('slow') or (2000 if automatic else 40)) / 1000.0
         start = time.monotonic()
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
