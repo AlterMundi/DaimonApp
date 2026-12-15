@@ -117,13 +117,29 @@ class Rehearsal:
     def authenticate(self, _binary, account, *_):
         return account["email"] not in self.logged_out
 
-    def turn(self, console, prior):
+    def turn(self, console, prior, scope=SCOPE):
         select, hand_off, logins = pool_module.select_account, pool_module.hand_off, self.authenticate
         with patch.object(pool_module, "select_account",
                           lambda *args, **kwargs: select(*args, **kwargs, authenticate=logins)), \
                 patch.object(pool_module, "hand_off",
                              lambda *args, **kwargs: hand_off(*args, **kwargs, authenticate=logins)):
-            return cw.pooled_account(self.pool, self.profile, SCOPE, prior, self.native, console)
+            return cw.pooled_account(self.pool, self.profile, scope, prior, self.native, console)
+
+    def completed(self, member, scope):
+        """A completed pooled turn: the console worker records the scope Gateway accepted."""
+        return pool_module.record_session_scope(self.pool, self.native, scope, member["email"],
+                                                member["configurationDirectory"])
+
+    def claude_update(self, binary):
+        """Claude Code updated: a new versioned binary for the pool and the pinned session."""
+        self.pool["binary"] = binary
+        with pool_module.Transaction(self.pool) as db:
+            db.execute("UPDATE pins SET binary=? WHERE native=?", (binary, self.native))
+
+    def alerts(self):
+        with pool_module.closing(pool_module.database(self.pool)) as db:
+            return db.execute("SELECT tier,state,reason FROM breaker_alerts WHERE key=? ORDER BY id",
+                              (self.native,)).fetchall()
 
     def open(self):
         """The first turn pins the session; the input and its refusal are in its transcript."""
@@ -314,6 +330,83 @@ class AccountSwitchRehearsal(unittest.TestCase):
         self.assertEqual(member["resetsAt"], self.r.now + 3600)
         self.assertEqual({c["verdict"] for c in decision["candidates"]}, {"limited"})
         self.assertEqual(len(self.r.state().transitions), 1)
+
+    def test_a_move_after_a_profile_and_claude_update_proves_the_scope_of_the_last_completed_turn(self):
+        # A pooled turn completed on ai001 under Gateway's scope.
+        self.assertTrue(self.r.completed(self.r.member, self.prior["scope"]))
+        # Then the owner's profile changed and Claude Code updated.
+        changed = "profile-after-edit"
+        self.r.claude_update("/claude/versions/2.1.346")
+        self.assertNotEqual(self.prior["scope"], cw.account_scope(changed, {**self.r.member,
+                                                                           "binary": "/claude/versions/2.1.346"}))
+        self.r.cut("ai001")
+        member, scope, moved = self.r.turn(Console(self.r.native), self.prior, scope=changed)
+        self.assert_moved_under(member, scope, moved, "ai002", changed)
+        # The record belonged to ai001 before the move: it proves nothing now.
+        self.assertIsNone(pool_module.scope_proof(self.r.pool, self.r.native, self.prior["scope"], member))
+        # The next completed turn on ai002 is recorded; another edit and update later, it moves again.
+        self.assertTrue(self.r.completed(member, scope))
+        self.r.claude_update("/claude/versions/2.1.400")
+        self.r.cut("ai002")
+        member, _, moved = self.r.turn(Console(self.r.native), {"sessionId": self.r.native, "scope": scope},
+                                       scope="profile-after-second-edit")
+        self.assertEqual((member.get("slot"), moved), ("ai003", True))
+        self.assertEqual(self.r.state().transitions, [("ai001", "ai002"), ("ai002", "ai003")])
+
+    def test_without_a_recorded_scope_the_move_is_refused_after_a_profile_change(self):
+        self.r.claude_update("/claude/versions/2.1.346")
+        self.r.cut("ai001")
+        member, _, moved = self.r.turn(Console(self.r.native), self.prior, scope="profile-after-edit")
+        self.assertEqual((member["reason"], moved), ("claude_pinned_subscription_scope_unavailable", False))
+        self.assertEqual(self.r.state().transitions, [])
+
+    def test_a_legacy_record_proves_from_the_profile_scope_and_binary_its_last_move_stored(self):
+        self.r.cut("ai001")
+        member, scope, moved = self.r.turn(Console(self.r.native), self.prior)
+        self.assert_moved(member, scope, moved, "ai002")
+        # A record written before scopes were persisted: only console_handoffs exists.
+        with pool_module.Transaction(self.r.pool) as db:
+            db.execute("DELETE FROM session_scopes")
+        self.r.claude_update("/claude/versions/2.1.346")
+        changed = "profile-after-edit"
+        self.assertFalse(cw.matches_previous_handoff(self.r.pool, self.r.profile, changed, self.r.native,
+                                                     {**member, "binary": "/claude/versions/2.1.346"}, scope))
+        self.assertEqual(pool_module.scope_proof(self.r.pool, self.r.native, scope, member), "handoff")
+        self.r.cut("ai002")
+        member, moved_scope, moved = self.r.turn(Console(self.r.native), {"sessionId": self.r.native,
+                                                                          "scope": scope}, scope=changed)
+        self.assert_moved_under(member, moved_scope, moved, "ai003", changed)
+
+    def test_a_move_blocked_by_a_busy_console_past_the_bound_alerts_once_and_resolves_when_it_moves(self):
+        self.r.cut("ai001")
+        console = Console(self.r.native)
+        with patch.object(cw, "background_work", lambda screen: True):
+            member, _, moved = self.r.turn(console, self.prior)
+            self.assertEqual((member["reason"], moved), ("console_not_idle", False))
+            self.assertEqual(console.events, [])
+            self.assertEqual(self.r.alerts(), [], "a short wait is not alerted")
+            # The background shell is still running past the bound.
+            with pool_module.Transaction(self.r.pool) as db:
+                db.execute("UPDATE move_blocks SET since=since-? WHERE native=?",
+                           (pool_module.MOVE_BLOCK_ALERT_SECONDS + 1, self.r.native))
+            for _ in range(2):
+                member, _, moved = self.r.turn(Console(self.r.native), self.prior)
+                self.assertEqual((member["reason"], moved), ("console_not_idle", False))
+        self.assertEqual(self.r.alerts(), [("blocked", "open", "move_console_not_idle")])
+        record = pool_module.breaker_alerts(self.r.pool, producer_id="producer", receiving_scope="scope",
+                                            resource_ref="ref")[-1]
+        self.assertEqual(record["incident"]["severity"], "error")
+        self.assertEqual(record["detail"]["blockedReason"], "console_not_idle")
+        self.assertIn("needs a seat move", record["incident"]["summary"])
+        # Once the shell ends, the move commits and the alert resolves.
+        member, scope, moved = self.r.turn(Console(self.r.native), self.prior)
+        self.assert_moved(member, scope, moved, "ai002")
+        self.assertEqual(self.r.alerts()[-1], ("blocked", "resolved", "moved"))
+
+    def assert_moved_under(self, member, scope, moved, target, profile_scope):
+        self.assertTrue(moved, member)
+        self.assertEqual(member["slot"], target)
+        self.assertEqual(scope, cw.account_scope(profile_scope, member))
 
     def recover(self, crashed_at):
         """After the crash, the next turn completes exactly one move."""

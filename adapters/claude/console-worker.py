@@ -2750,6 +2750,23 @@ def active_subagents(profile, native, now=None):
         return 0
 
 
+def proven_scope(pool, native, scope, origin):
+    """The persisted proof of the retained scope (account_pool.scope_proof); unreadable state proves nothing."""
+    try:
+        return account_pool.scope_proof(pool, native, scope, origin)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return None
+
+
+def move_blocked(pool, native, reason):
+    """A needed move refused by the console: bounded, alerted past the bound."""
+    try:
+        return account_pool.move_blocked(pool, native, reason)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        # Alert accounting must not change the refusal itself.
+        return None
+
+
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
@@ -2776,7 +2793,11 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
     if "reason" in member and "handoff" in member and prior and allow_handoff:
         origin, target = member["handoff"]["from"], member["handoff"]["to"]
         # A pre-pool session kept the profile scope; a pooled one is bound to its slot.
+        # A scope recorded by a completed turn on the pinned slot (or, for a
+        # session without one, the scope its last move stored) proves the move
+        # without recomputing it from today's profile or Claude binary.
         if (prior.get("scope") not in (scope, account_scope(scope, origin))
+                and not proven_scope(pool, native, prior.get("scope"), origin)
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             if member["handoff"].get("reason") == "headroom":
                 # An early move is optional and its origin is usable: run the
@@ -2808,14 +2829,19 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         if (footer or console.working()) and not release_quota_retry(console, native):
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, "console_writer_busy")
+            move_blocked(pool, native, "console_writer_busy")
             return kept({"reason": "console_writer_busy"}, "console_writer_busy")
         # Whatever the reason for the move, never stop a console someone or
         # something still uses: a typed draft, a running tool, background
         # work, an attached client or active subagents.
         busy = console_in_use(console, profile, native, profile["workspace"])
+        # A background shell is not treated as idle: the screen shows it is
+        # running, not whether it waits for input or still writes, and a
+        # stopped console would kill it. The wait is bounded by an alert.
         if busy:
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, busy)
+            move_blocked(pool, native, busy)
             return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
             agents = active_subagents(profile, native)
@@ -2929,6 +2955,10 @@ def main(path):
                 if "resetsAt" in member:
                     refused["nextAccountReset"] = member["resetsAt"]
                 return outcome(refused)
+            # The scope this turn submits (run_turn keeps Gateway's retained
+            # scope unless the account moved); persisted once the turn completes.
+            turn_scope = prior["scope"] if prior and isinstance(prior.get("scope"), str) and not moved else scope
+            pooled_slot = (member["email"], member["configurationDirectory"])
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
             start = dict(start, resumeAlternates=[], ownerAccountContinuation=moved)
@@ -2973,6 +3003,11 @@ def main(path):
                     account_pool.record_limit(pool, native, value["limit"].get("resets_at"))
                 except (OSError, sqlite3.Error):
                     # Quota accounting must not suppress the native outcome.
+                    pass
+            if pool is not None and value.get("phase") == "completed":
+                try:
+                    account_pool.record_session_scope(pool, native, turn_scope, *pooled_slot)
+                except (OSError, ValueError, KeyError, sqlite3.Error):
                     pass
             outcome(value)
 

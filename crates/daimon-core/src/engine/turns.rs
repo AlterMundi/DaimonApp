@@ -803,27 +803,68 @@ impl Core {
                 .flatten();
             let visible: Vec<&ResultPart> =
                 parts.iter().filter(|p| authorized(p, &audience)).collect();
-            let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
-            for (i, part) in visible.into_iter().enumerate() {
-                self.create_delivery(
-                    Some(turn.id.clone()),
-                    covers.clone(),
-                    ReturnAddress {
-                        surface,
-                        conversation: conversation.clone(),
-                        message: message.clone(),
-                    },
-                    audience.clone(),
-                    u32::try_from(i).unwrap_or(u32::MAX),
-                    n,
-                    if progress {
-                        DeliveryKind::Progress
-                    } else {
-                        DeliveryKind::Answer
-                    },
-                    part.text.clone(),
-                );
-            }
+            self.deliver_parts(
+                Some(&turn.id),
+                &covers,
+                &ReturnAddress {
+                    surface,
+                    conversation: conversation.clone(),
+                    message,
+                },
+                &audience,
+                if progress {
+                    DeliveryKind::Progress
+                } else {
+                    DeliveryKind::Answer
+                },
+                &visible,
+            );
+        }
+    }
+
+    /// The deliveries of one answer to one destination: its visible parts in
+    /// order, each split within the surface's length limit
+    /// ([`crate::segment`]) and numbered across the whole answer, every one
+    /// with the same destination, audience and coverage. They are written
+    /// with the result, before anything is posted: each part gets its own
+    /// receipt, and the originals they cover are settled only once every
+    /// part is published (`publication_receipt`).
+    fn deliver_parts(
+        &mut self,
+        turn: Option<&TurnId>,
+        covers: &[OriginalId],
+        destination: &ReturnAddress,
+        audience: &Audience,
+        kind: DeliveryKind,
+        parts: &[&ResultPart],
+    ) {
+        let internal = destination.surface == Surface::Internal;
+        let texts: Vec<String> = parts
+            .iter()
+            .flat_map(|p| {
+                let text = if internal {
+                    p.text.clone()
+                } else {
+                    crate::declaration::strip(&p.text)
+                };
+                match destination.surface.text_limit() {
+                    Some(limit) => crate::segment::segments(&text, limit),
+                    None => vec![text],
+                }
+            })
+            .collect();
+        let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
+        for (i, text) in texts.into_iter().enumerate() {
+            self.create_delivery(
+                turn.cloned(),
+                covers.to_vec(),
+                destination.clone(),
+                audience.clone(),
+                u32::try_from(i).unwrap_or(u32::MAX),
+                n,
+                kind,
+                text,
+            );
         }
     }
 
@@ -857,19 +898,14 @@ impl Core {
                 .iter()
                 .filter(|p| authorized(p, &o.audience))
                 .collect();
-            let n = u32::try_from(visible.len()).unwrap_or(u32::MAX);
-            for (i, part) in visible.into_iter().enumerate() {
-                self.create_delivery(
-                    Some(turn.clone()),
-                    vec![oid.clone()],
-                    o.return_address.clone(),
-                    o.audience.clone(),
-                    u32::try_from(i).unwrap_or(u32::MAX),
-                    n,
-                    DeliveryKind::Answer,
-                    part.text.clone(),
-                );
-            }
+            self.deliver_parts(
+                Some(turn),
+                std::slice::from_ref(oid),
+                &o.return_address,
+                &o.audience,
+                DeliveryKind::Answer,
+                &visible,
+            );
         } else {
             for mut d in existing {
                 d.covers.push(oid.clone());

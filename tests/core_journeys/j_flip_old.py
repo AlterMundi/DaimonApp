@@ -73,7 +73,7 @@ class Flip:
         self.store = str(self.root / 'flag.sqlite')
         self.old = Goals(OLD, 'fast')
         with open(self.old.config, 'a') as f:
-            f.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = ["*"]\n')
+            f.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = ["*"]\ncross_engine = true\n')
         self.old.start()
         self.new = Entry(ENTRY, ADAPTER, bot=ApiOnly(self.old.telegram.server_port), telegram_poll=False,
                          conversations=[{'id': KEY, 'harness': 'reference', 'telegram': [100, 7]}],
@@ -398,7 +398,7 @@ def real_daimonapp_send():
     key = '100:1'
     old = Inputs(OLD)
     with open(old.config, 'a') as fh:
-        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\n')
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\ncross_engine = true\n')
     new = None
     try:
         old.start()
@@ -583,7 +583,7 @@ def queued_instruction_runs_once_back_on_the_old_engine():
     store = str(root / 'flag.sqlite')
     j = Sessions(OLD, control=True)
     with open(j.config, 'a') as fh:
-        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\n')
+        fh.write(f'\n[engine_flag]\nstore = "{store}"\ntopics = ["*"]\ncross_engine = true\n')
     new = None
     try:
         j.prepare()
@@ -701,7 +701,7 @@ class Sessions2:
                             'TELECODEX_TEST_FAIL_AFTER_ADMIT': str(self.dispatch_fails),
                             'DAIMON_TEST_EFFECT_FAILS': str(self.effect_fails)}
         with open(self.j.config, 'a') as fh:
-            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = {topics}\n')
+            fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ntopics = {topics}\ncross_engine = true\n')
         self.new = None
         self.bases = {}
         j = self.j
