@@ -286,6 +286,10 @@ def database(pool):
                 at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL,
                 key TEXT, origin TEXT, target TEXT, detail TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_scopes(native TEXT PRIMARY KEY, scope TEXT NOT NULL,
+                email TEXT NOT NULL, config TEXT, transition INTEGER, at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS move_blocks(native TEXT PRIMARY KEY, reason TEXT NOT NULL,
+                since INTEGER NOT NULL, last INTEGER NOT NULL);
         """)
     except Exception:
         db.close()
@@ -1069,7 +1073,8 @@ def transcript_activity(path, limit=4 * 1024 * 1024, since=None):
 BREAKER_FIELDS = ("streak", "turns", "requests", "tokens", "fingerprint", "human_at", "held_at", "held_reason",
                   "slot", "context", "reset_at")
 # Alert tiers: severity and whether the tier resolves by itself.
-ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error", "reserve": "error"}
+ALERT_TIERS = {"spend": "warning", "volume": "error", "failover": "error", "hold": "error", "reserve": "error",
+               "blocked": "error"}
 
 
 def breaker_row(db, key, now):
@@ -1125,11 +1130,11 @@ def session_detail(db, key, row, settings, now):
     return detail
 
 
-def open_alert(db, key, tier, reason, now, settings):
+def open_alert(db, key, tier, reason, now, settings, extra=None):
     """One open alert per session and tier; a repeat while it is open is dropped."""
     if db.execute("SELECT 1 FROM breaker_open WHERE key=? AND tier=?", (key, tier)).fetchone():
         return False
-    detail = session_detail(db, key, breaker_row(db, key, now), settings, now)
+    detail = {**session_detail(db, key, breaker_row(db, key, now), settings, now), **(extra or {})}
     db.execute("INSERT INTO breaker_open VALUES(?,?,?)", (key, tier, now))
     db.execute("INSERT INTO breaker_alerts(key,tier,hold,state,reason,detail,at) VALUES(?,?,?,'open',?,?,?)",
                (key, tier, now, reason, json.dumps(detail, sort_keys=True), now))
@@ -1427,6 +1432,10 @@ ALERT_TEXT = {
     "spend": ("High Claude spend rate without a human message in session {key} ({counts}).",
               "Judge whether this session's automatic work is useful; the pool holds it only on sustained "
               "request velocity."),
+    "blocked": ("Claude session {key} needs a seat move but its console has kept it from moving past the "
+                "bound ({counts}); the topic's input waits.",
+                "Check the topic's console for a running background shell, an attached client or working "
+                "subagents; finish or stop that work so the move can commit, or move the session by hand."),
     "reserve": ("Every Claude pool seat is at or below its headroom floor ({counts}); sessions now spend the "
                 "reserve, most headroom first.",
                 "Judge which automatic work can wait for a window reset, or ask the owner for another seat. "
@@ -1570,6 +1579,103 @@ def lease(pool, *, key, now=None, exclude=(), skip=(), per_slot=4, guard=False, 
                 "moved": False}
 
 
+# How long a quota move may stay refused by a busy console before Integradora/Alerts hears of it.
+MOVE_BLOCK_ALERT_SECONDS = 15 * 60
+SCOPE_VALUE = re.compile(r"[0-9a-f]{64}")
+
+
+def bound_scope(profile_scope, account):
+    """The console scope of a pooled session: the profile scope bound to its slot.
+
+    The same digest as console-worker.py account_scope; kept here so a proof
+    can be recomputed from what a handoff stored, not from today's profile."""
+    bound = [profile_scope, account["email"], account["configurationDirectory"], account["binary"]]
+    return hashlib.sha256(json.dumps(bound).encode()).hexdigest()
+
+
+def clear_move_block(db, native, by, now):
+    db.execute("DELETE FROM move_blocks WHERE native=?", (native,))
+    resolve_alert(db, native, "blocked", by, now)
+
+
+def record_session_scope(pool, native, scope, email, configurationDirectory, now=None):
+    """Persist the scope of a completed pooled turn on the session's pinned slot.
+
+    Gateway accepted this scope for the native session while it ran on this
+    slot, so a later move proves the retained scope against this record
+    instead of recomputing it from the current profile or Claude binary (a
+    profile edit or a Claude Code update changes those, never the history).
+    The record is bound to the slot and to the latest transition: any move
+    makes it stale. A completed turn also ends any pending move block."""
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    if not isinstance(scope, str) or not SCOPE_VALUE.fullmatch(scope):
+        return False
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None or tuple(pin) != (email, configurationDirectory):
+            return False
+        transition = db.execute("SELECT max(id) FROM transitions WHERE native=?", (native,)).fetchone()[0]
+        db.execute("""INSERT INTO session_scopes VALUES(?,?,?,?,?,?) ON CONFLICT(native) DO UPDATE SET
+                      scope=excluded.scope, email=excluded.email, config=excluded.config,
+                      transition=excluded.transition, at=excluded.at""",
+                   (native, scope, email, configurationDirectory, transition, now))
+        clear_move_block(db, native, "served", now)
+        return True
+
+
+def scope_proof(pool, native, scope, account):
+    """How the retained scope is proven to belong to the pinned slot, or None.
+
+    "recorded": a completed turn on this slot, since its last move, ran under
+    exactly this scope. "handoff" (sessions without a record, written before
+    records existed): the last console move onto this slot, recomputed from
+    the profile scope and binary it stored at the time. Neither reads the
+    current profile or binary."""
+    if not isinstance(scope, str) or not SCOPE_VALUE.fullmatch(scope):
+        return None
+    with closing(database(pool)) as db:
+        pin = db.execute("SELECT email,config FROM pins WHERE native=?", (native,)).fetchone()
+        if pin is None or tuple(pin) != (account["email"], account["configurationDirectory"]):
+            return None
+        latest = db.execute("SELECT max(id) FROM transitions WHERE native=?", (native,)).fetchone()[0]
+        recorded = db.execute("SELECT scope,email,config,transition FROM session_scopes WHERE native=?",
+                              (native,)).fetchone()
+        if recorded is not None and tuple(recorded) == (scope, *pin, latest):
+            return "recorded"
+        handoff = db.execute("SELECT transition,profile_scope,email,config,binary FROM console_handoffs WHERE native=?",
+                             (native,)).fetchone()
+    if (handoff is not None and latest is not None and handoff[0] == latest and handoff[1] != "sdk/v1"
+            and tuple(handoff[2:4]) == tuple(pin)
+            and scope == bound_scope(handoff[1], {"email": handoff[2], "configurationDirectory": handoff[3],
+                                                  "binary": handoff[4]})):
+        return "handoff"
+    return None
+
+
+def move_blocked(pool, native, reason, now=None):
+    """Count how long a console keeps a needed move from committing; alert past the bound.
+
+    The block starts at the first refusal and ends when the move commits or a
+    turn completes on the session (`record_session_scope`). Past
+    MOVE_BLOCK_ALERT_SECONDS one "blocked" alert opens through the breaker
+    alert path (delivered to Alerts by `breaker_drain`)."""
+    if str(UUID(native)) != native:
+        raise ValueError("Invalid Claude session identity")
+    now = int(time.time()) if now is None else now
+    with Transaction(pool) as db:
+        row = db.execute("SELECT since FROM move_blocks WHERE native=?", (native,)).fetchone()
+        since = row[0] if row else now
+        db.execute("""INSERT INTO move_blocks VALUES(?,?,?,?) ON CONFLICT(native) DO UPDATE SET
+                      reason=excluded.reason, last=excluded.last""", (native, reason, since, now))
+        alerted = False
+        if now - since >= MOVE_BLOCK_ALERT_SECONDS:
+            alerted = open_alert(db, native, "blocked", "move_" + reason, now, breaker_settings(pool),
+                                 extra={"blockedReason": reason, "blockedMinutes": (now - since) // 60})
+        return {"since": since, "seconds": now - since, "alerted": alerted}
+
+
 def console_handoff_matches(pool, native, profile_scope, previous_scope, account):
     with closing(database(pool)) as db:
         return db.execute("""
@@ -1657,6 +1763,7 @@ def hand_off(pool, *, home, workspace, native, origin, target, reason="quota", n
         if transfer is not None:
             db.execute("""UPDATE transfers SET step='committed', transition=?, updated=? WHERE id=? AND native=?
                           AND step IN ('decided','writer_retired')""", (transition, now, transfer, native))
+        clear_move_block(db, native, "moved", now)
         touch(db, native, target, now)
         return account_result(account, pool["binary"], handedOff=True)
 
@@ -2465,6 +2572,10 @@ def main(argv):
                      directory=request.get("configurationDirectory"))
     elif operation == "decide":
         print(json.dumps(decision(pool, **request)))
+    elif operation == "record-scope":
+        print(json.dumps({"recorded": record_session_scope(pool, **request)}))
+    elif operation == "scope-proof":
+        print(json.dumps({"proof": scope_proof(pool, request["native"], request["scope"], request["account"])}))
     elif operation == "begin-transfer":
         print(json.dumps({"transfer": begin_transfer(pool, **request)}))
     elif operation == "transfers":
