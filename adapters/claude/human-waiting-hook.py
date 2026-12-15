@@ -242,8 +242,16 @@ def refused_message_without_text(state_dir, sid, rows):
         if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
                 and isinstance(entry.get("call"), str) and entry["call"]):
             calls.add(entry["call"])
+    original = f"[Gateway original {sid}]"
+    start = None
+    for index, (_, row) in enumerate(rows):
+        prompt = _prompt_text(row)
+        if prompt and original in prompt:
+            start = index
+    if start is None:
+        return False
     messages = set()
-    for _, row in rows:
+    for _, row in rows[start + 1:]:
         if row.get("type") != "assistant" or row.get("isSidechain"):
             continue
         message = row.get("message") or {}
@@ -298,10 +306,16 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
         time.sleep(0.05)
     sid, live = unanswered[0]
     retried = refused_call_recorded(state["dir"], sid, rows)
-    if retried and refused_message_without_text(state["dir"], sid, rows):
-        # The harness dropped the text of the refused message: the answer is
-        # owed again in the turn's final text, which is recorded and published.
+    # The harness may drop the text of a message that calls tools. A steer is
+    # released only once a call refused for that same steer was recorded after
+    # its original with no visible text at all; every other unanswered steer
+    # (a later human question included) still refuses. The answer stays owed
+    # in the turn's final text, which is recorded and published.
+    held = [(s, l) for s, l in unanswered if not refused_message_without_text(state["dir"], s, rows)]
+    if not held:
         return None
+    sid, live = held[0]
+    retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
             "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
@@ -311,7 +325,28 @@ POLL_BUDGET = 8
 POLL_WINDOW_BUDGET = 6
 POLL_WINDOW_SECONDS = 600
 POLL_TAIL_BYTES = 1024 * 1024
-POLL_DELIVERED = ('status="settled"', 'kind="task-notification"')
+POLL_NONCES = re.compile(r"authentic event nonces for this delivery:\s*([^<\n—]*)")
+POLL_EVENT_TAG = re.compile(r"<event\s+([^<>]*)>")
+POLL_ATTRIBUTE = re.compile(r'(\w+)="([^"]*)"')
+
+
+def poll_delivered(text):
+    """Whether a Poll result delivered an authenticated settled script result or
+    task notification: judged from the opening tags of events whose nonce the
+    delivery's first line names, never from words inside an event body."""
+    first = POLL_NONCES.search(text.split("\n", 1)[0])
+    nonces = set(first.group(1).split()) if first else set()
+    if not nonces:
+        return False
+    for tag in POLL_EVENT_TAG.finditer(text):
+        attributes = dict(POLL_ATTRIBUTE.findall(tag.group(1)))
+        if attributes.get("nonce") not in nonces:
+            continue
+        if attributes.get("kind") == "task-notification":
+            return True
+        if attributes.get("kind") == "repl-eval" and attributes.get("status") == "settled":
+            return True
+    return False
 POLL_ENVELOPE = re.compile(r"^<system>authentic event nonces for this delivery:[^<]*</system>\s*")
 
 
@@ -337,7 +372,7 @@ def subagent_poll_decision(event, now=None):
         file = file.with_suffix("") / "subagents" / agent_name
     rows, _ = tail_rows(file, limit=POLL_TAIL_BYTES)
     now = time.time() if now is None else now
-    calls, results = {}, {}
+    calls, results, delivered = {}, {}, {}
     for _, row in rows:
         content = (row.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else ():
@@ -350,22 +385,21 @@ def subagent_poll_decision(event, now=None):
                 call = block["tool_use_id"]
                 entered = poll_timestamp(row)
                 if call not in results or entered is not None:
-                    results[call] = (POLL_ENVELOPE.sub("", _text(block.get("content")).strip()), entered)
+                    raw_text = _text(block.get("content")).strip()
+                    results[call] = (POLL_ENVELOPE.sub("", raw_text), entered)
+                    delivered[call] = poll_delivered(raw_text)
     current = event.get("tool_use_id")
     if isinstance(current, str):
         calls.pop(current, None)
     # A Poll that delivered a script's result or a task notification is how a
     # REPL-mode agent receives its own work, not polling; only empty waits count.
-    def waited(text):
-        return not any(mark in text for mark in POLL_DELIVERED)
-
     recent = sum(
-        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5 and waited(text)
-        for call, (text, stamp) in results.items() if calls.get(call) == "Poll"
+        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5 and not delivered.get(call)
+        for call, (_, stamp) in results.items() if calls.get(call) == "Poll"
     )
     consecutive = []
     for call, name in reversed(calls.items()):
-        if name != "Poll" or call not in results or not waited(results[call][0]):
+        if name != "Poll" or call not in results or delivered.get(call):
             break
         consecutive.append(results[call][0])
         if len(consecutive) == POLL_BUDGET:
