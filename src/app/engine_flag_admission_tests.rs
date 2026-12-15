@@ -798,14 +798,12 @@ async fn a_consultation_with_cross_engine_on_is_answered_once_after_its_turn() {
         // Not answered while its turn runs.
         telegram_ingress::answer_flag_obligations(&app);
         assert_eq!(phase(&db, dedup), "submitting");
-        rusqlite::Connection::open(db.path())
-            .unwrap()
-            .execute(
-                "INSERT INTO turns(session_id,from_user_id,prompt,status,started_at,assistant_text)
-                 VALUES(?1,100,?2,?3,'2026-12-15',?4)",
-                rusqlite::params![session, turn.request.prompt, status, answer],
-            )
+        // Its local turn is recorded linked to it (item 5 of the #1582
+        // review), as the worker records it.
+        let local = store
+            .record_turn_started_mode(session, &turn.request, None, Some(dedup))
             .unwrap();
+        store.record_turn_finished(local, status, answer).unwrap();
         super::flag_return_outcome(&app.shared, dedup, &result);
     }
     // The completed one may already be answered (the pass above, while the

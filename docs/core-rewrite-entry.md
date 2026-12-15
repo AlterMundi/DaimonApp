@@ -71,10 +71,14 @@ written right after the topic is created and before any human message
   in one write), also while a Stop holds the topic's other returns (#1580).
   It holds none of the conversation's later returns.
 
-On, the exchange both ways below is live; SabioAstra's item 5 of the #1582
-review (a durable obligation → instruction → turn link on both old routes,
-and the ledger's per-event decision for Stop and redelivery) must be done
-before it is switched on in production.
+On, the exchange both ways below is live. SabioAstra's item 5 of the #1582
+review must be done before it is switched on in production:
+
+- **done:** the durable obligation → instruction → turn link in the old
+  engine (below, "the turn that serves a consultation");
+- **open:** the ledger's per-event decision (`admit_effect`) for Stop and
+  redelivery in the entry, after #1580 (which corrects that decision) is on
+  master, in its own PR.
 
 ## Telegram writes
 
@@ -100,13 +104,26 @@ items wait (order kept).
   journal item for the old engine with dedup `obligation:<id>`.
   **Old-engine addition (this PR, ~90 lines):** the old engine already
   retains such an item and hands it to a turn of the target conversation; the
-  turn's prompt now names the obligation, and once that turn has ended its
+  turn's prompt names the obligation, and once that turn has ended its
   final answer (or "ended without an answer") is emitted as one ledger event
   (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The row is
   handed like any retained return (#1576: retained → handing → queued →
   submitting → submitted, or uncertain when the turn failed past its
   submission point); a `submitted` or `uncertain` row whose turn ended
-  becomes `answered`. The entry
+  becomes `answered`.
+  **The turn that serves a consultation** (item 5 of the #1582 review) is
+  linked to it when it is recorded: at the submission point the worker
+  writes `engine_flag_return_turns(dedup, turn)` in the same transaction as
+  the turn (`link_flag_return_on`), refused, and the turn with it, unless
+  the return is `submitting` for that conversation, and never for a second
+  turn. A return proven unsent goes back to `retained` without its link, so
+  its next submission links its own turn. The answer is that turn's result:
+  a later turn that quotes `[obligation <id>]` (a human citing it, a
+  summary) is never read for it. The portable route (#1576) carries no
+  consultation (a consultation to a Claude-served topic is refused with a
+  ledger event), so it needs no link. A return submitted but never recorded
+  as a turn stays unanswered until the consultation's deadline: no loss, no
+  duplicate. The entry
   delivers the event: the consultation closes once and its return is a turn
   of #Rewrite; the receipt is the return original. A redelivery after a lost
   receipt finds the same return. A stop withdraws the obligation first; a
@@ -116,7 +133,8 @@ items wait (order kept).
 ## Evidence
 
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
-old engine): the exchange both ways with counts, a lost ledger receipt, a lost
+old engine): the exchange both ways with counts, a lost ledger receipt, a
+later turn that quotes the consultation never being its answer (row 2b), a lost
 journal ack across a restart (same native session, seed given once, next
 message a literal human original), Stop/Resume with a return pending.
 Results in the receipt `rewrite-entry-20261213.md`.

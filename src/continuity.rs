@@ -116,6 +116,11 @@ const RULES: &[(&str, Class, &str)] = &[
         "dedup IN (SELECT dedup FROM engine_flag_returns WHERE chat_id=:c AND thread_id=:t)",
     ),
     (
+        "engine_flag_return_turns",
+        C("C4 the turn that serves a retained consultation (core rewrite entry)"),
+        "turn IN (SELECT id FROM turns WHERE session_id=:s)",
+    ),
+    (
         "engine_flag_history",
         C("C2 C3 history given back to the native session (core M5)"),
         "chat_id=:c AND thread_id=:t",
@@ -2098,6 +2103,7 @@ fn merge(
     // before the store ever used it.
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURNS)?;
     conn.execute_batch(crate::store::ENGINE_FLAG_RETURN_REFUSALS)?;
+    conn.execute_batch(crate::store::ENGINE_FLAG_RETURN_TURNS)?;
     conn.execute_batch(crate::store::ENGINE_FLAG_HISTORY)?;
     conn.execute_batch(RETURN_META)?;
     conn.execute_batch(IMPORT_IDS)?;

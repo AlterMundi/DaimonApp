@@ -1528,7 +1528,7 @@ mod tests {
         );
         assert!(
             store
-                .record_turn_started_mode(target.id, &request, Some(&original.id))
+                .record_turn_started_mode(target.id, &request, Some(&original.id), None)
                 .is_err()
         );
 
@@ -1537,7 +1537,7 @@ mod tests {
         let later = admit(&store, &target, 12, R::New);
         assert!(store.interaction_target_execution_allowed(&later).unwrap());
         store
-            .record_turn_started_mode(target.id, &request, Some(&later.id))
+            .record_turn_started_mode(target.id, &request, Some(&later.id), None)
             .unwrap();
     }
 
@@ -1583,6 +1583,7 @@ mod tests {
                     override_search_mode: None,
                 },
                 Some(&second.id),
+                None,
             )
             .unwrap();
         store

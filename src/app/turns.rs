@@ -467,6 +467,14 @@ pub(super) async fn process_turn(
         })
         .transpose()?
         .unwrap_or_default();
+    anyhow::ensure!(
+        !queued
+            .flag_return
+            .as_deref()
+            .is_some_and(|id| id.starts_with("obligation:"))
+            || retained_execution.is_none(),
+        "A consultation from the new core is served by its own local turn"
+    );
     let turn_id = match retained_execution {
         Some((local, _)) => {
             shared.store.set_session_busy(session.key, true)?;
@@ -476,6 +484,7 @@ pub(super) async fn process_turn(
             session.id,
             &queued.request,
             queued.interaction.as_deref(),
+            queued.flag_return.as_deref(),
         )?,
     };
     drop(flag_direct);
