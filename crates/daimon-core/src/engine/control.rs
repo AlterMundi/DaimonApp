@@ -184,6 +184,20 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
+            // A chain this conversation began loses its human authority now,
+            // in the stop's own write: a result that arrives later (also
+            // after resume) never sends the next hop (#1634).
+            let chains: Vec<_> = core
+                .state
+                .consultations
+                .values()
+                .filter(|c| c.from == *conversation && !c.chain_revoked)
+                .cloned()
+                .collect();
+            for mut c in chains {
+                c.chain_revoked = true;
+                core.put_consultation(c);
+            }
             if conv.stop.is_none() {
                 conv.stop = Some(StopRecord {
                     by: by.clone(),
@@ -631,25 +645,25 @@ impl Core {
                 if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
                     return refused(ControllerRefusal::Unreachable);
                 }
-                let original = turn.as_ref().and_then(|t| {
-                    t.originals.iter().find_map(|o| {
-                        let o = self.state.originals.get(o)?;
-                        if o.author.is_human() {
-                            Some(o.id.clone())
-                        } else {
-                            o.refers_to.clone()
+                let (original, goal) = match turn.as_ref().map(|t| self.chain_authority(&conv, t)) {
+                    Some(Authority::Revoked) => {
+                        return refused(ControllerRefusal::ChainRevoked);
+                    }
+                    Some(Authority::None) => {
+                        if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals) {
+                            return refused(ControllerRefusal::NoOriginal);
                         }
-                    })
-                });
-                if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals)
-                    && original.is_none()
-                {
-                    return refused(ControllerRefusal::NoOriginal);
-                }
+                        (None, None)
+                    }
+                    Some(Authority::Human(o)) => (Some(o), None),
+                    Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
+                    None => (None, None),
+                };
                 let cid = self.open_consultation(
                     &conv,
                     turn.as_ref(),
                     original,
+                    goal,
                     to,
                     question,
                     scope,
@@ -660,12 +674,70 @@ impl Core {
         }
     }
 
+    /// The human authority a turn consults under (#1634). A human original
+    /// in the turn is its own authority. A chain's result (the return of a
+    /// consultation) carries the authority that opened the chain: the human
+    /// original it refers to, or the goal a human set, while that goal stays
+    /// active at the revision the consultation was opened under; never once
+    /// the human stopped the conversation after the chain began. A goal
+    /// continuation carries the authority of the human who set the goal, at
+    /// the revision it was checked against. Only for that chain: a turn
+    /// with none of these has no human authority.
+    fn chain_authority(&self, conv: &Conversation, turn: &Turn) -> Authority {
+        let goal = |revision: u64| {
+            self.state
+                .goals
+                .get(&conv.id)
+                .filter(|g| {
+                    g.status == GoalStatus::Active
+                        && g.revision == revision
+                        && g.updated_by.is_human()
+                })
+                .map(|g| Authority::Goal(revision, g.updated_by.clone()))
+        };
+        if let TurnKind::Continuation { goal_revision } = turn.kind {
+            return goal(goal_revision).unwrap_or(Authority::None);
+        }
+        let mut revoked = false;
+        for o in &turn.originals {
+            let Some(o) = self.state.originals.get(o) else {
+                continue;
+            };
+            if o.author.is_human() {
+                return Authority::Human(o.id.clone());
+            }
+            let chain = o
+                .consultation
+                .as_ref()
+                .and_then(|c| self.state.consultations.get(c));
+            if chain.is_some_and(|c| c.chain_revoked) {
+                revoked = true;
+                continue;
+            }
+            if let Some(h) = &o.refers_to {
+                return Authority::Human(h.clone());
+            }
+            if let Some(revision) = chain.and_then(|c| c.goal_revision) {
+                match goal(revision) {
+                    Some(a) => return a,
+                    None => revoked = true,
+                }
+            }
+        }
+        if revoked {
+            Authority::Revoked
+        } else {
+            Authority::None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_consultation(
         &mut self,
         conv: &Conversation,
         turn: Option<&Turn>,
         original: Option<OriginalId>,
+        goal: Option<(u64, Author)>,
         to: ConversationId,
         question: String,
         scope: ConsultScope,
@@ -675,12 +747,11 @@ impl Core {
         let effective_author = original
             .as_ref()
             .and_then(|o| self.state.originals.get(o))
-            .map_or(
-                Author::Conversation {
-                    id: conv.id.clone(),
-                },
-                |o| o.author.clone(),
-            );
+            .map(|o| o.author.clone())
+            .or_else(|| goal.as_ref().map(|(_, author)| author.clone()))
+            .unwrap_or(Author::Conversation {
+                id: conv.id.clone(),
+            });
         let request = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: request.clone(),
@@ -737,6 +808,8 @@ impl Core {
             result: Vec::new(),
             opened_at: self.now,
             answer: None,
+            goal_revision: goal.map(|(revision, _)| revision),
+            chain_revoked: false,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {
@@ -1264,4 +1337,16 @@ pub(crate) fn goal_view(goal: Option<&Goal>) -> GoalView {
             status: None,
         },
     }
+}
+
+/// The human authority a turn consults under (`Core::chain_authority`).
+enum Authority {
+    /// A human original: in the turn, or the one a chain's result refers to.
+    Human(OriginalId),
+    /// The goal a human set, at this revision, and that human.
+    Goal(u64, Author),
+    /// A chain's result whose authority ended (a stop, a withdrawn goal).
+    Revoked,
+    /// No human authority.
+    None,
 }

@@ -629,7 +629,16 @@ original, the effective author, the return destination and the agreed
 visibility. Its result closes the consultation; the owner keeps the human
 obligation until it delivers the corresponding answer. The consulted side's
 scope is preserved: an arbiter stays limited to one answer, with no goal and
-no forwarding. *Queue*: per
+no forwarding. A chain keeps its human authority (#1634): the turn that
+delivers a consultation's result consults the next hop under the authority
+that opened the chain, the human original it refers to, or the goal a
+human set (opened in its continuation, while that goal stays active at the
+same revision), with that human as effective author and that original's
+audience; only for that chain, never more. The human's stop of the
+consulting conversation ends every chain it began in the stop's own write
+(`chain_revoked`, kept across resume; an import never clears it); a replaced, paused or
+completed goal ends its chains; a later hop is refused `chain_revoked`. A
+goal the conversation set for itself carries no human authority. *Queue*: per
 conversation, human originals first; phases
 `queued → submitting → accepted → answered`,
 `retained_unsent` (retried by the core delivery loop) or `uncertain` (fences

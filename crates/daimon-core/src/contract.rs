@@ -242,6 +242,10 @@ pub enum ControllerRefusal {
     Unreachable,
     /// A consultation needs a turn covering an original.
     NoOriginal,
+    /// The turn delivers a chain's result whose human authority ended: the
+    /// human stopped the conversation after the chain began, or the goal
+    /// that authorized it was withdrawn or changed (#1634).
+    ChainRevoked,
 }
 
 /// How the harness answered a steer.

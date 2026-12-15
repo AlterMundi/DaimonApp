@@ -734,6 +734,16 @@ pub struct Consultation {
     /// copies of a consultation are compared by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Opened in a continuation of a goal a human set, under this goal
+    /// revision (#1634): its return carries that human's authority for the
+    /// chain's next hop while the goal stays active at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_revision: Option<u64>,
+    /// The consulting conversation's human stopped it after this was opened
+    /// (#1634): its return no longer authorizes a next hop, also after
+    /// resume. Set in the stop's own transaction; never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chain_revoked: bool,
 }
 
 /// Goal status.
