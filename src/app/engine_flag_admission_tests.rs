@@ -576,18 +576,15 @@ async fn an_unreadable_reserved_stop_body() {
     flag.execute("UPDATE journal SET entry=?1 WHERE dedup='tg:1'", [&entry])
         .unwrap();
     Box::pin(telegram_ingress::engine_flag_pass(&app)).await;
-    // The human message's delivery may land after the pass returns; wait for
-    // it (bounded) instead of racing a slower runner.
-    for _ in 0..100 {
-        if calls.lock().unwrap().len() >= 2 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    // The Stop's reply is the first Telegram call. The human message is then
+    // admitted as native work (below); any status it sends comes after.
     let calls = calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert!(!calls.is_empty(), "{calls:#?}");
     assert!(calls[0].contains("No active turn"), "{calls:#?}");
-    assert!(calls[1].contains("after the stop"), "{calls:#?}");
+    assert!(
+        calls[1..].iter().all(|c| !c.contains("No active turn")),
+        "{calls:#?}"
+    );
     assert_eq!(queued(&mut receiver).len(), 1);
     let applied: i64 = flag
         .query_row(
