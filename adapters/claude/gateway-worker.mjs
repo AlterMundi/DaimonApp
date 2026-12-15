@@ -1444,8 +1444,16 @@ async function main() {
           hostTools, fullAccess, scopeController, sessionInstructions];
         return messaging ? [turnScope(...inputs), turnScope(...inputs, messaging)] : [turnScope(...inputs)];
       });
-      const prior = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
-        .includes(first.resume.scope) ? first.resume : undefined;
+      // A scope a completed turn recorded on the pinned slot (or, for a
+      // session without one, the scope its last move stored) proves the move
+      // without recomputing it from today's profile or Claude binary.
+      const recomputed = [beforeContinuity, beforeActive, handoff.from.previousScope, ...earlierScopes]
+        .includes(first.resume.scope);
+      const recorded = !recomputed && (await subscriptionPool(profile, 'scope-proof', {
+        native: first.resume.sessionId, scope: first.resume.scope,
+        account: { email: handoff.from.email, configurationDirectory: handoff.from.configurationDirectory ?? null },
+      }, stop.signal).catch(() => undefined))?.proof;
+      const prior = recomputed || recorded ? first.resume : undefined;
       // A quota move follows the broker's recorded decision: it is journaled
       // first and commits only while that decision is still the latest.
       const journal = prior && Number.isSafeInteger(handoff.decision)
@@ -1791,6 +1799,13 @@ async function main() {
     if (account && rateLimits.length) {
       await subscriptionPool(profile, 'observe', { native: nativeSessionId, observations: rateLimits },
         stop.signal).catch(() => {});
+    }
+    if (account && outcome.phase === 'completed') {
+      // Gateway accepted this scope on the pinned slot: a later move proves against it.
+      await subscriptionPool(profile, 'record-scope', {
+        native: nativeSessionId, scope, email: account.email,
+        configurationDirectory: account.configurationDirectory ?? null,
+      }, stop.signal).catch(() => {});
     }
     if (account && outcome.phase === 'subscription_limited' && outcome.limit?.resets_at) {
       await subscriptionPool(profile, 'limit', {
