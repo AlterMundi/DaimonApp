@@ -1624,5 +1624,75 @@ class Forwarder(unittest.TestCase):
         self.assertIsNone(forwarder.guard_notice(dict(row, stopReason="other")))
 
 
+
+class LoopGuardTerminalTest(unittest.TestCase):
+    """A loop-guard stop (PostToolUse continue:false) leaves Claude with no Stop
+    hook and no assistant terminal: the guard's own spool record closes the turn."""
+
+    def setUp(self):
+        self.worker = load("console_worker_loop_guard", "console-worker.py")
+        self.alerts = load("loop_guard_alerts_terminal", "loop-guard-alerts.py")
+
+    def stop(self, state, session):
+        with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+            hook.spool_alert(str(state), session, "tool_loop_stop", {"repeats": 5, "calls": 9})
+
+    def test_a_loop_guard_stop_without_stop_hook_closes_the_turn_and_is_alerted(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            native, other = str(uuid4()), str(uuid4())
+            self.stop(state, native)  # an earlier turn's stop is not this turn's terminal
+            offset = self.worker.loop_guard_offset(state)
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            self.stop(state, other)
+            found, offset = self.worker.loop_guard_stopped(state, offset, native)
+            self.assertFalse(found, "another session's stop never closes this turn")
+            # The real hook path: repeated identical failures stop the turn and spool it.
+            console = load("console_hook_loop_guard", "console-hook.py")
+            events = state / "events.jsonl"
+            event = {"hook_event_name": "PostToolUseFailure", "session_id": native, "tool_name": "Bash",
+                     "tool_input": {"command": "make"}, "error": "Error: exit 2 same failure",
+                     "tool_response": "Error: exit 2 same failure"}
+            answer = None
+            with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+                for _ in range(hook.REPEAT_STOP):
+                    answer = console.decide(dict(event), str(events)) or answer
+                    if answer and answer.get("continue") is False:
+                        break
+            self.assertEqual(answer.get("continue"), False, answer)
+            found, offset = self.worker.loop_guard_stopped(state, offset, native)
+            self.assertTrue(found, "the guard's record is the turn's terminal")
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            # The same record raises the alert (loop-guard-alerts.py drain).
+            published = []
+            config = {"producer_id": "p", "receiving_scope": "s", "resource_ref": "r"}
+            self.alerts.drain_console(state, config, lambda _config, value: published.append(value), now=100)
+            self.assertTrue(any("stopped after repeated identical tool results" in value["summary"]
+                                and value["processing_state"] == "open" for value in published), published)
+
+    def test_a_partial_record_waits_and_a_normal_turn_is_unaffected(self):
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            native = str(uuid4())
+            self.assertEqual(self.worker.loop_guard_stopped(state, 0, native), (False, 0))
+            with mock.patch.object(hook, "pool_loop_verdict", return_value=None):
+                hook.spool_alert(str(state), native, "human_prompt")
+                hook.spool_alert(str(state), native, "decider_progress")
+            found, offset = self.worker.loop_guard_stopped(state, 0, native)
+            self.assertFalse(found, "an ordinary turn's records never close it")
+            line = json.dumps({"at": 1, "session": native, "decision": "tool_loop_stop"})
+            with open(state / self.worker.LOOP_GUARD_SPOOL, "a") as spool:
+                spool.write(line)
+            self.assertEqual(self.worker.loop_guard_stopped(state, offset, native), (False, offset))
+            with open(state / self.worker.LOOP_GUARD_SPOOL, "a") as spool:
+                spool.write("\n")
+            self.assertTrue(self.worker.loop_guard_stopped(state, offset, native)[0])
+
+    def test_the_worker_closes_the_stopped_turn_as_a_resumable_interrupt(self):
+        source = (HERE / "console-worker.py").read_text()
+        self.assertIn('"phase": "interrupted", "sessionId": native, "cancelled": [],', source)
+        self.assertIn('"reason": "console_loop_guard_stopped"', source)
+
+
 if __name__ == "__main__":
     unittest.main()
