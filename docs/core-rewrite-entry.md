@@ -18,11 +18,11 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 |---|---|
 | One owner from creation | The flag's owner record: `daimon-engine-flag STORE assign KEY new` (new CLI verb over the existing `FlagStore::assign`), refused once anything of the key is recorded |
 | Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
-| Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start |
-| Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread) |
+| Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
+| Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
 | Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
 | The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
-| First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only |
+| First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
 
 What it deliberately does not have: R2/R3 routes, handover holds, a way
 back, direct Telegram polling, a web ingress, drafts and reactions (the
@@ -52,7 +52,7 @@ written right after the topic is created and before any human message
 | A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
 | Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
 | Session request of an old-engine conversation (`obligation`, `from`) | Coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
-| Consultation return (`consultation`) | On: closes the consultation once. Off: refused |
+| Consultation return (`consultation`) | On: closes the consultation once, keeping the consulted side's answer as authored (`answer`, #1575) when the old engine supplies it, none otherwise. Off: refused |
 
 ## Cross-engine coordination is a switch
 

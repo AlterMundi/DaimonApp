@@ -251,7 +251,10 @@ fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(),
     let home = ConversationId::new(&config.conversation.id);
     let workspace = config.dir.join("workspace");
     let _ = std::fs::create_dir_all(&workspace);
-    let fresh = match core.create_conversation(
+    bind_home(
+        core,
+        config,
+        seed,
         now,
         NewConversation {
             id: home.clone(),
@@ -261,22 +264,7 @@ fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(),
             embodiment: embodiment.clone(),
             arbiter: false,
         },
-    ) {
-        Ok(()) => true,
-        Err(CoreError::ConversationExists(_)) => false,
-        Err(e) => return Err(e),
-    };
-    if fresh {
-        // The seed goes to the first native session only; a restart resumes
-        // that session (the adapter's native session id is in the store).
-        core.select_harness(
-            now,
-            &home,
-            HarnessName::new(&config.conversation.harness),
-            human(config),
-            seed,
-        )?;
-    }
+    )?;
     let remote: &[Remote] = if config.cross_engine {
         &config.remote
     } else {
@@ -311,6 +299,41 @@ fn prepare(core: &mut Core, config: &Config, seed: Option<String>) -> Result<(),
         &home,
         remote.iter().map(|r| ConversationId::new(&r.id)).collect(),
     )
+}
+
+/// Creates the served conversation and binds its first native session with
+/// the seed. First initialization is two commits (create, then select the
+/// harness): a process that died between them left a conversation with no
+/// harness, which is bound now, with the seed. A conversation whose harness
+/// is selected is never selected or seeded again: a restart resumes its
+/// session (the adapter's native session id is in the store).
+fn bind_home(
+    core: &mut Core,
+    config: &Config,
+    seed: Option<String>,
+    now: Timestamp,
+    new: NewConversation,
+) -> Result<(), CoreError> {
+    let home = new.id.clone();
+    match core.create_conversation(now, new) {
+        Ok(()) | Err(CoreError::ConversationExists(_)) => {}
+        Err(e) => return Err(e),
+    }
+    let unbound = core
+        .observe()
+        .conversations
+        .iter()
+        .any(|c| c.id == home && c.harness.is_none());
+    if unbound {
+        core.select_harness(
+            now,
+            &home,
+            HarnessName::new(&config.conversation.harness),
+            human(config),
+            seed,
+        )?;
+    }
+    Ok(())
 }
 
 fn seed_text(config: &Config) -> Result<Option<String>, String> {
@@ -442,5 +465,97 @@ fn status(handle: &HostHandle, req: &http::Request) -> (u16, String) {
             }
         }
         _ => (404, json!({ "error": "not found" }).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daimon_core::Effect;
+
+    fn config() -> Config {
+        serde_json::from_value(json!({
+            "dir": "/tmp/x", "adapter": {"program": "a", "profile": "p"},
+            "conversation": {"id": "100:8", "name": "Rewrite", "harness": "h"},
+            "flag_store": "/tmp/f", "telegram": "http://127.0.0.1:1/bot", "status": "127.0.0.1:0",
+            "ready_file": "/tmp/r", "human": "100", "being": "b", "embodiment": "e"
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn new_home(config: &Config) -> NewConversation {
+        NewConversation {
+            id: ConversationId::new(&config.conversation.id),
+            owner: LOCAL.into(),
+            participants: vec![HumanId::new(&config.human)],
+            workspace: "/tmp/x/workspace".into(),
+            embodiment: Embodiment {
+                being: config.being.clone(),
+                embodiment: config.embodiment.clone(),
+            },
+            arbiter: false,
+        }
+    }
+
+    fn starts(core: &mut Core) -> usize {
+        core.take_effects()
+            .into_iter()
+            .filter(|e| matches!(e, Effect::Start { .. }))
+            .count()
+    }
+
+    /// Review r4, P1: the process died between creating the conversation
+    /// and selecting its harness. The next start binds it (one session, with
+    /// the seed); a later start never selects or seeds it again.
+    #[test]
+    fn a_first_initialization_cut_short_is_completed_once() {
+        let c = config();
+        let mut core = Core::open(
+            Store::memory().unwrap_or_else(|e| panic!("{e}")),
+            core_config(&c),
+            Timestamp(1_000),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // First start: the conversation is created, then the process dies.
+        core.create_conversation(Timestamp(1_001), new_home(&c))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _ = core.take_effects();
+        let view = |core: &Core| {
+            core.observe()
+                .conversations
+                .into_iter()
+                .find(|v| v.id.as_str() == c.conversation.id)
+                .unwrap_or_else(|| panic!("no conversation"))
+        };
+        assert!(view(&core).harness.is_none());
+
+        bind_home(
+            &mut core,
+            &c,
+            Some("seed".into()),
+            Timestamp(1_002),
+            new_home(&c),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let bound = view(&core);
+        assert_eq!(bound.harness.as_deref(), Some("h"));
+        assert!(bound.session.is_some());
+        assert_eq!(starts(&mut core), 1);
+
+        // Every later start: the bound session is kept, never re-seeded.
+        for t in [1_003, 1_004] {
+            bind_home(
+                &mut core,
+                &c,
+                Some("seed".into()),
+                Timestamp(t),
+                new_home(&c),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let again = view(&core);
+            assert_eq!(again.session, bound.session);
+            assert_eq!(again.revision, bound.revision);
+            assert_eq!(starts(&mut core), 0, "a bound session started again");
+        }
     }
 }

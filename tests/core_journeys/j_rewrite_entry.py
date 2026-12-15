@@ -21,6 +21,15 @@ I3. #Rewrite's consultation of the Integradora is refused before it opens.
    the new engine keeps its items untaken.
 4. a send whose answer is lost after Telegram took it: one message at the
    receiver, the delivery uncertain, never re-posted.
+5. a long answer (a 4,096-character message echoed back) reaches Telegram
+   as ordered parts within its limit; a Bot API that refuses longer texts
+   (400) never sees one; every part published once, none uncertain.
+6. a failed recovery read never lets a later message overtake a Stop: with
+   the entry down, a message, a bare /stop and a later message are
+   journaled; the first two are reserved and the first is made unreadable.
+   The restarted entry applies and claims nothing; once the row is readable
+   again the Stop is applied and the later message is not answered before
+   /resume (review r4).
 
 Rows with coordination on:
 1. exchange: the Integradora asks #Rewrite (a session request of the old
@@ -467,6 +476,97 @@ def isolated_start(x):
                 'deliveries_uncertain': [('uncertain' in json.dumps(d['state']).lower()) for d in deliveries]}
     assert counts_l == {'messages_at_receiver': 1, 'deliveries_uncertain': [True]}, (counts_l, [d['state'] for d in deliveries])
     report('4 lost send answer: one message, uncertain', counts_l)
+    long_answer(x)
+    stop_after_unreadable_recovery(x)
+
+
+def units(text):
+    """Telegram's length: UTF-16 code units."""
+    return len(text.encode('utf-16-le')) // 2
+
+
+def long_answer(x):
+    marker = f'long-{time.time_ns()}'
+    body = (marker + ' ' + 'palabra ñandú 🐆 café, ' * 400)[:4096]
+    x.bot.refuse_when = lambda method, b: 400 if method == 'sendMessage' and units(b.get('text', '')) > 4096 else None
+    try:
+        x.say(body)
+        original = wait('the long message is an original', lambda: x.originals(lambda o: marker in o['text']), 30)[0]
+
+        def parts():
+            return sorted((d for d in x.observe()['deliveries']
+                           if original['id'] in d['covers'] and d['kind'] == 'answer'), key=lambda d: d['part'])
+        wait('every part is published', lambda: parts() and all('published' in json.dumps(d['state']) for d in parts()), 60)
+        time.sleep(2)
+        ds = parts()
+        texts = [d['text'] for d in ds]
+        with x.bot.lock:
+            refused = [w for w in x.bot.writes if w.get('x_refused') and marker in w.get('text', '')]
+            delivered = [m['text'] for m in x.bot.sent if m.get('message_thread_id') == 8 and m['text'] in texts]
+        counts = {'parts': len(ds), 'within_limit': all(units(t) <= 4096 for t in texts),
+                  'numbered': [d['part'] for d in ds] == list(range(len(ds))) and all(d['parts'] == len(ds) for d in ds),
+                  'whole': body in ''.join(texts), 'refused_writes': len(refused),
+                  'posted_in_order': delivered == texts, 'uncertain': sum('uncertain' in json.dumps(d['state']) for d in ds),
+                  'settled': original['id'] in [o['id'] for o in x.originals(lambda o: o['outcome'] == 'settled')]}
+        assert counts['parts'] >= 2, counts
+        assert {k: v for k, v in counts.items() if k != 'parts'} == {
+            'within_limit': True, 'numbered': True, 'whole': True, 'refused_writes': 0, 'posted_in_order': True,
+            'uncertain': 0, 'settled': True}, counts
+        report('5 a long answer in parts within the limit', counts)
+    finally:
+        x.bot.refuse_when = None
+
+
+def stop_after_unreadable_recovery(x):
+    ns = time.time_ns()
+    first, later = f'before the stop {ns}', f'after the stop {ns}'
+    x.kill()
+    x.say(first)
+    x.say('/stop')
+    x.say(later)
+
+    def journal():
+        with sqlite3.connect(x.store) as db:
+            return db.execute('SELECT seq, payload, taken_by, applied FROM journal WHERE conversation=? ORDER BY seq',
+                              (x.rewrite,)).fetchall()
+
+    def seqs():
+        rows = journal()
+        s1 = next((r[0] for r in rows if first in r[1]), None)
+        s3 = next((r[0] for r in rows if later in r[1]), None)
+        s2 = next((r[0] for r in rows if s1 and r[0] > s1 and '"/stop"' in r[1]), None)
+        return (s1, s2, s3) if s1 and s2 and s3 else None
+    s1, s2, s3 = wait('the three items are journaled', seqs, 30)
+    assert s1 < s2 < s3
+    with sqlite3.connect(x.store) as db:
+        saved = db.execute('SELECT payload FROM journal WHERE seq=?', (s1,)).fetchone()[0]
+        db.execute("UPDATE journal SET taken_by='new' WHERE seq IN (?, ?)", (s1, s2))
+        db.execute("INSERT INTO cursors(conversation, engine, position) VALUES(?, 'new', ?)"
+                   " ON CONFLICT(conversation, engine) DO UPDATE SET position=excluded.position", (x.rewrite, s2))
+        db.execute("UPDATE journal SET payload='{' WHERE seq=?", (s1,))   # unreadable
+    x.start()
+    time.sleep(4)
+
+    def state(seq):
+        return next((r[2], r[3]) for r in journal() if r[0] == seq)
+    while_unreadable = [state(s)[1] for s in (s1, s2, s3)]
+    later_taken = state(s3)[0]
+    later_answered_early = len(x.posts(later))
+    with sqlite3.connect(x.store) as db:
+        db.execute('UPDATE journal SET payload=? WHERE seq=?', (saved, s1))
+    wait('the Stop is applied', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite), 30)
+    time.sleep(3)
+    later_answered_stopped = len(x.posts(later))
+    x.say('/resume')
+    wait('#Rewrite resumed', lambda: not any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    wait('the later message is served after resume', lambda: x.posts(later), 30)
+    counts = {'applied_while_unreadable': while_unreadable, 'later_claimed_while_unreadable': later_taken is not None,
+              'later_answered_before_stop': later_answered_early + later_answered_stopped,
+              'stop_applied_after_restore': True, 'later_answered_after_resume': len(x.posts(later))}
+    assert counts == {'applied_while_unreadable': [0, 0, 0], 'later_claimed_while_unreadable': False,
+                      'later_answered_before_stop': 0, 'stop_applied_after_restore': True,
+                      'later_answered_after_resume': 1}, counts
+    report('6 a failed recovery read never lets a later message overtake a Stop', counts)
 
 
 def main():

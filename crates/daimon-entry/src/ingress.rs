@@ -38,8 +38,10 @@ pub(crate) enum Item {
         /// The obligation.
         obligation: String,
     },
-    /// A consultation's return carried from the old engine.
-    ConsultationReturn(String, String),
+    /// A consultation's return carried from the old engine: its id, the
+    /// return text and the consulted side's answer as authored, when the
+    /// old engine supplied it.
+    ConsultationReturn(String, String, Option<String>),
     /// Nothing to do (logged with its reason).
     Refused(String),
 }
@@ -58,16 +60,16 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         // Only this conversation's items: another conversation owned by the
         // new engine belongs to its own entry.
         let key = ConversationKey::new(&config.conversation.id);
-        let mut items = flag
-            .with(|s| s.unapplied_conversation(Engine::New, &key))
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let fresh = flag
-            .with(|s| s.claim_conversation(Engine::New, &key, now(), 50))
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        let known: BTreeSet<u64> = items.iter().map(|u| u.seq).collect();
-        items.extend(fresh.into_iter().filter(|f| !known.contains(&f.seq)));
+        let Some(items) = gather(
+            || flag.with(|s| s.unapplied_conversation(Engine::New, &key)),
+            || flag.with(|s| s.claim_conversation(Engine::New, &key, now(), 50)),
+        ) else {
+            // The reserved items could not be read: nothing is claimed or
+            // applied (and no ledger work runs) until they can, so a Stop
+            // among them is never overtaken by a later item (review r4).
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        };
         let mut waiting: BTreeSet<String> = BTreeSet::new();
         for e in &items {
             if waiting.contains(e.conversation.as_str()) {
@@ -81,6 +83,63 @@ pub(crate) fn run(handle: &HostHandle, config: &Config, flag: &Flag) {
         }
         ledger::pass(handle, config, flag);
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One pass's items in journal order: those reserved by an earlier pass and
+/// not confirmed (a crash after the reservation), then fresh claims. `None`
+/// when the reserved items cannot be read: the pass is aborted before any
+/// fresh claim, because an unreadable reserved item may be a Stop that a
+/// later item must not overtake (review r4, item 1). A failed fresh claim
+/// reserves nothing (one transaction): the reserved items go on alone.
+pub(crate) fn gather<E: std::fmt::Display>(
+    recover: impl FnOnce() -> Option<Result<Vec<JournalEntry>, E>>,
+    claim: impl FnOnce() -> Option<Result<Vec<JournalEntry>, E>>,
+) -> Option<Vec<JournalEntry>> {
+    let mut items = match recover() {
+        Some(Ok(items)) => items,
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: reserved items not readable, pass aborted: {e}");
+            return None;
+        }
+        None => {
+            eprintln!("daimon-entry: engine flag store unavailable, pass aborted");
+            return None;
+        }
+    };
+    let fresh = match claim() {
+        Some(Ok(fresh)) => fresh,
+        Some(Err(e)) => {
+            eprintln!("daimon-entry: no fresh claim this pass: {e}");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let known: BTreeSet<u64> = items.iter().map(|u| u.seq).collect();
+    items.extend(fresh.into_iter().filter(|f| !known.contains(&f.seq)));
+    items.sort_by_key(|e| e.seq);
+    Some(items)
+}
+
+/// Whether a core call's outcome settles its item: applied, or refused for
+/// good by the core. A store or I/O failure, or no answer from the host (the
+/// host loop gone or not answering), leaves the item pending: it is applied
+/// again, never turned into a permanent refusal (review r4, item 1).
+pub(crate) fn settled(seq: u64, result: Option<Result<(), CoreError>>) -> bool {
+    match result {
+        Some(Ok(())) => true,
+        None => {
+            eprintln!("daimon-entry: journal item {seq} not applied yet: no answer from the host");
+            false
+        }
+        Some(Err(err @ (CoreError::Store(_) | CoreError::Io(_)))) => {
+            eprintln!("daimon-entry: journal item {seq} not applied yet: {err}");
+            false
+        }
+        Some(Err(err)) => {
+            eprintln!("daimon-entry: journal item {seq} refused: {err}");
+            true
+        }
     }
 }
 
@@ -111,8 +170,8 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
                 .map(|_| ())
             })
         }
-        Item::ConsultationReturn(cid, text) => call(handle, move |core, now| {
-            core.receive_consultation_return(now, &ConsultationId::new(cid), text)
+        Item::ConsultationReturn(cid, text, answer) => call(handle, move |core, now| {
+            core.receive_consultation_return(now, &ConsultationId::new(cid), text, answer)
                 .map(|_| ())
         }),
         Item::Refused(why) => {
@@ -120,20 +179,7 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
             return true;
         }
     };
-    match result.unwrap_or_else(|| Err(CoreError::Rejected("host gone".into()))) {
-        Ok(()) => true,
-        Err(err @ (CoreError::Store(_) | CoreError::Io(_))) => {
-            eprintln!(
-                "daimon-entry: journal item {} not applied yet: {err}",
-                e.seq
-            );
-            false
-        }
-        Err(err) => {
-            eprintln!("daimon-entry: journal item {} refused: {err}", e.seq);
-            true
-        }
-    }
+    settled(e.seq, result)
 }
 
 /// The conversation's Telegram home, replying to the item's message when it
@@ -199,7 +245,7 @@ fn returned(config: &Config, p: &Value) -> Item {
         if !config.cross_engine {
             return Item::Refused("a consultation return while coordination is off".into());
         }
-        return Item::ConsultationReturn(cid.into(), text.into());
+        return Item::ConsultationReturn(cid.into(), text.into(), authored(p));
     }
     if text.trim().is_empty() {
         return Item::Refused("a return with no text".into());
@@ -251,6 +297,12 @@ fn returned(config: &Config, p: &Value) -> Item {
             "a routed instruction {dedup}: no answer path to its origin"
         )),
     }
+}
+
+/// The consulted side's answer as authored (#1575), when the payload carries
+/// one; `None` otherwise (never derived from the return text).
+pub(crate) fn authored(p: &Value) -> Option<String> {
+    p["answer"].as_str().map(str::to_string)
 }
 
 /// What the old engine recognized in a Telegram update.
@@ -698,5 +750,116 @@ mod tests {
             panic!("not an original")
         };
         assert!(o.text.contains("#1554"));
+    }
+
+    /// Review r4, item 1: a message, a bare /stop and a later message are
+    /// journaled; the first two are reserved (cursor 2) and reading the
+    /// reserved set fails once (an unreadable payload). The pass is aborted
+    /// before any fresh claim: the later message is neither claimed nor
+    /// applied, so no native work runs before the Stop. The next pass takes
+    /// all three in journal order, the Stop before the later message.
+    #[test]
+    fn a_failed_recovery_read_aborts_the_pass_before_any_fresh_claim() {
+        use daimon_engine_flag::{FlagError, FlagStore};
+        let mut s = FlagStore::memory().unwrap_or_else(|e| panic!("store: {e}"));
+        let key = ConversationKey::new("100:8");
+        s.assign(&key, Engine::New, 1)
+            .unwrap_or_else(|e| panic!("assign: {e}"));
+        let journal = [
+            ("first", IngressKind::Human),
+            ("/stop", IngressKind::Control),
+            ("later", IngressKind::Human),
+        ];
+        for (i, (text, kind)) in journal.into_iter().enumerate() {
+            let mut u = update(text);
+            u["update_id"] = json!(i + 1);
+            s.admit(
+                &key,
+                Engine::Old,
+                EntryPoint::Telegram,
+                kind,
+                &format!("tg:{}", i + 1),
+                &u,
+                2,
+            )
+            .unwrap_or_else(|e| panic!("journaled: {e}"));
+        }
+        let reserved = s
+            .claim_conversation(Engine::New, &key, 3, 2)
+            .unwrap_or_else(|e| panic!("reserve two: {e}"));
+        assert_eq!(reserved.len(), 2);
+        let flag = Flag(std::sync::Mutex::new(s));
+
+        let mut claimed = false;
+        let pass = gather(
+            || {
+                Some(Err::<Vec<JournalEntry>, _>(FlagError::Corrupt(
+                    "unreadable payload".into(),
+                )))
+            },
+            || {
+                claimed = true;
+                flag.with(|s| s.claim_conversation(Engine::New, &key, 4, 50))
+            },
+        );
+        assert!(
+            pass.is_none(),
+            "the pass went on after a failed recovery read"
+        );
+        assert!(!claimed, "a fresh claim after a failed recovery read");
+        let unapplied = flag
+            .with(|s| s.unapplied_conversation(Engine::New, &key))
+            .unwrap_or_else(|| panic!("lock"))
+            .unwrap_or_else(|e| panic!("read: {e}"));
+        assert_eq!(
+            unapplied.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [1, 2],
+            "the later message was claimed"
+        );
+        // The store unavailable altogether: the same.
+        assert!(gather::<FlagError>(|| None, || panic!("claimed")).is_none());
+
+        let items = gather(
+            || flag.with(|s| s.unapplied_conversation(Engine::New, &key)),
+            || flag.with(|s| s.claim_conversation(Engine::New, &key, 5, 50)),
+        )
+        .unwrap_or_else(|| panic!("the next pass"));
+        assert_eq!(items.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        let c = config();
+        let ops: Vec<Item> = items.iter().map(|e| item(&c, e)).collect();
+        assert!(matches!(ops[0], Item::Original(_)));
+        assert_eq!(ops[1], Item::Control("stop".into()));
+        assert!(matches!(ops[2], Item::Original(_)));
+    }
+
+    /// Review r4, item 1: no answer from the host leaves the item pending
+    /// (applied again later), never a permanent refusal; a refusal by the
+    /// core settles it.
+    #[test]
+    fn no_answer_from_the_host_leaves_the_item_pending() {
+        assert!(!settled(1, None));
+        assert!(settled(1, Some(Ok(()))));
+        assert!(settled(1, Some(Err(CoreError::Rejected("no".into())))));
+    }
+
+    /// #1575: the consulted side's answer as authored travels when the old
+    /// engine supplies it, and is never derived from the return text.
+    #[test]
+    fn the_authored_answer_is_carried_only_when_supplied() {
+        assert_eq!(
+            authored(&json!({"text": "rendered", "answer": "as written"})).as_deref(),
+            Some("as written")
+        );
+        assert_eq!(authored(&json!({"text": "rendered"})), None);
+        let mut c = config();
+        c.cross_engine = true;
+        let p = json!({"consultation": "k1", "text": "rendered", "answer": "as written"});
+        assert_eq!(
+            item(
+                &c,
+                &entry(EntryPoint::SessionRequest, IngressKind::Return, p)
+            ),
+            Item::ConsultationReturn("k1".into(), "rendered".into(), Some("as written".into()))
+        );
     }
 }

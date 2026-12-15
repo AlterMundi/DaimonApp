@@ -3,6 +3,11 @@
 //! thread). One write per chat per `telegram_pacing_ms`; a 429 holds every
 //! write until it lifts. No drafts and no reactions: the projection of a
 //! running turn is not part of this entry yet.
+//!
+//! A long answer arrives here already split: the core writes it as ordered
+//! parts within Telegram's 4,096-unit limit, each a delivery with its own
+//! receipt (`daimon_core::segment`), so this loop posts one part per write
+//! and never a text over the limit.
 
 use std::time::{Duration, Instant};
 
@@ -104,11 +109,18 @@ pub(crate) fn run(handle: &HostHandle, config: &Config) {
                 blocked_until = Some(Instant::now() + Duration::from_secs(secs));
             }
             let id = d.id.clone();
-            let _ = call(handle, move |core, now| match outcome(sent) {
+            let result = outcome(sent);
+            let unsent = result == Outcome::NotSent;
+            let _ = call(handle, move |core, now| match result {
                 Outcome::Published(message) => core.delivery_published(now, &id, message),
                 Outcome::NotSent => core.delivery_unsent(now, &id),
                 Outcome::Uncertain => core.delivery_unacknowledged(now, &id),
             });
+            if unsent {
+                // Owed again, first: no later part goes out before it.
+                held = true;
+                break;
+            }
         }
         let timeout = if held {
             Duration::from_millis(100)

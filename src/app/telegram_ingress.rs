@@ -759,28 +759,37 @@ fn answer_flag_obligations(app: &App) {
             tracing::warn!(%obligation, "Consultation answer kept: its obligation is not in the ledger");
             continue;
         };
-        let (kind, text) = match answer.filter(|a| status == "completed" && !a.trim().is_empty()) {
-            Some(answer) => {
-                let (body, claim) = daimon_engine_flag::declaration(&answer);
-                let claim = claim.as_ref();
-                let kind = daimon_engine_flag::disposition([
-                    claim.is_some(),
-                    claim.is_some_and(|c| {
-                        c.covered.contains(&o.instruction) || c.requests.contains(&o.id)
-                    }),
-                    claim.is_some_and(|c| c.completed.contains(&o.id)),
-                    claim.is_some_and(|c| c.deferred.contains(&o.instruction)),
-                ])
-                .unwrap_or(EventKind::FinalUnconfirmed);
-                (kind, body.trim().to_string())
-            }
-            None => (
-                EventKind::FinalUnconfirmed,
-                format!("The consulted conversation's turn ended {status} without an answer."),
-            ),
-        };
+        // `authored`: the consulted side's answer as it wrote it (without
+        // its declaration), carried as `answer` so the requester keeps it
+        // with the consultation (#1575); absent when there was no answer.
+        let (kind, text, authored) =
+            match answer.filter(|a| status == "completed" && !a.trim().is_empty()) {
+                Some(answer) => {
+                    let (body, claim) = daimon_engine_flag::declaration(&answer);
+                    let claim = claim.as_ref();
+                    let kind = daimon_engine_flag::disposition([
+                        claim.is_some(),
+                        claim.is_some_and(|c| {
+                            c.covered.contains(&o.instruction) || c.requests.contains(&o.id)
+                        }),
+                        claim.is_some_and(|c| c.completed.contains(&o.id)),
+                        claim.is_some_and(|c| c.deferred.contains(&o.instruction)),
+                    ])
+                    .unwrap_or(EventKind::FinalUnconfirmed);
+                    let body = body.trim().to_string();
+                    (kind, body.clone(), Some(body))
+                }
+                None => (
+                    EventKind::FinalUnconfirmed,
+                    format!("The consulted conversation's turn ended {status} without an answer."),
+                    None,
+                ),
+            };
         let event = format!("{obligation}:{}:old-turn-{turn}", kind.as_str());
-        let body = serde_json::json!({"text": text, "history": format!("old-turn:{turn}")});
+        let mut body = serde_json::json!({"text": text, "history": format!("old-turn:{turn}")});
+        if let Some(authored) = authored {
+            body["answer"] = serde_json::Value::String(authored);
+        }
         if let Err(error) = app
             .shared
             .engine_flag

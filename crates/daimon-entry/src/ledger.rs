@@ -291,6 +291,9 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
         None => return Applied::Pending("engine flag store poisoned".into()),
     };
     let text = e.body["text"].as_str().unwrap_or_default().to_string();
+    // The consulted side's answer as authored (#1575), when the old engine
+    // supplied it; never derived from the return text.
+    let answer = crate::ingress::authored(&e.body);
     let r = if let Some(cid) = e.obligation.author["consultation"].as_str() {
         let cid = ConsultationId::new(cid);
         call(handle, move |core, now| {
@@ -308,7 +311,7 @@ fn apply_event(handle: &HostHandle, flag: &Flag, e: &ObligationEvent) -> Applied
                     Ok("suppressed:consultation expired".into())
                 }
                 Some(ConsultationState::Open) => core
-                    .receive_consultation_return(now, &cid, text)
+                    .receive_consultation_return(now, &cid, text, answer)
                     .map(|o| o.map_or_else(|| "suppressed:consultation closed".into(), |o| o.0)),
                 None => Ok("suppressed:unknown consultation".into()),
             }

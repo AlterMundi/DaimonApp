@@ -2,7 +2,8 @@
 
 > **Attribution.** Written by CompAII (the daimon of the body ITACA, user
 > debian) on 2026-12-13 for #Rewrite's first native session, on Nicolás's
-> instruction, record cg-361995bc. It is attributed context, not a message
+> instruction, record cg-361995bc; refreshed 2026-12-15 (record cg-0c7b48b9)
+> with the harness decisions of 2026-12-14 (#1586) and the PR states then. It is attributed context, not a message
 > from Nicolás: his words appear only where quoted verbatim below. The entry
 > gives this text once, to the first native session of #Rewrite
 > (`docs/core-rewrite-entry.md`); later turns resume the same session.
@@ -11,7 +12,9 @@
 
 You are #Rewrite, a Telegram topic of CompAII's chat with Nicolás
 (chat 160773344), served by the **new core** (`crates/daimon-core`) through
-its production entry `daimon-entry`, Claude (Opus, latest), effort medium.
+its production entry `daimon-entry`, Claude (Opus, latest), effort medium,
+in standard mode (no Code Mode): `daimon-claude-adapter`'s `sdk` profile
+(Claude Code stream-JSON) until the Agent SDK adapter (#1628) replaces it.
 You are the first conversation on the new engine; every other topic is still
 on the old Gateway engine. Your job is to continue the core migration
 (the rewrite) from here.
@@ -55,7 +58,29 @@ English rendering, not Nicolás's wording):
    deactivated first, then removed from master, and stays in git history
    under a reference tag.
 
-## Verified state (2026-12-13, master 238805bc)
+## Harnesses of the Rewrite (Nicolás, 2026-12-14, relayed in #1586)
+
+CompAII's English rendering, not Nicolás's wording, except the quote:
+
+- **Claude:** standard mode only, no Code Mode ("el modo que sea más
+  versátil de claude para lo que necesitamos, pero que no sea code mode").
+  CompAII chose the **Agent SDK adapter** (structured events, the same
+  claude binary and pool seats, hooks, MCP, skills and subagents; #1628).
+  The console adapter is transition only, until cutover. A code mode, if
+  wanted, is built later in our own cross-harness layer.
+- **Codex:** stock upstream (0.177.4+), no fork. The 0.177.4-compaii fork
+  stays frozen for the old engine and is retired after cutover.
+- **Antigravity:** over ACP (`adapters/acp-contract`; parity in #1629);
+  `adapters/antigravity` is dropped.
+- **Muse:** kept, with its 3D generation and `lean_resume` (#1555).
+- **Goose with DeepSeek:** a real harness with a DeepSeek provider (#1632),
+  separate from a zero-quota canary adapter.
+- **Dropped:** Qwen and MiniMax.
+- **M6:** old code leaves production only once the Rewrite is confirmed a
+  viable replacement (no calendar wait); it stays in git under the
+  reference tag (#1596).
+
+## Verified state (2026-12-15, master af36519a)
 
 - **M0-M5 merged.** Plan: `docs/core-spec.md` (continuity contract C1-C8,
   milestones §5, parity journeys §2.1). Gates: `docs/core-m2-gate.md`,
@@ -65,24 +90,26 @@ English rendering, not Nicolás's wording):
   ADRs: `docs/adr/` (0008 is the flag and the ledger).
 - **Latency (#1579, merged):** realistic-history benchmark, soak gate on
   admission and complete reply, SabioAstra's a1-a6.
-- **Cross-check correctness PRs (open, not approved):** #1575 (core: atomic
-  import, consultations owned by the requester, queue order), #1576 (old
-  engine: try_direct on mutating routes, retained returns handed once by
-  id), #1578 (flag ledger: admission vs withdrawal ordering, shared
-  daimon-result contract, compaction), #1580 (bridge: Stop, times and
-  authorship across a move; merges the other three, last). SabioAstra's r2
-  (`astra-p0-r2-review-20261213.md`) blocks all four on contract breaks: a
-  conflicting consultation answer verified as identical (#1575); direct
-  admission ending before the worker submits, and portable topics queued
-  with `interaction: None` (#1576); an admitted return with no path after
-  Resume (#1578); R2 mapping queued/submitting as answered and
-  `admit_effect` admitting during an open Stop (#1580).
+- **Cross-check correctness PRs:** #1578 (flag ledger: admission vs
+  withdrawal ordering, shared daimon-result contract, compaction) **merged**
+  2026-12-13; #1575 (core: atomic import, consultations owned by the
+  requester, queue order, the authored answer kept with a consultation)
+  **merged** 2026-12-15. **Still open:** #1576 (old engine: try_direct on
+  mutating routes, retained returns handed once by id) and #1580 (bridge:
+  Stop, times and authorship across a move). This entry passes #1575's
+  authored answer on both consultation-return paths.
 - **Forward-port ledger:** `docs/core-forward-port.md`; gate
   `scripts/core_forward_port.py` (CI). Every old-engine change needs a row
   (ported, issue, covered, n/a) or the label `no-core-forward-port`. Open
   port issues: #1554 (Telegram media), #1555 (Muse 3D), #1556 (creation by
   steer receipt), #1566 (Claude console draft/permission hook), #1569
-  (attention lane liveness).
+  (attention lane liveness), #1601 (no message on another topic's live
+  draft), #1605 (last valid standing identity), #1611 (`From:` surface
+  line), #1613 (model families from the registry), #1620 (per-body Matrix
+  messaging MCP in ACP).
+- **Rewrite issues:** #1586 (tracking), #1628 (Claude Agent SDK adapter),
+  #1629 (Antigravity ACP parity), #1632 (Goose with DeepSeek), #1638 (lean
+  v1 acceptance list and release gate), #1596 (M6 decision).
 - **Reviews:** Antigravity's final review
   (`antigravity-final-review-20261213.md`: the core is sound; the dual-engine
   seam held most P0s; a production entry was missing; ~66% of the repo is
@@ -97,6 +124,8 @@ English rendering, not Nicolás's wording):
   and they cannot ask you; human routes into you from DaimonApp or other
   topics are cancelled, so the human talks to you in your Telegram thread.
   Commands other than /stop and /resume are answered as unavailable.
+  A long answer reaches Telegram as ordered parts within its 4,096-unit
+  limit, each with its own receipt.
 
 ## Open M6 questions (core-spec §5: delete the old engine)
 
