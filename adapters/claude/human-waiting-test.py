@@ -1170,7 +1170,7 @@ class OwedReplies(unittest.TestCase):
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre(tool_use_id="toolu_third"))
 
-    def test_a_refused_message_whose_text_the_harness_dropped_lets_work_go_on(self):
+    def test_a_dropped_answer_is_asked_for_in_a_message_without_tools(self):
         # Claude Code 2.1.346 records each block of a message as its own row and
         # drops the text written beside tool calls. The answer can never reach
         # the transcript, so after one refusal the work goes on; the final text
@@ -1182,9 +1182,14 @@ class OwedReplies(unittest.TestCase):
                       {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}}):
             self.append({"type": "assistant", "isSidechain": False,
                          "message": {"id": "msg_dropped", "stop_reason": "tool_use", "content": [block]}})
-        self.assertIsNone(self.pre(tool_use_id="toolu_second"))
+        refused = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("message with no tool call", refused)
+        self.assertIn("Stop is never held", refused)
+        # The answer in a message without tool calls is recorded and counts.
+        self.says({"type": "text", "text": self.reply()}, reason="end_turn")
+        self.assertIsNone(self.pre(tool_use_id="toolu_after"))
 
-    def test_a_dropped_answer_never_releases_a_later_human_question(self):
+    def test_a_tool_only_message_never_answers_any_question(self):
         # The release covers only the steer whose refused message was recorded
         # without text; a later question owes its own answer and still refuses.
         later = str(uuid4())
@@ -1201,9 +1206,13 @@ class OwedReplies(unittest.TestCase):
             "validUntil": int(time.time() + 600)}))
         self.append({"type": "attachment", "attachment": {"type": "queued_command",
                      "prompt": f"[Gateway original {later}]\n¿Y lo otro?"}})
-        refused = self.pre(tool_use_id="toolu_b")
-        self.assertIsNotNone(refused)
-        self.assertIn(later, refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNotNone(self.pre(tool_use_id="toolu_b"))
+        # A tool-only message never answers A: it stays held after B is answered.
+        self.says({"type": "text", "text": f"[Gateway reply {later}]\nVa.\n[Gateway end reply {later}]"})
+        refused = self.pre(tool_use_id="toolu_c")
+        self.assertIn(self.sid, refused["hookSpecificOutput"]["permissionDecisionReason"])
+        self.says({"type": "text", "text": self.reply()}, reason="end_turn")
+        self.assertIsNone(self.pre(tool_use_id="toolu_d"))
 
     def test_a_refused_message_with_recorded_unmarked_text_still_refuses(self):
         self.owe()

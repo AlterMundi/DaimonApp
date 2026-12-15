@@ -264,7 +264,7 @@ def refused_message_without_text(state_dir, sid, rows):
                    if (row.get("message") or {}).get("id") in messages)
 
 
-def owed_reason(sid, live, human, retried=False):
+def owed_reason(sid, live, human, retried=False, dropped=False):
     who = human or "the human"
     if live:
         how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
@@ -273,6 +273,10 @@ def owed_reason(sid, live, human, retried=False):
         how = f"answer {who} in visible text first"
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
               f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
+    if dropped:
+        return (reason + " Your refused message was recorded without its text: this harness drops text written "
+                "beside tool calls. Write the answer as a message with no tool call; ending the turn there is "
+                "fine (Stop is never held, and an active goal continues the work).")
     if retried:
         # The refused message is recorded now and held no answer that counts:
         # repeating the same call would only be refused again.
@@ -306,19 +310,17 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
         time.sleep(0.05)
     sid, live = unanswered[0]
     retried = refused_call_recorded(state["dir"], sid, rows)
-    # The harness may drop the text of a message that calls tools. A steer is
-    # released only once a call refused for that same steer was recorded after
-    # its original with no visible text at all; every other unanswered steer
-    # (a later human question included) still refuses. The answer stays owed
-    # in the turn's final text, which is recorded and published.
-    held = [(s, l) for s, l in unanswered if not refused_message_without_text(state["dir"], s, rows)]
-    if not held:
-        return None
-    sid, live = held[0]
+    sid, live = unanswered[0]
+    # Claude Code 2.1.346 can drop the text written beside tool calls, so an
+    # answer in such a message never counts. The steer stays held; the next
+    # refusal asks for the answer in a message with no tool call, whose text is
+    # recorded (a Stop is never held, and a goal continues the work after it).
+    dropped = refused_message_without_text(state["dir"], sid, rows)
     retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
             "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
-            "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
+            "dropped_text": dropped,
+            "reason": owed_reason(sid, live, human_name(state["marker"]), retried, dropped)}
 
 
 POLL_BUDGET = 8
@@ -342,6 +344,7 @@ def poll_delivered(text):
         attributes = dict(POLL_ATTRIBUTE.findall(tag.group(1)))
         if attributes.get("nonce") not in nonces:
             continue
+        nonces.discard(attributes["nonce"])  # a nonce marks one outer event only
         if attributes.get("kind") == "task-notification":
             return True
         if attributes.get("kind") == "repl-eval" and attributes.get("status") == "settled":
