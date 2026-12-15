@@ -348,6 +348,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimon-entry"
+version = "0.1.0"
+dependencies = [
+ "daimon-core",
+ "daimon-engine-flag",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "daimon-test-entry"
 version = "0.1.0"
 dependencies = [

@@ -1080,6 +1080,21 @@ impl Core {
 
     // ---- delivery receipts (transports) ----------------------------------
 
+    /// A notice from the core to an address, outside any turn: how an entry
+    /// answers an operation it does not offer (a command it has no
+    /// equivalent for) instead of dropping it or turning it into another one.
+    pub fn notify(
+        &mut self,
+        now: Timestamp,
+        address: crate::model::ReturnAddress,
+        text: String,
+    ) -> Result<(), CoreError> {
+        self.run(now, |core| {
+            core.notice(address, Vec::new(), text);
+            Ok(())
+        })
+    }
+
     /// Deliveries a surface should publish, oldest first.
     pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
         let mut out: Vec<Delivery> = self

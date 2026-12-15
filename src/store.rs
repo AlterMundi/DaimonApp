@@ -338,6 +338,21 @@ pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_
     text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
     seed TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
 
+/// A consultation from the new core whose turn here has ended (see
+/// `Store::engine_flag_obligation_answers`).
+pub struct ObligationAnswer {
+    /// The retained return's dedup (`obligation:<id>`).
+    pub dedup: String,
+    /// The obligation in the ledger.
+    pub obligation: String,
+    /// The local turn that served it.
+    pub turn: i64,
+    /// That turn's status.
+    pub status: String,
+    /// Its final answer, if any.
+    pub answer: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
@@ -1137,6 +1152,44 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Core rewrite entry: consultations from the new core (retained under
+    /// `obligation:<id>`) whose turn here has ended. The turn is the
+    /// latest of the conversation whose prompt names the obligation.
+    pub fn engine_flag_obligation_answers(&self) -> Result<Vec<ObligationAnswer>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let mut q = conn.prepare(
+            "SELECT r.dedup, t.id, t.status, t.assistant_text
+             FROM engine_flag_returns r JOIN sessions s ON s.chat_id=r.chat_id AND s.thread_id=r.thread_id
+             JOIN turns t ON t.id=(SELECT max(t2.id) FROM turns t2 WHERE t2.session_id=s.id
+                 AND instr(t2.prompt, '[obligation ' || substr(r.dedup, 12) || ']') > 0)
+             WHERE r.phase='submitted' AND r.dedup LIKE 'obligation:%' AND t.status<>'running'
+             ORDER BY r.rowid LIMIT 16",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                let dedup: String = r.get(0)?;
+                Ok(ObligationAnswer {
+                    obligation: dedup["obligation:".len()..].to_string(),
+                    dedup,
+                    turn: r.get(1)?,
+                    status: r.get(2)?,
+                    answer: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The consultation's answer is in the ledger: never emitted again.
+    pub fn engine_flag_return_answered(&self, dedup: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.execute(
+            "UPDATE engine_flag_returns SET phase='answered',updated_at=?2 WHERE dedup=?1 AND phase='submitted'",
+            params![dedup, now_string()],
+        )? == 1)
     }
 
     /// The return was handed to a turn: satisfied, never handed again.

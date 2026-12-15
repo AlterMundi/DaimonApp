@@ -622,6 +622,28 @@ impl FlagStore {
         now: u64,
         limit: usize,
     ) -> Result<Vec<JournalEntry>, FlagError> {
+        self.claim_in(engine, None, now, limit)
+    }
+
+    /// As [`FlagStore::claim`], for one conversation only: a host that
+    /// serves one conversation never reserves another's items.
+    pub fn claim_conversation(
+        &mut self,
+        engine: Engine,
+        key: &ConversationKey,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        self.claim_in(engine, Some(key.as_str()), now, limit)
+    }
+
+    fn claim_in(
+        &mut self,
+        engine: Engine,
+        only: Option<&str>,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
         let tx = self.tx()?;
         expire_in(&tx, now)?;
         let found = entries(
@@ -631,9 +653,10 @@ impl FlagStore {
                  WHERE COALESCE((SELECT engine FROM owners o WHERE o.conversation = j.conversation), 'old') = ?1
                    AND NOT EXISTS(SELECT 1 FROM handovers h WHERE h.conversation = j.conversation)
                    AND j.seq > COALESCE((SELECT position FROM cursors c WHERE c.conversation = j.conversation AND c.engine = ?1), 0)
+                   AND (?3 IS NULL OR j.conversation = ?3)
                  ORDER BY j.seq LIMIT ?2"
             ),
-            &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX)],
+            &[&engine.as_str(), &i64::try_from(limit).unwrap_or(i64::MAX), &only],
         )?;
         for e in &found {
             set_cursor(&tx, &e.conversation, engine, e.seq)?;
@@ -657,6 +680,21 @@ impl FlagStore {
                 "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 ORDER BY seq"
             ),
             &[&engine.as_str()],
+        )
+    }
+
+    /// As [`FlagStore::unapplied`], for one conversation only.
+    pub fn unapplied_conversation(
+        &self,
+        engine: Engine,
+        key: &ConversationKey,
+    ) -> Result<Vec<JournalEntry>, FlagError> {
+        entries(
+            &self.conn,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM journal WHERE taken_by = ?1 AND applied = 0 AND conversation = ?2 ORDER BY seq"
+            ),
+            &[&engine.as_str(), &key.as_str()],
         )
     }
 
@@ -692,6 +730,23 @@ impl FlagStore {
         let n = tx.execute(
             "DELETE FROM admissions WHERE engine = ?1",
             params![engine.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(n as u64)
+    }
+
+    /// As [`FlagStore::release_engine_admissions`], for one conversation: a
+    /// host that serves one conversation restarts without touching the
+    /// admissions of another host of the same engine.
+    pub fn release_conversation_admissions(
+        &mut self,
+        engine: Engine,
+        key: &ConversationKey,
+    ) -> Result<u64, FlagError> {
+        let tx = self.tx()?;
+        let n = tx.execute(
+            "DELETE FROM admissions WHERE engine = ?1 AND conversation = ?2",
+            params![engine.as_str(), key.as_str()],
         )?;
         tx.commit()?;
         Ok(n as u64)
