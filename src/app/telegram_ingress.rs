@@ -292,8 +292,19 @@ pub(super) async fn engine_flag_pass(app: &App) {
         deliver_obligation_events(app).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
-        // reservation and its effect) is applied first, then new items.
-        let mut taken = app.shared.engine_flag.unapplied().unwrap_or_default();
+        // reservation and its effect) is applied first, then new items. When
+        // the reserved items cannot be read, nothing new is claimed: a fresh
+        // item would otherwise pass an earlier reserved one (a human Stop)
+        // that this pass never saw.
+        let mut taken = match app.shared.engine_flag.unapplied() {
+            Ok(taken) => taken,
+            Err(error) => {
+                tracing::warn!(
+                    "Reserved engine flag journal items unreadable; nothing new claimed: {error:#}"
+                );
+                return;
+            }
+        };
         let fresh = match app.shared.engine_flag.claim(50) {
             Ok(fresh) => fresh,
             Err(error) => {
