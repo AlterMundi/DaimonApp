@@ -1418,6 +1418,48 @@ def trust_workspace(config, workspace):
 HUMAN_WAITING_ROOT = Path.home() / ".local/state/dm-human-waiting"
 # The running turn's human steers that still owe a visible answer
 # (human-waiting-hook.py refuses main-thread tools until it is written).
+LOOP_GUARD_SPOOL = "loop-guard-alerts.jsonl"
+# After the loop guard's PostToolUse stop, Claude writes no Stop hook and no
+# assistant terminal; once the console settles (or after this bound) the
+# guard's own record closes the turn.
+LOOP_GUARD_SETTLE_SECONDS = 3
+LOOP_GUARD_BOUND_SECONDS = 60
+
+
+def loop_guard_offset(state):
+    try:
+        return (Path(state) / LOOP_GUARD_SPOOL).stat().st_size
+    except OSError:
+        return 0
+
+
+def loop_guard_stopped(state, offset, native):
+    """Whether the console hook recorded a loop-guard stop (tool_loop_stop) of
+    NATIVE after OFFSET in its own spool, and the new offset. The record is
+    written by Gateway's hook (human-waiting-hook.py spool_alert), so this
+    depends on nothing in Claude's transcript format."""
+    path = Path(state) / LOOP_GUARD_SPOOL
+    try:
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size < offset:
+                offset = 0  # replaced spool: read it from its start
+            stream.seek(offset)
+            raw = stream.read()
+    except OSError:
+        return False, offset
+    end = raw.rfind(b"\n") + 1
+    found = False
+    for line in raw[:end].splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("decision") == "tool_loop_stop" and entry.get("session") == native:
+            found = True
+    return found, offset + end
+
+
 STEERS_OWED = "steers-owed.json"
 STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
 # A worker that died without its finally leaves no lasting refusal.
@@ -2708,6 +2750,23 @@ def active_subagents(profile, native, now=None):
         return 0
 
 
+def proven_scope(pool, native, scope, origin):
+    """The persisted proof of the retained scope (account_pool.scope_proof); unreadable state proves nothing."""
+    try:
+        return account_pool.scope_proof(pool, native, scope, origin)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        return None
+
+
+def move_blocked(pool, native, reason):
+    """A needed move refused by the console: bounded, alerted past the bound."""
+    try:
+        return account_pool.move_blocked(pool, native, reason)
+    except (OSError, ValueError, KeyError, sqlite3.Error):
+        # Alert accounting must not change the refusal itself.
+        return None
+
+
 def pooled_account(pool, profile, scope, prior, native, console, *, allow_handoff=True, human_original=None):
     """Select this turn's subscription slot; return (member, scope, moved).
 
@@ -2734,7 +2793,11 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
     if "reason" in member and "handoff" in member and prior and allow_handoff:
         origin, target = member["handoff"]["from"], member["handoff"]["to"]
         # A pre-pool session kept the profile scope; a pooled one is bound to its slot.
+        # A scope recorded by a completed turn on the pinned slot (or, for a
+        # session without one, the scope its last move stored) proves the move
+        # without recomputing it from today's profile or Claude binary.
         if (prior.get("scope") not in (scope, account_scope(scope, origin))
+                and not proven_scope(pool, native, prior.get("scope"), origin)
                 and not matches_previous_handoff(pool, profile, scope, native, origin, prior.get("scope"))):
             if member["handoff"].get("reason") == "headroom":
                 # An early move is optional and its origin is usable: run the
@@ -2766,14 +2829,19 @@ def pooled_account(pool, profile, scope, prior, native, console, *, allow_handof
         if (footer or console.working()) and not release_quota_retry(console, native):
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, "console_writer_busy")
+            move_blocked(pool, native, "console_writer_busy")
             return kept({"reason": "console_writer_busy"}, "console_writer_busy")
         # Whatever the reason for the move, never stop a console someone or
         # something still uses: a typed draft, a running tool, background
         # work, an attached client or active subagents.
         busy = console_in_use(console, profile, native, profile["workspace"])
+        # A background shell is not treated as idle: the screen shows it is
+        # running, not whether it waits for input or still writes, and a
+        # stopped console would kill it. The wait is bounded by an alert.
         if busy:
             if member["handoff"].get("reason") == "headroom":
                 return kept(origin, busy)
+            move_blocked(pool, native, busy)
             return kept({"reason": busy}, busy)
         if member["handoff"].get("reason") == "headroom":
             agents = active_subagents(profile, native)
@@ -2887,6 +2955,10 @@ def main(path):
                 if "resetsAt" in member:
                     refused["nextAccountReset"] = member["resetsAt"]
                 return outcome(refused)
+            # The scope this turn submits (run_turn keeps Gateway's retained
+            # scope unless the account moved); persisted once the turn completes.
+            turn_scope = prior["scope"] if prior and isinstance(prior.get("scope"), str) and not moved else scope
+            pooled_slot = (member["email"], member["configurationDirectory"])
             profile.update(binary=member["binary"], subscriptionEmail=member["email"])
             profile["configurationDirectory"] = member["configurationDirectory"]
             start = dict(start, resumeAlternates=[], ownerAccountContinuation=moved)
@@ -2931,6 +3003,11 @@ def main(path):
                     account_pool.record_limit(pool, native, value["limit"].get("resets_at"))
                 except (OSError, sqlite3.Error):
                     # Quota accounting must not suppress the native outcome.
+                    pass
+            if pool is not None and value.get("phase") == "completed":
+                try:
+                    account_pool.record_session_scope(pool, native, turn_scope, *pooled_slot)
+                except (OSError, ValueError, KeyError, sqlite3.Error):
                     pass
             outcome(value)
 
@@ -3583,6 +3660,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     journal = Journal(transcript)
     turn_rows = journal.rows
     _, event_offset = events_since(console.state, 0)
+    guard_offset = loop_guard_offset(console.state)
+    guard_stopped_at = None
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
@@ -3947,6 +4026,23 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                 "reason": "console_correction_terminal_unconfirmed"})
             if interrupted and time.monotonic() - interrupted_at > 3 and (stop_seen_at or not console.working()):
                 return outcome({"phase": "interrupted", "sessionId": native, "cancelled": []})
+            stopped, guard_offset = loop_guard_stopped(console.state, guard_offset, native)
+            if stopped and guard_stopped_at is None:
+                guard_stopped_at = now
+            if (guard_stopped_at is not None and root_seen and not interrupted and throttled is None
+                    and now - guard_stopped_at >= LOOP_GUARD_SETTLE_SECONDS
+                    and (idle_now(console) or now - guard_stopped_at >= LOOP_GUARD_BOUND_SECONDS)):
+                # The loop guard ended this turn (PostToolUse continue:false):
+                # Claude leaves no Stop hook and no assistant terminal. The
+                # guard's record is the terminal; the session stays resumable
+                # (Gateway stamps the boundary) and the stop was spooled for
+                # the Integradora's alert. The topic is told now, not later.
+                console_notice(profile, f"loop-guard-{start.get('inputId')}",
+                               "El turno se detuvo por el guardián de bucles (el mismo error se repetía). "
+                               "La sesión conserva su trabajo; cualquier mensaje la continúa.")
+                turn_wait_log(console.state)({"event": "loop_guard_stopped", "inputId": start.get("inputId")})
+                return outcome({"phase": "interrupted", "sessionId": native, "cancelled": [],
+                                "reason": "console_loop_guard_stopped"})
             if not console.server_alive():
                 return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_exited"})
             if now >= deadline:

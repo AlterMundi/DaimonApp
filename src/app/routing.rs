@@ -2344,6 +2344,22 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
             Some((caller, a["local_request"].as_str()?.to_string()))
         });
+    // Core rewrite entry (docs/core-rewrite-entry.md): a topic owned by the
+    // new engine never receives an instruction routed by a human from another
+    // surface (DaimonApp, another topic): the new engine has no path to answer
+    // at that origin, and an answer anywhere else is the wrong destination.
+    // Nor, while cross-engine coordination is off, a session request. The
+    // instruction is cancelled before it is journaled (its card shows it), so
+    // nothing reaches the other engine.
+    if app.shared.engine_flag.foreign(i.target)?
+        && (request.is_none() || !app.shared.engine_flag.cross_engine())
+    {
+        tracing::info!(instruction = %i.id, "Routed instruction to a topic on the new engine cancelled before admission");
+        app.shared
+            .store
+            .interaction_cancel_unsent(&i.id, i.human_id)?;
+        return Ok(());
+    }
     // A request its requester withdrew (on either engine) is never sent, a
     // released scheduled one included (review r11). By its id (review r12):
     // the ledger's withdrawal reaches this store's row, with no pass over

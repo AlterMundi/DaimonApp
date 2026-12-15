@@ -26,6 +26,9 @@ pub(crate) fn console_blocked(reason: &str) -> bool {
         "dialog",
         "quota_menu",
         "login",
+        // Every turn of the topic fails before reaching Claude until its
+        // native session is found again: announce at the second one.
+        "topic_native_session_unavailable",
     ]
     .iter()
     .any(|class| reason.contains(class))
@@ -476,6 +479,30 @@ mod tests {
             0,
             "The alert starts no work in the failing topic"
         );
+    }
+
+    #[test]
+    fn an_unavailable_native_session_is_announced_at_the_second_failure() {
+        let (_file, store, topic, general) = fixture();
+        let now = Utc::now().timestamp();
+        let unavailable = "topic_native_session_unavailable";
+        turn(&store, 7, "completed", None);
+        turn(&store, 7, "failed", Some(unavailable));
+        assert!(
+            store
+                .topic_failure_alerts_prepare(100, Some(general), now)
+                .unwrap()
+                .is_empty()
+        );
+        turn(&store, 7, "failed", Some(unavailable));
+        let due = store
+            .topic_failure_alerts_prepare(100, Some(general), now)
+            .unwrap();
+        assert_eq!(due.len(), 1, "Two in a row open an episode for the daimon");
+        assert_eq!(due[0].stage, TopicAlertStage::Open);
+        assert_eq!(due[0].session, topic);
+        assert_eq!(due[0].reason, unavailable);
+        assert_eq!(due[0].failures, 2);
     }
 
     #[test]

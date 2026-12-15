@@ -2702,6 +2702,7 @@ async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, Sessio
     fixture.config.engine_flag = Some(crate::engine_flag::EngineFlagConfig {
         store: fixture.state.join("flag.sqlite"),
         topics: vec!["*".into()],
+        cross_engine: true,
     });
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
     let work = SessionKey::new(HUMAN, Some(5));
@@ -2845,4 +2846,59 @@ async fn a_refusal_whose_cause_write_fails_leaves_the_return_retained_and_retrie
     assert_eq!(flag_return_phase(&fixture), "refused");
     let refused = app.shared.store.engine_flag_returns_refused().unwrap();
     assert!(refused[0].3.contains("8192"), "{refused:?}");
+}
+
+/// Rewrite entry (#1582) on #1576's portable route: a consultation to a
+/// Claude topic is refused with one ledger event and closed, never routed
+/// (its answer has no obligation -> instruction -> turn link on that route).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_consultation_to_a_claude_topic_is_refused_and_closed_never_routed() {
+    let mut fixture = Fixture::new(false, false).with_portable_topics();
+    let (app, work) = flagged_claude_topic(&mut fixture, "an ordinary return").await;
+    app.shared
+        .engine_flag
+        .register_obligation(&crate::engine_flag::obligation(
+            "p1",
+            SessionKey::new(HUMAN, Some(77)),
+            work,
+            "instr-p1",
+            "epoch",
+        ))
+        .unwrap();
+    app.shared
+        .store
+        .engine_flag_return_retain(work, HUMAN, "obligation:p1", "What changed?")
+        .unwrap();
+    for _ in 0..3 {
+        telegram_ingress::deliver_flag_returns(&app).await;
+    }
+    let db = rusqlite::Connection::open(fixture._root.path().join("general.sqlite")).unwrap();
+    let phase: String = db
+        .query_row(
+            "SELECT phase FROM engine_flag_returns WHERE dedup='obligation:p1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "answered");
+    let flag = rusqlite::Connection::open(fixture.state.join("flag.sqlite")).unwrap();
+    let bodies: Vec<String> = flag
+        .prepare("SELECT body FROM obligation_events WHERE obligation='p1'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert!(bodies[0].contains("portable route"), "{bodies:?}");
+    // Never routed: no start carries it; the ordinary return still goes.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        fixture
+            .starts()
+            .iter()
+            .all(|s| !s["text"].as_str().unwrap_or("").contains("What changed?"))
+    );
+    assert_eq!(flag_return_phase(&fixture), "routed");
 }

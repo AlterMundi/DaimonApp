@@ -716,6 +716,14 @@ pub(super) fn tool_call(
                     let selector=args.selector.strip_prefix("/self#").or_else(||args.selector.strip_prefix('#')).unwrap_or(&args.selector);
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
+                    // A topic served by the new engine takes no requests from
+                    // this engine while cross-engine coordination is off (the
+                    // isolated start, docs/core-rewrite-entry.md): refused
+                    // here, before anything is admitted.
+                    if app.shared.engine_flag.refuses_cross_engine(targets[0])? {
+                        return Ok(json!({"kind":"session_request_rejected","admitted":false,
+                            "reason":"The selected topic runs on the new engine, which does not take requests from conversations on this engine yet. Nothing was sent; tell the human to write to that topic directly."}));
+                    }
                     if args.continuation.as_deref().is_some_and(|text| {
                         text.trim().is_empty() || text.trim().len() > crate::store::MAX_CONTINUATION_BYTES
                     }) {

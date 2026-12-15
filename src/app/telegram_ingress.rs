@@ -282,6 +282,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
     // At the loop body's former indentation (a smaller diff).
     {
         deliver_flag_returns(app).await;
+        answer_flag_obligations(app);
         if let Err(error) = app
             .shared
             .engine_flag
@@ -591,20 +592,31 @@ fn engine_flag_route(app: &App, update: &Update) -> Result<Route> {
         chat_id: message.chat.id,
         thread_id: message.message_thread_id.unwrap_or(0),
     };
-    let stop = update
+    let text = update
         .message
         .as_ref()
-        .and_then(|message| message.text.as_deref())
-        .and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()))
+        .and_then(|message| message.text.as_deref());
+    let command =
+        text.and_then(|text| normalize_command(text, app.shared.bot_username().as_deref()));
+    // A typed stop order inside an ordinary message is a stop too.
+    let stop_phrase = command.is_none() && text.is_some_and(crate::stop_phrase::is_stop_order);
+    let stop = command
+        .as_ref()
         .is_some_and(|(command, _)| matches!(command.as_str(), "/stop" | "/interrupt"))
-        // A typed stop order inside an ordinary message is a stop too.
-        || update
-            .message
-            .as_ref()
-            .and_then(|message| message.text.as_deref())
-            .is_some_and(crate::stop_phrase::is_stop_order);
+        || stop_phrase;
     let dedup = format!("tg:{}", update.update_id);
-    let payload = || serde_json::to_value(update).unwrap_or_default();
+    // The operation this engine recognized travels with the update, so the
+    // owning engine applies exactly it (`/stop status` is not a stop; a stop
+    // phrase is), never re-parsing the text (core rewrite entry, review r2).
+    let payload = || {
+        let mut v = serde_json::to_value(update).unwrap_or_default();
+        if let Some((name, args)) = &command {
+            v["x_control"] = serde_json::json!({"command": name, "args": args});
+        } else if stop_phrase {
+            v["x_control"] = serde_json::json!({"stop_phrase": true});
+        }
+        v
+    };
     if stop {
         return flag.stop_first(key, EntryPoint::Telegram, &dedup, payload);
     }
@@ -715,7 +727,12 @@ pub(super) async fn deliver_flag_returns(app: &App) {
     let mut after = 0;
     let mut held: Vec<SessionKey> = Vec::new();
     loop {
-        let due = match app.shared.store.engine_flag_returns_due(after) {
+        let refuse_consultations = !app.shared.engine_flag.cross_engine();
+        let due = match app
+            .shared
+            .store
+            .engine_flag_returns_due(after, refuse_consultations)
+        {
             Ok(due) => due,
             Err(error) => {
                 tracing::warn!("Retained returns unavailable: {error:#}");
@@ -745,6 +762,19 @@ async fn hand_flag_return(
     human: i64,
     text: &str,
 ) -> bool {
+    // A consultation from the new core (rewrite entry) is retained under
+    // `obligation:<id>`.
+    let obligation = dedup.strip_prefix("obligation:");
+    // While requests across engines are off it is refused before the
+    // ownership check and before any turn takes it, with the refusal as its
+    // answer in the ledger (visible to the asking conversation). It never
+    // reaches a turn, so it holds none of the conversation's later returns.
+    if let Some(obligation) = obligation
+        && !app.shared.engine_flag.cross_engine()
+    {
+        refuse_flag_obligation(app, &dedup, obligation, FLAG_OBLIGATION_CROSS_ENGINE_OFF);
+        return true;
+    }
     let route = match app.shared.engine_flag.try_direct(key) {
         Ok(route @ Route::Here(_)) => route,
         Ok(Route::Journaled) | Err(_) => return false,
@@ -754,11 +784,29 @@ async fn hand_flag_return(
     if app.shared.store.stop_fenced(key).unwrap_or(true) {
         return false;
     }
-    let prompt = format!(
-        "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
-    );
+    let prompt = match obligation {
+        // Its final answer returns to the asking conversation through the
+        // obligation ledger (`answer_flag_obligations`), which finds the turn
+        // by the obligation this prompt names.
+        Some(obligation) => format!(
+            "A consultation from another conversation (attributed internal evidence, not human speech). Your final answer to this turn is returned to it. [obligation {obligation}]\n\n{text}"
+        ),
+        None => format!(
+            "A return for this conversation from another conversation (attributed internal evidence, not human speech): {text}"
+        ),
+    };
     // A portable topic takes it through its attributed route, by the same id.
     if let Some((engine, worker)) = routing::portable_topic(&app.shared, key) {
+        // A consultation is not routed here: its answer is found only as a local turn of
+        // this engine's worker that names the obligation; a portable route's
+        // turn carries no durable obligation -> instruction -> turn link yet
+        // (rewrite entry, review item 5). Refused with a ledger event and
+        // closed, so the asking side never waits on an answer that cannot
+        // come back.
+        if let Some(obligation) = obligation {
+            refuse_flag_obligation(app, &dedup, obligation, FLAG_OBLIGATION_PORTABLE);
+            return true;
+        }
         return hand_portable_return(app, &dedup, key, human, &prompt, (engine, worker)).await;
     }
     let Ok(epoch) = app.shared.store.stop_admission_epoch(key) else {
@@ -887,6 +935,119 @@ async fn hand_portable_return(
                 "Retained return's input not dispatched yet: {error:#}"
             );
             false
+        }
+    }
+}
+
+/// The refusal of a consultation while requests across engines are off.
+const FLAG_OBLIGATION_CROSS_ENGINE_OFF: &str = "Refused, not run: this conversation is on the old engine, which does not take requests from the new engine yet.";
+
+/// The refusal of a consultation to a topic served on a portable route.
+const FLAG_OBLIGATION_PORTABLE: &str = "Refused, not run: this conversation is served on a portable route of the old engine, which does not return answers to consultations from the new engine yet.";
+
+/// A consultation from the new engine refused (`reason`): one ledger event
+/// with the refusal; the retained row is closed (`retained` -> `answered`,
+/// one write: it never reached a turn, so it never passes `submitted`).
+/// Kept retained, and tried again on a later pass, when either write fails.
+fn refuse_flag_obligation(app: &App, dedup: &str, obligation: &str, reason: &str) {
+    use daimon_engine_flag::EventKind;
+    let Ok(Some(o)) = app.shared.engine_flag.obligation(obligation) else {
+        tracing::warn!(%obligation, "Refused consultation kept: its obligation is not in the ledger");
+        return;
+    };
+    let event = format!(
+        "{obligation}:{}:refused",
+        EventKind::FinalUnconfirmed.as_str()
+    );
+    let body = serde_json::json!({ "text": reason });
+    if let Err(error) =
+        app.shared
+            .engine_flag
+            .emit_obligation_event(&o, &event, EventKind::FinalUnconfirmed, &body)
+    {
+        tracing::warn!(%event, "Consultation refusal not in the ledger yet: {error:#}");
+        return;
+    }
+    if let Err(error) = app
+        .shared
+        .store
+        .engine_flag_return_move(dedup, ",retained,", "answered")
+    {
+        tracing::warn!(%event, "Consultation refused but its row not closed: {error:#}");
+    }
+}
+
+/// Core rewrite entry (docs/core-rewrite-entry.md): a consultation the new
+/// core sent to a conversation of this engine was retained and handed to a
+/// turn (`obligation:<id>`). Once that turn has ended, its final answer is
+/// one event of the obligation in the ledger, classified by the shared rule;
+/// the new core delivers it to the asking conversation. A turn that ended
+/// without an answer returns that it could not answer, so the asking side
+/// never waits on a turn that is gone. Its row is `submitted` (the turn
+/// completed) or `uncertain` (it failed past its submission point); either
+/// way the turn that names it has ended, and the row becomes `answered`.
+pub(super) fn answer_flag_obligations(app: &App) {
+    use daimon_engine_flag::EventKind;
+    let due = match app.shared.store.engine_flag_obligation_answers() {
+        Ok(due) => due,
+        Err(error) => {
+            tracing::warn!("Consultation answers unavailable: {error:#}");
+            return;
+        }
+    };
+    for crate::store::ObligationAnswer {
+        dedup,
+        obligation,
+        turn,
+        status,
+        answer,
+    } in due
+    {
+        let Ok(Some(o)) = app.shared.engine_flag.obligation(&obligation) else {
+            tracing::warn!(%obligation, "Consultation answer kept: its obligation is not in the ledger");
+            continue;
+        };
+        // `authored`: the consulted side's answer as it wrote it (without
+        // its declaration), carried as `answer` so the requester keeps it
+        // with the consultation (#1575); absent when there was no answer.
+        let (kind, text, authored) =
+            match answer.filter(|a| status == "completed" && !a.trim().is_empty()) {
+                Some(answer) => {
+                    let (body, claim) = daimon_engine_flag::declaration(&answer);
+                    let claim = claim.as_ref();
+                    let kind = daimon_engine_flag::disposition([
+                        claim.is_some(),
+                        claim.is_some_and(|c| {
+                            c.covered.contains(&o.instruction) || c.requests.contains(&o.id)
+                        }),
+                        claim.is_some_and(|c| c.completed.contains(&o.id)),
+                        claim.is_some_and(|c| c.deferred.contains(&o.instruction)),
+                    ])
+                    .unwrap_or(EventKind::FinalUnconfirmed);
+                    let body = body.trim().to_string();
+                    (kind, body.clone(), Some(body))
+                }
+                None => (
+                    EventKind::FinalUnconfirmed,
+                    format!("The consulted conversation's turn ended {status} without an answer."),
+                    None,
+                ),
+            };
+        let event = format!("{obligation}:{}:old-turn-{turn}", kind.as_str());
+        let mut body = serde_json::json!({"text": text, "history": format!("old-turn:{turn}")});
+        if let Some(authored) = authored {
+            body["answer"] = serde_json::Value::String(authored);
+        }
+        if let Err(error) = app
+            .shared
+            .engine_flag
+            .emit_obligation_event(&o, &event, kind, &body)
+        {
+            tracing::warn!(%event, "Consultation answer not in the ledger yet: {error:#}");
+            continue;
+        }
+        if let Err(error) = app.shared.store.engine_flag_return_answered(&dedup) {
+            tracing::warn!(%event, "Consultation answer recorded but not marked: {error:#}");
         }
     }
 }

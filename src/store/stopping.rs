@@ -573,7 +573,7 @@ mod tests {
             .engine_flag_return_retain(other, 100, "ret:b", "for the other topic")
             .unwrap();
         let due = |s: &Store| -> Vec<String> {
-            s.engine_flag_returns_due(0)
+            s.engine_flag_returns_due(0, false)
                 .unwrap()
                 .into_iter()
                 .map(|r| r.1)

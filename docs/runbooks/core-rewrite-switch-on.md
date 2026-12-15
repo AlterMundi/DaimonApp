@@ -1,0 +1,169 @@
+# Runbook: switch on #Rewrite on the new core
+
+Design: [core-rewrite-entry](../core-rewrite-entry.md). Record cg-361995bc.
+Run by CompAII after SabioAstra's review of the PR and the seed. Nothing in
+this runbook touches any other topic; every other conversation stays on the
+old engine.
+
+Placeholders: `CHAT=160773344`, `THREAD` (from the creation result),
+`KEY=$CHAT:$THREAD`, `PKG` (the release package), `ST=~/.local/state/daimon-rewrite`.
+
+## 0. Preconditions
+
+```sh
+df -BG /srv | tail -1                                    # >= 100 GB free after the build
+R=$(readlink -f /srv/development/debian/releases/daimon-gateway/current)
+grep -A3 '^\[engine_flag\]' $R/gateway.toml             # a store is configured
+FLAG=$(sed -nE 's/^store *= *"(.*)"/\1/p' $R/gateway.toml | head -1)
+```
+
+- The serving Gateway must include this PR's old-engine change
+  (`answer_flag_obligations`), or #Rewrite cannot get answers from old
+  topics it consults (requirement 3). Without it, deploy a release from
+  master after the merge (the usual `daimon_deploy.py gateway tag/build/deploy`).
+- The Gateway's `[engine_flag]` already names a store (today the M5 store).
+  No `topics` entry is needed for #Rewrite: an owner record engages the flag
+  for its key. `cross_engine` stays absent or `false` (isolated start): the
+  serving release must include this PR, which refuses requests across
+  engines before admission and cancels human routes into #Rewrite.
+- Do not enable `cross_engine` (Gateway or entry) before review item 5 of
+  #1582 and #1576 are merged.
+
+## 1. Package
+
+```sh
+W=/srv/development/debian/worktrees/core-rewrite-entry   # or a fresh worktree of master after the merge
+C=$(git -C $W rev-parse --short=8 HEAD)
+(cd $W && CARGO_TARGET_DIR=/srv/development/debian/build/rewrite-entry-target \
+  cargo build --locked --release -p daimon-entry -p daimon-adapter-claude -p daimon-engine-flag)
+PKG=/srv/development/debian/releases/daimon-core/rewrite-$C
+mkdir -p $PKG/bin $PKG/scripts $PKG/seed
+cp /srv/development/debian/build/rewrite-entry-target/release/{daimon-entry,daimon-claude-adapter,daimon-engine-flag} $PKG/bin/
+cp $W/scripts/m5/telegram_relay.py $PKG/scripts/
+cp $W/docs/rewrite-seed.md $PKG/seed/
+(cd $PKG && sha256sum bin/* scripts/* seed/* > release.sha256)
+```
+
+## 2. Create the topic (the human's original is required)
+
+Use Nicolás's newer go-ahead as the creation original; the older one is the
+fallback. A receipt stays valid only until the Refactor topic's Claude
+session is renewed: if both are refused, ask Nicolás for a fresh message in
+Refactor and use its update id. Do not invent one.
+
+```sh
+G="$R/daimon-gateway --control $R/gateway.toml"
+$G creation empty '{"input_ref": 674090960, "origin_topic": 444167, "name": "Rewrite",
+  "reason": "First conversation on the new core: continues the migration (Nicolás, 2026-12-13)",
+  "empty_profile": {"harness": "claude"}, "context_selectors": []}'
+#   fallback input_ref: 674090954 (update of message 141093)
+$G creation status-original 674090960                   # phase ready, topic THREAD
+```
+
+The model (Opus, latest) and effort (medium) are the new core's: they are set
+in the entry's adapter arguments (step 4), not by the old profile.
+
+## 3. The owner record: new from creation
+
+Immediately after creation, before anyone writes in the topic:
+
+```sh
+sqlite3 -readonly ~/.local/share/daimon-gateway/state.sqlite \
+  "SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=$CHAT AND s.thread_id=$THREAD"   # 0
+$PKG/bin/daimon-engine-flag "$FLAG" assign $KEY new      # {"engine":"new","revision":0,...}
+$PKG/bin/daimon-engine-flag "$FLAG" owner $KEY           # new, revision 0
+```
+
+(The state path is the Gateway's `[store]`; read it from `$R/gateway.toml`
+if it differs.) `assign` refuses a key with anything journaled. If the old
+store shows a turn for the topic, stop: the old engine served it; create a new
+topic instead (no return).
+
+## 4. Configuration and services
+
+`TOKEN_FILE` is TeleDaimon's bot token file
+(`sed -nE 's/^bot_token_file *= *"?([^"]*)"?/\1/p' $R/teledaimon.toml`).
+`SEAT` is the Claude config directory of one pool seat with quota
+(the M5 runs used `~/.local/state/claude-altermundi/ai004/config`).
+
+```sh
+mkdir -p $ST
+cat > $ST/entry.json <<EOF
+{
+  "dir": "$ST/core",
+  "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "sdk", "args": [
+    "--native", "$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)",
+    "--option", "model=opus", "--option", "effort=medium",
+    "--env", "CLAUDE_CONFIG_DIR=$SEAT", "--env", "HOME=$HOME",
+    "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
+  "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
+  "remote": [],
+  "cross_engine": false,
+  "flag_store": "$FLAG",
+  "telegram": "http://127.0.0.1:18797/bot",
+  "telegram_pacing_ms": 1000,
+  "status": "127.0.0.1:18798",
+  "ready_file": "$ST/ready.json",
+  "human": "$CHAT", "being": "CompAII", "embodiment": "ITACA",
+  "core": {"turn_deadline_ms": 3600000, "consultation_deadline_ms": 7200000}
+}
+EOF
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PKG/scripts/telegram_relay.py \
+  --token-file "$TOKEN_FILE" --listen 127.0.0.1:18797 --chat $CHAT --thread $THREAD --log $ST/relay.log
+systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure $PKG/bin/daimon-entry $ST/entry.json
+curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
+```
+
+The seed is read only when the conversation is created in the entry's store,
+i.e. on the first start. A second entry for the same key refuses to start
+(writer lock beside the flag store).
+
+## 5. Verify the requirements
+
+**1. One writer, one entry.**
+- `daimon-engine-flag $FLAG owners` names $KEY `new`; the entry log shows no
+  refusal; `journalctl --user -u daimon-rewrite`.
+- Nicolás writes one message in #Rewrite (Telegram): the reply comes in the
+  thread, replying to it; `$FLAG journal $KEY` shows the update journaled
+  and applied; the old store has 0 turns for the topic.
+- Interruption: `systemctl --user stop daimon-rewrite`, a message is sent,
+  nothing answers, `journal $KEY` shows it unapplied; start the unit: it is
+  answered once.
+
+**2. A first turn that continues the work.**
+- The first reply shows the seed was read (it names the repo, the open PRs
+  and the next task); ask it to open `docs/core-rewrite-entry.md` and the
+  worktree, and to answer about them.
+- `systemctl --user restart daimon-rewrite`; `curl -s 127.0.0.1:18798/v1/observe`
+  shows the same `native_session` for $KEY before and after; the next human
+  message is an original with `author.kind = human` and its literal text.
+
+**3. Isolated start (coordination off).**
+- From the Integradora, a `session_request` to #Rewrite (selector `tTHREAD`)
+  is answered `session_request_rejected` with the reason; `$FLAG journal $KEY`
+  shows no session_request item.
+- In #Rewrite, ask it to consult another topic: it answers that the
+  consultation was refused; `$FLAG journal` of that topic shows nothing.
+- `/status` in #Rewrite: one "not available" notice; the topic keeps serving.
+- A message routed to #Rewrite from DaimonApp shows as cancelled there; no
+  Telegram post in #Rewrite.
+- The exchange both ways stays for when `cross_engine` is enabled (after
+  review item 5 and #1576), measured as `tests/core_journeys/j_rewrite_entry.py`
+  does.
+
+## 6. Disable the entry for #Rewrite (rollback of the switch-on only)
+
+There is no way back to the old engine (Nicolás, 2026-12-13). To take
+#Rewrite out of service without touching any other topic:
+
+```sh
+systemctl --user stop daimon-rewrite daimon-rewrite-relay
+```
+
+The owner record stays `new`: the old engine keeps journaling #Rewrite's
+items and serves nothing there (one writer, nothing lost). Starting the units
+again applies what was held, once. If #Rewrite must be abandoned, say so in
+the topic and create a new one; never `assign` it to `old` or run R3 on it.
+A Gateway release without `[engine_flag]` must not be deployed while the
+record exists (that release would serve #Rewrite beside the entry).

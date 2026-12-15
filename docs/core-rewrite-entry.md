@@ -1,0 +1,138 @@
+# The production entry of the new core (#Rewrite)
+
+Status: built and tested in isolation (this PR); not deployed. Record
+cg-361995bc. Decision (Nicolás, 2026-12-13): the migration does not go back,
+so there is no backward compatibility; a new topic, #Rewrite, starts on the
+new core with a context seed and continues the migration from there; the
+other topics move one at a time later, without return, and topics on the two
+engines must keep working together.
+
+## What it is
+
+`crates/daimon-entry` (binary `daimon-entry`, ~1,300 lines) hosts the new
+core (`crates/daimon-core`) for the conversations the engine flag names
+`new`. Today that is exactly one conversation, configured by key
+(`CHAT:THREAD`). It reuses what exists and adds no new mechanism:
+
+| Need | Reused |
+|---|---|
+| One owner from creation | The flag's owner record: `daimon-engine-flag STORE assign KEY new` (new CLI verb over the existing `FlagStore::assign`), refused once anything of the key is recorded |
+| Telegram and DaimonApp reach the same owner | The old engine stays the only Telegram poller and DaimonApp backend; every one of its entry points already resolves the owner from the flag (M4) and journals the conversation's items for `new` |
+| Ingress held while the entry is down, recovered there | The flag's ingress journal: claim, apply once under the transport's key, ack; reserved-and-unapplied items are applied again on start. A pass whose reserved items cannot be read is aborted before any fresh claim (and no ledger work runs), so a reserved Stop is never overtaken; an item the host did not answer stays pending (review r4) |
+| Reply to the surface it came from | The core's return address; Telegram replies go through the M5 loopback relay (`scripts/m5/telegram_relay.py`, token in a file, only this chat and thread). A long answer is written by the core as ordered, Unicode-safe parts within Telegram's 4,096 UTF-16-unit limit (`daimon_core::segment`), each a delivery with the answer's destination and coverage and its own receipt, before anything is posted; the covered original settles only once every part is published, and a part is never reposted after a restart or an ambiguous answer (review r4) |
+| Requests across engines | The obligation ledger (ADR 0008, r8-r12) in both directions (below) |
+| The harness | The Claude contract adapter (`adapters/claude-contract`, `sdk` profile), now also taking `--option effort=...` |
+| First-turn context | The core's continuity seed (`select_harness(.., seed)`): given to the first native session only. A start that finds the conversation created but with no harness (the process died between the two commits) binds it then, with the seed; a bound session is never selected or seeded again (review r4) |
+
+What it deliberately does not have: R2/R3 routes, handover holds, a way
+back, direct Telegram polling, a web ingress, drafts and reactions (the
+projection of a running turn), media reading (#1554), pool rotation.
+
+## One writer
+
+The entry takes an exclusive lock for its conversation key (a file beside the
+flag store's canonical path, `<store>.writer-<key>.lock`, so a symlink or another spelling of the same store takes the same lock) before it opens anything: a second
+entry for the same key refuses to start, whatever its directory. It refuses
+to start unless the flag names `new` the owner of its key and no handover is
+open. It reserves, confirms and releases journal items and direct admissions
+of its own key only (`claim_conversation`, `unapplied_conversation`,
+`release_conversation_admissions`): another conversation the new engine owns
+belongs to its own entry. The old engine never serves the key once the
+record exists (its entry points journal instead of accepting). The record is
+written right after the topic is created and before any human message
+(runbook); `assign` refuses a key with anything journaled.
+
+## Ingress (`src/ingress.rs`)
+
+| Journal item (from the old engine) | Becomes |
+|---|---|
+| Telegram update in the home thread | Human original `tg:UPDATE`, author the Telegram user, answered in the thread replying to the message; media are answered with a note (#1554) instead of dropped |
+| Exactly `/stop` (or `/interrupt`), `/resume`, as the old engine recognized them (`x_control` in the journaled update: its `normalize_command` result, case and spaces normalized, or `stop_phrase` for a stop typed inside a message) | The conversation's stop (ledger withdrawals first, review r11) or resume, applied once by the journal key |
+| Any other command or subcommand (`/status`, `/stop status`, `/stop release`), a control the old engine did not name, a web control | A notice at the home, once: "... is not available in this conversation yet ... keeps serving". No state change |
+| A Telegram update without `x_control` (a caption "/resume", any command-looking text) | An ordinary message. State changes only on an operation the old engine recognized; there is no fallback parse (switch-on requires a Gateway with this PR) |
+| Instruction routed by a human from another surface (DaimonApp, another topic) | Cancelled by the old engine before it is journaled (`routing::dispatch`), in both modes; the entry refuses one that still arrives. The new engine has no path to answer at that origin, and answering anywhere else is the wrong destination |
+| Session request of an old-engine conversation (`obligation`, `from`) | Coordination off: refused by the old engine before admission (the tool's answer says so); one that still arrives gets a refusal event. On: an original attributed to that conversation, answered internally |
+| Consultation return (`consultation`) | On: closes the consultation once, keeping the consulted side's answer as authored (`answer`, #1575) when the old engine supplies it, none otherwise. Off: refused |
+
+## Cross-engine coordination is a switch
+
+`cross_engine` in the entry's configuration and in the Gateway's
+`[engine_flag]` section, **off by default** (the isolated start). Off:
+
+- the old engine refuses a `session_request` to a topic another engine owns
+  before admitting it, with the reason in the tool's answer; and cancels a
+  routed instruction to such a topic before it is journaled;
+- the entry keeps no reachable copy of old-engine conversations, so the
+  core refuses #Rewrite's `consult` before it opens (the harness sees the
+  refusal); `remote` is ignored;
+- a consultation that still reaches the old engine is answered with a
+  refusal event, never handed to a turn (checked before the ownership check
+  and the direct admission; the retained row goes `retained` → `answered`
+  in one write), also while a Stop holds the topic's other returns (#1580).
+  It holds none of the conversation's later returns.
+
+On, the exchange both ways below is live; SabioAstra's item 5 of the #1582
+review (a durable obligation → instruction → turn link on both old routes,
+and the ledger's per-event decision for Stop and redelivery) must be done
+before it is switched on in production.
+
+## Telegram writes
+
+The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
+known-unsent write is owed again (no connection, or a 429); anything else (a
+relay 502 after Telegram accepted, a lost answer, another refusal) leaves the
+delivery uncertain, never re-posted by itself.
+
+A transient core failure leaves the item reserved; the conversation's later
+items wait (order kept).
+
+## Requests across engines (`src/ledger.rs`)
+
+- **Old asks new** (the Integradora asks #Rewrite): the old engine registers
+  the obligation and journals the instruction (existing M4 code). The entry
+  emits one ledger event per logical answer, classified by the shared rule;
+  the old engine delivers it to the requester (existing code).
+- **New asks old** (#Rewrite consults the Integradora): the old-engine
+  conversations #Rewrite may consult are listed in `remote`; the entry keeps
+  a retired copy of each in its core, so the core's `consult` controller op
+  accepts them. Each open consultation becomes an obligation
+  (`consult:<key>:<consultation>`, author `{"kind": "consultation"}`) and one
+  journal item for the old engine with dedup `obligation:<id>`.
+  **Old-engine addition (this PR, ~90 lines):** the old engine already
+  retains such an item and hands it to a turn of the target conversation; the
+  turn's prompt now names the obligation, and once that turn has ended its
+  final answer (or "ended without an answer") is emitted as one ledger event
+  (`answer_flag_obligations` in `src/app/telegram_ingress.rs`). The row is
+  handed like any retained return (#1576: retained → handing → queued →
+  submitting → submitted, or uncertain when the turn failed past its
+  submission point); a `submitted` or `uncertain` row whose turn ended
+  becomes `answered`. The entry
+  delivers the event: the consultation closes once and its return is a turn
+  of #Rewrite; the receipt is the return original. A redelivery after a lost
+  receipt finds the same return. A stop withdraws the obligation first; a
+  later answer is receipted `suppressed:request withdrawn` and never read,
+  also after resume.
+
+## Evidence
+
+`tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
+old engine): the exchange both ways with counts, a lost ledger receipt, a lost
+journal ack across a restart (same native session, seed given once, next
+message a literal human original), Stop/Resume with a return pending.
+Results in the receipt `rewrite-entry-20261213.md`.
+
+## Limits (follow-ups)
+
+1. **A human message routed to #Rewrite from DaimonApp or another topic is
+   cancelled** (its card shows it); the human writes to #Rewrite in its
+   Telegram thread. Answering at the origin needs an old-engine path that
+   records a foreign answer as the routed instruction's delivery.
+2. **Coordination on** needs review item 5 first (see above). Consulting
+   an old topic served on a portable route (Claude and the other foreground
+   engines) is refused with a ledger event and closed, never routed: #1576
+   carries ordinary retained returns on that route, but the consultation's
+   answer is found only as a local Codex turn that names the obligation, and
+   the portable route has no durable obligation → instruction → turn link
+   yet (item 5).
+3. P2: drafts, reactions, account rotation; media are answered with a note
+   and not read (#1554).

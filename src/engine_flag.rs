@@ -73,6 +73,13 @@ pub struct EngineFlagConfig {
     /// holds the handover's rest.
     #[serde(default)]
     pub topics: Vec<String>,
+    /// Requests across engines through the obligation ledger (session
+    /// requests to a conversation another engine owns, consultations from
+    /// it). Off (the default; the isolated start of #Rewrite,
+    /// docs/core-rewrite-entry.md): such a request is refused before it is
+    /// accepted, with the refusal visible to the requester.
+    #[serde(default)]
+    pub cross_engine: bool,
 }
 
 /// Where an entry point hands an item.
@@ -90,6 +97,8 @@ pub(crate) struct EngineFlag {
     store: Option<Mutex<FlagStore>>,
     /// Opted-in conversations (`EngineFlagConfig::topics`).
     topics: std::collections::BTreeSet<String>,
+    /// `EngineFlagConfig::cross_engine`.
+    cross_engine: bool,
 }
 
 /// The flag's name for a topic.
@@ -127,6 +136,7 @@ impl EngineFlag {
         Self {
             store: None,
             topics: std::collections::BTreeSet::new(),
+            cross_engine: false,
         }
     }
 
@@ -144,11 +154,31 @@ impl EngineFlag {
         Ok(Self {
             store: Some(Mutex::new(store)),
             topics: config.topics.iter().cloned().collect(),
+            cross_engine: config.cross_engine,
         })
     }
 
     pub(crate) fn enabled(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// Whether requests across engines are taken (`cross_engine`).
+    pub(crate) fn cross_engine(&self) -> bool {
+        self.cross_engine
+    }
+
+    /// True when another engine owns the conversation (its record names it).
+    pub(crate) fn foreign(&self, k: SessionKey) -> Result<bool> {
+        Ok(self
+            .with(|s| s.owner(&key(k)))?
+            .is_some_and(|o| o.engine != Engine::Old))
+    }
+
+    /// True when a request from this engine to the conversation must be
+    /// refused before it is accepted: another engine owns it and requests
+    /// across engines are off.
+    pub(crate) fn refuses_cross_engine(&self, k: SessionKey) -> Result<bool> {
+        Ok(!self.cross_engine && self.foreign(k)?)
     }
 
     /// True when the flag applies to the conversation: opted in, an owner
@@ -348,6 +378,11 @@ impl EngineFlag {
         Ok(())
     }
 
+    /// One obligation of the ledger by its id (none without a flag).
+    pub(crate) fn obligation(&self, id: &str) -> Result<Option<Obligation>> {
+        Ok(self.with(|s| s.obligation(id))?.flatten())
+    }
+
     /// Records an obligation this engine hands to the other one.
     pub(crate) fn register_obligation(&self, obligation: &Obligation) -> Result<()> {
         if !self.obligation_engaged(obligation)? {
@@ -478,6 +513,7 @@ mod tests {
         let f = EngineFlag::open(Some(&EngineFlagConfig {
             store: path.clone(),
             topics: vec![key(K).as_str().to_string()],
+            cross_engine: false,
         }))
         .unwrap();
         assert_eq!(
@@ -541,12 +577,43 @@ mod tests {
     /// ledger, no pending event. The first owner record engages it for that
     /// conversation only.
     #[test]
+    fn a_topic_of_the_new_engine_is_refused_cross_engine_requests_unless_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let rewrite = SessionKey {
+            chat_id: -1001,
+            thread_id: 77,
+        };
+        FlagStore::open(&path)
+            .unwrap()
+            .assign(&key(rewrite), Engine::New, now())
+            .unwrap();
+        for (cross_engine, refused) in [(false, true), (true, false)] {
+            let f = EngineFlag::open(Some(&EngineFlagConfig {
+                store: path.clone(),
+                topics: Vec::new(),
+                cross_engine,
+            }))
+            .unwrap();
+            assert!(f.foreign(rewrite).unwrap());
+            assert_eq!(f.refuses_cross_engine(rewrite).unwrap(), refused);
+            // A topic of this engine is never refused.
+            let ours = SessionKey {
+                chat_id: -1001,
+                thread_id: 78,
+            };
+            assert!(!f.refuses_cross_engine(ours).unwrap());
+        }
+    }
+
+    #[test]
     fn without_an_owner_or_an_opt_in_the_flag_is_inert() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flag.sqlite");
         let f = EngineFlag::open(Some(&EngineFlagConfig {
             store: path.clone(),
             topics: Vec::new(),
+            cross_engine: false,
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {

@@ -352,6 +352,21 @@ pub(crate) const ENGINE_FLAG_HISTORY: &str = "CREATE TABLE IF NOT EXISTS engine_
     text TEXT NOT NULL, turns TEXT NOT NULL, state TEXT NOT NULL, carried_turn INTEGER, consumed_turn INTEGER,
     seed TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(handover, session_id))";
 
+/// A consultation from the new core whose turn here has ended (see
+/// `Store::engine_flag_obligation_answers`).
+pub struct ObligationAnswer {
+    /// The retained return's dedup (`obligation:<id>`).
+    pub dedup: String,
+    /// The obligation in the ledger.
+    pub obligation: String,
+    /// The local turn that served it.
+    pub turn: i64,
+    /// That turn's status.
+    pub status: String,
+    /// Its final answer, if any.
+    pub answer: Option<String>,
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     presentation_reader: Mutex<Connection>,
@@ -1133,20 +1148,29 @@ impl Store {
     /// Retained returns not yet handed to a turn, oldest first, after
     /// `after` (a rowid: the caller pages through all of them, so returns of
     /// conversations it cannot serve now never starve the others).
-    pub fn engine_flag_returns_due(&self, after: i64) -> Result<Vec<FlagReturnRow>> {
+    pub fn engine_flag_returns_due(
+        &self,
+        after: i64,
+        refuse_consultations: bool,
+    ) -> Result<Vec<FlagReturnRow>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(ENGINE_FLAG_RETURNS)?;
         // A topic's durable Stop holds its retained returns (crosscheck 7c):
-        // none is selected until the human resumes or releases it.
+        // none is selected until the human resumes or releases it. A
+        // consultation refused while requests across engines are off
+        // (`refuse_consultations`) is selected anyway: it is refused before
+        // any turn (rewrite entry), so the asking side is not kept waiting on
+        // a stop of the consulted topic.
         let mut q = conn.prepare(&format!(
             "SELECT r.rowid,r.dedup,r.chat_id,r.thread_id,r.human_id,r.text FROM engine_flag_returns r WHERE r.phase='retained'
              AND r.rowid>?1
-             AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=r.chat_id AND s.thread_id=r.thread_id AND {})
+             AND (NOT EXISTS(SELECT 1 FROM sessions s WHERE s.chat_id=r.chat_id AND s.thread_id=r.thread_id AND {})
+                  OR (?2 AND r.dedup LIKE 'obligation:%'))
              ORDER BY r.rowid LIMIT 16",
             stopping::FENCED
         ))?;
         let rows = q
-            .query_map([after], |r| {
+            .query_map(params![after, refuse_consultations], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -1162,11 +1186,52 @@ impl Store {
         Ok(rows)
     }
 
+    /// Core rewrite entry: consultations from the new core (retained under
+    /// `obligation:<id>`) whose turn here has ended. The turn is the
+    /// latest of the conversation whose prompt names the obligation. The
+    /// row is `submitted` (its turn completed) or `uncertain` (it failed
+    /// past its submission point): an ended turn is answered either way, so
+    /// the asking side never waits on a turn that is gone.
+    pub fn engine_flag_obligation_answers(&self) -> Result<Vec<ObligationAnswer>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute_batch(ENGINE_FLAG_RETURNS)?;
+        let mut q = conn.prepare(
+            "SELECT r.dedup, t.id, t.status, t.assistant_text
+             FROM engine_flag_returns r JOIN sessions s ON s.chat_id=r.chat_id AND s.thread_id=r.thread_id
+             JOIN turns t ON t.id=(SELECT max(t2.id) FROM turns t2 WHERE t2.session_id=s.id
+                 AND instr(t2.prompt, '[obligation ' || substr(r.dedup, 12) || ']') > 0)
+             WHERE r.phase IN ('submitted','uncertain') AND r.dedup LIKE 'obligation:%' AND t.status<>'running'
+             ORDER BY r.rowid LIMIT 16",
+        )?;
+        let rows = q
+            .query_map([], |r| {
+                let dedup: String = r.get(0)?;
+                Ok(ObligationAnswer {
+                    obligation: dedup["obligation:".len()..].to_string(),
+                    dedup,
+                    turn: r.get(1)?,
+                    status: r.get(2)?,
+                    answer: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The consultation's answer is in the ledger: never emitted again
+    /// (`submitted` or `uncertain` -> `answered`).
+    pub fn engine_flag_return_answered(&self, dedup: &str) -> Result<bool> {
+        self.engine_flag_return_move(dedup, ",submitted,uncertain,", "answered")
+    }
+
     /// Moves a retained return, by its stable id (its dedup), to `to` when
     /// its phase is one of `from` (`,a,b,`). Phases: `retained` → `handing`
     /// (before the worker channel) → `queued` (in it, in memory) →
     /// `submitting` (durable, before the native write) → `submitted`;
     /// back to `retained` when known unsent, `uncertain` when possibly sent.
+    /// A consultation (`obligation:<id>`) ends `answered`: from `retained`
+    /// when refused before any turn, from `submitted` or `uncertain` once its
+    /// turn's answer is in the ledger.
     pub fn engine_flag_return_move(&self, dedup: &str, from: &str, to: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         Ok(conn.execute(

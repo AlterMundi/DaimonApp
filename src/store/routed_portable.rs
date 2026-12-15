@@ -2730,6 +2730,12 @@ impl Store {
                 FROM turns p JOIN turns t ON t.id=?1 AND t.session_id=p.session_id
                 WHERE p.id<t.id AND p.id>?4 AND p.execution_harness='claude'
                   AND p.execution_generation=t.execution_generation
+                  -- A failed turn whose original never settled past 'accepted'
+                  -- (its worker died before an outcome) has no boundary of its
+                  -- own: it never shadows the scope's last completed turn.
+                  AND NOT (p.status='failed' AND EXISTS(SELECT 1 FROM interaction_instructions a
+                        WHERE a.session_id=p.session_id AND a.phase='accepted'
+                          AND json_extract(a.doc,'$.local_turn')=p.id))
                   AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key='claude_console_unreleased:'||p.id
                         AND value=json_quote(p.resident_attempt))
                   AND (p.execution_native_scope='resume_unavailable'
@@ -8597,6 +8603,90 @@ mod tests {
         .unwrap();
         assert!(!super::super::session_requests::current_bound_turn_on(&conn, &parent).unwrap());
         assert!(!matches(Some(&expected), &scope, &body));
+    }
+
+    #[test]
+    fn a_failed_turn_left_accepted_never_shadows_the_last_completed_turn() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let defaults = super::super::tests::defaults();
+        let store = Store::open(file.path(), &[100], &defaults).unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let session = store.ensure_session(key, 100, &defaults).unwrap();
+        let body =
+            serde_json::json!({"beingRef":"same","embodimentId":"same","incarnationId":"same"});
+        let scope = "a".repeat(64);
+        let record = |status: &str, scope: &str, native: Option<&str>| {
+            let native = native
+                .map(str::to_string)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let conn = store.conn.lock().unwrap();
+            let local = conn.query_row(
+                "INSERT INTO turns (session_id,from_user_id,prompt,status,started_at,native_thread_id,
+                     execution_harness,execution_generation,execution_native_scope,execution_body)
+                 VALUES (?1,100,'shadow test',?2,'2026-12-15',?3,'claude','same',?4,?5) RETURNING id",
+                params![session.id, status, &native, scope, body.to_string()], |r| r.get::<_, i64>(0),
+            ).unwrap();
+            (local, native)
+        };
+        let instruction = |id: &str, turn: i64, phase: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO interaction_sources
+                (id,human_id,channel,event_id,origin_chat,origin_thread,doc,created_at)
+                VALUES(?1,100,'conversation',?1,100,7,'{}','2026-12-15')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO interaction_instructions
+                (id,input_id,session_id,sequence,phase,doc,instance_id)
+                VALUES(?1,?1,?2,?3,?4,?5,'test')",
+                params![
+                    id,
+                    session.id,
+                    turn,
+                    phase,
+                    json!({"local_turn": turn}).to_string()
+                ],
+            )
+            .unwrap();
+        };
+        let (done, native) = record("completed", &scope, None);
+        instruction("done", done, "accepted");
+        // The worker died after native acceptance: the turn failed, its
+        // original stayed 'accepted' and recorded no boundary.
+        let (stuck, _) = record("failed", &scope, Some(&native));
+        instruction("stuck", stuck, "accepted");
+        let (next, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(next, &body, false)
+            .unwrap();
+        assert_eq!(
+            scopes.len(),
+            1,
+            "The completed turn of the same scope continues"
+        );
+        assert_eq!(scopes[0].session_id, native);
+        assert_eq!(scopes[0].scope, scope);
+        // Every later turn keeps resuming; the failure never sticks.
+        let (again, _) = record("failed", &scope, Some(&native));
+        instruction("again", again, "accepted");
+        let (later, _) = record("running", "", None);
+        let scopes = store
+            .routed_claude_continuations(later, &body, false)
+            .unwrap();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(scopes[0].session_id, native);
+        // A failed turn with no settled original at all still fences its
+        // scope as before (only an exact boundary reopens it).
+        record("failed", &scope, None);
+        let (fenced, _) = record("running", "", None);
+        assert!(
+            store
+                .routed_claude_continuations(fenced, &body, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
