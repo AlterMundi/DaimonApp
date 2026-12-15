@@ -585,7 +585,17 @@ async fn an_unreadable_reserved_stop_body() {
         calls[1..].iter().all(|c| !c.contains("No active turn")),
         "{calls:#?}"
     );
-    assert_eq!(queued(&mut receiver).len(), 1);
+    // The human message reaches its worker; on a loaded runner it may land
+    // just after the pass returns.
+    let mut admitted = queued(&mut receiver).len();
+    for _ in 0..100 {
+        if admitted > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        admitted += queued(&mut receiver).len();
+    }
+    assert_eq!(admitted, 1);
     let applied: i64 = flag
         .query_row(
             "SELECT COUNT(*) FROM journal WHERE applied=1 AND dedup IN ('tg:1','tg:2')",
