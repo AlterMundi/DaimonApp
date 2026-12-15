@@ -69,6 +69,26 @@ class SubagentPollTest(unittest.TestCase):
             self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "REPL"}))
             self.assertIsNone(hook.subagent_poll_decision(event, now=time.time() + hook.POLL_WINDOW_SECONDS + 60))
 
+    def test_polls_that_deliver_settled_script_results_are_not_polling(self):
+        # A REPL-mode subagent receives each of its own scripts' results through
+        # Poll; those deliveries are progress, only empty or status-only waits count.
+        from datetime import datetime, timezone
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "agent-busy.jsonl"
+            event = {"agent_id": "busy", "tool_name": "Poll", "tool_use_id": "next",
+                     "transcript_path": str(transcript)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = []
+            for index in range(hook.POLL_BUDGET + 2):
+                call = f"poll-{index}"
+                rows.extend([
+                    {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                    {"timestamp": stamp, "message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                     "content": f'<event kind="repl-eval" eval="{index}" status="settled">ok {index}</event>'}]}},
+                ])
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIsNone(hook.subagent_poll_decision(event))
+
     def test_only_the_subagent_with_three_unchanged_polls_is_stopped(self):
         with TemporaryDirectory() as directory:
             transcript = Path(directory) / "agent-check.jsonl"
@@ -1126,6 +1146,30 @@ class OwedReplies(unittest.TestCase):
                          [("toolu_first", False), ("toolu_second", True)])
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre(tool_use_id="toolu_third"))
+
+    def test_a_refused_message_whose_text_the_harness_dropped_lets_work_go_on(self):
+        # Claude Code 2.1.346 records each block of a message as its own row and
+        # drops the text written beside tool calls. The answer can never reach
+        # the transcript, so after one refusal the work goes on; the final text
+        # still owes it.
+        self.owe()
+        self.steer()
+        self.pre(tool_use_id="toolu_first")
+        for block in ({"type": "thinking", "thinking": "..."},
+                      {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}}):
+            self.append({"type": "assistant", "isSidechain": False,
+                         "message": {"id": "msg_dropped", "stop_reason": "tool_use", "content": [block]}})
+        self.assertIsNone(self.pre(tool_use_id="toolu_second"))
+
+    def test_a_refused_message_with_recorded_unmarked_text_still_refuses(self):
+        self.owe()
+        self.steer()
+        self.pre(tool_use_id="toolu_third")
+        for block in ({"type": "text", "text": "Sigo."},
+                      {"type": "tool_use", "id": "toolu_third", "name": "REPL", "input": {}}):
+            self.append({"type": "assistant", "isSidechain": False,
+                         "message": {"id": "msg_kept", "stop_reason": "tool_use", "content": [block]}})
+        self.assertIsNotNone(self.pre(tool_use_id="toolu_fourth"))
 
     def test_the_human_is_named_from_gateway_s_marker(self):
         marker(self.mark, count=0, human="Nicolás")

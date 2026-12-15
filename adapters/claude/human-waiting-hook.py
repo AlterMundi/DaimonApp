@@ -220,6 +220,42 @@ def refused_call_recorded(state_dir, sid, rows):
         for part in ((row.get("message") or {}).get("content") or []))
 
 
+def refused_message_without_text(state_dir, sid, rows):
+    """Whether every recorded message that held a call refused for `sid` has no
+    visible text at all. Claude Code 2.1.346 (REPL mode) records only the tool
+    calls of a message that calls tools, dropping the text beside them, so the
+    answer the model wrote there can never reach the transcript. Refusing again
+    would block every tool for the rest of the turn."""
+    try:
+        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            raw = stream.read()
+    except OSError:
+        return False
+    calls = set()
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
+                and isinstance(entry.get("call"), str) and entry["call"]):
+            calls.add(entry["call"])
+    messages = set()
+    for _, row in rows:
+        if row.get("type") != "assistant" or row.get("isSidechain"):
+            continue
+        message = row.get("message") or {}
+        if any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
+               for part in (message.get("content") or [])):
+            messages.add(message.get("id"))
+    if not messages or None in messages:
+        return False
+    return not any(visible_text(row) for _, row in rows
+                   if (row.get("message") or {}).get("id") in messages)
+
+
 def owed_reason(sid, live, human, retried=False):
     who = human or "the human"
     if live:
@@ -262,6 +298,10 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
         time.sleep(0.05)
     sid, live = unanswered[0]
     retried = refused_call_recorded(state["dir"], sid, rows)
+    if retried and refused_message_without_text(state["dir"], sid, rows):
+        # The harness dropped the text of the refused message: the answer is
+        # owed again in the turn's final text, which is recorded and published.
+        return None
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
             "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
@@ -271,6 +311,7 @@ POLL_BUDGET = 8
 POLL_WINDOW_BUDGET = 6
 POLL_WINDOW_SECONDS = 600
 POLL_TAIL_BYTES = 1024 * 1024
+POLL_DELIVERED = ('status="settled"', 'kind="task-notification"')
 POLL_ENVELOPE = re.compile(r"^<system>authentic event nonces for this delivery:[^<]*</system>\s*")
 
 
@@ -313,13 +354,18 @@ def subagent_poll_decision(event, now=None):
     current = event.get("tool_use_id")
     if isinstance(current, str):
         calls.pop(current, None)
+    # A Poll that delivered a script's result or a task notification is how a
+    # REPL-mode agent receives its own work, not polling; only empty waits count.
+    def waited(text):
+        return not any(mark in text for mark in POLL_DELIVERED)
+
     recent = sum(
-        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5
-        for call, (_, stamp) in results.items() if calls.get(call) == "Poll"
+        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5 and waited(text)
+        for call, (text, stamp) in results.items() if calls.get(call) == "Poll"
     )
     consecutive = []
     for call, name in reversed(calls.items()):
-        if name != "Poll" or call not in results:
+        if name != "Poll" or call not in results or not waited(results[call][0]):
             break
         consecutive.append(results[call][0])
         if len(consecutive) == POLL_BUDGET:
