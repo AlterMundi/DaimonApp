@@ -706,19 +706,37 @@ impl Core {
             if o.author.is_human() {
                 return Authority::Human(o.id.clone());
             }
-            let chain = o
+            // Only the linked return of a consultation this conversation
+            // made carries its chain: a consultation request that reached
+            // this conversation (the question, not the answer) gives none
+            // (SabioGPT on #1671).
+            let Some(c) = o
                 .consultation
                 .as_ref()
-                .and_then(|c| self.state.consultations.get(c));
-            if chain.is_some_and(|c| c.chain_revoked) {
+                .and_then(|c| self.state.consultations.get(c))
+                .filter(|c| {
+                    c.from == conv.id
+                        && c.return_to == conv.id
+                        && return_of(&c.state) == Some(&o.id)
+                })
+            else {
+                continue;
+            };
+            if c.chain_revoked {
                 revoked = true;
                 continue;
             }
-            if let Some(h) = &o.refers_to {
-                return Authority::Human(h.clone());
+            if let Some(h) = &c.original {
+                if o.refers_to.as_ref() == Some(h) {
+                    return Authority::Human(h.clone());
+                }
+                continue;
             }
-            if let Some(revision) = chain.and_then(|c| c.goal_revision) {
-                match goal(revision) {
+            if let Some(revision) = c.goal_revision {
+                // The same goal: its revision and the human who set it.
+                match goal(revision).filter(
+                    |a| matches!(a, Authority::Goal(_, author) if *author == c.effective_author),
+                ) {
                     Some(a) => return a,
                     None => revoked = true,
                 }
@@ -1349,4 +1367,14 @@ enum Authority {
     Revoked,
     /// No human authority.
     None,
+}
+
+/// The return original of a closed consultation.
+fn return_of(state: &ConsultationState) -> Option<&OriginalId> {
+    match state {
+        ConsultationState::Open => None,
+        ConsultationState::Returned { original } | ConsultationState::Expired { original } => {
+            Some(original)
+        }
+    }
 }

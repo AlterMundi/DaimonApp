@@ -8,7 +8,9 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ControllerOp, ControllerReply, Request};
+use daimon_core::contract::{
+    AdapterEvent, ControllerOp, ControllerRefusal, ControllerReply, Request,
+};
 use daimon_core::engine::ConversationBundle;
 use daimon_core::engine::{DORMANT_HOLD, HANDOVER_HOLD, Incoming, WriterYield};
 use daimon_core::ids::{ConsultationId, HumanId, OriginalId, RequestId, SessionId};
@@ -469,6 +471,104 @@ fn an_older_requester_bundle_keeps_the_answer_given_here_and_it_arrives_once_aft
     assert!(a.take_prepare(&alpha).is_none(), "a second return");
     assert_eq!(returns(&a), 1);
     assert_eq!(a.original(&ask).answers, 1);
+}
+
+/// Review of #1671: the requester stopped (and resumed) on the other
+/// engine before coming back, while the answer was given here. The local
+/// closed copy survives, and the incoming revocation merges into it in the
+/// same commit: verify is clean, the revocation survives a restart, the
+/// answer still arrives once, and its turn cannot send the next hop.
+#[test]
+fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut a = Sim::with(spaced("a"), Store::open(&path).unwrap(), caps());
+    let (alpha, beta, ask, cid) = consult(&mut a);
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("c1"), "out").unwrap();
+    let out = a.core.export_conversation(&c("c1")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &out).unwrap();
+    let t = a.t();
+    a.core.retire_conversation(t, &c("c1"), "moved").unwrap();
+    let t = b.t();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    let t = a.t();
+    a.core.release_handover(t, &c("c2")).unwrap();
+    a.drain();
+    a.serve(&beta, "beta knows this");
+    // The human stops Alpha on the other engine, then resumes it.
+    let t = b.t();
+    b.core.stop(t, &c("c1"), &human()).unwrap();
+    let t = b.t();
+    b.core.resume(t, &c("c1")).unwrap();
+    b.drain();
+    let t = b.t();
+    b.core.hold_for_handover(t, &c("c1"), "back").unwrap();
+    let back = b.core.export_conversation(&c("c1")).unwrap();
+    assert_eq!(back.docs["consultation"][&cid.0]["state"]["state"], "open");
+    assert_eq!(back.docs["consultation"][&cid.0]["chain_revoked"], true);
+    let t = a.t();
+    a.core.import_conversation(t, &back).unwrap();
+    assert!(a.core.verify_conversation(&back).unwrap().is_empty());
+    let now = a.now + 10;
+    drop(a);
+    let mut a = Sim::reopen(&path, spaced("a"), caps(), now);
+    let consultation = a.obs().consultations[0].clone();
+    assert!(
+        matches!(consultation.state, ConsultationState::Returned { .. }),
+        "{consultation:?}"
+    );
+    assert!(consultation.chain_revoked, "the revocation was lost");
+    a.conversation("c3", "alpha");
+    let t = a.t();
+    a.core
+        .set_reachable(t, &c("c1"), vec![c("c2"), c("c3")])
+        .unwrap();
+    let t = a.t();
+    a.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    a.drain();
+    a.boot(&alpha);
+    let (turn, inputs) = a.take_prepare(&alpha).expect("the answer reaches Alpha");
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].text.contains("beta knows this"), "{inputs:?}");
+    a.event(&alpha, AdapterEvent::Prepared { turn: turn.clone() });
+    assert!(
+        a.take_request(&alpha, |r| matches!(r, Request::Commit { .. }))
+            .is_some()
+    );
+    a.event(
+        &alpha,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("next-hop"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("c3"),
+                question: "next hop".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    assert!(matches!(
+        a.take_request(&alpha, |r| matches!(r, Request::Controller { .. })),
+        Some(Request::Controller {
+            reply: ControllerReply::Refused {
+                reason: ControllerRefusal::ChainRevoked
+            },
+            ..
+        })
+    ));
+    a.complete(&alpha, &turn, "the final answer");
+    assert!(a.take_prepare(&alpha).is_none(), "a second return");
+    assert_eq!(returns(&a), 1);
+    assert_eq!(a.original(&ask).answers, 1);
+    assert!(
+        a.obs().consultations.iter().all(|x| x.to != c("c3")),
+        "the stopped chain sent a next hop"
+    );
 }
 
 /// Item 4: two closed copies of a consultation that disagree (another

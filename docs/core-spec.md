@@ -633,10 +633,13 @@ no forwarding. A chain keeps its human authority (#1634): the turn that
 delivers a consultation's result consults the next hop under the authority
 that opened the chain, the human original it refers to, or the goal a
 human set (opened in its continuation, while that goal stays active at the
-same revision), with that human as effective author and that original's
-audience; only for that chain, never more. The human's stop of the
+same revision and set by the same human), with that human as effective
+author and that original's audience; only for that chain, never more. Only
+the linked return of a consultation the conversation itself made carries
+it: a consultation request that reaches a conversation gives it none. The human's stop of the
 consulting conversation ends every chain it began in the stop's own write
-(`chain_revoked`, kept across resume; an import never clears it); a replaced, paused or
+(`chain_revoked`, kept across resume; an import merges both copies'
+revocations whichever copy survives, and verify reports a missing one); a replaced, paused or
 completed goal ends its chains; a later hop is refused `chain_revoked`. A
 goal the conversation set for itself carries no human authority. *Queue*: per
 conversation, human originals first; phases

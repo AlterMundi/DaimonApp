@@ -602,17 +602,19 @@ impl Core {
             // two copies that disagree refuse the import, nothing written.
             let mut keep: Vec<(&str, String)> = Vec::new();
             let mut forward = Vec::new();
-            // A chain revoked here by a stop stays revoked whatever copy is
-            // adopted (#1634).
+            // A chain revoked by a stop on either side stays revoked whatever
+            // copy is adopted (#1634).
             let mut revoked = Vec::new();
             for (id, body) in bundle.docs.get("consultation").into_iter().flatten() {
                 let Some(here) = core.state.consultations.get(&ConsultationId::new(id)) else {
                     continue;
                 };
-                if here.chain_revoked {
+                let theirs: Consultation = serde_json::from_value(body.clone())?;
+                // Revocation merges independently of which copy survives:
+                // either side's stop ends the chain (SabioGPT on #1671).
+                if here.chain_revoked || theirs.chain_revoked {
                     revoked.push(here.id.clone());
                 }
-                let theirs: Consultation = serde_json::from_value(body.clone())?;
                 let ahead = core.reconcile(here, &theirs, &bundle.docs)?;
                 if core.requester_here("consultation", id, &conv).is_some() {
                     // Another conversation here requested it: its copy stays,
@@ -872,8 +874,11 @@ impl Core {
         kind == "consultation"
             && here.zip(theirs).is_some_and(|(here, theirs)| {
                 let open = |c: &Consultation| c.state == ConsultationState::Open;
-                self.reconcile(here, &theirs, docs)
-                    .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
+                // A revocation the bundle carries is never missing here.
+                (here.chain_revoked || !theirs.chain_revoked)
+                    && self
+                        .reconcile(here, &theirs, docs)
+                        .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
             })
     }
 

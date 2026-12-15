@@ -281,3 +281,42 @@ fn a_goal_the_conversation_set_carries_no_human_authority() {
     );
     assert_eq!(to_gamma(&s), 0);
 }
+
+/// Review of #1671: a consultation request that reaches Beta (the
+/// question, not an answer) gives Beta no human authority, even when Alpha
+/// and Beta both have unrelated human goals at the same revision; Beta's
+/// turn for the question cannot consult Gamma. Alpha's own result still can.
+#[test]
+fn a_consultation_request_lends_no_authority_at_the_destination() {
+    let (mut s, alpha, beta) = rig();
+    let t = s.t();
+    s.core.set_reachable(t, &c("c2"), vec![c("c3")]).unwrap();
+    let t = s.t();
+    let goal = s
+        .core
+        .set_goal(t, &c("c1"), "Alpha's goal".into(), human())
+        .unwrap();
+    let t = s.t();
+    let beta_goal = s
+        .core
+        .set_goal(t, &c("c2"), "Beta's unrelated goal".into(), human())
+        .unwrap();
+    assert_eq!(goal.revision, beta_goal.revision);
+    s.drain();
+    let turn = continuation(&mut s, &alpha, goal.revision);
+    opened(&consult(&mut s, &alpha, &turn, "c2"));
+    s.complete(&alpha, &turn, "asking Beta");
+    let (question, inputs) = s.start(&beta);
+    assert!(inputs.iter().any(|i| i.text.contains("hop to c2")));
+    assert_eq!(
+        consult(&mut s, &beta, &question, "c3"),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::NoOriginal
+        }
+    );
+    assert_eq!(to_gamma(&s), 0);
+    s.complete(&beta, &question, "Beta's part");
+    let (ret, _) = s.start(&alpha);
+    let next = opened(&consult(&mut s, &alpha, &ret, "c3"));
+    assert_eq!(consultation(&s, &next).from, c("c1"));
+}
