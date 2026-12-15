@@ -18,6 +18,10 @@ use crate::model::{
     Turn, TurnResult, TurnState,
 };
 
+/// What a return appends to the consulted answer: the human's corrections
+/// since the question, as context.
+pub(crate) const CORRECTIONS: &str = "\n\nSince the question, the human also wrote: ";
+
 impl Core {
     /// Handles one event from a session's worker.
     pub fn on_adapter(
@@ -939,16 +943,29 @@ impl Core {
     /// The consulted side answered: its result closes the consultation and
     /// becomes a return original of the owner, referring to the human
     /// original (never a copy of its obligation). An arbiter answers once.
-    fn consultation_return(&mut self, cid: &ConsultationId, parts: &[ResultPart]) {
+    pub(crate) fn consultation_return(&mut self, cid: &ConsultationId, parts: &[ResultPart]) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
         };
         if c.state != ConsultationState::Open {
             return;
         }
-        // Each part keeps its audience: the return carries only the parts
-        // authorized for the human original's audience (public parts when
-        // there is none); the whole result is kept on the consultation.
+        let text = self.rendered(&c, parts);
+        c.answer = Some(text.clone());
+        let rid = self.queue_return(&c, text);
+        c.result = parts.to_vec();
+        c.state = ConsultationState::Returned { original: rid };
+        self.put_consultation(c);
+        self.emit(EventKind::ConsultationClosed {
+            consultation: cid.clone(),
+        });
+    }
+
+    /// The return text of a consulted result: each part keeps its audience,
+    /// so it carries only the parts authorized for the human original's
+    /// audience (public parts when there is none); the whole result is kept
+    /// on the consultation.
+    pub(crate) fn rendered(&self, c: &crate::model::Consultation, parts: &[ResultPart]) -> String {
         let audience = c
             .original
             .as_ref()
@@ -966,13 +983,7 @@ impl Core {
                 "{text}\n\n({withheld} part(s) of the consulted answer are not authorized for this audience and were withheld.)"
             );
         }
-        let rid = self.queue_return(&c, text);
-        c.result = parts.to_vec();
-        c.state = ConsultationState::Returned { original: rid };
-        self.put_consultation(c);
-        self.emit(EventKind::ConsultationClosed {
-            consultation: cid.clone(),
-        });
+        text
     }
 
     /// No part of a result is authorized for this original's audience.
@@ -1005,7 +1016,8 @@ impl Core {
         let since: Vec<String> = question
             .as_ref()
             .map(|q| {
-                self.state
+                let mut later: Vec<&Original> = self
+                    .state
                     .originals
                     .values()
                     .filter(|o| {
@@ -1017,15 +1029,13 @@ impl Core {
                             && (o.audience == Audience::Everyone || o.audience == q.audience)
                             && o.receipts.reception >= c.opened_at
                     })
-                    .map(|o| format!("«{}»", o.text))
-                    .collect()
+                    .collect();
+                later.sort_by(|a, b| super::queue::admission(a).cmp(&super::queue::admission(b)));
+                later.iter().map(|o| format!("«{}»", o.text)).collect()
             })
             .unwrap_or_default();
         if !since.is_empty() {
-            text = format!(
-                "{text}\n\nSince the question, the human also wrote: {}",
-                since.join(" ")
-            );
+            text = format!("{text}{CORRECTIONS}{}", since.join(" "));
         }
         let human = c.original.as_ref().and_then(|h| self.original(h).ok());
         let return_address = human

@@ -53,6 +53,13 @@ fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
 }
 
+/// Admission order: the reception receipt, then the id. It travels with
+/// the original through a handover; the id alone does not order originals
+/// admitted under different id spaces (core-spec §5.1, M4).
+pub(crate) fn admission(o: &Original) -> (crate::ids::Timestamp, &OriginalId) {
+    (o.receipts.reception, &o.id)
+}
+
 impl Core {
     /// Receives an original. Its answer obligation is set here, with exactly
     /// one owner: the conversation that received it.
@@ -332,6 +339,7 @@ impl Core {
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
             .collect();
+        queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
         if separate {
             let lead = queued
                 .iter()
@@ -455,7 +463,7 @@ impl Core {
             return;
         }
         let turn_audience = lead.map_or(Audience::Everyone, |o| o.audience.clone());
-        let candidates: Vec<Original> = self
+        let mut candidates: Vec<Original> = self
             .queued_of(conv)
             .filter(|o| {
                 &o.conversation == conv
@@ -466,6 +474,7 @@ impl Core {
             })
             .cloned()
             .collect();
+        candidates.sort_by(|a, b| admission(a).cmp(&admission(b)));
         for mut o in candidates {
             let aid = AttemptId::new(self.next_id("a"));
             self.put_attempt(Attempt {
@@ -495,13 +504,13 @@ impl Core {
     }
 
     /// The address a conversation's own notices and continuations go to: the
-    /// surface of its latest human original.
+    /// surface of its latest human original, in admission order.
     pub(crate) fn home_address(&self, conv: &ConversationId) -> Option<ReturnAddress> {
         self.state
             .originals
             .values()
-            .rev()
-            .find(|o| &o.conversation == conv && o.author.is_human())
+            .filter(|o| &o.conversation == conv && o.author.is_human())
+            .max_by(|a, b| admission(a).cmp(&admission(b)))
             .map(|o| ReturnAddress {
                 message: None,
                 ..o.return_address.clone()

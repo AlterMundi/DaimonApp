@@ -20,6 +20,7 @@ const SCHEMA_VERSION: &str = "1";
 pub struct Store {
     conn: Connection,
     fail_commits: u32,
+    pass_commits: u32,
     stats: StoreStats,
 }
 
@@ -77,6 +78,7 @@ impl Store {
         Ok(Self {
             conn,
             fail_commits: 0,
+            pass_commits: 0,
             stats: StoreStats::default(),
         })
     }
@@ -109,7 +111,9 @@ impl Store {
         meta: &[(&str, String)],
         events: &[CoreEvent],
     ) -> Result<(), CoreError> {
-        if self.fail_commits > 0 {
+        if self.fail_commits > 0 && self.pass_commits > 0 {
+            self.pass_commits -= 1;
+        } else if self.fail_commits > 0 {
             self.fail_commits -= 1;
             return Err(CoreError::Store(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
@@ -160,6 +164,13 @@ impl Store {
 
     /// Fault injection: the next `n` commits fail before writing anything.
     pub fn fail_next_commits(&mut self, n: u32) {
+        self.fail_commits_after(0, n);
+    }
+
+    /// Fault injection: after `pass` more commits succeed, the next `n`
+    /// fail before writing anything (a crash between two commits).
+    pub fn fail_commits_after(&mut self, pass: u32, n: u32) {
+        self.pass_commits = pass;
         self.fail_commits = n;
     }
 

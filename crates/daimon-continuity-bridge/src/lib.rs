@@ -1231,6 +1231,7 @@ fn carry_more(
         let answered = c.get("answered_at").is_some_and(|a| !a.is_null());
         let consultation = Consultation {
             result: Vec::new(),
+            answer: None,
             opened_at: Timestamp(millis(c.get("requested_at"))),
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),
