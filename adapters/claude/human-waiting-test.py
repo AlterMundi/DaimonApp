@@ -1695,31 +1695,69 @@ class LoopGuardTerminalTest(unittest.TestCase):
 
 
 class LongWaitTest(unittest.TestCase):
-    def test_a_long_single_wait_moves_the_time_check_instead_of_counting(self):
-        with TemporaryDirectory() as directory:
-            state = {"dir": directory, "marker": str(Path(directory) / "marker.json")}
-            asked = []
+    def run_calls(self, directory, calls, verdict="progress"):
+        """calls: (at, tool, input, output). Returns (decisions, decider evidences)."""
+        state = {"dir": directory}
+        asked = []
 
-            def decide(evidence, state_dir):
-                asked.append(evidence)
-                return "progress", "ok", "slot-1"
-            event = {"session_id": "s", "tool_name": "Bash", "tool_response": {"stdout": "done"},
-                     "transcript_path": str(Path(directory) / "t.jsonl")}
-            start = 1000.0
-            hook.reset_tool_guard(directory, "s", now=start)
-            self.assertIsNone(hook.tool_decision(event, state, now=start + 5, decide=decide))
-            # One awaited CI run of 50 minutes: no decider call for it.
-            self.assertIsNone(hook.tool_decision(event, state, now=start + 5 + 3000, decide=decide))
+        def decide(evidence, state_dir):
+            asked.append(evidence)
+            return verdict, "judged", "slot-1"
+        hook.reset_tool_guard(directory, "s", now=0.0)
+        decisions = []
+        for at, tool, tool_input, output in calls:
+            event = {"session_id": "s", "tool_name": tool, "tool_input": tool_input,
+                     "tool_response": {"stdout": output}, "transcript_path": str(Path(directory) / "t.jsonl")}
+            decisions.append(hook.tool_decision(event, state, now=at, decide=decide))
+        return decisions, asked
+
+    def test_a_first_long_awaited_build_is_a_wait(self):
+        with TemporaryDirectory() as directory:
+            decisions, asked = self.run_calls(directory, [(3000.0, "Bash", {"command": "cargo build"}, "built")])
+            self.assertEqual(decisions, [None])
             self.assertEqual(asked, [])
             guard = json.loads((Path(directory) / hook.TOOL_GUARD).read_text())
-            self.assertGreaterEqual(guard["waited"], 3000)
-            # Twenty minutes of active calls after it still reach the check, with the wait reported.
-            now = start + 5 + 3000
-            for _ in range(25):
-                now += 50
-                hook.tool_decision(event, state, now=now, decide=decide)
+            self.assertEqual(guard["waited"], 3000.0)
+
+    def test_twenty_active_minutes_after_a_wait_still_reach_the_check(self):
+        with TemporaryDirectory() as directory:
+            calls = [(3000.0, "Bash", {"command": "gh pr checks 1 --watch"}, "all checks passed")]
+            calls += [(3000.0 + 50 * i, "Bash", {"command": f"step {i}"}, f"result number {i} of the work")
+                      for i in range(1, 26)]
+            _, asked = self.run_calls(directory, calls)
             self.assertEqual(len(asked), 1)
             self.assertEqual(asked[0]["minutes_in_long_single_waits"], 50)
+
+    def test_a_loop_of_sleeps_and_repeated_results_reaches_the_decider_and_stops(self):
+        # SabioGPT, #1669 review: Sleep(300 s), Bash A, Bash B x3 (same successful output), repeated.
+        with TemporaryDirectory() as directory:
+            calls, now = [], 0.0
+            for _ in range(24):
+                now += 300
+                calls.append((now, "Bash", {"command": "sleep 300"}, ""))
+                for command in ("echo A", "echo B", "echo B", "echo B"):
+                    now += 1
+                    calls.append((now, "Bash", {"command": command}, "the same long successful status line"))
+            decisions, asked = self.run_calls(directory, calls, verdict="loop")
+            stops = [i for i, d in enumerate(decisions) if d and d.get("stop")]
+            self.assertTrue(stops, "the loop was never stopped")
+            self.assertLessEqual(stops[0] + 1, 40)  # the parent asked at call 16; never later than call 40
+
+    def test_long_waits_without_progress_are_credited_at_most_twice_per_check(self):
+        with TemporaryDirectory() as directory:
+            calls = [(600.0 * i, "Bash", {"command": f"gh run watch {i}"}, f"run {i} still in progress here")
+                     for i in range(1, 8)]
+            _, asked = self.run_calls(directory, calls, verdict="progress")
+            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked[0]["minutes_in_long_single_waits"], 20)
+
+    def test_a_due_check_runs_before_a_repeat_hint(self):
+        with TemporaryDirectory() as directory:
+            calls = [(float(i), "Bash", {"command": "status"}, "the same long successful status line")
+                     for i in range(1, 41)]
+            decisions, asked = self.run_calls(directory, calls, verdict="loop")
+            self.assertEqual(len(asked), 1)
+            self.assertTrue(decisions[39]["stop"])
 
 
 if __name__ == "__main__":

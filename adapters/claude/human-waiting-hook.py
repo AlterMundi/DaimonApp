@@ -1067,6 +1067,7 @@ REPEAT_STOP = 6
 CHECK_CALLS = 40
 CHECK_SECONDS = 20 * 60
 WAIT_GAP_SECONDS = 60
+MAX_WAITS_PER_CHECK = 2
 FINGERPRINT_MIN = 20
 # Tools whose ordinary results repeat by nature (reads, waits); only the errors
 # they carry (a REPL eval's <error>) are fingerprinted.
@@ -1172,7 +1173,9 @@ def human_turn(state_dir, transcript):
 def tool_decision(event, state, now=None, decide=None):
     """PostToolUse: feedback after REPEAT_FEEDBACK identical results, stop after
     REPEAT_STOP; every CHECK_CALLS calls or CHECK_SECONDS without a typed prompt
-    the decider judges progress (fail-closed). None when nothing applies."""
+    the decider judges progress (fail-closed on automatic turns, except when no
+    seat exists at all). A due check runs before any hint. None when nothing
+    applies."""
     if event.get("agent_id"):
         return None  # a subagent's calls are bounded by the turn that started it
     now = time.time() if now is None else now
@@ -1187,13 +1190,17 @@ def tool_decision(event, state, now=None, decide=None):
             reset_tool_guard(state["dir"], event.get("session_id"), now)
             guard = json.loads(path.read_text())
         guard["calls"] += 1
-        # A long gap since the previous call is one awaited command (a build,
-        # a CI run, a background task): it costs no model tokens, so it moves
-        # the time-based check forward instead of counting toward it.
-        last = guard.get("lastAt")
-        gap = now - last if isinstance(last, (int, float)) else 0
-        if gap >= WAIT_GAP_SECONDS:
+        # One awaited command (a build, a CI run, background work) costs no
+        # model tokens: a long gap before this result, measured from the
+        # previous result or from the window's start for the first call, moves
+        # the time-based check forward. Sleeps never count, and at most
+        # MAX_WAITS_PER_CHECK waits are credited between two decider checks, so
+        # waits without progress still reach the decider.
+        gap = now - guard.get("lastAt", guard["started"])
+        if (gap >= WAIT_GAP_SECONDS and not sleeping(event)
+                and guard.get("waitsSinceCheck", 0) < MAX_WAITS_PER_CHECK):
             guard["waited"] = guard.get("waited", 0) + gap
+            guard["waitsSinceCheck"] = guard.get("waitsSinceCheck", 0) + 1
             guard["nextAt"] += gap
         guard["lastAt"] = now
         worst = (0, "", False)
@@ -1212,27 +1219,28 @@ def tool_decision(event, state, now=None, decide=None):
         check = guard["calls"] >= guard["nextCalls"] or now >= guard["nextAt"]
         if check:
             guard["nextCalls"], guard["nextAt"] = guard["calls"] + CHECK_CALLS, now + CHECK_SECONDS
+            guard["waitsSinceCheck"] = 0
         _write_json(path, guard)
     count, snippet, failed = worst
-    if count >= REPEAT_FEEDBACK and not failed:
-        # The same successful result (polling an unchanged status): a hint, never a stop.
-        if count == REPEAT_FEEDBACK:
-            return {"decision": "tool_repeat_hint", "repeats": count, "calls": guard["calls"], "stop": False,
-                    "reason": f"{GUARD_PREFIX} The same result came back {count} times in a row: {snippet!r}. "
-                              "If you are waiting for something, wait longer between checks, or end the turn "
-                              "and say what you are waiting for."}
-        count = 0
-    if count >= REPEAT_STOP:
+    if count >= REPEAT_STOP and failed:
         return {"decision": "tool_loop_stop", "repeats": count, "calls": guard["calls"],
                 "stop": True, "reason": f"{GUARD_PREFIX} Turn stopped by loop guard: the same failure came back "
                                         f"{count} times in a row without human input: {snippet!r}. Send any message to continue."}
-    if count >= REPEAT_FEEDBACK:
-        return {"decision": "tool_loop_feedback", "repeats": count, "calls": guard["calls"], "stop": False,
+    hint = None
+    if count >= REPEAT_FEEDBACK and not failed:
+        # The same successful result (polling an unchanged status): a hint, never a stop.
+        if count == REPEAT_FEEDBACK:
+            hint = {"decision": "tool_repeat_hint", "repeats": count, "calls": guard["calls"], "stop": False,
+                    "reason": f"{GUARD_PREFIX} The same result came back {count} times in a row: {snippet!r}. "
+                              "If you are waiting for something, wait longer between checks, or end the turn "
+                              "and say what you are waiting for."}
+    elif count >= REPEAT_FEEDBACK:
+        hint = {"decision": "tool_loop_feedback", "repeats": count, "calls": guard["calls"], "stop": False,
                 "reason": f"{GUARD_PREFIX} The same failure came back {count} times in a row: {snippet!r}. Stop "
                           "retrying this step unchanged. Fix the cause, or end the turn stating plainly what is "
                           "blocked and why."}
     if not check:
-        return None
+        return hint
     evidence = loop_evidence(goal_state(event.get("transcript_path")) or {"condition": "(no native goal; "
                              "the task is the last human prompt)"}, event.get("transcript_path"))
     human = human_turn(state["dir"], event.get("transcript_path"))
@@ -1250,17 +1258,31 @@ def tool_decision(event, state, now=None, decide=None):
     entry = {"decision": "tool_loop_check", "calls": guard["calls"], "verdict": verdict, "why": why, "slot": slot,
              "human": human}
     # A turn a human started is fail-open: only an explicit loop verdict stops
-    # it. Automatic continuations, goal rounds and heartbeats are fail-closed.
+    # it. Automatic continuations, goal rounds and heartbeats are fail-closed on
+    # a loop verdict or a decider error; with no usable seat at all (a
+    # configuration fact, already alerted) they continue, bounded by the
+    # repetition stop and the next check.
     if verdict in ("progress", "unavailable") or (human and verdict != "loop"):
         record(state["dir"], entry)
         if verdict == "progress":
             spool_alert(state["dir"], event.get("session_id"), "decider_progress")
-        return None
+        return hint
     return {**entry, "decision": "tool_loop_stop", "stop": True,
             "reason": (f"{GUARD_PREFIX} Turn stopped by loop guard after {guard['calls']} tool calls without "
                        f"human input ({verdict}: {why[:600]}). Send any message to continue.")}
 
 
+SLEEP_COMMAND = re.compile(r"^\s*(?:await\s+)?(?:sleep\b|\$`sleep\b|sleep\()")
+
+
+def sleeping(event):
+    """A call that only sleeps: never credited as an awaited command."""
+    name = event.get("tool_name") or ""
+    if name == "Sleep":
+        return True
+    tool_input = event.get("tool_input") or {}
+    text = tool_input.get("command") or tool_input.get("code") or ""
+    return isinstance(text, str) and bool(SLEEP_COMMAND.match(text))
 def out_of_turn_blocked(state_dir, transcript):
     """A Gateway operation the goal needs was refused because no Gateway turn
     is open, and nobody typed a prompt since: continuing cannot progress."""
