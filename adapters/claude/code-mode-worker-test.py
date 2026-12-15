@@ -448,6 +448,35 @@ class Worker(unittest.TestCase):
             self.assertTrue(console.ready(code_mode=True))
             self.assertEqual([call.args for call in key.call_args_list], [("Down",), ("Enter",)])
 
+    def test_original_paste_retries_only_before_enter_or_observes_native_receipt(self):
+        spec = importlib.util.spec_from_file_location("console", CONSOLE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        native, original, root = (str(uuid4()) for _ in range(3))
+        packet = f"[Gateway original {original}]\nFixture."
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "native.jsonl"
+            console = module.Console.__new__(module.Console)
+            console.paste_reached_enter = False
+            with (patch.object(console, "paste", side_effect=[False, True]) as paste,
+                  patch.object(console, "screen", return_value="❯ "),
+                  patch.object(console, "attached_clients", return_value=0)):
+                self.assertEqual(module.original_paste(console, packet, transcript, native, original), "submitted")
+                self.assertEqual(paste.call_count, 2)
+            console.paste_reached_enter = True
+            with patch.object(console, "paste", return_value=False) as paste:
+                self.assertEqual(module.original_paste(console, packet, transcript, native, original), "uncertain")
+                paste.assert_called_once()
+            row = {"type": "user", "sessionId": native, "uuid": root,
+                   "message": {"content": f'<pasted_content id="test">\n{packet}\n</pasted_content>'}}
+            transcript.write_text(json.dumps({**row, "isMeta": True}) + "\n")
+            with self.assertRaises(ValueError):
+                module.retained_input_receipt(transcript, native, original)
+            transcript.write_text(json.dumps(row) + "\n")
+            with patch.object(console, "paste", return_value=False) as paste:
+                self.assertEqual(module.original_paste(console, packet, transcript, native, original), "submitted")
+                paste.assert_called_once()
+
     def test_goal_correction_reply_settles_while_the_goal_continues(self):
         # A correction answered inside a running native goal is released as soon
         # as Claude confirms the goal continues, never held until the goal ends.
@@ -3275,6 +3304,16 @@ class ConsolePoolFailover(unittest.TestCase):
         with TemporaryDirectory(prefix="claude-console-settings-") as root:
             settings = module.hooks_settings(Path(root))
         self.assertIs(settings["promptSuggestionEnabled"], False)
+
+    def test_console_settings_deny_claude_ai_artifact_publication(self):
+        # 2026-12-14: consoles published results as claude.ai Artifacts instead of
+        # from the daimon's own home; the console settings remove those tools.
+        module = self.module
+        with TemporaryDirectory(prefix="claude-console-settings-") as root:
+            deny = module.hooks_settings(Path(root))["permissions"]["deny"]
+        for tool in ("Artifact", "ArtifactData", "ArtifactComments", "ArtifactCheck",
+                     "AskUserQuestion", "EnterPlanMode", "ExitPlanMode"):
+            self.assertIn(tool, deny)
 
     def test_console_settings_answer_permission_modals_of_bypass_sessions(self):
         # Eko PsicopoMPo, 2026-12-10 16:00 UTC: a subagent's permission modal

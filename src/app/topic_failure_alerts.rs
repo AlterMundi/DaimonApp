@@ -25,8 +25,10 @@ const FRESH_SLACK_SECONDS: i64 = 300;
 
 /// Whether a general delivery id carries one of these alerts.
 pub(super) fn delivery(id: &str) -> bool {
-    id.strip_prefix(KIND)
-        .is_some_and(|rest| rest.starts_with(':'))
+    [KIND, super::identity_alerts::KIND].iter().any(|kind| {
+        id.strip_prefix(kind)
+            .is_some_and(|rest| rest.starts_with(':'))
+    })
 }
 
 pub(super) async fn run(app: &App, human: i64) -> Result<()> {

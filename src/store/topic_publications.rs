@@ -151,6 +151,8 @@ const CODEX_HANDOFF_SCOPE: &str = r#"(p.kind IN ('handoff_request','handoff_runn
         AND (p.kind<>'handoff_result' OR call.phase='returned')
         AND (p.kind<>'handoff_outcome' OR (
           coalesce(json_extract(call.doc,'$.hold.phase'),'')<>'held'
+          AND NOT (p.source=call.id||':uncertain'
+            AND i.phase='accepted' AND json_type(i.doc,'$.native_handoff_receipt') IS NOT NULL)
           AND (i.phase IN ('rejected','uncertain','cancelled') OR (i.phase='accepted'
             AND EXISTS(SELECT 1 FROM turns ft WHERE ft.id=json_extract(i.doc,'$.local_turn')
               AND ft.status NOT IN ('running','completed'))))
@@ -362,7 +364,7 @@ pub(super) fn handoff_outcome_on(
 ) -> Result<()> {
     debug_assert!(matches!(
         state,
-        "failed" | "uncertain" | "canceled" | "expired"
+        "failed" | "uncertain" | "canceled" | "expired" | "delivered_no_reply"
     ));
     let Some(call) = handoff_request_id(conn, input)? else {
         return Ok(());
@@ -373,7 +375,10 @@ pub(super) fn handoff_outcome_on(
              SELECT parent_turn.id,s.id,call.human_id,'handoff_outcome',call.id||':'||?2,
                CASE WHEN s.id=caller.id THEN '✕ Request to '||{TARGET_LABEL}
                  ELSE '✕ Request from '||{CALLER_LABEL} END
-               ||' · '||?3,'ready',''
+               ||' · '||CASE
+                 WHEN ?2='uncertain' AND json_extract(i.doc,'$.native_input_accepted')=1
+                 THEN 'It reached the conversation, but I couldn’t confirm a reply.'
+                 ELSE ?3 END,'ready',''
              {CODEX_HANDOFF_ROWS}
              ORDER BY s.id=target.id"
         )
@@ -383,7 +388,8 @@ pub(super) fn handoff_outcome_on(
             state,
             match state {
                 "failed" => "failed without a completed result",
-                "uncertain" => "outcome uncertain; it will not be replayed automatically",
+                "uncertain" => "I couldn’t confirm it reached the conversation, so I didn’t send it again.",
+                "delivered_no_reply" => "It reached the conversation, but I couldn’t confirm a reply.",
                 "canceled" => "canceled before it started",
                 _ => "expired before it started",
             }

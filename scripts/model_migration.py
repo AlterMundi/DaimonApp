@@ -18,10 +18,8 @@ import tomllib
 
 from activity_indicator import Native
 
-MAPPING = {
-    'gpt-6.1-sol': 'gpt-6.2-sol', 'gpt-6-sol': 'gpt-6.2-sol',
-    'gpt-6-astra': 'gpt-6.2-astra', 'gpt-6.1-astra': 'gpt-6.2-astra',
-}
+import model_registry
+
 SCHEMA = 'telecodex.owner-model-migration/v4'
 LIMIT = 512
 SELECTION = ('id', 'chat_id', 'thread_id', 'creator_user_id', 'codex_thread_id',
@@ -208,9 +206,23 @@ def check_row(row, config, availability, target, excluded, *, include_unbound=Fa
     return availability.check(config, target, row['reasoning_effort'], row['cwd'], row['codex_thread_id'], expected_native_model)
 
 
+def registry_mapping(models, registry=None):
+    """Older members of a family lineage -> the family's current registry model
+    (the model registry is the one source of truth; no fixed mapping here)."""
+    registry = registry or model_registry.load_registry(
+        os.path.expanduser(os.environ.get('DAIMON_MODEL_REGISTRY', '~/.config/daimon-models/registry.toml')))
+    mapping = {}
+    for model in sorted({m for m in models if isinstance(m, str)}):
+        if model_registry.family_of(registry, model):
+            target = model_registry.resolve(registry, model)
+            if target != model:
+                mapping[model] = target
+    return mapping
+
+
 def prepare(config_path, metadata, excluded=(), mapping=None, *, initial_hash=None, include_inherited=False, include_unbound=False):
-    mapping = MAPPING if mapping is None else mapping
-    check_mapping(mapping)
+    if mapping is not None:
+        check_mapping(mapping)
     config, binding = snapshot(config_path)
     confirm_config_hash(binding['config_sha256'], initial_hash)
     availability = Availability(metadata)
@@ -218,6 +230,10 @@ def prepare(config_path, metadata, excluded=(), mapping=None, *, initial_hash=No
         rows = db.execute(f'SELECT {COLUMNS} FROM sessions ORDER BY id LIMIT ?', (LIMIT + 1,)).fetchall()
     if len(rows) > LIMIT:
         raise ValueError('session_bound_exceeded')
+    if mapping is None:
+        mapping = registry_mapping([row['model'] for row in rows] + list(availability.catalog))
+        if mapping:
+            check_mapping(mapping)
     changes, deferred, inherited = [], [], {}
     for row in rows:
         source_model = row['model']

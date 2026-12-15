@@ -444,6 +444,16 @@ its exact selector until the new process and its served assets are verified.
 
 ## Finite Sysops consumption, including vendor/manual changes
 
+The Cluster preventive pass (`daimon-cluster-preventive-sysops.service`, with
+its harness-currency `ExecStartPost`) runs once a day from its own user timer,
+`deploy/preventive-sysops/daimon-cluster-preventive-sysops.timer`. The Gateway
+no longer starts it: the Heartbeat Reports dispatch lived only on ITACA deploy
+branches and never reached master, so it was lost with the 2026-11-26 release.
+The Gateway now reports a leftover `heartbeat_preventive_sysops` key as
+ignored. A missed or failed daily run opens an incident through the
+critical-services Alerts producer (`scheduled_job` target
+`preventive-sysops-itaca`, `max_age_seconds` 100800).
+
 Cluster keeps the single fleet/operator writer; Heartbeat owns its cadence. An
 App update is a finite inspect/prepare/apply/verify operation, not another App
 scheduler or an Alerts-driven retry. Package-manager updates, vendor releases,

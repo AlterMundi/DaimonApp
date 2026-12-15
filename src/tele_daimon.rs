@@ -83,7 +83,7 @@ impl Projection<'_> {
         let mut reserved = false;
         let result = self
             .client
-            .send_message_checked(self.chat, || {
+            .send_message_checked(self.chat, self.topic, || {
                 reserved = reserve()?;
                 Ok(reserved.then(|| {
                     (

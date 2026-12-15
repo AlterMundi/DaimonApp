@@ -308,9 +308,12 @@ pub(super) fn status_line(shared: &AppShared, key: SessionKey) -> Option<String>
     let trip = trips.first()?;
     let open = trip["resolved_at"].is_null();
     let spanish = spanish(shared);
-    let at = chrono::DateTime::from_timestamp(trip["opened_at"].as_i64()?, 0)?
-        .format("%H:%M UTC")
-        .to_string();
+    let at = crate::limits::people_time(chrono::DateTime::from_timestamp(
+        trip["opened_at"].as_i64()?,
+        0,
+    )?)
+    .format("%H:%M")
+    .to_string();
     let suppressed = trip["suppressed"].as_i64().unwrap_or(0);
     let held = match (spanish, suppressed) {
         (_, 0) => String::new(),

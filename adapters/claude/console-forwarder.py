@@ -544,11 +544,14 @@ REARM_RETRY_SECONDS = 20
 REARM_EXPIRY_SECONDS = 3600
 
 
-def goal_rearm(gateway, config, chat, thread, condition):
+def goal_rearm(gateway, config, chat, thread, request):
     """Gateway's reply to a native goal re-arm, or None when unreachable."""
-    encoded = base64.b64encode(condition.encode()).decode()
+    encoded = base64.b64encode(request["condition"].encode()).decode()
+    expected = [request["goalId"], str(request["offset"])] if (
+        isinstance(request.get("goalId"), str) and isinstance(request.get("offset"), int)) else []
     try:
-        result = subprocess.run([gateway, "--control", config, "topics", "goal-rearm", chat, thread, encoded],
+        result = subprocess.run([gateway, "--control", config, "topics", "goal-rearm", chat, thread, encoded,
+                                 *expected],
                                 capture_output=True, timeout=60)
         reply = json.loads(result.stdout or b"{}") if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -578,9 +581,16 @@ def rearm_step(state, chat, thread, gateway, config, console=None, call=goal_rea
     if (state / "turn-active").exists() or now - int(request.get("triedAt") or 0) < REARM_RETRY_SECONDS:
         return None
     console = console or load_console().Console(state.name)
-    if not idle_with_empty_composer(console.screen()):
+    screen = console.screen()
+    if not idle_with_empty_composer(screen):
         return None
-    reply = call(gateway, config, chat, thread, request["condition"])
+    guard = _guard()
+    if guard.rearm_superseded(state, transcript(state), request):
+        remove_hold(path, request.get("operation"))
+        return None
+    if guard.background_work(screen):
+        return None
+    reply = call(gateway, config, chat, thread, request)
     if reply is None:
         request.update(attempts=int(request.get("attempts", 0)) + 1, triedAt=int(now))
         save_hold(path, request.get("operation"), request)

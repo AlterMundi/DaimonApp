@@ -242,6 +242,7 @@ pub(in crate::app) async fn run_general_delivery(
                 // keep the general's host access; a Tribu original does not.
                 human_original: false,
                 native_goal_command: goal,
+                native_goal_rearm: None,
                 routed_human: true,
                 routed_host_access: host_access,
                 session_instructions: None,

@@ -30,6 +30,9 @@ directories found by scanning the workspace do not designate current output.
 The dedicated namespace prevents accidental cross-topic discovery by looking
 for the latest turn in a shared directory. It does not change host-user
 filesystem permissions.
+Keep code changes in their branch or pull request. Do not copy patches,
+diffs or other intermediate code artifacts into the turn's output directory
+to share them with a conversation.
 Unchanged already retained files keep their original attribution and are not
 published again with every goal continuation. At most ten
 top-level regular files are considered per execution, with configured byte limits.

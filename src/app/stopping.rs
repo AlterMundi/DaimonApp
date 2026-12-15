@@ -777,7 +777,7 @@ const GLOBAL_STOP_ORIGINS: [&str; 2] = ["human-terminal", "dashboard"];
 /// human message and does not use this path.
 /// Every spelling of a global Stop request (`all`, `stop all`, any case or
 /// surrounding whitespace).
-/// `topics goal-rearm CHAT THREAD BASE64_CONDITION`: a console's native goal
+/// `topics goal-rearm CHAT THREAD BASE64_CONDITION [GOAL_ID OFFSET]`: a console's native goal
 /// needs a Gateway operation while no Gateway turn is open, so Gateway re-arms
 /// the goal as a Gateway goal turn (its controller carries the goal's
 /// authority) instead of pausing it.
@@ -787,8 +787,15 @@ fn goal_rearm(app: &App, human: i64, selected: &str) -> Result<Value> {
     // carries the goal's authority) instead of pausing it.
     use base64::Engine as _;
     let fields: Vec<&str> = selected.split_whitespace().collect();
-    let [chat, thread, condition] = fields.as_slice() else {
-        bail!("Expected topics goal-rearm CHAT THREAD BASE64_CONDITION");
+    let (chat, thread, condition, expected) = match fields.as_slice() {
+        [chat, thread, condition] => (*chat, *thread, *condition, None),
+        [chat, thread, condition, goal, offset] => (
+            *chat,
+            *thread,
+            *condition,
+            Some((Uuid::parse_str(goal)?, offset.parse::<u64>()?)),
+        ),
+        _ => bail!("Expected topics goal-rearm CHAT THREAD BASE64_CONDITION [GOAL_ID OFFSET]"),
     };
     let cfg = routing::profile(&app.shared)?;
     anyhow::ensure!(cfg.human_id == human, "Owner mismatch");
@@ -799,7 +806,7 @@ fn goal_rearm(app: &App, human: i64, selected: &str) -> Result<Value> {
     let Some(next) = app
         .shared
         .store
-        .claim_native_goal_rearm(&cfg, key, &condition)?
+        .claim_native_goal_rearm(&cfg, key, &condition, expected)?
     else {
         return Ok(json!({"rearmed": false, "reason": "held_or_pending"}));
     };

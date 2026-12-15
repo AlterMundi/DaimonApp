@@ -1,0 +1,72 @@
+# Daimon model registry: the one source of truth for "the latest model" of each family.
+#
+# Consumers (Gateway topics, profiles, the observer, the arbiter, Codex configs)
+# reference a family such as "openai:sol" and add their own effort. The Gateway
+# resolves the family to the concrete model below at turn start. A concrete name
+# that belongs to a family's lineage ("match") also follows the family when the
+# registry holds a newer version; write "pin:<model>" to keep an exact model.
+#
+# This file ships with every release and is the fallback. The host copy at
+# ~/.config/daimon-models/registry.toml (or $DAIMON_MODEL_REGISTRY) overrides it
+# per family and is kept current by the daily SysOps routine
+# (scripts/model_registry.py update). See docs/model-registry.md.
+schema = "daimon.model-registry/v1"
+updated_at = "2026-12-13T19:40:00Z"
+
+[families."openai:sol"]
+harness = "codex"
+model = "gpt-6.2-sol"
+match = '^gpt-(\d+(?:\.\d+)*)-sol$'
+
+[families."openai:astra"]
+harness = "codex"
+model = "gpt-6.3-astra"
+match = '^gpt-(\d+(?:\.\d+)*)-astra$'
+
+[families."openai:terra"]
+harness = "codex"
+model = "gpt-6.1-terra"
+match = '^gpt-(\d+(?:\.\d+)*)-terra$'
+
+[families."openai:luna"]
+harness = "codex"
+model = "gpt-6-luna"
+match = '^gpt-(\d+(?:\.\d+)*)-luna$'
+
+[families."anthropic:opus"]
+harness = "claude"
+alias = "opus"
+model = "claude-opus-5-5"
+match = '^claude-opus-(\d+(?:-\d+)*)$'
+
+[families."anthropic:sonnet"]
+harness = "claude"
+alias = "sonnet"
+model = "claude-sonnet-5-5"
+match = '^claude-sonnet-(\d+(?:-\d+)*)$'
+
+[families."anthropic:haiku"]
+harness = "claude"
+alias = "haiku"
+model = "claude-haiku-5-5"
+match = '^claude-haiku-(\d+(?:-\d+)*)$'
+
+[families."anthropic:fable"]
+harness = "claude"
+model = "claude-fable-5-2"
+match = '^claude-fable-(\d+(?:-\d+)*)$'
+
+[families."google:gemini"]
+harness = "antigravity"
+model = "gemini-4-neon"
+match = '^gemini-(\d+(?:\.\d+)*)-neon$'
+
+[families."qwen:max"]
+harness = "qwen"
+model = "qwen4-max"
+match = '^qwen(\d+(?:\.\d+)*)-max$'
+
+[families."meta:muse"]
+harness = "muse"
+model = "muse-wonder-1.0-contributor"
+match = '^muse-wonder-(\d+(?:\.\d+)*)-contributor$'

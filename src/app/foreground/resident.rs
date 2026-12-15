@@ -18,7 +18,7 @@ pub(super) fn verify_console_receipt_boundary(
     attempt: uuid::Uuid,
     input_id: &str,
     native: &str,
-) -> Result<()> {
+) -> Result<bool> {
     use rusqlite::{Connection, OpenFlags};
     let path = config
         .state_root
@@ -40,19 +40,21 @@ pub(super) fn verify_console_receipt_boundary(
         "SELECT CAST(frame AS BLOB) FROM output
         WHERE length(frame)<=?1 ORDER BY seq LIMIT 33",
     )?;
-    let closed: bool = db.query_row(
+    let complete_journal: bool = db.query_row(
         "SELECT (SELECT count(*) FROM input)=?1
              AND (SELECT count(*) FROM output)=?2
-             AND (SELECT count(*) FROM terminal)=1
-             AND (SELECT count(*) FROM terminal WHERE status='exited')=1",
+             AND (SELECT count(*) FROM terminal)=1",
         (input.len(), output.len()),
         |row| row.get(0),
     )?;
+    ensure!(complete_journal, "Incomplete console collector journal");
+    let closed: String = db.query_row("SELECT status FROM terminal", [], |row| row.get(0))?;
     ensure!(
-        closed && console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native),
+        matches!(closed.as_str(), "exited" | "explicit_abort")
+            && console_terminal_frames(&input, &output, input_id, &attempt.to_string(), native),
         "Terminal recovery requires one committed original and a retired collector"
     );
-    Ok(())
+    Ok(closed == "explicit_abort")
 }
 
 fn console_terminal_frames(
@@ -83,7 +85,7 @@ fn console_terminal_frames(
     let mut calls = Vec::new();
     let mut ready = false;
     let mut accepted = false;
-    for frame in events {
+    for (index, frame) in events.iter().enumerate() {
         match frame["type"].as_str() {
             Some("steer_ready") if !ready => ready = true,
             Some("input_accepted") if !accepted && frame["nativeSessionId"] == native => {
@@ -98,6 +100,13 @@ fn console_terminal_frames(
                 }
                 calls.push(id);
             }
+            Some("outcome")
+                if index + 1 == events.len()
+                    && frame["outcome"]["phase"] == "uncertain"
+                    && frame["outcome"]["sessionId"] == native
+                    && frame["outcome"]["steerSubmitted"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty) => {}
             _ => return false,
         }
     }
@@ -1739,6 +1748,28 @@ mod unreleased_console_tests {
         assert!(console_terminal_frames(
             &input[..2],
             &output[..1],
+            "original",
+            "attempt",
+            "native"
+        ));
+        let mut retired = vec![
+            output[0].clone(),
+            frame(
+                "outcome",
+                json!({"outcome":{"phase":"uncertain","sessionId":"native","steerSubmitted":[]}}),
+            ),
+        ];
+        assert!(console_terminal_frames(
+            &input[..2],
+            &retired,
+            "original",
+            "attempt",
+            "native"
+        ));
+        retired[1]["outcome"]["steerSubmitted"] = json!(["some-correction"]);
+        assert!(!console_terminal_frames(
+            &input[..2],
+            &retired,
             "original",
             "attempt",
             "native"

@@ -38,6 +38,7 @@ pub(in crate::app) struct WorkerTurn<'a, 's> {
     pub bounded_acp_resume: Option<&'a str>,
     pub human_original: bool,
     pub native_goal_command: bool,
+    pub native_goal_rearm: Option<&'a Value>,
     pub routed_human: bool,
     pub routed_host_access: bool,
     pub session_instructions: Option<&'a str>,
@@ -337,11 +338,20 @@ impl WorkerProgress {
                         html_escape::encode_safe(text).into_owned(),
                     ))
                     .await;
-                if !matches!(result, Ok(true)) {
+                match result {
+                    Ok(true) => {}
+                    // Another topic of the chat holds or awaits the preview
+                    // (`OutboundRateLimiter::admit_draft`): this turn shows none.
+                    Ok(false) => {
+                        tracing::info!(local_turn, "Claude draft yielded to another topic");
+                        break;
+                    }
                     // A rejected or unconfirmed preview must never delay or
                     // replace the canonical native reply.
-                    tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
-                    break;
+                    Err(_) => {
+                        tracing::warn!(local_turn, "Telegram did not confirm the Claude draft");
+                        break;
+                    }
                 }
                 if !delivered {
                     tracing::info!(local_turn, "Telegram accepted the Claude draft");
@@ -749,6 +759,7 @@ async fn execute_worker_inner(
         bounded_acp_resume,
         human_original,
         native_goal_command,
+        native_goal_rearm,
         routed_human,
         routed_host_access,
         session_instructions,
@@ -910,6 +921,9 @@ async fn execute_worker_inner(
             start["humanOriginal"] = json!(human_original);
             if native_goal_command {
                 start["nativeGoalCommand"] = json!(true);
+            }
+            if let Some(expected) = native_goal_rearm {
+                start["nativeGoalRearm"] = expected.clone();
             }
             if routed_human {
                 start["routedHuman"] = json!(true);
@@ -2752,7 +2766,10 @@ pub(super) async fn run_portable_turn(
             None
         };
         let transcribed = portable_transcription_prompt(input);
-        let current = transcribed.as_deref().unwrap_or(&input.text);
+        // The human's text with the client surface line ("From: Telegram"),
+        // as every other harness prompt carries it (#1379).
+        let original = input.portable_prompt();
+        let current = transcribed.as_deref().unwrap_or(&original);
         // Device-reported context (reply reference, playback) the human's
         // client captured with this original, beside the text.
         let device = (!native_goal_command)
@@ -2804,6 +2821,7 @@ pub(super) async fn run_portable_turn(
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -2820,7 +2838,7 @@ pub(super) async fn run_portable_turn(
                 project_checkpoint: None,
                 project_checkpoint_required: false,
                 relocation: None,
-                text: prompt.as_deref().unwrap_or(&input.text),
+                text: prompt.as_deref().unwrap_or(&original),
                 attachments: &request.attachments,
                 body: body.clone(),
                 cancel: &cancel,
@@ -2950,9 +2968,12 @@ pub(super) fn portable_transcription_prompt(
     } else {
         "Conversation voice capture"
     };
-    Some(format!(
-        "[Machine transcription of the human's clip]\nSource: {origin}\nAudio SHA-256: {}\nUse capture order. Spoken slash commands are ordinary speech.\n\n{}",
-        proof.audio_sha256, input.text,
+    Some(crate::client_surface::after_header(
+        input.client_surface(),
+        &format!(
+            "[Machine transcription of the human's clip]\nSource: {origin}\nAudio SHA-256: {}\nUse capture order. Spoken slash commands are ordinary speech.\n\n{}",
+            proof.audio_sha256, input.text,
+        ),
     ))
 }
 
@@ -2967,6 +2988,24 @@ fn missing_resume_scope(outcome: &Value) -> Option<&str> {
     } else {
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn claude_writer_recovery_source(author: Option<&Value>, human: i64) -> bool {
+    author.is_none_or(|author| {
+        author["kind"] == "session_request" && author["authorized_human"].as_i64() == Some(human)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn claude_writer_recovery_accepts_an_owned_handoff_not_a_return() {
+    assert!(claude_writer_recovery_source(None, 100));
+    let handoff = json!({"kind":"session_request","authorized_human":100});
+    assert!(claude_writer_recovery_source(Some(&handoff), 100));
+    assert!(!claude_writer_recovery_source(Some(&handoff), 101));
+    let returned = json!({"kind":"session_result","authorized_human":100});
+    assert!(!claude_writer_recovery_source(Some(&returned), 100));
 }
 
 #[cfg(test)]
@@ -3038,7 +3077,7 @@ pub(super) async fn recover_unreleased_claude_console(
 }
 
 #[cfg(target_os = "linux")]
-/// A paired human original can repair a retired Claude writer boundary. The
+/// A paired human original or admitted handoff can repair a retired Claude writer boundary. The
 /// proof never resubmits the old root or decides its outcome: the older
 /// effect stays uncertain and only the session's resume fence is released.
 #[cfg(target_os = "linux")]
@@ -3053,6 +3092,9 @@ pub(super) async fn repair_claude_writer_boundary(
         .pending_claude_resume_boundary(session, human)
         .ok()
         .flatten()?;
+    if reconcile_retired_handoff(app, human, &root).await {
+        return Some("--console-input-receipt");
+    }
     let exact = if accepted {
         resident::verify_unconfirmed_claude_goal(resident, attempt, &root, &native, &scope)
             .is_ok_and(|deadline| deadline)
@@ -3081,6 +3123,28 @@ pub(super) async fn repair_claude_writer_boundary(
             None
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn reconcile_retired_handoff(app: &super::App, human: i64, id: &str) -> bool {
+    if !app
+        .shared
+        .store
+        .interaction_author(id, human)
+        .is_ok_and(|author| {
+            author.is_some_and(|value| {
+                value["kind"] == "session_request" && value["claude_goal"] != true
+            })
+        })
+    {
+        return false;
+    }
+    for flag in ["--console-terminal-receipt", "--console-input-receipt"] {
+        if recover_claude_console(app, human, id, flag).await.is_ok() {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) async fn recover_claude_console(
@@ -3260,7 +3324,11 @@ pub(super) async fn recover_claude_console(
     } else if sdk_receipt {
         None
     } else {
-        resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        let aborted = resident::verify_console_receipt_boundary(resident, attempt, id, native)?;
+        anyhow::ensure!(
+            !aborted || resident::writer_unit_gone(resident, attempt).await,
+            "The aborted console collector is still present"
+        );
         None
     };
 
@@ -3339,6 +3407,16 @@ pub(super) async fn recover_claude_console(
         return Ok(
             json!({"instruction":id,"local_turn":local,"phase":"accepted",
             "native_session":native,"reply":"unconfirmed","resume_fence":"reconciled"}),
+        );
+    }
+    if receipt_flag == "--console-input-receipt" {
+        let receipt: crate::store::ConsoleUnansweredReceipt =
+            serde_json::from_slice(&output.stdout)?;
+        store.reconcile_native_handoff_acceptance(&input, local, attempt, &receipt)?;
+        super::topic_publications::wake(app.shared.clone(), input.target);
+        return Ok(
+            json!({"instruction":id,"local_turn":local,"phase":"accepted",
+                         "native_session":native,"reply":"unconfirmed"}),
         );
     }
     let receipt: crate::store::ConsoleTerminalReceipt = serde_json::from_slice(&output.stdout)?;
@@ -3928,13 +4006,20 @@ pub(super) async fn recover_resident_turn(
     if let Some(steering) = recovered_steering {
         steering.resolve(&outcome)?;
     }
-    notice_routed_outcome(
-        app,
-        input,
-        local,
-        human_authored,
-        human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
-    )?;
+    let receipt_reconciled = engine == ForegroundEngine::Claude
+        && outcome["phase"] == "uncertain"
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+        && reconcile_retired_handoff(app, input.human_id, &input.id).await;
+    if !receipt_reconciled {
+        notice_routed_outcome(
+            app,
+            input,
+            local,
+            human_authored,
+            human_authored && input.origin.message_id.is_some() && !super::routing::relayed(input),
+        )?;
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);
@@ -4047,10 +4132,10 @@ pub(super) async fn run_routed_portable(
         store.handoff_acknowledgement_work_pin(&input.id, input.human_id)?;
     #[cfg(target_os = "linux")]
     if engine == ForegroundEngine::Claude
-        && author.is_none()
+        && claude_writer_recovery_source(author.as_ref(), input.human_id)
         && !crate::interaction::native_claude_goal(&input.text)
         && !cancel.is_cancelled()
-        && store.interaction_paired_original(&input.id, input.human_id)?
+        && (author.is_some() || store.interaction_paired_original(&input.id, input.human_id)?)
         && let Some(resident) = config.resident_worker.as_ref()
     {
         repair_claude_writer_boundary(app, resident, input.target_session, input.human_id).await;
@@ -4206,6 +4291,9 @@ pub(super) async fn run_routed_portable(
         }?;
         // Only the dedicated, paired controller operation can produce a
         // session-authored native goal command.
+        let native_goal_rearm = author.as_ref().is_some_and(|a| {
+            a["kind"] == "goal_continuation" && a["native_goal_rearm"] == true
+        });
         let session_goal = engine == ForegroundEngine::Claude
             && routed_host_access
             && !transcribed_original
@@ -4213,7 +4301,7 @@ pub(super) async fn run_routed_portable(
             && author.as_ref().is_some_and(|a| {
                 (a["kind"] == "session_request" && a["claude_goal"] == true)
                     // Gateway re-arms a native goal blocked outside a Gateway turn.
-                    || (a["kind"] == "goal_continuation" && a["native_goal_rearm"] == true)
+                    || native_goal_rearm
             })
             && crate::interaction::native_claude_goal(&input.text);
         let owned_goal = engine == ForegroundEngine::Claude
@@ -4545,6 +4633,8 @@ pub(super) async fn run_routed_portable(
                     bounded_acp_resume: bounded_acp_resume.as_deref(),
                     human_original,
                     native_goal_command,
+                    native_goal_rearm: author.as_ref().filter(|_| session_goal && native_goal_rearm)
+                        .map(|a| &a["expected_native_goal"]),
                     routed_human: !human_original,
                     routed_host_access: routed_host_access && !human_original,
                     session_instructions: session.session_prompt.as_deref(),
@@ -4841,7 +4931,18 @@ pub(super) async fn run_routed_portable(
             }
         }
     }
-    notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    #[cfg(target_os = "linux")]
+    let handoff_reconciled = engine == ForegroundEngine::Claude
+        && config.resident_worker.is_some()
+        && outcome["phase"] == "uncertain"
+        && !cancel.is_cancelled()
+        && !app.shared.shutdown.is_cancelled()
+        && reconcile_retired_handoff(app, input.human_id, &input.id).await;
+    #[cfg(not(target_os = "linux"))]
+    let handoff_reconciled = false;
+    if !handoff_reconciled {
+        notice_routed_outcome(app, input, local, human_authored, direct_original)?;
+    }
     super::topic_publications::wake(app.shared.clone(), input.target);
     super::routing::publish_results(app, input.human_id, deliveries);
     super::goals::continue_gateway_goal(app, input, &outcome);
@@ -5049,6 +5150,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: false,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -5134,6 +5236,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: true,
                 native_goal_command: goal,
+                native_goal_rearm: None,
                 routed_human: false,
                 routed_host_access: false,
                 session_instructions: None,
@@ -5235,6 +5338,7 @@ print(json.dumps(dict(ids, type="outcome", outcome=dict(phase="not_submitted", r
                 bounded_acp_resume: None,
                 human_original: false,
                 native_goal_command: false,
+                native_goal_rearm: None,
                 routed_human: true,
                 routed_host_access: true,
                 session_instructions: None,

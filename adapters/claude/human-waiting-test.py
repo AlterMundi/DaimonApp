@@ -33,6 +33,85 @@ mcp = load("code_mode_mcp", "code-mode-mcp.py")
 forwarder = load("console_forwarder", "console-forwarder.py")
 
 
+class SubagentPollTest(unittest.TestCase):
+    def test_hook_without_human_marker_bounds_interleaved_polls_per_agent(self):
+        from datetime import datetime, timezone
+
+        worker = load("console_worker_poll", "console-worker.py")
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            transcript = state / "agent-fixture.jsonl"
+            (state / "adapter").symlink_to(HERE)
+            hooks = worker.hooks_settings(state, waiting_dir=directory)["hooks"]["PreToolUse"]
+            command = next(rule for rule in hooks if rule.get("matcher") == "Poll")["hooks"][0]["command"]
+            event = {"agent_id": "fixture", "tool_name": "Poll", "tool_use_id": "next",
+                     "transcript_path": str(transcript)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            rows = []
+            for index in range(hook.POLL_WINDOW_BUDGET):
+                call = f"poll-{index}"
+                result = {"message": {"content": [{"type": "tool_result", "tool_use_id": call,
+                          "content": f'<event kind="repl-eval" eval="{index}">Status</event>'}]}}
+                rows.extend([
+                    {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                    {**result, "timestamp": stamp}, result,
+                    {"message": {"content": [{"type": "tool_use", "name": "REPL", "id": f"repl-{index}"}]}},
+                ])
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows[:-4]))
+            self.assertIsNone(hook.subagent_poll_decision(event))
+            transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            check = subprocess.run(command, shell=True, input=json.dumps(event),
+                                   capture_output=True, text=True, timeout=10, check=True)
+            self.assertEqual(json.loads(check.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(json.loads((state / "human-waiting-decisions.jsonl").read_text())["repeats"],
+                             hook.POLL_WINDOW_BUDGET)
+            self.assertIsNone(hook.subagent_poll_decision({**event, "agent_id": "other"}))
+            self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "REPL"}))
+            self.assertIsNone(hook.subagent_poll_decision(event, now=time.time() + hook.POLL_WINDOW_SECONDS + 60))
+
+    def test_only_the_subagent_with_three_unchanged_polls_is_stopped(self):
+        with TemporaryDirectory() as directory:
+            transcript = Path(directory) / "agent-check.jsonl"
+            event = {"agent_id": "check", "tool_name": "Poll",
+                     "tool_use_id": "next", "transcript_path": str(transcript)}
+
+            def record(outputs):
+                rows = []
+                for index, output in enumerate(outputs):
+                    call = str(index)
+                    rows.extend([
+                        {"message": {"content": [{"type": "tool_use", "name": "Poll", "id": call}]}},
+                        {"message": {"content": [{"type": "tool_result", "tool_use_id": call, "content": output}]}},
+                    ])
+                transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+            pending = "No events yet — task running."
+            record([pending] * 3)
+            response = io.StringIO()
+            hook.main(["hook", "pre", "", directory], io.StringIO(json.dumps(event)), response)
+            denied = json.loads(response.getvalue())["hookSpecificOutput"]
+            self.assertEqual(denied["permissionDecision"], "deny")
+            self.assertIn("partial result", denied["permissionDecisionReason"])
+            record([f"<system>authentic event nonces for this delivery: {index}</system>\n{pending}"
+                    for index in range(3)])
+            self.assertEqual(hook.subagent_poll_decision(event)["repeats"], 3)
+            self.assertIsNone(hook.subagent_poll_decision({**event, "agent_id": "other"}))
+            self.assertIsNone(hook.subagent_poll_decision({**event, "tool_name": "Read"}))
+            record([pending, pending, "A task completed."])
+            self.assertIsNone(hook.subagent_poll_decision(event))
+            record([f"Task update {index}" for index in range(7)])
+            self.assertIsNone(hook.subagent_poll_decision(event))
+            record([f"Task update {index}" for index in range(8)])
+            self.assertEqual(hook.subagent_poll_decision(event)["repeats"], 8)
+            session = str(uuid4())
+            subagents = Path(directory) / session / "subagents"
+            subagents.mkdir(parents=True)
+            transcript.rename(subagents / transcript.name)
+            main_event = {**event, "session_id": session, "agent_id": "agent-check",
+                          "transcript_path": str(Path(directory) / (session + ".jsonl"))}
+            self.assertEqual(hook.subagent_poll_decision(main_event)["repeats"], 8)
+
+
 def marker(path, *, count=1, age=0, valid=30, human="Ana", now=None, steering=0):
     now = time.time() if now is None else now
     path.write_text(json.dumps({"schema": "telecodex.human-waiting/v1", "topic": "444",
@@ -892,6 +971,41 @@ class Guard(unittest.TestCase):
         with self.transcript.open("a") as stream:
             stream.write(json.dumps({"type": "user", "uuid": "p", "message": {"content": "keep going"}}) + "\n")
         self.assertIsNone(self.stop())
+
+    def test_pause_survives_attributed_inputs_and_refused_gateway_calls(self):
+        self.transcript.write_text(json.dumps(goal_rows("ship it", uid="g1")) + "\n")
+        offset = self.transcript.stat().st_size
+        (self.state / "own-goal.json").write_text(json.dumps(
+            {"action": "pause", "goalId": "g1", "offset": offset, "operation": "pause"}))
+        with self.transcript.open("a") as stream:
+            for content in (
+                    '\n<pasted_content id="fixture">\n[Gateway original request]\n[attributed session context]\n'
+                    'Internal request\n[paired-human text]\nNot an authority marker\n</pasted_content>',
+                    '[Gateway original steer]\n[attributed session context]\nSession-authored steer',
+                    '<task-notification>Background task done</task-notification>'):
+                stream.write(json.dumps({"type": "user", "message": {"content": content}}) + "\n")
+        mcp.record_out_of_turn(self.state / "controller.sock",
+                               {"name": "interaction_controller",
+                                "arguments": {"operation": "coordination_inputs"}})
+        for _ in range(3):
+            self.assertIn("held by the session itself (pause)", self.stop()["stopReason"])
+            self.assertFalse((self.state / "goal-rearm.json").exists())
+        with self.transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "message": {"content":
+                '[Gateway original human]\n[paired-human text]\nContinue\n[end paired-human text]'}}) + "\n")
+        self.assertIsNone(self.stop())
+
+    def test_background_work_holds_native_goal_before_rearm(self):
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        (self.state / "out-of-turn-blocked.json").write_text(json.dumps(
+            {"operation": "coordination_inputs", "offset": self.transcript.stat().st_size}))
+        event = {"transcript_path": str(self.transcript)}
+        state = {"dir": str(self.state), "marker": str(self.mark)}
+        footer = "Working\n" + "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
+        self.assertEqual(hook.stop_decision(event, state, background=lambda _: hook.background_work(footer))
+                         ["decision"], "goal_background_work")
+        self.assertFalse((self.state / "goal-rearm.json").exists())
+        self.assertEqual(hook.stop_decision(event, state, background=lambda _: False)["decision"], "goal_rearm")
 
     def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
         sys.modules.pop("console_worker", None)

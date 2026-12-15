@@ -191,7 +191,12 @@ pub(super) fn status_line(shared: &AppShared, target: SessionKey) -> Option<Stri
     let when = value["at"]
         .as_str()
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .map(|at| format!(" · {} UTC", at.format("%Y-%m-%d %H:%M")))
+        .map(|at| {
+            format!(
+                " · {} (Argentina)",
+                crate::limits::people_time(at).format("%Y-%m-%d %H:%M")
+            )
+        })
         .unwrap_or_default();
     if value["by"] == "human" {
         return Some(format!("Goal last {action} by you{when}"));

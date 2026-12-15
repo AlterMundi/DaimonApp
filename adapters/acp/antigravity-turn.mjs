@@ -127,6 +127,34 @@ function readSelection(state, category) {
   return options[0];
 }
 
+const MCP_IDENTIFIER = /^[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Resolve both eager (`mcp_<server>_<tool>`) and lazy (`call_mcp_tool` with
+ * `{ ServerName, ToolName, Arguments }`, used by agy >= 1.5.30) MCP tool calls
+ * onto one canonical MCP tool name and argument object, while ensuring a
+ * malformed `call_mcp_tool` is never mistaken for an unrestricted native tool.
+ */
+export function resolveMcpToolCall(toolCall) {
+  const name = toolCall?.name;
+  if (name === 'call_mcp_tool') {
+    const raw = toolCall?.rawInput;
+    const server = raw?.ServerName;
+    const tool = raw?.ToolName;
+    const args = raw?.Arguments;
+    if (typeof server !== 'string' || !MCP_IDENTIFIER.test(server)
+        || typeof tool !== 'string' || !MCP_IDENTIFIER.test(tool)
+        || (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args)))) {
+      return { name: '', rawInput: undefined, isMcp: true };
+    }
+    return { name: `mcp_${server}_${tool}`, rawInput: args ?? {}, isMcp: true };
+  }
+  if (typeof name === 'string' && name.startsWith('mcp_')) {
+    return { name, rawInput: toolCall?.rawInput, isMcp: true };
+  }
+  return { name, rawInput: toolCall?.rawInput, isMcp: false };
+}
+
 /** Use the paired agy account for one journaled native turn. */
 export async function runAntigravityTurn({
   binary, cwd, env, model, effort, mcpServers = [], nativeSessionId, text, beforeSubmit, signal, interruptSignal, allowedTools = [], instructions, images, onInputAccepted, onToolPermission, allowLongTurn, nativeTools = "sandboxed",
@@ -161,10 +189,11 @@ export async function runAntigravityTurn({
       const selected = kind => options.filter(option => option?.kind === kind
         && typeof option.optionId === 'string' && option.optionId.length > 0 && option.optionId.length <= 128);
       const once = selected('allow_once');
-      const name = toolCall?.name;
-      const native = unrestricted && typeof name === 'string' && name.length > 0 && !name.startsWith('mcp_');
-      if ((native || allowedTools.includes(name)) && once.length === 1
-          && await onToolPermission?.(sessionId, toolCall) !== false) return once[0].optionId;
+      const resolved = resolveMcpToolCall(toolCall);
+      const native = unrestricted && !resolved.isMcp && typeof resolved.name === 'string' && resolved.name.length > 0;
+      const permissionCall = resolved.isMcp ? { ...toolCall, name: resolved.name, rawInput: resolved.rawInput } : toolCall;
+      if ((native || allowedTools.includes(resolved.name)) && once.length === 1
+          && await onToolPermission?.(sessionId, permissionCall) !== false) return once[0].optionId;
       const rejected = selected('reject_once');
       return rejected.length === 1 ? rejected[0].optionId : undefined;
     },

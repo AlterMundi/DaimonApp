@@ -422,6 +422,7 @@ class VelocityHook(unittest.TestCase):
 
 class GoalRearm(unittest.TestCase):
     setUp, tearDown = Forwarder.setUp, Forwarder.tearDown
+    append = Forwarder.append
 
     class Idle:
         def __init__(self, idle=True):
@@ -431,19 +432,57 @@ class GoalRearm(unittest.TestCase):
             return "\u276f " if self.idle else "Working (esc to interrupt)"
 
     def request(self, **extra):
+        self.transcript.write_text("")
+        self.append({"type": "attachment", "uuid": "g1",
+                     "attachment": {"type": "goal_status", "sentinel": True, "met": False,
+                                    "condition": "ship it"}})
         (self.state / forwarder.REARM).write_text(json.dumps(
-            dict({"operation": "op", "condition": "ship it", "goalId": "g1", "at": 1000}, **extra)))
+            dict({"operation": "op", "condition": "ship it", "goalId": "g1", "at": 1000,
+                  "offset": self.transcript.stat().st_size}, **extra)))
+
+    def test_a_pending_rearm_cannot_override_a_pause_or_a_later_human_original(self):
+        def unexpected(*args):
+            self.fail("a superseded rearm reached Gateway")
+        self.request()
+        hold = self.state / "own-goal.json"
+        hold.write_text(json.dumps({"action": "pause", "goalId": "g1", "operation": "pause",
+                                    "offset": self.transcript.stat().st_size}))
+        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                                               call=unexpected, now=1001))
+        self.assertFalse((self.state / forwarder.REARM).exists())
+        self.assertTrue(hold.exists())
+        hold.unlink()
+        self.request()
+        self.append({"type": "user", "message": {"content": "A newer human original"}})
+        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                                               call=unexpected, now=1001))
+        self.assertFalse((self.state / forwarder.REARM).exists())
+        self.request()
+        self.append({"type": "attachment", "uuid": "replacement",
+                     "attachment": {"type": "goal_status", "sentinel": True, "met": False,
+                                    "condition": "ship it"}})
+        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                                               call=unexpected, now=1001))
+        self.assertFalse((self.state / forwarder.REARM).exists())
+
+    def test_a_pending_rearm_waits_while_background_work_is_active(self):
+        self.request()
+        console = self.Idle()
+        console.screen = lambda: "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
+        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=console,
+                                               call=lambda *a: self.fail("rearmed"), now=1001))
+        self.assertTrue((self.state / forwarder.REARM).exists())
 
     def test_an_idle_console_asks_gateway_once_to_rearm_the_same_goal(self):
         self.request()
         calls = []
 
-        def call(gateway, config, chat, thread, condition):
-            calls.append((chat, thread, condition))
+        def call(gateway, config, chat, thread, request):
+            calls.append((chat, thread, request["condition"], request["goalId"], request["offset"]))
             return {"rearmed": True, "instruction": "i1"}
         reply = forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(), call=call, now=1001)
         self.assertEqual(reply["rearmed"], True)
-        self.assertEqual(calls, [("100", "7", "ship it")])
+        self.assertEqual(calls, [("100", "7", "ship it", "g1", self.transcript.stat().st_size)])
         self.assertFalse((self.state / forwarder.REARM).exists())
         self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
                                                call=call, now=1002))

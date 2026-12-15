@@ -131,7 +131,7 @@ async fn show_question(
                 });
         // Controls must never fall back to another topic or open after retirement.
         let message = super::presentation::turn_telegram(shared, Some(pending.local_turn_id))
-            .send_message_checked(pending.session.chat_id, || {
+            .send_message_checked(pending.session.chat_id, outgoing.message_thread_id, || {
                 if shared
                     .store
                     .conversation_turn_return(pending.local_turn_id)?

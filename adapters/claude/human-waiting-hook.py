@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 BLOCK_AFTER = 20
@@ -266,9 +267,76 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             "reason": owed_reason(sid, live, human_name(state["marker"]), retried)}
 
 
-def pre_decision(event, state, now=None):
+POLL_BUDGET = 8
+POLL_WINDOW_BUDGET = 6
+POLL_WINDOW_SECONDS = 600
+POLL_TAIL_BYTES = 1024 * 1024
+POLL_ENVELOPE = re.compile(r"^<system>authentic event nonces for this delivery:[^<]*</system>\s*")
+
+
+def poll_timestamp(row):
+    try:
+        return datetime.fromisoformat(row["timestamp"]).timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def subagent_poll_decision(event, now=None):
+    agent = event.get("agent_id")
+    transcript = event.get("transcript_path")
+    if (event.get("tool_name") != "Poll" or not isinstance(agent, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", agent)
+            or not isinstance(transcript, str)):
+        return None
+    file = Path(transcript)
+    agent_name = f"agent-{agent.removeprefix('agent-')}.jsonl"
+    if file.name != agent_name:
+        if file.suffix != ".jsonl" or file.stem != event.get("session_id"):
+            return None
+        file = file.with_suffix("") / "subagents" / agent_name
+    rows, _ = tail_rows(file, limit=POLL_TAIL_BYTES)
+    now = time.time() if now is None else now
+    calls, results = {}, {}
+    for _, row in rows:
+        content = (row.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                if isinstance(block.get("id"), str):
+                    calls.setdefault(block["id"], block.get("name"))
+            elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                call = block["tool_use_id"]
+                entered = poll_timestamp(row)
+                if call not in results or entered is not None:
+                    results[call] = (POLL_ENVELOPE.sub("", _text(block.get("content")).strip()), entered)
+    current = event.get("tool_use_id")
+    if isinstance(current, str):
+        calls.pop(current, None)
+    recent = sum(
+        stamp is not None and now - POLL_WINDOW_SECONDS <= stamp <= now + 5
+        for call, (_, stamp) in results.items() if calls.get(call) == "Poll"
+    )
+    consecutive = []
+    for call, name in reversed(calls.items()):
+        if name != "Poll" or call not in results:
+            break
+        consecutive.append(results[call][0])
+        if len(consecutive) == POLL_BUDGET:
+            break
+    unchanged = (len(consecutive) >= 3 and consecutive[0].startswith("No events yet")
+                 and consecutive[:3].count(consecutive[0]) == 3)
+    if not unchanged and recent < POLL_WINDOW_BUDGET and len(consecutive) < POLL_BUDGET:
+        return None
+    return {"decision": "subagent_poll_stop", "tool": "Poll",
+            "repeats": 3 if unchanged else max(recent, len(consecutive)),
+            "reason": "The subagent has reached its polling limit. Do not poll or sleep again. "
+                      "Return your partial result and what remains pending to the parent now."}
+
+
+def pre_decision(event, state, now=None, subagent_poll=True):
     if event.get("agent_id"):
-        return None  # A subagent's own tool calls never hold the main conversation.
+        return subagent_poll_decision(event, now) if subagent_poll else None
     owed = owed_decision(event, state, now)
     if owed:
         return owed
@@ -315,6 +383,7 @@ def tail_rows(transcript, limit=TAIL):
 
 
 COMMAND_PREFIXES = ("<command-", "<local-command", "Stop hook feedback", "[Request interrupted")
+BACKGROUND_WORK = re.compile(r"\b[1-9]\d*\s+(?:background\s+)?(?:tasks?|shells?|agents?)\b")
 
 
 def typed_prompt(row):
@@ -327,6 +396,49 @@ def typed_prompt(row):
         content = "".join(item.get("text", "") for item in content
                           if isinstance(item, dict) and item.get("type") == "text")
     return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
+
+
+def human_prompt(row):
+    if not typed_prompt(row):
+        return False
+    content = row["message"]["content"]
+    if isinstance(content, list):
+        content = "".join(item.get("text", "") for item in content
+                          if isinstance(item, dict) and item.get("type") == "text")
+    content = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", content, count=1).lstrip()
+    if content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message")):
+        return False
+    if not content.startswith("[Gateway original "):
+        return True
+    body = content.partition("\n")[2]
+    if body.startswith("[Gateway continuity block"):
+        end = body.partition("\n[end Gateway continuity block]\n")
+        if not end[1]:
+            return False
+        body = end[2]
+    return not body.startswith("[attributed session context]") and bool(body.strip())
+
+
+def background_work(screen):
+    sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
+    return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None
+
+
+def console_background_work(state_dir):
+    topic = Path(state_dir).name
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", topic):
+        return False
+    socket_path = Path(f"/tmp/tmux-{os.getuid()}") / f"dm-claude-console-{topic}"
+    if not socket_path.exists():
+        return False
+    try:
+        screen = subprocess.run(
+            ["/usr/bin/tmux", "-N", "-S", str(socket_path), "capture-pane", "-p", "-t", "main"],
+            capture_output=True, text=True, check=True, timeout=1,
+        ).stdout
+        return background_work(screen)
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def goal_state(transcript):
@@ -352,7 +464,7 @@ def goal_state(transcript):
 
 def prompt_since(transcript, offset):
     rows, _ = tail_rows(transcript)
-    return any(here >= offset and typed_prompt(row) for here, row in rows)
+    return any(here >= offset and human_prompt(row) for here, row in rows)
 
 
 def hold_current(hold, goal, transcript):
@@ -1078,7 +1190,7 @@ def request_rearm(state_dir, goal):
     """Ask the console forwarder to have Gateway re-arm this exact goal."""
     try:
         record = {"operation": str(uuid.uuid4()), "condition": goal["condition"],
-                  "goalId": goal.get("id"), "at": int(time.time())}
+                  "goalId": goal.get("id"), "offset": goal["offset"], "at": int(time.time())}
         path = Path(state_dir) / REARM
         temporary = path.with_name(f"{REARM}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(record))
@@ -1089,10 +1201,27 @@ def request_rearm(state_dir, goal):
         return False
 
 
-def stop_decision(event, state, now=None):
+def rearm_superseded(state_dir, transcript, request):
+    goal = goal_state(transcript)
+    if (not goal or goal["condition"] != request["condition"]
+            or ("goalId" in request and goal["id"] != request["goalId"])
+            or (isinstance(request.get("offset"), int) and prompt_since(transcript, request["offset"]))):
+        return True
+    hold = own_hold(state_dir, goal, transcript)
+    return hold is not None and hold["action"] != "resume"
+
+
+def stop_decision(event, state, now=None, background=console_background_work):
     goal = goal_state(event.get("transcript_path"))
     if not goal:
         return None  # No native goal: Claude stops by itself, nothing to change.
+    hold = own_hold(state["dir"], goal, event.get("transcript_path"))
+    if hold is not None and hold.get("action") != "resume":
+        return {"decision": "goal_held", "action": hold.get("action"),
+                "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
+    if background(state["dir"]):
+        return {"decision": "goal_background_work",
+                "reason": f"{GUARD_PREFIX} goal continuation held while background work is active."}
     blocked = out_of_turn_blocked(state["dir"], event.get("transcript_path"))
     if blocked:
         # Never a pause (Nicolás, 2026-12-11: autonomous work must not wait for
@@ -1113,10 +1242,6 @@ def stop_decision(event, state, now=None):
                         session=event.get("session_id"))
     if paused:
         return paused
-    hold = own_hold(state["dir"], goal, event.get("transcript_path"))
-    if hold is not None and hold.get("action") != "resume":
-        return {"decision": "goal_held", "action": hold.get("action"),
-                "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
     found = waiting(state["marker"], now)
     if found is None:
         return None
@@ -1211,8 +1336,9 @@ def main(argv, stdin=sys.stdin, stdout=sys.stdout):
     except ValueError:
         event = {}
     state = {"marker": marker, "dir": state_dir}
-    if mode == "pre":
-        decision = pre_decision(event, state)
+    if mode in ("pre", "pre-human", "pre-poll"):
+        decision = (subagent_poll_decision(event) if mode == "pre-poll"
+                    else pre_decision(event, state, subagent_poll=mode == "pre"))
         if decision:
             record(state_dir, {k: v for k, v in decision.items() if k != "reason"})
             stdout.write(json.dumps({"hookSpecificOutput": {

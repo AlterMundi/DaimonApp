@@ -18,6 +18,7 @@ import { sharedSkill } from './shared-skills.mjs';
 import { validateSessionId } from './turn.mjs';
 import { recallProperties, sharedMemory, validSharedMemory } from './shared-memory.mjs';
 import { HOME_PUBLISHER_SERVER, HOME_PUBLISHER_TOOLS, homePublisherRegistration, validHomePublisherSelection } from '../home/registration.mjs';
+import { MATRIX_CHAT_SERVER, matrixMessagingRegistration, validMatrixMessagingSelection } from './matrix-messaging.mjs';
 import { selectedWorkspace, validTopicWorkspaceRoot } from './topic-workspace.mjs';
 
 const GOOSE_SCHEMA = 'daimon-gateway.goose-turn/v1';
@@ -308,6 +309,12 @@ async function main(path) {
       fields.push('homePublisher');
       if (!validHomePublisherSelection(profile.homePublisher)) throw new Error('Invalid Home publisher selection');
     }
+    if (agy && Object.hasOwn(profile, 'matrixMessaging')) {
+      fields.push('matrixMessaging');
+      if (!validMatrixMessagingSelection(profile.matrixMessaging)) {
+        throw new Error('Invalid Antigravity Matrix messaging selection');
+      }
+    }
     if (profile && Object.hasOwn(profile, 'selectedMemory')) fields.push('selectedMemory');
     if (profile && Object.hasOwn(profile, 'providerPort')) fields.push('providerPort');
     if (profile && Object.hasOwn(profile, 'topicWorkspaceRoot')) fields.push('topicWorkspaceRoot');
@@ -392,6 +399,10 @@ async function main(path) {
       ? await homePublisherRegistration(profile.homePublisher, first.topicId, profile.home) : undefined;
     const homeTools = homePublisher ? HOME_PUBLISHER_TOOLS.flatMap(name => [...new Set([
       `mcp_${HOME_PUBLISHER_SERVER}_${name}`, `mcp_${HOME_PUBLISHER_SERVER}_${name.replaceAll('-', '_')}`])]) : [];
+    const matrixMessaging = agy && !acknowledgement
+      ? await matrixMessagingRegistration(profile) : undefined;
+    const matrixChatTools = matrixMessaging
+      ? matrixMessaging.tools.map(name => `mcp_${MATRIX_CHAT_SERVER}_${name}`) : [];
     let instructions;
     if (acknowledgement) {
       instructions = '[Read-only acknowledgement requested by Gateway]\n'
@@ -407,6 +418,7 @@ async function main(path) {
         + (profile.sharedMemory ? '\nUse dmk_recall when past experience or decisions matter.' : '')
         + (sharedSkillsDirectory ? '\nFor any installed skill or SKILL.md path mentioned in the body instructions, load it with the MCP tool shared_skill using the skill name. Use that tool for skills instead of read_file, shell commands or absolute paths.' : '')
         + (homePublisher ? '\nTo publish an artifact or link in this topic\u2019s Home, use the home_publisher MCP tools (read, publish, set-visibility).' : '')
+        + (matrixMessaging ? '\nFor Matrix messaging requested by the human, use the matrix_chat MCP tools (messaging_inbox, messaging_send, messaging_reply, messaging_delivery) following the daimon-chat skill.' : '')
         + (bridge ? '\nFor an owned conversation request, use the MCP interaction_controller. If you need the gateway coordination skill, call shared_skill with name daimon-gateway. Then call interaction_controller with operation capabilities and arguments {} to discover current routing.' : '')
         + '\nThe following content block is the current original.';
     }
@@ -451,13 +463,14 @@ async function main(path) {
         },
         allowedTools: ['mcp_matrix_' + STATUS, ...(bridge ? ['mcp_matrix_' + CONTROLLER, 'mcp_matrix_' + SESSION_GOAL.name] : []), ...(selectedMemory ? ['mcp_matrix_' + MEMORY] : []),
           ...(sharedSkillsDirectory ? ['mcp_matrix_' + SKILL] : []),
-          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools],
+          ...(profile.sharedMemory ? ['mcp_matrix_' + RECALL] : []), ...homeTools, ...matrixChatTools],
       } : {}),
       mcpServers: [{ name: 'matrix', command: process.execPath,
         args: [fileURLToPath(import.meta.url), '--matrix-mcp'],
         env: [{ name: 'DAIMON_OBSERVATION', value: JSON.stringify(binding) }],
       }, ...(homePublisher ? [{ name: HOME_PUBLISHER_SERVER, command: homePublisher.server.command,
-        args: homePublisher.server.args, env: [] }] : [])],
+        args: homePublisher.server.args, env: [] }] : []),
+      ...(matrixMessaging ? [matrixMessaging.server] : [])],
       toolNames: acknowledgement ? ['matrix__' + READ_WORKSPACE]
         : ['matrix__' + STATUS, ...(selectedMemory ? ['matrix__' + MEMORY] : [])],
       text: first.text,

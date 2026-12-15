@@ -61,7 +61,8 @@ answer" below).
   console's `human-waiting-decisions.jsonl`, without text.
 - **Stop.** The console has one Stop hook, `console-hook.py`, which logs the
   event and runs the guard's Stop side. It never blocks. When a native goal is
-  active and a queued original waits, or the session holds its own goal, it
+  active and a queued original waits, the session holds its own goal, or
+  the console reports active background work, it
   answers `continue: false` with a `[human-waiting guard]` reason. That ends
   the native `/goal` continuation (Claude Code gives `continue: false`
   precedence over the goal's own block), so the console goes idle and Gateway
@@ -133,10 +134,20 @@ answer before the main conversation runs another tool.
   visible text first, using [Gateway reply <id>] … [Gateway end reply <id>],
   then call the tool again." The name comes from Gateway's waiting marker
   when one exists, else "the human". An original not yet in the transcript
-  owes nothing yet. Subagents' tool calls are never refused, and Stop is never
+  owes nothing yet. Subagents are exempt from the parent's human-waiting gate.
+  A dedicated `Poll` hook runs even with neither marker present. It denies
+  the fourth consecutive poll after three identical pending results, the
+  ninth after eight consecutive polls with changing results, or another poll
+  after six distinct completed polls were observed in that subagent's last
+  ten minutes. Interleaved REPL calls and duplicate journal rows do not reset
+  or inflate that window. Limits are per subagent; there is no seat hold or
+  parent cancellation. The refusal asks for partial work to be returned to
+  the parent. Stop is never
   held: the model can always answer or end the turn. The decision does not
   depend on the answer being published, so nothing waits on Gateway.
-  Refusals are logged as `owed_reply` in `human-waiting-decisions.jsonl`.
+  Refusals are logged as `owed_reply` or `subagent_poll_stop` in
+  `human-waiting-decisions.jsonl`. Existing consoles pick up the dedicated
+  matcher when they next load their console settings.
 - **Same message, one retry.** Interactive Claude Code 2.1.332 records the
   message that calls a tool only after PreToolUse returns (observed with a
   hook that waited five seconds; `claude -p` records it within about 0.1 s,
@@ -172,11 +183,15 @@ own goal also when no Gateway turn holds the controller (a native goal
 continuation, a restart, a hook). For the own topic (no `selector`):
 
 - The hold (`own-goal.json` in the console state) is tied to the exact goal,
-  the uuid of the `goal_status` row that set it, and ends with the next typed
-  prompt. A new `/goal`, also the human's with the same text, or the human's
-  next message always overrides it.
+  the uuid of the `goal_status` row that set it. A new deliberate `/goal`,
+  an explicit resume (including when the awaited event arrives), or the
+  next human message overrides the hold. Session requests, their results,
+  attributed steers and native background notifications do not override it.
 - `pause` and `resume` are always applied in the console: the Stop hook ends
   every continuation of the held goal from the next Stop on.
+- Automatic re-arm checks for a hold before requesting another Gateway turn
+  and rechecks before writing to the console. A stale request must not
+  replace a held or superseded goal; active background work defers re-arm.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the

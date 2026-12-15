@@ -46,9 +46,16 @@ pub(super) async fn run(app: App) {
                 std::future::pending::<()>().await;
             }
         };
+        let identity_fault = async {
+            match &app.shared.config.identity_prompt {
+                Some(identity) => identity.fault_changed().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _=app.shared.shutdown.cancelled()=>return,
             _=app.shared.goal_recovery_wakeup.notified()=>{},
+            _=identity_fault=>{},
             _=interval.tick()=>{},
             _=held_wakeup=>{},
         }
@@ -103,6 +110,13 @@ pub(super) async fn run(app: App) {
         // Topics that keep repeating the same reply: stop their loops once.
         super::repetition_guard::run_pending(&app).await;
         if let Some(human) = session_holds {
+            // An invalid standing identity is loud (#1602).
+            if super::identity_alerts::run(&app, human, settings.alerts.as_ref())
+                .await
+                .is_err()
+            {
+                tracing::warn!("Standing identity alerts remain pending");
+            }
             // Repeatedly failing topics raise one incident and tell the human once.
             let alerts = settings.alerts.as_ref();
             match app

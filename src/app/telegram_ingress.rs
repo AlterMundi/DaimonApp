@@ -1452,7 +1452,8 @@ pub(super) async fn sessions_telegram(
         "Sessions Telegram credential changed"
     );
     if matches!(method, JsonMethod::SendMessage) {
-        shared.telegram.wait_projection(human).await?;
+        let topic = document.get("message_thread_id").and_then(|t| t.as_i64());
+        shared.telegram.wait_projection_in(human, topic).await?;
     }
     let topical = document.get("message_thread_id").is_some();
     let mut result = projection::json(

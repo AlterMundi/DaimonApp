@@ -85,6 +85,8 @@ impl ClientSurface {
             return None;
         }
         match (reported, voice) {
+            // A Telegram voice clip is still written from Telegram.
+            (Some(reported), _) if reported.surface == Surface::Telegram => Some(reported),
             (Some(reported), true) => Some(Self {
                 surface: Surface::Voice,
                 device: reported.device,
