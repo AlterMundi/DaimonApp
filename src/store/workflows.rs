@@ -6915,8 +6915,15 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let r = parent.native_returns.last_mut().unwrap();
-            r.phase = "accepted".into();
-            r.native_turn = Some(bound.clone());
+            if claude_delivery {
+                // As a running Claude delivery leaves it (live return 01a27eb9,
+                // 2026-12-16 12:02): still submitting, no native turn yet.
+                r.phase = "submitting".into();
+                r.native_turn = None;
+            } else {
+                r.phase = "accepted".into();
+                r.native_turn = Some(bound.clone());
+            }
             r.local = Some(local);
             let task = r.envelope["offers"]
                 .as_array()
