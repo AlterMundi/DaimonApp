@@ -3896,7 +3896,7 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                                      observeAcceptance=True, steering=True))
                     self.assertEqual(read(child)["type"], "steer_ready")
                     self.assertEqual(read(child)["type"], "input_accepted")
-                    send(child, dict(**coords, type="steer", id=early, 
+                    send(child, dict(**coords, type="steer", id=early,
                                      # What it quotes does not make it the turn's own original.
                                      text=f"Early correction of:\n[Gateway original {coords['inputId']}]\nFixture"))
                     self.assertEqual(read(child), dict(**coords, type="steer_accepted", ids=[early]))
