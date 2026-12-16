@@ -156,7 +156,7 @@ class Rehearsal:
 
     def user(self, input_id):
         return {"type": "user", "sessionId": self.native,
-                "message": {"role": "user", "content": f"[Gateway original {input_id}] fixture"}}
+                "message": {"role": "user", "content": f"[Gateway original {input_id}]\nfixture"}}
 
     def work(self, text="worked"):
         return {"type": "assistant", "sessionId": self.native, "requestId": "req",
