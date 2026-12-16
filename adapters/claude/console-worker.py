@@ -1488,12 +1488,12 @@ def owe_first_words(state, turn, transcript=None, offset=0, now=None):
 
     With `transcript` the words go to the human at once: the opening is kept in
     its own file, which outlives this worker and this turn. From here on only
-    the forwarder writes it (console-forwarder.py first_words_step). True when
-    it was created here: an input submitted again keeps the opening that already
-    answered, or still owes the human something."""
+    the forwarder writes it (console-forwarder.py first_words_step), so an
+    input submitted again never resets it: it keeps where the search is, who may
+    read the words and what is owed. True when it was created here; only then,
+    and only when the original was provably not submitted, the caller removes it."""
     now = time.time() if now is None else now
-    known = goal_guard.opening_record(state, turn) or {}
-    created = transcript is not None and not any(known.get(key) for key in ("answered", "pieces", "notice"))
+    created = transcript is not None and not os.path.lexists(goal_guard.opening_path(state, turn))
     if created:
         private_replace(goal_guard.opening_path(state, turn), json.dumps({
             "turn": turn, "transcript": str(transcript), "offset": offset, "createdAt": now,

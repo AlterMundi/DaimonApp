@@ -6,6 +6,7 @@ times out or loses its acknowledgement on demand.
 """
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 import uuid
@@ -283,6 +284,8 @@ class FirstWords(unittest.TestCase):
         self.offers.append((source, text, meta))
         answer = self.answers.pop(0) if self.answers else "ok"
         if answer in ("ok", "lost"):
+            # A steer's reply is one per steer, whoever offers it and from which row.
+            source = meta.split(",")[0] if meta.startswith("steer=") else source
             kind = "same" if source in self.held else "new"
             self.held.setdefault(source, text)
             return (False, {}) if answer == "lost" else (True, {"queued": True, "receipt": kind})
@@ -438,19 +441,135 @@ class FirstWords(unittest.TestCase):
         self.assertTrue(self.words())
         self.assertEqual(list(self.held.values()), ["Entendí: login y logout."])
 
-    def test_a_finished_reply_or_a_steer_s_marked_reply_is_not_posted_twice(self):
+    def test_a_finished_reply_is_not_posted_twice(self):
         self.prompt()
         self.append(reply("The answer."))
         self.assertTrue(self.words())
-        self.assertEqual(self.answered(), "answer")
-        for human in (True, False):
-            turn, steer = self.open(), str(uuid.uuid4())
-            self.prompt(turn)
-            self.queued("¿Y?" if human else self.SESSION, steer)
+        self.assertEqual((self.answered(), self.offers), ("answer", []))
+
+    def alone(self):
+        for opening in self.state.glob("first-words-*"):
+            opening.unlink()
+
+    def steered(self, body="¿Y?", rows=1):
+        """A turn whose first words are the marked reply to a steer in it."""
+        self.alone()
+        turn, steer = self.open(), str(uuid.uuid4())
+        self.prompt(turn)
+        self.queued(body, steer)
+        for _ in range(rows):
             self.append(self.calls_tool(f"[Gateway reply {steer}]\nSí.\n[Gateway end reply {steer}]"))
-            self.words()
-            # A marked reply to another session says nothing to the human.
-            self.assertEqual((self.answered(turn), self.offers), ("reply" if human else None, []))
+        return turn, steer
+
+    def test_a_marked_reply_to_another_session_says_nothing_to_the_human(self):
+        turn, _ = self.steered(self.SESSION)
+        self.words()
+        self.assertEqual((self.answered(turn), self.offers), (None, []))
+
+    def test_a_steer_s_marked_reply_counts_only_once_gateway_holds_it(self):
+        # The worker dies before or after its steer_reply, with the notice owed.
+        for handed_over in (False, True):
+            turn, steer = self.steered()
+            self.silent(turn)
+            self.offers, self.held = [], {}
+            running = (True, {"queued": False, "receipt": "running"})
+            self.answers = [(False, {}), (False, {}), running, running]
+            self.assertIs(self.words(), False)  # Gateway is away, also for the notice.
+            for _ in range(2):
+                self.assertIsNone(self.words())  # Its worker may still hand it over.
+                self.assertEqual((self.answered(turn), self.record(turn)["notice"]), (None, "owed"))
+            if handed_over:
+                self.held[f"steer={steer}"] = "Sí."
+            (self.state / "turn-active").write_text(str(uuid.uuid4()))
+            self.assertTrue(self.words(now=1001 + 3 * forwarder.OPENING_TTL_SECONDS))
+            self.assertIsNone(self.record(turn))
+            self.assertEqual(self.held, {f"steer={steer}": "Sí."})
+            self.assertEqual(self.told(turn), 1)  # Only while Gateway was away.
+            offered = [meta for _, _, meta in self.offers if meta.startswith("steer=")]
+            self.assertEqual(offered, [f"steer={steer},session={self.transcript.stem}"] * 4)
+
+    def test_a_steer_s_reply_gateway_cannot_take_leaves_the_notice_and_is_asked_for_less(self):
+        turn, steer = self.steered()
+        self.silent(turn)
+        none = (True, {"queued": False, "receipt": "none"})
+        self.answers = [none]
+        self.assertIs(self.words(now=1001), False)
+        self.assertEqual((self.answered(turn), self.record(turn)["notice"], self.told(turn)), (None, "told", 1))
+        (self.state / "turn-active").unlink()
+        late = 1001 + 2 * forwarder.OPENING_TTL_SECONDS
+        self.answers = [none]
+        self.assertIs(self.words(now=late), False)
+        offers = len(self.offers)
+        self.assertIsNone(self.words(now=late + 30))
+        self.assertEqual(len(self.offers), offers)
+        self.assertTrue(self.words(now=late + 61))
+        self.assertEqual((self.held[f"steer={steer}"], self.record(turn)), ("Sí.", None))
+
+    def test_each_steer_of_one_marked_reply_needs_its_own_receipt(self):
+        turn, steer = self.steered(rows=0)
+        other = str(uuid.uuid4())
+        self.queued("¿Y esto?", other)
+        self.append(self.calls_tool("\n".join(
+            f"[Gateway reply {sid}]\nSí.\n[Gateway end reply {sid}]" for sid in (steer, other))))
+        self.answers = ["ok", (False, {})]
+        self.assertIs(self.words(), False)
+        self.assertIsNone(self.answered(turn))
+        self.assertTrue(self.words())
+        self.assertEqual((self.answered(turn), sorted(self.held)), ("reply", sorted(f"steer={sid}" for sid in (steer, other))))
+
+    def test_a_transcript_that_cannot_be_read_gives_no_opening_up(self):
+        late = 1002 + forwarder.OPENING_TTL_SECONDS
+        away = self.transcript.with_suffix(".away")
+
+        def unreadable(kind):
+            if kind == "missing":
+                return os.replace(self.transcript, away), lambda: os.replace(away, self.transcript)
+            if kind == "shorter":
+                kept = self.transcript.read_bytes()
+                self.transcript.write_bytes(b"")
+                return None, lambda: self.transcript.write_bytes(kept)
+            if kind == "torn":
+                with self.transcript.open("a") as stream:
+                    stream.write('{"type"')
+                return None, lambda: self.transcript.write_bytes(self.transcript.read_bytes() + b': "x"}\n')
+            broken = mock.patch.object(forwarder, "complete_rows", side_effect=OSError("I/O"))
+            broken.start()
+            return None, broken.stop
+
+        for kind in ("missing", "shorter", "torn", "broken"):
+            for active in (True, False):
+                with self.subTest(kind=kind, active=active):
+                    self.held = {}
+                    self.alone()
+                    turn = self.open()
+                    self.prompt(turn)
+                    if not active:
+                        (self.state / "turn-active").unlink()
+                    if kind == "torn":
+                        self.words()
+                    else:
+                        self.append(self.calls_tool("Entendí."))
+                        offset = self.record(turn)["offset"]
+                    _, restore = unreadable(kind)
+                    self.assertIsNone(self.words(now=late))
+                    if kind != "torn":
+                        self.assertEqual(self.record(turn)["offset"], offset)
+                    self.assertIsNone(self.answered(turn))
+                    restore()
+                    if kind == "torn":
+                        self.append(self.calls_tool("Entendí."))
+                    self.assertTrue(self.words(now=late))
+                    self.assertEqual(list(self.held.values()), ["Entendí."])
+                    self.assertEqual(self.record(turn) is None, not active)
+
+    def test_an_unreadable_turn_marker_retires_nothing(self):
+        self.prompt()
+        self.append(self.calls_tool("Entendí."))
+        self.assertTrue(self.words())
+        (self.state / "turn-active").unlink()
+        (self.state / "turn-active").mkdir()
+        self.assertIs(self.words(now=1002 + forwarder.OPENING_TTL_SECONDS), False)
+        self.assertEqual(self.answered(), "words")
 
     def test_text_before_a_code_mode_call_is_words_not_the_turn_s_answer(self):
         self.prompt()
@@ -546,6 +665,9 @@ class FirstWords(unittest.TestCase):
         late = 1001 + forwarder.OPENING_TTL_SECONDS
         self.assertIsNone(self.words(now=late - 1))
         self.assertIsNotNone(self.record())
+        self.words(now=late)
+        self.assertIsNotNone(self.record())  # Its turn still runs.
+        (self.state / "turn-active").unlink()
         self.words(now=late)
         self.assertIsNone(self.record())
         turn = self.open()

@@ -92,6 +92,10 @@ pub(super) struct ConsoleMeta {
     pub prompt: bool,
     /// A Gateway guard's own notice, not a model reply: never observed.
     pub notice: bool,
+    /// The correction whose marked reply this is, and the console's native
+    /// session: it goes the way of the turn's own `steer_reply`.
+    pub steer: Option<uuid::Uuid>,
+    pub session: Option<uuid::Uuid>,
 }
 
 impl ConsoleMeta {
@@ -106,6 +110,8 @@ impl ConsoleMeta {
                 }
                 Some(("prompt", "1")) => parsed.prompt = true,
                 Some(("notice", "1")) => parsed.notice = true,
+                Some(("steer", value)) => parsed.steer = Some(value.parse()?),
+                Some(("session", value)) => parsed.session = Some(value.parse()?),
                 _ => bail!("Unknown console output field"),
             }
         }

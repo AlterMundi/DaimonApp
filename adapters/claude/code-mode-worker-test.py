@@ -3783,13 +3783,17 @@ class FirstWords(unittest.TestCase):
         with TemporaryDirectory(prefix="first-words-") as root:
             state, turn = Path(root), str(uuid4())
             path = module.goal_guard.opening_path(state, turn)
-            for facts, created in (({}, True), ({"pieces": [["a", "a", "x"]]}, False), ({"notice": "owed"}, False),
-                                   ({"answered": "words"}, False)):
+            for facts in ({}, {"audience": "withheld", "root": True}, {"pieces": [["a", "a", "x"]]},
+                          {"replies": [["s", "a", "x"]]}, {"notice": "owed"}, {"answered": "words"}):
                 self.assertTrue(module.owe_first_words(state, turn, state / "transcript.jsonl", 0))
                 path.write_text(json.dumps({**json.loads(path.read_text()), **facts}))
-                self.assertEqual(module.owe_first_words(state, turn, state / "transcript.jsonl", 5), created, facts)
-                self.assertEqual(json.loads(path.read_text())["offset"], 5 if created else 0)
+                kept = path.read_text()
+                self.assertFalse(module.owe_first_words(state, turn, state / "transcript.jsonl", 5), facts)
+                self.assertEqual(path.read_text(), kept)
                 path.unlink()
+            # One that cannot be read now may still owe something.
+            path.mkdir()
+            self.assertFalse(module.owe_first_words(state, turn, state / "transcript.jsonl", 5))
 
     def test_a_turn_without_tools_sends_only_its_answer(self):
         with TemporaryDirectory(prefix="first-words-") as root:
