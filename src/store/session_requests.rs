@@ -5559,8 +5559,9 @@ mod tests {
     }
 
     /// #1694: a request to a conversation the new engine serves is shown in
-    /// the sender's topic, by this engine, and only there, and its human parent is this store's own record of the
-    /// original where its handoffs began.
+    /// the sender's topic, by this engine, and only there, and its human
+    /// parent is this store's own record of the original where its handoffs
+    /// began.
     #[test]
     fn a_request_to_the_new_engine_names_its_human_original_from_this_record() {
         let file = tempfile::NamedTempFile::new().unwrap();
