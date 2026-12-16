@@ -2393,6 +2393,29 @@ async fn claude_general_runs_goal_controls_of_claude_topics() {
 
 /// One human original in the Claude general asks for an empty topic of the
 /// selected harness; the general's Claude turn calls `create` for it.
+/// A goal round that waited while its goal ended is void, and the human is not
+/// told to recover it. While the goal is active the notice stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_void_goal_round_is_retained_without_a_notice() {
+    let fixture = Fixture::new(false, false).with_portable_topics();
+    let app = App::bootstrap(fixture.config.clone()).await.unwrap();
+    let claude = SessionKey::new(HUMAN, Some(5));
+    app.ensure_session(claude, HUMAN).unwrap();
+    let store = &app.shared.store;
+    let cfg = app.shared.config.interaction.as_ref().unwrap();
+    let round = store
+        .claim_native_goal_rearm(cfg, claude, "Ship the notes", None)
+        .unwrap()
+        .unwrap();
+    assert!(!routing::retained_silently(&app.shared, &round).unwrap());
+    store
+        .gateway_goal_status(claude, HUMAN, "cleared", None)
+        .unwrap();
+    assert!(!routing::dispatch_allowed(&app.shared, &round).unwrap());
+    assert!(routing::retained_silently(&app.shared, &round).unwrap());
+}
+
 async fn create_from_claude_general(
     fixture: &Fixture,
     app: &App,
