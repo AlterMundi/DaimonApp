@@ -141,6 +141,14 @@ def moves(p):
     assert '@private.example' not in json.dumps(w.seen), w.seen
 
 
+def runs(pid):
+    """Ended and not reaped yet is not running."""
+    try:
+        return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] not in 'ZX'
+    except OSError:
+        return False
+
+
 def worker_dies(p):
     """Claude that started on another seat in the middle of a turn is, like
     any other, ended before the next worker opens (#1633)."""
@@ -160,11 +168,11 @@ def worker_dies(p):
     w.p.wait()
     try:
         p.worker(native).opened()
-        left = {pid for pid in left if pathlib.Path(f'/proc/{pid}').exists()}
+        left = {pid for pid in left if runs(pid)}
         assert not left, 'opened beside the Claude of a dead worker'
     finally:
         for pid in left:
-            if pathlib.Path(f'/proc/{pid}').exists():
+            if runs(pid):
                 os.kill(pid, signal.SIGKILL)
 
 
@@ -539,7 +547,7 @@ def unregistered(p):
     resource.prlimit(w.p.pid, resource.RLIMIT_FSIZE, size)
     assert out and out['result'] == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
     assert times(w, 'Second') == 1, w.history()  # on the seat that refused it
-    until('the Claude that nobody can find lives on', lambda: not pathlib.Path(f'/proc/{new}').exists())
+    until('the Claude that nobody can find lives on', lambda: not runs(new))
     texts(w.run('t3', 'Second'))
     assert times(w, 'Second') == 2, w.history()
 
