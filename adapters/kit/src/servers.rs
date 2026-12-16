@@ -1,0 +1,390 @@
+//! The MCP servers the daimon's owner selected for its harnesses (#1630):
+//! one list for every adapter, from the file named by `--mcp-servers`.
+//! The format is in docs/core-rewrite-entry.md.
+//!
+//! A malformed list stops the adapter at start. Afterwards each native start
+//! gets the servers that can run now ([`Kit::mcp_servers`]); one that cannot
+//! is left out, with its name and reason in `mcp-servers.json` in the state
+//! directory, and the session runs without it. The adapter writes that report
+//! ([`Kit::mcp_applied`]) once the harness runs with those servers.
+//!
+//! Reasons and errors name fields and positions, never a configured value.
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use daimon_core::ids::ConversationId;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::Kit;
+use crate::custody::{Custody, private_bytes, secret};
+
+/// The name of the controller's own MCP server; no other may take it.
+pub const CONTROLLER: &str = "daimon";
+/// The report of the latest native start, in the state directory.
+pub const REPORT: &str = "mcp-servers.json";
+/// The harnesses a server can be limited to.
+const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
+
+/// How a harness reaches a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transport {
+    /// A program speaking MCP on its standard input and output.
+    Stdio {
+        /// The program.
+        command: String,
+        /// Its arguments.
+        args: Vec<String>,
+    },
+    /// Streamable HTTP.
+    Http {
+        /// The endpoint.
+        url: String,
+    },
+}
+
+/// A server to configure in the harness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    /// Its name.
+    pub name: String,
+    /// How to reach it.
+    pub transport: Transport,
+    /// Its only tools; all when empty.
+    pub tools: Vec<String>,
+}
+
+/// What a native start gives the harness.
+#[derive(Debug)]
+pub struct Offer {
+    /// The controller first, then the owner's servers that can run now.
+    pub servers: Vec<Server>,
+    harness: String,
+    report: Vec<Value>,
+}
+
+impl Offer {
+    /// The owner's servers, without the controller.
+    pub fn selected(&self) -> &[Server] {
+        &self.servers[1..]
+    }
+
+    /// Takes out a server this harness cannot run as selected.
+    pub fn leave_out(&mut self, name: &str, reason: &str) {
+        self.servers.retain(|s| s.name != name);
+        for entry in self.report.iter_mut().filter(|e| e["name"] == name) {
+            *entry = json!({ "name": name, "state": "left_out", "reason": reason });
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Selected {
+    server: Server,
+    /// Variable → the file that holds its value.
+    env: BTreeMap<String, PathBuf>,
+    harnesses: Option<Vec<String>>,
+    custody: Option<Custody>,
+}
+
+/// The owner's list.
+#[derive(Debug, Clone, Default)]
+pub struct Servers(Vec<Selected>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListFile {
+    servers: Vec<ServerFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerFile {
+    name: String,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    url: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, SecretRef>,
+    tools: Option<Vec<String>>,
+    harnesses: Option<Vec<String>>,
+    custody: Option<Custody>,
+}
+
+/// A secret by reference. The adapter's own environment is empty (F16) and the
+/// harness's is readable by the model's tools, so the reference is a file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretRef {
+    file: PathBuf,
+}
+
+/// The parse error without what the file holds, which may be a secret written
+/// in the wrong place: only serde's own words about what it expected.
+fn without_value(e: &serde_json::Error) -> String {
+    let text = e.to_string();
+    let kinds = [
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown field",
+        "unknown variant",
+    ];
+    if let Some(kind) = kinds.iter().find(|k| text.starts_with(**k)) {
+        let expected = text.rfind(", expected").map_or("", |at| &text[at..]);
+        return format!("{kind}{expected}");
+    }
+    if text.starts_with("missing field") || text.starts_with("duplicate field") {
+        return text;
+    }
+    format!("not valid JSON at line {} column {}", e.line(), e.column())
+}
+
+fn word(s: &str, extra: &str) -> bool {
+    s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_alphabetic() || (c == '_' && extra == "_"))
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+/// HTTPS, or HTTP on the loopback; nowhere a credential could be written.
+pub(crate) fn endpoint(url: &str) -> bool {
+    let loopback = ["http://127.0.0.1", "http://[::1]"].iter().any(|p| {
+        url.strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    });
+    (loopback || url.len() > 8 && url.starts_with("https://"))
+        && !url.contains(['?', '#', '@'])
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+impl Servers {
+    /// Reads the owner's list, a private file of this user. The error says
+    /// what is wrong and where, never a value.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes =
+            private_bytes(path, 1024 * 1024).map_err(|e| format!("MCP server list: {e}"))?;
+        Self::parse(&bytes).map_err(|e| format!("MCP server list: {e}"))
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let list: ListFile = serde_json::from_slice(bytes).map_err(|e| without_value(&e))?;
+        let mut names: Vec<String> = vec![CONTROLLER.into()];
+        let mut servers = Vec::new();
+        for (n, s) in list.servers.into_iter().enumerate() {
+            let at = |e: &str| format!("server {}: {e}", n + 1);
+            // "__" separates server and tool in the names harnesses build.
+            if !word(&s.name, "_-") || s.name.contains("__") {
+                return Err(at("invalid name"));
+            }
+            let key = s.name.to_ascii_lowercase();
+            if key == CONTROLLER {
+                return Err(at("the name belongs to the controller"));
+            }
+            if names.contains(&key) {
+                return Err(at("the name is used twice"));
+            }
+            names.push(key);
+            servers.push(Selected::new(s).map_err(|e| at(&e))?);
+        }
+        Ok(Self(servers))
+    }
+}
+
+impl Selected {
+    fn new(s: ServerFile) -> Result<Self, String> {
+        let brings_command = s.custody.as_ref().is_some_and(Custody::brings_command);
+        let transport = match (s.command, s.url) {
+            (None, None) if brings_command && s.args.is_none() => Transport::Stdio {
+                command: String::new(),
+                args: Vec::new(),
+            },
+            _ if brings_command => {
+                return Err("the custody's connection is the command: give no other".into());
+            }
+            (Some(command), None) if Path::new(&command).is_absolute() => Transport::Stdio {
+                command,
+                args: s.args.unwrap_or_default(),
+            },
+            (Some(_), None) => return Err("command must be an absolute path".into()),
+            (None, Some(url)) => {
+                if !endpoint(&url) {
+                    return Err(
+                        "url must be https, or http on the loopback, with no user, query or fragment"
+                            .into(),
+                    );
+                }
+                if s.args.is_some() || !s.env.is_empty() || s.tools.is_some() || s.custody.is_some()
+                {
+                    return Err("args, env, tools and custody need a command".into());
+                }
+                Transport::Http { url }
+            }
+            _ => return Err("give either command or url".into()),
+        };
+        if let (Some(custody), Transport::Stdio { args, .. }) = (&s.custody, &transport) {
+            custody.well_formed(args)?;
+        }
+        let mut env = BTreeMap::new();
+        for (name, secret) in s.env {
+            if !word(&name, "_") {
+                return Err("env has an invalid variable name".into());
+            }
+            if !secret.file.is_absolute() {
+                return Err("env: file must be an absolute path".into());
+            }
+            env.insert(name, secret.file);
+        }
+        if s.tools
+            .as_ref()
+            .is_some_and(|t| t.is_empty() || t.iter().any(String::is_empty))
+        {
+            return Err("tools must name at least one tool; leave it out for all".into());
+        }
+        if let Some(chosen) = &s.harnesses {
+            if chosen.is_empty() {
+                return Err("harnesses must name at least one; leave it out for all".into());
+            }
+            if chosen.iter().any(|h| !HARNESSES.contains(&h.as_str())) {
+                return Err(format!("unknown harness (known: {})", HARNESSES.join(", ")));
+            }
+        }
+        Ok(Self {
+            server: Server {
+                name: s.name,
+                transport,
+                tools: s.tools.unwrap_or_default(),
+            },
+            env,
+            harnesses: s.harnesses,
+            custody: s.custody,
+        })
+    }
+
+    /// The server as the harness must start it, if it can run now; none when
+    /// the conversation has no such server. Every program starts through the
+    /// helper, which gives it none of the harness's environment.
+    fn ready(
+        &self,
+        helper: &str,
+        home: Option<&str>,
+        conversation: &ConversationId,
+    ) -> Result<Option<Server>, String> {
+        let Transport::Stdio { command, args } = &self.server.transport else {
+            return Ok(Some(self.server.clone()));
+        };
+        let line = match &self.custody {
+            None => std::iter::once(command).chain(args).cloned().collect(),
+            Some(custody) => match custody.command_line(command, args, conversation) {
+                Ok(Some(line)) => line,
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(format!("custody: {e}")),
+            },
+        };
+        let info = std::fs::metadata(&line[0]).map_err(|e| format!("command: {e}"))?;
+        if !info.is_file() || info.permissions().mode() & 0o111 == 0 {
+            return Err("command: not an executable file".into());
+        }
+        let mut launch = Vec::new();
+        if let Some(home) = home {
+            launch.extend(["--env".into(), format!("HOME={home}")]);
+        }
+        for (name, file) in &self.env {
+            let value = secret(file).map_err(|e| format!("env: {e}"))?;
+            if value.is_empty() || value.contains('\0') {
+                return Err("env: the file holds no value".into());
+            }
+            launch.extend(["--env-file".into(), format!("{name}={}", file.display())]);
+        }
+        for tool in &self.server.tools {
+            launch.extend(["--tool".into(), tool.clone()]);
+        }
+        launch.push("--mcp-exec".into());
+        launch.extend(line);
+        Ok(Some(Server {
+            name: self.server.name.clone(),
+            transport: Transport::Stdio {
+                command: helper.into(),
+                args: launch,
+            },
+            tools: self.server.tools.clone(),
+        }))
+    }
+}
+
+impl Kit {
+    /// The MCP servers to configure in `harness` for a native start of
+    /// `conversation`: the controller (its command line is `OpenReq::mcp`),
+    /// then the owner's servers for this harness and conversation that can run
+    /// now. Once the harness runs with them, [`Kit::mcp_applied`] reports it.
+    pub fn mcp_servers(
+        &self,
+        harness: &str,
+        controller: &[String],
+        conversation: &ConversationId,
+    ) -> Offer {
+        let (helper, args) = controller
+            .split_first()
+            .map(|(c, a)| (c.clone(), a.to_vec()))
+            .unwrap_or_default();
+        let mut offer = Offer {
+            servers: vec![Server {
+                name: CONTROLLER.into(),
+                transport: Transport::Stdio {
+                    command: helper.clone(),
+                    args,
+                },
+                tools: Vec::new(),
+            }],
+            harness: harness.into(),
+            report: Vec::new(),
+        };
+        let home = self.args.env.iter().rev().find(|(k, _)| k == "HOME");
+        let home = home.map(|(_, v)| v.as_str());
+        for s in self.args.servers.iter().flat_map(|Servers(list)| list) {
+            let name = &s.server.name;
+            let chosen = s
+                .harnesses
+                .as_ref()
+                .is_none_or(|h| h.iter().any(|h| h == harness));
+            let ready = if chosen {
+                s.ready(&helper, home, conversation)
+            } else {
+                Ok(None)
+            };
+            offer.report.push(match ready {
+                Ok(Some(server)) => {
+                    offer.servers.push(server);
+                    json!({ "name": name, "state": "configured" })
+                }
+                Ok(None) => json!({ "name": name, "state": "not_selected" }),
+                Err(reason) => json!({ "name": name, "state": "left_out", "reason": reason }),
+            });
+        }
+        offer
+    }
+
+    /// The harness now runs with these servers: writes the report.
+    pub fn mcp_applied(&self, offer: &Offer) {
+        if self.args.servers.is_none() {
+            return;
+        }
+        for s in offer.report.iter().filter(|s| s["state"] == "left_out") {
+            eprintln!("MCP server {} left out: {}", s["name"], s["reason"]);
+        }
+        let report = json!({ "harness": offer.harness, "servers": offer.report });
+        let path = self.args.state_dir.join(REPORT);
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if let Err(e) =
+            std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))
+        {
+            eprintln!("{REPORT}: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/servers.rs"]
+mod tests;
