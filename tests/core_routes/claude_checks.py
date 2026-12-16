@@ -304,6 +304,7 @@ def final_after_text(w):
             ('reply=The whole answer', ['I am checking', 'The whole answer']),
             ('result_only,reply=checking', ['I am checking', 'checking']),
             ('result_only,reply=I am checking', ['I am checking', 'I am checking']),
+            ('reply=print("a b"),final=print("ab")', ['I am checking', 'print("a b")', 'print("ab")']),
             ('parts=2,reply=Two', ['I am checking', '(1/2) Two', '(2/2) Two'])]):
         got = texts(w.run(f't{n}', f'Answer [fixture:says_first,{extra}]'))
         assert got == want, f'{extra}: {got}'

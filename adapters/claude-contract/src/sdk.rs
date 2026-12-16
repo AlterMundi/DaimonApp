@@ -431,13 +431,12 @@ impl Sdk {
     }
 
     /// The turn's final text as its end gives it: part of the answer unless
-    /// its last message, or the end of that message, said the same. The
-    /// drafts were provisional.
+    /// its last message, or the end of that message, said exactly the same
+    /// (`echoes`). The drafts were provisional.
     fn said(&mut self, last: &Value) -> Vec<Native> {
         let mut out = vec![Native::DraftsOver];
-        let bare = |s: &str| s.split_whitespace().collect::<String>();
         let t = last.as_str().unwrap_or_default();
-        let given = (0..self.last.len()).any(|i| bare(&self.last[i..].concat()) == bare(t));
+        let given = (0..self.last.len()).any(|i| echoes(&self.last[i..], t));
         if !given && !t.trim().is_empty() {
             self.last = vec![t.to_string()];
             out.push(Native::Part(t.to_string()));
@@ -549,5 +548,43 @@ impl Sdk {
         if let Some(mut p) = self.proc.take() {
             p.kill();
         }
+    }
+}
+
+/// Whether `text` is these blocks of a message said again. Claude may join
+/// them and trim the ends of the whole; any other difference, spaces too,
+/// makes it another text.
+fn echoes(blocks: &[String], text: &str) -> bool {
+    ["", "\n", "\n\n"].iter().any(|between| {
+        let own = blocks.join(between);
+        own.trim_end() == text.trim_end() || own.trim() == text
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::echoes;
+
+    fn echo(blocks: &[&str], text: &str) -> bool {
+        let blocks: Vec<String> = blocks.iter().map(|b| (*b).to_string()).collect();
+        echoes(&blocks, text)
+    }
+
+    #[test]
+    fn the_same_text_is_an_echo_however_its_blocks_are_joined() {
+        assert!(echo(&["Done."], "Done."));
+        assert!(echo(&["\n  Done.\n"], "Done."));
+        assert!(echo(&["One", "Two"], "OneTwo"));
+        assert!(echo(&["One", "Two"], "One\nTwo"));
+        assert!(echo(&["One", "Two"], "One\n\nTwo"));
+        assert!(echo(&["Same", "Same"], "Same\n\nSame"));
+    }
+
+    #[test]
+    fn spaces_that_mean_something_make_another_text() {
+        assert!(!echo(&["print(\"a b\")"], "print(\"ab\")"));
+        assert!(!echo(&["if x:\n    y()\nz()"], "if x:\n    y()\n    z()"));
+        assert!(!echo(&["x()"], "    x()"));
+        assert!(!echo(&["Same", "Same"], "Same"));
     }
 }

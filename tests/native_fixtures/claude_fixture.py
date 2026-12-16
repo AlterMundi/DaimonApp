@@ -392,7 +392,7 @@ class Sdk(Harness):
                 'type': 'text_delta', 'text': 'child draft'}}, **child})
             self.emit({'type': 'stream_event', 'event': {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}, **child})
             self.emit({'type': 'assistant', **child, 'message': {'model': 'fixture', 'content': [{'type': 'text', 'text': 'child draft'}]}})
-        self.said = parts[-1] if parts else ''
+        self.said = d.get('final') or (parts[-1] if parts else '')
         if d.get('says_first'):
             # An intermediate message and its tool, as Claude Code sends them:
             # one frame per block, with the same message id.
