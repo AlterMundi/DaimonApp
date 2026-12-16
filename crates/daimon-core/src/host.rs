@@ -17,6 +17,8 @@ use crate::contract::AdapterEvent;
 use crate::engine::{Core, Effect};
 use crate::error::CoreError;
 use crate::ids::{Clock, HarnessName, SessionId, Timestamp};
+use crate::model::TurnState;
+use crate::process::ProcessId;
 
 /// Builds the command of a session's adapter worker. The command gets an
 /// explicit environment only: nothing ambient reaches the adapter (F16).
@@ -103,6 +105,8 @@ impl HostHandle {
 
 const TRACE_KEEP: usize = 400;
 const RESTART_DELAY_MS: u64 = 100;
+/// How long the processes below a killed worker may take to end.
+const END: Duration = Duration::from_secs(2);
 
 impl Host {
     /// A host around a core.
@@ -258,13 +262,14 @@ impl Host {
         self.end_observed(session, false);
     }
 
-    /// Kills a worker and reaps it. Returns true only when the end of this
+    /// Kills a worker, with the harness it runs, and reaps it. Returns true only when the end of this
     /// instance was observed; otherwise the child is kept and reaped later
     /// (`report`: tell the core when it is).
     fn end_observed(&mut self, session: &SessionId, report: bool) -> bool {
         let Some(mut w) = self.workers.remove(session) else {
             return false;
         };
+        let _ = ProcessId::of(w.child.id()).is_some_and(|p| p.terminate(END));
         let _ = w.child.kill();
         if self.fail_waits > 0 {
             self.fail_waits -= 1;
@@ -444,12 +449,25 @@ impl Host {
         Ok(())
     }
 
-    /// Ends every worker the way a stopping process does: their input
-    /// closes, they get a moment to keep what they finished, then they end.
+    /// Leaves every worker as a crash of this process does: their input
+    /// closes and nobody ends them. For tests.
+    pub fn abandon(&mut self) {
+        self.workers.clear();
+    }
+
+    /// Ends the workers as this process stops: their input closes, they get
+    /// a moment to keep what they finished, then they end. One with a running
+    /// turn is left alone: it owns that turn until its outcome is in its own
+    /// journal, where the next core's worker finds it (ADR 0009).
     pub fn shutdown(&mut self) {
         for w in self.workers.values_mut() {
             w.stdin.take();
         }
+        let core = &self.core;
+        self.workers.retain(|session, _| {
+            core.live_turn(session)
+                .is_none_or(|t| t.state != TurnState::Running)
+        });
         let deadline = Instant::now() + Duration::from_secs(2);
         for w in self.workers.values_mut() {
             while Instant::now() < deadline {

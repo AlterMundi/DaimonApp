@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::transcript;
@@ -601,12 +602,24 @@ impl Console {
             .map_or(0, |m| m.len());
     }
 
+    /// Ends the console and everything it runs, and sees it end.
     pub fn kill(&mut self, _kit: &mut Kit) {
-        self.tmux(&["kill-server"]);
+        let server = Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["display-message", "-p", "#{pid}"])
+            .env_clear()
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .and_then(ProcessId::of);
+        if !server.is_some_and(|p| p.terminate(Duration::from_secs(2))) {
+            self.tmux(&["kill-server"]);
+        }
     }
 
     pub fn reset(&mut self, kit: &mut Kit) {
-        self.tmux(&["kill-server"]);
+        self.kill(kit);
         self.survived = false;
         let ws = self.workspace.clone();
         let resume = self.transcript.is_some();

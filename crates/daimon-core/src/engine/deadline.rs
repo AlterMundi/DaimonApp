@@ -32,7 +32,7 @@ impl Core {
     }
 
     /// An event that shows its turn at work moves the deadline. Kept in
-    /// memory, like a draft: a turn never runs across a restart. An
+    /// memory, like a draft: after a restart the silence counts anew. An
     /// interrupt already requested stands.
     pub(crate) fn saw_work(&mut self, sid: &SessionId, event: &AdapterEvent) {
         let turn = match event {

@@ -545,11 +545,12 @@ impl Backend for Codex {
             return out;
         }
         if v.get("id").is_some() {
-            // A server request: approvals are granted (the policy is the
-            // configured one); anything else is not offered.
+            // A server request. A policy that asks wants an answer from a
+            // person, and none is asked here: declined, and the model is told.
+            // `never` (the default) asks for nothing.
             let result = match method {
                 "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    json!({ "decision": "accept" })
+                    json!({ "decision": "decline" })
                 }
                 "mcpServer/elicitation/request" => json!({ "action": "decline" }),
                 _ => Value::Null,
@@ -776,12 +777,6 @@ impl Backend for Codex {
 
     fn anchor(&mut self, _kit: &mut Kit) -> Option<u64> {
         self.user_items
-    }
-
-    fn client_gone(&mut self, _kit: &mut Kit) -> bool {
-        // Codex interrupts the running turn when its input closes: the input
-        // stays open, and `shutdown` closes it once the turn or the grace ends.
-        true
     }
 
     fn shutdown(&mut self, _kit: &mut Kit) {

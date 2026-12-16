@@ -134,20 +134,27 @@ class Agent:
             return self.fail(msg, 'Quota exceeded: your token plan limit was reached (429)')
         consulted, hook = controller(self.mcp, d, text)
         steered = []
+        # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
+        ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
-        final = False
-        while hold or time.monotonic() - start < delay:
+        final = gone = False
+        while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
+                continue
+            if ev == 'EOF' and d.get('deaf'):
+                gone = True
                 continue
             if ev == 'EOF':
                 final = True
                 break
+            if ev.get('method') == 'session/cancel' and d.get('deaf'):
+                continue
             if ev.get('method') == 'session/cancel':
                 return self.ok(msg, {'stopReason': 'cancelled'})
             if ev.get('method') == 'mcode/session/steer' and d.get('steer_drop'):
@@ -171,5 +178,5 @@ class Agent:
             self.session['history'].append(['agent', part])
         self.save()
         self.ok(msg, {'stopReason': d.get('stop_reason') or 'end_turn'})
-        if final:
+        if final or gone:
             sys.exit(0)

@@ -22,7 +22,9 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # wake=silent says nothing, wake=notice only notifies (the next wake
         # reports for both), wake=early notifies before the turn's own result;
         # wake_anon names no tool, wake_text is what it says.
-        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text'}
+        # deaf: the harness never hears an interrupt; approval: Codex asks to
+        # run a command, and approval.json keeps the answer.
+        'deaf', 'approval', 'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text'}
 
 
 def parse(text):

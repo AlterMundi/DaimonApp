@@ -355,6 +355,11 @@ class AppServer:
             err = {'message': 'usage limit', 'codexErrorInfo': 'usageLimitExceeded'}
             self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
             return self.finish(turn, 'failed', err)
+        if d.get('approval'):
+            for n, kind in enumerate(('commandExecution', 'fileChange')):
+                self.emit({'id': f'approve-{n}', 'method': f'item/{kind}/requestApproval',
+                           'params': {'threadId': self.thread['id'], 'turnId': tid, 'itemId': kind}})
+            (self.state / 'approval.json').write_text(json.dumps([self.get(5) for _ in range(2)]))
         consulted, hook = controller(self.mcp, d, text, self.refuses)
         steered, scripted = [], []
         # A held turn ends by itself only where the case restarts the worker.
@@ -379,6 +384,8 @@ class AppServer:
             m = msg.get('method')
             p = msg.get('params') or {}
             if self.goal_control(msg):
+                continue
+            if m == 'turn/interrupt' and d.get('deaf'):
                 continue
             if m == 'turn/interrupt':
                 self.ok(msg, {})

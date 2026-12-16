@@ -1287,18 +1287,21 @@ impl Core {
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
                 (TurnState::Preparing, _) => self.finish_withdrawn(&t),
+                // Another worker may own it: only an open session, or its
+                // outcome, says how it ended.
+                (TurnState::Recovering, _) => {}
+                // This worker ended by itself: what it ran may not have. The
+                // next one sees to that before it opens.
+                (TurnState::Running, Some(_)) if resumable && !link.ending => {
+                    self.recovering(t);
+                }
                 (_, Some((_, InterruptReason::Human))) => {
                     self.finish(&t.id, TurnResult::interrupted(InterruptCause::WorkerEnded));
                 }
                 (_, Some((_, InterruptReason::Hold))) => {
                     self.finish(&t.id, TurnResult::interrupted(InterruptCause::Hold));
                 }
-                (TurnState::Running, _) if resumable => {
-                    let mut t = t.clone();
-                    t.state = TurnState::Recovering;
-                    self.put_turn(t);
-                }
-                (TurnState::Recovering, _) => {}
+                (TurnState::Running, _) if resumable => self.recovering(t),
                 _ => self.finish(&t.id, TurnResult::Uncertain),
             }
         }
@@ -1308,6 +1311,14 @@ impl Core {
                 harness: session.harness.clone(),
             });
         }
+    }
+
+    /// A running turn lost its worker or its core. It may go on in the
+    /// worker that owns it, so its silence counts from now.
+    fn recovering(&mut self, mut t: Turn) {
+        t.state = TurnState::Recovering;
+        t.deadline = self.turn_deadline(t.started_at);
+        self.put_turn(t);
     }
 
     /// A turn that was never committed: every attempt proven not sent.
@@ -1362,9 +1373,7 @@ impl Core {
             if t.state == TurnState::Preparing {
                 self.finish_withdrawn(&t);
             } else if t.state == TurnState::Running {
-                let mut t = t.clone();
-                t.state = TurnState::Recovering;
-                self.put_turn(t);
+                self.recovering(t);
             }
         }
         self.start_workers();
@@ -1422,7 +1431,7 @@ impl Core {
         let live: Vec<Turn> = self
             .live_turns()
             .filter(|t| {
-                t.state == TurnState::Running
+                matches!(t.state, TurnState::Running | TurnState::Recovering)
                     || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())
             })
             .cloned()
@@ -1430,7 +1439,12 @@ impl Core {
         for t in live {
             match t.interrupt_requested {
                 None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
-                Some((at, _)) if at.plus(self.config.interrupt_grace_ms) <= now => {
+                // The worker that waits for a turn's owner bounds that itself;
+                // ending it would leave the owner alone with the turn.
+                Some((at, _))
+                    if t.state != TurnState::Recovering
+                        && at.plus(self.config.interrupt_grace_ms) <= now =>
+                {
                     self.end_worker(&t.session);
                 }
                 _ => {}
@@ -1447,6 +1461,14 @@ impl Core {
         }
         turn.interrupt_requested = Some((self.now, reason));
         self.put_turn(turn.clone());
+        if turn.state == TurnState::Recovering {
+            // Its owner is not this session's worker, which passes it on; one
+            // that is not open yet is told when it is (`ensure_open`).
+            if self.link(&t.session).open_sent {
+                self.send(&t.session, Request::Interrupt { turn: turn.id });
+            }
+            return;
+        }
         match self.link(&t.session).caps().interrupt {
             Some(InterruptSupport::Native)
                 if matches!(turn.state, TurnState::Running | TurnState::Preparing) =>

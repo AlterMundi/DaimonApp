@@ -251,13 +251,6 @@ impl Backend for Claude {
     ) -> (Vec<(u64, String)>, Vec<Option<u64>>) {
         transcript::history_with_anchors(journal, refs)
     }
-    fn client_gone(&mut self, kit: &mut Kit) -> bool {
-        match self.mode(kit) {
-            Mode::Sdk(m) => m.client_gone(),
-            // The console outlives the worker and reports to the next one.
-            Mode::Console(_) => false,
-        }
-    }
     fn shutdown(&mut self, kit: &mut Kit) {
         if let Mode::Sdk(m) = self.mode(kit) {
             m.shutdown();

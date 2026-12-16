@@ -135,7 +135,9 @@ return through the ledger and are receipted there by the requester's owner.
   (gap below).
 - Units: transient user units `daimon-core-m5-relay.service` and
   `daimon-core-m5.service` (`systemd-run --user`), so stopping them is one
-  command and nothing restarts by itself.
+  command and nothing restarts by itself. That command also ends the turns
+  under way: to keep them over a restart, add `--property=KillMode=process`
+  ([ADR 0009](adr/0009-production-adapters.md), point 9).
 
 ## Deploy (after PR #1535 is on master)
 

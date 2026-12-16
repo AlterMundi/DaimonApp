@@ -52,6 +52,12 @@ K16 Claude streams a message's end before the message itself, after a
     each published once, the report with the turn that started it (#1680).
 K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
+K21 The worker whose core died keeps its turn. A frozen one is ended, with its
+    harness, before the next worker opens, and the turn it ran never ends
+    later; one that still has a core is never ended, whatever the next asks.
+K22 A harness that outlives its killed worker is ended before the next worker
+    opens; so is a turn that the new core does not know.
+K23 Codex's requests to approve a command or a file change are declined.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -61,6 +67,7 @@ import os
 import pathlib
 import queue
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -765,6 +772,101 @@ def k20():
     codex_turns(body)
 
 
+def ends(state):
+    """The marked turns that a fixture harness ran to their end."""
+    path = pathlib.Path(state) / 'soak-events.jsonl'
+    return [e for e in map(json.loads, path.read_text().splitlines()) if e['kind'] == 'terminal'] if path.exists() else []
+
+
+def left_turn(route, text, body):
+    """A worker runs a turn; `body` gets it, what opens the next worker, the
+    state directory and the native session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-left-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    workers = [Worker(route, state, 'h')]
+    a = workers[0]
+    try:
+        a.send(open_req(str(ws)))
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', text)
+        end = time.time() + 10
+        while not (root / 'state' / 'soak-events.jsonl').exists():
+            assert time.time() < end, f'{route}: the turn did not start'
+            time.sleep(0.05)
+
+        def following(recovering, stop=False):
+            b = Worker(route, state, 'h')
+            workers.append(b)
+            b.send({**open_req(str(ws), native), 'recovering': recovering})
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't1'})
+            return b
+        body(a, following, state)
+    finally:
+        for w in workers:
+            if w.p.poll() is None:
+                w.p.send_signal(signal.SIGCONT)
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k21():
+    for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
+        def frozen(a, following, state, route=route):
+            a.p.send_signal(signal.SIGSTOP)
+            a.p.stdin.close()
+            b = following(['t1'], stop=True)
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            got = b.wait('opened', 15)
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            time.sleep(7)
+            assert not ends(state), f'{route}: the turn went on after its stop'
+        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+
+    def attached(a, following, state):
+        b = following(['t1'], stop=True)
+        out = a.wait('outcome', 20)
+        assert out and out['result']['result'] == 'completed', f'a live owner was disturbed: {out}'
+        assert b.wait('opened', 1) is None, 'opened beside a live owner'
+        a.close()
+        assert b.wait('opened', 10), 'never opened'
+    left_turn('codex', 'Work [fixture:slow=9000,soak=attached]', attached)
+
+
+def k22():
+    def killed(a, following, state):
+        children = subprocess.run(['pgrep', '-P', str(a.p.pid)], capture_output=True, text=True).stdout.split()
+        a.p.kill()
+        a.p.wait()
+        time.sleep(0.5)
+        assert children and all(os.path.exists(f'/proc/{c}') for c in children), 'the fixture did not outlive its worker'
+        b = following(['t1'])
+        assert b.wait('opened', 10), 'did not open'
+        assert not any(os.path.exists(f'/proc/{c}') for c in children), 'opened beside the harness of a dead worker'
+        time.sleep(5)
+        assert not ends(state), 'the turn of a dead worker went on'
+    left_turn('acp-qwen', 'Work [fixture:slow=5000,soak=killed,deaf]', killed)
+
+    def unknown(a, following, state):
+        a.p.stdin.close()
+        b = following([])
+        assert b.wait('opened', 5), 'waited for a turn nobody asks for'
+        assert not ends(state)
+    left_turn('acp-qwen', 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k23():
+    def body(w, state, ws, native):
+        submit(w, 't1', 'Try [fixture:approval]')
+        assert w.wait('outcome', 15), 'no outcome'
+        said = [m['result'] for m in json.loads((pathlib.Path(state) / 'approval.json').read_text())]
+        assert said == [{'decision': 'decline'}] * 2, said
+    codex_turns(body)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -786,7 +888,10 @@ def main():
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
                      ('K15 text written outside any turn reaches the core once, also if it was away', k15),
                      ('K16 a message whose end is streamed before it is published once', k16),
-                     ('K20 a thread its last app-server still holds is waited for', k20)]:
+                     ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K23 a Codex approval request is declined', k23)]:
         try:
             fn()
             print('PASS', name, flush=True)

@@ -321,15 +321,6 @@ impl Sdk {
         }
     }
 
-    pub fn client_gone(&mut self) -> bool {
-        // Closing its input lets the harness finish the running turn and
-        // report it here before it exits.
-        if let Some(p) = self.proc.as_mut() {
-            p.close_input();
-        }
-        true
-    }
-
     pub fn shutdown(&mut self) {
         if let Some(mut p) = self.proc.take() {
             p.finish(1_000);
