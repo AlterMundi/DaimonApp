@@ -29,6 +29,7 @@
 
 mod door;
 mod http;
+mod identity;
 mod ingress;
 mod ledger;
 mod telegram;
@@ -85,6 +86,10 @@ pub(crate) struct Config {
     pub being: String,
     /// The body.
     pub embodiment: String,
+    /// The owner's standing identity, given to the harness (#1605). None: it
+    /// is told its name only.
+    #[serde(default)]
+    pub standing_identity: Option<PathBuf>,
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,
@@ -454,6 +459,11 @@ fn run(config: Config) -> Result<(), String> {
         state_dir: config.dir.join("adapter"),
     };
     launcher.check(&config.conversation.harness)?;
+    let standing = config
+        .standing_identity
+        .as_ref()
+        .map(|file| Arc::new(identity::Identity::new(file, &config.dir)));
+    let text = standing.as_ref().map(|i| i.read()).transpose()?;
     let key = ConversationKey::new(&config.conversation.id);
     // One writer per conversation key, before anything else: a second entry
     // for the same key (whatever its directory) refuses to start. The lock
@@ -491,6 +501,9 @@ fn run(config: Config) -> Result<(), String> {
             left.join(", ")
         ));
     }
+    if let Some(text) = text {
+        core.set_standing_identity(text);
+    }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
     let mcp_report = launcher.mcp_report();
     if let Some(stale) = &mcp_report {
@@ -508,6 +521,10 @@ fn run(config: Config) -> Result<(), String> {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || telegram::run(&handle, &config));
     }
+    if let Some(identity) = standing.clone() {
+        let (handle, config) = (handle.clone(), config.clone());
+        std::thread::spawn(move || identity.watch(&handle, &config));
+    }
     if let Some(path) = &config.door {
         let listener = door::open(path)?;
         let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
@@ -519,7 +536,7 @@ fn run(config: Config) -> Result<(), String> {
         let handle = handle.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, mcp_report.as_deref(), req)
+                status(&handle, mcp_report.as_deref(), standing.as_deref(), req)
             });
         });
     }
@@ -534,8 +551,14 @@ fn run(config: Config) -> Result<(), String> {
 
 /// The entry serves with or without the owner's MCP servers: one left out is
 /// named here with its reason and `ok` stays true.
-fn health(mcp_report: Option<&std::path::Path>) -> serde_json::Value {
+fn health(
+    mcp_report: Option<&std::path::Path>,
+    standing: Option<&identity::Identity>,
+) -> serde_json::Value {
     let mut health = json!({ "ok": true });
+    if let Some(identity) = standing {
+        health["standing_identity"] = identity.health();
+    }
     if let Some(path) = mcp_report {
         health["mcp_servers"] = std::fs::read(path)
             .ok()
@@ -548,10 +571,11 @@ fn health(mcp_report: Option<&std::path::Path>) -> serde_json::Value {
 fn status(
     handle: &HostHandle,
     mcp_report: Option<&std::path::Path>,
+    standing: Option<&identity::Identity>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(mcp_report).to_string()),
+        ("GET", "/v1/health") => (200, health(mcp_report, standing).to_string()),
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

@@ -161,6 +161,16 @@ cannot act out.
    ends the supervisor and all below it. The bridge proves a Stop, or ends
    Claude, within 3 s, before the worker's own 4 s.
 
+   **A console is the exception: its tmux server outlives a worker that is
+   killed** (#1667). The next worker follows the turn the console still runs, as
+   its owner: it answers its tools and stop hooks, tells the core it works, and
+   passes a Stop on. If the core leaves meanwhile it keeps the turn. Once the
+   console has shown anything, its end will arrive too, so only the core's
+   deadline bounds the turn; a console that shows nothing for 2 min
+   (`recover-wait-ms`) may have ended while nobody listened, so it is started
+   again and the turn is uncertain. What the transcript holds from before the
+   turn's own prompt is not that turn's.
+
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn
    runs.

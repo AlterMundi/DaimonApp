@@ -139,6 +139,28 @@ runs in #Rewrite, and its result is suppressed; goals are refused through the
 door; #Rewrite's consultations of the old side still need `cross_engine`. The
 door goes away when both conversations live in the new core.
 
+## The owner's standing identity (#1605)
+
+`standing_identity` in the entry's configuration names the owner's identity file
+(the one the old engine reads). Its text reaches the harness at the highest rank
+the adapter has; without the option the harness is told its name only. The rules
+are the old engine's: a regular file that only its owner can write, UTF-8 without
+NUL, not blank, at most 16 KiB.
+
+A revision that is not valid stops nothing. The entry keeps the last valid one in
+`dir/standing-identity.last-valid` and serves it (or else the old engine's
+`FILE.last-valid`). It reads the file every 10 s: an invalid revision seen twice
+gives the conversation one notice with the reason, also across restarts, and one
+more when the file is valid again. `GET /v1/health` says which is served in
+`standing_identity`; `ok` stays true. Only where no revision was ever valid does
+the entry refuse to start, with the reason.
+
+A session takes a new revision when its next worker opens it. A harness that gets
+its identity in the first prompt (Qwen, Goose, MiniMax) takes it in its next
+native session. There is no Alerts producer in the new core yet, so the incident
+is the notice and the health field; `--identity-check` and `--identity-write` of
+the old engine still validate the same file.
+
 ## MCP servers of the owner (#1630)
 
 `adapter.mcp_servers` in the entry's configuration names one list of MCP
@@ -323,7 +345,10 @@ or today's quota refusal with its reset.
 - **Not moved in the turn:** one that took a correction, and one refused while
   Claude has work in the background or a turn of its own, which would end with
   its process. The core offers these again after its ordinary wait, with no
-  reset: that notice names the next try, not a reset.
+  reset: that notice names the next try, not a reset. A move that Claude's own
+  work holds up this way is counted by the broker (`move_blocked`): after its 15
+  minutes the next try opens one `blocked` alert through the old engine's
+  alerts, which ends when the session moves or its seat serves it again (#1666).
 - **A refusal with no reset** proves nothing about the seat: the session stays
   and the core waits, as without a pool.
 - **A session from before the pool** has no pin. It starts on the seat that

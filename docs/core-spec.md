@@ -751,6 +751,19 @@ for its audience, that says why and that it can be continued; a
 consultation or a session request returns the same. One that never confirms the
 stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
 keep their own words.
+*An accepted original always has an owner* (#1667, #1665). A turn that its
+worker does not get ready in `prepare_deadline_ms` (3 minutes) is proven unsent:
+the worker is ended and the originals are `retained_unsent`, with the usual
+notice and retry. That bound ends at `commit`; afterwards only the silence above
+counts. An `uncertain` original that no human wrote (a request, a question, a
+module's) is told at the conversation's home with its resolve action, or at the
+first human message where there was none; so is a goal continuation left
+`uncertain`. A session that does not open (`open_failed`, a worker that ends
+before it opens, an adapter that does not start) is tried again with a new
+worker after `retry_backoff_ms`, doubled each time up to
+`retry_backoff_max_ms`, and at once when a human writes. From the second failure
+in a row its human is told, once until it opens. An original left `uncertain`
+still holds the session that opens.
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the
@@ -818,7 +831,7 @@ or the adapter's configuration, never from the harness's ambient environment
 
 | Operation | Required | Meaning |
 |---|---|---|
-| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
+| `open(conversation, workspace, identity, seed?)` | yes | Create or resume the native session in that workspace; `config.outputs` (1.9) is a directory of this session alone for copies of the files its turns made; standing-identity readback (or attestation where no readback exists) is a precondition, once per session revision and not per turn; from 1.9 the configuration may carry the owner's `standing_identity` text, given to the harness while the adapter attests the name (#1605); a module (Matrix) is never a per-turn precondition, and only a body with no verified binding yet waits for its first check (F11); return `native_session` |
 | `submit(turn, originals[])` | yes | Each original names its author and, from 1.8, its `place`: equal names mean the same destination and readers. Two-phase: adapter sends `prepare`, Gateway records exposure, replies `commit`; only then the prompt goes to the model |
 | `steer(attempt, original)` | if `steer` | Deliver into the running turn under a stable attempt id; answer `declined` (proven not sent; it stays queued), `incorporated`, or nothing (exposed, unconfirmed: never re-queued automatically, reconciled like `uncertain`) |
 | `interrupt(turn)` | yes, natively or by a proven equivalent | Stop that turn at the next safe boundary; never affects other sessions. An adapter without native interrupt proves another effective way to stop **that** turn (for example ending its worker and writing `interrupted`) in its conformance profile before it serves any conversation that promises C8 |

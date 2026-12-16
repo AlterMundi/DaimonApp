@@ -43,6 +43,13 @@
             "type": "array"
           },
           "type": "array"
+        },
+        "standing_identity": {
+          "description": "The owner's standing identity (1.9, #1605), for the harness at the\nhighest rank it has. The adapter attests the name in `open`, never\nthis text. Absent: the name is all there is.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

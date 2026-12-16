@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import sys
+import time
 
 
 def load(path):
@@ -41,6 +42,21 @@ def exclude(broker, pool, *, account, until):
     return True
 
 
+def tell(count):
+    """The broker's alerts never change which seat a session gets."""
+    try:
+        count()
+    except Exception as error:  # noqa: BLE001
+        print(f"account pool alert: {type(error).__name__}", file=sys.stderr)
+
+
+def unblock(broker, pool, native):
+    """The session has a seat: no move of it waits any more. The old engine
+    does this with the scope of a completed turn, which this one has not."""
+    with broker.Transaction(pool) as db:
+        broker.clear_move_block(db, native, "served", int(time.time()))
+
+
 def take(broker, pool, *, native, home, workspace, started, idle, human):
     """The session's own seat while it has quota, or else the one it moved to."""
     def history(account):
@@ -57,8 +73,13 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
     chosen = broker.select_account(
         pool, **session, resumed=bool(held), sdk=True, humanOriginal=human,
         original=original and {**original, "binary": pool["binary"]},
-        allowHandoff=idle, allowProactive=False)
-    if offer := chosen.get("handoff"):
+        allowHandoff=True, allowProactive=False)
+    offer = chosen.get("handoff")
+    if offer and not idle:
+        # Its own work keeps it on a seat that is out. The broker counts for
+        # how long, and alerts past its bound (#1666).
+        tell(lambda: broker.move_blocked(pool, native, "session_not_idle"))
+    elif offer:
         transfer = broker.begin_transfer(
             pool, native=native, decision=offer["decision"], origin=offer["from"]["slot"], target=offer["to"]["slot"])
         chosen = {"reason": "claude_pool_decision_changed"} if transfer is None else broker.hand_off(
@@ -69,6 +90,7 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
         # long before the seat's reset: no time is given then.
         resets = (chosen.get("decision") or {}).get("resetsAt") or chosen.get("resetsAt")
         return {"refused": chosen["reason"], "resetsAt": resets if idle else None}
+    tell(lambda: unblock(broker, pool, native))
     path = history(chosen)
     account = next(a for a in pool["accounts"] if a["slot"] == chosen["slot"])
     return {"slot": chosen["slot"], "account": opaque(account), "directory": chosen["configurationDirectory"],
