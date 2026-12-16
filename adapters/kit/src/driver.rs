@@ -236,6 +236,10 @@ pub trait Backend {
     fn takes_mcp_servers(&self, _profile: &str) -> bool {
         false
     }
+    /// The profile's harness loads the owner's plugins (`--plugin-dir`).
+    fn takes_plugins(&self, _profile: &str) -> bool {
+        false
+    }
     /// The standing identity goes into the first prompt (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -785,6 +789,12 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
                 "profile {} takes no MCP server list: its harness is not proven to start only the listed servers",
                 args.profile
             );
+            2
+        }
+        Ok(Mode::Adapter(args))
+            if !args.plugins.is_empty() && !backend.takes_plugins(&args.profile) =>
+        {
+            eprintln!("profile {} takes no plugins", args.profile);
             2
         }
         Ok(Mode::Adapter(args)) if args.check => 0,

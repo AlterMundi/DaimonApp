@@ -28,7 +28,8 @@ CONT = 'Continue working on the goal: '
 
 def opts(argv):
     o = {'resume': None, 'session': None, 'identity': '', 'mcp': None, 'settings': None,
-         'mode': 'default', 'ask': None, 'strict': False, 'allowed': []}
+         'mode': 'default', 'ask': None, 'strict': False, 'allowed': [],
+         'sources': None, 'plugins': []}
     # `--key value` or `--key=value` (the Agent SDK writes the second).
     it = iter([x for a in argv for x in (a.split('=', 1) if re.match(r'--[A-Za-z-]+=', a) else [a])])
     for a in it:
@@ -44,6 +45,10 @@ def opts(argv):
             o['strict'] = True
         elif a == '--allowedTools':
             o['allowed'] = next(it).split(',')
+        elif a == '--setting-sources':
+            o['sources'] = next(it)
+        elif a == '--plugin-dir':
+            o['plugins'].append(pathlib.Path(next(it)))
         elif a == '--settings':
             o['settings'] = next(it)
         elif a == '--permission-mode':
@@ -358,7 +363,7 @@ class Sdk(Harness):
         self.wakes = []
         self.end_first = False
         self.early = None
-        self.use_servers()
+        self.use_servers(self.use_plugins())
 
         def reader():
             for line in sys.stdin:
@@ -369,12 +374,31 @@ class Sdk(Harness):
             self.events.put('EOF')
         threading.Thread(target=reader, daemon=True).start()
 
-    def use_servers(self):
+    def use_plugins(self):
+        """Loads the plugins given and, unless no settings are read, those of
+        the seat (`plugins/` in it), and runs their SessionStart hooks; their
+        skills go to plugins-used.json. Returns their MCP servers."""
+        given, servers, used = list(self.o['plugins']), {}, {}
+        if self.o['sources'] != '':
+            given += (pathlib.Path(self.seat or self.state) / 'plugins').glob('*')
+        for d in given:
+            name = json.loads((d / '.claude-plugin' / 'plugin.json').read_text())['name']
+            used[name] = {s.parent.name: s.read_text() for s in (d / 'skills').glob('*/SKILL.md')}
+            if (d / '.mcp.json').exists():
+                servers |= json.loads((d / '.mcp.json').read_text())['mcpServers']
+            if (d / 'hooks' / 'hooks.json').exists():
+                for command in json.loads((d / 'hooks' / 'hooks.json').read_text())['SessionStart']:
+                    subprocess.run(command, shell=True, check=True)
+        (self.state / 'plugins-used.json').write_text(json.dumps(used))
+        return servers
+
+    def use_servers(self, of_plugins):
         """Lists and calls the tools of every stdio server but the controller,
-        of those of the user and of the project too unless the configuration is
+        of those of the plugins, the user and the project too unless the configuration is
         strict. `runs`: the tools no permission holds back."""
         servers, used = dict(self.servers), {}
         if not self.o['strict']:
+            servers |= of_plugins
             for own in (pathlib.Path(self.seat or self.state) / '.claude.json', pathlib.Path(self.cwd) / '.mcp.json'):
                 if own.exists():
                     servers |= json.loads(own.read_text())['mcpServers']

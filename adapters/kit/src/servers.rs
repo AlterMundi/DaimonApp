@@ -375,12 +375,17 @@ impl Kit {
             eprintln!("MCP server {} left out: {}", s["name"], s["reason"]);
         }
         let report = json!({ "harness": offer.harness, "servers": offer.report });
-        let path = self.args.state_dir.join(REPORT);
+        self.report(REPORT, &report);
+    }
+
+    /// Writes a report of the running harness, whole or not at all.
+    pub(crate) fn report(&self, name: &str, report: &Value) {
+        let path = self.args.state_dir.join(name);
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         if let Err(e) =
             std::fs::write(&tmp, report.to_string()).and_then(|()| std::fs::rename(&tmp, &path))
         {
-            eprintln!("{REPORT}: {e}");
+            eprintln!("{name}: {e}");
         }
     }
 }

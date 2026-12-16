@@ -363,6 +363,37 @@ there from then on. The owner's selection approves the listed tools
 default, `bypassPermissions`; the controller's own tools are not approved by it.
 Claude loads the tools of its servers on demand (`ToolSearch`).
 
+**Claude's plugins and settings.** The same two profiles read no settings of the
+seat, the user or the workspace (`--setting-sources` empty), so no plugin and no
+hook of theirs loads. The seats of our pool bring `pyright-lsp`,
+`rust-analyzer-lsp` and `claude-for-nonprofits`. What Claude Code itself
+carries stays: its `cc-plugin-…` plugins and its own skills. The owner gives
+plugins with `adapter.plugins` in the entry's configuration, a list of absolute
+directories (`--plugin-dir DIRECTORY` of the adapter, once for each):
+
+```json
+"plugins": ["/home/daimon/.agents/skills"]
+```
+
+A directory with a `.claude-plugin` is a plugin. Any other is a catalog of
+skills, and Claude gets it as the old engine gives it: as the plugin
+`compaii-shared`, made in the adapter's state directory of links to the skills,
+so it follows the catalog. At each start of Claude the directory must be the
+user's own and writable by nobody else, and so must everything below it (the
+user's own group may write there, as in the old engine), and no link may lead
+out of it. A plugin that does not pass is left out, and of a catalog only the
+skill that does not; the conversation goes on, and `plugins` in
+`GET /v1/health` gives the state and the reason (`plugins.json` in the state
+directory). A relative path, or a profile that takes no plugins, refuses the
+start.
+
+A plugin may hold skills, commands, agents and plain files. One that has hooks
+or anything else that runs on its own (monitors, language servers, an unknown
+part or manifest field) is left out: the old engine gives Claude no such plugin
+either. The hooks a skill names in its own header run while the skill is in
+use, as in the old engine. The MCP servers of a plugin do not start
+(`--strict-mcp-config`).
+
 **The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 

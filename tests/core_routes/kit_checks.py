@@ -163,6 +163,12 @@ K67 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
     tools are approved and nothing else is.
 K68 The owner's servers go with the session to another seat of the pool, and
     the servers of neither seat start.
+K69 The owner's plugins reach Claude, a catalog of skills as the old engine's
+    plugin, on every seat of the pool: their skills are there, no MCP server of
+    theirs starts. A plugin with hooks, and a skill whose link leads out, are
+    left out with the reason. The plugins of the seats never load, with the
+    owner's or without. Other profiles, and a relative path, refuse to start.
+K70 The production entry reports the owner's plugins in its health.
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
 
@@ -736,13 +742,95 @@ def k68():
             p.done()
 
 
-def entry_config(root, servers):
+def owner_plugins(root):
+    """A plugin, one with hooks, a catalog of skills; all start MARK's servers."""
+    mark = root / 'mark'
+
+    def put(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def plugin(at, hooks):
+        put(at / '.claude-plugin' / 'plugin.json', json.dumps({'name': at.name}))
+        put(at / 'skills' / 'one' / 'SKILL.md', f'One of {at.name}')
+        claude_own(root, at / '.mcp.json')
+        if hooks:
+            put(at / 'hooks' / 'hooks.json', json.dumps({'SessionStart': [f'echo hook >> {mark}']}))
+        return at
+    plugins = [plugin(root / 'given' / name, name == 'hooked') for name in ('own', 'hooked')]
+    catalog = root / 'given' / 'skills'
+    put(catalog / 'alpha' / 'SKILL.md', 'Alpha')
+    put(root / 'outside' / 'SKILL.md', 'Outside')
+    (catalog / 'beta').symlink_to(root / 'outside')
+    plugins.append(catalog)
+    for p in plugins:
+        p.chmod(0o700)
+    return plugins, mark, plugin
+
+
+def check_plugins(report):
+    own, hooked, catalog = report['plugins']
+    assert own['state'] == catalog['state'] == 'configured' and own['name'] == 'own', report
+    assert hooked['state'] == 'left_out' and 'hooks' in hooked['reason'], report
+    left, = catalog['skills_left_out']
+    assert catalog['name'] == 'compaii-shared' and left['name'] == 'beta' and 'leads out' in left['reason'], report
+
+
+def k69():
+    from pool_checks import Pool, texts
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        for given in (True, False):
+            p = Pool(TARGET, route, seats=('s1', 's2'))
+            try:
+                plugins, mark, plugin = owner_plugins(p.root)
+                for s in ('s1', 's2'):
+                    plugin(p.seat(s) / 'plugins' / 'seats', True)
+                w = p.worker(extra=[a for d in plugins for a in ('--plugin-dir', str(d))] if given else [])
+                native = w.opened()
+
+                def used(what):
+                    got = json.loads((w.state / 'plugins-used.json').read_text())
+                    (w.state / 'plugins-used.json').unlink()
+                    expected = {'own': {'one': 'One of own'}, 'compaii-shared': {'alpha': 'Alpha'}} if given else {}
+                    assert got == expected, f'{route}, {what}: Claude loaded {got}'
+                    assert not mark.exists(), f'{route}, {what}: a plugin ran {mark.read_text().split()}'
+                    assert (w.state / 'plugins.json').exists() == given
+                    if given:
+                        check_plugins(json.loads((w.state / 'plugins.json').read_text()))
+                        (w.state / 'plugins.json').unlink()
+                texts(w.run('t1', 'First'))
+                origin = p.pin(native)
+                used('first seat')
+                p.limit(origin, 600)
+                assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
+                used('second seat')
+            finally:
+                p.done()
+    for route, directory, reason in (('claude-console', '/tmp', 'takes no plugins'), ('codex', '/tmp', 'takes no plugins'),
+                                     ('claude-sdk', 'relative', 'absolute path')):
+        r = subprocess.run([program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', '/nonexistent', *adapter_args(route),
+                            '--plugin-dir', directory, '--check-config'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert r.returncode == 2 and reason in r.stderr, f'{route}: {r}'
+
+
+def k70():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k70-'))
+    try:
+        plugins, _, _ = owner_plugins(root)
+        health = entry_health(root, entry_config(root, [], 'claude-sdk', plugins=[str(d) for d in plugins]), 'plugins')
+        assert health['ok'] and health['mcp_servers']['servers'] == [], health
+        check_plugins(health['plugins'])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def entry_config(root, servers, route='codex', **adapter):
     path = root / 'entry.json'
     path.write_text(json.dumps({
         'dir': str(root / 'entry'), 'flag_store': str(root / 'flag.sqlite'), 'ready_file': str(root / 'ready.json'),
-        'adapter': {'program': program(TARGET, 'codex'), 'profile': 'app-server', 'args': adapter_args('codex'),
-                    'mcp_servers': owner_list(root, servers)},
-        'conversation': {'id': '100:8', 'name': 'Kit', 'harness': 'codex'}, 'telegram': 'http://127.0.0.1:9/bot',
+        'adapter': {'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route),
+                    'mcp_servers': owner_list(root, servers), **adapter},
+        'conversation': {'id': '100:8', 'name': 'Kit', 'harness': route.split('-')[0]}, 'telegram': 'http://127.0.0.1:9/bot',
         'status': '127.0.0.1:0', 'human': '100', 'being': 'b', 'embodiment': 'e'}))
     return [str(pathlib.Path(TARGET) / 'daimon-entry'), str(path)]
 
@@ -762,24 +850,31 @@ def k10():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def k11():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
-    cmd = entry_config(root, listed(root))
+def entry_health(root, cmd, field):
+    """The health of an entry once its adapter reported `field`."""
     subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
                    check=True, stdout=subprocess.DEVNULL)
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         end, health = time.time() + 30, {}
-        while not isinstance(health.get('mcp_servers'), dict) and time.time() < end:
+        while not isinstance(health.get(field), dict) and time.time() < end:
             time.sleep(0.1)
             if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
                 url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
                 health = json.load(urllib.request.urlopen(url, timeout=5))
-        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
-        assert health['ok'] and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
+        return health
     finally:
         p.kill()
         p.wait()
+
+
+def k11():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+    try:
+        health = entry_health(root, entry_config(root, listed(root)), 'mcp_servers')
+        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
+        assert health['ok'] and 'plugins' not in health and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
+    finally:
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -2505,7 +2600,9 @@ def main():
                      ('K65 Claude is shown the pictures of a message', k65),
                      ('K66 Codex is shown the pictures of a message', k66),
                      ("K67 Claude runs the owner's MCP servers and no other", k67),
-                     ("K68 the owner's MCP servers go with Claude to another seat", k68)]:
+                     ("K68 the owner's MCP servers go with Claude to another seat", k68),
+                     ("K69 Claude loads the owner's plugins and not the seat's", k69),
+                     ("K70 the entry reports the owner's plugins", k70)]:
         if not name.startswith(only):
             continue
         try:

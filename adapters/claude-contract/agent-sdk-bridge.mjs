@@ -76,6 +76,7 @@ export function parse(argv) {
       case '--resume': o.resume = value(); break;
       case '--mcp-config': o.mcpConfig = value(); break;
       case '--allowedTools': o.allowedTools = value().split(','); break;
+      case '--plugin-dir': (o.plugins ??= []).push({ type: 'local', path: value() }); break;
       case '--permission-mode': o.permissionMode = value(); break;
       case '--append-system-prompt': o.append = value(); break;
       case '--model': o.model = value(); break;
@@ -118,6 +119,7 @@ export function sdkOptions(o, { hooks, cwd, env, spawnClaude }) {
     // The adapter acknowledges an input by its replay, as in stream-JSON mode.
     extraArgs: { 'replay-user-messages': null },
     settingSources: [],
+    ...(o.plugins ? { plugins: o.plugins } : {}),
     hooks,
     ...(spawnClaude ? { spawnClaudeCodeProcess: spawnClaude } : {}),
   };

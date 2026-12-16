@@ -223,6 +223,9 @@ impl Backend for Claude {
     fn takes_mcp_servers(&self, profile: &str) -> bool {
         profile != "console"
     }
+    fn takes_plugins(&self, profile: &str) -> bool {
+        profile != "console"
+    }
     fn new_native_id(&mut self) -> Option<String> {
         Some(new_id())
     }

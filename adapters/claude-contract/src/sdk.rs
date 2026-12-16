@@ -136,6 +136,15 @@ impl Sdk {
         if !approved.is_empty() {
             extra.extend(["--allowedTools".into(), approved.join(",")]);
         }
+        let plugins = kit.plugins(&self.native);
+        for directory in &plugins.directories {
+            extra.extend(["--plugin-dir".into(), directory.display().to_string()]);
+        }
+        // Nothing of the seat's or the workspace's settings: no plugin or hook
+        // of theirs. The bridge tells the SDK the same.
+        if !bridged {
+            extra.extend(["--setting-sources".into(), String::new()]);
+        }
         let at = extra
             .iter()
             .position(|a| a == "--session-id" || a == "--resume");
@@ -183,6 +192,7 @@ impl Sdk {
             ));
         }
         kit.mcp_applied(&offer);
+        kit.plugins_applied(&plugins);
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         Ok(())

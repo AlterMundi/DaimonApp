@@ -134,6 +134,9 @@ pub(crate) struct AdapterFile {
     /// (`--mcp-servers`).
     #[serde(default)]
     mcp_servers: Option<PathBuf>,
+    /// The owner's plugin directories for the harness (`--plugin-dir`).
+    #[serde(default)]
+    plugins: Vec<PathBuf>,
 }
 
 /// The conversation this entry serves.
@@ -204,15 +207,18 @@ impl Launcher for EntryLauncher {
         if let Some(list) = &self.adapter.mcp_servers {
             cmd.arg("--mcp-servers").arg(list);
         }
+        for directory in &self.adapter.plugins {
+            cmd.arg("--plugin-dir").arg(directory);
+        }
         Some(cmd)
     }
 }
 
 impl EntryLauncher {
-    /// With an owner's MCP list, the adapter checks its configuration before
-    /// anything starts: a malformed list refuses the start.
+    /// With an owner's MCP list or plugins, the adapter checks its configuration
+    /// before anything starts: a malformed one refuses the start.
     fn check(&self, harness: &str) -> Result<(), String> {
-        if self.adapter.mcp_servers.is_none() {
+        if self.adapter.mcp_servers.is_none() && self.adapter.plugins.is_empty() {
             return Ok(());
         }
         let out = self
@@ -232,14 +238,21 @@ impl EntryLauncher {
     }
 
     /// Where the adapter reports, at each native start, which of the owner's
-    /// MCP servers it configured and why it left others out.
-    fn mcp_report(&self) -> Option<PathBuf> {
-        self.adapter
-            .mcp_servers
-            .as_ref()
-            .map(|_| self.state_dir.join("mcp-servers.json"))
+    /// MCP servers and plugins it configured and why it left others out, by
+    /// their name in the health.
+    fn reports(&self) -> Reports {
+        let mut reports = Vec::new();
+        if self.adapter.mcp_servers.is_some() {
+            reports.push(("mcp_servers", self.state_dir.join("mcp-servers.json")));
+        }
+        if !self.adapter.plugins.is_empty() {
+            reports.push(("plugins", self.state_dir.join("plugins.json")));
+        }
+        reports
     }
 }
+
+type Reports = Vec<(&'static str, PathBuf)>;
 
 /// The flag store as this entry uses it (one connection, serialized).
 pub(crate) struct Flag(Mutex<FlagStore>);
@@ -521,8 +534,8 @@ fn run(config: Config) -> Result<(), String> {
         core.set_standing_identity(text);
     }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
-    let mcp_report = launcher.mcp_report();
-    if let Some(stale) = &mcp_report {
+    let reports = launcher.reports();
+    for (_, stale) in &reports {
         let _ = std::fs::remove_file(stale);
     }
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
@@ -552,7 +565,7 @@ fn run(config: Config) -> Result<(), String> {
         let handle = handle.clone();
         std::thread::spawn(move || {
             http::serve(&listener, move |req| {
-                status(&handle, mcp_report.as_deref(), standing.as_deref(), req)
+                status(&handle, &reports, standing.as_deref(), req)
             });
         });
     }
@@ -565,18 +578,18 @@ fn run(config: Config) -> Result<(), String> {
     host.run(|| false).map_err(|e| e.to_string())
 }
 
-/// The entry serves with or without the owner's MCP servers: one left out is
-/// named here with its reason and `ok` stays true.
+/// The entry serves with or without the owner's MCP servers and plugins: one
+/// left out is named here with its reason and `ok` stays true.
 fn health(
-    mcp_report: Option<&std::path::Path>,
+    reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
 ) -> serde_json::Value {
     let mut health = json!({ "ok": true });
     if let Some(identity) = standing {
         health["standing_identity"] = identity.health();
     }
-    if let Some(path) = mcp_report {
-        health["mcp_servers"] = std::fs::read(path)
+    for (name, path) in reports {
+        health[*name] = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_else(|| json!("not reported by the adapter"));
@@ -586,12 +599,12 @@ fn health(
 
 fn status(
     handle: &HostHandle,
-    mcp_report: Option<&std::path::Path>,
+    reports: &[(&'static str, PathBuf)],
     standing: Option<&identity::Identity>,
     req: &http::Request,
 ) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, health(mcp_report, standing).to_string()),
+        ("GET", "/v1/health") => (200, health(reports, standing).to_string()),
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),
