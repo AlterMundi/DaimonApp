@@ -21,16 +21,19 @@ impl Core {
     /// then says what is left to tell.
     fn speaking(&self, sid: &SessionId, turn: &TurnId) -> Option<Turn> {
         let t = self.state.turns.get(turn)?;
-        let stopped = self
-            .state
-            .conversations
-            .get(&t.conversation)
-            .is_none_or(|c| c.stop.is_some());
-        (&t.session == sid
-            && t.state == TurnState::Running
+        (&t.session == sid && self.may_speak(t)).then(|| t.clone())
+    }
+
+    /// The same for what is only shown: a stopped turn shows no draft.
+    pub(crate) fn may_speak(&self, t: &Turn) -> bool {
+        t.state == TurnState::Running
             && t.interrupt_requested.is_none()
-            && !stopped)
-            .then(|| t.clone())
+            && !self.held(&t.conversation, &t.session)
+            && self
+                .state
+                .conversations
+                .get(&t.conversation)
+                .is_some_and(|c| c.stop.is_none())
     }
 
     /// Where the people of a turn read it: one entry per destination and

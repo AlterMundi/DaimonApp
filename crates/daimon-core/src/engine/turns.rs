@@ -195,8 +195,12 @@ impl Core {
         }
     }
 
-    /// The turn's latest draft.
+    /// The turn's latest draft. An adapter that names the audience of each
+    /// part only in the outcome has none: nobody knows yet who may read it.
     pub(crate) fn draft(&mut self, sid: &SessionId, turn: &TurnId, text: String) {
+        if self.link(sid).caps().part_audiences {
+            return;
+        }
         if let Some(mut t) = self.state.turns.get(turn).cloned() {
             if t.is_live() && &t.session == sid {
                 t.progress.push(text);

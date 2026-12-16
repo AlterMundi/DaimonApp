@@ -383,3 +383,67 @@ fn a_turn_no_person_asked_for_is_told_at_its_end_as_before() {
     assert!(s.obs().deliveries.is_empty());
     s.complete(&sid, &turn, "All well.");
 }
+
+fn drafts(s: &Sim) -> Vec<String> {
+    s.core
+        .drafts(Surface::Telegram)
+        .into_iter()
+        .map(|d| d.text)
+        .collect()
+}
+
+/// An adapter that names the audience of each part in the outcome: what the
+/// turn writes before it is shown to nobody, not even as its last draft.
+#[test]
+fn text_that_waits_for_its_audience_is_shown_to_nobody() {
+    for cut in [false, true] {
+        let mut s = Sim::with(config(), Store::memory().unwrap(), caps());
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "what do you know?");
+        let (turn, _) = s.start(&sid);
+        message(&mut s, &sid, &turn, 0, "private");
+        s.event(
+            &sid,
+            AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: "private draft".into(),
+            },
+        );
+        assert_eq!(drafts(&s), [""; 0]);
+        if cut {
+            s.advance(11_000);
+            s.outcome(&sid, &turn, TurnResult::Uncertain);
+        }
+        assert!(
+            seen(&mut s).iter().all(|t| !t.contains("private")),
+            "cut: {cut}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_turn_shows_no_draft() {
+    let mut s = sim();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    let draft = |s: &mut Sim, text: &str| {
+        s.event(
+            &sid,
+            AdapterEvent::Progress {
+                turn: turn.clone(),
+                text: text.into(),
+            },
+        );
+    };
+    draft(&mut s, "before");
+    assert_eq!(drafts(&s), ["before"]);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    assert_eq!(drafts(&s), [""; 0]);
+    draft(&mut s, "after");
+    message(&mut s, &sid, &turn, 0, "after the stop");
+    assert_eq!(drafts(&s), [""; 0]);
+    assert!(seen(&mut s).iter().all(|t| !t.contains("after")));
+}
