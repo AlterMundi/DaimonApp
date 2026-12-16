@@ -46,7 +46,15 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # asked_quota runs out of quota once, right after asking to run a
         # command and before it reports that it did.
         # awaits is background work, for MS, whose end the prompt waits for.
-        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits'}
+        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits',
+        # #1631, Muse's face: the context its last model step reports, and
+        # the reset its quota refusal names.
+        'tokens', 'quota_reset',
+        # The result of its work in the background is told in the turn that
+        # runs then (wake_joins); an interrupt of its own turn takes effect
+        # late, or is refused (wake_stop=late|refused).
+        # With monitor it is of a kind that is told of after its process ended.
+        'wake_joins', 'wake_stop', 'monitor'}
 
 
 def parse(text):

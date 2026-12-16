@@ -254,7 +254,45 @@ session and read back; a change is a new start of the adapter), and
 `attachments`, a directory where each original is named by its SHA-256, from
 which the images of a message are read (nothing fills it yet, #1554).
 
-**Only Codex and Antigravity take a list today.** A profile whose harness is not proven to
+**Muse** (#1631) refuses servers given per session, so each listed server is a
+setting of its process (`muse serve -c mcpServers.NAME={...}`), and Muse starts
+it only in a trusted workspace (`--trust-workspace`). There it also starts the
+servers of `muse/settings.json` (in `XDG_CONFIG_HOME` and `HOME/.config`) and of
+the `.mcp.json` of the workspace and of the directories above it in the same
+repository; in 1.4.29 no argument turns those off. So with a list, even an empty
+one, the session opens or moves only where none of these files has a server that
+is not `"enabled": false`. Then the adapter asks Muse what it runs
+(`mcpServer/readInventory`), after each start and before each turn: a server
+that is not of the list, a plugin's for example, opens nothing and refuses the
+turn. The 3D and image tools (#1555) are a server of the list:
+
+```json
+{"name": "muse_3d", "command": "/usr/bin/node", "harnesses": ["muse"],
+ "args": ["/opt/daimon/adapters/muse/generation-mcp.mjs", "--binary", "/opt/daimon/bin/muse",
+          "--home", "/home/daimon", "--model", "muse-wonder-1.0-contributor", "--workspace", "."]}
+```
+
+Muse starts its servers in the conversation's workspace, which `.` names. The
+files these tools make stay there: the contract has no way yet to deliver what
+a turn produced.
+The options of this profile: `attachments`, as for Antigravity (the images are
+also written to `telegram_images/` in the workspace, for the tools that take a
+path); `lean-resume-tokens` (1024 to 4000000), the old engine's
+`lean_resume_tokens`: a session whose last model step carried that many tokens
+is left on disk as history and the next turn goes on in a new one, led by the
+topic's `CONTINUITY.md`, its goal and its last six exchanges. It waits while work in
+the background or a schedule of the session can still report. The core keeps the
+id it knows, and the adapter writes the one in use to
+`muse-session-ID.json` in its state directory; a move back to the old engine
+(R3) takes the first. That file also says whether the session had a prompt, for
+Muse removes one that never had a turn and the adapter then opens another. It is
+written before the first prompt is sent, which is refused where it cannot be;
+where the file is damaged the conversation does not open. The model is fixed, and every turn needs the
+subscription account (`account/read`): with an API key it is refused before work.
+`--native` must be a fixed release of Muse, not its launcher, which updates
+itself.
+
+**Only Codex, Antigravity and Muse take a list today.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
 - Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
@@ -262,8 +300,8 @@ start only the listed servers refuses to start with one, even an empty one:
   its MCP configuration is built from `Kit::mcp_servers`, reported with
   `Kit::mcp_applied`.
 - `qwen` and `minimax`, which the rewrite does not keep.
-- `muse` refuses servers given per session, and `goose` was not available to
-  test; each needs the same proof with its real program.
+- `goose` was not available to test; it needs the same proof with its real
+  program.
 
 ## The Claude account pool (#1628)
 

@@ -30,7 +30,7 @@ ROUTES = {
     'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
     'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'agy'),
-    'acp-muse': ('daimon-acp-adapter', 'muse', 'acp'),
+    'acp-muse': ('daimon-acp-adapter', 'muse', 'muse'),
     'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
 }
 

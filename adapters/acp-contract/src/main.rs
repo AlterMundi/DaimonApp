@@ -2,8 +2,8 @@
 //!
 //! One adapter for the harnesses that speak the Agent Client Protocol v1
 //! over standard input and output: Qwen Code (`qwen --acp`), Goose
-//! (`goose acp`), Antigravity (`agy acp`), Muse (`muse acp`) and `MiniMax
-//! Code` (`mcode acp`). The profile names the agent; the command is the
+//! (`goose acp`), Antigravity (`agy acp`) and `MiniMax Code` (`mcode
+//! acp`). The profile names the agent; the command is the
 //! adapter's configuration (`--native`, `--native-arg`). `session/new` or
 //! `session/load` opens, `session/prompt` submits after the core's commit,
 //! `session/cancel` interrupts, and the controller tools are a per-session
@@ -19,10 +19,13 @@
 //! it in the background is over, daemons apart, so text that comes while a
 //! prompt is open is its answer unless another asker has a daemon here, or a
 //! turn that did not end in order; then it is kept.
+//!
+//! Muse (`muse`, #1631) is in this adapter too, over its own protocol.
 
 #![forbid(unsafe_code)]
 
 mod antigravity;
+mod muse;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,7 +42,7 @@ use serde_json::{Value, json};
 use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
-const AGENTS: [&str; 5] = ["qwen", "goose", "antigravity", "muse", "minimax"];
+const AGENTS: [&str; 4] = ["qwen", "goose", "antigravity", "minimax"];
 /// The protocol has no end for a turn the agent starts itself. It is over once
 /// nothing runs and nothing came for this long: after a message, and after a
 /// tool or a thought, which the model still has to follow up.
@@ -925,7 +928,13 @@ impl Backend for Acp {
 }
 
 fn main() {
-    std::process::exit(daimon_adapter_kit::main_with(Acp::default()));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let muse = args.windows(2).any(|w| w == ["--profile", "muse"]);
+    std::process::exit(if muse {
+        daimon_adapter_kit::main_with(muse::Muse::default())
+    } else {
+        daimon_adapter_kit::main_with(Acp::default())
+    });
 }
 
 #[cfg(test)]
