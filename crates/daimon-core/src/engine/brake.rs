@@ -119,6 +119,21 @@ impl Core {
         self.put_conversation(c);
     }
 
+    /// How many consultations led to one opened now (#1679): one more than
+    /// led to the question the turn serves; as many as led to the one whose
+    /// return it takes, which is the same step asked again.
+    pub(crate) fn consult_depth(&self, live: Option<&Turn>) -> u32 {
+        live.into_iter()
+            .flat_map(|turn| &turn.originals)
+            .filter_map(|o| self.state.originals.get(o))
+            .filter_map(|o| {
+                let led = self.state.consultations.get(o.consultation.as_ref()?)?;
+                Some(led.depth + u32::from(!is_return(o)))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Counts a round of consultations: the first one opened while a turn
     /// runs that is itself a continuation or the answer to a return, and
     /// each one opened while none runs.
