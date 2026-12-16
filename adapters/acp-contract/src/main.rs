@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Journal, Kit, Msg, Native, OpenReq, Proc};
+use daimon_adapter_kit::{Backend, End, Journal, Kit, Msg, Native, OpenReq, Proc, SteerAnswer};
 use daimon_core::contract::{Capabilities, InterruptSupport};
+use daimon_core::ids::AttemptId;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -34,7 +35,7 @@ struct Acp {
     can_load: bool,
     steer_method: Option<&'static str>,
     prompt: Option<(String, String)>,
-    pending_steer: HashMap<String, String>,
+    pending_steer: HashMap<String, AttemptId>,
     seq: u64,
     message: String,
     message_id: Option<String>,
@@ -261,13 +262,22 @@ impl Backend for Acp {
         }
     }
 
-    fn steer(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    fn answers_steers(&self) -> bool {
+        true
+    }
+
+    fn steer_attempt(
+        &mut self,
+        _kit: &mut Kit,
+        attempt: &AttemptId,
+        text: &str,
+    ) -> Result<(), String> {
         let Some(method) = self.steer_method else {
             return Err("no steer".into());
         };
         self.user_count += 1;
         let id = self.next("s");
-        self.pending_steer.insert(id.clone(), text.to_string());
+        self.pending_steer.insert(id.clone(), attempt.clone());
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": method,
                         "params": { "sessionId": self.session, "text": text, "clientRequestId": id } });
         if self.send(&v) {
@@ -341,10 +351,14 @@ impl Backend for Acp {
             return out;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        if let Some(text) = self.pending_steer.remove(&id) {
+        if let Some(attempt) = self.pending_steer.remove(&id) {
             out.push(Native::SteerAck {
-                text,
-                incorporated: v.get("error").is_none(),
+                attempt,
+                answer: if v.get("error").is_none() {
+                    SteerAnswer::Joined
+                } else {
+                    SteerAnswer::Declined
+                },
             });
             return out;
         }
