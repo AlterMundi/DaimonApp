@@ -152,6 +152,31 @@ class Forwarder(unittest.TestCase):
                          (["b"], "a\nc"))
         self.assertEqual(forwarder.progress_updates(reply("[Gateway update]\nx\n[Gateway end update]")), [])
 
+    def test_first_words_are_posted_once_also_across_a_restart(self):
+        source = str(uuid.uuid4())
+        handed = self.state / f"first-words-{source}.json"
+        handed.write_text(json.dumps({"source": source, "text": "Entendí. Lo reviso.", "at": 1796300000}))
+        (self.state / "turn-active").write_text("")
+        gateway = Gateway(["refused", "lost_ack"])
+
+        def words():
+            return forwarder.first_words_step(self.state, "100", "7", "gw", "cfg", send=gateway)
+        # Refused, then accepted with a lost acknowledgement (a forwarder that
+        # died before removing the file): the same source goes again.
+        self.assertFalse(words())
+        self.assertFalse(words())
+        self.assertTrue(handed.exists())
+        self.assertTrue(words())
+        self.assertFalse(handed.exists())
+        self.assertTrue(words())
+        self.assertEqual(gateway.published, {source: "Entendí. Lo reviso."})
+        self.assertEqual(gateway.calls, [source] * 3)
+        self.assertEqual(gateway.metas[0], f"at=1796300000,first={source},prompt=1")
+        # The transcript row itself is narration for the ordinary pass.
+        self.append(self.calls_tool("Entendí. Lo reviso.", ident=source))
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(len(gateway.calls), 3)
+
     def close_turn(self):
         # The worker writes forward-from before it removes turn-active.
         (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))

@@ -15,7 +15,9 @@ the running Gateway turn is itself driven by the human; subagents keep
 working. Originals already pasted into the turn (steering) do not count as
 waiting; a human one owes a visible answer instead: while the console
 worker's steers-owed.json lists it, the main thread's tools are refused until
-the transcript shows that answer (see owed_decision).
+the transcript shows that answer (see owed_decision). A turn opened by a
+paired human original owes its first words too: its tools are refused, at most
+twice, until the turn holds visible text (see opening_decision).
 
 The Stop side (`stop_decision`) runs inside the console's one Stop hook,
 console-hook.py: it never blocks, and ends a native /goal continuation with
@@ -87,24 +89,29 @@ def notice(count, age, human):
 
 STEERS_OWED = "steers-owed.json"
 STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
-# Interactive Claude Code may record the message that calls this tool only
-# after PreToolUse returns; a short wait catches a recorder that flushes sooner.
+# Claude Code can record the message that calls this tool a moment after
+# PreToolUse starts (2.1.346: about 0.1 s); a short wait catches that.
 OWED_FLUSH_WAIT = 0.3
 
 
-def owed_steers(state_dir, now=None):
-    """[(steer id, live)] of the running turn's human steers that owe a visible
-    answer, from a valid, unexpired record; [] otherwise."""
+def owed_record(state_dir, now=None):
+    """The running turn's valid, unexpired owed record, or None."""
     now = time.time() if now is None else now
     try:
         owed = json.loads((Path(state_dir) / STEERS_OWED).read_text())
     except (OSError, ValueError):
-        return []
+        return None
     if (not isinstance(owed, dict) or owed.get("schema") != STEERS_OWED_SCHEMA
-            or not isinstance(owed.get("validUntil"), (int, float)) or now > owed["validUntil"]
-            or not isinstance(owed.get("steers"), list)):
-        return []
-    return [(item["id"], item.get("live") is True) for item in owed["steers"]
+            or not isinstance(owed.get("validUntil"), (int, float)) or now > owed["validUntil"]):
+        return None
+    return owed
+
+
+def owed_steers(state_dir, now=None):
+    """[(steer id, live)] of the running turn's human steers that owe a visible
+    answer; [] otherwise."""
+    steers = (owed_record(state_dir, now) or {}).get("steers")
+    return [(item["id"], item.get("live") is True) for item in (steers if isinstance(steers, list) else [])
             if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
 
 
@@ -194,77 +201,60 @@ def steer_answered(rows, sid, live):
     return False
 
 
+def logged_refusals(state_dir, decision, original):
+    """This hook's logged refusals of one kind for one original, oldest first."""
+    try:
+        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 64 * 1024))
+            raw = stream.read()
+    except OSError:
+        return []
+    found = []
+    for line in raw.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("decision") == decision and entry.get("steer") == original:
+            found.append(entry)
+    return found
+
+
+def refused_calls(state_dir, sid):
+    return {entry["call"] for entry in logged_refusals(state_dir, "owed_reply", sid)
+            if isinstance(entry.get("call"), str) and entry["call"]}
+
+
+def message_of_call(rows, calls):
+    """The ids of the recorded main-thread messages that hold one of `calls`
+    (None for a message recorded without an id)."""
+    return {(row.get("message") or {}).get("id") for _, row in rows
+            if row.get("type") == "assistant" and not row.get("isSidechain")
+            and any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
+                    for part in ((row.get("message") or {}).get("content") or []))}
+
+
 def refused_call_recorded(state_dir, sid, rows):
     """Whether a tool call this hook already refused for `sid` is now in the
     transcript: the message that held it, and any answer it carried, has been
     read and did not count, so calling the tool again unchanged cannot help."""
-    try:
-        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - 64 * 1024))
-            raw = stream.read()
-    except OSError:
-        return False
-    calls = set()
-    for line in raw.splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
-                and isinstance(entry.get("call"), str) and entry["call"]):
-            calls.add(entry["call"])
-    return bool(calls) and any(
-        isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
-        for _, row in rows if row.get("type") == "assistant" and not row.get("isSidechain")
-        for part in ((row.get("message") or {}).get("content") or []))
+    calls = refused_calls(state_dir, sid)
+    return bool(calls) and bool(message_of_call(rows, calls))
 
 
 def refused_message_without_text(state_dir, sid, rows):
     """Whether every recorded message that held a call refused for `sid` has no
-    visible text at all. Claude Code 2.1.346 (REPL mode) records only the tool
-    calls of a message that calls tools, dropping the text beside them, so the
-    answer the model wrote there can never reach the transcript. Refusing again
-    would block every tool for the rest of the turn."""
-    try:
-        with open(Path(state_dir) / "human-waiting-decisions.jsonl", "rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            stream.seek(max(0, stream.tell() - 64 * 1024))
-            raw = stream.read()
-    except OSError:
-        return False
-    calls = set()
-    for line in raw.splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(entry, dict) and entry.get("decision") == "owed_reply" and entry.get("steer") == sid
-                and isinstance(entry.get("call"), str) and entry["call"]):
-            calls.add(entry["call"])
-    original = f"[Gateway original {sid}]"
-    start = None
-    for index, (_, row) in enumerate(rows):
-        prompt = _prompt_text(row)
-        if prompt and original in prompt:
-            start = index
-    if start is None:
-        return False
-    messages = set()
-    for _, row in rows[start + 1:]:
-        if row.get("type") != "assistant" or row.get("isSidechain"):
-            continue
-        message = row.get("message") or {}
-        if any(isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id") in calls
-               for part in (message.get("content") or [])):
-            messages.add(message.get("id"))
+    visible text at all: the model called the tool without writing anything the
+    human can see (an answer in its thinking is not visible)."""
+    messages = message_of_call(rows, refused_calls(state_dir, sid))
     if not messages or None in messages:
         return False
     return not any(visible_text(row) for _, row in rows
                    if (row.get("message") or {}).get("id") in messages)
 
 
-def owed_reason(sid, live, human, retried=False, dropped=False):
+def owed_reason(sid, live, human, retried=False, silent=False):
     who = human or "the human"
     if live:
         how = (f"answer {who} in visible text first, using [Gateway reply {sid}] … [Gateway end reply {sid}] "
@@ -273,9 +263,9 @@ def owed_reason(sid, live, human, retried=False, dropped=False):
         how = f"answer {who} in visible text first"
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} wrote [Gateway original {sid}] while you worked and "
               f"has no visible answer yet: {how}, then call the tool again. Thinking is not visible.")
-    if dropped:
-        return (reason + " Your refused message was recorded without its text: this harness drops text written "
-                "beside tool calls. Write the answer as a message with no tool call; ending the turn there is "
+    if silent:
+        return (reason + " Your refused message held no visible text. Write the answer as text: in the same message "
+                "as the tool call, or in a message with no tool call; ending the turn there is "
                 "fine (Stop is never held, and an active goal continues the work).")
     if retried:
         # The refused message is recorded now and held no answer that counts:
@@ -309,18 +299,51 @@ def owed_decision(event, state, now=None, wait=OWED_FLUSH_WAIT):
             break
         time.sleep(0.05)
     sid, live = unanswered[0]
-    retried = refused_call_recorded(state["dir"], sid, rows)
-    sid, live = unanswered[0]
-    # Claude Code 2.1.346 can drop the text written beside tool calls, so an
-    # answer in such a message never counts. The steer stays held; the next
-    # refusal asks for the answer in a message with no tool call, whose text is
-    # recorded (a Stop is never held, and a goal continues the work after it).
-    dropped = refused_message_without_text(state["dir"], sid, rows)
+    silent = refused_message_without_text(state["dir"], sid, rows)
     retried = refused_call_recorded(state["dir"], sid, rows)
     return {"decision": "owed_reply", "tool": event.get("tool_name") or "", "steer": sid,
             "owed": len(unanswered), "call": call if isinstance(call, str) else "", "retried": retried,
-            "dropped_text": dropped,
-            "reason": owed_reason(sid, live, human_name(state["marker"]), retried, dropped)}
+            "no_text": silent,
+            "reason": owed_reason(sid, live, human_name(state["marker"]), retried, silent)}
+
+
+FIRST_WORDS_REFUSALS = 2
+# Claude Code 2.1.346 records a message's text and tool call up to about 0.1 s
+# after PreToolUse starts. The wait ends as soon as the call itself is recorded
+# (its text is recorded before it), so only an unrecorded call costs all of it.
+FIRST_WORDS_WAIT = 1.0
+
+
+def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT):
+    """Refuse a main-thread tool of a turn a paired human original opened until
+    the turn holds visible text, at most FIRST_WORDS_REFUSALS times (parallel
+    calls of one message count once); then tools run."""
+    turn = (owed_record(state["dir"], now) or {}).get("opening")
+    if not isinstance(turn, str) or not turn:
+        return None
+    call = event.get("tool_use_id") if isinstance(event.get("tool_use_id"), str) else ""
+    refused = {entry.get("message") or entry.get("call") for entry in logged_refusals(state["dir"], "first_words", turn)}
+    spent = len(refused) >= FIRST_WORDS_REFUSALS
+    deadline = time.monotonic() + (0 if spent else wait)
+    while True:
+        rows, _ = tail_rows(event.get("transcript_path"))
+        # The original itself can be recorded a moment after a fast first call.
+        answered = steer_answered(rows, turn, False)
+        message = next(iter(message_of_call(rows, {call}) - {None}), None) if call else None
+        if answered or message or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if answered is not False or (spent and message not in refused):
+        return None
+    who = human_name(state["marker"]) or "the human"
+    reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} has seen nothing from you since the message that opened "
+              f"this turn. First write in visible text, in {who}'s language, what you understood and what you will "
+              "do, then call the tool again; writing it in the same message as the tool call works. "
+              "Thinking is not visible.")
+    if not message:
+        reason += " If this same message already holds that text, call the tool again unchanged."
+    return {"decision": "first_words", "tool": event.get("tool_name") or "", "steer": turn, "call": call,
+            "message": message, "reason": reason}
 
 
 POLL_BUDGET = 8
@@ -420,7 +443,7 @@ def subagent_poll_decision(event, now=None):
 def pre_decision(event, state, now=None, subagent_poll=True):
     if event.get("agent_id"):
         return subagent_poll_decision(event, now) if subagent_poll else None
-    owed = owed_decision(event, state, now)
+    owed = owed_decision(event, state, now) or opening_decision(event, state, now)
     if owed:
         return owed
     found = waiting(state["marker"], now)

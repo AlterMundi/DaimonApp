@@ -1170,20 +1170,22 @@ class OwedReplies(unittest.TestCase):
         self.says({"type": "text", "text": self.reply()})
         self.assertIsNone(self.pre(tool_use_id="toolu_third"))
 
-    def test_a_dropped_answer_is_asked_for_in_a_message_without_tools(self):
-        # Claude Code 2.1.346 records each block of a message as its own row and
-        # drops the text written beside tool calls. The answer can never reach
-        # the transcript, so after one refusal the work goes on; the final text
-        # still owes it.
+    def test_a_refused_message_without_text_is_asked_for_visible_text(self):
+        # The model called the tool without writing anything (its answer, if
+        # any, was thinking). Claude Code 2.1.346 records each block of a
+        # message as its own row and keeps text written beside tool calls.
         self.owe()
         self.steer()
         self.pre(tool_use_id="toolu_first")
         for block in ({"type": "thinking", "thinking": "..."},
                       {"type": "tool_use", "id": "toolu_first", "name": "REPL", "input": {}}):
             self.append({"type": "assistant", "isSidechain": False,
-                         "message": {"id": "msg_dropped", "stop_reason": "tool_use", "content": [block]}})
+                         "message": {"id": "msg_silent", "stop_reason": "tool_use", "content": [block]}})
         refused = self.pre(tool_use_id="toolu_second")["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("held no visible text", refused)
+        self.assertIn("in the same message as the tool call", refused)
         self.assertIn("message with no tool call", refused)
+        self.assertNotIn("drops", refused)
         self.assertIn("Stop is never held", refused)
         # The answer in a message without tool calls is recorded and counts.
         self.says({"type": "text", "text": self.reply()}, reason="end_turn")
@@ -1310,6 +1312,94 @@ class OwedReplies(unittest.TestCase):
         self.assertEqual(json.loads(refused.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
         worker.release_steer_replies(self.state, {self.sid})
         self.assertFalse((self.state / hook.STEERS_OWED).exists())
+
+
+class FirstWords(unittest.TestCase):
+    """After a paired human's message nothing works in silence (#1687): a turn
+    the human opened owes visible text before its first main-thread tool, with
+    at most two refusals."""
+
+    append, says = OwedReplies.append, OwedReplies.says
+
+    def setUp(self):
+        OwedReplies.setUp(self)
+        self.turn, self.calls = str(uuid4()), 0
+        (self.state / hook.STEERS_OWED).write_text(json.dumps({
+            "schema": hook.STEERS_OWED_SCHEMA, "turn": self.turn, "opening": self.turn, "steers": [],
+            "validUntil": int(time.time() + 600)}))
+        self.append({"type": "user", "message": {"content": f"[Gateway original {self.turn}]\nArreglá el login."}})
+
+    def tool(self, *texts, message=None, recorded=True, **event):
+        """One tool call of the main thread, in a message that also wrote `texts`."""
+        self.calls += 1
+        call, message = f"toolu_{self.calls}", message or f"msg_{self.calls}"
+        if recorded:
+            for block in [*({"type": "text", "text": text} for text in texts),
+                          {"type": "tool_use", "id": call, "name": "REPL", "input": {}}]:
+                self.append({"type": "assistant", "isSidechain": False,
+                             "message": {"id": message, "stop_reason": "tool_use", "content": [block]}})
+        reply = run_hook("pre-human", self.mark, self.state, {
+            "tool_name": "REPL", "tool_input": {}, "transcript_path": str(self.transcript),
+            "tool_use_id": call, **event})
+        return reply and reply["hookSpecificOutput"]["permissionDecisionReason"]
+
+    def test_a_silent_model_is_refused_and_then_speaks(self):
+        self.says({"type": "thinking", "thinking": "Voy a revisar."})
+        reason = self.tool()
+        self.assertIn("what you understood and what you will do", reason)
+        self.assertIn("in the same message as the tool call works", reason)
+        self.assertNotIn("call the tool again unchanged", reason)
+        self.assertIsNone(self.tool("Entendí: el login falla. Lo reviso."))
+        self.assertIsNone(self.tool())
+
+    def test_two_refusals_then_the_tools_run(self):
+        self.assertIsNotNone(self.tool())
+        self.assertIsNotNone(self.tool())
+        self.assertIsNone(self.tool())
+        self.assertIsNone(self.tool())
+
+    def test_parallel_calls_of_one_message_are_one_refusal(self):
+        for message in ("msg_a", "msg_a", "msg_a", "msg_b", "msg_b"):
+            self.assertIsNotNone(self.tool(message=message), message)
+        self.assertIsNone(self.tool(message="msg_c"))
+
+    def test_text_recorded_after_the_hook_started_is_waited_for(self):
+        late = threading.Timer(0.2, self.says, [{"type": "text", "text": "Entendí. Lo reviso."}])
+        late.start()
+        self.addCleanup(late.join)
+        self.assertIsNone(self.tool(recorded=False))
+
+    def test_a_call_never_recorded_is_refused_after_a_bounded_wait(self):
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1)):
+            reason = self.tool(recorded=False)
+            self.assertIn("call the tool again unchanged", reason)
+            self.assertIsNotNone(self.tool(recorded=False))
+            self.assertIsNone(self.tool(recorded=False))
+
+    def test_an_original_recorded_after_the_hook_started_still_owes(self):
+        rows = self.transcript.read_text()
+        self.transcript.write_text("")
+        late = threading.Timer(0.2, self.transcript.write_text, [rows])
+        late.start()
+        self.addCleanup(late.join)
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.5)):
+            self.assertIsNotNone(self.tool(recorded=False))
+
+    def test_subagents_and_turns_no_human_opened_are_untouched(self):
+        self.assertIsNone(self.tool(agent_id="agent-1"))
+        # A goal round, a result or a heartbeat: the worker writes no record.
+        (self.state / hook.STEERS_OWED).unlink()
+        self.assertIsNone(self.tool())
+
+    def test_a_steer_s_answer_is_owed_first_and_counts_as_the_first_words(self):
+        steer = str(uuid4())
+        owed = json.loads((self.state / hook.STEERS_OWED).read_text())
+        owed["steers"] = [{"id": steer, "live": True, "since": int(time.time())}]
+        (self.state / hook.STEERS_OWED).write_text(json.dumps(owed))
+        self.append({"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": f"[Gateway original {steer}]\n¿Y?"}})
+        self.assertIn(f"[Gateway reply {steer}]", self.tool())
+        self.assertIsNone(self.tool(f"[Gateway reply {steer}]\nVa.\n[Gateway end reply {steer}]"))
 
 
 class Terminal(unittest.TestCase):

@@ -148,12 +148,13 @@ answer before the main conversation runs another tool.
   Refusals are logged as `owed_reply` or `subagent_poll_stop` in
   `human-waiting-decisions.jsonl`. Existing consoles pick up the dedicated
   matcher when they next load their console settings.
-- **Same message, one retry.** Interactive Claude Code 2.1.332 records the
-  message that calls a tool only after PreToolUse returns (observed with a
-  hook that waited five seconds; `claude -p` records it within about 0.1 s,
-  and the hook waits up to 0.3 s for that). A reply written in the same message
-  as the tool call is therefore seen at the next call: at most one extra
-  refusal, whose reason says to call the tool again unchanged. Refusals log
+- **Same message, one retry.** Claude Code keeps the text written beside a
+  tool call. Interactive 2.1.346 records it while PreToolUse runs, about 0.1 s
+  after it starts, and the hook waits up to 0.3 s for that; 2.1.332 was
+  observed to record the message only after PreToolUse returned. There a reply
+  written in the same message as the tool call is seen at the next call: at
+  most one extra refusal, whose reason says to call the tool again unchanged.
+  When the refused message held no text at all, the next refusal says that. Refusals log
   the refused call's `tool_use_id`; once that call's message is in the
   transcript and still holds no answer that counts, the next refusal says so
   and asks for the answer instead of another unchanged retry, so a malformed
@@ -173,8 +174,37 @@ answer before the main conversation runs another tool.
   (narration) is not published, and update blocks are never the turn's text.
   The steer's delivery instructions name both markers.
 - **Rollout.** A console reads its hook command when it starts; a console
-  started before this release gets the owed-reply shell test at its next
+  started before the owed-reply release gets its shell test at its next
   start, and until then runs the hook only while a waiting marker exists.
+  First words use the same record and test, so every later console has them
+  from its next Gateway turn, without a restart.
+
+## A turn a human opens starts with words
+
+After a paired human's message no turn goes to work in silence (#1687): the
+first thing the human sees is what was understood and what will be done.
+
+- **Record (console worker).** For a turn opened by a paired human original
+  (`humanOriginal`, or a routed original whose provenance names the human and
+  no session author) the worker writes `steers-owed.json` with
+  `"opening":"<turn>"` before it types the message. Goal continuations,
+  session requests and results, notifications and heartbeats write none.
+- **Enforce (PreToolUse).** A main-conversation tool is refused until the
+  transcript holds visible text after the original. The refusal asks for what
+  was understood and what will be done, in the human's language; text in the
+  same message as the tool call works. The hook waits up to one second for
+  that message to be recorded. After two refusals (parallel calls of one
+  message count once) tools run, so a silent model never deadlocks. Refusals
+  are logged as `first_words`. Subagents are exempt.
+- **Publish at once.** Text written beside a tool call is handed to the
+  forwarder (`first-words-<message uuid>.json`), which posts it as its own
+  message and removes the file once Gateway accepted it. The source is the
+  native message uuid, so a restarted worker or forwarder cannot post it
+  twice, and the turn's answer does not repeat it. A first text that already
+  is the finished reply is only the answer.
+- **Audience.** They go only where the turn's answer goes: an original written
+  in another conversation, or a session's input steered in before them, keeps
+  them in the console.
 
 ## The session's own goal, in any circumstance
 
@@ -234,7 +264,8 @@ next stop.
   must set distinct `human_waiting_dir` values.
 - A goal waiting for the human's answer while nobody has written yet is not
   covered here (see the repetition guard).
-- Codex and the other harnesses read no marker yet; Codex steers natively
+- A turn opened by a slash command, also a human's `/goal`, owes no first words.
+- Codex and the other harnesses read no marker and refuse no tool yet; Codex steers natively
   through `turn/steer`. The SDK worker keeps its Bash wait guard
   (`wait-guard.mjs`).
 - A single long non-wait foreground tool (a build) runs until it returns; the
@@ -250,6 +281,6 @@ next stop.
 `cargo test human_waiting waiting_marker` (store query, marker write, refresh,
 removal) and `python3 -B adapters/claude/human-waiting-test.py` (hook
 decisions, owed replies, installed shell fast path, guard Stop terminal, own
-goal without a Gateway turn, forwarder typing rules). Owed-reply publication
-and progress updates: `code-mode-worker-test.py` (`CompleteRepliesInsideATurn`
-and the owed-reply turn fixture) and `console-forwarder-test.py`.
+goal without a Gateway turn, forwarder typing rules). Owed-reply publication,
+first words and progress updates: `code-mode-worker-test.py` (`CompleteRepliesInsideATurn`,
+`FirstWords` and the owed-reply turn fixture) and `console-forwarder-test.py`.

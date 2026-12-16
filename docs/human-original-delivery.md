@@ -139,8 +139,9 @@ message's `steer_reply` as soon as the message that calls the next tool
 records it, once; the turn's final answer does not repeat it. Progress the
 session means for the human while it keeps working goes in
 `[Gateway update] … [Gateway end update]` blocks, which the forwarder posts
-once each as their own messages; other text beside tool calls is not
-published.
+once each as their own messages. The first words of a turn a paired human opened
+are posted the same way without markers (`docs/human-waiting.md`, "A turn a
+human opens starts with words"); other text beside tool calls is not published.
 
 **Publication.** A reply part that Telegram definitely refused with 429
 `retry_after` was not sent. Gateway returns the reply to `reserved` and

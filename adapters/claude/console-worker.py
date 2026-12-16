@@ -1466,6 +1466,51 @@ STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
 STEERS_OWED_TTL_SECONDS = 3600
 
 
+def human_opening(start, text):
+    """(opened, here) for the original that opens a turn: whether the paired
+    human wrote it, and whether it was written in this console's own topic,
+    where the turn's answer goes. A routed original (web, Holodeck, the general
+    conversation) names its author and source in Gateway's provenance line."""
+    if start.get("humanOriginal") is True:
+        return True, True
+    line = next((line for line in text.splitlines() if line.startswith("Transport provenance: ")), None)
+    if line is None or SESSION_AUTHORED not in text:
+        return False, False
+    try:
+        source = json.loads(line[len("Transport provenance: "):])
+    except ValueError:
+        return False, False
+    if (not isinstance(source, dict) or type(source.get("original_human_author")) is not int
+            or source.get("author") is not None):
+        return False, False
+    origin, target = source.get("source_message"), source.get("target")
+    return True, (isinstance(origin, dict) and isinstance(target, dict) and "chat_id" in target
+                  and all(origin.get(key) == target.get(key) for key in ("chat_id", "thread_id")))
+
+
+def owe_first_words(state, turn, now=None):
+    """Record that the turn a paired human original opens owes its first words
+    (human-waiting-hook.py opening_decision). Never raises, as owe_steer_reply."""
+    now = time.time() if now is None else now
+    try:
+        private_replace(Path(state) / STEERS_OWED, json.dumps({
+            "schema": STEERS_OWED_SCHEMA, "turn": turn, "opening": turn, "steers": [],
+            "validUntil": int(now + STEERS_OWED_TTL_SECONDS)}))
+    except OSError:
+        pass
+
+
+def hand_first_words(state, row, text):
+    """Hand the turn's first words to the forwarder, which posts them once: one
+    file per native message, removed once Gateway accepted it."""
+    try:
+        private_replace(Path(state) / f"{forwarder.FIRST_WORDS}{row['uuid']}.json",
+                        json.dumps({"source": row["uuid"], "text": text, "at": forwarder.produced_at(row)}))
+        return True
+    except OSError:
+        return False
+
+
 def owe_steer_reply(state, turn, sid, live, now=None):
     """Record that the human steer `sid`, pasted into the running turn `turn`,
     owes a visible answer. `live`: the steer asked for a marked reply. A
@@ -1491,8 +1536,9 @@ def _owe_steer_reply(state, turn, sid, live, now=None):
     private_replace(path, json.dumps(owed))
 
 
-def release_steer_replies(state, answered):
-    """Drop answered steers from the owed record; remove it once none is left."""
+def release_steer_replies(state, answered, opening=False):
+    """Drop answered steers (and, with `opening`, the owed first words) from the
+    owed record; remove it once nothing is left."""
     path = Path(state) / STEERS_OWED
     try:
         owed = json.loads(path.read_text())
@@ -1502,10 +1548,11 @@ def release_steer_replies(state, answered):
         path.unlink(missing_ok=True)
         return
     left = [item for item in owed["steers"] if isinstance(item, dict) and item.get("id") not in answered]
-    if len(left) == len(owed["steers"]):
+    released = opening and owed.pop("opening", None) is not None
+    if len(left) == len(owed["steers"]) and not released:
         return
     try:
-        if left:
+        if left or owed.get("opening"):
             private_replace(path, json.dumps({**owed, "steers": left}))
         else:
             path.unlink(missing_ok=True)
@@ -3665,6 +3712,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
+    words_due, words_here = (False, False) if command_turn else human_opening(start, text)
+    if words_due:
+        owe_first_words(console.state, start["inputId"])
     human_marker = console.state / "turn-human"
     # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
     human_turn = start.get("humanOriginal") is True
@@ -3877,6 +3927,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             session_steers, no_reply_steers, published_steers)
                         if update_last_text:
                             last_text = text
+                        if words_due and not row.get("error") and cmw.canonical_uuid(row.get("uuid")):
+                            # The turn's first visible text. Beside a tool call
+                            # it goes to the human now, as its own message; a
+                            # finished reply is the answer itself. A session's
+                            # input steered in before it leaves its audience
+                            # undecided, so it then stays in the console.
+                            words_due = False
+                            release_steer_replies(console.state, (), opening=True)
+                            if (update_last_text and text and words_here and not session_steers
+                                    and isinstance(profile.get("forward"), dict)
+                                    and (row.get("message") or {}).get("stop_reason") == "tool_use"
+                                    and hand_first_words(console.state, row, text)):
+                                checkpoint_text = text  # Never again as a progress checkpoint.
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):

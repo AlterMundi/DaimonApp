@@ -3630,6 +3630,133 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                         child.kill()
 
 
+FIRST_WORDS_HARNESS = r"""import importlib.util, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+spec = importlib.util.spec_from_file_location("console", sys.argv[1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+state, native, words = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+transcript = state / "transcript.jsonl"
+worker.cmw.workspace_transcript = lambda *_: transcript
+worker.cmw.account_verified = lambda *_: True
+worker.ensure_forwarder = lambda *_: None
+owed = state / worker.STEERS_OWED
+
+def paste(packet):
+    (state / "owed-at-paste").write_text(owed.read_text() if owed.exists() else "")
+    root, text, tool, result, later, answer, summary, terminal = [str(uuid4()) for _ in range(8)]
+    rows = [dict(type="user", uuid=root, message={"content": packet})]
+    if words:
+        rows += [
+            dict(type="assistant", uuid=text, parentUuid=root, requestId="req_1",
+                 message={"id": "msg_1", "stop_reason": "tool_use", "content": [{"type": "text", "text": words}]}),
+            dict(type="assistant", uuid=tool, parentUuid=text, requestId="req_1",
+                 message={"id": "msg_1", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}),
+            dict(type="user", uuid=result, parentUuid=tool,
+                 message={"content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}),
+            dict(type="assistant", uuid=later, parentUuid=result, requestId="req_2",
+                 message={"id": "msg_2", "stop_reason": "tool_use", "content": [{"type": "text", "text": "Later narration."}]})]
+    rows += [
+        dict(type="assistant", uuid=answer, parentUuid=rows[-1]["uuid"], requestId="req_3",
+             message={"id": "msg_3", "stop_reason": "end_turn", "content": [{"type": "text", "text": "The answer."}]}),
+        dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer, preventedContinuation=False),
+        dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary)]
+    with transcript.open("a") as out:
+        out.write("".join(json.dumps(dict(sessionId=native, isSidechain=False, **row)) + "\n" for row in rows))
+    return True
+
+console = SimpleNamespace(state=state, owned_server=lambda: True,
+                          running_session=lambda: native, screen=lambda: "", paste=paste,
+                          server_alive=lambda: True, working=lambda: False)
+start = worker.cmw.frame(3)
+coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
+def outcome(value):
+    worker.cmw.send(coordinates, "outcome", outcome=value)
+worker.run_turn({"workspace": str(state), "forward": {"chat": "100", "thread": "7", "gateway": "gw", "config": "cfg"}},
+                "fixture-scope", "", {}, start, coordinates, outcome, console, False, None)
+"""
+
+
+class FirstWords(unittest.TestCase):
+    """The first words of a turn a paired human opened (#1687): owed before its
+    tools, sent at once as their own message and never again in the answer."""
+
+    def turn(self, root, *, text="Arreglá el login.", words="Entendí: el login falla. Lo reviso.", human=True):
+        """(the owed record at paste, the words handed over, the final answer)."""
+        native = str(uuid4())
+        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", FIRST_WORDS_HARNESS, str(CONSOLE), root, native, words],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        with child:
+            try:
+                send(child, dict(**coords, type="start", freshNativeSessionId=native, text=text,
+                                 humanOriginal=human, routedHuman=not human))
+                self.assertEqual(read(child)["type"], "prepare_submission")
+                send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True))
+                self.assertEqual(read(child)["type"], "input_accepted")
+                outcome = read(child)["outcome"]
+                self.assertEqual((child.wait(timeout=4), outcome["phase"]), (0, "completed"))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        state = Path(root)
+        self.assertFalse((state / "steers-owed.json").exists())
+        owed = (state / "owed-at-paste").read_text()
+        if owed:
+            owed = json.loads(owed)
+            self.assertEqual((owed["opening"], owed["turn"], owed["steers"]), (coords["inputId"], coords["inputId"], []))
+        handed = [json.loads(path.read_text()) for path in state.glob("first-words-*.json")]
+        return bool(owed), [item["text"] for item in handed], outcome["text"]
+
+    def routed(self, origin_thread=7, **author):
+        source = {"author": None, "original_human_author": 100, "target": {"chat_id": 1, "thread_id": 7},
+                  "source_message": {"chat_id": 1, "thread_id": origin_thread, "message_id": None}, **author}
+        return ("[Interaction controller]\nRelayed input; authorship is in provenance.\n"
+                f"Transport provenance: {json.dumps(source)}\nCurrent attributed input:\nArreglá el login.")
+
+    def test_they_are_handed_over_once_and_the_answer_does_not_repeat_them(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root), (True, ["Entendí: el login falla. Lo reviso."], "The answer."))
+
+    def test_a_turn_without_tools_sends_only_its_answer(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root, words=""), (True, [], "The answer."))
+
+    def test_an_original_written_in_the_web_view_of_this_topic_counts_the_same(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root, text=self.routed(), human=False)[:2],
+                             (True, ["Entendí: el login falla. Lo reviso."]))
+
+    def test_an_answer_that_goes_elsewhere_is_owed_but_not_widened(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root, text=self.routed(origin_thread=1), human=False)[:2], (True, []))
+
+    def test_session_requests_goals_and_heartbeats_are_untouched(self):
+        request = self.routed(author={"kind": "session_request"}, original_human_author=None)
+        for text in (request, "Goal round.", "Transport provenance: {}"):
+            with TemporaryDirectory(prefix="first-words-") as root:
+                self.assertEqual(self.turn(root, text=text, human=False), (False, [], "The answer."))
+
+    def test_the_owed_words_and_owed_steers_share_one_record(self):
+        module = load_console()
+        with TemporaryDirectory(prefix="first-words-") as root:
+            state, turn, steer = Path(root), str(uuid4()), str(uuid4())
+            owed = state / module.STEERS_OWED
+            module.owe_first_words(state, turn)
+            self.assertEqual(owed.stat().st_mode & 0o777, 0o600)
+            module.owe_steer_reply(state, turn, steer, True)
+            module.release_steer_replies(state, {steer})
+            self.assertEqual(json.loads(owed.read_text())["opening"], turn)
+            module.owe_steer_reply(state, turn, steer, True)
+            module.release_steer_replies(state, (), opening=True)
+            self.assertNotIn("opening", json.loads(owed.read_text()))
+            module.release_steer_replies(state, {steer})
+            self.assertFalse(owed.exists())
+
+
 class ConsoleDeadline(unittest.TestCase):
     def test_goal_turn_closes_at_the_deadline_with_confirmed_corrections_and_leaves_late_ones_unsent(self):
         harness = r"""import importlib.util, json, sys

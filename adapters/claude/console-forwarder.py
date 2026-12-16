@@ -28,7 +28,9 @@ else is typed and nothing outside this console is touched.
 Explicit progress updates: a closed "[Gateway update] … [Gateway end update]"
 block in a main-thread message that calls a tool is posted once as its own
 message, its source derived from the native message uuid and the block index.
-Other text beside a tool call is never posted.
+Other text beside a tool call is never posted, except the first words of a turn
+a paired human original opened: the worker hands them over in a
+`first-words-<message uuid>.json` file, posted once and then removed.
 
 With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
@@ -379,6 +381,25 @@ def interim_replies(state):
             published = item.get("publish") is True
             found[item["source"]] = text if published and isinstance(text, str) and text.strip() else published
     return found
+
+
+FIRST_WORDS = "first-words-"
+
+
+def first_words_step(state, chat, thread, gateway, config, send=post):
+    """Post the first words the worker handed over, each once: the file stays
+    until Gateway accepted every part, and Gateway deduplicates by source, so a
+    restart neither loses nor repeats them. True when nothing is left."""
+    for path in sorted(Path(state).glob(FIRST_WORDS + "*.json"), key=lambda item: item.stat().st_mtime):
+        item = json.loads(path.read_text())
+        parts = split_reply(item["text"])
+        at = [f"at={item['at']}"] if item.get("at") is not None else []
+        meta = ",".join([*at, f"first={item['source']}", "prompt=1"])
+        for source, part in zip(part_sources(item["source"], len(parts)), parts):
+            if not accepted(send(gateway, config, chat, thread, source, part, meta)):
+                return False
+        path.unlink()
+    return True
 
 
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
@@ -823,7 +844,11 @@ def main(state, chat, thread, gateway, config, pool_file=None):
             current, cursor = path, load_state(cursor_file, path)
         if not path or not path.exists():
             continue
-        delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path)
+        try:
+            words = first_words_step(state, chat, thread, gateway, config)
+        except (OSError, ValueError, KeyError):  # A faulty hand-over never stops forwarding.
+            words = False
+        delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path) and words
         try:
             own_goal_step(state, path, chat, thread, gateway, config)
         except Exception:  # noqa: BLE001 - the own-goal step never stops forwarding
