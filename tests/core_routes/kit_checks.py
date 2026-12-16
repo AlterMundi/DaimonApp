@@ -32,8 +32,8 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     name, the turn runs, and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
-    nobody writes to holds no turn. Every profile but Codex's and Antigravity's
-    (K31) refuses to start with a list, even an empty one, the entry's check
+    nobody writes to holds no turn. Every profile but Codex's, Antigravity's
+    (K31) and Muse's (K41) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
@@ -83,8 +83,8 @@ K28 What comes while a prompt is open is its answer, unless another asker has
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
-    that prompt back; text cut by the end of the adapter is kept. Goose and Muse
-    are as before (#1629).
+    that prompt back; text cut by the end of the adapter is kept. Goose is as
+    before (#1629).
 K29 Antigravity's quota refusal is told with its reset, from the refusal or from
     `agy usage`; after any activity, or with another error, nothing is sent
     again by itself (#1629).
@@ -93,6 +93,42 @@ K30 The images of a message reach Antigravity; one that is not at hand refuses
 K31 With an owner's list Antigravity gets the servers of it, and permission for
     their tools only, whether it calls them by name or through call_mcp_tool;
     where it would start servers of its own it is not started (#1629, #1620).
+K40 Muse gets the standing identity at system rank at every start, resume and
+    workspace change, never in a prompt, and a turn whose log does not show it
+    is uncertain. Without the subscription account no prompt is sent (#1631).
+K41 With an owner's list Muse gets the servers of it and no others: where it
+    would start servers of its own it is not started, and one it runs anyway
+    ends it (#1631, #1630).
+K42 Muse's quota refusal is told with its reset only where its log proves that
+    nothing ran; any other failure, and a quota after work, is never sent again
+    by itself (#1631).
+K43 With lean-resume-tokens, a Muse session that reached them is left as history
+    and the next turn goes on in a new one, with the checkpoint, the goal and
+    the last exchanges, also after a restart; below them, for a command, and
+    without the option it is resumed (#1631).
+K44 The images of a message reach Muse and its workspace, where its tools take
+    them by their path; one that is not at hand refuses the turn (#1631).
+K45 What Muse does with no prompt open is published once, with the turn that
+    started it. A prompt committed meanwhile waits in Muse's queue, and an
+    interrupt takes it back (#1631).
+K46 A Muse session that another process still holds is waited for; what Muse
+    asks of a person is denied (#1631).
+K47 A Muse session that never had a turn opens again and moves, though Muse
+    itself does not find it any more; one that had a turn and is lost does not
+    open (#1631).
+K48 A prompt taken back from Muse's queue is reported stopped when the turn Muse
+    ran meanwhile is over; one that does not stop ends with its process (#1631).
+K49 A lean resume waits while work in the background, or a schedule, can still
+    report. Its account of the topic goes with each prompt until one runs (#1631).
+K50 A session that may have had a prompt is never replaced, and where the file
+    that names the session in use is damaged nothing opens. A prompt whose
+    session cannot be written down as used is not sent (#1631).
+K51 While another asker has work in the background of Muse, or after a schedule
+    fires in it, the text of a prompt is kept and not taken for its answer.
+    That work ends with its process; what Muse still tells of it goes to nobody
+    (#1631).
+K52 Without the subscription account no Muse session opens, starts or moves:
+    what is left in one can run before any prompt (#1631).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -519,7 +555,7 @@ def listed(root):
 def k9_refused():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
     try:
-        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity')]:
+        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity', 'acp-muse')]:
             for check in ([], ['--check-config']):
                 cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
                        *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
@@ -1298,12 +1334,11 @@ def k28():
         assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
         assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
 
-    for route in ('acp-goose', 'acp-muse'):
-        with Agy(route=route) as a:
-            a.open()
-            a.run('t1', 'Hello [fixture:background=200]')
-            a.watch(1)
-            assert a.late() == [], a.late()
+    with Agy(route='acp-goose') as a:
+        a.open()
+        a.run('t1', 'Hello [fixture:background=200]')
+        a.watch(1)
+        assert a.late() == [], a.late()
 
 
 def k28_cut():
@@ -1497,6 +1532,427 @@ def k30():
         assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
 
 
+class Muse(Agy):
+    """One adapter of the Muse route; its sessions, oldest first."""
+
+    def __init__(self, extra=()):
+        super().__init__(extra, 'acp-muse')
+        self.extra = [*extra, '--env', f'HOME={self.root}']
+        self.state.mkdir()
+
+    def put(self, name, value):
+        (self.state / name).write_text(json.dumps(value))
+
+    def records(self):
+        found = [json.loads(p.read_text()) for p in self.state.glob('native-*.json')]
+        return sorted(found, key=lambda r: r['history'][0]['t'] if r['history'] else time.time())
+
+
+UNAVAILABLE = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+
+
+def k40():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        subprocess.run(['pkill', '-f', f'muse {a.state}'], check=False)
+        time.sleep(0.5)
+        assert a.run('t2', 'After its process died')['result'] == 'completed', a.seen
+        a.open(native)
+        a.run('t3', 'After a restart')
+        r = a.record()
+        start, resume = 'session/start', 'session/resume'
+        assert r['opened'] == [[start, str(a.ws), 'k@body'], [resume, str(a.root), 'k@body'],
+                               [resume, str(a.root), 'k@body'], [resume, str(a.ws), 'k@body']], r['opened']
+        assert not [h for h in r['history'] if 'k@body' in h['text']], r['history']
+        assert '--contributor-mode on' in ' '.join(r['argv']), r['argv']
+
+        # An API key is another way to pay: no prompt reaches Muse.
+        for account in ({'state': 'apiKey', 'credentialRequired': True}, {'state': 'accountLogin', 'credentialRequired': False}):
+            a.put('muse-account.json', account)
+            assert a.run('t4', 'Not this way') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        assert len(a.record()['history']) == 3, a.record()['history']
+        assert a.run('t5', 'Now')['result'] == 'completed', a.seen
+
+        a.put('muse-forgets', True)
+        a.open(native)
+        assert a.run('t6', 'Who are you') == {'result': 'uncertain'}, a.seen
+
+
+def k41():
+    with Muse() as a:
+        servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
+        servers[0]['harnesses'] = ['muse']
+        none, a.extra = a.extra, [*a.extra, '--mcp-servers', owner_list(a.root, servers)]
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        used = json.loads((a.state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, sorted(used)
+        good = used['good']
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        assert used['remote'] == {'url': 'http://127.0.0.1:9/mcp'}, used['remote']
+        assert TOKEN not in json.dumps(a.record()), 'the secret is in the command line'
+        assert states(a.state)['good'] == 'configured' and states(a.state)['elsewhere'] == 'not_selected', states(a.state)
+
+        mine = {'mine': {'command': 'true'}}
+        for own in (a.ws / '.mcp.json', a.root / '.config' / 'muse' / 'settings.json'):
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(json.dumps({'mcpServers': mine}))
+            refused = a.open(native)
+            assert str(own) in refused.get('reason', ''), refused
+            assert a.open(native, none)['event'] == 'opened', 'without a list Muse runs as it is configured'
+            own.unlink()
+        a.open(native)
+        a.put('muse-plugins.json', mine)
+        assert a.run('t2', 'With a plugin') == UNAVAILABLE, a.seen
+        refused = a.open(native)
+        assert 'outside the owner\'s list: "mine"' in refused.get('reason', ''), refused
+        assert len(a.record()['history']) == 1, a.record()['history']
+
+
+def k42():
+    later = (int(time.time()) + 7200) * 1000
+    with Muse() as a:
+        a.open()
+        quota = {'result': 'refused_before_work', 'reason': 'quota'}
+        assert a.run('t1', f'A [fixture:quota_once,quota_reset={later}]') == {**quota, 'reset': later}, a.seen
+        assert a.run('t2', 'B [fixture:quota_once]') == {**quota, 'reset': None}, a.seen
+        for tid, how in (('t3', 'quota_after_work'), ('t4', 'quota_after_work=log')):
+            got = a.run(tid, f'{tid} [fixture:{how},quota_reset={later}]')
+            assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+        assert a.run('t5', 'C [fixture:refuse=API error 429: slow down]') == {'result': 'uncertain'}, a.seen
+        assert a.run('t6', 'D [fixture:busy_once]') == {'result': 'refused_before_work', 'reason': 'busy', 'reset': None}, a.seen
+
+
+def k43():
+    with Muse() as a:
+        plain, lean = a.extra, [*a.extra, '--option', 'lean-resume-tokens=5000']
+        (a.ws / 'CONTINUITY.md').write_text('We build a bridge.')
+        native = a.open(None, lean)['native_session']
+        a.run('t1', 'First [fixture:tokens=4999]')
+        a.run('t2', 'Second [fixture:tokens=5000]')
+        a.run('t3', '/status [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed below the threshold, or for a command'
+        a.open(native, plain)
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed without the option'
+
+        def renewed(tid, text):
+            a.submit(tid, text)
+            call = a.w.wait('controller_call', 10, a.seen)
+            assert call and call['turn'] is None and call['op']['op'] == 'goal_get', a.seen
+            goal = {'objective': 'Reach the other side', 'revision': 1, 'status': 'active'}
+            a.w.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': goal, 'consultation': None}})
+            return a.outcome(tid)
+        assert a.open(native, lean)['native_session'] == native
+        assert renewed('t5', 'Fifth')['result'] == 'completed', a.seen
+        old, new = a.records()
+        assert old['id'] == native and len(old['history']) == 4, old['history']
+        assert (a.state / 'muse-sessions' / native / 'view.json').exists(), 'the history is gone'
+        seed, _, said = new['history'][0]['text'].partition('[end Gateway continuity block]\n\n')
+        assert said.startswith('human:1: Fifth') and seed.startswith('[Gateway continuity block sha256:'), new['history']
+        for part in ('(CONTINUITY.md):\nWe build a bridge.', 'goal (active):\nReach the other side', 'Human: human:1: First',
+                     'Daimon: Reply: human:1: Fourth'):
+            assert part in seed, (part, seed)
+        assert new['identity'] == 'k@body', new
+
+        # The core knows one id; the new session goes on after a restart.
+        got = a.open(native, lean, recovering=['t5'])
+        assert got['native_session'] == native and got['recovered'][0]['outcome']['result'] == 'completed', got
+        a.run('t6', 'Sixth [fixture:tokens=5000]')
+        assert [len(r['history']) for r in a.records()] == [4, 2], a.records()
+
+        # A new session whose first prompt never came is not gone on with.
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
+        assert renewed('t7', 'Seventh') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t8', 'Eighth [fixture:tokens=5000]')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 3, 4], a.records()
+        (a.state / 'muse-finds-empty').touch()
+        a.open(native, lean)
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
+        assert renewed('t9', 'Ninth') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t10', 'Tenth')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 0, 4, 4], a.records()
+        refused = a.open(native, [*plain, '--option', 'lean-resume-tokens=1000'])
+        assert 'between 1024 and 4000000' in refused.get('reason', ''), refused
+
+
+def k44():
+    with Muse() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        a.extra += ['--option', f'attachments={originals}']
+        a.open()
+        picture = b'\x89PNG not really'
+        digest = hashlib.sha256(picture).hexdigest()
+        (originals / digest).write_bytes(picture)
+
+        def attached(d):
+            return [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + d}]
+        assert a.run('t1', 'Look', attached(digest))['result'] == 'completed'
+        a.run('t2', 'And without')
+        assert a.run('t3', 'Lost', attached('0' * 64)) == UNAVAILABLE, a.seen
+        r, kept = a.record(), f'telegram_images/{digest}.png'
+        assert r['images'] == [[['image/png', digest]], []], r['images']
+        assert (a.ws / kept).read_bytes() == picture
+        assert [kept in h['text'] for h in r['history']] == [True, False], r['history']
+
+
+def k45():
+    with Muse() as a:
+        a.open()
+        first = a.run('t1', 'Remind me [fixture:background=300,wake_slow=1200,wake_text=Time is up]')
+        time.sleep(0.6)
+        second = a.run('t2', 'Another thing')
+        assert a.late() == [('t1', 'Time is up')], a.late()
+        for text, got in (('Remind me', first), ('Another thing', second)):
+            assert len(answer(got)) == 1 and f'Reply: human:1: {text}' in answer(got)[0], got
+
+        a.run('t3', 'Again [fixture:background=200,wake_slow=20000]')
+        time.sleep(0.5)
+        a.submit('t4', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't4'})
+        assert a.outcome('t4', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert 'Go on' in answer(a.run('t5', 'Go on'))[0]
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+        assert a.late() == [('t1', 'Time is up')], a.late()
+
+
+def k46():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Write [fixture:approval]')
+        said = json.loads((a.state / 'approval.json').read_text())
+        assert (said['approvalId'], said['choiceId'], said['requirementId']) == ('ap-1', 'c-no', {'stage': 1}), said
+        a.w.close()
+        holder = subprocess.Popen(['flock', str(a.state / 'muse-sessions' / native / 'lock'), 'sleep', '1.5'])
+        try:
+            time.sleep(0.3)
+            assert a.open(native)['event'] == 'opened', a.seen
+        finally:
+            holder.wait()
+        assert a.run('t2', 'Hello')['result'] == 'completed', a.seen
+
+
+def k47():
+    with Muse() as a:
+        native = a.open()['native_session']
+        (a.state / 'muse-finds-empty').touch()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.state / 'muse-finds-empty').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.root / 'moved').mkdir()
+        a.w.send({'op': 'relocate', 'workspace': str(a.root / 'moved')})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        assert a.open(native, recovering=['t1'])['native_session'] == native, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t2', 'Again'))[0], a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        lost = a.open(native)
+        assert 'sessionNotFound' in lost.get('reason', ''), ('a lost session was taken for an empty one', lost)
+
+
+def k48():
+    """A prompt is taken back while Muse runs a turn of its own: the stop is
+    done when that turn is over, or the process is."""
+    def waiting(a, how):
+        a.open()
+        a.run('t1', f'Again [fixture:background=200,wake_slow=6000,wake_stop={how},wake_text=TOO_LATE]')
+        time.sleep(0.5)
+        a.submit('t2', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        return time.time()
+    with Muse() as a:
+        asked = waiting(a, 'late')
+        assert a.outcome('t2', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert time.time() - asked > 1, 'told as stopped while a turn ran'
+        assert 'Go on' in answer(a.run('t3', 'Go on'))[0], a.seen
+    with Muse() as a:
+        waiting(a, 'refused')
+        assert a.w.p.wait(8) == 5, 'the turn that does not stop was left running'
+        a.watch(0.3)
+        assert not [e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't2'], a.seen
+        assert a.late() == [], a.late()
+
+
+def k49():
+    """The old session is left only when nothing in it can still report."""
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000,background=1200,wake_text=Ready]')
+        assert a.run('t2', 'Second [fixture:tokens=5000]')['result'] == 'completed', a.seen
+        assert a.w.wait('late_text', 5, a.seen) and a.late() == [('t1', 'Ready')], a.seen
+        a.run('t3', 'Third [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed before the report was seen to be over'
+        a.put('muse-schedules.json', [{'jobId': 'j'}])
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed with something planned'
+        (a.state / 'muse-schedules.json').unlink()
+
+        # A refused prompt, or one taken back, uses nothing up.
+        assert a.run('t5', 'Fifth [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert len(a.records()) == 2, 'not renewed'
+        assert a.run('t6', 'Sixth')['result'] == 'completed', a.seen
+        a.run('t7', 'Seventh')
+        refused, sixth, seventh = [h['text'] for h in a.records()[-1]['history']]
+        assert 'Human: human:1: First' in refused and 'Human: human:1: First' in sixth, sixth
+        assert 'continuity block' not in seventh, seventh
+        assert a.open(native)['event'] == 'opened', a.seen
+
+
+def k50():
+    """Which session is in use is never guessed."""
+    def opens(a, native):
+        got = a.open(native)
+        return got['event'] == 'opened' or got['reason']
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        assert a.run('t1', 'A [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert opens(a, native) is True, 'a session whose one prompt was refused is lost'
+        blocked = a.state / f'muse-session-{native}.tmp'
+        blocked.mkdir()
+        assert a.run('t2', 'Hello') == UNAVAILABLE, a.seen
+        assert not [h for r in a.records() for h in r['history'] if 'Hello' in h['text']], a.records()
+        blocked.rmdir()
+        assert a.run('t3', 'Hello')['result'] == 'completed', a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        assert 'sessionNotFound' in str(opens(a, native)), 'a used session was replaced'
+
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000]')
+        a.run('t2', 'Second')
+        assert len(a.records()) == 2, 'not renewed'
+        kept = a.state / f'muse-session-{native}.json'
+        for broken in ('{"session": "', '{}', '[]'):
+            whole = kept.read_text()
+            kept.write_text(broken)
+            assert kept.name in str(opens(a, native)), 'went on in an older session'
+            assert kept.read_text() == broken, 'written over'
+            kept.write_text(whole)
+        assert opens(a, native) is True, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t3', 'Third'))[0], a.seen
+
+
+def k51():
+    """What another asker has in the background may be told in any turn, so the
+    text of that turn is kept for nobody; once it is over there is no doubt."""
+    for other in ({'author': 'human:2'}, {'place': 'elsewhere'}, {'author': 'module:alert', 'place': 'internal'}):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=PRIVATE_A]')
+            got = a.run('t2', 'Other request [fixture:slow=1500]', **other)
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert a.answers('t3', **other), 'no answer when all is over'
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=My report]')
+        got = answer(a.run('t2', 'More [fixture:slow=1500]'))
+        assert 'My report' in got and 'More' in got[-1] and a.late() == [], (got, a.late())
+        a.run('t3', 'Long [fixture:background=600000]')
+        assert a.answers('t4') and not a.answers('t5', author='human:2'), 'answered while the other one has work'
+        (a.state / 'muse-fires').write_text('next')
+        assert not a.answers('t6') and a.answers('t7', author='human:3') is False, 'what a schedule brings has no known asker'
+
+
+def k51_restart():
+    """Work in the background ends with its process. What Muse still tells of
+    it, or of a schedule, goes to nobody, and then there is no doubt left."""
+    def die(a):
+        a.w.p.kill()
+        a.w.p.wait()
+        subprocess.run(['pkill', '-9', '-f', f'muse {a.state}'], check=False)
+
+    def close(a):
+        a.w.close()
+
+    secret = 'PRIVATE_A'
+    for end in (die, close):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', f'Mine [fixture:background=600000,wake_text={secret}]')
+            assert not a.answers('t2', author='human:2'), 'it is at work'
+            end(a)
+            a.open(native)
+            assert a.answers('t3', author='human:2'), 'it ended with its process'
+
+            a.run('t4', f'Mine [fixture:background=600000,monitor,wake_text={secret}]')
+            end(a)
+            assert a.open(native)['event'] == 'opened', a.seen
+            if end is close:
+                assert a.w.wait('late_text', 5, a.seen), a.seen
+                a.watch(0.3)
+            got = a.run('t5', 'A question', author='human:2')
+            assert secret not in json.dumps([e for e in a.seen if e['event'] != 'late_text']), a.seen
+            assert (None, secret) in a.late(), a.late()
+            assert bool(answer(got)) == (end is close), (got, 'told in a turn of its own only after an ordered end')
+            assert a.answers('t6', author='human:2'), 'no answer when all is over'
+
+            # A schedule fires, and its turn leaves work in the background.
+            (a.state / 'muse-fires').write_text('idle')
+            assert a.w.wait('late_text', 5, a.seen), a.seen
+            assert (None, 'Fired') in a.late(), a.late()
+            assert not a.answers('t7', author='human:2'), 'the work of a schedule has no known asker'
+            end(a)
+            a.open(native)
+            assert a.answers('t8', author='human:2') and 'PRIVATE_SCHEDULE' not in json.dumps(a.seen), a.seen
+
+    # A worker that dies in the middle of a prompt leaves nobody without answers.
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.submit('t1', 'Mine [fixture:slow=5000]')
+        time.sleep(0.6)
+        die(a)
+        a.open(native)
+        assert a.answers('t2', author='human:2'), 'no answer after a worker that died'
+
+
+def k52():
+    """Work that is left can run as soon as its session opens: on another way
+    to pay nothing opens, and with the subscription it goes on."""
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600000,monitor]')
+        (a.state / 'muse-fires').write_text('idle')
+        assert a.w.wait('late_text', 5, a.seen), a.seen
+        a.w.close()
+        before = a.record()
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        (a.state / 'muse-fires').write_text('idle')
+        a.seen.clear()
+        for start in (native, None):
+            refused = a.open(start)
+            assert 'subscription' in refused.get('reason', ''), refused
+        a.watch(1)
+        assert a.late() == [] and a.record() == {**before, 'argv': a.record()['argv']}, (a.seen, a.record())
+        (a.state / 'muse-account.json').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        assert a.w.wait('late_text', 5, a.seen), 'what was left did not go on'
+
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        a.watch(1)
+        opened = a.record()['opened']
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        a.watch(1)
+        assert a.record()['opened'] == opened, 'opened in another workspace'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1541,7 +1997,21 @@ def main():
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
-                     ('K30 images reach Antigravity', k30)]:
+                     ('K30 images reach Antigravity', k30),
+                     ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
+                     ('K41 the owner\'s MCP servers reach Muse, and no others', k41),
+                     ('K42 Muse\'s quota refusal is told with its reset only when nothing ran', k42),
+                     ('K43 a Muse session past the threshold goes on in a new one', k43),
+                     ('K44 images reach Muse and its workspace', k44),
+                     ('K45 Muse\'s own turns are published once, and a prompt waits for their end', k45),
+                     ('K46 a Muse session still held is waited for, and an approval is denied', k46),
+                     ('K47 a Muse session without a turn opens again, a lost one does not', k47),
+                     ('K48 a Muse prompt is stopped when nothing runs any more', k48),
+                     ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
+                     ('K50 the Muse session in use is never guessed', k50),
+                     ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
+                     ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
+                     ('K52 Muse opens nothing without the subscription account', k52)]:
         if not name.startswith(only):
             continue
         try:
