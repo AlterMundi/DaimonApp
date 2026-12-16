@@ -93,6 +93,16 @@ pub fn all_cases() -> Vec<Case> {
             run: restart_recovery,
         },
         Case {
+            name: "restart_keeps_a_healthy_turn",
+            needs: resume,
+            run: restart_keeps_turn,
+        },
+        Case {
+            name: "stop_after_a_core_crash_waits_for_the_writer",
+            needs: resume,
+            run: stop_after_crash,
+        },
+        Case {
             name: "declined_steer_stays_queued",
             needs: |c| c.steer,
             run: declined_steer,
@@ -474,6 +484,97 @@ fn restart_recovery(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     Ok(())
 }
 
+/// A turn under way when the core restarts, stopped in order or crashed, is
+/// cut by no timer: it is exposed once and gives its one answer, whole.
+fn restart_keeps_turn(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    for (ms, crash) in [(3_500, false), (6_500, false), (6_500, true)] {
+        let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 20_000)?;
+        let id = x.say("c1", &format!("Slow [fixture:slow={ms}]"))?;
+        x.wait("turn running", Duration::from_secs(5), |o| {
+            o.turns.iter().any(|t| t.state == "running")
+        })?;
+        if crash {
+            x.crash()?;
+        } else {
+            x.restart()?;
+        }
+        x.wait_outcome(&id, "settled")?;
+        // What it served before, it serves after.
+        let next = x.say("c1", "And then")?;
+        x.wait_outcome(&next, "settled")?;
+        let o = x.original(&id);
+        ensure!(o.answers == 1, "{ms} ms: answers {}", o.answers);
+        ensure!(x.exposures(&id) == 1, "{ms} ms: resent after restart");
+        let finals = answers(&x.obs(), "c1", DeliveryKind::Answer);
+        ensure!(
+            finals.len() == 2 && finals[0].contains("Slow"),
+            "{ms} ms: {finals:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The turns of this key a fixture harness ran to their end, if it tells.
+fn ran_to_the_end(x: &Ctx, key: &str) -> usize {
+    std::fs::read_to_string(x.state_dir().join("soak-events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("terminal") && l.contains(key))
+        .count()
+}
+
+/// After a crash of the core, the previous writer may still run. A stop is
+/// confirmed only once it does not: what the turn would do at its end does
+/// not happen after "Stopped", whether the harness obeys an interrupt or not.
+fn stop_after_crash(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    for (key, deaf, ms) in [("obeys", "", 4_000), ("deaf", ",deaf", 9_000)] {
+        let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 20_000)?;
+        let id = x.say(
+            "c1",
+            &format!("Marked [fixture:slow={ms},soak={key}{deaf}]"),
+        )?;
+        x.wait("turn running", Duration::from_secs(5), |o| {
+            o.turns.iter().any(|t| t.state == "running")
+        })?;
+        x.idle(300)?;
+        x.crash()?;
+        x.core()
+            .stop(
+                Timestamp::now(),
+                &ConversationId::new("c1"),
+                &Author::Human {
+                    id: HumanId::new(HUMAN),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        x.apply();
+        let state = |o: &Observation| {
+            let c = o.conversations.iter().find(|c| c.id.0 == "c1");
+            c.and_then(|c| c.stop_state.clone())
+        };
+        let now = state(&x.obs());
+        ensure!(
+            now.as_deref() == Some("stopping"),
+            "{key}: {now:?} with the writer not asked yet"
+        );
+        x.wait("stop confirmed", Duration::from_secs(12), |o| {
+            state(o).as_deref() == Some("stopped")
+        })?;
+        let before = ran_to_the_end(&x, key);
+        ensure!(
+            before == 0 || c.interrupt != Some(InterruptSupport::Native),
+            "{key}: the interrupt did not reach the writer"
+        );
+        x.idle(ms + 500)?;
+        ensure!(
+            ran_to_the_end(&x, key) == before,
+            "{key}: the writer worked on after the confirmed stop"
+        );
+        ensure!(x.exposures(&id) == 1, "{key}: exposed again");
+    }
+    Ok(())
+}
+
 fn declined_steer(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let first = x.say("c1", "Working [fixture:slow=700]")?;
@@ -543,7 +644,8 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    // The held turn shows nothing for 2 s: the deadline must not be the same.
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "Holding [fixture:hold,steer_silent]")?;
     x.wait("turn running", Duration::from_secs(5), |o| {
         o.turns.iter().any(|t| t.state == "running")
@@ -579,7 +681,7 @@ fn lost_steer_identical(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "seguí")?;
     x.wait_outcome(&first, "settled")?;
     let hold = x.say("c1", "Holding [fixture:hold,steer_drop]")?;

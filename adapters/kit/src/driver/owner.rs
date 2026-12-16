@@ -1,0 +1,257 @@
+//! Who owns the live writer of a native session when the core goes away
+//! (#1633, ADR 0009): the worker that holds the session's lock. It keeps its
+//! running turn until the outcome is in the journal, and then leaves. The
+//! next worker waits for the lock; meanwhile it tells the core that the turn
+//! is at work, and passes the core's interrupt on to the owner, through the
+//! socket the owner left in the lock file, for that session and that turn
+//! only. An owner that cannot be asked, or does not obey, is ended, and only
+//! its end gives up the lock: the core hears nothing of the turn before.
+
+use std::fs::{File, TryLockError};
+use std::io::{Read as _, Seek as _, Write as _};
+
+use daimon_core::process::ProcessId;
+use serde::{Deserialize, Serialize};
+
+use super::{
+    AdapterEvent, Backend, Driver, Duration, Instant, InterruptCause, Journal, Kit, Msg, PathBuf,
+    Request, Sender, SessionId, TurnId, TurnResult, Value, VecDeque, bridge, json,
+};
+use crate::journal::safe;
+
+/// An interrupt the harness does not obey in this time ends the harness:
+/// less than the core's own grace, after which it ends the worker.
+const STOP_WAIT: Duration = Duration::from_secs(4);
+/// How often the owner is asked, and how long it has to answer.
+const ASK: Duration = Duration::from_millis(500);
+/// An owner that answers nothing for this long after a stop is ended.
+const UNANSWERED: Duration = Duration::from_secs(2);
+/// What an owner that answers has beyond its own wait, to leave in order.
+const LEAVE: Duration = Duration::from_secs(3);
+/// A turn that shows nothing for this long, with no core asking for it, is
+/// stopped: no deadline but this one applies to it (the core's default).
+const ORPHAN: Duration = Duration::from_secs(30 * 60);
+const END: Duration = Duration::from_secs(2);
+
+/// What the lock file says of its holder.
+#[derive(Default, Serialize, Deserialize)]
+struct Record {
+    worker: Option<ProcessId>,
+    socket: PathBuf,
+    /// The harness processes it started, which could outlive it.
+    natives: Vec<ProcessId>,
+}
+
+impl Record {
+    fn read(mut file: &File) -> Self {
+        let mut text = String::new();
+        let _ = file.rewind();
+        let _ = file.read_to_string(&mut text);
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+}
+
+/// The one-writer lock of a native session, held.
+pub(super) struct Lock {
+    file: File,
+    record: Record,
+}
+
+impl Lock {
+    fn write(&mut self) -> std::io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.rewind()?;
+        self.file
+            .write_all(&serde_json::to_vec(&self.record).map_err(std::io::Error::other)?)
+    }
+}
+
+impl<B: Backend> Driver<B> {
+    /// Takes the lock of a native session, after its owner left it. False
+    /// when the core left first.
+    pub(super) fn take_lock(
+        &mut self,
+        native: &str,
+        session: &SessionId,
+        recovering: &[TurnId],
+    ) -> std::io::Result<bool> {
+        let state = self.kit.args.state_dir.clone();
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state.join(format!("adapter-{}.lock", safe(native))))?;
+        let awaited = recovering.first();
+        let mut stop: Option<Instant> = None;
+        let mut answered: Option<Instant> = None;
+        let mut kept = VecDeque::new();
+        let taken = loop {
+            match file.try_lock() {
+                // The owner is gone; a harness it left running is not a
+                // writer anyone can follow.
+                Ok(()) if Record::read(&file).natives.iter().all(|p| p.terminate(END)) => {
+                    break true;
+                }
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    let owner = Record::read(&file);
+                    let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
+                    if awaited.is_none() && left.is_some() {
+                        // Nobody waits for the turn it runs.
+                        stop.get_or_insert_with(Instant::now);
+                    }
+                    let ask = json!({ "kind": "writer", "session": session,
+                        "turn": awaited.or(left.as_ref()), "stop": stop.is_some() });
+                    let mut attached = false;
+                    if let Ok(said) = bridge::ask(&owner.socket, &ask, ASK) {
+                        answered = Some(Instant::now());
+                        attached = said["attached"] == true;
+                        self.busy |= said["working"] == true;
+                    }
+                    if let Some(since) = stop.filter(|_| !attached)
+                        && let Some(worker) = &owner.worker
+                        && since.elapsed()
+                            > answered
+                                .filter(|at| *at > since)
+                                .map_or(UNANSWERED, |_| STOP_WAIT + LEAVE)
+                        && !worker.terminate(END)
+                    {
+                        eprintln!("the previous worker does not end");
+                    }
+                }
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            if let Some(turn) = awaited {
+                self.alive(Some(turn));
+            }
+            match self.kit.recv(ASK / 2) {
+                Some(Msg::Closed) => {
+                    self.on_closed();
+                    break false;
+                }
+                Some(m) => {
+                    if matches!(&m, Msg::Request(Request::Interrupt { turn }) if Some(turn) == awaited)
+                    {
+                        stop.get_or_insert_with(Instant::now);
+                    }
+                    kept.push_back(m);
+                }
+                None => {}
+            }
+        };
+        kept.append(&mut self.kit.backlog);
+        self.kit.backlog = kept;
+        if taken {
+            let mut lock = Lock {
+                file,
+                record: Record {
+                    worker: ProcessId::of(std::process::id()),
+                    ..Record::default()
+                },
+            };
+            lock.write()?;
+            self.lock = Some(lock);
+        }
+        Ok(taken)
+    }
+
+    /// Where the next worker asks for this one.
+    pub(super) fn reachable(&mut self, socket: &std::path::Path) -> std::io::Result<()> {
+        let Some(lock) = self.lock.as_mut() else {
+            return Ok(());
+        };
+        lock.record.socket = socket.into();
+        lock.write()
+    }
+
+    /// Writes down the harness processes started since the last time; done
+    /// with the journal, so before anything is sent to them.
+    pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
+        let Some(lock) = self.lock.as_mut().filter(|_| !self.kit.started.is_empty()) else {
+            return Ok(());
+        };
+        let started = self.kit.started.drain(..).filter_map(ProcessId::of);
+        lock.record.natives.retain(ProcessId::runs);
+        lock.record.natives.extend(started);
+        lock.write()
+    }
+
+    /// The next worker asks about the turn this one kept from the last core.
+    pub(super) fn writer(&mut self, request: &Value, reply: &Sender<Value>) {
+        let orphan = self.closing.is_some();
+        let ours = orphan
+            && request["session"].as_str() == self.session.as_ref().map(|s| s.0.as_str())
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|a| a.committed && request["turn"].as_str() == Some(a.id.0.as_str()));
+        let mut working = false;
+        if ours {
+            self.sign_at = Instant::now();
+            working = std::mem::take(&mut self.busy) || !self.tools.is_empty();
+            if request["stop"] == true && self.stop_by.is_none() {
+                self.stop_turn();
+            }
+        }
+        let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working }));
+    }
+
+    /// Asks the harness to stop the running turn, and bounds the wait.
+    pub(super) fn stop_turn(&mut self) {
+        self.b.interrupt(&mut self.kit);
+        self.stop_by
+            .get_or_insert_with(|| Instant::now() + STOP_WAIT);
+    }
+
+    /// What ends a worker besides the end of its turn: the exit status.
+    pub(super) fn over(&mut self) -> Option<i32> {
+        if let Some(at) = self.closing {
+            let running = self.turn.as_ref().is_some_and(|a| a.committed);
+            if !running && (!self.outside || at.elapsed() > super::CLOSE_GRACE) {
+                return Some(self.finish_close());
+            }
+            if !self.kit.args.state_dir.exists() {
+                return Some(self.fence());
+            }
+            if self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
+                self.stop_turn();
+            }
+        }
+        self.stop_by
+            .is_some_and(|at| Instant::now() >= at)
+            .then(|| self.fence())
+    }
+
+    /// The harness does not stop: it is ended, and this worker with it. The
+    /// next one reports what the journal and the native history show.
+    fn fence(&mut self) -> i32 {
+        eprintln!("the harness did not stop: ending it");
+        if let Some(lock) = &self.lock {
+            for p in &lock.record.natives {
+                let _ = p.terminate(END);
+            }
+        }
+        self.b.kill(&mut self.kit);
+        self.journal.busy = None;
+        self.save();
+        5
+    }
+
+    /// A stop for a turn of a session that did not open: the lock is held,
+    /// so no writer is left, and nothing else will report that turn.
+    pub(super) fn settle_unopened(&mut self, turn: TurnId) {
+        if self.lock.is_none() || !self.unsettled.contains(&turn) {
+            return;
+        }
+        self.unsettled.retain(|t| t != &turn);
+        self.b.kill(&mut self.kit);
+        let known = self.journal.turn(&turn).and_then(|t| t.outcome.clone());
+        Kit::emit(&AdapterEvent::Outcome {
+            turn,
+            result: known.unwrap_or_else(|| TurnResult::interrupted(InterruptCause::WorkerEnded)),
+            ran_tool: None,
+            stopped_early: None,
+        });
+    }
+}

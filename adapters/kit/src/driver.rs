@@ -1,7 +1,6 @@
 //! The contract loop shared by every production adapter.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -24,12 +23,12 @@ use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
+mod owner;
+
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
+/// After the core went away, what the session writes outside any turn has
+/// this long to end; a running turn is kept until it ends (`owner`).
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
-/// After the core went away, the running turn has this long to end while
-/// the adapter still answers the harness; then the harness is told its
-/// client is gone.
-const CLOSE_SIGNAL: Duration = Duration::from_millis(800);
 const RECOVER_WAIT: Duration = Duration::from_secs(8);
 /// How often a turn that works in silence is told to the core as alive
 /// (`--option alive-every-ms`): well below any turn deadline.
@@ -238,6 +237,11 @@ pub trait Backend {
     fn yield_writer(&mut self, _kit: &mut Kit, _handover: Option<&str>) -> Option<String> {
         None
     }
+    /// Takes the files of the next prompt, before anything is promised about
+    /// it: an error refuses the turn before work.
+    fn attach(&mut self, _kit: &mut Kit, _inputs: &[TurnInput]) -> Result<(), String> {
+        Ok(())
+    }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// Writes a steer; `Err` means proven not sent.
@@ -334,10 +338,6 @@ pub trait Backend {
     fn history(&mut self, _kit: &mut Kit, _journal: &Journal) -> Vec<(u64, String)> {
         Vec::new()
     }
-    /// The core went away: true when the native will still report the
-    /// running turn to this worker (its input is closed), false when the
-    /// native session lives on and reports to the next worker.
-    fn client_gone(&mut self, kit: &mut Kit) -> bool;
     /// Ends the native process (orderly).
     fn shutdown(&mut self, kit: &mut Kit);
     /// Kills the native session (a crash of the whole worker).
@@ -373,6 +373,8 @@ pub struct Kit {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     backlog: VecDeque<Msg>,
+    /// Native processes started and not yet written down (`owner`).
+    started: Vec<u32>,
     generation: u64,
     seq: u64,
     /// Harness version.
@@ -424,6 +426,7 @@ impl Kit {
             self.generation,
             tree,
         )
+        .inspect(|p| self.started.push(p.id()))
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
     }
 
@@ -665,7 +668,10 @@ pub(crate) struct Driver<B: Backend> {
     pub(crate) caps: Capabilities,
     journal: Journal,
     jpath: Option<PathBuf>,
-    lock: Option<File>,
+    lock: Option<owner::Lock>,
+    session: Option<SessionId>,
+    /// The turns a session that did not open was to recover.
+    unsettled: Vec<TurnId>,
     identity: String,
     config: AdapterConfig,
     goal: GoalView,
@@ -682,7 +688,10 @@ pub(crate) struct Driver<B: Backend> {
     /// A stop hook whose question to the core waits (test faults only).
     asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
-    gone_told: bool,
+    /// When the harness, asked to stop the turn, is ended instead.
+    stop_by: Option<Instant>,
+    /// The last sign of the turn, or of a core that waits for it.
+    sign_at: Instant,
     /// Tools the harness runs now, and whether it showed other activity
     /// since the core was last told (`alive`).
     tools: HashSet<String>,
@@ -749,6 +758,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         tx: tx.clone(),
         rx,
         backlog: VecDeque::new(),
+        started: Vec::new(),
         generation: 0,
         seq: 0,
         version: String::new(),
@@ -793,6 +803,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         journal: Journal::default(),
         jpath: None,
         lock: None,
+        session: None,
+        unsettled: Vec::new(),
         identity: String::new(),
         config: AdapterConfig::default(),
         goal: GoalView {
@@ -809,7 +821,8 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         hook: None,
         asking: None,
         closing: None,
-        gone_told: false,
+        stop_by: None,
+        sign_at: Instant::now(),
         tools: HashSet::new(),
         busy: false,
         alive_at: Instant::now(),
@@ -898,6 +911,11 @@ pub fn credit(
     }
 }
 
+/// The answer to a controller call nobody will answer.
+fn core_away() -> Value {
+    json!({ "ok": false, "text": "the core is restarting and did not answer: it may or may not have done this; check, or ask again later" })
+}
+
 fn emit_late(late: &JLate) {
     Kit::emit(&AdapterEvent::LateText {
         id: late.id.clone(),
@@ -975,18 +993,8 @@ fn hook_delay(inputs: &[TurnInput]) -> Option<Duration> {
 impl<B: Backend> Driver<B> {
     fn run(&mut self) -> i32 {
         loop {
-            if let Some(at) = self.closing {
-                let done = !self.outside && self.turn.as_ref().is_none_or(|a| !a.committed);
-                if done || at.elapsed() > CLOSE_GRACE {
-                    return self.finish_close();
-                }
-                if !self.gone_told && at.elapsed() > CLOSE_SIGNAL {
-                    self.gone_told = true;
-                    if !self.b.client_gone(&mut self.kit) {
-                        // The native session lives on; the next worker recovers the turn.
-                        self.turn = None;
-                    }
-                }
+            if let Some(status) = self.over() {
+                return status;
             }
             match self.kit.recv(Duration::from_millis(100)) {
                 Some(Msg::Request(r)) => self.request(r),
@@ -1021,14 +1029,15 @@ impl<B: Backend> Driver<B> {
                 }
             }
             self.flush_progress(false);
-            self.alive();
+            self.alive(None);
         }
     }
 
     /// Tells the core that a silent turn is at work, or waits for the native
     /// session's own: a tool runs, or the harness showed activity since the
     /// last time. A harness that shows neither is left to the core's deadline.
-    fn alive(&mut self) {
+    /// `kept`: the turn another worker still owns.
+    fn alive(&mut self, kept: Option<&TurnId>) {
         let every = self
             .kit
             .args
@@ -1037,12 +1046,17 @@ impl<B: Backend> Driver<B> {
             .map_or(ALIVE_EVERY, Duration::from_millis);
         if (self.busy || !self.tools.is_empty())
             && self.alive_at.elapsed() >= every
-            && let Some(a) = self.turn.as_ref().filter(|a| a.committed && !a.recovering)
+            && let Some(turn) = kept.or(self
+                .turn
+                .as_ref()
+                .filter(|a| a.committed && !a.recovering)
+                .map(|a| &a.id))
         {
+            let turn = turn.clone();
             self.busy = false;
             self.alive_at = Instant::now();
             Kit::emit(&AdapterEvent::Work {
-                turn: a.id.clone(),
+                turn,
                 spend: Spend::default(),
             });
         }
@@ -1067,10 +1081,10 @@ impl<B: Backend> Driver<B> {
         if let Some(t) = self.b.transcript() {
             self.journal.transcript = Some(t);
         }
+        let recorded = self.record_natives();
         match &self.jpath {
-            Some(p) => self
-                .journal
-                .save(p)
+            Some(p) => recorded
+                .and_then(|()| self.journal.save(p))
                 .map_err(|e| eprintln!("journal: {e}"))
                 .is_ok(),
             None => true,
@@ -1079,9 +1093,24 @@ impl<B: Backend> Driver<B> {
 
     fn on_closed(&mut self) {
         self.closing = Some(Instant::now());
-        let waiting = self.asking.take().map(|(token, _)| token);
-        if let Some(token) = waiting.or_else(|| self.hook.take().map(|(token, _)| token)) {
+        // Nobody answers the harness any more: what it holds is let go.
+        let asking = self.asking.take().map(|(token, _)| token);
+        let hook = self.hook.take().map(|(token, _)| token);
+        for token in asking.into_iter().chain(hook) {
             self.b.answer_stop(&mut self.kit, &token, None);
+        }
+        self.answer_tools();
+        for (_, waiting) in self.calls.drain() {
+            let _ = waiting.send(core_away());
+        }
+        self.sign_at = Instant::now();
+        if let Some(a) = self.turn.as_mut().filter(|a| a.ended) {
+            // Only the answers to its steers were missing.
+            a.steers.clear();
+            match a.stop.take() {
+                Some(token) => self.stop_hook(token),
+                None => self.ended(&End::Completed),
+            }
         }
         if self.turn.as_ref().is_some_and(|a| a.committed) {
             self.journal.busy = self.turn.as_ref().map(|a| a.id.clone());
@@ -1090,12 +1119,8 @@ impl<B: Backend> Driver<B> {
     }
 
     fn finish_close(&mut self) -> i32 {
-        if let Some(a) = self.turn.take()
-            && a.committed
-        {
-            // No outcome before the grace: the next worker reports what it finds.
-            self.journal.busy = Some(a.id);
-        }
+        // What the session was still writing outside any turn is kept.
+        self.outside_over();
         self.save();
         self.b.shutdown(&mut self.kit);
         drop(self.lock.take());
@@ -1139,7 +1164,9 @@ impl<B: Backend> Driver<B> {
                     .as_ref()
                     .is_some_and(|a| a.id == turn && a.committed)
                 {
-                    self.b.interrupt(&mut self.kit);
+                    self.stop_turn();
+                } else {
+                    self.settle_unopened(turn);
                 }
             }
             Request::GoalSync { goal } => {
@@ -1217,11 +1244,14 @@ impl<B: Backend> Driver<B> {
             .clone()
             .or_else(|| req.fresh.clone())
             .unwrap_or_else(|| req.session.0.clone());
+        self.session = Some(req.session.clone());
+        self.unsettled = recovering.to_vec();
         // Exclusivity first: a second worker of the same native session waits
         // here, and only then takes over the socket the hooks reach.
         if let Some(n) = req.native.clone().or_else(|| req.fresh.clone()) {
-            match Journal::lock(&state, &n) {
-                Ok(f) => self.lock = Some(f),
+            match self.take_lock(&n, &req.session, recovering) {
+                Ok(true) => {}
+                Ok(false) => return,
                 Err(e) => {
                     Kit::emit(&AdapterEvent::OpenFailed {
                         reason: format!("lock: {e}"),
@@ -1231,7 +1261,9 @@ impl<B: Backend> Driver<B> {
             }
         }
         req.socket = bridge::socket_path(&state, &key);
-        if let Err(e) = bridge::serve(&req.socket, self.kit.sender()) {
+        if let Err(e) =
+            bridge::serve(&req.socket, self.kit.sender()).and_then(|()| self.reachable(&req.socket))
+        {
             Kit::emit(&AdapterEvent::OpenFailed {
                 reason: format!("bridge: {e}"),
             });
@@ -1269,8 +1301,10 @@ impl<B: Backend> Driver<B> {
         };
         if req.native.is_none() {
             if self.lock.is_none() {
-                match Journal::lock(&state, &native) {
-                    Ok(f) => self.lock = Some(f),
+                let own = self.take_lock(&native, &req.session, &[]);
+                match own.and_then(|own| self.reachable(&req.socket).map(|()| own)) {
+                    Ok(true) => {}
+                    Ok(false) => return,
                     Err(e) => {
                         Kit::emit(&AdapterEvent::OpenFailed {
                             reason: format!("lock: {e}"),
@@ -1288,6 +1322,7 @@ impl<B: Backend> Driver<B> {
         }
         self.jpath = Some(Journal::path(&state, &native));
         let recovered = self.recover(recovering);
+        self.unsettled.clear();
         self.save();
         Kit::emit(&AdapterEvent::Opened {
             native_session: native,
@@ -1443,7 +1478,8 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        if let Err(e) = self.b.revive(&mut self.kit) {
+        let ready = self.b.revive(&mut self.kit);
+        if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
             eprintln!("native unavailable: {e}");
             let (reason, reset) = self.b.refusal();
             Kit::emit(&AdapterEvent::Outcome {
@@ -1643,6 +1679,15 @@ impl<B: Backend> Driver<B> {
     }
 
     fn natives(&mut self, events: Vec<Native>) {
+        if self.closing.is_some() && !events.is_empty() {
+            // Told to whoever asks (`owner`): no core hears the events.
+            self.busy = true;
+            self.sign_at = Instant::now();
+        }
+        // A turn may have moved to a harness started for it (the Claude pool).
+        if let Err(e) = self.record_natives() {
+            eprintln!("lock: {e}");
+        }
         for e in events {
             self.native(e);
         }
@@ -2016,6 +2061,8 @@ impl<B: Backend> Driver<B> {
 
     fn end_turn(&mut self, result: TurnResult) {
         let Some(a) = self.turn.take() else { return };
+        self.stop_by = None;
+        self.closing = self.closing.map(|_| Instant::now());
         self.result_due = a.echoed;
         let silent = a.recovering || self.closing.is_some();
         let stopped_early = a
@@ -2204,6 +2251,7 @@ impl<B: Backend> Driver<B> {
                 self.natives(ev);
             }
             Some("tool") => self.tool(request, reply),
+            Some("writer") => self.writer(request, &reply),
             _ => {
                 let _ = reply.send(json!({ "ok": false, "text": "unknown request" }));
             }
@@ -2244,6 +2292,10 @@ impl<B: Backend> Driver<B> {
         };
         if !self.caps.controller_tools {
             let _ = reply.send(json!({ "ok": false, "text": "controller tools not declared" }));
+            return;
+        }
+        if self.closing.is_some() {
+            let _ = reply.send(core_away());
             return;
         }
         let call = RequestId::new(self.kit.next_id("call"));

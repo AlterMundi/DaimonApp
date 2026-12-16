@@ -31,6 +31,7 @@ pub mod host;
 pub mod ids;
 pub mod model;
 pub mod observe;
+pub mod process;
 pub mod segment;
 pub mod store;
 pub mod wake;

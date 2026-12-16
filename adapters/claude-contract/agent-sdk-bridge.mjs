@@ -44,8 +44,9 @@ import { pathToFileURL } from 'node:url';
 
 const STREAM_FLAGS = new Set(['-p', '--verbose', '--replay-user-messages', '--include-partial-messages',
   '--strict-mcp-config']);
-/** A Stop must be proven within this time, or Claude is terminated. */
-const STOP_MS = 5_000;
+/** A Stop must be proven within this time, or Claude is terminated: less than
+ * the adapter waits before it ends this whole tree (driver/owner.rs). */
+const STOP_MS = 3_000;
 /** After its input closed, a running turn may end by itself this long before
  * Claude's own input is closed too, and Claude has CLOSE_KILL_MS in all. */
 const CLOSE_INPUT_MS = 1_000;

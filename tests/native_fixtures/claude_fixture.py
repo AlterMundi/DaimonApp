@@ -11,7 +11,6 @@ import pathlib
 import queue
 import re
 import select
-import socket
 import subprocess
 import sys
 import threading
@@ -140,9 +139,6 @@ class Harness:
     def is_interrupt(self, ev):
         raise NotImplementedError
 
-    def client_gone(self):
-        return False
-
     def started(self, d):
         """The prompt was accepted; true when its turn starts aborted."""
         return False
@@ -188,7 +184,9 @@ class Harness:
             self.work()
         consulted, hook = controller(self.mcp, d, text)
         steered = []
+        # A held turn ends by itself only where the case restarts the worker.
         hold = bool(d.get('hold'))
+        ends = time.monotonic() + 2 if d.get('steer_silent') or d.get('steer_drop') else float('inf')
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         if self.draft_visible:
@@ -200,15 +198,15 @@ class Harness:
             self.tool('long', started=True)
         if d.get('background'):
             self.background(d)
-        while hold or time.monotonic() - start < delay:
+        while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
-                if hold and self.client_gone():
-                    break
                 continue
             if ev == 'EOF':
                 self.complete(text, d, consulted, steered, hook, earlier, continuation, final=True)
                 sys.exit(0)
+            if self.is_interrupt(ev) and d.get('deaf'):
+                continue
             if self.is_interrupt(ev):
                 self.entry('user', '[Request interrupted by user]')
                 return self.interrupted()
@@ -654,14 +652,7 @@ class Console(Harness):
         super().__init__(state, argv)
         settings = json.loads(pathlib.Path(self.o['settings']).read_text()) if self.o['settings'] else {}
         self.hooks = settings.get('hooks', {})
-        self.socket = None
         self.stop_first, self.unwritten = False, None
-        for matchers in self.hooks.values():
-            for m in matchers:
-                for h in m.get('hooks', []):
-                    parts = re.findall(r"'([^']*)'", h.get('command', ''))
-                    if '--hook' in parts:
-                        self.socket = parts[parts.index('--hook') + 1]
         self.draft_visible = False  # a console shows its answer in the transcript only
         threading.Thread(target=self.keyboard, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
@@ -738,18 +729,6 @@ class Console(Harness):
                 except (subprocess.TimeoutExpired, ValueError):
                     pass
         return out
-
-    def client_gone(self):
-        if not self.socket:
-            return False
-        s = socket.socket(socket.AF_UNIX)
-        try:
-            s.connect(self.socket)
-            return False
-        except OSError:
-            return True
-        finally:
-            s.close()
 
     def accepted(self, text, steer=False, silent=False):
         if not silent:

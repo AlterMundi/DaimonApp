@@ -140,6 +140,33 @@ def moves(p):
     assert '@private.example' not in json.dumps(w.seen), w.seen
 
 
+def worker_dies(p):
+    """Claude that started on another seat in the middle of a turn is, like
+    any other, ended before the next worker opens (#1633)."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600)
+    w.send(*turn('t2', 'Second [fixture:slow=2000]'))
+    # The history that moved holds the refused prompt; then it is given again.
+    until('the turn did not move', lambda: sum('Second' in s for s in p.prompts(p.pin(native), native)) == 2, 20)
+    started = subprocess.run(['pgrep', '-P', str(w.p.pid)], capture_output=True, text=True, check=True).stdout.split()
+    left = {int(pid) for pid in (*started, (w.state / 'claude.pid').read_text())}
+    for pid in left:
+        os.kill(pid, signal.SIGSTOP)  # it does not see its worker go
+    w.p.kill()
+    w.p.wait()
+    try:
+        p.worker(native).opened()
+        left = {pid for pid in left if pathlib.Path(f'/proc/{pid}').exists()}
+        assert not left, 'opened beside the Claude of a dead worker'
+    finally:
+        for pid in left:
+            if pathlib.Path(f'/proc/{pid}').exists():
+                os.kill(pid, signal.SIGKILL)
+
+
 def every_seat(p):
     """Two seats are out and nobody knew: the third one runs it."""
     w = p.worker()
@@ -434,6 +461,7 @@ def console_refuses(p):
 
 CHECKS = [
     ('a turn refused before work runs once on another seat', moves),
+    ('the Claude of a moved turn does not outlive its worker', worker_dies),
     ('every seat is tried before the turn is refused', every_seat),
     ('after work nothing runs again', after_work),
     ('a steered turn is not given again', steered),
