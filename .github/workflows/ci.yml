@@ -175,6 +175,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - run: python3 -B deploy/daimon-deploy/test_daimon_deploy.py -v
       - run: python3 -B scripts/model_registry_test.py -v
+      - run: python3 -B scripts/process_lease_test.py -v
   speech-rendering:
     runs-on: ubuntu-latest
     timeout-minutes: 15

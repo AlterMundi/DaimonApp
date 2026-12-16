@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JTurn, Journal};
-use crate::{bridge, mcp, render};
+use crate::{bridge, launch, mcp, render};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -175,6 +175,12 @@ pub trait Backend {
     fn harness(&self) -> &'static str;
     /// The capabilities of a profile, or `None` for an unknown profile.
     fn capabilities(&self, profile: &str) -> Option<Capabilities>;
+    /// The profile's harness runs the owner's MCP servers (#1630) and, with
+    /// their list, none of its own configuration. A profile that cannot
+    /// promise that refuses to start with a list.
+    fn takes_mcp_servers(&self, _profile: &str) -> bool {
+        false
+    }
     /// The standing identity goes into the first prompt (no instruction channel).
     fn identity_in_prompt(&self) -> bool {
         false
@@ -618,8 +624,24 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             socket,
             placeholders,
         }) => mcp::main(&socket, &placeholders),
+        Ok(Mode::McpExec {
+            command,
+            env,
+            secrets,
+            tools,
+        }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
+        Ok(Mode::Adapter(args))
+            if args.servers.is_some() && !backend.takes_mcp_servers(&args.profile) =>
+        {
+            eprintln!(
+                "profile {} takes no MCP server list: its harness is not proven to start only the listed servers",
+                args.profile
+            );
+            2
+        }
+        Ok(Mode::Adapter(args)) if args.check => 0,
         Ok(Mode::Adapter(args)) => run(backend, args),
         Err(e) => {
             eprintln!("{e}");

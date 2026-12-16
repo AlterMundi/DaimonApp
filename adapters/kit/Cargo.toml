@@ -14,4 +14,8 @@ workspace = true
 daimon-core = { path = "../../crates/daimon-core" }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-rustix = { version = "1.1.4", features = ["process", "stdio"] }
+# The calling user and no-follow opens, without unsafe code (custody checks).
+rustix = { version = "1.1.4", features = ["fs", "process", "stdio"] }
+
+[dev-dependencies]
+tempfile = "3.23.0"
