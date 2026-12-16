@@ -1392,6 +1392,10 @@ fn carry_more(
         let consultation = Consultation {
             result: Vec::new(),
             answer: None,
+            // An old-engine consultation carries no goal authority here, and
+            // a stop recorded there already ended its chain on that side.
+            goal_revision: None,
+            chain_revoked: false,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

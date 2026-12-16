@@ -602,11 +602,19 @@ impl Core {
             // two copies that disagree refuse the import, nothing written.
             let mut keep: Vec<(&str, String)> = Vec::new();
             let mut forward = Vec::new();
+            // A chain revoked by a stop on either side stays revoked whatever
+            // copy is adopted (#1634).
+            let mut revoked = Vec::new();
             for (id, body) in bundle.docs.get("consultation").into_iter().flatten() {
                 let Some(here) = core.state.consultations.get(&ConsultationId::new(id)) else {
                     continue;
                 };
                 let theirs: Consultation = serde_json::from_value(body.clone())?;
+                // Revocation merges independently of which copy survives:
+                // either side's stop ends the chain (SabioGPT on #1671).
+                if here.chain_revoked || theirs.chain_revoked {
+                    revoked.push(here.id.clone());
+                }
                 let ahead = core.reconcile(here, &theirs, &bundle.docs)?;
                 if core.requester_here("consultation", id, &conv).is_some() {
                     // Another conversation here requested it: its copy stays,
@@ -644,6 +652,14 @@ impl Core {
             // is queued here for its owner, exactly as a local answer.
             for (cid, result) in forward {
                 core.consultation_return(&cid, &result);
+            }
+            for cid in revoked {
+                if let Some(mut c) = core.state.consultations.get(&cid).cloned() {
+                    if !c.chain_revoked {
+                        c.chain_revoked = true;
+                        core.put_consultation(c);
+                    }
+                }
             }
             let hold =
                 core.place_dormant(now, &conv, "imported by a handover; runs after the flip")?;
@@ -858,8 +874,11 @@ impl Core {
         kind == "consultation"
             && here.zip(theirs).is_some_and(|(here, theirs)| {
                 let open = |c: &Consultation| c.state == ConsultationState::Open;
-                self.reconcile(here, &theirs, docs)
-                    .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
+                // A revocation the bundle carries is never missing here.
+                (here.chain_revoked || !theirs.chain_revoked)
+                    && self
+                        .reconcile(here, &theirs, docs)
+                        .is_ok_and(|a| a || (!strictly && (!open(here) || open(&theirs))))
             })
     }
 
