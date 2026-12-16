@@ -268,8 +268,8 @@ def exchange(x):
     wait('#Rewrite answered the request', lambda: x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:')
                                                               and o['outcome'] == 'settled'))
     asked = x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))
-    assert len(asked) == 1 and asked[0]['author'] == {'kind': 'module', 'name': f'session_request {request} from Alpha ({x.alpha})'} \
-        or asked[0]['author']['name'].startswith(f'session_request {request} from '), asked
+    author = {**asked[0]['author'], 'name': None}
+    assert len(asked) == 1 and author == {'kind': 'session', 'id': x.alpha, 'name': None, 'request': request, 'parent': None}, asked
     wait('the reply reached the Integradora', lambda: x.old_read(m1) >= 1, 60)
     events = [e for e in x.events(x.alpha) if e['obligation']['id'] == request]
     wait('its receipt', lambda: all(e['receipt'] for e in [e for e in x.events(x.alpha) if e['obligation']['id'] == request]))
@@ -662,8 +662,13 @@ def through_the_door(x):
         return args, result
 
     def human(text):
-        j.admit(text, topic=7)
+        j.admit(f'/self#Alpha {text}', topic=1)
         wait('Alpha serves the human', lambda: text in j.instructions(7)[-1][2] and j.instructions(7)[-1][1] == 'accepted')
+
+    def answer_human(text):
+        j.answer(7, text)
+        ended = j.runs['native-topic-7']
+        j.runs[f'ended {ended}'] = ended  # the fake harness numbers turns by this map's size
 
     def door(request):
         with socket.socket(socket.AF_UNIX) as s:
@@ -708,7 +713,7 @@ def through_the_door(x):
     direct = {'instruction': first['instruction']['id'], 'text': args['text'], 'from': x.alpha, 'from_name': 'Alpha',
               'obligation': request, 'to': x.rewrite, 'parent': original['author']['parent']}
     assert door(direct) == {'accepted': taken}
-    j.answer(7, 'Alpha waits for Rewrite.')
+    answer_human('Alpha waits for Rewrite.')
     counts = {'one_original': [o['id'] for o in asked(ask)] == [taken],
               'author': {k: original['author'][k] for k in ('kind', 'id', 'request', 'parent')},
               'harness_read': x.harness_read(ask), 'answer': returned(request, end),
@@ -719,9 +724,7 @@ def through_the_door(x):
         'parent': {'instruction': args['parent_instruction'], 'human': '100', 'channel': 'telegram:123'}},
         'harness_read': 1, 'answer': {'events': 1, 'read': 1},
         'shown_in_rewrite': 1, 'shown_in_alpha': 1, 'journaled': 0}, counts
-    ok, whole = j.tool(7, 'session_receive', {'request_id': request})
-    assert ok and end in whole['canonical_result']['results'][0]['text'], whole
-    j.answer(7, 'Alpha read the answer.')
+    answer_human('Alpha read the answer.')
     report('D1 a request through the door, its answer whole and once', counts)
 
     # D2. Forgeries.
@@ -740,11 +743,13 @@ def through_the_door(x):
     n = time.time_ns()
     late, answer = f'door-late-{n}', f'door-late-answer-{n}'
     human(f'ask again {n}')
+    ok, whole = j.tool(7, 'session_receive', {'request_id': request})
+    assert ok and end in whole['canonical_result']['results'][0]['text'], whole
     x.kill()
     _, kept = send('door-2', f'{late} [fixture:reply={answer},slow=4000]')
     request = kept['request']['id']
     assert 'waiting' in kept['new_engine'], kept
-    j.answer(7, 'Alpha waits again.')
+    answer_human('Alpha waits again.')
     x.start()
     wait('the door took the kept request', lambda: asked(late), 30)
     j.stop()
@@ -754,7 +759,7 @@ def through_the_door(x):
     j.start()
     counts = {'originals': len(asked(late)), 'harness_read': x.harness_read(late), 'answer': returned(request, answer)}
     assert counts == {'originals': 1, 'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
-    j.answer(7, 'Alpha read the late answer.')
+    answer_human('Alpha read the late answer.')
     report('D3 each side down in turn', counts)
 
     # D4. Stop holds it; the human's message goes first.
@@ -764,7 +769,7 @@ def through_the_door(x):
     x.say('/stop')
     wait('#Rewrite stopped', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
     _, sent = send('door-3', f'{held} [fixture:reply={answer}]')
-    j.answer(7, 'Alpha waits for a stopped Rewrite.')
+    answer_human('Alpha waits for a stopped Rewrite.')
     x.say(message)
     wait('both wait', lambda: asked(held) and asked(message))
     time.sleep(2)
