@@ -263,15 +263,9 @@ the background or a schedule of the session can still report. The core keeps the
 id it knows, and the adapter writes the one in use to
 `muse-session-ID.json` in its state directory; a move back to the old engine
 (R3) takes the first. That file also says whether the session had a prompt, for
-Muse removes one that never had a turn and the adapter then opens another. And it
-says who may have work in the session (`left`): whose prompt is open, or left work
-in the background. It is written before a prompt is sent, which is refused where
-it cannot be, and stays as it is while the disk takes nothing. Where the file is
-damaged the conversation does not open; without it nobody knows who has work
-there. After a restart another asker's first answer is kept and not published
-while any is left, for Muse tells the model then what became of it. A Muse that
-does not say whether work is left (`quiescent`) leaves that doubt; once there is
-none, the owner can write `[]` in `left`. The model is fixed, and every turn needs the
+Muse removes one that never had a turn and the adapter then opens another. It is
+written before the first prompt is sent, which is refused where it cannot be;
+where the file is damaged the conversation does not open. The model is fixed, and every turn needs the
 subscription account (`account/read`): with an API key it is refused before work.
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.
