@@ -12,6 +12,8 @@ N3. the entry stops while a clip is written down: it is told, not asked twice.
 N4. a Stop is applied while a clip is still being written down, and the clip
     is told as not read.
 N5. what cannot be read is told with its reason and the caption still arrives.
+N6. a clip over two minutes goes as a file, not written down, to a harness
+    that declares sound (#1538).
 What a harness that takes pictures only gets: K63 of core_routes/kit_checks.py.
 
 usage: j_files_in.py <daimon-test-entry> <daimon-reference-adapter>
@@ -109,6 +111,15 @@ def voice():
         assert x.asked() == ['good morning'], x.asked()
 
 
+def long_clip():
+    with In() as x:
+        x.send('v1', b'a long story', file={'duration': 200})
+        wait('the answer', lambda: x.texts('Reply'))
+        [o] = x.originals()
+        assert (o['kind'], [a['name'] for a in o['attachments']]) == ({'kind': 'file'}, ['voice.ogg']), o
+        assert not x.asked() and not x.texts('Automatic voice transcript'), x.bot.sent
+
+
 def stopped_meanwhile():
     with In() as x:
         x.send('v1', b'pay it|60')
@@ -157,6 +168,7 @@ def unread():
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
          ('N2 a voice message is written down once, in its place', voice),
+         ('N6 a long clip goes as it is where the harness takes sound', long_clip),
          ('N3 a clip being written down when the entry stops is not asked twice', stopped_meanwhile),
          ('N4 a Stop does not wait for a clip', stop),
          ('N5 what cannot be read is told', unread)])
