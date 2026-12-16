@@ -66,6 +66,8 @@ pub struct Pool {
     out: Vec<Out>,
     /// Where `out` is kept for the session's next worker.
     kept: PathBuf,
+    /// The last turn got no seat while Claude worked: its message comes again.
+    held_up: bool,
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -125,6 +127,7 @@ impl Pool {
             windows: Vec::new(),
             out: Vec::new(),
             kept,
+            held_up: false,
         }))
     }
 
@@ -247,8 +250,13 @@ impl Pool {
         // Claude files a history under the directory it really runs in.
         let workspace = std::fs::canonicalize(session.workspace)
             .unwrap_or_else(|_| session.workspace.to_path_buf());
+        // A person's message ends the broker's open alerts of the session, also
+        // the one that its move is held up (#1666). One that only comes again
+        // must not: the broker is told nothing of who wrote it.
+        let human = (!self.held_up || session.idle || !session.human).then_some(session.human);
+        self.held_up = false;
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
-                           "idle": session.idle, "human": session.human });
+                           "idle": session.idle, "human": human });
         let answer = match self.recall() {
             Ok(()) => self
                 .tell(&take)
@@ -262,6 +270,7 @@ impl Pool {
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
             eprintln!("no Claude seat: {why}");
+            self.held_up = !session.idle;
             let reset = answer["resetsAt"].as_u64().map(|s| s * 1000);
             return Err(if reset.is_some() || !session.idle {
                 (RefusalReason::Quota, reset)

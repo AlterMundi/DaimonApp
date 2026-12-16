@@ -300,7 +300,10 @@ or today's quota refusal with its reset.
 - **Not moved in the turn:** one that took a correction, and one refused while
   Claude has work in the background or a turn of its own, which would end with
   its process. The core offers these again after its ordinary wait, with no
-  reset: that notice names the next try, not a reset.
+  reset: that notice names the next try, not a reset. A move that Claude's own
+  work holds up this way is counted by the broker (`move_blocked`): after its 15
+  minutes the next try opens one `blocked` alert through the old engine's
+  alerts, which ends when the session moves or its seat serves it again (#1666).
 - **A refusal with no reset** proves nothing about the seat: the session stays
   and the core waits, as without a pool.
 - **A session from before the pool** has no pin. It starts on the seat that

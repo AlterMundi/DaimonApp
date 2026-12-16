@@ -100,6 +100,9 @@ K50 A console outlives its killed worker: the next one follows its turn for as
 K51 The owner's standing identity reaches the harness whole, and the adapter
     attests the name. A revision that is not valid fences no session: the last
     valid one is served, with one notice, and one when it is valid (#1605).
+K52 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
+    answer follow. Once the calls beside it are over the turn is reported as
+    stopped early, and the same session goes on (#1665).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1639,6 +1642,30 @@ def k51_entry():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k52():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k52-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-console', str(state), 'h')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30)
+        submit(w, 't1', 'Try it [fixture:hook_stop]')
+        out = w.wait('outcome', 15)
+        assert out, 'the turn never ends'
+        assert (state / 'hook-stopped').exists(), 'it ended while a tool ran'
+        assert [p['text'] for p in out['result']['parts']] == ['I try once more'], out
+        assert out.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, out
+        submit(w, 't2', 'Go on')
+        out = w.wait('outcome', 15)
+        assert out and out['turn'] == 't2' and 'remember 1 earlier' in out['result']['parts'][0]['text'], out
+        assert not out.get('stopped_early'), out
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(state)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1686,7 +1713,8 @@ def main():
                      ('K30 images reach Antigravity', k30),
                      ('K50 the turn of a console whose worker died is followed to its end', k50),
                      ('K51 a harness gets its owner\'s standing identity, the core its name', k51),
-                     ('K51 an invalid standing identity holds nothing and is told once', k51_entry)]:
+                     ('K51 an invalid standing identity holds nothing and is told once', k51_entry),
+                     ('K52 a console turn that a tool hook ends stopped early', k52)]:
         if not name.startswith(only):
             continue
         try:

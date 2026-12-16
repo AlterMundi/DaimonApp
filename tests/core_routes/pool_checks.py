@@ -352,6 +352,73 @@ def background_stays(p):
     assert p.pin(native) != origin
 
 
+def blocked(p, background, seconds):
+    """A session that must leave its seat while its background work runs."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', f'Start it [fixture:background={background}]'))
+    origin = p.pin(native)
+    resets = int(time.time()) + seconds
+    p.old_engine_saw(origin, resets)
+
+    def refused(tid):
+        result = w.run(tid, 'Second')
+        assert result == {'result': 'refused_before_work', 'reason': 'quota', 'reset': None}, (tid, result)
+
+    def alerts():
+        return p.rows("SELECT state, reason FROM breaker_alerts WHERE key=? AND tier='blocked' ORDER BY id", native)
+    return w, native, origin, resets, refused, alerts
+
+
+def past_the_bound(p):
+    """The broker's 15 minutes pass."""
+    db = sqlite3.connect(p.root / 'pool' / 'state' / 'rotation.sqlite3', timeout=10)
+    with db:
+        assert db.execute('UPDATE move_blocks SET since=since-900').rowcount == 1, 'the wait is not counted'
+    db.close()
+
+
+def blocked_move_alerts(p):
+    """A move that background work holds up is told once, by the broker's own
+    alert after its 15 minutes, and is over when the session moves (#1666)."""
+    w, native, origin, _, refused, alerts = blocked(p, 8000, 600)
+    refused('t2')
+    assert alerts() == [], 'told at once'
+    past_the_bound(p)
+    refused('t3')
+    refused('t4')
+    assert alerts() == [('open', 'move_session_not_idle')], alerts()
+    assert p.pin(native) == origin and w.wait('late_text', 20), 'the background work was cut'
+    time.sleep(0.5)
+    texts(w.run('t5', 'Second'))
+    assert p.pin(native) != origin
+    # By the move, or by the person's message that comes with it.
+    assert [state for state, _ in alerts()] == ['open', 'resolved'] and not p.rows('SELECT 1 FROM move_blocks'), alerts()
+
+
+def blocked_move_not_needed(p):
+    """Its own seat has quota again before the work ends: the alert is over,
+    and the next wait starts from zero."""
+    w, native, origin, resets, refused, alerts = blocked(p, 20000, 8)
+    refused('t2')
+    past_the_bound(p)
+    refused('t3')
+    time.sleep(max(0, resets - time.time()) + 0.1)
+    texts(w.run('t4', 'Second'))
+    assert p.pin(native) == origin
+    assert alerts() == [('open', 'move_session_not_idle'), ('resolved', 'served')], alerts()
+    assert not p.rows('SELECT 1 FROM move_blocks')
+
+
+def nowhere_to_move(p):
+    """With every seat out it is the quota that the session waits for."""
+    *_, refused, alerts = blocked(p, 8000, 600)
+    for s in ('s1', 's2', 's3'):
+        p.old_engine_saw(s, int(time.time()) + 600)
+    refused('t2')
+    assert not p.rows('SELECT 1 FROM move_blocks') and alerts() == []
+
+
 def pool_gone(p):
     """A pool that cannot be read gives no seat, and no default login."""
     w = p.worker()
@@ -700,6 +767,9 @@ CHECKS = [
     ('a goal goes on on another seat', goal_moves),
     ('background work is not cut', background_stays),
     ('a turn that background work woke is not cut', own_turn_stays),
+    ('a move held up past the bound is told once', blocked_move_alerts),
+    ('a move that is no longer needed ends its alert', blocked_move_not_needed),
+    ('no seat to move to is no held-up move', nowhere_to_move),
     ('a refusal counts by its own reset only', unnamed_window),
     ('a seat on paid use is out', paid_use),
     ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
