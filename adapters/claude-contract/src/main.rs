@@ -52,6 +52,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
+        attachments: vec!["audio/*".into()],
         ..Capabilities::default()
     };
     match profile {
@@ -200,6 +201,9 @@ impl Backend for Claude {
             Mode::Console(m) => m.yield_writer(handover),
             Mode::Sdk(_) => None,
         }
+    }
+    fn opens_files(&self) -> bool {
+        true
     }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         each!(self, kit, m => m.submit(kit, text))

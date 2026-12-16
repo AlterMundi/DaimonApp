@@ -268,6 +268,11 @@ pub trait Backend {
     fn attach(&mut self, _kit: &mut Kit, _inputs: &[TurnInput]) -> Result<(), String> {
         Ok(())
     }
+    /// Whether the model opens a file by its path. Its files are then named in
+    /// the text of their message, also in a steer, and not given to `attach`.
+    fn opens_files(&self) -> bool {
+        false
+    }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// Writes a steer; `Err` means proven not sent.
@@ -1502,7 +1507,7 @@ impl<B: Backend> Driver<B> {
         self.journal.braked = None;
     }
 
-    fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
+    fn prepare(&mut self, turn: TurnId, mut inputs: Vec<TurnInput>) {
         if self.jpath.is_none() {
             // The session never opened: nothing is accepted here.
             Kit::emit(&AdapterEvent::Outcome {
@@ -1526,7 +1531,8 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let ready = self.b.revive(&mut self.kit);
+        let named = self.name_files(&mut inputs);
+        let ready = named.and_then(|()| self.b.revive(&mut self.kit));
         if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
             eprintln!("native unavailable: {e}");
             let (reason, reset) = self.b.refusal();
@@ -1623,15 +1629,26 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn steer(&mut self, turn: &TurnId, input: TurnInput) {
+    /// Names the files of each message in its text, for a model that opens them.
+    fn name_files(&self, inputs: &mut [TurnInput]) -> Result<(), String> {
+        if !self.b.opens_files() {
+            return Ok(());
+        }
+        let mut inputs = inputs.iter_mut();
+        inputs.try_for_each(|i| crate::files::named(&self.kit.args, i))
+    }
+
+    fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
         let decline = |attempt| {
             Kit::emit(&AdapterEvent::Steered {
                 attempt,
                 ack: SteerAck::Declined,
             });
         };
-        // A steer is text: what brings files waits for a turn, which takes them.
+        // A steer is text: a file it cannot name waits for a turn, which takes it.
+        let named = self.name_files(std::slice::from_mut(&mut input));
         let ok = self.caps.steer
+            && named.is_ok()
             && input.attachments.is_empty()
             && self
                 .turn

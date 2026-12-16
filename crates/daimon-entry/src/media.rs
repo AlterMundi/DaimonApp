@@ -2,8 +2,8 @@
 //!
 //! Each is downloaded once, through the relay, into a private directory where
 //! it is named by its SHA-256, and goes to the turn as an attachment of its
-//! message when the harness declares that it takes it. Speech is written down
-//! by the command the old engine uses (`[voice]` of its configuration), after
+//! message when the harness declares that it takes it. A voice message is written
+//! down by the command the old engine uses (`[voice]` of its configuration), after
 //! the same checks; what it wrote is shown to the person. This happens beside
 //! the ingress loop: the conversation's later messages wait for it and a Stop
 //! does not. What cannot be read is told, never dropped.
@@ -59,7 +59,10 @@ fn timeout() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Picture,
-    Sound,
+    /// A voice message, the only sound that is written down.
+    Voice,
+    /// Any other sound: a file like another.
+    Audio,
     Other,
 }
 
@@ -112,8 +115,9 @@ pub(crate) fn brought(m: &Value) -> Option<Brought> {
     let media_type = given("mime_type", media_type);
     let kind = match what {
         "photo" => Kind::Picture,
-        "voice" | "audio" => Kind::Sound,
-        "document" if media_type.starts_with("audio/") => Kind::Sound,
+        "voice" => Kind::Voice,
+        "audio" => Kind::Audio,
+        "document" if media_type.starts_with("audio/") => Kind::Audio,
         "document" if media_type == "image/png" || media_type == "image/jpeg" => Kind::Picture,
         _ => Kind::Other,
     };
@@ -260,7 +264,8 @@ impl Reader {
         }
         let got = match brought.kind {
             Kind::Picture => self.picture(brought),
-            Kind::Sound => self.sound(brought, &receipt),
+            Kind::Voice => self.voice(brought, &receipt),
+            Kind::Audio => self.audio(brought),
             Kind::Other => Err("only pictures (PNG or JPEG) and sound are".into()),
         };
         let got = got.unwrap_or_else(Got::Nothing);
@@ -308,16 +313,25 @@ impl Reader {
         self.keep(b, media_type, &body).map(|(a, _)| Got::File(a))
     }
 
-    fn sound(&self, b: &Brought, receipt: &Path) -> Result<Got, String> {
+    fn audio(&self, b: &Brought) -> Result<Got, String> {
+        if !self.taken(&b.media_type)? {
+            return Err("the harness of this conversation takes no sound".into());
+        }
+        let body = self.download(b, MAX_SOUND)?;
+        let (file, _) = self.keep(b, &b.media_type, &body)?;
+        Ok(Got::File(file))
+    }
+
+    fn voice(&self, b: &Brought, receipt: &Path) -> Result<Got, String> {
         let taken = self.taken(&b.media_type)?;
-        let long = b.seconds > MAX_SECONDS;
-        if long && !taken {
-            return Err("it is longer than two minutes".into());
+        if b.seconds > MAX_SECONDS {
+            return if taken {
+                self.audio(b)
+            } else {
+                Err("it is longer than two minutes".into())
+            };
         }
         let (file, path) = self.keep(b, &b.media_type, &self.download(b, MAX_SOUND)?)?;
-        if long {
-            return Ok(Got::File(file));
-        }
         let said = self.transcribe(&path, receipt);
         if !taken {
             let _ = std::fs::remove_file(&path);
@@ -482,9 +496,11 @@ mod tests {
         let doc = |mime: &str| json!({"document": {"file_id": "d", "mime_type": mime}});
         assert_eq!(kind(doc("image/png")), Some(("document", Kind::Picture)));
         assert_eq!(kind(doc("image/webp")), Some(("document", Kind::Other)));
-        assert_eq!(kind(doc("audio/mp4")), Some(("document", Kind::Sound)));
+        assert_eq!(kind(doc("audio/mp4")), Some(("document", Kind::Audio)));
+        let audio = json!({"audio": {"file_id": "a", "duration": 3}});
+        assert_eq!(kind(audio), Some(("audio", Kind::Audio)));
         let voice = json!({"voice": {"file_id": "v", "duration": 3}});
-        assert_eq!(kind(voice), Some(("voice", Kind::Sound)));
+        assert_eq!(kind(voice), Some(("voice", Kind::Voice)));
         let video = json!({"video": {"file_id": "v"}});
         assert_eq!(kind(video), Some(("video", Kind::Other)));
     }

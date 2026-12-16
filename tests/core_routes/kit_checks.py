@@ -136,7 +136,11 @@ K61 A package that no outcome can carry is told, with its place: one of Muse's
 K62 A message with a picture is not steered into a running turn, where the
     picture would be lost: it is declined and the next turn takes it (#1554).
 K63 A harness gets of a Telegram message only what it declares: Antigravity
-    sees the picture and gets the words of a clip, which is not kept (#1554).
+    sees the picture and gets the words of a clip, which is not kept; it is told
+    that a song is not read, and nobody is asked to write it down (#1554).
+K64 Claude gets where a voice message, a longer one and a song are, beside the
+    words of the first, also in a running turn. A file that is gone refuses the
+    turn before work (#1538, #1554).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2034,6 +2038,39 @@ def k63():
         picture, voice = x.originals()
         assert picture['attachments'][0]['media_type'] == 'image/png' and voice['attachments'] == [], (picture, voice)
         assert len(list((x.root / 'entry' / 'attachments').iterdir())) == 1, 'the clip was left'
+        x.send('a1', b'a song', 'audio')
+        wait('the notice', lambda: x.texts('The audio was not read: the harness of this conversation takes no sound'))
+        assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1'], (x.asked(), x.bot.downloads)
+
+
+def k64():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import In, wait
+    for route in ('claude-sdk', 'claude-console'):
+        with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+            def named(body):
+                path = x.root / 'entry' / 'attachments' / hashlib.sha256(body).hexdigest()
+                return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+            x.send('v1', b'good morning')
+            wait('the words and the clip', lambda: [t for t in named(b'good morning') if 'good morning' in t])
+            x.send('v2', b'a long story', file={'duration': 200})
+            wait('the long clip', lambda: named(b'a long story'))
+            x.send('a1', b'a song', 'audio')
+            wait('the song', lambda: named(b'a song'))
+            x.say('Work [fixture:slow=4000]')
+            wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+            x.send('v3', b'and this')
+            [answer] = wait('the steered clip', lambda: named(b'and this'))
+            assert 'Reply: ' in answer and 'Work' in answer, answer
+            assert x.asked() == ['good morning', 'and this'], x.asked()
+
+    with Agy(route='claude-sdk') as a:
+        a.extra = ['--option', f'attachments={a.root}']
+        a.open()
+        gone = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 1, 'digest': 'sha256:' + '0' * 64}
+        assert a.run('t1', 'Never sent', [gone]) == UNAVAILABLE and a.answers('t2'), a.seen
 
 
 def main():
@@ -2097,7 +2134,8 @@ def main():
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
                      ('K62 a message with a picture is not steered', k62),
-                     ('K63 a harness gets of a message only what it declares', k63)]:
+                     ('K63 a harness gets of a message only what it declares', k63),
+                     ('K64 Claude gets where the sound of a message is', k64)]:
         if not name.startswith(only):
             continue
         try:

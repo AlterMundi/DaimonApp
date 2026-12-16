@@ -41,10 +41,13 @@ those of its own updates. A file is kept once in `DIR/attachments` (0700, files
 0600, named by SHA-256) and goes with its message as an attachment **when the
 harness declares its type**; a day after no waiting message carries it, it is
 removed. A picture is at most 4 MiB, sound 20 MiB; a turn takes at most 8 files
-and 4 MiB together, and a message with a file is never steered into a running
-turn, for a steer is text: it goes in the next one.
+and 4 MiB together. A steer is text, so a message with a file waits for the next
+turn, except in Claude: its adapter declares sound and names each file in the text
+of its message, by its path in `DIR/attachments`, as the old engine does.
 
-Speech is written down as the old engine does it, by the same command. `voice` in
+Only a voice message is written down, as in the old engine and by the same command.
+`audio` messages and sound sent as documents are files like another, whatever
+their length: the command may be paid by use. `voice` in
 the entry's configuration takes two values of `[voice]` in the old engine's (or of
 the profile it selects there by default):
 
@@ -57,10 +60,9 @@ over two minutes are not sent. The command gets the file's path last and answers
 `{"text": ...}`. It runs once: a failure, or an entry that stopped meanwhile, is
 told and not asked again. The person sees "Automatic voice transcript", the
 conversation gets the words (`voice_transcript`), and the sound itself too only
-where the harness declares it; none of the production adapters does yet. So a
-clip over two minutes, which the old engine gives to Claude as a file (#1538), is
-told as not read. Without `voice` every clip is. Unlike the old engine, `audio`
-messages are written down too, and a caption may come with a clip.
+where the harness declares it, which is Claude. A clip over two minutes goes to
+Claude as a file (#1538); elsewhere it is told as not read. Without `voice` every
+shorter clip is. Unlike in the old engine, a caption may come with a clip.
 
 What is not read is told with its reason, and the caption still arrives.
 Photos sent as an album are separate messages. Journey

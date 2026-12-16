@@ -12,9 +12,10 @@ N3. the entry stops while a clip is written down: it is told, not asked twice.
 N4. a Stop is applied while a clip is still being written down, and the clip
     is told as not read.
 N5. what cannot be read is told with its reason and the caption still arrives.
-N6. a clip over two minutes goes as a file, not written down, to a harness
-    that declares sound (#1538).
-What a harness that takes pictures only gets: K63 of core_routes/kit_checks.py.
+N6. a clip over two minutes, and any sound that is not a voice message, goes as
+    a file, never written down, to a harness that declares sound (#1538).
+What a harness that takes pictures only gets, and one that opens files by their
+path: K63 and K64 of core_routes/kit_checks.py.
 
 usage: j_files_in.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -111,12 +112,16 @@ def voice():
         assert x.asked() == ['good morning'], x.asked()
 
 
-def long_clip():
+def sound_files():
     with In() as x:
-        x.send('v1', b'a long story', file={'duration': 200})
-        wait('the answer', lambda: x.texts('Reply'))
-        [o] = x.originals()
-        assert (o['kind'], [a['name'] for a in o['attachments']]) == ({'kind': 'file'}, ['voice.ogg']), o
+        for n, (kind, file, name) in enumerate((
+                ('voice', {'duration': 200}, 'voice.ogg'),
+                ('audio', {'duration': 3, 'file_name': 'song.mp3', 'mime_type': 'audio/mpeg'}, 'song.mp3'),
+                ('document', {'file_name': 'take.wav', 'mime_type': 'audio/wav'}, 'take.wav'))):
+            x.send(f'f{n}', b'sound %d' % n, kind, file=file)
+            wait('the answer', lambda: len(x.texts('Reply')) == n + 1)
+            o = x.originals()[n]
+            assert (o['kind'], [a['name'] for a in o['attachments']]) == ({'kind': 'file'}, [name]), o
         assert not x.asked() and not x.texts('Automatic voice transcript'), x.bot.sent
 
 
@@ -168,7 +173,7 @@ def unread():
 if __name__ == '__main__':
     run([('N1 a picture is downloaded once and goes with its message', picture),
          ('N2 a voice message is written down once, in its place', voice),
-         ('N6 a long clip goes as it is where the harness takes sound', long_clip),
+         ('N6 a long clip and other sound go as they are where the harness takes sound', sound_files),
          ('N3 a clip being written down when the entry stops is not asked twice', stopped_meanwhile),
          ('N4 a Stop does not wait for a clip', stop),
          ('N5 what cannot be read is told', unread)])
