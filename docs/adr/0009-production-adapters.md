@@ -54,7 +54,10 @@ cannot act out.
    the adapter takes Claude and its tools with it: the bridge runs under a
    supervisor (`--supervise`, Linux only) that is the child subreaper of all
    of them before any exists, and whose own end, the one the adapter sees,
-   comes when none is left. `console` runs the interactive console in its own tmux
+   comes when none is left. Both take the account of each turn from the
+   owner's pool of seats where one is configured: the old engine's own broker
+   decides (`pool.rs`), so there is one set of rules and one state, and the
+   core knows no accounts (#1628). `console` runs the interactive console in its own tmux
    server, which outlives a worker: input is pasted, the transcript is
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing

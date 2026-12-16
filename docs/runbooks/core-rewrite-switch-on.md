@@ -83,8 +83,19 @@ topic instead (no return).
 
 `TOKEN_FILE` is TeleDaimon's bot token file
 (`sed -nE 's/^bot_token_file *= *"?([^"]*)"?/\1/p' $R/teledaimon.toml`).
-`SEAT` is the Claude config directory of one pool seat with quota
-(the M5 runs used `~/.local/state/claude-altermundi/ai004/config`).
+`POOL` is the old engine's own pool file, and `BROKER` the code that serves it.
+Both engines must use the same two (see
+[the account pool](../core-rewrite-entry.md#the-claude-account-pool-1628)):
+
+```sh
+CUR=/srv/development/debian/releases/daimon-gateway/current     # the link, so it follows each release
+POOL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accountPoolFile"])' $CUR/claude-owner-profile.json)
+BROKER=$CUR/adapters/claude/account-pool.py
+test -f "$POOL" && test -f "$BROKER" && echo ok
+```
+
+To stay on one fixed seat instead, leave the two `account-pool` options out and
+add `"--env", "CLAUDE_CONFIG_DIR=<the seat's config directory>"`.
 
 ```sh
 mkdir -p $ST && install -d -m 700 $ST/door
@@ -94,7 +105,8 @@ cat > $ST/entry.json <<EOF
   "adapter": {"program": "$PKG/bin/daimon-claude-adapter", "profile": "sdk", "args": [
     "--native", "$(ls -d ~/.local/share/claude/versions/* | sort -V | tail -1)",
     "--option", "model=opus", "--option", "effort=medium",
-    "--env", "CLAUDE_CONFIG_DIR=$SEAT", "--env", "HOME=$HOME",
+    "--option", "account-pool=$POOL", "--option", "account-pool-broker=$BROKER",
+    "--env", "HOME=$HOME",
     "--env", "PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin", "--env", "LANG=C.UTF-8"]},
   "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
   "remote": [],
@@ -127,6 +139,24 @@ cannot tell for certain, is sent to nobody: look for it in
 conversation gives its human one notice, left out where it could reveal one
 human's private work to another. A report held by a Stop is a
 pending delivery there, and a handover waits until it was published (Resume).
+
+### 4a. From one fixed seat to the pool
+
+For an entry that already runs with `CLAUDE_CONFIG_DIR`. Its native session goes
+on: the pool finds it on the seat that holds its history.
+
+1. That seat is in the pool: `python3 -B $BROKER report $POOL` lists its slot,
+   and `failover` is `true` (without it a session waits for its own seat).
+2. No turn is running: `curl -s 127.0.0.1:18798/v1/observe`.
+3. Use a package with #1628 step 2. In `$ST/entry.json`, `adapter.args`: remove
+   the `--env` `CLAUDE_CONFIG_DIR=...` pair, add the two `--option` pairs above,
+   keep `--env HOME=...`. Restart `daimon-rewrite`.
+4. After one message, `report` shows a session more on that slot
+   (`pinnedSessions`), and `observe` the same `native_session`.
+
+To go back, stop the entry when no turn runs, remove the two options and set
+`CLAUDE_CONFIG_DIR` to the seat the session is on **now**: the others hold an
+older copy of its history.
 
 ### 4b. The local door: work from old-engine conversations (#1694)
 

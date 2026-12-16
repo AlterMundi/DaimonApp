@@ -58,8 +58,12 @@ class Harness:
             print('refusing this workspace', file=sys.stderr)
             sys.exit(1)
         self.session = self.o['session'] or str(uuid.uuid4())
-        # Claude Code keeps a session's transcript under its working directory's project.
-        tdir = self.state / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', self.cwd)
+        # Claude Code keeps a session's transcript under its working directory's
+        # project, in its configuration directory: the account's seat.
+        self.seat = os.environ.get('CLAUDE_CONFIG_DIR')
+        if self.seat:
+            os.umask(0o077)
+        tdir = pathlib.Path(self.seat or self.state) / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', self.cwd)
         tdir.mkdir(parents=True, exist_ok=True)
         self.transcript = tdir / f'{self.session}.jsonl'
         if self.o['resume'] and not self.transcript.exists():
@@ -85,6 +89,20 @@ class Harness:
              'message': {'role': kind, 'content': content}, **extra}
         with self.transcript.open('a') as f:
             f.write(json.dumps(e) + '\n')
+
+    def seat_out(self, worked):
+        """The limit of this seat (`limit.json` in it), while it lasts: it
+        refuses before any work, or after some with `after_work`."""
+        try:
+            limit = json.loads((pathlib.Path(self.seat or '/nonexistent') / 'limit.json').read_text())
+        except OSError:
+            return None
+        if limit['resetsAt'] <= time.time():
+            return None
+        if limit.get('serves'):  # it only tells, and goes on
+            self.emit({'type': 'rate_limit_event', 'rate_limit_info': limit})
+            return None
+        return limit if limit.get('after_work', False) == worked else None
 
     def get(self, timeout):
         if self.deferred:
@@ -144,8 +162,9 @@ class Harness:
         earlier = len(self.native.record['history'])
         self.native.received('continuation' if continuation else 'submit', text)
         self.entry('user', text)
-        if d.get('quota_once') and self.native.once('quota', text):
+        if self.seat_out(False) or (d.get('quota_once') and self.native.once('quota', text)):
             self.accepted(text)
+            time.sleep(float(d.get('slow') or 0) / 1000.0)
             return self.refused('quota', False)
         if d.get('busy_once') and self.native.once('busy', text):
             self.accepted(text)
@@ -162,7 +181,7 @@ class Harness:
                 ev = self.get(0.5)
                 if ev == 'EOF':
                     sys.exit(0)
-        if d.get('quota_after_work') and self.native.once('quota_after_work', text):
+        if self.seat_out(True) or (d.get('quota_after_work') and self.native.once('quota_after_work', text)):
             self.work()
             return self.refused('quota', True)
         if continuation and self.native.record.get('tool_steps'):
@@ -305,6 +324,7 @@ class Sdk(Harness):
         self.old = self.cwd.endswith('#oldqueue')
         self.keeps = self.old or self.cwd.endswith('#keepqueue')
         (self.state / 'claude-argv.json').write_text(json.dumps(argv))
+        (self.state / 'claude-env.json').write_text(json.dumps(dict(os.environ)))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
         self.wakes = []
         self.end_first = False
@@ -500,6 +520,12 @@ class Sdk(Harness):
             self.early = (tool, d)
         else:
             self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+            self.tasks()
+
+    def tasks(self):
+        """What runs in the background now, as Claude Code lists it."""
+        self.emit({'type': 'system', 'subtype': 'background_tasks_changed', 'session_id': self.session,
+                   'tasks': [{'task_id': 'task-' + w[1], 'task_type': 'local_bash', 'description': 'work'} for w in self.wakes]})
 
     def notified(self, tool, d):
         named = {} if d.get('wake_anon') else {'tool_use_id': tool}
@@ -523,7 +549,8 @@ class Sdk(Harness):
         if kind == 'quota':
             # In whole seconds, as Claude sends it. With + 1 it could be a few
             # milliseconds away, and the refusal over before anyone saw it.
-            self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': int(time.time()) + 2}})
+            limit = self.seat_out(worked) or {'resetsAt': int(time.time()) + 2}
+            self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', **limit}})
             self.emit({'type': 'assistant', 'error': 'rate_limit', 'parent_tool_use_id': None,
                        'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': 'Claude AI usage limit reached'}]}})
             self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
@@ -584,6 +611,7 @@ class Sdk(Harness):
             due = [w for w in self.wakes if w[0] <= time.monotonic()]
             for w in due:
                 self.wakes.remove(w)
+                self.tasks()
                 self.wake(*w[1:])
             ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:

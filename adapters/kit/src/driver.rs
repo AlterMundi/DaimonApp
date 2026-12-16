@@ -224,6 +224,11 @@ pub trait Backend {
     }
     /// Restarts a native process that went away.
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String>;
+    /// Why the last [`Backend::revive`] failed: the turn is refused for it,
+    /// until then (milliseconds since the epoch) where that is known.
+    fn refusal(&self) -> (RefusalReason, Option<u64>) {
+        (RefusalReason::Unavailable, None)
+    }
     /// Contract 1.3 (core M4): where the backend has an external writer (a
     /// console a human can type into). With a handover id: make the writer
     /// yield the native session and keep it from writing again until
@@ -372,6 +377,8 @@ pub struct Kit {
     seq: u64,
     /// Harness version.
     pub version: String,
+    /// The latest turn answers a person.
+    pub from_person: bool,
 }
 
 impl Kit {
@@ -745,6 +752,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         generation: 0,
         seq: 0,
         version: String::new(),
+        from_person: false,
     };
     kit.version = kit.run_version();
     Kit::emit(&AdapterEvent::Descriptor {
@@ -1434,13 +1442,15 @@ impl<B: Backend> Driver<B> {
             self.save();
             std::process::exit(3);
         }
+        self.kit.from_person = inputs.iter().any(render::from_person);
         if let Err(e) = self.b.revive(&mut self.kit) {
             eprintln!("native unavailable: {e}");
+            let (reason, reset) = self.b.refusal();
             Kit::emit(&AdapterEvent::Outcome {
                 turn,
                 result: TurnResult::RefusedBeforeWork {
-                    reason: RefusalReason::Unavailable,
-                    reset: None,
+                    reason,
+                    reset: reset.map(daimon_core::ids::Timestamp),
                 },
                 ran_tool: None,
                 stopped_early: None,
@@ -2160,6 +2170,7 @@ impl<B: Backend> Driver<B> {
                 });
                 self.journal.busy = Some(turn.clone());
                 self.turn = Some(Active::new(turn.clone(), true));
+                self.kit.from_person = false;
                 if !self.save() {
                     // No continuation reaches the harness without its journal
                     // entry: the hook is released without a prompt.

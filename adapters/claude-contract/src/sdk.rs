@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc, SteerAnswer, bridge};
 use daimon_core::ids::AttemptId;
-use daimon_core::model::Spend;
+use daimon_core::model::{RefusalReason, Spend};
 use serde_json::{Value, json};
 
+use crate::pool::{Pool, Refusal, Session};
 use crate::transcript;
 
 /// The background work a prompt of the harness's own reports: one wake for
@@ -57,6 +58,20 @@ pub struct Sdk {
     /// says so as its first turn starts; steers wait here until then.
     cancels: Option<bool>,
     waiting: Vec<(AttemptId, String)>,
+    /// The owner's account pool, and why it last gave no seat.
+    pool: Option<Pool>,
+    pub refusal: Option<Refusal>,
+    /// The native session had turns when this worker opened it.
+    started: bool,
+    /// The turn's prompt while nothing came of it: a seat that refuses it for
+    /// quota has done nothing, and another one may run it.
+    unserved: Option<String>,
+    /// That prompt reached Claude.
+    reached: bool,
+    /// Work Claude keeps in the background; it ends with its process.
+    background: bool,
+    /// Claude is in a turn, ours or one its background work woke.
+    working: bool,
 }
 
 /// How many messages of earlier turns are remembered.
@@ -66,6 +81,7 @@ impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf, resume: bool) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
         self.cancels = None;
+        (self.background, self.working) = (false, false);
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -158,11 +174,104 @@ impl Sdk {
             .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
         self.args = crate::common_args(kit, req, &native, req.started)?;
+        self.pool = Pool::configured(&mut kit.args)?;
+        if self.pool.is_some() {
+            // Claude starts with the turn that needs it: a session opens
+            // also while no seat has quota.
+            self.workspace = PathBuf::from(&req.workspace);
+            self.started = req.started;
+            return Ok(native);
+        }
         self.start(kit, &PathBuf::from(&req.workspace), req.started)?;
         Ok(native)
     }
 
+    /// Takes the session's seat for a turn, where the owner gave a pool.
+    /// Claude ends if it runs on another one; says whether the seat is new to
+    /// this worker.
+    fn sit(&mut self, kit: &mut Kit) -> Result<bool, String> {
+        self.refusal = None;
+        let idle = self.idle();
+        let Some(pool) = self.pool.as_mut() else {
+            return Ok(false);
+        };
+        let session = Session {
+            native: &self.native,
+            workspace: &self.workspace,
+            started: self.started,
+            idle,
+            human: kit.from_person,
+        };
+        match pool.take(&mut kit.args, &session) {
+            Ok((moved, transcript)) => {
+                if moved {
+                    self.proc = None;
+                }
+                self.transcript = transcript;
+                Ok(moved)
+            }
+            Err(refusal) => {
+                self.refusal = Some(refusal);
+                Err("no Claude seat".into())
+            }
+        }
+    }
+
+    /// Claude does nothing that would end with it: no work in the background
+    /// and no turn of its own.
+    fn idle(&self) -> bool {
+        self.proc.is_none() || !(self.background || self.working)
+    }
+
+    /// The model answers: the turn's prompt is served.
+    fn works(&mut self) {
+        self.unserved = None;
+        self.working = true;
+    }
+
+    /// The seat refused the turn for quota: its prompt runs on another one,
+    /// in the same native session. Returns the turn's end when it cannot.
+    fn refused(&mut self, kit: &mut Kit) -> Option<End> {
+        let limit = self.limit_reset.filter(|_| self.limited);
+        let quota = |reset| {
+            let worked = false; // the kit knows
+            Some(End::Quota { reset, worked })
+        };
+        let prompt = self.unserved.take();
+        let prompt = prompt.filter(|_| self.reached && self.idle());
+        let Some(pool) = self.pool.as_mut() else {
+            return quota(limit);
+        };
+        let Some(prompt) = prompt else {
+            // The next turn takes a seat: it need not wait for this one's.
+            pool.record(&self.native);
+            return quota(None);
+        };
+        match self.sit(kit) {
+            Ok(true) => {}
+            Ok(false) => return quota(limit), // nothing told the pool that it is out
+            Err(_) => {
+                return match self.refusal {
+                    Some((RefusalReason::Quota, reset)) => quota(reset),
+                    _ => Some(End::Unavailable),
+                };
+            }
+        }
+        let again = self
+            .revive_here(kit)
+            .and_then(|()| self.submit(kit, &prompt));
+        again.err().map(|e| {
+            eprintln!("the turn could not move: {e}");
+            End::Unavailable
+        })
+    }
+
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
+        self.sit(kit)?;
+        self.revive_here(kit)
+    }
+
+    fn revive_here(&mut self, kit: &mut Kit) -> Result<(), String> {
         if self.proc.as_mut().is_some_and(Proc::alive) {
             return Ok(());
         }
@@ -180,6 +289,8 @@ impl Sdk {
             self.past.pop_front();
         }
         self.prompt = self.write(text)?;
+        self.unserved = Some(text.into());
+        self.reached = false;
         Ok(())
     }
 
@@ -199,6 +310,7 @@ impl Sdk {
         }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
+        self.unserved = None; // the prompt alone is no longer the turn
         Ok(())
     }
 
@@ -220,6 +332,7 @@ impl Sdk {
     /// never to have run. Each counts once.
     fn settled(&mut self, id: &str, ran: bool) -> Option<Native> {
         if id == self.prompt {
+            self.reached |= ran;
             return Some(if ran {
                 Native::Echoed
             } else {
@@ -268,8 +381,10 @@ impl Sdk {
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
-        if prompt.is_some() {
+        if let Some(p) = prompt {
             self.last.clear(); // the continuation answers for itself
+            self.unserved = Some(p.into());
+            self.reached = true;
         }
         let r = prompt.map_or(json!({}), |p| json!({ "decision": "block", "reason": p }));
         self.respond(&json!(token), &r);
@@ -280,7 +395,7 @@ impl Sdk {
         self.respond(&json!(token), &r);
     }
 
-    pub fn translate(&mut self, _kit: &mut Kit, generation: u64, v: &Value) -> Vec<Native> {
+    pub fn translate(&mut self, kit: &mut Kit, generation: u64, v: &Value) -> Vec<Native> {
         if self
             .proc
             .as_ref()
@@ -341,9 +456,13 @@ impl Sdk {
             "system" if v["subtype"] == "task_notification" => {
                 out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
             }
+            "system" if v["subtype"] == "background_tasks_changed" => {
+                self.background = v["tasks"].as_array().is_some_and(|t| !t.is_empty());
+            }
             // A subagent works: its frames say nothing else about this
             // turn's answer or end. A message's end is not the turn's.
             "user" | "assistant" | "stream_event" if !v["parent_tool_use_id"].is_null() => {
+                self.unserved = None;
                 out.push(Native::Busy);
             }
             "user" => {
@@ -355,6 +474,9 @@ impl Sdk {
             "stream_event" => {
                 out.push(Native::Busy);
                 let e = &v["event"];
+                if e["type"] != "ping" {
+                    self.works();
+                }
                 if e["type"] == "message_start" {
                     self.draft.clear();
                 }
@@ -373,6 +495,7 @@ impl Sdk {
                         self.limited = true;
                     }
                 } else {
+                    self.works();
                     self.message = v["message"]["id"].as_str().unwrap_or_default().into();
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");
@@ -405,8 +528,12 @@ impl Sdk {
                 let i = &v["rate_limit_info"];
                 self.limited = i["status"] == "rejected";
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
+                if let Some(pool) = self.pool.as_mut() {
+                    pool.read(i);
+                }
             }
             "result" => {
+                self.working = false;
                 let ids: Vec<&str> = v["user_message_uuids"]
                     .as_array()
                     .into_iter()
@@ -424,10 +551,10 @@ impl Sdk {
                 } else if self.interrupting {
                     End::Interrupted
                 } else if self.limited || v["api_error_status"] == 429 {
-                    End::Quota {
-                        reset: self.limit_reset.filter(|_| self.limited),
-                        worked: false,
-                    }
+                    let end = self.refused(kit);
+                    self.limited = false;
+                    let Some(end) = end else { return out };
+                    end
                 } else if v["api_error_status"] == 529 || v["api_error_status"] == 503 {
                     End::Busy
                 } else {
@@ -435,6 +562,10 @@ impl Sdk {
                 };
                 self.interrupting = false;
                 self.limited = false;
+                self.unserved = None;
+                if let Some(pool) = self.pool.as_mut() {
+                    pool.record(&self.native);
+                }
                 if end == End::Completed {
                     out.extend(self.said(&v["result"]));
                 }
@@ -504,6 +635,9 @@ impl Sdk {
         let target = PathBuf::from(workspace);
         if !target.is_dir() {
             return Err(format!("{workspace} is not a directory"));
+        }
+        if self.proc.is_none() {
+            self.sit(kit)?;
         }
         let old = self.workspace.clone();
         if let Some(mut p) = self.proc.take() {
