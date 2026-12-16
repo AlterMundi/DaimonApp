@@ -1365,7 +1365,7 @@ pub(super) async fn start_control_socket(
         None => crate::control_client::bind_owner(&config.socket_path).await?,
     };
     let uid = unsafe { libc::geteuid() };
-    let capacity = Arc::new(tokio::sync::Semaphore::new(4));
+    let slots = OwnerSlots::new(OWNER_RUNNING, OWNER_QUEUED, OWNER_SLOT_WAIT);
     let telegram = app.shared.config.telegram.external_polling.then(|| {
         Arc::new(Mutex::new(super::telegram_ingress::TelegramGateway::new(
             app.clone(),
@@ -1380,15 +1380,23 @@ pub(super) async fn start_control_socket(
             if !stream.peer_cred().is_ok_and(|cred| cred.uid() == uid) {
                 continue;
             }
-            let permit = match capacity.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => continue,
+            // A full queue answers at once; it never closes a request unanswered.
+            let Some(queued) = slots.queue() else {
+                tracing::warn!("Owner control queue is full; refused one request as busy");
+                let _ = stream.try_write(OWNER_BUSY);
+                continue;
             };
+            let slots = slots.clone();
             let app = app.clone();
             let human = config.human_id;
             let telegram = telegram.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let Some(_permit) = slots.run(queued).await else {
+                    tracing::warn!("Owner control stayed busy past its wait; answered busy");
+                    let mut stream = stream;
+                    let _ = stream.write_all(OWNER_BUSY).await;
+                    return;
+                };
                 let (read, mut write) = stream.into_split();
                 let limit = if telegram.is_some() {
                     crate::tele_daimon::INGRESS_FRAME_LIMIT
@@ -1527,6 +1535,79 @@ pub(super) async fn start_control_socket(
     });
     Ok(())
 }
+/// Owner requests that run at once. More wait in a bounded queue for a slot.
+const OWNER_RUNNING: usize = 4;
+const OWNER_QUEUED: usize = 64;
+/// Shorter than the owner control client's 8-30 s reply timeouts, so a
+/// queued caller gets the busy answer instead of its own timeout.
+const OWNER_SLOT_WAIT: Duration = Duration::from_secs(6);
+const OWNER_BUSY: &[u8] = b"{\"ok\":false,\"error\":\"Owner control is busy; retry shortly\"}\n";
+
+/// Admission of owner-socket requests. A fifth concurrent request used to be
+/// closed without any reply, which callers read as an unreadable Gateway
+/// (gateway-attention-itaca opened eight times on 2026-12-16 while a Claude
+/// topic's turn start held the four slots). Now it waits for a slot, and a
+/// request that cannot get one gets an explicit busy answer.
+#[derive(Clone)]
+struct OwnerSlots {
+    running: Arc<tokio::sync::Semaphore>,
+    queued: Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+}
+
+impl OwnerSlots {
+    fn new(running: usize, queued: usize, wait: Duration) -> Self {
+        Self {
+            running: Arc::new(tokio::sync::Semaphore::new(running)),
+            queued: Arc::new(tokio::sync::Semaphore::new(queued)),
+            wait,
+        }
+    }
+
+    fn queue(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.queued.clone().try_acquire_owned().ok()
+    }
+
+    /// Waits up to the bound for a running slot; the queue place is released either way.
+    async fn run(
+        &self,
+        queued: tokio::sync::OwnedSemaphorePermit,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let slot = tokio::time::timeout(self.wait, self.running.clone().acquire_owned()).await;
+        drop(queued);
+        slot.ok()?.ok()
+    }
+}
+
+#[cfg(test)]
+mod owner_slots_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_beyond_the_running_slots_waits_instead_of_being_dropped() {
+        let slots = OwnerSlots::new(1, 2, Duration::from_secs(6));
+        let first = slots.run(slots.queue().unwrap()).await.expect("free slot");
+        let waiting = {
+            let slots = slots.clone();
+            let queued = slots.queue().expect("queue place");
+            tokio::spawn(async move { slots.run(queued).await.is_some() })
+        };
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(first);
+        assert!(waiting.await.unwrap(), "the queued request ran once a slot freed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_and_a_long_wait_answer_busy() {
+        let slots = OwnerSlots::new(1, 1, Duration::from_secs(6));
+        let _held = slots.run(slots.queue().unwrap()).await.expect("free slot");
+        let queued = slots.queue().expect("one queue place");
+        assert!(slots.queue().is_none(), "a full queue refuses at once");
+        assert!(slots.run(queued).await.is_none(), "no slot within the wait");
+        assert!(slots.queue().is_some(), "the timed-out request left the queue");
+    }
+}
+
 #[cfg(not(unix))]
 pub(super) async fn start_control_socket(app: App) -> Result<()> {
     if app.shared.config.session_control.is_some() {
