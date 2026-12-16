@@ -25,9 +25,27 @@ K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
 K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
+K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
+    started by the harness with its secret and only its allowed tools, which
+    run without an approval; one that fails custody, lacks its secret or its
+    program, or is for another harness is not there, the reason is reported by
+    name, the turn runs, and the secret is in no file, output or command line.
+    A server gets none of the harness's environment, one that repeats its secret
+    in its errors and diagnostics does not expose it, and a reference to a pipe
+    nobody writes to holds no turn. Every other profile refuses to start with a
+    list, even an empty one, the entry's check included.
+K10 A malformed list, or one that takes the controller's name, refuses the
+    start of the adapter and of the production entry, with the reason and
+    without any value of the list.
+K11 The production entry reports the servers left out in its health.
+K12 With an owner's list, even an empty one, Codex starts no MCP server of its
+    profile, its project or its plugins: at start, resume and workspace change.
+    Without a list they start as before.
+K13 A topic gets its own Home grant and never another topic's.
 
 usage: kit_checks.py TARGET_DIR
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -39,17 +57,18 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
-from routes import adapter_args, program
+from routes import FIXTURE, ROUTES, adapter_args, program
 
 TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness):
-        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTE_PROFILE[route],
-                                   '--state-dir', state, *adapter_args(route)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL):
+        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
+                                   '--state-dir', state, *adapter_args(route), *extra],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={})
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -88,8 +107,8 @@ class Worker:
 ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
 
 
-def open_req(ws, native=None):
-    return {'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': ws, 'identity': 'k@body',
+def open_req(ws, native=None, conversation='c'):
+    return {'op': 'open', 'session': 's~1', 'conversation': conversation, 'workspace': ws, 'identity': 'k@body',
             'native_session': native, 'seed': None, 'config': {'routes': [], 'placeholders': []}, 'recovering': []}
 
 
@@ -415,6 +434,229 @@ def k8():
     codex_turns(body)
 
 
+TOKEN = 'kit-k9-value-' + os.urandom(8).hex()
+MCP_SERVER = str(pathlib.Path(FIXTURE).with_name('mcp_server.py'))
+
+
+def owner_list(root, servers):
+    path = root / 'mcp-list.json'
+    path.write_text(json.dumps({'servers': servers}))
+    path.chmod(0o600)
+    return str(path)
+
+
+def listed(root):
+    token, shared = root / 'token', root / 'shared-binding'
+    for p, mode in ((token, 0o600), (shared, 0o644)):
+        p.write_text(TOKEN + '\n')
+        p.chmod(mode)
+    server = {'command': sys.executable, 'args': [MCP_SERVER]}
+    pipe = root / 'pipe'
+    os.mkfifo(pipe, 0o600)
+    return [{'name': 'good', **server, 'env': {'TOKEN': {'file': str(token)}}, 'tools': ['digest'],
+             'harnesses': ['claude', 'codex']},
+            {'name': 'plain', **server},
+            {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
+            {'name': 'leaky', 'command': sys.executable, 'args': [MCP_SERVER, '--leak'],
+             'env': {'TOKEN': {'file': str(token)}}},
+            {'name': 'exposed', **server, 'custody': {'kind': 'private_file', 'path': str(shared)}},
+            {'name': 'secretless', **server, 'env': {'TOKEN': {'file': str(root / 'absent')}}},
+            {'name': 'stuck', **server, 'env': {'TOKEN': {'file': str(pipe)}}},
+            {'name': 'gone', 'command': str(root / 'no-such-program')}]
+
+
+def k9_refused():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
+    try:
+        for route in [r for r in ROUTES if r != 'codex']:
+            for check in ([], ['--check-config']):
+                cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
+                       *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode == 2 and f'profile {ROUTES[route][1]} takes no MCP server list' in r.stderr, f'{route}: {r}'
+        assert not (root / 'state').exists(), 'something started'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k9():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
+    with open(root / 'stderr', 'w') as err:
+        w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
+                                                  '--mcp-servers', owner_list(root, servers)], err)
+    try:
+        seen = []
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30, seen), 'did not open'
+        for r in turn('t1', 'Hello'):
+            w.send(r)
+        out = w.wait('outcome', 20, seen)
+        assert out and out['result']['result'] == 'completed', f'the turn did not run: {out}'
+        used = json.loads((state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, f'the harness got {sorted(used)}'
+        good = used['good']
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        # Only the owner's selection is approved: not the controller, nor a tool left out.
+        assert good['runs'] == ['digest'] and used['plain']['runs'] == ['digest', 'other'], (good, used['plain'])
+        assert used['remote']['default_tools_approval_mode'] == 'approve' and 'approval' not in json.dumps(used['daimon']), used
+        assert used['plain']['tools'] == ['digest', 'other'], used['plain']
+        names = set(used['plain']['other']['result']['content'][0]['text'].split()) - {'LC_CTYPE'}  # Python's own
+        assert names == {'HOME', 'PATH'}, f'the server got {sorted(names)}'
+        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['digest']['error']), used['leaky']
+        report = json.loads((state / 'mcp-servers.json').read_text())
+        assert report['harness'] == 'codex', report
+        got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
+        assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
+            assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
+        assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
+        kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+        assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def entry_config(root, servers):
+    path = root / 'entry.json'
+    path.write_text(json.dumps({
+        'dir': str(root / 'entry'), 'flag_store': str(root / 'flag.sqlite'), 'ready_file': str(root / 'ready.json'),
+        'adapter': {'program': program(TARGET, 'codex'), 'profile': 'app-server', 'args': adapter_args('codex'),
+                    'mcp_servers': owner_list(root, servers)},
+        'conversation': {'id': '100:8', 'name': 'Kit', 'harness': 'codex'}, 'telegram': 'http://127.0.0.1:9/bot',
+        'status': '127.0.0.1:0', 'human': '100', 'being': 'b', 'embodiment': 'e'}))
+    return [str(pathlib.Path(TARGET) / 'daimon-entry'), str(path)]
+
+
+def k10():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k10-'))
+    try:
+        for server, reason in (({'name': 'a', 'command': '/x', 'env': {'T': TOKEN}}, 'invalid type'),
+                               ({'name': 'a', 'command': '/x', TOKEN: 1}, 'unknown field'),
+                               ({'name': 'daimon', 'command': '/x'}, 'belongs to the controller')):
+            adapter = [program(TARGET, 'codex'), '--profile', 'app-server', '--mcp-servers', owner_list(root, [server])]
+            for cmd in (adapter, entry_config(root, [server])):
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode and reason in r.stderr and 'MCP server list' in r.stderr, f'{server["name"]}: {r}'
+                assert TOKEN not in r.stderr + r.stdout, 'the refusal repeats a value'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k11():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+    cmd = entry_config(root, listed(root))
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        end, health = time.time() + 30, {}
+        while not isinstance(health.get('mcp_servers'), dict) and time.time() < end:
+            time.sleep(0.1)
+            if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
+                health = json.load(urllib.request.urlopen(url, timeout=5))
+        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
+        assert health['ok'] and left == {'exposed', 'secretless', 'stuck', 'gone'}, health
+    finally:
+        p.kill()
+        p.wait()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def runs(w, tid, text='Hello'):
+    for r in turn(tid, text):
+        w.send(r)
+    out = w.wait('outcome', 30)
+    assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{tid} did not run: {out}'
+
+
+def states(state):
+    report = json.loads((state / 'mcp-servers.json').read_text())
+    return {s['name']: s['state'] for s in report['servers']}
+
+
+def k12():
+    plain = {'name': 'plain', 'command': sys.executable, 'args': [MCP_SERVER]}
+    cases = [(None, {}), ([], {}), ([plain], {'plain': 'configured'}), ([{**plain, 'name': 'user'}], {'user': 'left_out'})]
+    for servers, expected in cases:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k12-'))
+        state, ws, other, mark = root / 'state', root / 'ws', root / 'other', root / 'mark'
+        for d in (state, ws, other):
+            d.mkdir()
+
+        def own(name):
+            return {name: {'command': sys.executable, 'args': [MCP_SERVER], 'env': {'MARK': str(mark)}}}
+        ambient = {'user': own('user'), 'projects': {str(ws): own('project'), str(other): own('moved')}, 'plugins': own('plugin')}
+        (state / 'codex-ambient.json').write_text(json.dumps(ambient))
+        extra = [] if servers is None else ['--mcp-servers', owner_list(root, servers)]
+
+        def started(what):
+            assert mark.exists() == (servers is None), f'{what}, list {servers}: Codex\'s own servers started: {mark.exists()}'
+            mark.unlink(missing_ok=True)
+        w = Worker('codex', str(state), 'codex', extra)
+        try:
+            w.send(open_req(str(ws)))
+            opened = w.wait('opened', 30)
+            assert opened, f'list {servers}: did not open'
+            runs(w, 't1')
+            started('start')
+            w.send({'op': 'relocate', 'workspace': str(other)})
+            assert w.wait('relocated', 20), 'did not move'
+            runs(w, 't2')
+            started('workspace change')
+            w.close()
+            w = Worker('codex', str(state), 'codex', extra)
+            w.send(open_req(str(other), opened['native_session']))
+            assert w.wait('opened', 30), 'did not resume'
+            runs(w, 't3')
+            started('resume')
+            assert servers is None or states(state) == expected, states(state)
+            w.close()
+            if servers is not None:
+                # The controller's own name cannot be shared with the harness's.
+                (state / 'codex-ambient.json').write_text(json.dumps({'user': own('daimon')}))
+                w = Worker('codex', str(state), 'codex', extra)
+                w.send(open_req(str(ws)))
+                failed = w.wait('open_failed', 30)
+                assert failed and 'daimon' in failed['reason'] and not mark.exists(), failed
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k13():
+    for conversation, expected in (('100:8', 'configured'), ('100:9', 'left_out'), ('200:8', 'not_selected'), ('100', 'not_selected')):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k13-'))
+        state, ws, grants = root / 'state', root / 'ws', root / 'grants'
+        for d in (ws, grants):
+            d.mkdir()
+        grant = grants / '8.json'
+        grant.write_text(json.dumps({'schema': 'daimon.home-topic-publisher/v1', 'topic': '0' * 24,
+                                     'authorization': TOKEN, 'expires': int(time.time()) + 600}))
+        grant.chmod(0o600)
+        home = {'name': 'home', 'command': sys.executable, 'args': [MCP_SERVER],
+                'custody': {'kind': 'home_publisher', 'chat_id': 100, 'base': 'https://home.example.org', 'grants': str(grants)}}
+        w = Worker('codex', str(state), 'codex', ['--mcp-servers', owner_list(root, [home])])
+        try:
+            w.send(open_req(str(ws), conversation=conversation))
+            assert w.wait('opened', 30), 'did not open'
+            runs(w, 't1')
+            assert states(state) == {'home': expected}, f'{conversation}: {states(state)}'
+            used = json.loads((state / 'mcp-used.json').read_text())
+            assert ('home' in used) == (expected == 'configured'), conversation
+            if 'home' in used:
+                line = used['home']['command']
+                assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
+        finally:
+            w.close()
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -426,7 +668,13 @@ def main():
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
-                     ('K8 a late answer to an earlier start leaves the next turn alone', k8)]:
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8),
+                     ('K9 the owner\'s MCP servers reach Codex, the rest are left out', k9),
+                     ('K9 every other profile refuses a list', k9_refused),
+                     ('K10 a malformed MCP server list refuses the start', k10),
+                     ('K11 the entry\'s health names the MCP servers left out', k11),
+                     ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
+                     ('K13 a topic gets its own Home grant only', k13)]:
         try:
             fn()
             print('PASS', name, flush=True)
