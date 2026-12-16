@@ -667,7 +667,7 @@ rendered for whoever receives the answer, as a notice of its own or after the
 returned text, and only a limit is said to have more: the continuation handle
 is the same conversation. Stopped with no text, a consultation or a session
 request returns the status, and a human original stays open with a notice that
-says why. Any bound added later must reach the receiver the same way.
+says why. A notice about an original is for that original's audience only. Any bound added later must reach the receiver the same way.
 *Delivery*: one per destination and per published part, with its own receipt;
 a partially published answer is a delivery state (that delivery stays uncertain), not a result, and it never
 stops the conversation from admitting originals or the human from stopping

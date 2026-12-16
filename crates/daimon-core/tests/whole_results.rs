@@ -12,10 +12,10 @@ use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, ControllerOp, IdentityCheck, RecoveredTurn, Request, SteerAck,
 };
-use daimon_core::ids::{HumanId, RequestId, SessionId, TurnId};
+use daimon_core::ids::{AttemptId, HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, ConsultationState, Delivery, DeliveryKind, EarlyStop, InputKind, Phase,
-    ResultPart, Surface, TurnResult, Visibility,
+    Audience, ConsultScope, ConsultationState, Delivery, DeliveryKind, EarlyStop, InputKind,
+    InterruptCause, Phase, RefusalReason, ResultPart, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -217,7 +217,7 @@ fn an_early_stop_without_text_leaves_a_human_original_open_with_its_reason() {
 }
 
 /// The worker comes back with the outcome it could not report.
-fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &daimon_core::ids::AttemptId) {
+fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &AttemptId) {
     s.event(
         sid,
         AdapterEvent::Descriptor {
@@ -312,4 +312,95 @@ fn the_status_goes_only_to_those_who_receive_the_answer() {
         s.original(&unseen).phase,
         Phase::Unanswered { .. }
     ));
+}
+
+/// A message only human 200 may see, then a later public one elsewhere. Its
+/// turn is accepted, or only offered.
+fn private_then_public(s: &mut Sim, accepted: bool) -> (SessionId, TurnId, OriginalId, AttemptId) {
+    let sid = s.conversation("c1", "alpha");
+    let only = Audience::Human {
+        id: HumanId::new("200"),
+    };
+    let own = s.say_as(
+        "c1",
+        "private",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        only,
+    );
+    let (turn, inputs) = if accepted {
+        s.start(&sid)
+    } else {
+        s.take_prepare(&sid).unwrap()
+    };
+    s.say("c1", "public");
+    (sid, turn, own, inputs[0].attempt.clone())
+}
+
+/// Exactly one notice covers the original, for its own audience and at its
+/// own return address; nothing that covers it is for everyone.
+fn told_in_private(s: &Sim, own: &OriginalId, case: &str) -> Delivery {
+    let about: Vec<Delivery> = s
+        .obs()
+        .deliveries
+        .into_iter()
+        .filter(|d| d.covers.contains(own))
+        .collect();
+    assert_eq!(about.len(), 1, "{case}: {about:?}");
+    assert_eq!(about[0].kind, DeliveryKind::Notice, "{case}");
+    let only = Audience::Human {
+        id: HumanId::new("200"),
+    };
+    assert_eq!(about[0].audience, only, "{case}");
+    assert_eq!(about[0].destination.surface, Surface::Web, "{case}");
+    about[0].clone()
+}
+
+/// Review of #1675, round 2: a private original stopped before any text is
+/// told about in private, also when the outcome is recovered.
+#[test]
+fn a_private_original_without_an_answer_is_told_so_in_private() {
+    for recovered in [false, true] {
+        let mut s = Sim::new();
+        let (sid, turn, own, attempt) = private_then_public(&mut s, true);
+        if recovered {
+            s.exit(&sid);
+            reopen_with(&mut s, &sid, &turn, &attempt);
+        } else {
+            s.stop_early(&sid, &turn, None, ("refusal", false));
+        }
+        let told = told_in_private(&s, &own, "refusal");
+        assert!(told.text.contains("(refusal)"), "{}", told.text);
+        let o = s.original(&own);
+        assert!(matches!(o.phase, Phase::Unanswered { .. }), "{:?}", o.phase);
+        assert_eq!(o.answers, 0);
+    }
+}
+
+/// Every other notice about one original keeps its audience too.
+#[test]
+fn every_notice_about_a_private_original_stays_private() {
+    let cases = [
+        (
+            "not started",
+            TurnResult::RefusedBeforeWork {
+                reason: RefusalReason::Quota,
+                reset: None,
+            },
+        ),
+        (
+            "quota after work",
+            TurnResult::Interrupted {
+                cause: InterruptCause::QuotaAfterWork { observed_spend: 7 },
+            },
+        ),
+        ("uncertain", TurnResult::Uncertain),
+    ];
+    for (case, result) in cases {
+        let mut s = Sim::new();
+        let (sid, turn, own, _) = private_then_public(&mut s, case != "not started");
+        s.outcome(&sid, &turn, result);
+        told_in_private(&s, &own, case);
+    }
 }
