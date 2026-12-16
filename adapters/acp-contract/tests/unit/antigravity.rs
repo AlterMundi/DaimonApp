@@ -1,0 +1,256 @@
+use daimon_adapter_kit::Transport;
+
+use super::*;
+
+const SOON: &str = "2999-01-02T03:04:05Z";
+const LATER: &str = "2999-02-02T03:04:05Z";
+const PAST: &str = "2020-01-02T03:04:05Z";
+
+fn args(options: &[(&str, &Path)], env: &[(&str, &Path)], native: &[&str]) -> Args {
+    let pairs = |of: &[(&str, &Path)]| {
+        of.iter()
+            .map(|(k, v)| ((*k).to_string(), v.display().to_string()))
+            .collect()
+    };
+    Args {
+        options: pairs(options),
+        env: pairs(env),
+        native_args: native.iter().map(|a| (*a).to_string()).collect(),
+        ..Args::default()
+    }
+}
+
+#[test]
+fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
+    let a = Args::default();
+    let error = |m: &str| json!({ "code": -32000, "message": m });
+    let refused = format!("{QUOTA_REFUSAL} Resets at {SOON}.");
+    assert_eq!(
+        refusal(&error(&refused), false, &a, ""),
+        End::Quota {
+            reset: future(SOON),
+            worked: false
+        }
+    );
+    assert_eq!(
+        refusal(&error(QUOTA_REFUSAL), true, &a, ""),
+        End::Quota {
+            reset: None,
+            worked: true
+        }
+    );
+    for unproven in [
+        "Rate limit reached (429)",
+        "quota exceeded",
+        "Internal error",
+    ] {
+        assert!(
+            matches!(refusal(&error(unproven), false, &a, ""), End::Failed(_)),
+            "{unproven}"
+        );
+    }
+    let long = format!("{QUOTA_REFUSAL}{}", "x".repeat(MAX_QUOTA_MESSAGE));
+    assert!(matches!(
+        refusal(&error(&long), false, &a, ""),
+        End::Failed(_)
+    ));
+    assert_eq!(
+        refusal(&error("Server overloaded"), false, &a, ""),
+        End::Busy
+    );
+    assert!(matches!(
+        refusal(&error("Server overloaded"), true, &a, ""),
+        End::Failed(_)
+    ));
+}
+
+#[test]
+fn a_refusal_gives_its_reset_only_when_it_names_one_time_to_come() {
+    assert_eq!(instant(&format!("back at {SOON}.")), future(SOON));
+    assert!(future(SOON).is_some());
+    for unclear in [
+        format!("{SOON} or {LATER}"),
+        format!("since {PAST}"),
+        "back at 2999-13-02T03:04:05Z".to_string(),
+        "back at 2999-01-02T03:04:05+02:00".to_string(),
+        "soon".to_string(),
+    ] {
+        assert_eq!(instant(&unclear), None, "{unclear}");
+    }
+}
+
+#[test]
+fn the_reset_is_the_latest_of_the_empty_buckets_of_the_models_group() {
+    let bucket = |left: f64, at: &str| json!({ "remaining_fraction": left, "reset_time": at });
+    let usage = |groups: Value| json!({ "status": "SUCCESS", "command": { "name": "usage", "data": { "groups": groups } } });
+    let gemini = |buckets: Value| json!({ "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon", "buckets": buckets });
+    let other = json!({ "description": "Models within this group: Other 1", "buckets": [bucket(0.0, LATER)] });
+    let of = |groups: Value| reset_of(&usage(groups), "gemini-4-neon");
+
+    let both = gemini(json!([
+        bucket(0.0, SOON),
+        bucket(0.0, LATER),
+        bucket(0.5, PAST)
+    ]));
+    assert_eq!(of(json!([both, other])), future(LATER));
+    assert_eq!(
+        of(json!([gemini(json!([
+            bucket(0.0, SOON),
+            bucket(0.5, LATER)
+        ]))])),
+        future(SOON)
+    );
+    for unclear in [
+        json!([gemini(json!([bucket(0.5, SOON)]))]),
+        json!([gemini(json!([bucket(0.0, SOON), bucket(0.0, PAST)]))]),
+        json!([gemini(
+            json!([bucket(0.0, SOON), { "remaining_fraction": 0 }])
+        )]),
+        json!([
+            gemini(json!([bucket(0.0, SOON)])),
+            gemini(json!([bucket(0.0, SOON)]))
+        ]),
+        json!([other]),
+    ] {
+        assert_eq!(of(unclear.clone()), None, "{unclear}");
+    }
+    let mut failed = usage(json!([both]));
+    failed["status"] = json!("ERROR");
+    assert_eq!(reset_of(&failed, "gemini-4-neon"), None);
+}
+
+#[test]
+fn a_tool_of_a_server_outside_the_list_is_not_allowed_in_any_shape() {
+    let server = |name: &str, tools: &[&str]| Server {
+        name: name.into(),
+        transport: Transport::Http { url: String::new() },
+        tools: tools.iter().map(|t| (*t).to_string()).collect(),
+    };
+    let list = [server("daimon", &[]), server("good", &["digest"])];
+    let lazy = |server: &str, tool: &str| json!({ "name": "call_mcp_tool", "rawInput": { "ServerName": server, "ToolName": tool, "Arguments": {} } });
+    for yes in [
+        lazy("daimon", "goal_set"),
+        lazy("good", "digest"),
+        json!({ "name": "call_mcp_tool", "rawInput": { "ServerName": "daimon", "ToolName": "goal_get" } }),
+        json!({ "name": "mcp_daimon_goal_set" }),
+        json!({ "name": "mcp_good_digest" }),
+        json!({ "name": "run_command" }),
+    ] {
+        assert!(allowed(&yes, &list), "{yes}");
+    }
+    for no in [
+        lazy("other", "digest"),
+        lazy("good", "other"),
+        json!({ "name": "mcp_other_digest" }),
+        json!({ "name": "mcp_good_other" }),
+        json!({ "name": "mcp_gooddigest" }),
+        json!({ "name": "call_mcp_tool" }),
+        json!({ "name": "call_mcp_tool", "rawInput": { "ServerName": "good" } }),
+        json!({ "name": "call_mcp_tool", "rawInput": { "ServerName": "good", "ToolName": "digest", "Arguments": [] } }),
+        json!({}),
+    ] {
+        assert!(!allowed(&no, &list), "{no}");
+    }
+}
+
+#[test]
+fn servers_of_the_agents_own_are_found_where_it_looks_for_them() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("repo/sub");
+    let plain = args(&[], &[("HOME", &home)], &["acp"]);
+    let put = |path: &str, text: &str| {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(&path, text).expect("file");
+        path
+    };
+    std::fs::create_dir_all(&workspace).expect("dir");
+    std::fs::create_dir_all(home.join(".gemini/config/plugins")).expect("dir");
+    put(
+        "home/.gemini/config/mcp_config.json",
+        r#"{"mcpServers":{}}"#,
+    );
+    assert_eq!(
+        own_servers(&plain, &workspace),
+        None,
+        "empty places start nothing"
+    );
+
+    for (path, text) in [
+        (
+            "home/.gemini/config/mcp_config.json",
+            r#"{"mcpServers":{"a":{}}}"#,
+        ),
+        ("home/.gemini/config/plugins/p/plugin.json", "{}"),
+        ("repo/.agents/mcp_config.json", "// not plain JSON"),
+        ("repo/sub/_agents/plugins/p/plugin.json", "{}"),
+    ] {
+        let made = put(path, text);
+        let found = own_servers(&plain, &workspace).expect(path);
+        assert!(made.starts_with(&found), "{path}: {}", found.display());
+        std::fs::remove_file(&made).expect("file");
+        if path.ends_with("plugin.json") {
+            std::fs::remove_dir(made.parent().expect("parent")).expect("dir");
+        }
+    }
+
+    put(
+        "home/.gemini/config/mcp_config.json",
+        r#"{"mcpServers":{"a":{}}}"#,
+    );
+    let empty = dir.path().join("empty");
+    let isolated = ["acp", "--gemini-dir", &empty.display().to_string()].map(str::to_string);
+    let isolated = args(
+        &[],
+        &[("HOME", &home)],
+        &isolated.each_ref().map(String::as_str),
+    );
+    assert_eq!(own_servers(&isolated, &workspace), None);
+}
+
+#[test]
+fn an_image_is_read_by_its_digest_and_checked() {
+    let dir = tempfile::tempdir().expect("dir");
+    let a = args(&[("attachments", dir.path())], &[], &[]);
+    let put = |bytes: &[u8]| {
+        let hex = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(dir.path().join(&hex), bytes).expect("file");
+        hex
+    };
+    let attachment = |media_type: &str, hex: &str| Attachment {
+        name: "p".into(),
+        media_type: media_type.into(),
+        bytes: 1,
+        digest: format!("sha256:{hex}"),
+    };
+    let picture = attachment("image/png", &put(b"pixels"));
+    let voice = attachment("audio/ogg", "0");
+    assert_eq!(
+        images(&a, [&picture, &voice].into_iter()),
+        Ok(vec![
+            json!({ "type": "image", "mimeType": "image/png", "data": "cGl4ZWxz" })
+        ])
+    );
+    assert_eq!(
+        images(&Args::default(), [&voice].into_iter()),
+        Ok(Vec::new())
+    );
+
+    let refused = |of: &[&Attachment], why: &str| {
+        let e = images(&a, of.iter().copied()).expect_err(why);
+        assert!(e.contains(why), "{e}");
+    };
+    refused(
+        &[&attachment("image/png", &"0".repeat(64))],
+        "not in the directory",
+    );
+    refused(&[&attachment("image/png", "../secret")], "not a SHA-256");
+    refused(&[&picture; MAX_IMAGES + 1], "over 8 images");
+    let half = vec![0; 3 * 1024 * 1024];
+    let big = attachment("image/jpeg", &put(&half));
+    refused(&[&big, &big], "4 MiB");
+    std::fs::write(dir.path().join(&picture.digest[7..]), b"changed").expect("file");
+    refused(&[&picture], "does not have this digest");
+    assert!(images(&Args::default(), [&picture].into_iter()).is_err());
+}

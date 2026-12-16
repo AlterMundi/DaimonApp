@@ -32,8 +32,9 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     name, the turn runs, and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
-    nobody writes to holds no turn. Every other profile refuses to start with a
-    list, even an empty one, the entry's check included.
+    nobody writes to holds no turn. Every profile but Codex's and Antigravity's
+    (K25) refuses to start with a list, even an empty one, the entry's check
+    included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
     without any value of the list.
@@ -57,6 +58,23 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
 K19 The console's stop hook runs before its transcript holds the last message
     of a turn that had already spoken: the outcome carries both, once (#1687).
+K25 With an owner's list Antigravity gets the servers of it, and permission for
+    their tools only, whether it calls them by name or through call_mcp_tool;
+    where it would start servers of its own it is not started (#1629, #1620).
+K26 Antigravity gets the standing identity at system rank at every start, resume
+    and workspace change, never in a prompt; one that cannot take it there is
+    not opened (#1629).
+K27 The model and the effort chosen for Antigravity are selected at start,
+    resume and restart; a choice it does not apply opens nothing (#1629).
+K28 What Antigravity does with no prompt open is published once, with the one
+    turn that can have started it, or with none. A prompt committed meanwhile
+    waits for its end, and an interrupt takes that prompt back; text cut by the
+    end of the adapter is kept. Goose and Muse are as before (#1629).
+K29 Antigravity's quota refusal is told with its reset, from the refusal or from
+    `agy usage`; after any activity, or with another error, nothing is sent
+    again by itself (#1629).
+K30 The images of a message reach Antigravity; one that is not at hand refuses
+    the turn before work (#1629).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -483,7 +501,7 @@ def listed(root):
 def k9_refused():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
     try:
-        for route in [r for r in ROUTES if r != 'codex']:
+        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity')]:
             for check in ([], ['--check-config']):
                 cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
                        *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
@@ -824,8 +842,249 @@ def k19():
         shutil.rmtree(root, ignore_errors=True)
 
 
+class Agy:
+    """One adapter of the route with its state, and what its agent recorded."""
+
+    def __init__(self, extra=(), route='acp-antigravity'):
+        self.route, self.extra = route, extra
+        self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-agy-'))
+        self.state, self.ws = self.root / 'state', self.root / 'ws'
+        self.ws.mkdir()
+        self.seen, self.w = [], None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.w:
+            self.w.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def open(self, native=None, extra=None):
+        if self.w:
+            self.w.close()
+        with open(self.root / 'stderr', 'a') as err:
+            self.w = Worker(self.route, str(self.state), 'h', self.extra if extra is None else extra, err)
+        self.w.send(open_req(str(self.ws), native))
+        got = []
+        end = time.time() + 20
+        while time.time() < end and not any(e['event'] in ('opened', 'open_failed') for e in got):
+            self.w.wait('opened', 0.2, got)
+        self.seen += got
+        return next(e for e in got if e['event'] in ('opened', 'open_failed'))
+
+    def submit(self, tid, text, attachments=()):
+        prepare, commit = turn(tid, text)
+        prepare['inputs'][0]['attachments'] = list(attachments)
+        self.w.send(prepare)
+        self.w.send(commit)
+
+    def outcome(self, tid, timeout=20):
+        end = time.time() + timeout
+        while time.time() < end:
+            got = self.w.wait('outcome', 0.2, self.seen)
+            if got and got['turn'] == tid:
+                return got['result']
+        raise AssertionError(f'no outcome of {tid}: {self.seen}')
+
+    def run(self, tid, text, attachments=()):
+        self.submit(tid, text, attachments)
+        return self.outcome(tid)
+
+    def watch(self, seconds):
+        self.w.wait('never', seconds, self.seen)
+
+    def late(self):
+        return [(e.get('turn'), e['text']) for e in self.seen if e['event'] == 'late_text']
+
+    def record(self):
+        return json.loads(next(self.state.glob('native-*.json')).read_text())
+
+
+def answer(result):
+    return [p['text'] for p in result.get('parts', [])]
+
+
+def k25():
+    with Agy() as a:
+        servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
+        servers[0]['harnesses'] = ['antigravity']
+        a.extra = ['--mcp-servers', owner_list(a.root, servers), '--env', f'HOME={a.root}']
+        native = a.open()['native_session']
+        a.run('t1', 'Work [fixture:asks=daimon/goal_get+good/digest+good/other+elsewhere/x]')
+        yes, no = ['allow_once'] * 2, ['reject_once'] * 2
+        assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': 'reject_once', 'daimon/goal_get': yes,
+                                       'good/digest': yes, 'good/other': no, 'elsewhere/x': no}, a.record()['asked']
+        given = ['daimon', 'good', 'leaky', 'plain', 'remote']
+        assert a.record()['argv'] == ['--include-default-customizations=false'], a.record()['argv']
+        a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        a.open(native)
+        assert [(m, names) for m, _, names in a.record()['opened']] == [
+            ('session/new', given), ('session/load', given), ('session/load', given)], a.record()['opened']
+        report = {s['name']: s['state'] for s in json.loads((a.state / 'mcp-servers.json').read_text())['servers']}
+        assert report['good'] == 'configured' and report['exposed'] == 'left_out' and report['elsewhere'] == 'not_selected', report
+        own = a.ws / '.agents' / 'mcp_config.json'
+        own.parent.mkdir()
+        own.write_text('{"mcpServers": {"mine": {"command": "true"}}}')
+        refused = a.open(native)
+        assert str(own) in refused.get('reason', ''), refused
+        # Without a list the agent runs as it is configured, and asks in vain.
+        assert a.open(native, [])['event'] == 'opened'
+        a.run('t2', 'Work [fixture:asks=mine/x]')
+        assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k26():
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+        a.run('t2', 'After its process died')
+        a.open(native)
+        a.run('t3', 'After a restart')
+        r = a.record()
+        assert [(m, who) for m, who, _ in r['opened']] == [('session/new', 'k@body'), *[('session/load', 'k@body')] * 3], r['opened']
+        assert len(r['history']) == 3 and not [h for h in r['history'] if 'k@body' in h['text']], r['history']
+    with Agy(['--native-arg', '--no-append']) as a:
+        refused = a.open()
+        assert 'system rank' in refused.get('reason', ''), refused
+
+
+def k27():
+    chosen = ['--option', 'model=gemini-4-carbon', '--option', 'effort=high']
+    with Agy(chosen) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+        a.run('t2', 'After its process died')
+        a.open(native, ['--option', 'model=gemini-4-neon', '--option', 'effort=low'])
+        a.run('t3', 'With another choice')
+        used = [(p['config']['model'], p['config']['thought_level']) for p in a.record()['prompts']]
+        assert used == [('gemini-4-carbon', 'high')] * 2 + [('gemini-4-neon', 'low')], used
+        refused = a.open(native, ['--option', 'model=no-such'])
+        assert 'model no-such' in refused.get('reason', ''), refused
+
+
+def k28():
+    with Agy() as a:
+        native = a.open()['native_session']
+        # The next person's message comes while the agent works on its own.
+        first = a.run('t1', 'Remind me [fixture:background=300,wake_slow=1200,wake_text=Time is up]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        second = a.run('t2', 'Another thing')
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], a.late()
+        for text, got in (('Remind me', first), ('Another thing', second)):
+            assert len(answer(got)) == 1 and f'Reply: human:1: {text}' in answer(got)[0], got
+        assert [p['joined'] for p in a.record()['prompts']] == [False, False], 'the prompt went into the agent\'s own turn'
+
+        # A second turn with a tool: whose report it is, nobody knows.
+        a.seen.clear()
+        a.run('t3', 'Also this [fixture:background=200,wake_text=Whose]')
+        a.watch(4.5)  # a message is whole once nothing follows it for a while
+        assert a.late() == [(None, 'Looking'), (None, 'Whose')], a.late()
+
+        # An interrupt takes a waiting prompt back, and stops the agent's turn.
+        a.seen.clear()
+        a.run('t4', 'Again [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        a.submit('t5', 'Never mind')
+        time.sleep(0.5)
+        a.w.send({'op': 'interrupt', 'turn': 't5'})
+        assert a.outcome('t5', 5)['result'] == 'interrupted', a.seen
+        time.sleep(0.5)  # the cancelled tool reports its end, which is no new turn
+        a.submit('t6', 'Go on')
+        a.outcome('t6', 5)
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+
+        # After a restart the session may still wake for an earlier turn.
+        a.open(native)
+        a.watch(0.5)  # what the journal kept is told again
+        a.seen.clear()
+        a.run('t7', 'Last [fixture:background=200,wake_text=Unknown]')
+        a.watch(4.5)
+        assert a.late() == [(None, 'Looking'), (None, 'Unknown')], a.late()
+
+    with Agy() as a:
+        # The agent dies in its own turn, with a prompt waiting: not sent, said so.
+        a.open()
+        a.run('t1', 'Remind me [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        a.submit('t2', 'Another thing')
+        time.sleep(0.5)
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
+        assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
+
+    for route in ('acp-goose', 'acp-muse'):
+        with Agy(route=route) as a:
+            a.open()
+            a.run('t1', 'Hello [fixture:background=200]')
+            a.watch(1)
+            assert a.late() == [], a.late()
+
+
+def k28_cut():
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Remind me [fixture:background=200,wake_text=Cut,wake_stall]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        time.sleep(0.5)  # 'Cut' is on its way: no more of it comes
+        a.w.p.stdin.close()
+        a.w.p.wait(15)
+        a.seen.clear()
+        a.open(native)
+        a.watch(0.5)
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Cut')], a.late()
+
+
+def k29():
+    soon, later = int(time.time()) + 3600, int(time.time()) + 7200
+    def utc(t):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
+    with Agy() as a:
+        a.open()
+        (a.state / 'usage.json').write_text(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [
+            {'description': 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+             'buckets': [{'remaining_fraction': 0, 'reset_time': utc(later)}, {'remaining_fraction': 0.4, 'reset_time': utc(soon)}]},
+            {'description': 'Models within this group: Other', 'buckets': [{'remaining_fraction': 0, 'reset_time': utc(soon)}]}]}}}))
+        quota = {'result': 'refused_before_work', 'reason': 'quota'}
+        assert a.run('t1', 'A [fixture:quota_once]') == {**quota, 'reset': later * 1000}, a.seen
+        said = f'You have exhausted your quota on this model. It resets at {utc(soon)}.'
+        assert a.run('t2', f'B [fixture:refuse={said}]') == {**quota, 'reset': soon * 1000}, a.seen
+        (a.state / 'usage.json').unlink()
+        assert a.run('t3', 'C [fixture:quota_once]') == {**quota, 'reset': None}, a.seen
+        for tid, how in (('t4', 'quota_after_work'), ('t5', 'quota_after_work=thought')):
+            got = a.run(tid, f'{tid} [fixture:{how}]')
+            assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+        assert a.run('t6', 'D [fixture:refuse=Rate limit reached (429)]') == {'result': 'uncertain'}, a.seen
+
+
+def k30():
+    with Agy() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        a.extra = ['--option', f'attachments={originals}']
+        a.open()
+        picture = b'\x89PNG not really'
+        digest = hashlib.sha256(picture).hexdigest()
+        (originals / digest).write_bytes(picture)
+
+        def attached(d):
+            return [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + d}]
+        assert a.run('t1', 'Look', attached(digest))['result'] == 'completed'
+        a.run('t2', 'And without')
+        assert a.run('t3', 'Lost', attached('0' * 64)) == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
+        r = a.record()
+        assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
+
+
 def main():
-    failed = []
+    only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
@@ -847,7 +1106,16 @@ def main():
                      ('K16 a message whose end is streamed before it is published once', k16),
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
-                     ('K19 the last message of a console that stops before writing it is kept', k19)]:
+                     ('K19 the last message of a console that stops before writing it is kept', k19),
+                     ('K25 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k25),
+                     ('K26 Antigravity has its identity at system rank, also after a resume', k26),
+                     ('K27 Antigravity runs the chosen model and effort', k27),
+                     ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
+                     ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
+                     ('K29 Antigravity\'s quota refusal is told with its reset', k29),
+                     ('K30 images reach Antigravity', k30)]:
+        if not name.startswith(only):
+            continue
         try:
             fn()
             print('PASS', name, flush=True)

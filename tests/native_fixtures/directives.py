@@ -31,7 +31,12 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'stop_first',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
-        'work_first', 'tool_ms'}
+        'work_first', 'tool_ms',
+        # #1629, Antigravity's face: `asks` asks permission for these MCP
+        # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
+        # `refuse` refuses the prompt once with this message; with
+        # wake_stall the work in the background never ends by itself.
+        'asks', 'refuse', 'wake_stall'}
 
 
 def parse(text):

@@ -233,6 +233,11 @@ pub trait Backend {
     fn yield_writer(&mut self, _kit: &mut Kit, _handover: Option<&str>) -> Option<String> {
         None
     }
+    /// Takes the files of the next prompt, before anything is promised about
+    /// it: an error refuses the turn before work.
+    fn attach(&mut self, _kit: &mut Kit, _inputs: &[TurnInput]) -> Result<(), String> {
+        Ok(())
+    }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// Writes a steer; `Err` means proven not sent.
@@ -1088,6 +1093,8 @@ impl<B: Backend> Driver<B> {
             // No outcome before the grace: the next worker reports what it finds.
             self.journal.busy = Some(a.id);
         }
+        // What the session was still writing outside any turn is kept.
+        self.outside_over();
         self.save();
         self.b.shutdown(&mut self.kit);
         drop(self.lock.take());
@@ -1434,7 +1441,8 @@ impl<B: Backend> Driver<B> {
             self.save();
             std::process::exit(3);
         }
-        if let Err(e) = self.b.revive(&mut self.kit) {
+        let ready = self.b.revive(&mut self.kit);
+        if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
             eprintln!("native unavailable: {e}");
             Kit::emit(&AdapterEvent::Outcome {
                 turn,

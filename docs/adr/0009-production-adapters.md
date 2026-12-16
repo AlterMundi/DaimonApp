@@ -71,7 +71,15 @@ cannot act out.
    command is configuration. ACP has no instruction channel, so the standing
    identity leads the first prompt of each native session. MiniMax Code
    steers through its `mcode/session/steer` extension; the others declare no
-   steer.
+   steer. Antigravity (#1629) takes the identity at system rank
+   (`_meta.antigravity.systemPrompt.append`), the model and the effort by
+   `session/set_config_option` and images, and it also wakes by itself between
+   prompts. ACP marks no end for such a turn: it is over after 3 s without
+   anything (20 s after a tool or a thought), and a prompt committed meanwhile
+   waits. Its text belongs to the one turn that ran tools since the process
+   started; with none or several, or after a resume, it is kept without an
+   owner. Only its exact quota sentence, before any activity, is a refusal
+   that may be sent again.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server and a fake ACP agent. Each acts out the directives
@@ -87,6 +95,7 @@ cannot act out.
 8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
+   (Antigravity: refuses to start where it would find any)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
 
 ## Consequences
