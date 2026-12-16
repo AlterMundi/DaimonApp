@@ -1,0 +1,144 @@
+//! #1633: a turn under way when the core or its worker goes away belongs to
+//! the worker that runs it. The next core asks it to stop, and says it
+//! stopped only when its session is open again or its outcome is known.
+
+mod common;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{
+    AdapterEvent, CONTRACT_VERSION, Descriptor, IdentityCheck, RecoveredTurn, Request,
+};
+use daimon_core::ids::{OriginalId, SessionId, TurnId};
+use daimon_core::model::{InterruptCause, Spend, TurnResult};
+
+/// A core that starts again with a turn of the one before under way.
+fn restarted(dir: &tempfile::TempDir, later: u64) -> (Sim, SessionId, TurnId, OriginalId) {
+    let path = dir.path().join("core.sqlite");
+    let store = daimon_core::Store::open(&path).unwrap();
+    let mut s = Sim::with(config(), store, caps());
+    let sid = s.conversation("c1", "x");
+    let original = s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    let now = s.now + later;
+    drop(s);
+    let s = Sim::reopen(&path, config(), caps(), now);
+    (s, sid, turn, original)
+}
+
+fn stop(s: &mut Sim) {
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+}
+
+fn stop_state(s: &Sim) -> Option<String> {
+    s.obs().conversations[0].stop_state.clone()
+}
+
+fn up(s: &mut Sim, sid: &SessionId) {
+    let descriptor = Descriptor {
+        contract: CONTRACT_VERSION,
+        harness: "x".into(),
+        version: "v1".into(),
+        profile: "sim".into(),
+        capabilities: caps(),
+    };
+    s.event(sid, AdapterEvent::Descriptor { descriptor });
+    assert!(s.take_open(sid));
+}
+
+fn opened(s: &mut Sim, sid: &SessionId, turn: &TurnId, outcome: Option<TurnResult>) {
+    s.event(
+        sid,
+        AdapterEvent::Opened {
+            native_session: format!("native-{sid}"),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: vec![RecoveredTurn {
+                turn: turn.clone(),
+                attempts: Vec::new(),
+                outcome,
+                stopped_early: None,
+            }],
+        },
+    );
+}
+
+fn asked(s: &mut Sim, sid: &SessionId) -> bool {
+    s.take_request(sid, |r| matches!(r, Request::Interrupt { .. }))
+        .is_some()
+}
+
+#[test]
+fn a_stop_after_a_crash_is_confirmed_by_the_next_open_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, original) = restarted(&dir, 0);
+    stop(&mut s);
+    assert!(!asked(&mut s, &sid), "there is no worker to ask yet");
+    up(&mut s, &sid);
+    assert!(asked(&mut s, &sid), "the new worker passes the stop on");
+    // Neither the grace nor the end of the new worker says anything of the
+    // writer that has the turn.
+    s.advance(5_000);
+    assert!(s.ended.is_empty());
+    s.exit(&sid);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    up(&mut s, &sid);
+    assert!(asked(&mut s, &sid));
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    opened(&mut s, &sid, &turn, None);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&original), "interrupted");
+}
+
+#[test]
+fn a_stop_reaches_a_worker_that_already_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, original) = restarted(&dir, 0);
+    up(&mut s, &sid);
+    assert!(!asked(&mut s, &sid));
+    stop(&mut s);
+    assert!(asked(&mut s, &sid));
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    // The session does not open, and the worker knows the writer is gone.
+    let reason = "no such session".to_string();
+    s.event(&sid, AdapterEvent::OpenFailed { reason });
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    let ended = TurnResult::interrupted(InterruptCause::WorkerEnded);
+    s.outcome(&sid, &turn, ended);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+    assert_eq!(s.outcome_of(&original), "interrupted");
+}
+
+#[test]
+fn a_worker_that_ends_by_itself_confirms_no_stop() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "x");
+    s.say("c1", "Work");
+    let (turn, _) = s.start(&sid);
+    stop(&mut s);
+    s.exit(&sid);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopping"));
+    up(&mut s, &sid);
+    opened(&mut s, &sid, &turn, None);
+    assert_eq!(stop_state(&s).as_deref(), Some("stopped"));
+}
+
+#[test]
+fn the_deadline_of_a_turn_kept_over_a_restart_counts_its_silence_anew() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, sid, turn, _) = restarted(&dir, 60_000);
+    up(&mut s, &sid);
+    s.advance(9_000);
+    assert!(!asked(&mut s, &sid), "stopped for the time without a core");
+    let work = AdapterEvent::Work {
+        turn,
+        spend: Spend::default(),
+    };
+    s.event(&sid, work);
+    s.advance(9_000);
+    assert!(!asked(&mut s, &sid), "its owner showed work");
+    s.advance(2_000);
+    assert!(asked(&mut s, &sid), "a silent turn has a deadline");
+}

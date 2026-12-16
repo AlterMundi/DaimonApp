@@ -2,7 +2,6 @@
 //! the harness acknowledged and how each turn ended. It survives the worker
 //! and is the evidence reported when the core reopens the session.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
@@ -136,14 +135,6 @@ impl Journal {
         let body = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, body)?;
         std::fs::rename(&tmp, path)
-    }
-
-    /// Takes the one-writer lock of a native session, waiting for a
-    /// previous worker of the same session to finish.
-    pub fn lock(state_dir: &Path, native: &str) -> std::io::Result<File> {
-        let f = File::create(state_dir.join(format!("adapter-{}.lock", safe(native))))?;
-        f.lock()?;
-        Ok(f)
     }
 
     /// The turn's record.

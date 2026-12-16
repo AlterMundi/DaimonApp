@@ -12,19 +12,24 @@ use crate::bridge;
 
 fn tools() -> Value {
     let obj = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required });
+    // What a call may touch: only the core's own records of this conversation,
+    // and the core checks every call. A harness that asks before unannotated
+    // tools (Codex, refused under `never`) runs these without asking.
+    let reads = json!({ "readOnlyHint": true, "openWorldHint": false });
+    let writes = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
     json!([
-        { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status).",
+        { "name": "goal_get", "description": "Read this conversation's goal (objective, revision, status).", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
-        { "name": "goal_set", "description": "Set or replace this conversation's goal.",
+        { "name": "goal_set", "description": "Set or replace this conversation's goal.", "annotations": writes,
           "inputSchema": obj(json!({ "objective": { "type": "string" } }), &["objective"]) },
-        { "name": "goal_clear", "description": "Mark this conversation's goal complete.",
+        { "name": "goal_clear", "description": "Mark this conversation's goal complete.", "annotations": writes,
           "inputSchema": obj(json!({}), &[]) },
-        { "name": "consult", "description": "Consult another conversation on behalf of the original being answered; its answer returns to this conversation.",
+        { "name": "consult", "description": "Consult another conversation on behalf of the original being answered; its answer returns to this conversation.", "annotations": writes,
           "inputSchema": obj(json!({
               "to": { "type": "string" }, "question": { "type": "string" },
               "scope": { "type": "string", "enum": ["conversation", "arbiter"] },
               "visibility": { "type": "string", "enum": ["private", "shared"] } }), &["to", "question"]) },
-        { "name": "status", "description": "Check that this session's adapter is reachable.",
+        { "name": "status", "description": "Check that this session's adapter is reachable.", "annotations": reads,
           "inputSchema": obj(json!({}), &[]) },
     ])
 }

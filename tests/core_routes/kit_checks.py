@@ -57,6 +57,20 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
 K19 The console's stop hook runs before its transcript holds the last message
     of a turn that had already spoken: the outcome carries both, once (#1687).
+K20 A thread still held by the app-server of a worker that died is waited for
+    (Codex: "already has an active writer"); any other refusal fails the open.
+K21 The worker whose core died keeps its turn. A frozen one is ended, with its
+    harness, before the next worker opens, and the turn it ran never ends
+    later; one that still has a core is never ended, whatever the next asks.
+K22 A harness that outlives its killed worker is ended before the next worker
+    opens; so is a turn that the new core does not know.
+K23 Codex's requests to approve a command or a file change are declined.
+K24 While no core hears it, nobody can read the first words: a turn that its
+    worker keeps is refused no tool for them, none waits, and it is not steered.
+K25 A turn's outcome that the journal cannot take stays with its worker, also
+    when its core is gone: the answer is recovered once the disk writes again.
+    Where it never does, a Stop (or a core that waits for no turn) still ends
+    that worker, which says what is lost.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -65,7 +79,9 @@ import json
 import os
 import pathlib
 import queue
+import resource
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -80,10 +96,11 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL):
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
                                    '--state-dir', state, *adapter_args(route), *extra],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={},
+                                  preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -117,9 +134,6 @@ class Worker:
             self.p.wait(10)
         except Exception:  # noqa: BLE001
             self.p.kill()
-
-
-ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
 
 
 def open_req(ws, native=None, conversation='c'):
@@ -824,6 +838,241 @@ def k19():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k20():
+    def body(w, state, ws, native):
+        for r in turn('t1', 'One'):
+            w.send(r)
+        assert w.wait('outcome', 10), 'no outcome'
+        w.close()
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('3')
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send(open_req(str(ws), native))
+            got = again.wait('opened', 10)
+            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
+def ends(state):
+    """The marked turns that a fixture harness ran to their end."""
+    path = pathlib.Path(state) / 'soak-events.jsonl'
+    return [e for e in map(json.loads, path.read_text().splitlines()) if e['kind'] == 'terminal'] if path.exists() else []
+
+
+def started_at(pid):
+    """When this process started; None when it does not run."""
+    try:
+        fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except OSError:
+        return None
+    return None if fields[0] == 'Z' else fields[19]
+
+
+def below(pid):
+    """Every process below this one, with its start."""
+    found = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+    return [x for c in found for x in [(c, started_at(c)), *below(c)]]
+
+
+def left(tree):
+    return [pid for pid, start in tree if start and started_at(pid) == start]
+
+
+def left_turn(route, text, body):
+    """A worker runs a turn; `body` gets it, what opens the next worker, the
+    state directory and the native session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-left-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    log = open(root / 'stderr.txt', 'w')
+    workers = [Worker(route, state, 'h', stderr=log)]
+    a = workers[0]
+    try:
+        a.send(open_req(str(ws)))
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', text)
+        end = time.time() + 10
+        while not (root / 'state' / 'soak-events.jsonl').exists():
+            assert time.time() < end, f'{route}: the turn did not start'
+            time.sleep(0.05)
+
+        def following(recovering, stop=False, before=None):
+            b = Worker(route, state, 'h', before=before)
+            workers.append(b)
+            b.send({**open_req(str(ws), native), 'recovering': recovering})
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't1'})
+            return b
+        body(a, following, state)
+    finally:
+        log.close()
+        for w in workers:
+            if w.p.poll() is None:
+                w.p.send_signal(signal.SIGCONT)
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k21():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+        def frozen(a, following, state, route=route):
+            tree = below(a.p.pid)
+            a.p.send_signal(signal.SIGSTOP)
+            a.p.stdin.close()
+            b = following(['t1'], stop=True)
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            got = b.wait('opened', 15)
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            assert not left(tree), f'{route}: opened beside {left(tree)}'
+            time.sleep(7)
+            assert not ends(state), f'{route}: the turn went on after its stop'
+        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+
+    def attached(a, following, state):
+        b = following(['t1'], stop=True)
+        out = a.wait('outcome', 20)
+        assert out and out['result']['result'] == 'completed', f'a live owner was disturbed: {out}'
+        assert b.wait('opened', 1) is None, 'opened beside a live owner'
+        a.close()
+        assert b.wait('opened', 10), 'never opened'
+    left_turn('codex', 'Work [fixture:slow=9000,soak=attached]', attached)
+
+
+def k22():
+    def killed(a, following, state):
+        tree = below(a.p.pid)
+        a.p.kill()
+        a.p.wait()
+        time.sleep(0.5)
+        assert left(tree), 'the fixture did not outlive its worker'
+        b = following(['t1'])
+        assert b.wait('opened', 10), 'did not open'
+        assert not left(tree), f'opened beside the harness of a dead worker: {left(tree)}'
+        time.sleep(5)
+        assert not ends(state), 'the turn of a dead worker went on'
+    # Under the supervisor the whole tree is the harness, as without it.
+    for route in ('acp-qwen', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=5000,soak=killed,deaf]', killed)
+
+    def unknown(a, following, state):
+        a.p.stdin.close()
+        b = following([])
+        assert b.wait('opened', 5), 'waited for a turn nobody asks for'
+        assert not ends(state)
+    for route in ('acp-qwen', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k23():
+    def body(w, state, ws, native):
+        submit(w, 't1', 'Try [fixture:approval]')
+        assert w.wait('outcome', 15), 'no outcome'
+        said = [m['result'] for m in json.loads((pathlib.Path(state) / 'approval.json').read_text())]
+        assert said == [{'decision': 'decline'}] * 2, said
+    codex_turns(body)
+
+
+def k24():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-minimax'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        a = Worker(route, state, 'h')
+        b = None
+        try:
+            a.send(open_req(str(ws)))
+            native = a.wait('opened', 30)['native_session']
+            # The core dies with its commit: the tool is called after that.
+            submit(a, 't1', 'Build [fixture:work_first=mute,slow=1500]')
+            a.p.stdin.close()
+            assert a.p.wait(15) == 0, f'{route}: {a.p.returncode}'
+            b = Worker(route, state, 'h')
+            b.send({**open_req(str(ws), native), 'recovering': ['t1']})
+            got = b.wait('opened', 30)
+            assert got and (got['recovered'][0]['outcome'] or {}).get('result') == 'completed', f'{route}: {got}'
+            did = [e for p in pathlib.Path(state).glob('native-*.json') for e in json.loads(p.read_text()).get('effects', [])]
+            assert did and did[0]['refusals'] == 0, f'{route}: {did}'
+            assert not steers(state), f'{route}: {steers(state)}'
+        finally:
+            for w in (a, b):
+                if w and w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k25():
+    def broken(a, state):
+        """The core leaves, the journal cannot be written, the turn ends."""
+        a.p.stdin.close()
+        tmp = next(pathlib.Path(state).glob('adapter-*.json')).with_suffix('.tmp')
+        end = time.time() + 10
+        while not tmp.is_dir():
+            try:
+                tmp.mkdir()
+            except FileExistsError:
+                assert time.time() < end, 'the journal is never at rest'
+        while not ends(state):
+            assert time.time() < end, 'the turn did not end'
+            time.sleep(0.05)
+        time.sleep(1.5)
+        return tmp
+
+    text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+        def restored(a, following, state, route=route):
+            tmp = broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'])
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            result = got and got['recovered'][0]['outcome']
+            assert result and [p['text'] for p in result.get('parts', [])] == ['The kept answer'], f'{route}: {got}'
+            assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
+        left_turn(route, text, restored)
+
+    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
+        def never(a, following, state, route=route, waits=waits):
+            broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'] if waits else [], stop=waits)
+            assert b.wait('opened', 12), f'{route}: nobody can end the worker'
+            assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
+            said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
+            assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
+        left_turn(route, text, never)
+
+
+def k25_short():
+    """A worker that can write only the start of what names it, and nothing
+    of its journal, is still found by the next one."""
+    def short(a, following, state, waits):
+        record = json.loads(next(pathlib.Path(state).glob('adapter-*.owner')).read_text())
+        size = len(json.dumps({**record, 'natives': []}, separators=(',', ':'))) + 8
+        assert a.wait('outcome', 20), 'the turn did not end'
+        a.close()
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+        b = following(['t1'], before=limit)
+        assert b.wait('opened', 20), 'the limited worker did not open'
+        b.p.stdin.close()
+        c = following(['t1'] if waits else [], stop=waits)
+        assert c.wait('opened', 12), f'nobody can end the worker (waits: {waits})'
+        assert b.p.wait(1) == 5, f'it did not leave by itself: {b.p.returncode}'
+
+    for waits in (True, False):
+        left_turn('codex', 'Work [fixture:slow=300,soak=journal]',
+                  lambda a, following, state, waits=waits: short(a, following, state, waits))
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -847,7 +1096,14 @@ def main():
                      ('K16 a message whose end is streamed before it is published once', k16),
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
-                     ('K19 the last message of a console that stops before writing it is kept', k19)]:
+                     ('K19 the last message of a console that stops before writing it is kept', k19),
+                     ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K23 a Codex approval request is declined', k23),
+                     ('K24 a turn whose core died is refused no tool and asked for no words', k24),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 a worker that could not finish writing who it is can still be ended', k25_short)]:
         try:
             fn()
             print('PASS', name, flush=True)

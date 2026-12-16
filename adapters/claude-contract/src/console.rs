@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
+use daimon_core::process::ProcessId;
 use serde_json::{Value, json};
 
 use crate::transcript;
@@ -274,7 +275,7 @@ impl Console {
                 Ok(())
             }
             _ if self.alive() => {
-                self.tmux(&["kill-server"]);
+                self.close();
                 Err("unconfirmed".into())
             }
             _ => Err("the console did not start in the workspace".into()),
@@ -590,7 +591,7 @@ impl Console {
             return Err(format!("{workspace} is not a directory"));
         }
         let old = self.workspace.clone();
-        self.tmux(&["kill-server"]);
+        self.close();
         let moved = self
             .transcript
             .as_deref()
@@ -632,12 +633,42 @@ impl Console {
             .map_or(0, |m| m.len());
     }
 
-    pub fn kill(&mut self, _kit: &mut Kit) {
+    /// The console's own tmux server.
+    fn server(&self) -> Option<ProcessId> {
+        Command::new(&self.tmux)
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["display-message", "-p", "#{pid}"])
+            .env_clear()
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .and_then(ProcessId::of)
+    }
+
+    /// Closes the console in order. tmux answers before its server is gone,
+    /// and a console started meanwhile would meet the one that is ending.
+    fn close(&self) {
+        let server = self.server();
         self.tmux(&["kill-server"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.as_ref().is_some_and(ProcessId::runs) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ends the console and everything it runs, and sees it end.
+    pub fn kill(&mut self, _kit: &mut Kit) {
+        if !self
+            .server()
+            .is_some_and(|p| p.terminate(Duration::from_secs(2)))
+        {
+            self.tmux(&["kill-server"]);
+        }
     }
 
     pub fn reset(&mut self, kit: &mut Kit) {
-        self.tmux(&["kill-server"]);
+        self.kill(kit);
         self.survived = false;
         let ws = self.workspace.clone();
         let resume = self.transcript.is_some();
