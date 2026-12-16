@@ -347,7 +347,8 @@ pub(super) async fn command(
         let fields: Vec<&str> = selected.split_whitespace().collect();
         // An optional fifth field from newer forwarders describes the reply:
         // at=<UTC seconds it was produced>, first=<source of its first part>
-        // (later parts of one long reply), prompt=1 (someone typed in the console).
+        // (later parts of one long reply), prompt=1 (someone typed in the console),
+        // steer=<correction>,session=<native session> (that correction's marked reply).
         let (chat, thread, source, text, meta) = match fields.as_slice() {
             [chat, thread, source, text] => (*chat, *thread, *source, *text, ""),
             [chat, thread, source, text, meta] => (*chat, *thread, *source, *text, *meta),
@@ -359,6 +360,28 @@ pub(super) async fn command(
             "Console output source must be a UUID"
         );
         let text = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(text)?)?;
+        if let Some(steer) = meta.steer {
+            let native = meta
+                .session
+                .context("A correction's reply needs its native session")?;
+            anyhow::ensure!(text.len() <= 65536, "Correction reply is too long");
+            let key = crate::models::SessionKey::new(chat.parse()?, Some(thread.parse()?));
+            let (receipt, deliveries) = app.shared.store.recover_unsent_claude_correction(
+                key,
+                human,
+                steer,
+                native,
+                source.parse()?,
+                &text,
+            )?;
+            if receipt == crate::store::topic_publications::ConsoleReceipt::New {
+                super::topic_publications::wake(app.shared.clone(), key);
+                routing::publish_results(app, human, deliveries);
+            }
+            return Ok(
+                serde_json::json!({"queued": receipt.retained(), "receipt": receipt.name()}),
+            );
+        }
         anyhow::ensure!(
             !text.trim().is_empty() && text.chars().count() <= 4000,
             "Console output must be 1-4000 characters"
@@ -371,17 +394,18 @@ pub(super) async fn command(
         let loop_stop = guard.open.map(|trip| serde_json::json!({"trip": trip}));
         if guard.suppress {
             return Ok(
-                serde_json::json!({"queued": false, "suppressed": true, "loop_stop": loop_stop}),
+                serde_json::json!({"queued": false, "suppressed": true, "receipt": "suppressed", "loop_stop": loop_stop}),
             );
         }
-        let queued = app
+        let receipt = app
             .shared
             .store
             .topic_console_output(key, human, source, &text)?;
-        if queued {
+        if receipt.retained() {
             super::topic_publications::wake(app.shared.clone(), key);
         }
-        let mut reply = serde_json::json!({"queued": queued});
+        let mut reply =
+            serde_json::json!({"queued": receipt.retained(), "receipt": receipt.name()});
         if let Some(loop_stop) = loop_stop {
             reply["loop_stop"] = loop_stop;
         }
