@@ -793,9 +793,10 @@ pub struct Goal {
     pub updated_by: Author,
     /// When.
     pub updated_at: Timestamp,
-    /// The adapter's brake stopped continuing this revision (repetition or
-    /// spend without progress). The goal keeps its status: only an explicit
-    /// decision completes it; a new revision continues again.
+    /// The brake, the adapter's or the core's, stopped continuing this
+    /// revision (repetition or spend without progress). The goal keeps its
+    /// status: only an explicit decision completes it; a human message or a
+    /// new external result lifts it (#1636).
     #[serde(default)]
     pub braked: Option<Brake>,
 }
@@ -977,6 +978,36 @@ pub struct Conversation {
     pub reachable: Vec<ConversationId>,
     /// True for an arbiter conversation: it answers each consultation once.
     pub arbiter: bool,
+    /// What it ran on its own since the last outside input (#1636).
+    #[serde(default, skip_serializing_if = "Automatic::is_zero")]
+    pub automatic: Automatic,
+}
+
+/// Turns a conversation ran on its own, with no human message and no new
+/// external result since (the loop brake, #1636).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Automatic {
+    /// Goal continuations.
+    pub continuations: u32,
+    /// Continuations and turns answering a return that consulted again.
+    pub consult_rounds: u32,
+    /// The pause, until something new arrives.
+    pub paused: Option<LoopPause>,
+}
+
+impl Automatic {
+    fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Why a conversation stopped running on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoopPause {
+    /// Why, as shown to the human.
+    pub reason: String,
+    /// When.
+    pub at: Timestamp,
 }
 
 /// Verification state of an identity binding (F11).

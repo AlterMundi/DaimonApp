@@ -849,7 +849,8 @@ fn goal_continues(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
 }
 
 /// The same answer twice without progress: the adapter's brake stops asking
-/// for this revision and says why; the goal stays as it was, not complete.
+/// for this revision and says why; the goal stays as it was, not complete,
+/// and goes on after a human message.
 fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     let mut x = ctx(a, p, c)?;
     let id = x.say(
@@ -887,6 +888,15 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         continuation_turns(&o, "c1") == n,
         "continued after the brake"
     );
+    ensure!(
+        o.conversations.iter().any(|v| v.loop_paused.is_some()),
+        "the pause is not recorded on the conversation"
+    );
+    // A human message lifts the pause (#1636): the goal goes on by itself.
+    x.say("c1", "Go on")?;
+    x.wait("goal continues", Duration::from_secs(10), |o| {
+        continuation_turns(o, "c1") > n
+    })?;
     Ok(())
 }
 

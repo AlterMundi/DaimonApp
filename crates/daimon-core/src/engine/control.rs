@@ -74,6 +74,7 @@ impl Core {
                 stop: None,
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
+                automatic: crate::model::Automatic::default(),
             });
             Ok(())
         })
@@ -244,6 +245,7 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             if conv.stop.take().is_some() {
+                conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
@@ -264,7 +266,10 @@ impl Core {
         objective: String,
         by: Author,
     ) -> Result<GoalView, CoreError> {
-        self.run(now, |core| core.set_goal_inner(conversation, objective, by))
+        self.run(now, |core| {
+            core.outside_input(conversation, &by);
+            core.set_goal_inner(conversation, objective, by)
+        })
     }
 
     fn set_goal_inner(
@@ -337,7 +342,7 @@ impl Core {
         }
     }
 
-    /// Resumes a paused goal.
+    /// Resumes a goal that is paused, or that the loop brake stopped.
     pub fn resume_goal(
         &mut self,
         now: Timestamp,
@@ -346,7 +351,9 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                if g.status == GoalStatus::Paused {
+                let braked = g.braked.take().is_some();
+                core.outside_input(conversation, &by);
+                if g.status == GoalStatus::Paused || (g.status == GoalStatus::Active && braked) {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
                     g.revision += 1;
@@ -431,13 +438,6 @@ impl Core {
         if goal.revision != goal_revision {
             return Err(ContinuationRefusal::StaleRevision);
         }
-        if goal
-            .braked
-            .as_ref()
-            .is_some_and(|b| b.revision == goal_revision)
-        {
-            return Err(ContinuationRefusal::Braked);
-        }
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
@@ -452,11 +452,19 @@ impl Core {
         if self.live_turn(sid).is_some() {
             return Err(ContinuationRefusal::Busy);
         }
+        if goal
+            .braked
+            .as_ref()
+            .is_some_and(|b| b.revision == goal_revision)
+            || self.loop_braked(conv)
+        {
+            return Err(ContinuationRefusal::Braked);
+        }
         Ok(())
     }
 
-    /// The adapter braked a goal revision: recorded on the goal (which keeps
-    /// its status) and shown at the conversation's home.
+    /// The adapter braked a goal revision: the conversation pauses with the
+    /// adapter's reason.
     pub(crate) fn on_continuation_braked(
         &mut self,
         sid: &SessionId,
@@ -466,28 +474,14 @@ impl Core {
         let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
         };
-        let Some(mut g) = self.state.goals.get(&conv).cloned() else {
-            return;
-        };
-        if g.revision != goal_revision {
-            return; // a newer revision is not braked by an older verdict
-        }
-        g.braked = Some(crate::model::Brake {
-            revision: goal_revision,
-            reason: reason.to_string(),
-            at: self.now,
-        });
-        self.put_goal(g);
-        self.emit(EventKind::ContinuationDecided {
-            conversation: conv.clone(),
-            decision: format!("braked: {reason}"),
-        });
-        if let Some(address) = self.home_address(&conv) {
-            self.notice(
-                address,
-                Vec::new(),
-                format!("The goal stopped continuing: {reason}. It is not marked complete; change it or resume it to go on."),
-            );
+        // A newer revision is not braked by an older verdict.
+        if self
+            .state
+            .goals
+            .get(&conv)
+            .is_some_and(|g| g.revision == goal_revision)
+        {
+            self.pause_loop(&conv, reason);
         }
     }
 
@@ -516,13 +510,21 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                 });
+                self.count_continuation(&session.conversation);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
                     conversation: session.conversation,
                 });
                 ContinuationDecision::Continue { turn }
             }
-            Err(reason) => ContinuationDecision::Refuse { reason },
+            Err(reason) => {
+                if reason == ContinuationRefusal::Braked
+                    && let Some(s) = self.state.sessions.get(sid).cloned()
+                {
+                    self.pause_spent(&s.conversation);
+                }
+                ContinuationDecision::Refuse { reason }
+            }
         };
         if let Some(s) = self.state.sessions.get(sid) {
             let conversation = s.conversation.clone();
@@ -840,6 +842,7 @@ impl Core {
             }
         }
         if let Some(t) = turn {
+            self.count_consult_round(t);
             let mut t = t.clone();
             t.consultations.push(cid.clone());
             self.put_turn(t);
@@ -1293,6 +1296,12 @@ impl Core {
         s.external_writes = true;
         let conversation = s.conversation.clone();
         self.put_session(s);
+        self.outside_input(
+            &conversation,
+            &Author::ExternalWriter {
+                label: label.clone(),
+            },
+        );
         let id = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: id.clone(),

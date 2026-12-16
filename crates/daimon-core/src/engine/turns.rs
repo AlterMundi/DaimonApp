@@ -1115,6 +1115,7 @@ impl Core {
             original: rid.clone(),
             conversation: c.from.clone(),
         });
+        self.returned(&c.from, &rid);
         rid
     }
 

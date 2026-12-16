@@ -23,10 +23,11 @@ use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JTurn, Journal};
 use crate::{bridge, mcp, render};
 
-/// The brake stays in the adapter (review B4, M3-1): it stops asking to
-/// continue a goal revision when two continuations in a row gave the same
-/// answer (repetition without progress), or after this many continuations
-/// of one revision (spend without a decision). It never completes the goal.
+/// The adapter's brake (review B4, M3-1): it stops asking to continue a goal
+/// revision when two continuations in a row gave the same answer (repetition
+/// without progress), or after this many continuations of one revision
+/// (spend without a decision). Any new input starts the count again; it never
+/// completes the goal. The core bounds every harness on its own (#1636).
 pub const MAX_CONTINUATIONS: u32 = 50;
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -1212,6 +1213,14 @@ impl<B: Backend> Driver<B> {
         out
     }
 
+    /// New input lifts the brake (#1636); the journal is saved with the turn.
+    fn new_input(&mut self) {
+        self.journal.continuations = 0;
+        self.journal.repeats = 0;
+        self.journal.last_answer.clear();
+        self.journal.braked = None;
+    }
+
     fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
         if self.kit.args.test_faults
             && let Some(tag) = directive(&inputs, "crash_before_commit_once")
@@ -1233,6 +1242,7 @@ impl<B: Backend> Driver<B> {
             });
             return;
         }
+        self.new_input();
         let seed = self.journal.seed_pending.clone();
         let identity = (self.b.identity_in_prompt() && !self.journal.identity_sent)
             .then(|| self.identity.clone());
@@ -1323,6 +1333,7 @@ impl<B: Backend> Driver<B> {
             decline(input.attempt);
             return;
         }
+        self.new_input();
         let text = render::input(&input);
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
@@ -1547,6 +1558,7 @@ impl<B: Backend> Driver<B> {
             || key.starts_with(&render::norm(&render::continuation("")))
             || key.starts_with("Stop hook feedback");
         if !ours && self.caps.external_writer {
+            self.new_input();
             Kit::emit(&AdapterEvent::ExternalOriginal {
                 label: "console".into(),
                 text: text.trim().to_string(),
@@ -1708,9 +1720,7 @@ impl<B: Backend> Driver<B> {
         }
         if self.journal.counted_revision != self.rev_seen {
             self.journal.counted_revision = self.rev_seen;
-            self.journal.continuations = 0;
-            self.journal.repeats = 0;
-            self.journal.last_answer.clear();
+            self.new_input();
         }
         if self.journal.braked == Some(self.rev_seen) {
             self.b.answer_stop(&mut self.kit, &token, None);

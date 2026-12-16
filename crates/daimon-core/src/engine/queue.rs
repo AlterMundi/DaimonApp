@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::brake::is_return;
 use super::{Core, Effect, binding_key};
 use crate::contract::{Request, TurnInput};
 use crate::error::CoreError;
@@ -88,6 +89,7 @@ impl Core {
                 });
             }
         }
+        self.outside_input(&incoming.conversation, &incoming.author);
         let id = OriginalId::new(self.next_id("o"));
         let original = Original {
             id: id.clone(),
@@ -215,6 +217,9 @@ impl Core {
         if conv.stop.is_some() || self.held(&conv.id, &sid) {
             return;
         }
+        if self.chain_spent(&conv) && self.queued_of(id).any(is_return) {
+            self.pause_spent(id);
+        }
         let separate = !self.link(&sid).caps().part_audiences;
         let batch = self.next_batch(&conv.id, separate);
         if !batch.is_empty() {
@@ -336,12 +341,23 @@ impl Core {
         })
     }
 
+    /// A return kept in the queue by the loop brake (#1636).
+    fn waits_for_input(&self, o: &Original) -> bool {
+        is_return(o)
+            && self
+                .state
+                .conversations
+                .get(&o.conversation)
+                .is_some_and(|c| self.chain_spent(c))
+    }
+
     /// The next turn's originals. `separate`: the adapter cannot mark parts
     /// by audience, so only originals of the first one's audience go together.
     fn next_batch(&self, conv: &ConversationId, separate: bool) -> Vec<OriginalId> {
         let mut queued: Vec<&Original> = self
             .queued_of(conv)
             .filter(|o| &o.conversation == conv && o.phase == Phase::Queued)
+            .filter(|o| !self.waits_for_input(o))
             .collect();
         queued.sort_by(|a, b| admission(a).cmp(&admission(b)));
         if separate {
@@ -473,6 +489,7 @@ impl Core {
                 &o.conversation == conv
                     && o.phase == Phase::Queued
                     && first_class(o)
+                    && !self.waits_for_input(o)
                     && o.audience == turn_audience
                     && !o.declined_by.contains(&turn.id)
             })

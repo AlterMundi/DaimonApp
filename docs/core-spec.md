@@ -261,7 +261,7 @@ supersede the first reading below. In summary:
 | G27 Integrator stream | **rebuild** as a consumer of the core event outbox; drop the table |
 | G28 Team board | **drop** |
 | G29 Merge | **drop** |
-| G30 Repetition guard in Gateway | **drop** from Gateway; the brake stays in the adapter |
+| G30 Repetition guard in Gateway | **drop** from Gateway; repetition is braked in the adapter, the bound on automatic turns in the core (A.3, #1636) |
 | G31 Failure supervision (failure storms, circuits, silence) | **rebuild** as an alert producer module fed by Result events |
 | G32 Artifacts and publications | **keep** as a module; audience becomes a per-audience projection |
 | G33 Instance lease (one writer per store) | **rebuild** as one writer per native session plus Hold |
@@ -670,8 +670,21 @@ schedules work for it. **Before every native continuation** the adapter asks
 the core, and continues only if the goal revision is the current one, no
 pause is set and no human original is pending; a pending human original goes
 first. A human pause is durable: it survives restart and the expiry of any
-operational lease. The brake on repetition or spend without progress stays
-in the adapter, which sees those facts.
+operational lease. *Loop brake* (#1636): no conversation runs on by itself
+without end, whatever its harness. The core counts, per conversation, the
+turns nobody outside asked for since the last outside input: goal
+continuations, and rounds of consultations opened by a continuation or by the
+turn that answers a return (the only loop of a harness without a native
+goal). At `automatic_limit` (50) of either, the conversation pauses: the
+reason is stored on it (`automatic.paused`) and on its active goal
+(`braked`), and told once at its home; continuations are refused `braked`, a
+return waits in the queue, the goal keeps its status and nothing is dropped. A
+human message, a human's decision on the goal or a module's event starts the
+count again and lifts the pause; a consultation's return does so for
+continuations unless it repeats the previous return, and never for the rounds.
+Time is not counted, so a wait that runs no turn is never cut. The adapter,
+which sees the answers, may brake earlier on repetition
+(`continuation_braked`): it is the same pause, lifted the same way.
 *Hold*: a renewable lease on one session or conversation with owner, reason
 and orphan recovery; it never retires standing records. *Controller*: a
 per-session capability valid outside turns, refused after the session's

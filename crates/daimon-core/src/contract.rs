@@ -163,7 +163,8 @@ pub enum ContinuationRefusal {
     Held,
     /// A turn is already running.
     Busy,
-    /// The adapter's brake stopped this revision (1.2).
+    /// The loop brake, the adapter's or the core's, paused the conversation
+    /// until a human message or a new external result (1.2, #1636).
     Braked,
 }
 

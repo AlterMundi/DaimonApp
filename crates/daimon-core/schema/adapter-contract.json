@@ -730,7 +730,7 @@
         },
         {
           "const": "braked",
-          "description": "The adapter's brake stopped this revision (1.2).",
+          "description": "The loop brake, the adapter's or the core's, paused the conversation\nuntil a human message or a new external result (1.2, #1636).",
           "type": "string"
         }
       ]

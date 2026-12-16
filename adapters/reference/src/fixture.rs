@@ -557,12 +557,20 @@ impl Fixture {
         });
     }
 
+    /// New input lifts the brake (#1636).
+    fn new_input(&mut self) {
+        self.record.repeats = 0;
+        self.record.last_answer.clear();
+        self.record.braked = None;
+    }
+
     fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
         let text: String = inputs
             .iter()
             .map(|i| i.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        self.new_input();
         let directives = parse(&text);
         if directives.repeat_continuations {
             self.record.repeat = true;
@@ -829,6 +837,8 @@ impl Fixture {
         if c.directives.steer_drop {
             return; // the harness loses it: no record, no acknowledgement
         }
+        self.record.repeats = 0;
+        self.record.braked = None;
         let silent = c.directives.steer_silent || c.directives.steer_ack_late;
         if c.directives.steer_ack_late {
             c.late_acks.push(input.attempt.clone());

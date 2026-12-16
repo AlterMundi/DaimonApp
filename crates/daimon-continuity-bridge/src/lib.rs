@@ -370,6 +370,7 @@ pub fn old_to_core(m1: &Value, target: &Target) -> Result<ConversationBundle, Br
             revision: 1,
             stop: None,
             reachable: Vec::new(),
+            automatic: daimon_core::model::Automatic::default(),
             arbiter: false,
         },
     )?;
