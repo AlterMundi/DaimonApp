@@ -215,7 +215,24 @@ refuses the start. Without a list nothing changes. The owner's selection also
 approves the listed tools (`approval_mode`): under `never`, the default, stock
 Codex refuses every tool that declares no annotations (#1633).
 
-**Only Codex takes a list today.** A profile whose harness is not proven to
+**Antigravity** (#1629) has no setting that turns off its own servers: in `agy`
+1.5.30 `--gemini-dir DIR` hides the user's, but the first turn still starts those
+of the workspace, and 1.5.32 names no switch for them either. So with a list,
+even an empty one, the adapter passes `--include-default-customizations=false`
+and starts or moves the session only where it finds no `mcp_config.json` with a
+server, no `plugins/` with anything in it and no `plugins.json`: in `config/` of
+the user's directory (`--gemini-dir`, `ANTIGRAVITY_GEMINI_DIR` or
+`HOME/.gemini`), and in `.agents/` and `_agents/` of the workspace and every
+directory above it. Otherwise the session does not open, and the reason names
+the place. The look is taken at each start, not while the agent runs. Where
+`agy` asks for permission, only the tools of the list are granted, whether
+called as `mcp_SERVER_TOOL` or through `call_mcp_tool`.
+The options of this profile: `model` and `effort` (selected in every native
+session and read back; a change is a new start of the adapter), and
+`attachments`, a directory where each original is named by its SHA-256, from
+which the images of a message are read (nothing fills it yet, #1554).
+
+**Only Codex and Antigravity take a list today.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
 - Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
@@ -223,11 +240,6 @@ start only the listed servers refuses to start with one, even an empty one:
   its MCP configuration is built from `Kit::mcp_servers`, reported with
   `Kit::mcp_applied`.
 - `qwen` and `minimax`, which the rewrite does not keep.
-- `antigravity` (#1629). In `agy` 1.5.30, `--gemini-dir DIR` hides the user's
-  servers and plugins, but the first turn still starts those of the workspace
-  (`.agents/mcp_config.json`, `.agents/plugins/`), also with
-  `--include-default-customizations=false`. Missing: a supported way to turn
-  those off, and a login inside the isolated directory.
 - `muse` refuses servers given per session, and `goose` was not available to
   test; each needs the same proof with its real program.
 

@@ -76,7 +76,25 @@ cannot act out.
    command is configuration. ACP has no instruction channel, so the standing
    identity leads the first prompt of each native session. MiniMax Code
    steers through its `mcode/session/steer` extension; the others declare no
-   steer.
+   steer. Antigravity (#1629) takes the identity at system rank
+   (`_meta.antigravity.systemPrompt.append`), the model and the effort by
+   `session/set_config_option` and images, and it also wakes by itself between
+   prompts. ACP marks no end for such a turn: it is over after 3 s without
+   anything (20 s after a tool or a thought), and a prompt committed meanwhile
+   waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
+   started; with none or several, or after a resume, it is kept without an
+   owner. ACP does not say what a text answers either. But since 1.5.15 agy
+   ends a prompt only when its commands, timers and subagents in the background
+   are over, so what a turn left behind is no more than its daemons
+   (`IsDaemon` in a tool call), or its work if it did not end in order (an
+   error after a tool, a dead process), until the next prompt that does. While
+   another asker (author and `place` of the input, contract 1.8) has any of
+   that in the session, also after a restart, the text of a prompt is kept and
+   the turn counts as unanswered; otherwise it is the answer. An older agy is
+   not opened.
+   Nothing is granted before the session is set up. Only its exact quota
+   sentence, before any activity or grant, is a refusal that may be sent
+   again.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server and a fake ACP agent. Each acts out the directives
@@ -92,6 +110,7 @@ cannot act out.
 8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
+   (Antigravity: refuses to start where it would find any)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
 9. **The worker that holds a session's lock owns its live turn, also when the
    core restarts** (#1633, `adapters/kit/src/driver/owner.rs`). It is the one

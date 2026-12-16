@@ -130,6 +130,14 @@ pub enum Native {
     /// A complete message the harness keeps out of its answer (Codex's
     /// commentary).
     Aside(String),
+    /// A complete message in a turn that is not proven to be its answer: it
+    /// goes to the turn that started this tool, and is kept without one.
+    Elsewhere {
+        /// The tool whose work wrote it, when known.
+        tool: Option<String>,
+        /// Text.
+        text: String,
+    },
     /// The harness holds a tool call until [`Backend::answer_tool`].
     ToolAsk {
         /// The backend's name for it.
@@ -235,6 +243,11 @@ pub trait Backend {
     /// engine). With `None`: reclaim (the handover was aborted).
     fn yield_writer(&mut self, _kit: &mut Kit, _handover: Option<&str>) -> Option<String> {
         None
+    }
+    /// Takes the files of the next prompt, before anything is promised about
+    /// it: an error refuses the turn before work.
+    fn attach(&mut self, _kit: &mut Kit, _inputs: &[TurnInput]) -> Result<(), String> {
+        Ok(())
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
@@ -1126,6 +1139,8 @@ impl<B: Backend> Driver<B> {
 
     /// Leaves in order, once the journal holds everything.
     fn finish_close(&mut self) -> Option<i32> {
+        // What the session was still writing outside any turn is kept.
+        self.outside_over();
         if !self.save() {
             return None;
         }
@@ -1484,7 +1499,8 @@ impl<B: Backend> Driver<B> {
             self.save();
             std::process::exit(3);
         }
-        if let Err(e) = self.b.revive(&mut self.kit) {
+        let ready = self.b.revive(&mut self.kit);
+        if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
             eprintln!("native unavailable: {e}");
             Kit::emit(&AdapterEvent::Outcome {
                 turn,
@@ -1705,13 +1721,13 @@ impl<B: Backend> Driver<B> {
     }
 
     /// Text outside any turn: it goes to the journal, then to the core.
-    fn late(&mut self, text: String) {
+    fn late(&mut self, turn: Option<TurnId>, text: String) {
         if !self.b.late_text() || text.trim().is_empty() {
             return;
         }
         let late = JLate {
             id: self.kit.next_id("late"),
-            turn: self.origin(),
+            turn,
             text,
         };
         self.journal.push_late(late.clone());
@@ -1722,7 +1738,7 @@ impl<B: Backend> Driver<B> {
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
         let draft = std::mem::take(&mut self.outside_draft);
-        self.late(draft);
+        self.late(self.origin(), draft);
         self.outside = false;
     }
 
@@ -1737,7 +1753,11 @@ impl<B: Backend> Driver<B> {
                 self.seen();
                 self.outside = self.b.late_text();
                 self.outside_draft.clear();
-                self.late(text);
+                self.late(self.origin(), text);
+            }
+            Native::Elsewhere { tool, text } => {
+                let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
+                self.late(turn, text);
             }
             Native::ToolStart(id) => {
                 self.tools.insert(id.clone());

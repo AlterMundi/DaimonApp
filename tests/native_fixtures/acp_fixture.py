@@ -16,6 +16,8 @@ from directives import Native, compose, controller, first_work, parse, soak_mark
 
 
 class Agent:
+    QUOTA = 'Quota exceeded: your token plan limit was reached (429)'
+
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
         self.dir = self.state / 'acp-sessions'
@@ -77,14 +79,13 @@ class Agent:
                 continue
             m, p = msg.get('method'), msg.get('params') or {}
             if m == 'initialize':
-                self.ok(msg, {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True},
-                              'agentInfo': {'name': 'acp-fixture', 'version': '1'}})
+                self.ok(msg, {'protocolVersion': 1, **self.hello()})
             elif m == 'session/new':
                 self.servers(p)
                 self.session = {'id': 'sess-' + uuid.uuid4().hex[:12], 'cwd': p.get('cwd'), 'history': []}
                 self.native = Native(self.state, self.session['id'], p.get('cwd'))
                 self.save()
-                self.ok(msg, {'sessionId': self.session['id']})
+                self.ok(msg, {'sessionId': self.session['id'], **self.opened(m, p)})
             elif m == 'session/load':
                 cwd = p.get('cwd') or ''
                 if cwd.endswith('#silent'):
@@ -104,14 +105,32 @@ class Agent:
                     self.update(sessionUpdate='user_message_chunk' if role == 'user' else 'agent_message_chunk',
                                 content={'type': 'text', 'text': text})
                 self.save()
-                self.ok(msg, {})
+                self.ok(msg, self.opened(m, p))
             elif m == 'session/prompt':
                 text = ''.join(b.get('text', '') for b in p.get('prompt', []))
                 self.prompt(msg, text)
+                self.prompted(p, parse(text))
             elif m == 'mcode/session/steer':
                 self.fail(msg, 'Invalid params: Steering requires an admitted, active ACP prompt Turn for this Session.', -32602)
             else:
-                self.fail(msg, f'unknown method {m}', -32601)
+                self.other(msg, m, p)
+
+    def hello(self):
+        """What initialize tells beside the protocol version."""
+        return {'agentCapabilities': {'loadSession': True}, 'agentInfo': {'name': 'acp-fixture', 'version': '1'}}
+
+    def opened(self, method, params):
+        """What session/new and session/load answer beside the session."""
+        return {}
+
+    def prompted(self, params, d):
+        """After a prompt was answered."""
+
+    def other(self, msg, method, params):
+        self.fail(msg, f'unknown method {method}', -32601)
+
+    def at_work(self, d):
+        """In a turn, before its wait."""
 
     def first_work(self, d, text):
         """ACP refuses nothing with a reason: the tool runs, and an agent
@@ -142,7 +161,9 @@ class Agent:
         earlier = len(self.native.record['history'])
         self.native.received('submit', text)
         if d.get('quota_once') and self.native.once('quota', text):
-            return self.fail(msg, 'Quota exceeded: your token plan limit was reached (429)')
+            return self.fail(msg, self.QUOTA)
+        if d.get('refuse') and self.native.once('refuse', text):
+            return self.fail(msg, d['refuse'])
         if d.get('busy_once') and self.native.once('busy', text):
             return self.fail(msg, 'Server overloaded, try again later (529)')
         self.session['history'].append(['user', text])
@@ -154,8 +175,11 @@ class Agent:
                 if self.get(0.5) == 'EOF':
                     sys.exit(0)
         if d.get('quota_after_work') and self.native.once('quota_after_work', text):
-            self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
-            return self.fail(msg, 'Quota exceeded: your token plan limit was reached (429)')
+            if d['quota_after_work'] == 'thought':
+                self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Hm'})
+            else:
+                self.update(sessionUpdate='tool_call', toolCallId='t1', title='run', status='completed')
+            return self.fail(msg, self.QUOTA)
         consulted, hook = controller(self.mcp, d, text)
         steered = []
         # A held turn ends by itself only where the case restarts the worker.
@@ -165,6 +189,7 @@ class Agent:
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
         self.first_work(d, text)
+        self.at_work(d)
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = gone = False

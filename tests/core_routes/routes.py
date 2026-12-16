@@ -29,7 +29,7 @@ ROUTES = {
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
     'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
     'acp-goose': ('daimon-acp-adapter', 'goose', 'acp'),
-    'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'acp'),
+    'acp-antigravity': ('daimon-acp-adapter', 'antigravity', 'agy'),
     'acp-muse': ('daimon-acp-adapter', 'muse', 'acp'),
     'acp-minimax': ('daimon-acp-adapter', 'minimax', 'acp'),
 }
@@ -54,6 +54,8 @@ def adapter_args(route, test_faults=True):
     else:
         args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
                 '--version-arg', 'version', '--version-arg', '{state_dir}']
+    if face == 'agy':
+        args += ['--env', 'DAIMON_FIXTURE_STATE={state_dir}']
     for o in OPTIONS.get(route, []):
         args += ['--option', o]
     if test_faults:
