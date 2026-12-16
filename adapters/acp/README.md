@@ -273,6 +273,63 @@ the provider). It promises the automatic continuation only for a bound refusal
 in a selected topic; otherwise it asks the human to write again once
 Antigravity is available.
 
+### Google-account rotation
+
+An agy owner profile may name an ordered list of Google accounts:
+`"accounts": [{"name": "nicolas", "home": "/home/debian/.local/state/agy-rotation/nicolas/home"}, ...]`
+(1 to 8 entries; `name` matches `[a-z0-9][a-z0-9_-]{0,39}`; `home` is
+absolute, without `:`, and unique). Each `home` is one account's agy HOME
+(its own `.gemini` token and session); their `.gemini/antigravity-cli`
+conversation stores are symlinked to one shared store, so a native session id
+resumes under any of them. Only the agy process's `HOME` follows the
+account: `PATH` (`<profile.home>/.local/bin`), skills, MCP servers, the Home
+publisher and every other path keep coming from `profile.home`, which is the
+tools home and is never assumed to be any account. Without `accounts` the
+worker behaves exactly as before (one HOME, no rotation state).
+
+Target layout: `profile.home` (`/home/debian`) holds the tools and the
+shared store only, with no account token; each account lives in its own
+HOME under `~/.local/state/agy-rotation/<name>/home`.
+
+Before a turn the worker selects the first account, in profile order, that is
+not marked exhausted and whose `agy usage --json` (model-free, cached 60 s)
+shows quota left in every bucket of the model's family (Claude and GPT models
+share one group, every other model is Gemini; a `disabled` bucket counts as
+0). An account whose usage cannot be read is used only when none shows quota.
+When a `session/prompt` error is a quota or rate refusal (`RESOURCE_EXHAUSTED`,
+429, or the quota sentence), the account is marked exhausted for that family
+until its reset (from the refusal or from its usage; ten minutes when
+unknown). If the prompt carried no native activity at all (no update, request,
+acceptance or reply), the worker retries the same native session id with
+`session/load` on the next account with quota, without a second
+`prepare_submission`; otherwise the turn ends with that attempt's outcome and
+the next turn selects another account. A retry that cannot reach its prompt
+leaves the first refusal as the turn's outcome. When every account refused,
+a bound refusal's `resets_at` is the earliest known reset among them.
+
+State lives under `<profile.home>/.local/state/agy-rotation/gateway/`:
+`state.json` (usage cache and exhaustion marks), `holders/` (store lock) and
+`turns.jsonl` (one row per turn: Gateway input and session ids, the serving
+account's name, each attempt's account, phase and bounded error text; never
+tokens).
+
+Store lock: one worker never runs two agy processes at once (a retry starts
+after the previous process has exited). Across workers, Gateway already runs
+turns of different topics concurrently (one queued turn at a time per topic),
+so each turn holds `holders/<pid>-<ms>-<account>` while its agy process runs.
+Workers may share one account; a worker that finds an earlier live holder of
+another account joins that account when it has quota, otherwise waits up to
+30 s for the store and then joins the holder's account (whose own quota
+refusal then reaches the human as usual). Holders of dead processes are
+removed. Model-free `agy usage` reads (selection and the capacity
+observation) are not serialized.
+
+`--observe-capacity` with `accounts` reads every account's usage in
+parallel and reports `availableUntilMs` (one minute) with the best account's
+`account` and `remaining` while any account has quota for the model's
+family; otherwise `availableUntilMs: null` and `resetsAtMs`, the earliest
+known reset among the exhausted accounts.
+
 ## Qwen Code candidate
 
 `runQwenTurn` uses the shared ACP transport with the owner-selected Qwen Code

@@ -946,3 +946,135 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   const [code] = await once(child, 'close');
   assert.equal(code, 1);
 });
+
+
+async function rotationFixture(t, name) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), name)));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const homes = { first: join(root, 'first'), second: join(root, 'second') };
+  for (const home of Object.values(homes)) await mkdir(home);
+  const receipts = join(root, 'requests.jsonl');
+  const binary = join(root, 'agy-fixture.cjs');
+  // Per-HOME behaviour: HOME/usage.json for \`usage --json\`, HOME/mode for the prompt.
+  await writeFile(binary, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const home = process.env.HOME;
+const mode = () => { try { return fs.readFileSync(path.join(home, 'mode'), 'utf8').trim(); } catch { return 'ok'; } };
+if (process.argv[2] === 'usage') {
+  try { process.stdout.write(fs.readFileSync(path.join(home, 'usage.json'))); } catch { process.exit(1); }
+  return;
+}
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+const config = [{ id: 'model', category: 'model', currentValue: 'gemini-4-neon' },
+  { id: 'thought', category: 'thought_level', currentValue: 'medium' }];
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  fs.appendFileSync(${JSON.stringify(receipts)}, JSON.stringify({ home, method, sessionId: params?.sessionId }) + '\n');
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' },
+      agentCapabilities: { loadSession: true } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: '00000000-0000-4000-8000-0000000000aa', configOptions: config } });
+  } else if (method === 'session/load') {
+    send({ id, result: { configOptions: config } });
+  } else if (method === 'session/prompt') {
+    const chunk = text => send({ method: 'session/update', params: { sessionId: params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    if (mode() === 'ok') {
+      chunk('Done.');
+      send({ id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (mode() === 'partial') chunk('Partial answer');
+    send({ id, error: { code: -32603, message: 'RESOURCE_EXHAUSTED: 429 Too Many Requests' } });
+  }
+});
+`, { mode: 0o700 });
+  const usage = (home, gemini) => writeFile(join(home, 'usage.json'), JSON.stringify({ status: 'SUCCESS',
+    command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', description: 'Models within this group: Gemini 4 Neon',
+      buckets: [{ window: 'weekly', remaining_fraction: gemini, reset_time: '2027-01-02T05:30:00Z' }] }] } } }));
+  const profile = join(root, 'profile.json');
+  const write = accounts => writeFile(profile, JSON.stringify({
+    adapter: 'agy', binary, cwd: root, home: root, model: 'gemini-4-neon', effort: 'medium', body,
+    matrixStatusCommand: matrixStatus,
+    ...(accounts ? { accounts: [{ name: 'first', home: homes.first }, { name: 'second', home: homes.second }] } : {}),
+  }), { mode: 0o600 });
+  const matrixStatus = await fixtureObservation(root);
+  const requests = async () => (await readFile(receipts, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  const state = join(root, '.local', 'state', 'agy-rotation', 'gateway');
+  return { root, homes, usage, write, profile, requests, receipts, state };
+}
+
+test('agy accounts: a refusal before work retries the same native session on the next account', async t => {
+  const f = await rotationFixture(t, 'agy-rotation-');
+  await f.write(true);
+  await f.usage(f.homes.first, 0.5);
+  await f.usage(f.homes.second, 0.9);
+  await writeFile(join(f.homes.first, 'mode'), 'refuse');
+  const result = await runWorker(t, f.profile, 'Fixture', () => true, { workspace: f.root, resumeNativeSessionId: null });
+  assert.equal(result.outcome.phase, 'completed');
+  assert.equal(result.outcome.sessionId, '00000000-0000-4000-8000-0000000000aa');
+  const prompts = (await f.requests()).filter(row => ['session/new', 'session/load', 'session/prompt'].includes(row.method));
+  assert.deepEqual(prompts.map(row => [row.home, row.method, row.sessionId]), [
+    [f.homes.first, 'session/new', undefined],
+    [f.homes.first, 'session/prompt', '00000000-0000-4000-8000-0000000000aa'],
+    [f.homes.second, 'session/load', '00000000-0000-4000-8000-0000000000aa'],
+    [f.homes.second, 'session/prompt', '00000000-0000-4000-8000-0000000000aa'],
+  ]);
+  const log = (await readFile(join(f.state, 'turns.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(log.at(-1).attempts.map(row => [row.account, row.phase]), [['first', 'uncertain'], ['second', 'completed']]);
+  assert.equal(log.at(-1).account, 'second');
+  assert.equal(log.at(-1).inputId, inputId);
+  assert.doesNotMatch(JSON.stringify(log), /token/i);
+
+  // The next turn starts on the account that has quota now.
+  await rm(f.receipts);
+  const next = await runWorker(t, f.profile, 'Fixture', () => true,
+    { workspace: f.root, resumeNativeSessionId: '00000000-0000-4000-8000-0000000000aa' });
+  assert.equal(next.outcome.phase, 'completed');
+  assert.deepEqual([...new Set((await f.requests()).map(row => row.home))], [f.homes.second]);
+});
+
+test('agy accounts: a refusal after visible output ends the turn on the same account', async t => {
+  const f = await rotationFixture(t, 'agy-rotation-visible-');
+  await f.write(true);
+  await f.usage(f.homes.first, 0.5);
+  await f.usage(f.homes.second, 0.9);
+  await writeFile(join(f.homes.first, 'mode'), 'partial');
+  const result = await runWorker(t, f.profile, 'Fixture', () => true, { workspace: f.root, resumeNativeSessionId: null });
+  assert.equal(result.outcome.phase, 'uncertain');
+  assert.deepEqual([...new Set((await f.requests()).map(row => row.home))], [f.homes.first]);
+  const log = JSON.parse((await readFile(join(f.state, 'turns.jsonl'), 'utf8')).trim());
+  assert.equal(log.account, 'first');
+  assert.equal(log.attempts[0].error, 'RESOURCE_EXHAUSTED: 429 Too Many Requests');
+  const state = JSON.parse(await readFile(join(f.state, 'state.json'), 'utf8'));
+  assert.ok(state.exhausted['first/gemini'].untilMs > Date.now());
+});
+
+test('agy without accounts keeps the single profile account and no rotation state', async t => {
+  const f = await rotationFixture(t, 'agy-rotation-absent-');
+  await f.write(false);
+  await writeFile(join(f.root, 'mode'), 'partial');
+  const result = await runWorker(t, f.profile, 'Fixture', () => true, { workspace: f.root, resumeNativeSessionId: null });
+  assert.equal(result.outcome.phase, 'uncertain');
+  assert.deepEqual([...new Set((await f.requests()).map(row => row.home))], [f.root]);
+  assert.equal((await f.requests()).filter(row => row.method === 'session/prompt').length, 1);
+  await assert.rejects(readFile(join(f.state, 'turns.jsonl')), { code: 'ENOENT' });
+});
+
+test('agy capacity observation with accounts reports the best account or the earliest reset', async t => {
+  const f = await rotationFixture(t, 'agy-rotation-observe-');
+  await f.write(true);
+  const read = async () => JSON.parse((await exec(process.execPath, [worker, '--observe-capacity', f.profile], { env: {} })).stdout);
+  await f.usage(f.homes.first, 0);
+  await f.usage(f.homes.second, 0.4);
+  const before = Date.now();
+  const available = await read();
+  assert.ok(available.availableUntilMs > before);
+  assert.equal(available.account, 'second');
+  assert.equal(available.remaining, 0.4);
+  await f.usage(f.homes.second, 0);
+  assert.deepEqual(await read(), { availableUntilMs: null, resetsAtMs: Date.parse('2027-01-02T05:30:00Z') });
+});

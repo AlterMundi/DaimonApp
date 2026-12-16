@@ -8,6 +8,10 @@ const MAX_REPLY_BYTES = 64 * 1024;
 const DEADLINE_MS = 120_000;
 // Session metadata an agent may announce at any time; it is not native work.
 const QUIET_UPDATES = new Set(['available_commands_update', 'current_mode_update']);
+// The session/prompt error of a refused prompt, carried beside an outcome (a
+// symbol key, never serialized): { error, beforeWork }. beforeWork means the
+// prompt carried no native activity, acceptance or interrupt at all.
+export const PROMPT_REFUSAL = Symbol('acp.promptRefusal');
 
 export function validateSessionId(value) {
   if (typeof value !== 'string' || value.length === 0 || Buffer.byteLength(value) > 256
@@ -64,6 +68,7 @@ export async function runAcpTurn({
   // command or mode metadata, a client request, or a sideband submission.
   let promptActivity = false;
   let subscriptionLimit;
+  let promptError;
   async function acceptInput() {
     if (!interruptSent && !inputAccepted && onInputAccepted) {
       await onInputAccepted(nativeSessionId);
@@ -164,6 +169,7 @@ export async function runAcpTurn({
         }
         if (value.id !== id || !('result' in value) || 'error' in value) {
           if (method === 'session/prompt' && value.id === id && !('result' in value)) {
+            promptError = value.error ?? {};
             subscriptionLimit = promptQuota?.(value.error);
           }
           throw new Error('ACP response unconfirmed');
@@ -266,19 +272,26 @@ export async function runAcpTurn({
     }
     return { phase: 'completed', sessionId: nativeSessionId, text: answer, ...evidence };
   } catch {
+    const refused = outcome => {
+      if (promptError !== undefined) {
+        Object.defineProperty(outcome, PROMPT_REFUSAL, { value: { error: promptError,
+          beforeWork: !promptActivity && !workObserved && !inputAccepted && !interruptSent && !stop.aborted } });
+      }
+      return outcome;
+    };
     if (subscriptionLimit && !interruptSent && !stop.aborted) {
       // A refusal of a prompt that carried no native activity at all is a
       // refusal before work, but only for an adapter that opted in.
       const before = quotaBeforeWork && !promptActivity && !workObserved && !inputAccepted;
-      return { phase: 'subscription_limited', sessionId: nativeSessionId, terminalObserved: true,
+      return refused({ phase: 'subscription_limited', sessionId: nativeSessionId, terminalObserved: true,
         ...(workObserved ? { workObserved } : {}),
         ...(before ? { workObserved: false, quotaResumeBound: true, steerSubmitted: [] } : {}),
-        limit: subscriptionLimit };
+        limit: subscriptionLimit });
     }
     return exposed
-      ? { phase: 'uncertain',
+      ? refused({ phase: 'uncertain',
         reason: rejectedTool && !interruptSent && !stop.aborted ? 'native_tool_declined_without_reply' : reason,
-        sessionId: nativeSessionId }
+        sessionId: nativeSessionId })
       : { phase: 'not_submitted', reason };
   } finally {
     promptOpen = false;
