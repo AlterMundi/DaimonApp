@@ -54,6 +54,24 @@ Rows with coordination on:
    suppressed (the ledger keeps it as evidence), never read, also after
    /resume; #Rewrite serves the next message.
 
+Rows with a local door (#1694; coordination stays off):
+D1. the Integradora asks #Rewrite with its ordinary session_request: one
+   original, the session's own (never the human's), attributed for the model;
+   a retry and a copy sent straight to the door give the same one; the long
+   answer reaches the Integradora whole and once; both topics show the
+   request once; nothing went through the ingress journal.
+D2. what a caller claims changes nothing: a human author, another human's
+   original, a request the old engine never recorded are refused.
+D3. the entry is down: the request is kept, the sender is told, and it is
+   taken by itself once the entry is back. The old engine is down when the
+   answer is ready: it gets it once when it is back.
+D4. a stopped #Rewrite keeps the request; after /resume the human's message
+   is served first.
+D5. a request kept private (report_to_topic false) runs and returns, and no
+   topic shows it.
+D6. a Stop that waits in the journal goes before a request that comes while
+   the entry starts: nothing runs until /resume, then once.
+
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
 import json
@@ -122,7 +140,7 @@ def old_fixture():
 
 
 class Rig:
-    def __init__(self, cross_engine):
+    def __init__(self, cross_engine, door=False):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-rewrite-entry-')
         self.root = pathlib.Path(self.tmp.name)
         self.store = self.root / 'flag.sqlite'
@@ -130,6 +148,10 @@ class Rig:
         self.j = old_fixture()
         with open(self.j.config, 'a') as fh:
             fh.write(f'\n[engine_flag]\nstore = "{self.store}"\ncross_engine = {str(cross_engine).lower()}\n')
+            if door:
+                self.door = self.root / 'door' / 'door.sock'
+                self.door.parent.mkdir(mode=0o700)
+                fh.write(f'doors = {{ "100:8" = "{self.door}" }}\n')
         self.proc = None
         j = self.j
         j.prepare()
@@ -156,6 +178,8 @@ class Rig:
             'core': {'turn_deadline_ms': 20000, 'interrupt_grace_ms': 500, 'retry_backoff_ms': 400},
             'cross_engine': cross_engine,
         }
+        if door:
+            self.config['door'] = str(self.door)
         (self.root / 'entry.json').write_text(json.dumps(self.config))
         self.log = open(self.root / 'entry.log', 'ab')
         self.start()
@@ -248,8 +272,8 @@ def exchange(x):
     wait('#Rewrite answered the request', lambda: x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:')
                                                               and o['outcome'] == 'settled'))
     asked = x.originals(lambda o: (o.get('dedup') or '').startswith('instruction:'))
-    assert len(asked) == 1 and asked[0]['author'] == {'kind': 'module', 'name': f'session_request {request} from Alpha ({x.alpha})'} \
-        or asked[0]['author']['name'].startswith(f'session_request {request} from '), asked
+    author = {**asked[0]['author'], 'name': None}
+    assert len(asked) == 1 and author == {'kind': 'session', 'id': x.alpha, 'name': None, 'request': request, 'parent': None}, asked
     wait('the reply reached the Integradora', lambda: x.old_read(m1) >= 1, 60)
     events = [e for e in x.events(x.alpha) if e['obligation']['id'] == request]
     wait('its receipt', lambda: all(e['receipt'] for e in [e for e in x.events(x.alpha) if e['obligation']['id'] == request]))
@@ -625,7 +649,198 @@ def stop_after_unreadable_recovery(x):
     report('6 a failed recovery read never lets a later message overtake a Stop', counts)
 
 
+def through_the_door(x):
+    """Requests through the local door (#1694), coordination off."""
+    import socket
+    j = x.j
+
+    def asked(needle):
+        return x.originals(lambda o: needle in o['text'])
+
+    def send(name, text, **more):
+        """The session_request of the turn that serves the latest human
+        message in Alpha."""
+        args = {'parent_instruction': j.instructions(7)[-1][0], 'request_id': name, 'selector': '/self#Beta', 'text': text, **more}
+        ok, result = j.tool(7, 'session_request', args)
+        assert ok and result['kind'] == 'local_session_request', result
+        return args, result
+
+    def human(text):
+        j.admit(f'/self#Alpha {text}', topic=1)
+        wait('Alpha serves the human', lambda: text in j.instructions(7)[-1][2] and j.instructions(7)[-1][1] == 'accepted')
+
+    def answer_human(text):
+        j.answer(7, text)
+        ended = j.runs['native-topic-7']
+        j.runs[f'ended {ended}'] = ended  # the fake harness numbers turns by this map's size
+
+    def door(request):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(15)
+            s.connect(str(x.door))
+            s.sendall(json.dumps(request).encode() + b'\n')
+            answer = b''
+            while chunk := s.recv(65536):
+                answer += chunk
+        return json.loads(answer)
+
+    def settled(needle):
+        wait('#Rewrite answered', lambda: [o for o in asked(needle) if o['outcome'] == 'settled'], 60)
+
+    def returned(request, marker):
+        """The Integradora read the answer, its event is receipted, and no
+        other copy comes."""
+        wait('the answer reached the Integradora', lambda: x.old_read(marker) >= 1, 60)
+        wait('its receipt', lambda: all(e['receipt'] for e in x.events(x.alpha) if e['obligation']['id'] == request))
+        time.sleep(2)
+        return {'events': sum(e['obligation']['id'] == request for e in x.events(x.alpha)), 'read': x.old_read(marker)}
+
+    def shown(thread, start, needle):
+        """Posts of either engine's bot in a topic that say who asks whom,
+        the request's text with them (a long one goes on in the next post)."""
+        def posts():
+            return ([m['text'] for m in list(x.bot.sent) if m.get('message_thread_id') == thread]
+                    + [m.get('text', '') for m, _ in list(j.messages) if m.get('message_thread_id') == thread])
+        wait(f'topic {thread} shows the request', lambda: any(needle in t for t in posts()))
+        return sum(t.startswith(start) for t in posts())
+
+    # D1. The exchange.
+    n = time.time_ns()
+    ask, end = f'door-ask-{n}', f'door-end-{n}'
+    args, first = send('door-1', f'{ask} ' + 'palabra ñandú ' * 700 + end)
+    request = first['request']['id']
+    taken = first['new_engine']['accepted_as']
+    ok, again = j.tool(7, 'session_request', args)
+    assert ok and not again['new_admission'] and again['request']['id'] == request, again
+    settled(ask)
+    [original] = asked(ask)
+    direct = {'instruction': first['instruction']['id'], 'text': args['text'], 'from': x.alpha, 'from_name': 'Alpha',
+              'obligation': request, 'to': x.rewrite, 'parent': original['author']['parent'],
+              'report_to_topic': True}
+    assert door(direct) == {'accepted': taken}
+    answer_human('Alpha waits for Rewrite.')
+    counts = {'one_original': [o['id'] for o in asked(ask)] == [taken],
+              'author': {k: original['author'][k] for k in ('kind', 'id', 'request', 'parent')},
+              'harness_read': x.harness_read(ask), 'answer': returned(request, end),
+              'shown_in_rewrite': shown(8, '← Request from #', ask), 'shown_in_alpha': shown(7, '→ Request to #', ask),
+              'journaled': sum(e['entry'] == 'session_request' for e in cli(x.store, 'journal', x.rewrite))}
+    assert counts == {'one_original': True, 'author': {
+        'kind': 'session', 'id': x.alpha, 'request': request,
+        'parent': {'instruction': args['parent_instruction'], 'human': '100', 'channel': 'telegram:123'}},
+        'harness_read': 1, 'answer': {'events': 1, 'read': 1},
+        'shown_in_rewrite': 1, 'shown_in_alpha': 1, 'journaled': 0}, counts
+    answer_human('Alpha read the answer.')
+    report('D1 a request through the door, its answer whole and once', counts)
+
+    # D2. Forgeries.
+    before = len(x.originals())
+    forged = {'another_text': {**direct, 'text': 'Something else.'},
+              'another_original': {**direct, 'parent': {**direct['parent'], 'instruction': 'invented'}},
+              'human_author': {**direct, 'author': {'kind': 'human', 'id': '100'}},
+              'another_human': {**direct, 'parent': {**direct['parent'], 'human': '101'}},
+              'no_parent': {**direct, 'parent': None},
+              'another_sender': {**direct, 'from': f'{x.chat}:9'},
+              'never_recorded': {**direct, 'obligation': 'invented', 'instruction': 'invented'}}
+    answers = {name: 'refused' in door(r) for name, r in forged.items()}
+    assert all(answers.values()) and len(x.originals()) == before, answers
+    assert x.door.stat().st_mode & 0o777 == 0o600
+    report('D2 forged requests refused', answers)
+
+    # D3. Each side down in turn.
+    n = time.time_ns()
+    late, answer = f'door-late-{n}', f'door-late-answer-{n}'
+    human(f'ask again {n}')
+    ok, whole = j.tool(7, 'session_receive', {'request_id': request})
+    assert ok and end in whole['canonical_result']['results'][0]['text'], whole
+    x.kill()
+    _, kept = send('door-2', f'{late} [fixture:reply={answer},slow=4000]')
+    request = kept['request']['id']
+    assert 'waiting' in kept['new_engine'], kept
+    answer_human('Alpha waits again.')
+    x.start()
+    wait('the door took the kept request', lambda: asked(late), 30)
+    j.stop()
+    settled(late)
+    wait('the answer waits in the ledger', lambda: [e for e in x.events(x.alpha) if e['obligation']['id'] == request])
+    assert x.old_read(answer) == 0
+    j.start()
+    counts = {'originals': len(asked(late)), 'harness_read': x.harness_read(late), 'answer': returned(request, answer)}
+    assert counts == {'originals': 1, 'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
+    answer_human('Alpha read the late answer.')
+    report('D3 each side down in turn', counts)
+
+    # D4. Stop holds it; the human's message goes first.
+    n = time.time_ns()
+    held, message, answer = f'door-held-{n}', f'door-human-{n}', f'door-held-answer-{n}'
+    human(f'ask while stopped {n}')
+    x.say('/stop')
+    wait('#Rewrite stopped', lambda: any(c['stopped'] for c in x.observe()['conversations'] if c['id'] == x.rewrite))
+    _, sent = send('door-3', f'{held} [fixture:reply={answer}]')
+    answer_human('Alpha waits for a stopped Rewrite.')
+    x.say(message)
+    wait('both wait', lambda: asked(held) and asked(message))
+    time.sleep(2)
+    assert x.harness_read(held) == x.harness_read(message) == 0
+    x.say('/resume')
+    settled(held)
+    history = [h.get('text') or '' for r in x.native_records() for h in r['history']]
+    order = [next(i for i, t in enumerate(history) if needle in t) for needle in (message, held)]
+    counts = {'human_first': order == sorted(order), 'answer': returned(sent['request']['id'], answer)}
+    assert counts == {'human_first': True, 'answer': {'events': 1, 'read': 1}}, counts
+    answer_human('Alpha read the held answer.')
+    report('D4 a stopped #Rewrite keeps it, the human first', counts)
+
+    # D5. Private: no topic shows it.
+    n = time.time_ns()
+    secret, answer = f'door-private-{n}', f'door-private-answer-{n}'
+    for needle in (late, held):
+        shown(7, '→ Request to #', needle)
+        shown(8, '← Request from #', needle)
+    human(f'ask quietly {n}')
+    _, sent = send('door-4', f'{secret} [fixture:reply={answer}]', report_to_topic=False)
+    settled(secret)
+    answer_human('Alpha waits quietly.')
+    counts = {'answer': returned(sent['request']['id'], answer)}
+    everywhere = [m['text'] for m in list(x.bot.sent)] + [m.get('text', '') for m, _ in list(j.messages)]
+    counts['posts'] = sum(secret in t for t in everywhere)
+    counts['shown_in_rewrite'] = sum(t.startswith('← Request from #') for t in everywhere)
+    counts['shown_in_alpha'] = sum(t.startswith('→ Request to #') for t in everywhere)
+    assert counts == {'answer': {'events': 1, 'read': 1}, 'posts': 0, 'shown_in_rewrite': 3, 'shown_in_alpha': 3}, counts
+    answer_human('Alpha read the private answer.')
+    report('D5 a private request is shown in no topic', counts)
+
+    # D6. The Stop in the journal goes first.
+    n = time.time_ns()
+    after, answer = f'door-after-stop-{n}', f'door-after-stop-answer-{n}'
+    human(f'ask behind a stop {n}')
+    x.kill()
+    def stops():
+        return sum(e['kind'] == 'control' for e in cli(x.store, 'journal', x.rewrite))
+    earlier = stops()
+    x.say('/stop')
+    wait('the Stop is in the journal', lambda: stops() > earlier)
+    _, sent = send('door-5', f'{after} [fixture:reply={answer}]')
+    answer_human('Alpha waits behind a Stop.')
+    x.start()
+    wait('the door took it', lambda: asked(after), 30)
+    time.sleep(3)
+    assert x.harness_read(after) == 0, 'ran under the Stop'
+    x.say('/resume')
+    settled(after)
+    counts = {'harness_read': x.harness_read(after), 'answer': returned(sent['request']['id'], answer)}
+    assert counts == {'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
+    report('D6 a Stop in the journal goes before the request', counts)
+
+
 def main():
+    x = Rig(cross_engine=False, door=True)
+    try:
+        through_the_door(x)
+    except BaseException:
+        print(x.tail())
+        raise
+    finally:
+        x.close()
     x = Rig(cross_engine=False)
     try:
         isolated_start(x)

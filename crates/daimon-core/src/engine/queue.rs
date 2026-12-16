@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::brake::is_return;
+use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
 use crate::contract::{Request, TurnInput};
 use crate::error::CoreError;
@@ -55,6 +55,13 @@ pub struct Received {
 /// a human obligation) go first.
 fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
+}
+
+/// A request of another engine's conversation never shares a turn: its answer
+/// returns to that conversation alone (#1694). One of this core's has that
+/// conversation's own audience, which already keeps it apart.
+fn alone(o: &Original) -> bool {
+    matches!(o.author, Author::Session { .. })
 }
 
 /// Admission order: the reception receipt, then the id. It travels with
@@ -216,7 +223,7 @@ impl Core {
         if conv.stop.is_some() || self.held(&conv.id, &sid) {
             return;
         }
-        if self.chain_spent(&conv) && self.queued_of(id).any(is_return) {
+        if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
         let separate = !self.link(&sid).caps().part_audiences;
@@ -340,9 +347,10 @@ impl Core {
         })
     }
 
-    /// A return kept in the queue by the loop brake (#1636).
+    /// A return, or a request of another engine's conversation, kept in the
+    /// queue by the loop brake (#1636, #1694).
     fn waits_for_input(&self, o: &Original) -> bool {
-        is_return(o)
+        waits_on_brake(o)
             && self
                 .state
                 .conversations
@@ -379,12 +387,15 @@ impl Core {
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
         // their own turn.
-        let Some(audience) = class.first().map(|o| o.audience.clone()) else {
+        let Some(lead) = class.first() else {
             return Vec::new();
         };
+        if alone(lead) {
+            return vec![lead.id.clone()];
+        }
         class
             .iter()
-            .filter(|o| o.audience == audience)
+            .filter(|o| o.audience == lead.audience && !alone(o))
             .map(|o| o.id.clone())
             .collect()
     }
@@ -394,6 +405,20 @@ impl Core {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),
+            Author::Session {
+                id,
+                name,
+                request,
+                parent,
+            } => {
+                let from = name
+                    .as_ref()
+                    .map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
+                let parent = parent.as_ref().map_or_else(String::new, |p| {
+                    format!(", on human:{}'s original {}", p.human, p.instruction)
+                });
+                format!("session_request {request} from {from}{parent}")
+            }
             Author::ExternalWriter { label } => format!("external:{label}"),
             Author::Core => "core".into(),
         };

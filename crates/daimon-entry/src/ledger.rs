@@ -20,7 +20,9 @@ use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId};
-use daimon_core::model::{Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface};
+use daimon_core::model::{
+    Audience, Author, ConsultationState, InputKind, Phase, ReturnAddress, Surface,
+};
 use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, EventKind, IngressKind, Obligation, ObligationEvent,
@@ -107,18 +109,6 @@ pub(crate) fn refuse_request(flag: &Flag, obligation: &str, payload: &Value) -> 
     }
 }
 
-/// The obligation an attributed original answers, from its author
-/// (`session_request <obligation> from <title> (<chat:thread>)`).
-pub(crate) fn obligation_of(author: &str) -> Option<(String, String)> {
-    let rest = author.strip_prefix("session_request ")?;
-    let (id, from) = rest.split_once(" from ")?;
-    let requester = match (from.rfind('('), from.ends_with(')')) {
-        (Some(open), true) => from[open + 1..from.len() - 1].to_string(),
-        _ => from.to_string(),
-    };
-    Some((id.to_string(), requester))
-}
-
 /// The disposition of an answer by the shared rule, and the answer without
 /// its declaration; `None`: a declaration that does not cover it returns
 /// nothing.
@@ -183,15 +173,17 @@ fn emit_answers(view: &Observation, flag: &Flag) {
         else {
             continue;
         };
-        let Author::Module { name } = &original.author else {
-            continue;
-        };
-        let Some((obligation, requester)) = obligation_of(name) else {
+        let Author::Session {
+            id: requester,
+            request: obligation,
+            ..
+        } = &original.author
+        else {
             continue;
         };
         let o = Obligation {
             id: obligation.clone(),
-            requester: ConversationKey::new(&requester),
+            requester: ConversationKey::new(requester),
             executor: ConversationKey::new(original.conversation.as_str()),
             instruction: instruction.to_string(),
             author: json!({"kind": "session_request", "from": requester}),
@@ -200,19 +192,67 @@ fn emit_answers(view: &Observation, flag: &Flag) {
         };
         for answer in view.logical_answers(&original.id) {
             let Some((kind, suffix, body)) =
-                event(&answer, &obligation, instruction, original.id.as_str())
+                event(&answer, obligation, instruction, original.id.as_str())
             else {
                 continue;
             };
             let event = format!("{obligation}:{suffix}");
             if let Some(Err(e)) = flag.with(|s| {
                 s.register_obligation(&o, now())?;
-                s.emit(&obligation, &event, kind, &body, Engine::New, now())
+                s.emit(obligation, &event, kind, &body, Engine::New, now())
             }) {
                 eprintln!("daimon-entry: event {event} not emitted: {e}");
             }
         }
     }
+}
+
+/// Requests an entry from before #1694 took (`Author::Module`, named
+/// `session_request ID from ...`) whose answer is not in the ledger yet:
+/// this entry would never return it, so it does not start over them.
+pub(crate) fn undrained(view: &Observation, flag: &Flag) -> Result<Vec<String>, String> {
+    let mut left = Vec::new();
+    for o in &view.originals {
+        let Author::Module { name } = &o.author else {
+            continue;
+        };
+        let (Some(rest), Some(instruction)) = (
+            name.strip_prefix("session_request "),
+            o.dedup
+                .as_deref()
+                .and_then(|d| d.strip_prefix("instruction:")),
+        ) else {
+            continue;
+        };
+        let id = rest.split_whitespace().next().unwrap_or_default();
+        let (state, events) = flag
+            .with(|s| {
+                let Some(known) = s.obligation(id)? else {
+                    return Ok((None, Vec::new()));
+                };
+                let events = s.obligation_events(&known.requester)?;
+                Ok::<_, daimon_engine_flag::FlagError>((Some(known.state), events))
+            })
+            .ok_or("engine flag store poisoned")?
+            .map_err(|e| e.to_string())?;
+        if state.is_some_and(|s| s != "open") {
+            continue;
+        }
+        let returned = view.logical_answers(&o.id).iter().all(|answer| {
+            event(answer, id, instruction, o.id.as_str()).is_none_or(|(_, suffix, _)| {
+                let sent = format!("{id}:{suffix}");
+                events.iter().any(|e| e.event_id == sent)
+            })
+        });
+        let ended = matches!(
+            o.phase,
+            Phase::Answered | Phase::Interrupted | Phase::Resolved { .. }
+        );
+        if !ended || !returned {
+            left.push(id.to_string());
+        }
+    }
+    Ok(left)
 }
 
 /// What a receiver did with one event.
@@ -410,17 +450,122 @@ mod tests {
     use super::*;
     use daimon_engine_flag::FlagStore;
 
+    fn flag() -> Flag {
+        let Ok(store) = FlagStore::memory() else {
+            panic!("no flag store");
+        };
+        Flag(std::sync::Mutex::new(store))
+    }
+
+    fn events(flag: &Flag) -> Vec<ObligationEvent> {
+        let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+            panic!("the ledger cannot be read");
+        };
+        events
+    }
+
+    fn asks(id: &str, request: &str) -> Author {
+        Author::Session {
+            id: id.into(),
+            name: None,
+            request: request.into(),
+            parent: None,
+        }
+    }
+
+    /// #1694: requests of two conversations that waited together get a turn
+    /// each, also across a restart between them: a plain answer, with no
+    /// declaration, reaches only the one it is for.
     #[test]
-    fn the_obligation_and_its_requester_come_from_the_author() {
+    fn an_answer_reaches_only_the_conversation_that_asked() {
+        let dir = std::env::temp_dir().join(format!("two-requesters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("core.db");
+        let store = daimon_core::Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut s = sim::Sim::with(sim::config(), store, sim::caps());
+        let sid = s.conversation("100:8", "h");
+        let home = sim::c("100:8");
+        let t = s.t();
+        let stopped = s.core.stop(t, &home, &sim::human());
+        stopped.unwrap_or_else(|e| panic!("{e}"));
+        s.request_from("100:8", "what does A need?", asks("100:7", "r1"));
+        s.request_from("100:8", "what does B need?", asks("100:9", "r2"));
+        let t = s.t();
+        s.core.resume(t, &home).unwrap_or_else(|e| panic!("{e}"));
+        s.drain();
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1, "two requesters in one turn");
+        s.complete(&sid, &turn, "only for A");
+        let flag = flag();
+        emit_answers(&s.obs(), &flag);
+        assert_eq!(events(&flag).len(), 1);
+
+        let now = s.now;
+        drop(s);
+        let mut s = sim::Sim::reopen(&path, sim::config(), sim::caps(), now);
+        s.boot(&sid);
+        let (turn, inputs) = s.start(&sid);
+        assert_eq!(inputs.len(), 1);
+        s.complete(&sid, &turn, "only for B");
+        emit_answers(&s.obs(), &flag);
+        let got: Vec<_> = events(&flag)
+            .into_iter()
+            .map(|e| (e.obligation.requester.0, e.body["text"].clone()))
+            .collect();
         assert_eq!(
-            obligation_of("session_request r1 from Integradora (100:7)"),
-            Some(("r1".into(), "100:7".into()))
+            got,
+            [
+                ("100:7".to_string(), json!("only for A")),
+                ("100:9".to_string(), json!("only for B"))
+            ]
         );
-        assert_eq!(
-            obligation_of("session_request r1 from 100:7"),
-            Some(("r1".into(), "100:7".into()))
-        );
-        assert_eq!(obligation_of("return"), None);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1694: a request taken by an entry from before it holds the start
+    /// until its answer is in the ledger, or its sender withdrew it.
+    #[test]
+    fn a_request_of_the_earlier_form_is_drained_before_this_entry_starts() {
+        let mut s = sim::Sim::new();
+        let sid = s.conversation("100:8", "h");
+        let flag = flag();
+        let left = |s: &sim::Sim| undrained(&s.obs(), &flag).unwrap_or_else(|e| panic!("{e}"));
+        assert!(left(&s).is_empty());
+        let old = Author::Module {
+            name: "session_request r1 from Integradora (100:7)".into(),
+        };
+        s.request_from("100:8", "what do you know?", old);
+        assert_eq!(left(&s), ["r1"], "not served yet");
+        s.serve(&sid, "this");
+        assert_eq!(left(&s), ["r1"], "served, its answer not returned");
+        let o = Obligation {
+            id: "r1".into(),
+            requester: ConversationKey::new("100:7"),
+            executor: ConversationKey::new("100:8"),
+            instruction: "i1".into(),
+            author: json!({"kind": "session_request"}),
+            state: "open".into(),
+            epoch: String::new(),
+        };
+        let obs = s.obs();
+        let answer = &obs.logical_answers(&obs.originals[0].id)[0];
+        let Some((kind, suffix, body)) = event(answer, "r1", "i1", "o") else {
+            panic!("no event");
+        };
+        let register = |flag: &Flag| flag.with(|s| s.register_obligation(&o, 1));
+        assert!(matches!(register(&flag), Some(Ok(()))));
+        assert_eq!(left(&s), ["r1"]);
+        let emitted =
+            flag.with(|s| s.emit("r1", &format!("r1:{suffix}"), kind, &body, Engine::New, 2));
+        assert!(matches!(emitted, Some(Ok(true))));
+        assert!(left(&s).is_empty(), "returned");
+
+        let other = self::flag();
+        assert!(matches!(register(&other), Some(Ok(()))));
+        let withdrawn = other.with(|s| s.withdraw(&o.requester, Some("r1"), 2));
+        assert!(matches!(withdrawn, Some(Ok(_))));
+        assert!(undrained(&s.obs(), &other).is_ok_and(|l| l.is_empty()));
     }
 
     #[test]
@@ -446,7 +591,16 @@ mod tests {
         for (authored, kind, text) in early_stop_cases::CASES {
             let mut s = sim::Sim::new();
             let sid = s.conversation("100:8", "h");
-            s.session_request("100:8", "what do you know?");
+            s.request_from(
+                "100:8",
+                "what do you know?",
+                Author::Session {
+                    id: "100:7".into(),
+                    name: None,
+                    request: "r1".into(),
+                    parent: None,
+                },
+            );
             let (turn, _) = s.start(&sid);
             s.stop_early(&sid, &turn, *authored, early_stop_cases::STOP);
             let Ok(store) = FlagStore::memory() else {

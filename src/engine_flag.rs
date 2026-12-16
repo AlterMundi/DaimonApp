@@ -17,8 +17,10 @@
 //! and retry them as before; the retry is accepted here only once this
 //! engine owns the conversation again and took the journal item itself.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use daimon_engine_flag::{
@@ -80,7 +82,24 @@ pub struct EngineFlagConfig {
     /// accepted, with the refusal visible to the requester.
     #[serde(default)]
     pub cross_engine: bool,
+    /// The local door of each conversation the new engine owns and that takes
+    /// requests (`CHAT:THREAD` = the socket in its entry's configuration,
+    /// #1694). Session requests go through it, with `cross_engine` on or off.
+    #[serde(default)]
+    pub doors: BTreeMap<String, PathBuf>,
 }
+
+/// What the new engine's door did with a request of this engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Handed {
+    /// It is an original there: its id.
+    Accepted(String),
+    /// Not accepted yet, and why. It is sent again by itself.
+    Waiting(String),
+}
+
+/// A request the door did not take is sent again this often.
+const DOOR_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where an entry point hands an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +118,11 @@ pub(crate) struct EngineFlag {
     topics: std::collections::BTreeSet<String>,
     /// `EngineFlagConfig::cross_engine`.
     cross_engine: bool,
+    /// `EngineFlagConfig::doors`.
+    doors: BTreeMap<String, PathBuf>,
+    /// The instructions this process sent through a door. A restart sends
+    /// the open ones once more, and the door finds the same originals.
+    handed: Mutex<BTreeMap<String, (Handed, Instant)>>,
 }
 
 /// The flag's name for a topic.
@@ -137,6 +161,8 @@ impl EngineFlag {
             store: None,
             topics: std::collections::BTreeSet::new(),
             cross_engine: false,
+            doors: BTreeMap::new(),
+            handed: Mutex::default(),
         }
     }
 
@@ -155,6 +181,8 @@ impl EngineFlag {
             store: Some(Mutex::new(store)),
             topics: config.topics.iter().cloned().collect(),
             cross_engine: config.cross_engine,
+            doors: config.doors.clone(),
+            handed: Mutex::default(),
         })
     }
 
@@ -175,10 +203,45 @@ impl EngineFlag {
     }
 
     /// True when a request from this engine to the conversation must be
-    /// refused before it is accepted: another engine owns it and requests
-    /// across engines are off.
+    /// refused before it is accepted: another engine owns it, it has no door
+    /// and requests across engines are off.
     pub(crate) fn refuses_cross_engine(&self, k: SessionKey) -> Result<bool> {
-        Ok(!self.cross_engine && self.foreign(k)?)
+        Ok(!self.cross_engine && self.door(k)?.is_none() && self.foreign(k)?)
+    }
+
+    /// The door of a conversation another engine owns, when it has one.
+    pub(crate) fn door(&self, k: SessionKey) -> Result<Option<&Path>> {
+        match self.doors.get(key(k).as_str()) {
+            Some(door) if self.foreign(k)? => Ok(Some(door)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn has_doors(&self) -> bool {
+        !self.doors.is_empty()
+    }
+
+    /// What its door did with an instruction of this process, if sent.
+    pub(crate) fn handed(&self, instruction: &str) -> Option<Handed> {
+        let handed = self.handed.lock().ok()?;
+        handed.get(instruction).map(|(h, _)| h.clone())
+    }
+
+    /// Whether the instruction is to be sent through its door now.
+    pub(crate) fn door_due(&self, instruction: &str) -> bool {
+        self.handed.lock().is_ok_and(|handed| {
+            handed
+                .get(instruction)
+                .is_none_or(|(h, at)| matches!(h, Handed::Waiting(_)) && at.elapsed() >= DOOR_RETRY)
+        })
+    }
+
+    /// Records the door's answer; true when it is news.
+    pub(crate) fn door_answered(&self, instruction: &str, answer: Handed) -> bool {
+        self.handed.lock().is_ok_and(|mut handed| {
+            let before = handed.insert(instruction.into(), (answer.clone(), Instant::now()));
+            before.is_none_or(|(h, _)| h != answer)
+        })
     }
 
     /// True when the flag applies to the conversation: opted in, an owner
@@ -383,6 +446,26 @@ impl EngineFlag {
         Ok(self.with(|s| s.obligation(id))?.flatten())
     }
 
+    /// The whole results the other engine returned to this conversation for
+    /// its request, oldest first: only those admitted, never one a Stop
+    /// suppressed or nobody decided yet.
+    pub(crate) fn results(&self, requester: SessionKey, request: &str) -> Result<Vec<Value>> {
+        let events = self
+            .with(|s| s.admitted_events(&key(requester), request))?
+            .unwrap_or_default();
+        Ok(events
+            .into_iter()
+            .filter(|e| e.emitted_by != Engine::Old)
+            .map(|e| serde_json::json!({"event": e.event_id, "kind": e.kind, "text": e.body["text"]}))
+            .collect())
+    }
+
+    /// Binds what a request asks to its ledger record, before it is sent.
+    pub(crate) fn bind_request(&self, obligation: &str, content: &Value) -> Result<()> {
+        self.with(|s| s.bind_request(obligation, content))?
+            .context("Engine flag not configured")
+    }
+
     /// Records an obligation this engine hands to the other one.
     pub(crate) fn register_obligation(&self, obligation: &Obligation) -> Result<()> {
         if !self.obligation_engaged(obligation)? {
@@ -514,6 +597,7 @@ mod tests {
             store: path.clone(),
             topics: vec![key(K).as_str().to_string()],
             cross_engine: false,
+            doors: Default::default(),
         }))
         .unwrap();
         assert_eq!(
@@ -593,6 +677,7 @@ mod tests {
                 store: path.clone(),
                 topics: Vec::new(),
                 cross_engine,
+                doors: Default::default(),
             }))
             .unwrap();
             assert!(f.foreign(rewrite).unwrap());
@@ -606,6 +691,92 @@ mod tests {
         }
     }
 
+    /// #1694: a door opens requests to its conversation alone, and only while
+    /// the new engine owns it. One the door did not take is due again later;
+    /// one it took is not sent again by this process.
+    #[test]
+    fn a_door_takes_requests_for_its_conversation_of_the_new_engine_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let topic = |thread_id| SessionKey {
+            chat_id: -1001,
+            thread_id,
+        };
+        let (rewrite, other, ours) = (topic(77), topic(78), topic(79));
+        let mut driver = FlagStore::open(&path).unwrap();
+        for k in [rewrite, other] {
+            driver.assign(&key(k), Engine::New, now()).unwrap();
+        }
+        let door = PathBuf::from("/run/door.sock");
+        let f = EngineFlag::open(Some(&EngineFlagConfig {
+            store: path,
+            topics: Vec::new(),
+            cross_engine: false,
+            doors: [rewrite, ours]
+                .map(|k| (key(k).as_str().to_string(), door.clone()))
+                .into(),
+        }))
+        .unwrap();
+        assert_eq!(f.door(rewrite).unwrap(), Some(door.as_path()));
+        assert!(!f.refuses_cross_engine(rewrite).unwrap());
+        assert!(f.refuses_cross_engine(other).unwrap());
+        assert_eq!(f.door(ours).unwrap(), None);
+
+        assert!(f.door_due("i1"));
+        let waiting = Handed::Waiting("closed".into());
+        assert!(f.door_answered("i1", waiting.clone()));
+        assert!(!f.door_answered("i1", waiting), "the same reason again");
+        assert!(!f.door_due("i1"), "not before the retry interval");
+        f.door_answered("i2", Handed::Accepted("o1".into()));
+        assert!(!f.door_due("i2"));
+    }
+
+    /// #1694: `session_receive` reads what the ledger gave this requester: a
+    /// result its Stop suppressed, or nobody decided yet, is not there.
+    #[test]
+    fn a_suppressed_result_is_not_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let topic = |thread_id| SessionKey {
+            chat_id: -1001,
+            thread_id,
+        };
+        let (asks, rewrite) = (topic(7), topic(8));
+        let mut entry = FlagStore::open(&path).unwrap();
+        entry.assign(&key(rewrite), Engine::New, now()).unwrap();
+        let f = EngineFlag::open(Some(&EngineFlagConfig {
+            store: path,
+            topics: Vec::new(),
+            cross_engine: false,
+            doors: Default::default(),
+        }))
+        .unwrap();
+        let mut answered = |id: &str| {
+            f.register_obligation(&obligation(id, asks, rewrite, id, "e"))
+                .unwrap();
+            let (event, body) = (format!("{id}:1"), serde_json::json!({"text": id}));
+            let kind = EventKind::Completed;
+            entry
+                .emit(id, &event, kind, &body, Engine::New, now())
+                .unwrap();
+            event
+        };
+        let (kept, dropped) = (answered("kept"), answered("dropped"));
+        let read = |id: &str| f.results(asks, id).unwrap();
+        assert!(read("kept").is_empty(), "undecided");
+        f.admit_effect(&kept).unwrap();
+        f.withdraw(&key(asks), &["kept".into(), "dropped".into()])
+            .unwrap();
+        assert_eq!(
+            f.admit_effect(&dropped).unwrap(),
+            EffectAdmission::Withdrawn
+        );
+        f.deliver(&dropped, "suppressed:request withdrawn").unwrap();
+        assert!(read("dropped").is_empty());
+        assert_eq!(read("kept")[0]["text"], "kept");
+        assert!(f.results(topic(9), "kept").unwrap().is_empty());
+    }
+
     #[test]
     fn without_an_owner_or_an_opt_in_the_flag_is_inert() {
         let dir = tempfile::tempdir().unwrap();
@@ -614,6 +785,7 @@ mod tests {
             store: path.clone(),
             topics: Vec::new(),
             cross_engine: false,
+            doors: Default::default(),
         }))
         .unwrap();
         const OTHER: SessionKey = SessionKey {

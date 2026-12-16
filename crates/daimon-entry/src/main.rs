@@ -11,7 +11,8 @@
 //!   a crash what it reserved and did not confirm is applied again);
 //! - answers on the conversation's Telegram home through a loopback Bot API
 //!   relay that holds the token;
-//! - executes session requests from old-engine conversations and returns
+//! - takes session requests from old-engine conversations at a local door
+//!   (or, with `cross_engine`, from the journal), executes them and returns
 //!   their results as ledger events, and sends its own consultations of
 //!   old-engine conversations as ledger obligations (the old engine answers
 //!   them as events);
@@ -26,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+mod door;
 mod http;
 mod ingress;
 mod ledger;
@@ -91,6 +93,11 @@ pub(crate) struct Config {
     /// them are refused with a visible answer; `remote` is ignored.
     #[serde(default)]
     pub cross_engine: bool,
+    /// The local door (#1694): the owner-only socket where the old engine
+    /// hands over its conversations' requests, with `cross_engine` on or
+    /// off. None: no door.
+    #[serde(default)]
+    pub door: Option<PathBuf>,
 }
 
 fn pacing() -> u64 {
@@ -472,6 +479,13 @@ fn run(config: Config) -> Result<(), String> {
     let core_store = Store::open(&config.dir.join("core.sqlite")).map_err(|e| e.to_string())?;
     let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
         .map_err(|e| e.to_string())?;
+    let left = ledger::undrained(&core.observe(), &flag)?;
+    if !left.is_empty() {
+        return Err(format!(
+            "session requests taken by an entry from before #1694 have not returned their answers: {}; let that entry finish them, or withdraw them, first (runbook 4b)",
+            left.join(", ")
+        ));
+    }
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
     let mcp_report = launcher.mcp_report();
     if let Some(stale) = &mcp_report {
@@ -488,6 +502,11 @@ fn run(config: Config) -> Result<(), String> {
     {
         let (handle, config) = (handle.clone(), config.clone());
         std::thread::spawn(move || telegram::run(&handle, &config));
+    }
+    if let Some(path) = &config.door {
+        let listener = door::open(path)?;
+        let (handle, config, flag) = (handle.clone(), config.clone(), flag.clone());
+        std::thread::spawn(move || door::serve(&listener, &handle, &config, &flag));
     }
     let listener = TcpListener::bind(&config.status).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;

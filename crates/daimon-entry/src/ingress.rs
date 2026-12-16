@@ -19,6 +19,7 @@ use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
 use daimon_engine_flag::{ConversationKey, Engine, EntryPoint, IngressKind, JournalEntry};
 use serde_json::Value;
 
+use crate::door::SessionRequest;
 use crate::{Config, Flag, call, human, ledger, now};
 
 /// What one journal item asks of the core.
@@ -26,6 +27,8 @@ use crate::{Config, Flag, call, human, ledger, now};
 pub(crate) enum Item {
     /// An original (human or attributed), received under its dedup key.
     Original(Box<Incoming>),
+    /// A request of an old-engine conversation (`receive_request`).
+    Request(Box<SessionRequest>),
     /// A conversation control (`stop`, `resume`), applied once.
     Control(String),
     /// An operation this entry does not offer: answered with this notice at
@@ -158,6 +161,7 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
         Item::RefusedRequest { obligation } => {
             return ledger::refuse_request(flag, &obligation, &e.payload);
         }
+        Item::Request(request) => receive_request(handle, config, &request).map(|r| r.map(|_| ())),
         Item::Original(incoming) => call(handle, move |core, now| {
             core.receive(now, *incoming).map(|_| ())
         }),
@@ -180,6 +184,68 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
         }
     };
     settled(e.seq, result)
+}
+
+/// A request of an old-engine conversation, from the door or the journal:
+/// one original of that session, whatever is sent again, and in the same
+/// commit the post that shows it in this conversation's topic, unless the
+/// sender kept it private. Its answer stays internal and returns through the
+/// ledger.
+pub(crate) fn receive_request(
+    handle: &HostHandle,
+    config: &Config,
+    request: &SessionRequest,
+) -> Option<Result<String, CoreError>> {
+    let incoming = original(
+        config,
+        author(request),
+        Surface::Internal,
+        &request.text,
+        None,
+        format!("instruction:{}", request.instruction),
+    );
+    let home = ReturnAddress {
+        surface: Surface::Telegram,
+        conversation: config.conversation.id.clone(),
+        message: None,
+    };
+    let post = request.visible.then(|| visible(request));
+    let key = format!("request:{}", request.instruction);
+    call(handle, move |core, now| {
+        core.apply_once(now, &key, |core, now| {
+            let fresh = !core.receive(now, incoming.clone())?.duplicate;
+            if let Some(post) = post.filter(|_| fresh) {
+                core.notify(now, home, post)?;
+            }
+            Ok(())
+        })?;
+        core.receive(now, incoming).map(|r| r.original.0)
+    })
+}
+
+/// The session that asks, never the human.
+fn author(request: &SessionRequest) -> Author {
+    Author::Session {
+        id: request.from.clone(),
+        name: request.from_name.as_ref().map(|n| {
+            let plain: String = n.chars().filter(|c| !c.is_control()).collect();
+            plain.chars().take(80).collect()
+        }),
+        request: request.obligation.clone(),
+        parent: request.parent.clone(),
+    }
+}
+
+/// How the human sees the request in this conversation's topic: who asks,
+/// and as much of the text as one message takes.
+fn visible(request: &SessionRequest) -> String {
+    const SHOWN: usize = 3_000;
+    let from = request.from_name.as_deref().unwrap_or(&request.from);
+    let mut text: String = request.text.chars().take(SHOWN).collect();
+    if text.len() < request.text.len() {
+        text.push_str(" [...]");
+    }
+    format!("← Request from #{from}\n\n{text}")
 }
 
 /// The conversation's Telegram home, replying to the item's message when it
@@ -274,20 +340,10 @@ fn returned(config: &Config, p: &Value) -> Item {
         },
         // A session request of another conversation: attributed to it, never
         // to the human; its answer returns as a ledger event (ledger.rs).
-        (Some(obligation), Some(from)) => {
-            let name = match p["from_name"].as_str() {
-                Some(title) => format!("session_request {obligation} from {title} ({from})"),
-                None => format!("session_request {obligation} from {from}"),
-            };
-            Item::Original(Box::new(original(
-                config,
-                Author::Module { name },
-                Surface::Internal,
-                text,
-                None,
-                dedup,
-            )))
-        }
+        (Some(_), Some(_)) => match serde_json::from_value(p.clone()) {
+            Ok(request) => Item::Request(Box::new(request)),
+            Err(e) => Item::Refused(format!("a session request this entry cannot read: {e}")),
+        },
         // The human's message routed to this topic from another surface
         // (DaimonApp or another topic): this entry has no path to publish its
         // answer at that origin, and answering elsewhere would be the wrong
@@ -432,7 +488,7 @@ fn original(
     dedup: String,
 ) -> Incoming {
     let id = &config.conversation.id;
-    let internal = matches!(author, Author::Module { .. });
+    let internal = matches!(author, Author::Module { .. } | Author::Session { .. });
     Incoming {
         conversation: ConversationId::new(id),
         author,
@@ -701,20 +757,21 @@ mod tests {
         let p = json!({"instruction": "i1", "dedup": "instruction:i1", "text": "q", "from": "100:7", "from_name": "Integradora", "obligation": "r1"});
         let mut c = config();
         c.cross_engine = true;
-        let Item::Original(o) = item(
+        let Item::Request(request) = item(
             &c,
             &entry(EntryPoint::SessionRequest, IngressKind::Return, p),
         ) else {
-            panic!("not an original")
+            panic!("not a request")
         };
         assert_eq!(
-            o.author,
-            Author::Module {
-                name: "session_request r1 from Integradora (100:7)".into()
+            author(&request),
+            Author::Session {
+                id: "100:7".into(),
+                name: Some("Integradora".into()),
+                request: "r1".into(),
+                parent: None,
             }
         );
-        assert_eq!(o.dedup.as_deref(), Some("instruction:i1"));
-        assert_eq!(o.return_address.surface, Surface::Internal);
     }
 
     #[test]

@@ -34,6 +34,7 @@ fn flagged_app_cross(cross_engine: bool) -> (App, NamedTempFile, TempDir, FlagSt
         store: path.clone(),
         topics: vec!["*".into()],
         cross_engine,
+        doors: Default::default(),
     }))
     .unwrap();
     for k in [A, B] {

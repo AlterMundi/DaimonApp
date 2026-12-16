@@ -87,7 +87,7 @@ topic instead (no return).
 (the M5 runs used `~/.local/state/claude-altermundi/ai004/config`).
 
 ```sh
-mkdir -p $ST
+mkdir -p $ST && install -d -m 700 $ST/door
 cat > $ST/entry.json <<EOF
 {
   "dir": "$ST/core",
@@ -99,6 +99,7 @@ cat > $ST/entry.json <<EOF
   "conversation": {"id": "$KEY", "name": "Rewrite", "harness": "claude", "seed_file": "$PKG/seed/rewrite-seed.md"},
   "remote": [],
   "cross_engine": false,
+  "door": "$ST/door/door.sock",
   "flag_store": "$FLAG",
   "telegram": "http://127.0.0.1:18797/bot",
   "telegram_pacing_ms": 1000,
@@ -127,6 +128,28 @@ conversation gives its human one notice, left out where it could reveal one
 human's private work to another. A report held by a Stop is a
 pending delivery there, and a handover waits until it was published (Resume).
 
+### 4b. The local door: work from old-engine conversations (#1694)
+
+Both sides need a build that includes #1694. Entry first, Gateway second; in
+between, requests to #Rewrite are refused as before.
+
+1. Entry: new package (step 1), `install -d -m 700 $ST/door`, add
+   `"door": "$ST/door/door.sock"` to `$ST/entry.json`, start the unit with the new
+   package. `stat -c %a $ST/door/door.sock` is `600`. Once #Rewrite has taken a
+   request, an entry from before #1694 cannot read its store. The entry refuses
+   to start, naming them, if an earlier one took session requests (only with
+   `cross_engine` on) whose answers are not in the ledger: let the earlier entry
+   finish them, or stop the conversations that asked, then start again. The
+   isolated deployment has none; there is no conversion.
+2. Gateway: in the profile's `[engine_flag]` add, with absolute paths,
+   `doors = { "CHAT:THREAD" = "/.../daimon-rewrite/door/door.sock" }`
+   (`cross_engine` stays off), and deploy a release from master as usual.
+   A release from before #1694 ignores that key and refuses requests again.
+3. Check: from the Integradora, `session_request` to selector `tTHREAD`. The
+   tool's answer has `new_engine.accepted_as`; both topics show the request
+   once; the result wakes the Integradora. With the entry stopped the answer
+   has `new_engine.waiting`, and the request is taken when it is back.
+
 The seed is read only when the conversation is created in the entry's store,
 i.e. on the first start. A second entry for the same key refuses to start
 (writer lock beside the flag store).
@@ -152,7 +175,7 @@ i.e. on the first start. A second entry for the same key refuses to start
   message is an original with `author.kind = human` and its literal text.
 
 **3. Isolated start (coordination off).**
-- From the Integradora, a `session_request` to #Rewrite (selector `tTHREAD`)
+- Without a door (4b), from the Integradora a `session_request` to #Rewrite (selector `tTHREAD`)
   is answered `session_request_rejected` with the reason; `$FLAG journal $KEY`
   shows no session_request item.
 - In #Rewrite, ask it to consult another topic: it answers that the

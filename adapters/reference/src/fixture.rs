@@ -35,7 +35,7 @@
 //! | `private_only=HUMAN` | every part of the answer is restricted to HUMAN |
 //! | `steer_ack_late` | acknowledge incorporated steers only after the outcome |
 //! | `draft=TEXT` | send TEXT as a draft (progress) when the turn starts |
-//! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`module:session_request <id> from ...`); `uncovered` completes it without covering it |
+//! | `declare=complete` / `declare=defer` / `declare=uncovered` | end the answer's last part with a `<daimon-result>` declaration completing (or deferring) the session request it answers, named in the input's author (`session_request <id> from ...`); `uncovered` completes it without covering it |
 //!
 //! Every native session has a record (`native-<id>.json`) of what the harness
 //! received and how each turn ended; it survives the worker and is the
@@ -967,7 +967,8 @@ impl Fixture {
         let mut declaration = String::new();
         if let Some(how) = &c.directives.declare {
             let request = c.inputs.iter().find_map(|i| {
-                let rest = i.author.strip_prefix("module:session_request ")?;
+                let author = i.author.strip_prefix("module:").unwrap_or(&i.author);
+                let rest = author.strip_prefix("session_request ")?;
                 Some(rest.split_once(" from ")?.0.to_string())
             });
             if let Some(id) = request {

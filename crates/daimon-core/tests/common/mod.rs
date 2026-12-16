@@ -273,14 +273,22 @@ impl Sim {
     /// A session request of another engine's conversation `100:7`, as the
     /// entries receive it: obligation `r1`, instruction `i1`.
     pub fn session_request(&mut self, conv: &str, text: &str) -> OriginalId {
+        let name = "session_request r1 from 100:7".into();
+        self.request_from(conv, text, Author::Module { name })
+    }
+
+    pub fn request_from(&mut self, conv: &str, text: &str, author: Author) -> OriginalId {
         let t = self.t();
+        // Request r1 is instruction i1, r2 is i2.
+        let dedup = match &author {
+            Author::Session { request, .. } => request.replacen('r', "i", 1),
+            _ => "i1".into(),
+        };
         let received = self.core.receive(
             t,
             Incoming {
                 conversation: c(conv),
-                author: Author::Module {
-                    name: "session_request r1 from 100:7".into(),
-                },
+                author,
                 surface: Surface::Internal,
                 kind: InputKind::Text,
                 text: text.into(),
@@ -291,7 +299,7 @@ impl Sim {
                     message: None,
                 },
                 audience: Audience::Everyone,
-                dedup: Some("instruction:i1".into()),
+                dedup: Some(format!("instruction:{dedup}")),
                 envelope: None,
             },
         );

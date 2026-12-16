@@ -636,7 +636,9 @@ human set (opened in its continuation, while that goal stays active at the
 same revision and set by the same human), with that human as effective
 author and that original's audience; only for that chain, never more. Only
 the linked return of a consultation the conversation itself made carries
-it: a consultation request that reaches a conversation gives it none. The human's stop of the
+it: a consultation request that reaches a conversation gives it none, nor does
+a request of a conversation on another engine (`Author::Session`, #1694),
+which names the human original it stands on only as attribution. The human's stop of the
 consulting conversation ends every chain it began in the stop's own write
 (`chain_revoked`, kept across resume; an import merges both copies'
 revocations whichever copy survives, and verify reports a missing one); a replaced, paused or
@@ -707,7 +709,10 @@ a consultation opened while none runs is a round of its own, refused
 round, so a conversation may do that for any number of separate questions. What
 is bounded is the chain (#1679): each consultation keeps how many led to it
 (`depth`), and after `consult_chain_limit` (5; a real chain is a few hops) the
-next is refused `consultation_chain_too_long`. Nobody is paused, and the
+next is refused `consultation_chain_too_long`. A request of another engine's
+conversation (#1694) is one step of that chain; it is no outside input, and
+waits for a pause to be lifted as a return does. It never shares a turn, so
+its answer returns to that conversation alone. Nobody is paused, and the
 questions under way are still answered. The outcome of a continuation that began
 before the count started again (a correction reached it) is not counted. A
 session neither replaces nor clears a paused goal (`paused`): the human

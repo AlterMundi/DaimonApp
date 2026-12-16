@@ -291,6 +291,7 @@ pub(super) async fn engine_flag_pass(app: &App) {
             tracing::warn!("Cross-session withdrawals not reconciled yet: {error:#}");
         }
         deliver_obligation_events(app).await;
+        Box::pin(routing::resend_through_doors(app)).await;
         release_stop_held_carries(app).await;
         // What this engine reserved and did not confirm (a crash between the
         // reservation and its effect) is applied first, then new items. When
@@ -1727,7 +1728,7 @@ mod alert_topic_tests {
 }
 
 /// The conversation key of an engine flag conversation (`CHAT:THREAD`).
-fn conversation_key(conversation: &str) -> Option<SessionKey> {
+pub(super) fn conversation_key(conversation: &str) -> Option<SessionKey> {
     let (c, t) = conversation.split_once(':')?;
     Some(SessionKey {
         chat_id: c.parse().ok()?,

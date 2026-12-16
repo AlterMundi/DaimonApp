@@ -20,8 +20,8 @@ use crate::{ConversationKey, Engine, FlagError, Owner};
 
 /// 2: `obligations.epoch` and `obligations.withdrawn_at` (review r10)
 /// migrated onto stores created before them, and the ordered
-/// `obligation_log` (cross-check items 5 and 9).
-const SCHEMA_VERSION: &str = "2";
+/// `obligation_log` (cross-check items 5 and 9). 3: `obligations.content`.
+const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
         revision INTEGER NOT NULL, position INTEGER NOT NULL, changed_at INTEGER NOT NULL);
@@ -41,7 +41,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS owners(conversation TEXT PRIMAR
         engine TEXT NOT NULL, until INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS obligations(id TEXT PRIMARY KEY, requester TEXT NOT NULL, executor TEXT NOT NULL,
         instruction TEXT NOT NULL, author TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
-        epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER);
+        epoch TEXT NOT NULL DEFAULT '', withdrawn_at INTEGER, content TEXT);
      CREATE TABLE IF NOT EXISTS obligation_events(event_id TEXT PRIMARY KEY, obligation TEXT NOT NULL REFERENCES obligations(id),
         kind TEXT NOT NULL, body TEXT NOT NULL, emitted_by TEXT NOT NULL, emitted_at INTEGER NOT NULL,
         receipt TEXT, delivered_by TEXT, delivered_at INTEGER);
@@ -310,6 +310,7 @@ impl FlagStore {
         for (column, definition) in [
             ("epoch", "TEXT NOT NULL DEFAULT ''"),
             ("withdrawn_at", "INTEGER"),
+            ("content", "TEXT"),
         ] {
             let sql =
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('obligations') WHERE name = ?1)";

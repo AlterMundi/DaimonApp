@@ -338,6 +338,7 @@ pub(super) fn tool_call(
                     "native_turn_status":local_turn.map(|id|app.shared.store.turn_status(id)).transpose()?.flatten(),
                     "started_local_turn":local_turn.is_some(),
                     "preparation_failure":app.shared.store.retained_portable_preparation_failure(target_instruction,human)?,
+                    "new_engine":new_engine(&app.shared,target_instruction),
                 }))
             };
             let active_inputs=|| -> Result<Vec<crate::interaction::Instruction>> {
@@ -654,6 +655,11 @@ pub(super) fn tool_call(
                     } else if let Some(local)=portable_local.filter(|_|request.harness==crate::execution::Harness::Claude) {
                         app.shared.store.read_portable_session_result(&retained,local)?
                     } else {None};
+                    // The new engine's results are in the ledger, whole (#1694).
+                    let canonical_result=match canonical_result {
+                        None => Some(app.shared.engine_flag.results(retained.caller,&id)?).filter(|r|!r.is_empty()).map(|r|json!({"kind":"session_result","origin":"new_engine","results":r})),
+                        found => found,
+                    };
                     let mut response=json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"policy":"Only retained canonical evidence was selected. No helper work was replayed."});
                     if include_requests {
                         response["requests"]=json!(read_requests()?);
@@ -717,10 +723,12 @@ pub(super) fn tool_call(
                     let targets=if selector=="general" {vec![cfg.entry()]} else {cfg.resolve(selector)};
                     if targets.len()!=1{ return Ok(json!({"kind":"clarification_required","selector":args.selector,"candidates":targets,"admitted":false})); }
                     // A topic served by the new engine takes no requests from
-                    // this engine while cross-engine coordination is off (the
-                    // isolated start, docs/core-rewrite-entry.md): refused
-                    // here, before anything is admitted.
-                    if app.shared.engine_flag.refuses_cross_engine(targets[0])? {
+                    // this engine with no door to it and cross-engine
+                    // coordination off (docs/core-rewrite-entry.md), and no
+                    // goal through a door: refused here, before anything is
+                    // admitted.
+                    let across=app.shared.engine_flag.door(targets[0])?.is_some();
+                    if app.shared.engine_flag.refuses_cross_engine(targets[0])? || (across && goal_call) {
                         return Ok(json!({"kind":"session_request_rejected","admitted":false,
                             "reason":"The selected topic runs on the new engine, which does not take requests from conversations on this engine yet. Nothing was sent; tell the human to write to that topic directly."}));
                     }
@@ -731,6 +739,7 @@ pub(super) fn tool_call(
                             "reason":format!("A continuation has 1-{} bytes.", crate::store::MAX_CONTINUATION_BYTES)}));
                     }
                     if args.report_to_topic == Some(true)
+                        && !across
                         && !cfg.supports_visible_handoff(targets[0])
                     {
                         return Ok(json!({"kind":"topic_report_destination_unsupported","admitted":false,
@@ -776,6 +785,9 @@ pub(super) fn tool_call(
                         Some((_,arbiter)) => app.shared.store.interaction_arbiter_request_scoped(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
                             &args.request_id,targets[0],&args.text,&closed,portable_local,&cfg,args.report_to_topic,args.hold,arbiter)?,
+                        None if across => app.shared.store.interaction_session_request_across(
+                            key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
+                            &args.request_id,targets[0],&args.text,&closed,portable_local,&cfg,args.report_to_topic,args.hold)?,
                         None => app.shared.store.interaction_session_request_scoped(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
                             &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?,
@@ -815,6 +827,7 @@ pub(super) fn tool_call(
                         "native_thread":current.native_thread,"native_turn":current.native_turn
                     }));
                     let mut response=json!({"kind":"local_session_request","request":call,"instruction":instruction,"new_admission":fresh,"dispatch_error":error,"waiting_for":waiting_for,"continuation_saved":continuation_saved,"waiting":YIELD_GUIDANCE});
+                    if across { response["new_engine"]=new_engine(&app.shared,&i.id); }
                     if !goal_call && let Some(open)=super::agreements::for_targets(&app.shared,&[targets[0]]).await {
                         response["open_agreements"]=open;
                     }
@@ -851,6 +864,18 @@ pub(super) fn tool_call(
         let _ = send.send(value);
     });
     recv
+}
+
+/// What the new engine's door did with a request sent to it (#1694).
+fn new_engine(shared: &AppShared, instruction: &str) -> Value {
+    use crate::engine_flag::Handed;
+    match shared.engine_flag.handed(instruction) {
+        Some(Handed::Accepted(original)) => json!({"accepted_as":original}),
+        Some(Handed::Waiting(reason)) => {
+            json!({"waiting":reason,"next":"The request is kept and sent again by itself; do not repeat it."})
+        }
+        None => Value::Null,
+    }
 }
 
 pub(super) fn hold_runtime_context(
