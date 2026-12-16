@@ -4,7 +4,8 @@ with the log the adapter reads; turns that start, queue or are steered;
 view/page, the MCP inventory and the account. Work left in the background
 wakes it when no turn runs. No model and no network.
 
-In the state directory: muse-account.json is what account/read answers,
+In the state directory: muse-account.json is what account/read answers
+(with once_open, only after a session opened),
 muse-plugins.json the MCP servers its plugins bring; with muse-forgets it
 records another standing identity."""
 import base64
@@ -109,8 +110,10 @@ class Muse:
                           'experimentalApi': p['capabilities'].get('experimentalApi') is True})
         elif m == 'account/read':
             path = self.state / 'muse-account.json'
-            self.ok(msg, json.loads(path.read_text()) if path.exists()
-                    else {'state': 'accountLogin', 'credentialRequired': True})
+            found = json.loads(path.read_text()) if path.exists() else {}
+            if found.pop('once_open', False) and not self.session:
+                found = {}
+            self.ok(msg, found or {'state': 'accountLogin', 'credentialRequired': True})
         elif m in ('session/start', 'session/resume'):
             self.open(msg, p)
         elif m == 'mcpServer/readInventory':
