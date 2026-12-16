@@ -80,7 +80,8 @@ K27 The model and the effort chosen for Antigravity are selected at start,
 K28 What comes while a prompt is open is its answer, unless another asker has
     work left in the session: a daemon, or what a turn that did not end in order
     left running. Then it is kept. A session whose record of that is lost or
-    unreadable does not open, and a prompt it cannot be written for is not sent.
+    unreadable does not open, a prompt it cannot be written for is not sent, and
+    one whose end it does not have may have left a daemon.
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
@@ -1377,23 +1378,41 @@ def k28_unknown():
         got = a.run('t1', 'Not told [fixture:background=600000]')
         assert got['result'] == 'refused_before_work' and not a.record().get('prompts'), (got, a.record())
         blocked.rmdir()
-        a.submit('t2', 'My alarm [fixture:slow=1500,background=600000]')
-        time.sleep(0.7)
-        blocked.mkdir()
-        assert a.outcome('t2')['result'] == 'completed'
-        refused(a, native)
 
-    with Agy() as a:
-        native = a.open()['native_session']
-        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
-        a.submit('t1', 'My alarm [fixture:slow=1500,background=600000]')
-        time.sleep(0.7)
-        blocked.mkdir()
+    def doubted(a, native, why):
+        """Its asker is answered, another person never, however often."""
+        assert a.open(native)['event'] == 'opened', why
+        for round in ('a', 'b'):
+            assert a.answers(round + '1'), why
+            assert not a.answers(round + '2', author='human:2') and not a.answers(round + '3', author='human:2'), why
+            a.open(native)
+
+    def killed(a, blocked):
+        a.w.p.kill()
+        a.w.p.wait(5)
+
+    def ended(a, blocked):
         assert a.outcome('t1')['result'] == 'completed'
+
+    def healed(a, blocked):
+        ended(a, blocked)
         blocked.rmdir()
         a.watch(1)
-        assert a.open(native)['event'] == 'opened', 'not written once it could be'
-        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
+        assert '"open":false' in next(a.state.glob('*.left')).read_text(), 'not written once it could be'
+        blocked.mkdir()
+
+    # The disk takes nothing more once the prompt is sent.
+    for then in (killed, ended, healed):
+        with Agy() as a:
+            native = a.open()['native_session']
+            blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
+            a.submit('t1', 'My alarm [fixture:slow=1500,background=600000]')
+            time.sleep(0.7)
+            blocked.mkdir()
+            then(a, blocked)
+            a.w.close()
+            blocked.rmdir()
+            doubted(a, native, then.__name__)
 
 
 def k28_answered():

@@ -92,6 +92,10 @@ enum Grants {
 struct Left {
     /// None when it is not known.
     asker: Option<Asker>,
+    /// Its prompt is open. Where a worker finds this in the file, the one that
+    /// wrote it did not see the end, or could not write it.
+    #[serde(default)]
+    open: bool,
     /// It did not end in order, so its work in the background may go on.
     unfinished: bool,
     /// Its tool calls that outlive any prompt.
@@ -119,7 +123,7 @@ struct Acp {
     now: Option<Left>,
     left: Vec<Left>,
     left_path: PathBuf,
-    /// The file does not say what they do: it could not be written.
+    /// The file could not be written since they changed.
     left_unsaved: bool,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
@@ -405,8 +409,7 @@ impl Acp {
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
         if let Some(now) = &mut self.now {
-            // Until its end is seen.
-            now.unfinished = true;
+            now.open = true;
             if let Err(e) = self.save_left() {
                 self.now = None;
                 return Err(e);
@@ -511,26 +514,29 @@ impl Acp {
     fn prompt_over(&mut self, unfinished: bool) {
         self.prompt = None;
         if let Some(now) = self.now.take() {
-            self.left.push(Left { unfinished, ..now });
+            self.left.push(Left {
+                open: false,
+                unfinished,
+                ..now
+            });
             self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
             let _ = self.save_left();
         }
     }
 
-    /// Writes it whole. Where that fails no file stays: the next worker must
-    /// not trust one that misses a daemon. This one tries again (`tick`).
+    /// Writes it whole. Where that fails the last one stays, and it says no
+    /// less than there is: it was written before the prompt it has open was
+    /// sent. This worker tries again (`tick`).
     fn save_left(&mut self) -> Result<(), String> {
         let left: Vec<&Left> = self.left.iter().chain(&self.now).collect();
         let tmp = self.left_path.with_extension("left-tmp");
         let saved = std::fs::write(&tmp, json!(left).to_string())
             .and_then(|()| std::fs::rename(&tmp, &self.left_path))
             .map_err(|e| format!("{}: {e}", self.left_path.display()));
-        if let Err(e) = &saved {
-            if !self.left_unsaved {
-                eprintln!("{e}");
-            }
-            let _ = std::fs::remove_file(&self.left_path)
-                .or_else(|_| std::fs::File::create(&self.left_path).map(drop));
+        if let Err(e) = &saved
+            && !self.left_unsaved
+        {
+            eprintln!("{e}");
         }
         self.left_unsaved = saved.is_err();
         saved
@@ -549,6 +555,12 @@ impl Acp {
                     self.left_path.display()
                 )
             })?;
+        for l in self.left.iter_mut().filter(|l| l.open) {
+            // It may have started a daemon that nobody could write down.
+            l.open = false;
+            l.unfinished = true;
+            l.daemons.insert("unknown".into());
+        }
         Ok(())
     }
 
@@ -737,6 +749,7 @@ impl Backend for Acp {
             self.images = antigravity::images(&kit.args, attached)?;
             self.now = Some(Left {
                 asker: Asker::of(inputs),
+                open: false,
                 unfinished: false,
                 daemons: HashSet::new(),
             });
