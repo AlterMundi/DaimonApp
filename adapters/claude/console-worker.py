@@ -3710,9 +3710,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         try:
             if "nativeGoalRearm" in start:
                 expected = start["nativeGoalRearm"] or {}
-                if (not goal_condition or goal_guard.rearm_superseded(
-                        console.state, transcript, {**expected, "condition": goal_condition})
-                        or background_work(console.screen())):
+                if not goal_condition or goal_guard.rearm_superseded(
+                        console.state, transcript, {**expected, "condition": goal_condition}):
                     return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
             if command_turn:
                 console.command(packet)

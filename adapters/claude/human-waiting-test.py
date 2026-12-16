@@ -1038,17 +1038,18 @@ class Guard(unittest.TestCase):
                 '[Gateway original human]\n[paired-human text]\nContinue\n[end paired-human text]'}}) + "\n")
         self.assertIsNone(self.stop())
 
-    def test_background_work_holds_native_goal_before_rearm(self):
+    def test_background_work_holds_the_goal_but_never_a_step_it_asked_for(self):
         self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
         (self.state / "out-of-turn-blocked.json").write_text(json.dumps(
             {"operation": "coordination_inputs", "offset": self.transcript.stat().st_size}))
         event = {"transcript_path": str(self.transcript)}
         state = {"dir": str(self.state), "marker": str(self.mark)}
         footer = "Working\n" + "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
-        self.assertEqual(hook.stop_decision(event, state, background=lambda _: hook.background_work(footer))
-                         ["decision"], "goal_background_work")
-        self.assertFalse((self.state / "goal-rearm.json").exists())
-        self.assertEqual(hook.stop_decision(event, state, background=lambda _: False)["decision"], "goal_rearm")
+        busy = lambda _: hook.background_work(footer)  # noqa: E731
+        self.assertEqual(hook.stop_decision(event, state, background=busy)["decision"], "goal_rearm")
+        self.assertTrue((self.state / "goal-rearm.json").exists())
+        # One refused step is one re-arm: the next Stop waits for the background work again.
+        self.assertEqual(hook.stop_decision(event, state, background=busy)["decision"], "goal_background_work")
 
     def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
         sys.modules.pop("console_worker", None)

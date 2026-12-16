@@ -465,13 +465,13 @@ class GoalRearm(unittest.TestCase):
                                                call=unexpected, now=1001))
         self.assertFalse((self.state / forwarder.REARM).exists())
 
-    def test_a_pending_rearm_waits_while_background_work_is_active(self):
+    def test_a_pending_rearm_does_not_wait_for_background_work(self):
         self.request()
         console = self.Idle()
         console.screen = lambda: "─" * 20 + "\n❯\n" + "─" * 20 + "\n4 background agents"
-        self.assertIsNone(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=console,
-                                               call=lambda *a: self.fail("rearmed"), now=1001))
-        self.assertTrue((self.state / forwarder.REARM).exists())
+        self.assertEqual(forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=console,
+                                              call=lambda *a: {"rearmed": True}, now=1001), {"rearmed": True})
+        self.assertFalse((self.state / forwarder.REARM).exists())
 
     def test_an_idle_console_asks_gateway_once_to_rearm_the_same_goal(self):
         self.request()

@@ -191,7 +191,9 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   every continuation of the held goal from the next Stop on.
 - Automatic re-arm checks for a hold before requesting another Gateway turn
   and rechecks before writing to the console. A stale request must not
-  replace a held or superseded goal; active background work defers re-arm.
+  replace a held or superseded goal. Active background work holds ordinary
+  continuations, but not a re-arm: a step the goal asked for and Gateway
+  refused for lack of a turn gets its turn while that work runs.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the

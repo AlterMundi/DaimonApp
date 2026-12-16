@@ -588,8 +588,6 @@ def rearm_step(state, chat, thread, gateway, config, console=None, call=goal_rea
     if guard.rearm_superseded(state, transcript(state), request):
         remove_hold(path, request.get("operation"))
         return None
-    if guard.background_work(screen):
-        return None
     reply = call(gateway, config, chat, thread, request)
     if reply is None:
         request.update(attempts=int(request.get("attempts", 0)) + 1, triedAt=int(now))

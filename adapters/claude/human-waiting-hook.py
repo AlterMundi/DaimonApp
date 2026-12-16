@@ -1337,9 +1337,8 @@ def stop_decision(event, state, now=None, background=console_background_work):
     if hold is not None and hold.get("action") != "resume":
         return {"decision": "goal_held", "action": hold.get("action"),
                 "reason": f"{GUARD_PREFIX} goal held by the session itself ({hold.get('action')})."}
-    if background(state["dir"]):
-        return {"decision": "goal_background_work",
-                "reason": f"{GUARD_PREFIX} goal continuation held while background work is active."}
+    # Before the background check: a step the goal already asked for does not
+    # depend on the background work, so that work never makes it wait for the human.
     blocked = out_of_turn_blocked(state["dir"], event.get("transcript_path"))
     if blocked:
         # Never a pause (Nicolás, 2026-12-11: autonomous work must not wait for
@@ -1349,6 +1348,9 @@ def stop_decision(event, state, now=None, background=console_background_work):
         return {"decision": "goal_rearm", "operation": blocked, "requested": requested,
                 "reason": f"{GUARD_PREFIX} the goal's next step ({blocked}) needs a Gateway turn; "
                           "Gateway re-arms this goal under a Gateway turn and it continues there."}
+    if background(state["dir"]):
+        return {"decision": "goal_background_work",
+                "reason": f"{GUARD_PREFIX} goal continuation held while background work is active."}
     if repeating(event.get("transcript_path")):
         return {"decision": "goal_repeating",
                 "reason": f"{GUARD_PREFIX} the goal repeated a near-identical reply "
