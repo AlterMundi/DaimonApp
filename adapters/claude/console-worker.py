@@ -4137,5 +4137,9 @@ if __name__ == "__main__":
                 raise ValueError("Console subscription unverified")
         else:
             main(sys.argv[2])
-    except (OSError, ValueError, KeyError, TimeoutError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TimeoutError, subprocess.SubprocessError) as error:
+        if len(sys.argv) > 1 and sys.argv[1] == "--check-profile":
+            # A failed profile check names its cause; a release preflight that
+            # only sees "exit 1" cannot tell a bad profile from a passing blip.
+            print(f"check-profile: {type(error).__name__}: {str(error)[:200]}", file=sys.stderr)
         sys.exit(1)

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1184,6 +1185,33 @@ class FleetBody(unittest.TestCase):
                                     ({}, []), ({"seatProxy": {}, "subscriptionEmail": "a@b"}, [])):
                 profile.write_text(json.dumps(value))
                 self.assertEqual(fleet_body.create_harnesses({"config": str(config)}), expected, value)
+
+    def test_console_check_retries_one_failed_verification_and_keeps_its_reason(self):
+        spec = {"config": "/c.toml", "consoles": ["default-46.json"], "console_profiles": "/p",
+                "service_user": "root", "owner_profile": "/absent"}
+        cases = (([0], True, 1, ""), ([1, 0], True, 2, ""),
+                 ([1, 1], False, 2, "check-profile: ValueError: Console subscription unverified"))
+        original = fleet_body.run
+        try:
+            for codes, ok, attempts, detail in cases:
+                answers = list(codes)
+                pauses = []
+
+                def fake(argv, **_):
+                    if "--check-profile" not in [str(a) for a in argv]:
+                        return subprocess.CompletedProcess(argv, 0, "", "")
+                    code = answers.pop(0)
+                    return subprocess.CompletedProcess(
+                        argv, code, "", "" if code == 0 else "check-profile: ValueError: Console subscription unverified")
+
+                fleet_body.run = fake
+                checks = fleet_body.candidate_checks(spec, Path("/rel"), sleep=pauses.append)
+                console = [c for c in checks if c["check"] == "console default-46.json"][0]
+                self.assertEqual((console["ok"], console["attempts"], console["detail"]), (ok, attempts, detail), codes)
+                self.assertEqual(pauses, [10] if attempts == 2 else [])
+                self.assertEqual(answers, [])
+        finally:
+            fleet_body.run = original
 
 
 if __name__ == "__main__":
