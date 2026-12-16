@@ -119,6 +119,8 @@ struct Acp {
     now: Option<Left>,
     left: Vec<Left>,
     left_path: PathBuf,
+    /// The file does not say what they do: it could not be written.
+    left_unsaved: bool,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
@@ -393,17 +395,23 @@ impl Acp {
             .map_err(|e| json!({ "message": e }))
     }
 
-    /// Loads the session in a new process. What earlier turns left behind for
-    /// it is not known.
+    /// Loads the session in a new process.
     fn reload(&mut self, kit: &mut Kit, cwd: &str) -> Result<(), Value> {
         self.origin = Origin::Unknown;
         self.outside = None;
         self.own_messages.clear();
-        self.read_left();
         self.load(kit, cwd, START)
     }
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
+        if let Some(now) = &mut self.now {
+            // Until its end is seen.
+            now.unfinished = true;
+            if let Err(e) = self.save_left() {
+                self.now = None;
+                return Err(e);
+            }
+        }
         self.user_count += 1;
         let id = self.next("p");
         self.prompt = Some((id.clone(), text.to_string()));
@@ -411,11 +419,6 @@ impl Acp {
         self.message_id = None;
         self.started = false;
         self.turn_ran_tool = false;
-        if let Some(now) = &mut self.now {
-            // Until its end is seen.
-            now.unfinished = true;
-            self.save_left();
-        }
         let mut blocks = vec![json!({ "type": "text", "text": text })];
         blocks.append(&mut self.images);
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
@@ -499,7 +502,7 @@ impl Acp {
             None => false,
         };
         if changed {
-            self.save_left();
+            let _ = self.save_left();
         }
     }
 
@@ -510,29 +513,43 @@ impl Acp {
         if let Some(now) = self.now.take() {
             self.left.push(Left { unfinished, ..now });
             self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
-            self.save_left();
+            let _ = self.save_left();
         }
     }
 
-    fn save_left(&self) {
+    /// Writes it whole. Where that fails no file stays: the next worker must
+    /// not trust one that misses a daemon. This one tries again (`tick`).
+    fn save_left(&mut self) -> Result<(), String> {
         let left: Vec<&Left> = self.left.iter().chain(&self.now).collect();
-        if let Err(e) = std::fs::write(&self.left_path, json!(left).to_string()) {
-            eprintln!("{}: {e}", self.left_path.display());
+        let tmp = self.left_path.with_extension("left-tmp");
+        let saved = std::fs::write(&tmp, json!(left).to_string())
+            .and_then(|()| std::fs::rename(&tmp, &self.left_path))
+            .map_err(|e| format!("{}: {e}", self.left_path.display()));
+        if let Err(e) = &saved {
+            if !self.left_unsaved {
+                eprintln!("{e}");
+            }
+            let _ = std::fs::remove_file(&self.left_path)
+                .or_else(|_| std::fs::File::create(&self.left_path).map(drop));
         }
+        self.left_unsaved = saved.is_err();
+        saved
     }
 
-    /// A session without this file had no turn of this adapter.
-    fn read_left(&mut self) {
-        self.left = match std::fs::read(&self.left_path) {
-            Ok(left) => serde_json::from_slice(&left).unwrap_or_else(|_| {
-                vec![Left {
-                    asker: None,
-                    unfinished: true,
-                    daemons: HashSet::new(),
-                }]
-            }),
-            Err(_) => Vec::new(),
-        };
+    /// Every session has this file from its start. Without it nobody knows
+    /// whose daemon may report here, so no text could be given to anyone.
+    fn read_left(&mut self) -> Result<(), String> {
+        self.left = std::fs::read(&self.left_path)
+            .map_err(|e| e.to_string())
+            .and_then(|left| serde_json::from_slice(&left).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                format!(
+                    "nobody knows whose background work this session has: {}: {e}; once it has none, \
+                     its owner can write [] there",
+                    self.left_path.display()
+                )
+            })?;
+        Ok(())
     }
 
     /// The message being written, as text of the turn it is proven to be of.
@@ -667,13 +684,16 @@ impl Backend for Acp {
         self.workspace = PathBuf::from(&req.workspace);
         self.mcp.clone_from(&req.mcp);
         let ws = self.workspace.clone();
+        if let Some(id) = req.native.as_ref().filter(|_| self.antigravity) {
+            self.left_path = left_path(kit, id);
+            self.read_left()?;
+        }
         self.start(kit, &ws, Some(&req.identity))?;
         if let Some(id) = &req.native {
             if !self.can_load {
                 return Err("the agent cannot load a session".into());
             }
             self.session.clone_from(id);
-            self.left_path = left_path(kit, id);
             self.reload(kit, &req.workspace)
                 .map_err(|e| format!("session/load: {e}"))?;
         } else {
@@ -686,7 +706,11 @@ impl Backend for Acp {
                 .ok_or("session/new returned no session")?
                 .to_string();
             self.serving(kit, &offer, r)?;
-            self.left_path = left_path(kit, &self.session);
+            if self.antigravity {
+                self.left_path = left_path(kit, &self.session);
+                self.left.clear();
+                self.save_left()?;
+            }
         }
         Ok(self.session.clone())
     }
@@ -716,6 +740,8 @@ impl Backend for Acp {
                 unfinished: false,
                 daemons: HashSet::new(),
             });
+            // No prompt whose daemons could not be told later.
+            self.save_left()?;
         }
         Ok(())
     }
@@ -886,6 +912,9 @@ impl Backend for Acp {
     }
 
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+        if self.left_unsaved {
+            let _ = self.save_left();
+        }
         let mut out = Vec::new();
         let over = self
             .outside

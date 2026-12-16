@@ -79,7 +79,8 @@ K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
 K28 What comes while a prompt is open is its answer, unless another asker has
     work left in the session: a daemon, or what a turn that did not end in order
-    left running. Then it is kept.
+    left running. Then it is kept. A session whose record of that is lost or
+    unreadable does not open, and a prompt it cannot be written for is not sent.
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
@@ -1320,9 +1321,53 @@ def k28_private():
             a.open(native)
         a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
         assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
-        next(a.state.glob('*.left')).write_text('?')
-        a.open(native)
-        assert not a.answers('t5', author='human:3'), 'what is left cannot be read'
+
+
+def k28_unknown():
+    """Nobody knows who left a daemon: the session does not open, rather than
+    give its report to whoever asks."""
+    def refused(a, native):
+        got = a.open(native)
+        assert got['event'] == 'open_failed' and 'nobody knows whose' in got['reason'], got
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'My alarm [fixture:background=600000]')
+        a.w.close()
+        left = next(a.state.glob('*.left'))
+        kept = left.read_text()
+        for damage in (lambda: left.write_text('?'), lambda: left.chmod(0), left.unlink):
+            damage()
+            refused(a, native)
+            left.unlink(missing_ok=True)
+            left.write_text(kept)
+        assert a.open(native)['event'] == 'opened'
+        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
+        blocked.mkdir()
+        got = a.run('t1', 'Not told [fixture:background=600000]')
+        assert got['result'] == 'refused_before_work' and not a.record().get('prompts'), (got, a.record())
+        blocked.rmdir()
+        a.submit('t2', 'My alarm [fixture:slow=1500,background=600000]')
+        time.sleep(0.7)
+        blocked.mkdir()
+        assert a.outcome('t2')['result'] == 'completed'
+        refused(a, native)
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
+        a.submit('t1', 'My alarm [fixture:slow=1500,background=600000]')
+        time.sleep(0.7)
+        blocked.mkdir()
+        assert a.outcome('t1')['result'] == 'completed'
+        blocked.rmdir()
+        a.watch(1)
+        assert a.open(native)['event'] == 'opened', 'not written once it could be'
+        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
 
 
 def k28_answered():
@@ -1493,6 +1538,7 @@ def main():
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
                      ('K28 what may be another person\'s report is kept, not answered', k28_private),
+                     ('K28 a session does not open when nobody knows whose daemon it has', k28_unknown),
                      ('K28 what ended with its turn keeps no later answer back', k28_answered),
                      ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
