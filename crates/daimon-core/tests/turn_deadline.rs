@@ -4,11 +4,11 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ControllerOp, Request};
+use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck};
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart, Spend,
-    Surface, TurnResult, Visibility,
+    Audience, Author, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart,
+    Spend, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -57,10 +57,41 @@ fn texts(s: &Sim) -> Vec<String> {
     shown(s).into_iter().map(|d| d.text).collect()
 }
 
+/// Every late text with a destination, on any surface.
+fn published_late(s: &Sim) -> Vec<Delivery> {
+    let mut all = s.obs().deliveries;
+    all.retain(|d| d.late.is_some());
+    all
+}
+
+/// The harness takes the message steered into its turn.
+fn steered(s: &mut Sim, sid: &SessionId) {
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+        },
+    );
+}
+
 fn notices(s: &Sim) -> Vec<Delivery> {
     let mut all = s.obs().deliveries;
     all.retain(|d| d.kind == DeliveryKind::Notice);
     all
+}
+
+fn publish(s: &mut Sim) {
+    for d in shown(s) {
+        let t = s.t();
+        s.core.delivery_sending(t, &d.id).unwrap();
+        s.core.delivery_published(t, &d.id, None).unwrap();
+    }
 }
 
 fn say_private(s: &mut Sim, text: &str) -> OriginalId {
@@ -224,16 +255,126 @@ fn a_private_originals_notice_stays_private() {
         assert_ne!(d.audience, Audience::Everyone, "{d:?}");
         assert_eq!(d.destination.message.as_deref(), Some("m1"));
     }
-    // So does what its work writes later, known or not to be its own.
+    // So does what its work writes later.
     let public = s.start(&sid).0;
     s.complete(&sid, &public, "to all");
     late(&mut s, &sid, "l1", Some(&turn), "its secret report");
-    late(&mut s, &sid, "l2", None, "someone's report");
-    late(&mut s, &sid, "l3", Some(&public), "public report");
-    for d in shown(&s).iter().filter(|d| d.late.is_some()) {
-        let private = d.late.as_deref() != Some("l3");
+    late(&mut s, &sid, "l2", Some(&public), "public report");
+    let written = published_late(&s);
+    assert_eq!(written.len(), 2);
+    for d in written {
+        let private = d.late.as_deref() == Some("l1");
         assert_eq!(d.audience != Audience::Everyone, private, "{d:?}");
     }
+}
+
+#[test]
+fn every_original_of_a_stopped_turn_gets_its_own_notice() {
+    for text in ["", "half of it"] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let m1 = s.say("c1", "work");
+        let (turn, _) = s.start(&sid);
+        let m2 = s.say("c1", "and this");
+        steered(&mut s, &sid);
+        s.advance(11_000);
+        assert!(asked_to_stop(&mut s, &sid));
+        s.outcome(&sid, &turn, interrupted(text));
+        let told: Vec<_> = notices(&s)
+            .into_iter()
+            .map(|d| (d.destination.message.unwrap(), d.covers))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("m1".to_string(), vec![m1.clone()]),
+                ("m2".to_string(), vec![m2.clone()])
+            ],
+            "{text:?}"
+        );
+        for d in notices(&s) {
+            assert_eq!(d.text.contains("incomplete"), !text.is_empty(), "{d:?}");
+        }
+        // The answer they share is delivered once.
+        let mut answers = shown(&s);
+        answers.retain(|d| d.kind != DeliveryKind::Notice);
+        assert_eq!(answers.len(), usize::from(!text.is_empty()), "{answers:?}");
+        for d in answers {
+            assert_eq!(d.covers, [m1.clone(), m2.clone()]);
+        }
+    }
+}
+
+#[test]
+fn late_text_of_an_unknown_request_is_kept_and_shown_to_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    say_private(&mut s, "a long job");
+    let job = s.serve(&sid, "started");
+    let other = HumanId::new("200");
+    s.say_as(
+        "c1",
+        "an unrelated question",
+        Surface::Web,
+        InputKind::Text,
+        Author::Human { id: other.clone() },
+        Audience::Human { id: other },
+    );
+    s.serve(&sid, "answered");
+    late(&mut s, &sid, "l1", None, "the job's report");
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    late(&mut s, &sid, "l1", None, "the job's report");
+    assert_eq!(published_late(&s), []);
+    let kept = s.obs().conversations[0].kept_texts.clone();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].id.as_str(), kept[0].text.as_str()),
+        ("l1", "the job's report")
+    );
+    // The same text, once its request is known.
+    late(&mut s, &sid, "l1", Some(&job), "the job's report");
+    late(&mut s, &sid, "l1", Some(&job), "the job's report");
+    late(&mut s, &sid, "l1", None, "the job's report");
+    let written = published_late(&s);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].destination.surface, Surface::Telegram);
+    assert_eq!(
+        written[0].audience,
+        Audience::Human {
+            id: HumanId::new("100")
+        }
+    );
+    assert_eq!(s.obs().conversations[0].kept_texts, []);
+}
+
+#[test]
+fn late_text_of_a_turn_with_two_private_destinations_is_kept() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    say_private(&mut s, "a long job");
+    let (turn, _) = s.start(&sid);
+    s.say_as(
+        "c1",
+        "mine too",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("100"),
+        },
+    );
+    steered(&mut s, &sid);
+    s.complete(&sid, &turn, "started");
+    late(&mut s, &sid, "l1", Some(&turn), "whose report?");
+    assert_eq!(published_late(&s), []);
+    let kept = &s.obs().conversations[0].kept_texts;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].turn.as_ref(), Some(&turn));
 }
 
 #[test]
@@ -280,8 +421,14 @@ fn late_text_reaches_the_human_once_also_across_a_restart() {
     s.boot(&sid);
     // The adapter sends again what the core may have missed.
     late(&mut s, &sid, "l1", Some(&turn), "the report");
-    late(&mut s, &sid, "l2", None, "written while the core was away");
-    let written: Vec<Delivery> = shown(&s).into_iter().filter(|d| d.late.is_some()).collect();
+    late(
+        &mut s,
+        &sid,
+        "l2",
+        Some(&turn),
+        "written while the core was away",
+    );
+    let written = published_late(&s);
     assert_eq!(
         written.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(),
         ["the report", "written while the core was away"]
@@ -317,6 +464,46 @@ fn late_text_waits_while_the_conversation_is_stopped() {
 }
 
 #[test]
+fn a_handover_does_not_let_a_stopped_late_text_out() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let turn = s.serve(&sid, "started");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    let t = s.t();
+    s.core.hold_for_handover(t, &c("c1"), "out").unwrap();
+    assert!(!texts(&s).contains(&"the report".to_string()));
+    publish(&mut s);
+    // It would be lost on the other engine: the handover waits for it.
+    assert!(s.core.rest(&c("c1")).unwrap().delivering);
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert_eq!(texts(&s).last().unwrap(), "the report");
+    publish(&mut s);
+    assert!(!s.core.rest(&c("c1")).unwrap().delivering);
+}
+
+#[test]
+fn a_stop_holds_a_late_text_the_surface_already_read() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let turn = s.serve(&sid, "started");
+    publish(&mut s);
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    let read = shown(&s).pop().unwrap();
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    assert!(s.core.delivery_sending(t, &read.id).is_err());
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert!(shown(&s).iter().any(|d| d.id == read.id));
+    s.core.delivery_sending(t, &read.id).unwrap();
+}
+
+#[test]
 fn a_session_that_keeps_waking_itself_is_paused() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
@@ -325,11 +512,7 @@ fn a_session_that_keeps_waking_itself_is_paused() {
     let limit = config().automatic_limit as usize;
     for i in 0..limit + 10 {
         late(&mut s, &sid, &format!("l{i}"), Some(&turn), "again");
-        for d in shown(&s) {
-            let t = s.t();
-            s.core.delivery_sending(t, &d.id).unwrap();
-            s.core.delivery_published(t, &d.id, None).unwrap();
-        }
+        publish(&mut s);
     }
     let published = |s: &Sim| {
         let all = s.obs().deliveries;

@@ -17,7 +17,9 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
         # the background wakes the session MS after the turn, for wake_slow.
-        'long_tool', 'background', 'wake_slow'}
+        # With end_first, Claude streams a message's end before the message
+        # itself, after a subagent's own message and end.
+        'long_tool', 'background', 'wake_slow', 'end_first'}
 
 
 def parse(text):

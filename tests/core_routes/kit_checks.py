@@ -30,6 +30,9 @@ K9  While one silent tool runs, each adapter keeps telling the core that the
 K10 An interrupted turn's outcome carries what it had written. What its
     background work writes later reaches the core under one id with the turn
     that started it, also when the core was away at that moment (#1680).
+K11 Claude streams a message's end before the message itself, after a
+    subagent's own message and end: the answer and the background report are
+    each published once, the report with the turn that started it (#1680).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -483,6 +486,26 @@ def k10():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k11():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+    ws = root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', str(root / 'state'), 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        w.wait('opened', 30)
+        submit(w, 't1', 'Long work [fixture:background=500,end_first,reply=Started]')
+        seen = []
+        w.wait('never', 2.5, seen)
+        out = [e for e in seen if e['event'] == 'outcome']
+        assert [[p['text'] for p in e['result']['parts']] for e in out] == [['Started']], seen
+        late = [(e['turn'], e['text']) for e in seen if e['event'] == 'late_text']
+        assert late == [('t1', 'Background report')], late
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -496,7 +519,8 @@ def main():
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
                      ('K8 a late answer to an earlier start leaves the next turn alone', k8),
                      ('K9 a silent tool keeps its turn alive, silence alone does not', k9),
-                     ('K10 text written outside any turn reaches the core once, also if it was away', k10)]:
+                     ('K10 text written outside any turn reaches the core once, also if it was away', k10),
+                     ('K11 a message whose end is streamed before it is published once', k11)]:
         try:
             fn()
             print('PASS', name, flush=True)

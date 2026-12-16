@@ -720,19 +720,24 @@ about every 30 seconds while a tool runs or the model works without writing, so
 one silent tool of an hour is healthy; a dead worker is seen at once, a hung one
 or a harness silent with no tool running at the deadline, and a harness hung
 inside a tool only at `turn_max_ms`. A turn stopped at its deadline delivers
-what it had written (`interrupted {parts}`) and one notice per original, at its
-own address and for its audience, that says why and that it can be continued; a
+what it had written (`interrupted {parts}`), once per destination and audience,
+and one notice per original, at its own full address (its message included) and
+for its audience, that says why and that it can be continued; a
 consultation or a session request returns the same. One that never confirms the
 stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
 keep their own words.
 *Late text* (#1680): what a native session writes outside any turn, after an
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the
-work is answered and for its audience; when the adapter cannot name that turn,
-the session's latest private one is assumed, else its latest. It answers
-nothing and starts no turn. While the conversation is stopped or paused by the
-brake it waits for the human, and `automatic_limit` of them with no outside
-input pause the conversation. The adapter keeps them in its journal and sends
+work is answered and for its audience. When that request is not certain (the
+adapter cannot name the turn, the turn is a goal continuation, or its messages
+came from different destinations), nothing is guessed: the text is kept under
+its id on the conversation, published nowhere, and shown by `observe` as
+`conversations[].kept_texts` (`GET /v1/observe` of the entry); the same id
+reported again with its turn publishes it. It answers nothing and starts no
+turn. While the conversation is stopped or paused by the brake it waits for the
+human, checked again when a surface takes it to send; a handover does not let it
+out, and is not at rest until it was published. With no outside input, `automatic_limit` of them pause the conversation. The adapter keeps them in its journal and sends
 them again at each open. The adapter,
 which sees the answers, may brake earlier on repetition with no tool run
 (`continuation_braked`): it is the same pause, lifted the same way.

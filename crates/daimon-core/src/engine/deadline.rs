@@ -3,18 +3,23 @@
 //! again, up to a much larger limit for the whole turn. A turn it stops tells
 //! its human what happened, with what it had written. Text the native session
 //! writes outside any turn is published to the address and the audience of
-//! the request that started the work, once, and starts nothing.
+//! the request that started the work, once, and starts nothing; where that
+//! request is not certain it is kept, unpublished.
 
 use std::collections::BTreeMap;
 
 use super::Core;
 use super::turns::{authorized, surface_texts};
 use crate::contract::{AdapterEvent, SteerAck};
-use crate::ids::{OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Audience, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
-    ObligationState, Original, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
+    Audience, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason, KeptText,
+    ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
 };
+
+/// A place to tell something: the destination and its audience, and the
+/// original it is for where each has its own.
+type Place = (Surface, String, Audience, Option<OriginalId>);
 
 impl Core {
     /// When a turn that started then, and shows work now, is asked to stop.
@@ -80,27 +85,39 @@ impl Core {
     }
 
     /// Where the originals of a stopped turn are told: one entry per
-    /// address and audience, with the originals it is for. The return of a
-    /// consultation stands for the human original waiting for it.
+    /// destination and audience, or per original (`each`), with the
+    /// originals it is for. The return of a consultation stands for the
+    /// human original waiting for it.
     fn told_at(
         &self,
         originals: &[OriginalId],
-    ) -> BTreeMap<(Surface, String, Audience), (ReturnAddress, Vec<OriginalId>)> {
+        each: bool,
+    ) -> BTreeMap<Place, (ReturnAddress, Vec<OriginalId>)> {
         let mut groups = BTreeMap::new();
         for o in originals.iter().filter_map(|o| self.state.originals.get(o)) {
             let a = &o.return_address;
+            let about = o.refers_to.as_ref().unwrap_or(&o.id);
             let (_, covers) = groups
-                .entry((a.surface, a.conversation.clone(), o.audience.clone()))
+                .entry((
+                    a.surface,
+                    a.conversation.clone(),
+                    o.audience.clone(),
+                    each.then(|| about.clone()),
+                ))
                 .or_insert_with(|| (a.clone(), Vec::new()));
-            covers.push(o.id.clone());
-            covers.extend(o.refers_to.clone());
+            for id in std::iter::once(&o.id).chain(&o.refers_to) {
+                if !covers.contains(id) {
+                    covers.push(id.clone());
+                }
+            }
         }
         groups
     }
 
-    /// The deadline stopped this turn: every original it ran for gets what
-    /// was written so far and one notice, at its own address and for its own
-    /// audience; a consulting conversation gets them as the return.
+    /// The deadline stopped this turn: what it wrote so far goes once to each
+    /// destination and audience, then every original it ran for gets one
+    /// notice at its own full address; a consulting conversation gets both as
+    /// the return.
     pub(crate) fn tell_deadline(
         &mut self,
         turn: &Turn,
@@ -136,40 +153,55 @@ impl Core {
                 self.force_phase(&id, Phase::Interrupted);
             }
         }
-        let mut groups = self.told_at(&own);
+        let mut answers = self.told_at(&own, false);
+        let mut notices = self.told_at(&own, true);
         if turn.originals.is_empty()
             && let Some(home) = self.home_address(&turn.conversation)
         {
             // A goal continuation.
-            groups.insert(
-                (home.surface, home.conversation.clone(), Audience::Everyone),
-                (home, Vec::new()),
+            let place = (
+                home.surface,
+                home.conversation.clone(),
+                Audience::Everyone,
+                None,
+            );
+            answers.insert(place.clone(), (home.clone(), Vec::new()));
+            notices.insert(place, (home, Vec::new()));
+        }
+        let written = |audience: &Audience| -> Vec<&ResultPart> {
+            parts
+                .iter()
+                .filter(|p| !p.text.trim().is_empty() && authorized(p, audience))
+                .collect()
+        };
+        for ((_, _, audience, _), (address, covers)) in answers {
+            // Still consulting: the return brings the answer.
+            let kind = if covers.iter().any(|o| self.consulting(o)) {
+                DeliveryKind::Progress
+            } else {
+                DeliveryKind::Answer
+            };
+            self.deliver_parts(
+                Some(&turn.id),
+                &covers,
+                &address,
+                &audience,
+                kind,
+                &written(&audience),
             );
         }
-        for ((_, _, audience), (address, covers)) in groups {
-            let visible: Vec<&ResultPart> =
-                parts.iter().filter(|p| authorized(p, &audience)).collect();
-            if visible.is_empty() {
-                self.create_delivery(
-                    Some(turn.id.clone()),
-                    covers,
-                    address,
-                    audience,
-                    0,
-                    1,
-                    DeliveryKind::Notice,
-                    stopped.notice(false),
-                );
-            } else {
-                // Still consulting: the return brings the answer.
-                let kind = if covers.iter().any(|o| self.consulting(o)) {
-                    DeliveryKind::Progress
-                } else {
-                    DeliveryKind::Answer
-                };
-                // The notice follows the parts (see `deliver_parts`).
-                self.deliver_parts(Some(&turn.id), &covers, &address, &audience, kind, &visible);
-            }
+        for ((_, _, audience, _), (address, covers)) in notices {
+            let wrote = !written(&audience).is_empty();
+            self.create_delivery(
+                Some(turn.id.clone()),
+                covers,
+                address,
+                audience,
+                0,
+                1,
+                DeliveryKind::Notice,
+                stopped.notice(wrote),
+            );
         }
     }
 
@@ -195,7 +227,7 @@ impl Core {
         let Some(draft) = turn.progress.last().filter(|d| !d.trim().is_empty()) else {
             return;
         };
-        let groups = self.told_at(exposed);
+        let groups = self.told_at(exposed, false);
         if groups.len() != 1 {
             return;
         }
@@ -203,7 +235,7 @@ impl Core {
             text: draft.clone(),
             audience: None,
         };
-        for ((_, _, audience), (address, covers)) in groups {
+        for ((_, _, audience, _), (address, covers)) in groups {
             self.deliver_parts(
                 Some(&turn.id),
                 &covers,
@@ -216,8 +248,8 @@ impl Core {
     }
 
     /// Text the native session wrote outside any turn: published once, as
-    /// its own, to the address and the audience of the request that started
-    /// the work.
+    /// its own, to the request that started the work; kept on the
+    /// conversation until that request is certain.
     pub(crate) fn late_text(
         &mut self,
         session: &Session,
@@ -234,27 +266,37 @@ impl Core {
             return;
         }
         let conversation = &session.conversation;
-        let origin = turn
-            .and_then(|t| self.state.turns.get(t))
-            .filter(|t| &t.conversation == conversation)
-            .or_else(|| self.likely_origin(session))
-            .map(|t| t.id.clone());
-        let request = origin.as_ref().and_then(|t| self.narrowest_original(t));
-        let Some((address, audience)) = request
-            .map(|o| (o.return_address.clone(), o.audience.clone()))
-            .or_else(|| {
-                let home = self.home_address(conversation)?;
-                Some((home, Audience::Everyone))
-            })
-        else {
+        let Some(mut conv) = self.state.conversations.get(conversation).cloned() else {
             return;
         };
-        self.count_late_text(conversation);
+        let kept = conv.kept_texts.iter().position(|k| k.id == id);
+        let to = self.asked_from(conversation, turn);
+        match (kept, &to) {
+            (Some(_), None) => return,
+            (Some(i), Some(_)) => {
+                conv.kept_texts.remove(i);
+                self.put_conversation(conv);
+            }
+            (None, None) => {
+                conv.kept_texts.push(KeptText {
+                    id: id.to_string(),
+                    turn: turn.cloned(),
+                    text: text.to_string(),
+                    at: self.now,
+                });
+                self.put_conversation(conv);
+                self.count_late_text(conversation);
+            }
+            (None, Some(_)) => self.count_late_text(conversation),
+        }
+        let Some((address, audience)) = to else {
+            return;
+        };
         let texts = surface_texts(address.surface, text);
         let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
         for (i, text) in (0..n).zip(texts) {
             let delivery = self.create_delivery(
-                origin.clone(),
+                turn.cloned(),
                 Vec::new(),
                 address.clone(),
                 audience.clone(),
@@ -271,44 +313,43 @@ impl Core {
         }
     }
 
-    /// The turn an unattributed late text is taken to come from: the
-    /// session's latest private one, so that nothing private is shown wider
-    /// than it was asked; its latest when none is private.
-    fn likely_origin(&self, session: &Session) -> Option<&Turn> {
-        self.state
-            .turns
-            .values()
-            .filter(|t| t.session == session.id)
-            .max_by_key(|t| {
-                let private = self
-                    .narrowest_original(&t.id)
-                    .is_some_and(|o| o.audience != Audience::Everyone);
-                (private, t.started_at)
-            })
-    }
-
-    /// The turn's latest original, a private one first.
-    fn narrowest_original(&self, turn: &TurnId) -> Option<&Original> {
-        self.state
-            .turns
-            .get(turn)?
-            .originals
-            .iter()
-            .filter_map(|o| self.state.originals.get(o))
-            .max_by_key(|o| (o.audience != Audience::Everyone, o.receipts.reception))
+    /// The one address and audience this turn was asked from; `None` when
+    /// the turn is unknown, nobody's message started it, or its messages
+    /// came from different ones. Two messages of one place name neither.
+    fn asked_from(
+        &self,
+        conversation: &ConversationId,
+        turn: Option<&TurnId>,
+    ) -> Option<(ReturnAddress, Audience)> {
+        let turn = self.state.turns.get(turn?)?;
+        if &turn.conversation != conversation {
+            return None;
+        }
+        let first = self.state.originals.get(turn.originals.first()?)?;
+        let mut address = first.return_address.clone();
+        for o in &turn.originals {
+            let o = self.state.originals.get(o)?;
+            let a = &o.return_address;
+            if (a.surface, &a.conversation, &o.audience)
+                != (address.surface, &address.conversation, &first.audience)
+            {
+                return None;
+            }
+            if a.message != address.message {
+                address.message = None;
+            }
+        }
+        (address.surface != Surface::Internal).then(|| (address, first.audience.clone()))
     }
 
     /// A late text waits while its conversation is stopped or paused by the
-    /// loop brake. A handover moves nothing unpublished, so it goes out then.
+    /// loop brake. A handover does not lift that: it waits for it too.
     pub(crate) fn late_text_waits(&self, d: &Delivery) -> bool {
         d.late.is_some()
-            && d.conversation.as_ref().is_some_and(|id| {
-                self.state
-                    .conversations
-                    .get(id)
-                    .is_some_and(|c| c.stop.is_some() || c.automatic.paused.is_some())
-                    && self.handover_holds(id).is_empty()
-            })
+            && d.conversation
+                .as_ref()
+                .and_then(|id| self.state.conversations.get(id))
+                .is_some_and(|c| c.stop.is_some() || c.automatic.paused.is_some())
     }
 }
 

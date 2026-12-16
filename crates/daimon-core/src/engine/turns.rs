@@ -887,7 +887,8 @@ impl Core {
         // The harness's status follows the authored parts as a notice of its
         // own, so no reader of the answer takes it for the worker's text.
         let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
-        if let Some(stopped) = stopped.filter(|_| n > 0) {
+        // A turn stopped at its deadline tells each original (`tell_deadline`).
+        if let Some(stopped) = stopped.filter(|s| n > 0 && !s.deadline) {
             self.create_delivery(
                 turn.cloned(),
                 covers.to_vec(),

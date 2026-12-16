@@ -120,6 +120,11 @@ minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).
 From #1680 the first no longer bounds a turn that works: leave it out unless
 a hung turn should be found sooner or later than that.
 
+A report that background work wrote outside any turn, and whose request the core
+cannot tell for certain, is sent to nobody: look for it in
+`conversations[].kept_texts` of `GET /v1/observe`. One held by a Stop is a
+pending delivery there, and a handover waits until it was published (Resume).
+
 The seed is read only when the conversation is created in the entry's store,
 i.e. on the first start. A second entry for the same key refuses to start
 (writer lock beside the flag store).

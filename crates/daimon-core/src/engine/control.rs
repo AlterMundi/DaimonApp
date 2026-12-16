@@ -76,6 +76,7 @@ impl Core {
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                kept_texts: Vec::new(),
             });
             Ok(())
         })
@@ -1235,8 +1236,17 @@ impl Core {
     }
 
     /// Records that a delivery is being handed to the surface. Must be
-    /// committed before the surface call.
+    /// committed before the surface call. Refused for a late text that must
+    /// wait: a Stop may have come after the surface read it.
     pub fn delivery_sending(&mut self, now: Timestamp, id: &DeliveryId) -> Result<(), CoreError> {
+        if self
+            .state
+            .deliveries
+            .get(id)
+            .is_some_and(|d| self.late_text_waits(d))
+        {
+            return Err(CoreError::DeliveryTransition(id.clone()));
+        }
         self.delivery_transition(now, id, |d, now| match d.state {
             DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
             _ => None,

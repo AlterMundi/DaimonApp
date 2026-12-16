@@ -176,7 +176,9 @@ impl Sdk {
                 out.push(Native::Prompted(prompt));
             }
             // A subagent works: only its own tool call shows that.
-            "user" | "assistant" if !v["parent_tool_use_id"].is_null() => out.push(Native::Busy),
+            "user" | "assistant" | "stream_event" if !v["parent_tool_use_id"].is_null() => {
+                out.push(Native::Busy);
+            }
             "user" => {
                 let ended =
                     transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
@@ -194,7 +196,7 @@ impl Sdk {
                     self.draft.clear();
                 }
                 if e["type"] == "message_delta" && e["delta"]["stop_reason"] == "end_turn" {
-                    out.push(Native::Ended(End::Completed));
+                    out.push(Native::MessageOver);
                 }
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
                     self.draft

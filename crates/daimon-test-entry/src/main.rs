@@ -837,8 +837,10 @@ fn web_delivery_loop(handle: &HostHandle, history: &Mutex<Vec<WebMessage>>, dir:
         };
         for d in pending {
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let message = web_message(&d);
             let line = serde_json::to_string(&message).unwrap_or_default();
@@ -1275,8 +1277,10 @@ fn telegram_send(
                 break;
             }
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let (chat, thread) = d
                 .destination

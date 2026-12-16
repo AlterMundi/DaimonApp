@@ -250,6 +250,7 @@ class Sdk(Harness):
         self.hooks = {}
         self.n = 0
         self.wakes = []
+        self.end_first = False
 
         def reader():
             for line in sys.stdin:
@@ -299,8 +300,18 @@ class Sdk(Harness):
         self.emit({'type': 'stream_event', 'event': {'type': 'content_block_delta',
                                                      'delta': {'type': 'text_delta', 'text': text}}})
 
+    def ended_early(self, text):
+        for tool, said in (('toolu_child', 'A subagent speaks'), (None, text)):
+            for event in ({'type': 'message_start'},
+                          {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': said}},
+                          {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}):
+                self.emit({'type': 'stream_event', 'parent_tool_use_id': tool, 'event': event})
+
     def answer_part(self, text, last=True):
         self.entry('assistant', [{'type': 'text', 'text': text}])
+        if self.end_first:
+            self.ended_early(text)
+            last = False
         self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
                    'message': {'model': 'fixture', 'content': [{'type': 'text', 'text': text}],
                                'usage': {'input_tokens': 10, 'output_tokens': 5}}})
@@ -318,6 +329,7 @@ class Sdk(Harness):
     def background(self, d):
         """A command left in the background: its tool call returns at once."""
         tool = f'bg-{uuid.uuid4()}'
+        self.end_first = bool(d.get('end_first'))
         self.tool(tool, started=True)
         self.tool(tool, started=False)
         self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))

@@ -10,7 +10,8 @@ use crate::engine::Core;
 use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
     Attempt, Author, Consultation, Delivery, DeliveryKind, EarlyStop, Goal, Hold, InputKind,
-    LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult, TurnState,
+    KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
+    TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -65,6 +66,9 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// Texts written outside any turn and kept, unpublished, because the
+    /// request that started the work is not certain (#1680).
+    pub kept_texts: Vec<KeptText>,
 }
 
 /// One original.
@@ -326,6 +330,7 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    kept_texts: c.kept_texts.clone(),
                 }
             })
             .collect();

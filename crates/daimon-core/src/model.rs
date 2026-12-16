@@ -1062,6 +1062,25 @@ pub struct Conversation {
     /// tell it; told at the first human message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untold_pause: Option<String>,
+    /// Texts its native session wrote outside any turn whose request is not
+    /// certain: never published, shown by `observe` (#1680).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_texts: Vec<KeptText>,
+}
+
+/// A text a native session wrote outside any turn, kept until the request
+/// that started the work is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptText {
+    /// Its stable id, from the adapter.
+    pub id: String,
+    /// The turn named for it, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Text.
+    pub text: String,
+    /// When it arrived.
+    pub at: Timestamp,
 }
 
 /// Turns a conversation ran on its own, with no human message and no new

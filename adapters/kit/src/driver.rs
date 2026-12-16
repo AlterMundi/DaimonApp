@@ -127,6 +127,8 @@ pub enum Native {
     Busy,
     /// Background work started by this tool woke the native session.
     Woken(String),
+    /// The last message of the native turn ended; [`Native::Ended`] follows.
+    MessageOver,
     /// The native turn ended.
     Ended(End),
     /// The native turn is ending and asks whether to continue; answer with
@@ -630,8 +632,8 @@ struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
-    /// The turns whose background work woke it.
-    woken: Vec<TurnId>,
+    /// The turns whose background work woke it (None: not known).
+    woken: Vec<Option<TurnId>>,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -1530,7 +1532,8 @@ impl<B: Backend> Driver<B> {
     /// The one turn whose background work runs outside any turn, if known.
     fn origin(&self) -> Option<TurnId> {
         let first = self.woken.first()?;
-        self.woken.iter().all(|t| t == first).then(|| first.clone())
+        let one = self.woken.iter().all(|t| t == first);
+        first.clone().filter(|_| one)
     }
 
     /// Text outside any turn: it goes to the journal, then to the core.
@@ -1587,7 +1590,7 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
-            Native::Woken(tool) => self.woken.extend(self.started_by.get(&tool).cloned()),
+            Native::Woken(tool) => self.woken.push(self.started_by.get(&tool).cloned()),
             Native::Prompted(text) => self.prompted(&text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
             Native::Text(draft) => {
@@ -1629,6 +1632,15 @@ impl<B: Backend> Driver<B> {
                             });
                         }
                     }
+                }
+            }
+            // It ends a turn whose answer is complete. A draft may still be
+            // followed by its whole message, and outside a turn only the
+            // native turn's own end closes what was written.
+            Native::MessageOver => {
+                let complete = |a: &Active| a.draft.is_empty() || a.parts.last() == Some(&a.draft);
+                if self.in_turn() && self.turn.as_ref().is_some_and(complete) {
+                    self.ended(&End::Completed);
                 }
             }
             Native::Ended(end) => self.ended(&end),
@@ -1825,6 +1837,8 @@ impl<B: Backend> Driver<B> {
 
     fn end_turn(&mut self, result: TurnResult) {
         let Some(a) = self.turn.take() else { return };
+        // What woke the session during a turn was that turn's to report.
+        self.woken.clear();
         let silent = a.recovering || self.closing.is_some();
         let stopped_early = a
             .stopped_early
