@@ -63,6 +63,10 @@ pub enum Msg {
 pub enum End {
     /// It completed; its text came as parts and drafts.
     Completed,
+    /// It ended, but the harness stopped the answer before its end (an
+    /// output or request limit, a refusal): its own reason. What it produced
+    /// is kept whole and the receiver is told (#1637).
+    Incomplete(String),
     /// It stopped on the adapter's interrupt.
     Interrupted,
     /// A quota refused it; `worked` when a tool ran or text came first.
@@ -1600,7 +1604,27 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// Marks the answer so far as incomplete, after everything it produced,
+    /// for whoever receives it. The continuation handle is the conversation
+    /// itself. With no text at all there is no answer to mark, and the core
+    /// keeps the obligation open.
+    fn mark_incomplete(&mut self, reason: &str) {
+        let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) else {
+            return;
+        };
+        if a.parts.is_empty() && !a.draft.trim().is_empty() {
+            a.parts.push(a.draft.clone());
+        }
+        if !a.parts.is_empty() {
+            a.parts.push(render::incomplete(reason));
+        }
+    }
+
     fn ended(&mut self, end: &End) {
+        if let End::Incomplete(reason) = end {
+            self.mark_incomplete(reason);
+            return self.ended(&End::Completed);
+        }
         let Some(a) = self.turn.as_mut() else { return };
         if !a.committed {
             return;
@@ -1643,7 +1667,9 @@ impl<B: Backend> Driver<B> {
                 reason: RefusalReason::Unavailable,
                 reset: None,
             },
-            End::Busy | End::Unavailable | End::Failed(_) => TurnResult::Uncertain,
+            End::Busy | End::Unavailable | End::Failed(_) | End::Incomplete(_) => {
+                TurnResult::Uncertain
+            }
         };
         self.end_turn(result);
     }

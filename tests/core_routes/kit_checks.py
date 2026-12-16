@@ -11,6 +11,9 @@ K2  A journal that cannot be written before the prompt is sent leaves zero
 K3  A native goal state Codex has not confirmed (answer delayed, or refused
     once) is never reported as synced and grants no continuation until Codex
     confirms it (review M3 r2, point 4).
+K4  A long ACP answer arrives whole and unmarked; one the agent stopped early
+    (max_tokens, max_turn_requests, refusal) keeps all its text and ends with
+    an explicit notice that says how to get the rest (#1637).
 K5  A steer that reaches Codex after its turn ended is declined and the turn
     still reports its outcome; so does one sent after that end, before the
     first is answered (J4 codex -> claude lost the outcome this way).
@@ -82,7 +85,7 @@ class Worker:
             self.p.kill()
 
 
-ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server'}
+ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
 
 
 def open_req(ws, native=None):
@@ -254,6 +257,34 @@ def k3():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k4():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k4-'))
+    ws = root / 'ws'
+    ws.mkdir()
+    w = Worker('acp-antigravity', str(root / 'state'), 'antigravity')
+    long = 'ñandú 🐆 café, ' * 20_000
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        for n, reason in enumerate(('end_turn', 'max_tokens', 'max_turn_requests', 'refusal')):
+            prepare, commit = turn(f't{n}', f'[fixture:stop_reason={reason}] {long}END')
+            w.send(prepare)
+            assert w.wait('prepared', 10)
+            w.send(commit)
+            out = w.wait('outcome', 30)
+            assert out and out['result']['result'] == 'completed', f'{reason}: {str(out)[:300]}'
+            parts = [p['text'] for p in out['result']['parts']]
+            assert f'{long}END' in parts[0], f'{reason}: the answer lost text ({len(parts[0])} characters)'
+            if reason == 'end_turn':
+                assert len(parts) == 1, f'a whole answer was marked: {parts[1:]}'
+            else:
+                assert len(parts) == 2 and f'({reason})' in parts[1] and 'ask this conversation to continue' in parts[1], \
+                    f'{reason}: the cut is silent: {parts[1:]}'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def steer(turn_id, attempt, text):
     return {'op': 'steer', 'turn': turn_id, 'input': {'original': 'o-' + attempt, 'attempt': attempt, 'author': 'human:1',
                                                       'kind': {'kind': 'text'}, 'text': text, 'attachments': []}}
@@ -389,6 +420,7 @@ def main():
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
                      ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3),
+                     ('K4 a long answer is whole and one stopped early says so', k4),
                      ('K5 a steer after the native end is declined and the outcome is kept', k5),
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),

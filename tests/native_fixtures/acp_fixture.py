@@ -166,6 +166,6 @@ class Agent:
             self.update(sessionUpdate='agent_message_chunk', messageId=f'm{i}', content={'type': 'text', 'text': part})
             self.session['history'].append(['agent', part])
         self.save()
-        self.ok(msg, {'stopReason': 'end_turn'})
+        self.ok(msg, {'stopReason': d.get('stop_reason') or 'end_turn'})
         if final:
             sys.exit(0)

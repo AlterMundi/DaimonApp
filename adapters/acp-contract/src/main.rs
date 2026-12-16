@@ -383,7 +383,10 @@ impl Backend for Acp {
             }
             out.push(Native::Ended(match v["result"]["stopReason"].as_str() {
                 Some("cancelled") => End::Interrupted,
-                Some(_) => End::Completed,
+                Some("end_turn") => End::Completed,
+                // max_tokens, max_turn_requests, refusal: the answer was cut
+                // at the source, never a whole one (#1637).
+                Some(reason) => End::Incomplete(reason.into()),
                 None => End::Failed("no stop reason".into()),
             }));
         }
