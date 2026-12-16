@@ -26,6 +26,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from uuid import UUID, uuid5
 
 def _load_sibling(name, filename=None):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename or name + ".py"))
@@ -1488,27 +1489,41 @@ def human_opening(start, text):
                   and all(origin.get(key) == target.get(key) for key in ("chat_id", "thread_id")))
 
 
-def owe_first_words(state, turn, now=None):
+def owe_first_words(state, turn, transcript=None, offset=0, now=None):
     """Record that the turn a paired human original opens owes its first words
-    (human-waiting-hook.py opening_decision). Never raises, as owe_steer_reply."""
+    (human-waiting-hook.py opening_decision), before the original is typed.
+
+    With `transcript` the words go to the human at once: the opening is kept in
+    its own file, which outlives this worker and this turn until the forwarder
+    settled it (console-forwarder.py first_words_step)."""
     now = time.time() if now is None else now
-    try:
-        private_replace(Path(state) / STEERS_OWED, json.dumps({
-            "schema": STEERS_OWED_SCHEMA, "turn": turn, "opening": turn, "steers": [],
-            "validUntil": int(now + STEERS_OWED_TTL_SECONDS)}))
-    except OSError:
-        pass
+    if transcript is not None:
+        private_replace(goal_guard.opening_path(state, turn), json.dumps({
+            "turn": turn, "transcript": str(transcript), "offset": offset, "createdAt": now, "phase": "owed"}))
+    private_replace(Path(state) / STEERS_OWED, json.dumps({
+        "schema": STEERS_OWED_SCHEMA, "turn": turn, "opening": turn, "steers": [],
+        "validUntil": int(now + STEERS_OWED_TTL_SECONDS)}))
 
 
-def hand_first_words(state, row, text):
-    """Hand the turn's first words to the forwarder, which posts them once: one
-    file per native message, removed once Gateway accepted it."""
-    try:
-        private_replace(Path(state) / f"{forwarder.FIRST_WORDS}{row['uuid']}.json",
-                        json.dumps({"source": row["uuid"], "text": text, "at": forwarder.produced_at(row)}))
+UNHEARD_NOTICE = "[Sistema] Tu mensaje llegó y la sesión está trabajando, pero todavía no respondió."
+UNHEARD_NOTICE_ATTEMPTS = 3
+
+
+def unheard_notice(profile, state, turn, send=None):
+    """Tell the human once, as the system, that work goes on without words: the
+    tools ran after the guard's refusals, or Gateway suppressed the words. True
+    when nothing is left to say. The source is the turn's, so a repeat is not
+    published again."""
+    phase = goal_guard.opening_phase(state, turn)
+    if phase is None or (phase in goal_guard.OPENING_SETTLED and phase != "suppressed"):
         return True
-    except OSError:
+    if phase != "suppressed" and not goal_guard.opening_unheard(state, turn).exists():
         return False
+    forward = profile["forward"]
+    source = str(uuid5(UUID(turn), "unheard"))
+    result = (send or forwarder.post)(forward["gateway"], forward["config"], forward["chat"], forward["thread"],
+                                      source, UNHEARD_NOTICE, f"first={source},notice=1")
+    return forwarder.receipt(result) is not None
 
 
 def owe_steer_reply(state, turn, sid, live, now=None):
@@ -3713,8 +3728,12 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
     words_due, words_here = (False, False) if command_turn else human_opening(start, text)
+    # They are posted on their own only where the turn's answer goes.
+    words_posted = words_due and words_here and isinstance(profile.get("forward"), dict)
+    words_seen = False
+    unheard = {"left": UNHEARD_NOTICE_ATTEMPTS if words_posted else 0, "at": 0.0}
     if words_due:
-        owe_first_words(console.state, start["inputId"])
+        owe_first_words(console.state, start["inputId"], transcript if words_posted else None, journal.offset)
     human_marker = console.state / "turn-human"
     # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
     human_turn = start.get("humanOriginal") is True
@@ -3770,6 +3789,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 declare_turn_origin(profile, native, packet, human_turn)
                 submission = original_paste(console, packet, transcript, native, start["inputId"])
                 if submission != "submitted":
+                    if submission == "not_submitted":
+                        goal_guard.opening_path(console.state, start["inputId"]).unlink(missing_ok=True)
                     reason = ("console_draft_not_submitted" if submission == "not_submitted"
                               else "console_draft_unconfirmed")
                     return outcome({"phase": submission, "sessionId": native, "reason": reason})
@@ -3927,19 +3948,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             session_steers, no_reply_steers, published_steers)
                         if update_last_text:
                             last_text = text
-                        if words_due and not row.get("error") and cmw.canonical_uuid(row.get("uuid")):
-                            # The turn's first visible text. Beside a tool call
-                            # it goes to the human now, as its own message; a
-                            # finished reply is the answer itself. A session's
-                            # input steered in before it leaves its audience
-                            # undecided, so it then stays in the console.
-                            words_due = False
-                            release_steer_replies(console.state, (), opening=True)
-                            if (update_last_text and text and words_here and not session_steers
-                                    and isinstance(profile.get("forward"), dict)
-                                    and (row.get("message") or {}).get("stop_reason") == "tool_use"
-                                    and hand_first_words(console.state, row, text)):
-                                checkpoint_text = text  # Never again as a progress checkpoint.
+                        if words_due and not words_seen and not row.get("error"):
+                            words_seen = True
+                            if words_posted and (row.get("message") or {}).get("stop_reason") == "tool_use":
+                                checkpoint_text = last_text  # The forwarder posts it: no checkpoint repeats it.
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):
@@ -4000,6 +4012,21 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 # A published answer no longer holds the turn's tools.
                 release_steer_replies(console.state, published_steers)
                 released_steers = set(published_steers)
+            if words_due:
+                phase = goal_guard.opening_phase(console.state, start["inputId"])
+                if phase in goal_guard.OPENING_SETTLED or (not words_posted and words_seen):
+                    # Handed over (or said, where nothing is posted): the tools are free.
+                    words_due = False
+                    release_steer_replies(console.state, (), opening=True)
+            if unheard["left"] and time.monotonic() >= unheard["at"]:
+                try:
+                    told = unheard_notice(profile, console.state, start["inputId"])
+                except (OSError, ValueError, KeyError):
+                    told = False
+                if told:
+                    unheard["left"] = 0
+                elif goal_guard.opening_unheard(console.state, start["inputId"]).exists():
+                    unheard.update(left=unheard["left"] - 1, at=time.monotonic() + 10)
             if decider is not None and not (stop_requested or interrupted):
                 decider.tick()
             if goal_condition and not goal_verified and time.monotonic() - pasted_at > 8 and idle_now(console):
@@ -4128,8 +4155,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         except FileNotFoundError:
             pass
         (console.state / "turn-human").unlink(missing_ok=True)
-        # Owed answers belong to this turn only.
+        # Owed answers belong to this turn only; its opening record stays until
+        # the forwarder settled it, so this worker's end loses no first words.
         (console.state / STEERS_OWED).unlink(missing_ok=True)
+        goal_guard.opening_unheard(console.state, start["inputId"]).unlink(missing_ok=True)
         if listener:
             listener.close()
             try:

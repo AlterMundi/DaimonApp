@@ -314,28 +314,75 @@ FIRST_WORDS_REFUSALS = 2
 FIRST_WORDS_WAIT = 1.0
 
 
-def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT):
+# The forwarder looks for an owed opening's words every 0.3 s and Gateway
+# answers at once, so a receipt normally takes well under a second. The model
+# waits at most this long, and only once its words are in the transcript.
+FIRST_WORDS_RECEIPT_WAIT = 5.0
+FIRST_WORDS = "first-words-"
+# How an opening ended: Gateway holds its words, or they are not to be posted
+# (the turn's own answer, an answer to a steer, an undecided audience, words
+# Gateway suppressed, a later prompt, too old).
+OPENING_SETTLED = {"sent", "answer", "reply", "withheld", "suppressed", "superseded", "expired"}
+
+
+def opening_path(state_dir, turn):
+    return Path(state_dir) / f"{FIRST_WORDS}{turn}.json"
+
+
+def opening_unheard(state_dir, turn):
+    """Exists once tools ran although the human has seen no words."""
+    return Path(state_dir) / f"{FIRST_WORDS}{turn}.unheard"
+
+
+def opening_phase(state_dir, turn):
+    """The phase of an opening whose words go to the human at once, or None:
+    no such record (the turn's answer goes elsewhere, or nothing posts here)."""
+    try:
+        return json.loads(opening_path(state_dir, turn).read_text())["phase"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait=FIRST_WORDS_RECEIPT_WAIT):
     """Refuse a main-thread tool of a turn a paired human original opened until
-    the turn holds visible text, at most FIRST_WORDS_REFUSALS times (parallel
-    calls of one message count once); then tools run."""
+    the turn's first words were handed over: Gateway holds them for the human
+    (console-forwarder.py first_words_step), or, where they are not posted on
+    their own, the transcript holds them. An original the transcript does not
+    show yet is still owed. At most FIRST_WORDS_REFUSALS refusals (parallel
+    calls of one message count once); then tools run and the console worker
+    tells the human once that nothing was said yet."""
     turn = (owed_record(state["dir"], now) or {}).get("opening")
     if not isinstance(turn, str) or not turn:
         return None
     call = event.get("tool_use_id") if isinstance(event.get("tool_use_id"), str) else ""
     refused = {entry.get("message") or entry.get("call") for entry in logged_refusals(state["dir"], "first_words", turn)}
     spent = len(refused) >= FIRST_WORDS_REFUSALS
-    deadline = time.monotonic() + (0 if spent else wait)
+    began = time.monotonic()
     while True:
+        phase = opening_phase(state["dir"], turn)
         rows, _ = tail_rows(event.get("transcript_path"))
         # The original itself can be recorded a moment after a fast first call.
-        answered = steer_answered(rows, turn, False)
+        answered = steer_answered(rows, turn, False) is True
+        if phase in OPENING_SETTLED or (phase is None and answered):
+            return None
         message = next(iter(message_of_call(rows, {call}) - {None}), None) if call else None
-        if answered or message or time.monotonic() >= deadline:
+        limit = 0 if spent else receipt_wait if answered else wait
+        if (message and not answered) or time.monotonic() - began >= limit:
             break
         time.sleep(0.05)
-    if answered is not False or (spent and message not in refused):
+    if spent and message not in refused:
+        if phase is not None:
+            try:
+                opening_unheard(state["dir"], turn).touch(mode=0o600)
+            except OSError:
+                pass
         return None
     who = human_name(state["marker"]) or "the human"
+    if answered:
+        return {"decision": "first_words", "tool": event.get("tool_name") or "", "steer": turn, "call": call,
+                "message": message, "undelivered": True,
+                "reason": (f"{GUARD_PREFIX} Your first words are written, but they have not reached {who} yet. "
+                           "Do not write them again: call the tool again unchanged.")}
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} has seen nothing from you since the message that opened "
               f"this turn. First write in visible text, in {who}'s language, what you understood and what you will "
               "do, then call the tool again; writing it in the same message as the tool call works. "
@@ -505,12 +552,11 @@ def typed_prompt(row):
 
 
 def human_prompt(row):
-    if not typed_prompt(row):
+    """A prompt of the human: typed, pasted, or queued while Claude worked.
+    Input another session authored, notifications and commands are not."""
+    content = _prompt_text(row) if isinstance(row, dict) else None
+    if not content or not content.strip():
         return False
-    content = row["message"]["content"]
-    if isinstance(content, list):
-        content = "".join(item.get("text", "") for item in content
-                          if isinstance(item, dict) and item.get("type") == "text")
     content = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", content, count=1).lstrip()
     if content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message")):
         return False

@@ -152,31 +152,6 @@ class Forwarder(unittest.TestCase):
                          (["b"], "a\nc"))
         self.assertEqual(forwarder.progress_updates(reply("[Gateway update]\nx\n[Gateway end update]")), [])
 
-    def test_first_words_are_posted_once_also_across_a_restart(self):
-        source = str(uuid.uuid4())
-        handed = self.state / f"first-words-{source}.json"
-        handed.write_text(json.dumps({"source": source, "text": "Entendí. Lo reviso.", "at": 1796300000}))
-        (self.state / "turn-active").write_text("")
-        gateway = Gateway(["refused", "lost_ack"])
-
-        def words():
-            return forwarder.first_words_step(self.state, "100", "7", "gw", "cfg", send=gateway)
-        # Refused, then accepted with a lost acknowledgement (a forwarder that
-        # died before removing the file): the same source goes again.
-        self.assertFalse(words())
-        self.assertFalse(words())
-        self.assertTrue(handed.exists())
-        self.assertTrue(words())
-        self.assertFalse(handed.exists())
-        self.assertTrue(words())
-        self.assertEqual(gateway.published, {source: "Entendí. Lo reviso."})
-        self.assertEqual(gateway.calls, [source] * 3)
-        self.assertEqual(gateway.metas[0], f"at=1796300000,first={source},prompt=1")
-        # The transcript row itself is narration for the ordinary pass.
-        self.append(self.calls_tool("Entendí. Lo reviso.", ident=source))
-        self.assertTrue(self.step(gateway))
-        self.assertEqual(len(gateway.calls), 3)
-
     def close_turn(self):
         # The worker writes forward-from before it removes turn-active.
         (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))
@@ -268,6 +243,183 @@ class Forwarder(unittest.TestCase):
         self.assertEqual((cursor["offset"], cursor["scanned"], cursor["pending"]), (size, size, None))
         self.assertEqual(forwarder.load_cursor(self.state / "forwarder-cursor", self.transcript), size)
 
+
+
+class FirstWords(unittest.TestCase):
+    """The first words of a turn a paired human opened (#1687): found in the
+    transcript, posted once, and done only with Gateway's receipt."""
+
+    append, calls_tool, step = Forwarder.append, Forwarder.calls_tool, Forwarder.step
+
+    def setUp(self):
+        Forwarder.setUp(self)
+        self.addCleanup(self.directory.cleanup)
+        self.offers, self.held, self.answers = [], {}, []
+        (self.state / "turn-active").write_text("")
+        self.turn = self.open()
+
+    def open(self, created=1000):
+        turn = str(uuid.uuid4())
+        (self.state / f"first-words-{turn}.json").write_text(json.dumps({
+            "turn": turn, "transcript": str(self.transcript), "offset": self.transcript.stat().st_size,
+            "createdAt": created, "phase": "owed"}))
+        (self.state / "turn-active").write_text(turn)
+        return turn
+
+    def prompt(self, turn=None, text="Arreglá el login.", **row):
+        self.append({"type": "user", "uuid": str(uuid.uuid4()),
+                     "message": {"content": f"[Gateway original {turn or self.turn}]\n{text}"}, **row})
+
+    def queued(self, text):
+        self.append({"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": f"[Gateway original {uuid.uuid4()}]\n{text}"}})
+
+    def send(self, gateway, config, chat, thread, source, text, meta=""):
+        """Gateway's owner control: `answers` holds what it does next; by default
+        it retains a source once and says whether it already held it."""
+        self.offers.append((source, text, meta))
+        answer = self.answers.pop(0) if self.answers else "ok"
+        if answer in ("ok", "lost"):
+            kind = "same" if source in self.held else "new"
+            self.held.setdefault(source, text)
+            return (False, {}) if answer == "lost" else (True, {"queued": True, "receipt": kind})
+        return answer
+
+    def words(self, now=1001):
+        return forwarder.first_words_step(self.state, "100", "7", "gw", "cfg", send=self.send, now=now)
+
+    def phase(self, turn=None):
+        path = self.state / f"first-words-{turn or self.turn}.json"
+        return json.loads(path.read_text())["phase"] if path.exists() else None
+
+    def test_they_are_posted_once_also_when_the_acknowledgement_was_lost(self):
+        self.assertIsNone(self.words())  # Nothing in the transcript yet.
+        self.prompt()
+        row = self.calls_tool("Entendí. Lo reviso.")
+        row["timestamp"] = "2026-12-16T10:00:00Z"
+        self.append(row, self.calls_tool("Later narration."))
+        self.answers = [(False, {}), "lost"]
+        self.assertIs(self.words(), False)
+        self.assertIs(self.words(), False)
+        self.assertEqual(self.phase(), "owed")
+        self.assertTrue(self.words())  # "same": it was retained the second time.
+        self.assertEqual(self.phase(), "sent")
+        self.assertTrue(self.words())
+        self.assertEqual(self.held, {row["uuid"]: "Entendí. Lo reviso."})
+        self.assertEqual(len(self.offers), 3)
+        self.assertEqual(self.offers[0][2], f"at=1797415200,first={row['uuid']},prompt=1")
+        # The ordinary pass leaves the same row as narration.
+        gateway = Gateway()
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(gateway.calls, [])
+        # The record is kept for the running turn and goes with it.
+        (self.state / "turn-active").unlink()
+        self.assertTrue(self.words())
+        self.assertIsNone(self.phase())
+
+    def test_an_exit_status_without_a_receipt_keeps_the_words(self):
+        self.prompt()
+        self.append(self.calls_tool("Entendí. Lo reviso."))
+        self.answers = [(True, {"queued": False, "receipt": "none"}), (True, {"queued": False}), (True, {}), True]
+        for _ in range(4):
+            self.assertIs(self.words(), False)
+            self.assertEqual(self.phase(), "owed")
+        self.assertTrue(self.words())
+        self.assertEqual((self.phase(), len(self.held)), ("sent", 1))
+        self.assertEqual(len({source for source, _, _ in self.offers}), 1)
+
+    def test_only_the_unresolved_parts_of_long_words_are_offered_again(self):
+        self.prompt()
+        row = self.calls_tool("\n".join(f"line {index} " + "x" * 90 for index in range(120)))
+        self.append(row)
+        self.answers = ["ok", (True, {"queued": False})]
+        self.assertIs(self.words(), False)
+        self.assertTrue(self.words())
+        sources = [source for source, _, _ in self.offers]
+        self.assertEqual(sources[1], sources[2])
+        self.assertEqual(list(self.held), forwarder.part_sources(row["uuid"], len(self.held)))
+        self.assertEqual(sources.count(row["uuid"]), 1)
+
+    def test_suppressed_words_are_settled_as_suppressed(self):
+        self.prompt()
+        self.append(self.calls_tool("Entendí. Lo reviso."))
+        self.answers = [(True, {"queued": False, "suppressed": True, "receipt": "suppressed"})]
+        self.assertTrue(self.words())
+        self.assertEqual(self.phase(), "suppressed")
+        self.assertTrue(self.words())
+        self.assertEqual(len(self.offers), 1)
+
+    def test_they_are_recovered_from_the_transcript_after_the_worker_died(self):
+        # The worker died right after it typed the original; the next turn of
+        # another author already runs.
+        self.prompt()
+        self.append(self.calls_tool("Entendí. Lo reviso."), reply("The answer."))
+        (self.state / "turn-active").write_text(str(uuid.uuid4()))
+        self.assertTrue(self.words())
+        self.assertEqual(list(self.held.values()), ["Entendí. Lo reviso."])
+
+    def test_a_session_input_read_before_them_keeps_them_in_the_console(self):
+        self.prompt()
+        self.queued("[attributed session context]\n[Interaction controller]\nA session's request")
+        self.append(self.calls_tool("For the session."))
+        self.assertTrue(self.words())
+        self.assertEqual((self.phase(), self.offers), ("withheld", []))
+
+    def test_a_human_steer_or_a_background_notice_before_them_changes_nothing(self):
+        self.prompt()
+        self.queued("Y el logout también.")
+        self.append({"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": "<task-notification>done</task-notification>"}},
+            self.calls_tool("Subagent text.") | {"isSidechain": True},
+            self.calls_tool("Entendí: login y logout."))
+        self.assertTrue(self.words())
+        self.assertEqual(list(self.held.values()), ["Entendí: login y logout."])
+
+    def test_a_finished_reply_or_a_steer_s_marked_reply_is_not_posted_twice(self):
+        self.prompt()
+        self.append(reply("The answer."))
+        self.assertTrue(self.words())
+        self.assertEqual(self.phase(), "answer")
+        second = self.open()
+        self.prompt(second)
+        self.append(self.calls_tool(f"[Gateway reply {uuid.uuid4()}]\nSí.\n[Gateway end reply x]"))
+        self.assertTrue(self.words())
+        self.assertEqual((self.phase(second), self.offers), ("reply", []))
+
+    def test_words_written_as_an_update_are_the_first_words_and_go_once(self):
+        self.prompt()
+        row = self.calls_tool("[Gateway update]\nEntendí. Lo reviso.\n[Gateway end update]")
+        self.append(row)
+        self.assertTrue(self.words())
+        gateway = Gateway()
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(list(self.held), gateway.calls)  # One source, so Gateway publishes it once.
+
+    def test_a_silent_turn_never_takes_the_words_of_the_next_one(self):
+        self.prompt()
+        second = self.open(created=1001)
+        self.prompt(second)
+        self.append(self.calls_tool("Second turn."))
+        self.assertTrue(self.words())
+        self.assertEqual(self.phase(), "superseded")
+        self.assertEqual(self.phase(second), "sent")
+        self.assertEqual(list(self.held.values()), ["Second turn."])
+
+    def test_an_opening_is_given_up_after_a_day(self):
+        self.assertIsNone(self.words(now=1000 + forwarder.OPENING_TTL_SECONDS))
+        self.words(now=1001 + forwarder.OPENING_TTL_SECONDS)
+        self.assertEqual(self.phase(), "expired")
+
+    def test_the_wait_between_passes_looks_for_words_often_and_backs_off_on_refusals(self):
+        for left, naps in ((None, 7), (True, 7), (False, 1)):
+            clock, slept = [0.0], []
+
+            def sleep(seconds):
+                slept.append(seconds)
+                clock[0] += seconds
+            forwarder.wait_posting_first_words(2, self.state, "100", "7", "gw", "cfg", step=lambda *_: left,
+                                               clock=lambda: clock[0], sleep=sleep)
+            self.assertEqual((round(sum(slept), 6), len(slept)), (2, naps))
 
 
 class FakeConsole:

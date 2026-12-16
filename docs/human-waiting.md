@@ -186,25 +186,41 @@ first thing the human sees is what was understood and what will be done.
 
 - **Record (console worker).** For a turn opened by a paired human original
   (`humanOriginal`, or a routed original whose provenance names the human and
-  no session author) the worker writes `steers-owed.json` with
-  `"opening":"<turn>"` before it types the message. Goal continuations,
-  session requests and results, notifications and heartbeats write none.
+  no session author) the worker writes, before it types the message,
+  `steers-owed.json` with `"opening":"<turn>"` and, when the words go where
+  the turn's answer goes, the opening itself: `first-words-<turn>.json`
+  (transcript, offset, phase). The opening outlives the worker and the turn.
+  Goal continuations, session requests and results, notifications and
+  heartbeats write neither.
+- **Publish at once (forwarder).** While an opening is owed the forwarder looks
+  for it in the transcript every 0.3 s. The first visible text beside a tool
+  call is posted as its own message, with the native message uuid as source.
+  Each part is done only with Gateway's receipt; otherwise it is offered again
+  under the same source. `topics console-output` answers `receipt`: `new`,
+  `same` (already retained under that source), `suppressed`, `empty` (only
+  protocol metadata) or `none` (not retained). An exit status alone is no
+  receipt. Nothing depends on the worker, so its death or a forwarder restart
+  neither loses nor repeats the words, and the turn's answer does not contain
+  them. An unsettled opening is given up after a day.
 - **Enforce (PreToolUse).** A main-conversation tool is refused until the
-  transcript holds visible text after the original. The refusal asks for what
-  was understood and what will be done, in the human's language; text in the
-  same message as the tool call works. The hook waits up to one second for
-  that message to be recorded. After two refusals (parallel calls of one
-  message count once) tools run, so a silent model never deadlocks. Refusals
-  are logged as `first_words`. Subagents are exempt.
-- **Publish at once.** Text written beside a tool call is handed to the
-  forwarder (`first-words-<message uuid>.json`), which posts it as its own
-  message and removes the file once Gateway accepted it. The source is the
-  native message uuid, so a restarted worker or forwarder cannot post it
-  twice, and the turn's answer does not repeat it. A first text that already
-  is the finished reply is only the answer.
-- **Audience.** They go only where the turn's answer goes: an original written
-  in another conversation, or a session's input steered in before them, keeps
-  them in the console.
+  opening is settled; where the words are not posted on their own, until the
+  transcript holds visible text after the original. An original the transcript
+  does not show yet is still owed. Without text the refusal asks for what was
+  understood and what will be done, in the human's language; text in the same
+  message as the tool call works. The hook waits up to 1 s for that message to
+  be recorded and up to 5 s for the receipt (normally well under a second);
+  without it the refusal says that the words are written and only asks to call
+  the tool again. After two refusals (parallel calls of one message count once)
+  tools run, so neither a silent model nor a stalled sender holds the turn
+  longer. Refusals are logged as `first_words`. Subagents are exempt.
+- **No silence.** When the tools then run, or when Gateway suppressed the
+  words, the worker posts one short system notice: the message arrived and has
+  no answer yet. Three attempts at most, under one source.
+- **Audience.** An original written in another conversation writes no opening
+  record: its words stay in the console, and the answer goes where it always
+  went. A session's input the model read before its first words leaves their
+  audience undecided (`withheld`): they stay in the console too, also when
+  they are recovered later.
 
 ## The session's own goal, in any circumstance
 

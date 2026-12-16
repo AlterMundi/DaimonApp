@@ -20,7 +20,7 @@ import threading
 import unittest
 from unittest.mock import patch
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 
 WORKER = Path(__file__).with_name("code-mode-worker.py")
@@ -3638,14 +3638,26 @@ from uuid import uuid4
 spec = importlib.util.spec_from_file_location("console", sys.argv[1])
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
-state, native, words = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+state, native, words, mode = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 transcript = state / "transcript.jsonl"
 worker.cmw.workspace_transcript = lambda *_: transcript
 worker.cmw.account_verified = lambda *_: True
 worker.ensure_forwarder = lambda *_: None
 owed = state / worker.STEERS_OWED
 
+def post(gateway, config, chat, thread, source, text, meta=""):
+    with (state / "system-notices").open("a") as out:
+        out.write(json.dumps([source, text]) + "\n")
+    return True, {"queued": True, "receipt": "new"}
+worker.forwarder.post = post
+
 def paste(packet):
+    (state / "opening-at-paste").write_text("".join(path.read_text() for path in state.glob("first-words-*.json")))
+    if mode == "unheard":  # The guard let the tools run without words.
+        worker.goal_guard.opening_unheard(state, start["inputId"]).touch()
+    if mode == "sent":  # Gateway's receipt arrived.
+        path = worker.goal_guard.opening_path(state, start["inputId"])
+        path.write_text(json.dumps({**json.loads(path.read_text()), "phase": "sent"}))
     (state / "owed-at-paste").write_text(owed.read_text() if owed.exists() else "")
     root, text, tool, result, later, answer, summary, terminal = [str(uuid4()) for _ in range(8)]
     rows = [dict(type="user", uuid=root, message={"content": packet})]
@@ -3666,6 +3678,8 @@ def paste(packet):
         dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary)]
     with transcript.open("a") as out:
         out.write("".join(json.dumps(dict(sessionId=native, isSidechain=False, **row)) + "\n" for row in rows))
+    if mode == "dies":
+        worker.os._exit(9)
     return True
 
 console = SimpleNamespace(state=state, owned_server=lambda: True,
@@ -3674,6 +3688,7 @@ console = SimpleNamespace(state=state, owned_server=lambda: True,
 start = worker.cmw.frame(3)
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
+    (state / "owed-at-end").write_text(owed.read_text() if owed.exists() else "")
     worker.cmw.send(coordinates, "outcome", outcome=value)
 worker.run_turn({"workspace": str(state), "forward": {"chat": "100", "thread": "7", "gateway": "gw", "config": "cfg"}},
                 "fixture-scope", "", {}, start, coordinates, outcome, console, False, None)
@@ -3684,32 +3699,45 @@ class FirstWords(unittest.TestCase):
     """The first words of a turn a paired human opened (#1687): owed before its
     tools, sent at once as their own message and never again in the answer."""
 
-    def turn(self, root, *, text="Arreglá el login.", words="Entendí: el login falla. Lo reviso.", human=True):
-        """(the owed record at paste, the words handed over, the final answer)."""
-        native = str(uuid4())
-        coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
-        child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", FIRST_WORDS_HARNESS, str(CONSOLE), root, native, words],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    def turn(self, root, *, text="Arreglá el login.", words="Entendí: el login falla. Lo reviso.", human=True,
+             mode="", posted=None):
+        """(whether the turn owed words at paste, the words its opening posts, the final answer)."""
+        native, state = str(uuid4()), Path(root)
+        self.coords = coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
+        child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", FIRST_WORDS_HARNESS, str(CONSOLE), root, native,
+                                  words, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        answer = None
         with child:
             try:
                 send(child, dict(**coords, type="start", freshNativeSessionId=native, text=text,
                                  humanOriginal=human, routedHuman=not human))
                 self.assertEqual(read(child)["type"], "prepare_submission")
                 send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True))
-                self.assertEqual(read(child)["type"], "input_accepted")
-                outcome = read(child)["outcome"]
-                self.assertEqual((child.wait(timeout=4), outcome["phase"]), (0, "completed"))
+                if mode == "dies":
+                    self.assertEqual(child.wait(timeout=4), 9)
+                else:
+                    self.assertEqual(read(child)["type"], "input_accepted")
+                    outcome = read(child)["outcome"]
+                    self.assertEqual((child.wait(timeout=4), outcome["phase"]), (0, "completed"))
+                    self.assertFalse((state / "steers-owed.json").exists())
+                    answer = outcome["text"]
             finally:
                 if child.poll() is None:
                     child.kill()
-        state = Path(root)
-        self.assertFalse((state / "steers-owed.json").exists())
         owed = (state / "owed-at-paste").read_text()
         if owed:
             owed = json.loads(owed)
             self.assertEqual((owed["opening"], owed["turn"], owed["steers"]), (coords["inputId"], coords["inputId"], []))
-        handed = [json.loads(path.read_text()) for path in state.glob("first-words-*.json")]
-        return bool(owed), [item["text"] for item in handed], outcome["text"]
+        # A forwarder started only now: everything it needs outlived the worker.
+        forwarder, posted = load_console().forwarder, {} if posted is None else posted
+
+        def gateway(_gateway, _config, _chat, _thread, source, text, meta=""):
+            kind = "same" if source in posted else "new"
+            posted.setdefault(source, text)
+            return True, {"queued": True, "receipt": kind}
+        for _ in range(2):
+            self.assertTrue(forwarder.first_words_step(state, "100", "7", "gw", "cfg", send=gateway))
+        return bool(owed), list(posted.values()), answer
 
     def routed(self, origin_thread=7, **author):
         source = {"author": None, "original_human_author": 100, "target": {"chat_id": 1, "thread_id": 7},
@@ -3717,9 +3745,57 @@ class FirstWords(unittest.TestCase):
         return ("[Interaction controller]\nRelayed input; authorship is in provenance.\n"
                 f"Transport provenance: {json.dumps(source)}\nCurrent attributed input:\nArreglá el login.")
 
-    def test_they_are_handed_over_once_and_the_answer_does_not_repeat_them(self):
+    def test_they_are_posted_once_and_the_answer_does_not_repeat_them(self):
         with TemporaryDirectory(prefix="first-words-") as root:
             self.assertEqual(self.turn(root), (True, ["Entendí: el login falla. Lo reviso."], "The answer."))
+            # Recorded before the original was typed.
+            opening = json.loads((Path(root) / "opening-at-paste").read_text())
+            self.assertEqual((opening["turn"], opening["phase"]), (self.coords["inputId"], "owed"))
+            self.assertFalse((Path(root) / "system-notices").exists())
+
+    def test_a_worker_that_dies_after_typing_loses_nothing_and_widens_nothing(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root, mode="dies"), (True, ["Entendí: el login falla. Lo reviso."], None))
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.assertEqual(self.turn(root, text=self.routed(origin_thread=1), human=False, mode="dies"),
+                             (True, [], None))
+
+    def test_the_tools_stay_owed_until_the_receipt_not_until_the_text(self):
+        for mode, owed in (("", True), ("sent", False)):
+            with TemporaryDirectory(prefix="first-words-") as root:
+                self.turn(root, mode=mode)
+                self.assertEqual("opening" in (Path(root) / "owed-at-end").read_text(), owed, mode)
+
+    def test_work_without_words_is_told_once_by_the_system(self):
+        with TemporaryDirectory(prefix="first-words-") as root:
+            self.turn(root, mode="unheard")
+            notices = [json.loads(line) for line in (Path(root) / "system-notices").read_text().splitlines()]
+            self.assertEqual(notices, [[str(uuid5(UUID(self.coords["inputId"]), "unheard")),
+                                        load_console().UNHEARD_NOTICE]])
+            self.assertEqual(list(Path(root).glob("*.unheard")), [])
+
+    def test_the_system_notice_waits_for_the_guard_and_stays_owed_without_a_receipt(self):
+        module = load_console()
+        profile = {"forward": {"chat": "100", "thread": "7", "gateway": "gw", "config": "cfg"}}
+        with TemporaryDirectory(prefix="first-words-") as root:
+            state, turn, offers = Path(root), str(uuid4()), []
+            answers = [(True, {"queued": False, "receipt": "none"}), (True, {"queued": True, "receipt": "new"})]
+
+            def gateway(*args):
+                offers.append(args[4])
+                return answers.pop(0)
+            module.owe_first_words(state, turn, state / "transcript.jsonl", 0)
+            self.assertFalse(module.unheard_notice(profile, state, turn, gateway))
+            self.assertEqual(offers, [])
+            module.goal_guard.opening_unheard(state, turn).touch()
+            self.assertFalse(module.unheard_notice(profile, state, turn, gateway))
+            self.assertTrue(module.unheard_notice(profile, state, turn, gateway))
+            self.assertEqual((len(offers), len(set(offers))), (2, 1))
+            for phase, told in (("suppressed", 1), ("sent", 0)):
+                module.goal_guard.opening_path(state, turn).write_text(json.dumps({"phase": phase}))
+                answers[:] = [(True, {"queued": True, "receipt": "new"})]
+                self.assertTrue(module.unheard_notice(profile, state, turn, gateway))
+                self.assertEqual(1 - len(answers), told)
 
     def test_a_turn_without_tools_sends_only_its_answer(self):
         with TemporaryDirectory(prefix="first-words-") as root:

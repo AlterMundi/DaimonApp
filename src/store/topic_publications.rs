@@ -832,6 +832,55 @@ pub(super) fn task_withdrawal_on(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// What Gateway holds of one console output after it was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleReceipt {
+    /// Retained now.
+    New,
+    /// Already retained under the same source.
+    Same,
+    /// Only protocol metadata: there is nothing to publish.
+    Empty,
+    /// Not retained: the topic has no turn to anchor it to.
+    Missing,
+}
+
+impl ConsoleReceipt {
+    pub fn retained(self) -> bool {
+        matches!(self, Self::New | Self::Same)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Same => "same",
+            Self::Empty => "empty",
+            Self::Missing => "none",
+        }
+    }
+}
+
+fn console_receipt_on(
+    conn: &Connection,
+    key: SessionKey,
+    source: &str,
+    inserted: bool,
+) -> Result<ConsoleReceipt> {
+    if inserted {
+        return Ok(ConsoleReceipt::New);
+    }
+    let same: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM topic_publications p JOIN sessions s ON s.id=p.session_id
+         WHERE p.kind='notice' AND p.source=?1 AND s.chat_id=?2 AND s.thread_id=?3)",
+        params![format!("console:{source}"), key.chat_id, key.thread_id],
+        |row| row.get(0),
+    )?;
+    Ok(if same {
+        ConsoleReceipt::Same
+    } else {
+        ConsoleReceipt::Missing
+    })
+}
+
 pub(super) fn enqueue_on(
     conn: &Connection,
     local: i64,
@@ -1280,18 +1329,19 @@ impl Store {
     /// Publish output a persistent Claude console produced outside any Gateway
     /// turn (a finished background agent, a goal iteration) in its topic.
     /// Anchored to the topic's latest projected turn; `source` dedups retries.
+    /// The receipt says what Gateway holds: only a retained row is published.
     pub fn topic_console_output(
         &self,
         key: crate::models::SessionKey,
         human: i64,
         source: &str,
         text: &str,
-    ) -> Result<bool> {
+    ) -> Result<ConsoleReceipt> {
         // Console output is a native answer: its coverage declaration is
         // protocol metadata and never reaches the topic.
         let text = crate::interaction::visible_answer(text);
         if text.trim().is_empty() {
-            return Ok(false);
+            return Ok(ConsoleReceipt::Empty);
         }
         let conn = self.conn.lock().expect("store mutex poisoned");
         let local: Option<i64> = conn
@@ -1308,7 +1358,7 @@ impl Store {
             .optional()?;
         if let Some(local) = local {
             enqueue_on(&conn, local, "notice", &format!("console:{source}"), text)?;
-            return Ok(true);
+            return console_receipt_on(&conn, key, source, conn.changes() > 0);
         }
         // Topics whose turns are never projected (session requests, results)
         // anchor the notice to their latest turn directly.
@@ -1323,7 +1373,7 @@ impl Store {
              ORDER BY t.id DESC LIMIT 1",
             params![key.chat_id, key.thread_id, human, format!("console:{source}"), text],
         )?;
-        Ok(inserted > 0)
+        console_receipt_on(&conn, key, source, inserted > 0)
     }
 
     pub fn topic_publication_notice(&self, local: i64, text: &str) -> Result<()> {
@@ -2081,6 +2131,7 @@ mod tests {
         assert!(
             s.topic_console_output(key, 100, "selected", "Recovered viewer")
                 .unwrap()
+                .retained()
         );
         assert!(s.topic_publication_claim(key, 101).unwrap().is_none());
         let p = s.topic_publication_claim(key, 100).unwrap().unwrap();
@@ -2117,19 +2168,21 @@ mod tests {
         assert!(
             s.topic_console_output(key, 100, "agent-2", declared)
                 .unwrap()
+                .retained()
         );
         let p = s.topic_publication_claim(key, 100).unwrap().unwrap();
         assert_eq!(p.body, "The helper answered.");
         assert!(!p.body.contains("daimon-result"));
         // A declaration with no answer publishes nothing.
-        assert!(
-            !s.topic_console_output(
+        assert_eq!(
+            s.topic_console_output(
                 key,
                 100,
                 "agent-3",
                 "\n<daimon-result>{\"requests\":[],\"covered\":[]}</daimon-result>"
             )
-            .unwrap()
+            .unwrap(),
+            ConsoleReceipt::Empty
         );
         s.topic_publication_notice(local, declared).unwrap();
         let bodies: Vec<String> = s
@@ -2143,6 +2196,38 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert!(bodies.iter().all(|b| !b.contains("<daimon-result>")));
+    }
+
+    /// The console keeps what Gateway did not retain, so the receipt tells a
+    /// first retention, a replay of the same source and no retention apart,
+    /// with a projected turn and with a turn that was never projected.
+    #[test]
+    fn console_output_says_whether_gateway_retained_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let s = store(file.path());
+        let (local, key) = execution(&s);
+        let offer = |source: &str| s.topic_console_output(key, 100, source, "Words").unwrap();
+        assert_eq!(offer("early"), ConsoleReceipt::Missing);
+        s.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET execution_harness='claude',execution_generation=
+                  (SELECT generation FROM conversation_entry_generations WHERE session_id=turns.session_id)
+                 WHERE id=?1",
+                [local],
+            )
+            .unwrap();
+        assert_eq!(offer("early"), ConsoleReceipt::New);
+        assert_eq!(offer("early"), ConsoleReceipt::Same);
+        s.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM topic_projection_turns", [])
+            .unwrap();
+        assert_eq!(offer("early"), ConsoleReceipt::Same);
+        assert_eq!(offer("later"), ConsoleReceipt::New);
+        assert_eq!(offer("later"), ConsoleReceipt::Same);
     }
 
     #[test]
@@ -2164,6 +2249,7 @@ mod tests {
         assert!(
             s.topic_console_output(key, 100, "timed", "Published outside a turn")
                 .unwrap()
+                .retained()
         );
         let after = chrono::Utc::now() + chrono::Duration::seconds(1);
         let created: String = s

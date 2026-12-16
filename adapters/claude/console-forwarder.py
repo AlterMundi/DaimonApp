@@ -29,8 +29,9 @@ Explicit progress updates: a closed "[Gateway update] … [Gateway end update]"
 block in a main-thread message that calls a tool is posted once as its own
 message, its source derived from the native message uuid and the block index.
 Other text beside a tool call is never posted, except the first words of a turn
-a paired human original opened: the worker hands them over in a
-`first-words-<message uuid>.json` file, posted once and then removed.
+a paired human original opened: the worker records the opening before it types
+the original (`first-words-<turn>.json`), and this forwarder finds the words in
+the transcript and posts them once (first_words_step).
 
 With the account pool file as a sixth argument it also records every typed
 provider refusal in the transcript for the slot the console runs on, also
@@ -39,6 +40,7 @@ continues after a turn closed).
 """
 import base64
 import fcntl
+import functools
 import importlib.util
 import json
 import os
@@ -383,23 +385,161 @@ def interim_replies(state):
     return found
 
 
-FIRST_WORDS = "first-words-"
+RETAINED = ("new", "same")
 
 
-def first_words_step(state, chat, thread, gateway, config, send=post):
-    """Post the first words the worker handed over, each once: the file stays
-    until Gateway accepted every part, and Gateway deduplicates by source, so a
-    restart neither loses nor repeats them. True when nothing is left."""
-    for path in sorted(Path(state).glob(FIRST_WORDS + "*.json"), key=lambda item: item.stat().st_mtime):
-        item = json.loads(path.read_text())
-        parts = split_reply(item["text"])
-        at = [f"at={item['at']}"] if item.get("at") is not None else []
-        meta = ",".join([*at, f"first={item['source']}", "prompt=1"])
-        for source, part in zip(part_sources(item["source"], len(parts)), parts):
-            if not accepted(send(gateway, config, chat, thread, source, part, meta)):
-                return False
-        path.unlink()
-    return True
+def receipt(result):
+    """What Gateway says it did with one output: "new" or "same" (it holds it),
+    "suppressed", "empty" (nothing to publish), or None without a receipt: not
+    reached, not retained, or an answer that does not say. A zero exit status
+    alone is no receipt."""
+    ok, reply = result if isinstance(result, tuple) else (result, {})
+    if not ok or not isinstance(reply, dict):
+        return None
+    if reply.get("suppressed") is True:
+        return "suppressed"
+    if reply.get("receipt") in (*RETAINED, "empty"):
+        return reply["receipt"]
+    return "new" if reply.get("queued") is True else None
+
+
+OPENING_TTL_SECONDS = 24 * 3600
+OPENING_PASS_BYTES = 4 * 1024 * 1024
+
+
+def save_opening(path, record):
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(json.dumps(record))
+    os.replace(temporary, path)
+
+
+def find_first_words(state, record):
+    """Follow an opening's transcript from its prompt to its first visible text.
+
+    Sets `pieces` ([source, first source, text], to post) or a settled `phase`.
+    Everything comes from the transcript, so it does not matter whether the
+    console worker that opened the turn still lives. A session's input that the
+    model read before its first words leaves their audience undecided: they
+    then stay in the console."""
+    guard = _guard()
+    try:
+        with open(record["transcript"], "rb") as stream:
+            stream.seek(record["offset"])
+            raw = stream.read(OPENING_PASS_BYTES)
+    except OSError:
+        return
+    marker = f"[Gateway original {record['turn']}]"
+    for line in raw[:raw.rfind(b"\n") + 1].splitlines(keepends=True):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        start, record["offset"] = record["offset"], record["offset"] + len(line)
+        if not isinstance(row, dict) or row.get("isSidechain"):
+            continue
+        prompt = guard._prompt_text(row)
+        if prompt and marker in prompt:
+            record["root"] = True
+        elif not record.get("root"):
+            continue
+        elif prompt and prompt.strip():
+            found = re.search(r"\A\s*(?:<pasted_content\b[^>]*>\s*)?\[Gateway original ([^\]\n]+)\]", prompt)
+            if found and not guard.human_prompt(row):
+                record["phase"] = "withheld"
+                return
+            if ((found and guard.opening_path(state, found.group(1)).exists())
+                    or (not found and (guard.human_prompt(row) or prompt.lstrip().startswith("<command-")))):
+                record["phase"] = "superseded"  # Another turn; this one said nothing.
+                return
+        text = "" if row.get("error") else guard.visible_text(row)
+        if not text or not row.get("uuid"):
+            continue
+        if (row.get("message") or {}).get("stop_reason") != "tool_use":
+            record["phase"] = "answer"  # A finished reply is published as the turn's answer.
+            return
+        updates, rest = update_blocks(text)
+        if guard.MARKED_OPEN.match(rest):
+            record["phase"] = "reply"  # The worker publishes a steer's marked reply.
+            return
+        pieces = [[row["uuid"], rest]] if rest else []
+        pieces += [[source, update] for source, update in zip(update_sources(row["uuid"], len(updates)), updates)]
+        record["pieces"] = [[source, first, part] for first, whole in pieces
+                            for parts in [split_reply(whole)]
+                            for source, part in zip(part_sources(first, len(parts)), parts)]
+        record.update(offset=start, at=produced_at(row), done=0)
+        return
+
+
+def first_words_step(state, chat, thread, gateway, config, send=post, now=None):
+    """Post the first words of each turn a paired human opened, once.
+
+    The worker records the opening (first-words-<turn>.json) before it types
+    the original, only when the words go where the turn's answer goes. Each
+    part is done only with Gateway's receipt and is otherwise offered again
+    under the same source, which Gateway deduplicates, so a restart on either
+    side neither loses nor repeats it. Returns True when nothing is left, None
+    while an opening waits for its words, False when Gateway did not take them."""
+    now = time.time() if now is None else now
+    guard, result, pending = None, True, []
+    for path in Path(state).glob("first-words-*.json"):
+        try:
+            record = json.loads(path.read_text())
+            pending.append((record["createdAt"], path, record))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    for _, path, record in sorted(pending, key=lambda item: item[0]):
+        guard = guard or _guard()
+        if record["phase"] in guard.OPENING_SETTLED:
+            try:
+                running = (Path(state) / "turn-active").read_text().strip()
+            except OSError:
+                running = None
+            if running != record["turn"]:
+                path.unlink(missing_ok=True)
+            continue
+        before = json.dumps(record)
+        if "pieces" not in record:
+            find_first_words(state, record)
+        pieces = record.get("pieces") or []
+        while record["phase"] == "owed" and pieces:
+            source, first, part = pieces[record["done"]]
+            at = [f"at={record['at']}"] if record.get("at") is not None else []
+            got = receipt(send(gateway, config, chat, thread, source, part, ",".join([*at, f"first={first}", "prompt=1"])))
+            if got is None:
+                result = False
+                break
+            record["done"] += 1
+            if got == "suppressed":
+                record["phase"] = "suppressed"
+            elif record["done"] == len(pieces):
+                record["phase"] = "sent"
+            save_opening(path, record)
+            before = json.dumps(record)
+        if record["phase"] == "owed" and now - record["createdAt"] > OPENING_TTL_SECONDS:
+            record["phase"] = "expired"
+        if json.dumps(record) != before:
+            save_opening(path, record)
+        if record["phase"] == "owed" and result is True:
+            result = None
+    return result
+
+
+def wait_posting_first_words(seconds, state, chat, thread, gateway, config, step=first_words_step,
+                             clock=time.monotonic, sleep=time.sleep):
+    """Sleep between two passes, but look for owed first words every 0.3 s: the
+    model's first tool waits for their receipt. After a refusal, every 2 s."""
+    until = clock() + seconds
+    while True:
+        try:
+            left = step(state, chat, thread, gateway, config)
+        except Exception:  # noqa: BLE001 - first words never stop forwarding
+            left = False
+        rest = until - clock()
+        if rest <= 0:
+            return
+        sleep(min(rest, FIRST_RETRY_SECONDS if left is False else 0.3))
 
 
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
@@ -684,6 +824,7 @@ def announce_text(hold, outcome=None):
             "set": f"Set its own goal: {hold.get('newCondition', '')}"[:PART_CHARS]}.get(action)
 
 
+@functools.lru_cache(maxsize=1)
 def _guard():
     spec = importlib.util.spec_from_file_location(
         "human_waiting_hook", Path(__file__).with_name("human-waiting-hook.py"))
@@ -838,17 +979,13 @@ def main(state, chat, thread, gateway, config, pool_file=None):
     current = path
     delay = FIRST_RETRY_SECONDS
     while True:
-        time.sleep(delay)
+        wait_posting_first_words(delay, state, chat, thread, gateway, config)
         path = transcript(state)
         if path != current:
             current, cursor = path, load_state(cursor_file, path)
         if not path or not path.exists():
             continue
-        try:
-            words = first_words_step(state, chat, thread, gateway, config)
-        except (OSError, ValueError, KeyError):  # A faulty hand-over never stops forwarding.
-            words = False
-        delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path) and words
+        delivered = step(state, chat, thread, gateway, config, pool_file, cursor, path)
         try:
             own_goal_step(state, path, chat, thread, gateway, config)
         except Exception:  # noqa: BLE001 - the own-goal step never stops forwarding

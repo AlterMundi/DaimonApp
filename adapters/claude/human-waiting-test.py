@@ -1370,7 +1370,7 @@ class FirstWords(unittest.TestCase):
         self.assertIsNone(self.tool(recorded=False))
 
     def test_a_call_never_recorded_is_refused_after_a_bounded_wait(self):
-        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1)):
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
             reason = self.tool(recorded=False)
             self.assertIn("call the tool again unchanged", reason)
             self.assertIsNotNone(self.tool(recorded=False))
@@ -1382,8 +1382,59 @@ class FirstWords(unittest.TestCase):
         late = threading.Timer(0.2, self.transcript.write_text, [rows])
         late.start()
         self.addCleanup(late.join)
-        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.5)):
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.5, 0.5)):
             self.assertIsNotNone(self.tool(recorded=False))
+
+    def opening(self, phase="owed"):
+        hook.opening_path(self.state, self.turn).write_text(json.dumps({"turn": self.turn, "phase": phase}))
+
+    def test_an_original_never_seen_is_still_owed(self):
+        self.transcript.write_text("")
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.1)):
+            self.assertIn("what you understood", self.tool(recorded=False))
+            self.assertIsNotNone(self.tool(recorded=False))
+            self.assertIsNone(self.tool(recorded=False))
+
+    def test_the_first_tool_waits_until_gateway_holds_the_words(self):
+        self.opening()
+        order = []
+        late = threading.Timer(0.3, lambda: (order.append("receipt"), self.opening("sent")))
+        late.start()
+        self.addCleanup(late.join)
+        self.assertIsNone(self.tool("Entendí. Lo reviso."))
+        order.append("tool")
+        self.assertEqual(order, ["receipt", "tool"])
+        self.assertIsNone(self.tool())
+        self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_a_stalled_sender_holds_the_first_tool_twice_and_no_longer(self):
+        self.opening()
+        began = time.monotonic()
+        with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.1, 0.2)):
+            for _ in range(2):
+                reason = self.tool("Entendí. Lo reviso.")
+                self.assertIn("have not reached the human yet", reason)
+                self.assertIn("Do not write them again", reason)
+                self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+            self.assertIsNone(self.tool("Entendí. Lo reviso."))
+            # The worker now tells the human once, as the system.
+            self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertLessEqual(hook.FIRST_WORDS_REFUSALS * hook.FIRST_WORDS_RECEIPT_WAIT, 10)
+
+    def test_a_silent_model_leaves_the_mark_of_the_system_notice(self):
+        self.opening()
+        self.assertIsNotNone(self.tool())
+        self.assertIsNotNone(self.tool())
+        self.assertIsNone(self.tool())
+        self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_a_queued_prompt_is_the_human_s_unless_it_is_attributed(self):
+        for prompt, human in (("[Gateway original x]\nPará.", True), ("Pará.", True),
+                              ("[Gateway original x]\n[attributed session context]\nResult", False),
+                              ("<task-notification>done</task-notification>", False), ("/goal clear", True), ("", False)):
+            row = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": prompt}}
+            self.assertEqual(hook.human_prompt(row), human, prompt)
 
     def test_subagents_and_turns_no_human_opened_are_untouched(self):
         self.assertIsNone(self.tool(agent_id="agent-1"))
