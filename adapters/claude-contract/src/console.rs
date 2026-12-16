@@ -265,7 +265,7 @@ impl Console {
                 Ok(())
             }
             _ if self.alive() => {
-                self.tmux(&["kill-server"]);
+                self.close();
                 Err("unconfirmed".into())
             }
             _ => Err("the console did not start in the workspace".into()),
@@ -560,7 +560,7 @@ impl Console {
             return Err(format!("{workspace} is not a directory"));
         }
         let old = self.workspace.clone();
-        self.tmux(&["kill-server"]);
+        self.close();
         let moved = self
             .transcript
             .as_deref()
@@ -602,9 +602,9 @@ impl Console {
             .map_or(0, |m| m.len());
     }
 
-    /// Ends the console and everything it runs, and sees it end.
-    pub fn kill(&mut self, _kit: &mut Kit) {
-        let server = Command::new(&self.tmux)
+    /// The console's own tmux server.
+    fn server(&self) -> Option<ProcessId> {
+        Command::new(&self.tmux)
             .arg("-S")
             .arg(&self.socket)
             .args(["display-message", "-p", "#{pid}"])
@@ -612,8 +612,26 @@ impl Console {
             .output()
             .ok()
             .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-            .and_then(ProcessId::of);
-        if !server.is_some_and(|p| p.terminate(Duration::from_secs(2))) {
+            .and_then(ProcessId::of)
+    }
+
+    /// Closes the console in order. tmux answers before its server is gone,
+    /// and a console started meanwhile would meet the one that is ending.
+    fn close(&self) {
+        let server = self.server();
+        self.tmux(&["kill-server"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while server.as_ref().is_some_and(ProcessId::runs) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ends the console and everything it runs, and sees it end.
+    pub fn kill(&mut self, _kit: &mut Kit) {
+        if !self
+            .server()
+            .is_some_and(|p| p.terminate(Duration::from_secs(2)))
+        {
             self.tmux(&["kill-server"]);
         }
     }
