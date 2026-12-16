@@ -70,8 +70,8 @@ pub struct Host {
     pub trace: Vec<String>,
     /// Workers started so far, per session.
     pub starts: HashMap<SessionId, u32>,
-    /// Sessions whose worker was ended after a failed core operation; the
-    /// core is told of the end as soon as an operation commits again.
+    /// Sessions whose worker did not start, or was ended after a failed core
+    /// operation; the core is told as soon as an operation commits again.
     resync: Vec<SessionId>,
     /// Workers killed whose exit was not yet observed; `true` when the
     /// core waits for the observed end.
@@ -205,6 +205,7 @@ impl Host {
     fn start(&mut self, session: &SessionId, harness: &HarnessName) {
         let Some(mut cmd) = self.launcher.command(session, harness) else {
             self.note(format!("!! no adapter for {session}"));
+            self.resync.push(session.clone());
             return;
         };
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -212,6 +213,7 @@ impl Host {
             Ok(child) => child,
             Err(e) => {
                 self.note(format!("!! spawn {session}: {e}"));
+                self.resync.push(session.clone());
                 return;
             }
         };

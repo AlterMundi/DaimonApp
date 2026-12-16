@@ -112,6 +112,7 @@ impl Core {
                     restart: false,
                 });
                 core.links.remove(&old.id);
+                core.failures.remove(&old.id);
             }
             conv.revision += 1;
             let sid = SessionId::new(format!("{}~{}", conv.id, conv.revision));
@@ -1220,6 +1221,12 @@ impl Core {
             core.notice(None, address, Vec::new(), text);
             Ok(())
         })
+    }
+
+    /// The owner's standing identity as it is now: a session takes it when
+    /// its next worker opens it. One that is open is not disturbed (#1605).
+    pub fn set_standing_identity(&mut self, text: String) {
+        self.config.adapter.standing_identity = Some(text);
     }
 
     /// Deliveries a surface should publish, oldest first. A late text of a

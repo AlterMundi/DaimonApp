@@ -34,7 +34,8 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'stop_first',
         # #1687: how the model starts to work (see `first_work`), in a turn
         # or after the steer that carries it.
-        'work_first', 'tool_ms',
+        # work_after is how long it thinks before that.
+        'work_first', 'tool_ms', 'work_after',
         # #1629, Antigravity's face: `asks` asks permission for these MCP
         # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
         # `refuse` refuses the prompt once with this message; with
@@ -79,6 +80,7 @@ def first_work(native, d, text, say, start, finish, asked=None):
     mode = d.get('work_first')
     if not mode:
         return
+    time.sleep(float(d.get('work_after') or 0) / 1000.0)
     name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
     both, refusals = mode == 'parallel', 0
     for step in range(1 if mode == 'speak' else 5):

@@ -238,6 +238,8 @@ class AppServer:
                 self.thread = t
                 self.thread['cwd'] = self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)
+                self.native.record['identity'] = p.get('developerInstructions')
+                self.native.save()
                 self.save()
                 self.ok(msg, {'thread': {'id': t['id']}, 'cwd': self.cwd, 'model': 'fixture'})
             elif method == 'thread/read':

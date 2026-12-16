@@ -14,8 +14,8 @@ use crate::ids::{AttemptId, ConsultationId, DeliveryId, OriginalId, SessionId, T
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
-    InterruptReason, ObligationState, Original, Phase, Receipts, ResultPart, ReturnAddress,
-    SessionState, Spend, Surface, Turn, TurnResult, TurnState,
+    InterruptReason, ObligationState, Original, Phase, Receipts, RefusalReason, ResultPart,
+    ReturnAddress, SessionState, Spend, Surface, Turn, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -85,7 +85,7 @@ impl Core {
                 s.native_session = Some(native_session);
                 s.identity = Some(format!("{kind}:{reported}"));
                 if s.state == SessionState::Opening {
-                    s.state = SessionState::Open;
+                    s.state = self.served(&s.conversation);
                 }
                 let relocating = s.relocating_to.clone();
                 self.put_session(s);
@@ -96,6 +96,7 @@ impl Core {
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
+                self.failures.remove(sid);
                 self.apply_recovered(sid, recovered);
                 if let Some(workspace) = relocating {
                     self.send(sid, Request::Relocate { workspace });
@@ -103,6 +104,7 @@ impl Core {
                 self.sync_goal(sid);
             }
             AdapterEvent::OpenFailed { reason } => {
+                self.did_not_open(sid, &reason);
                 self.fence(sid, FenceReason::OpenFailed { reason });
             }
             AdapterEvent::Prepared { turn } => self.on_prepared(sid, &turn),
@@ -506,9 +508,12 @@ impl Core {
                 })
                 .count()
         });
-        let doublings = u32::try_from(refusals.saturating_sub(1))
-            .unwrap_or(u32::MAX)
-            .min(32);
+        self.backoff(u32::try_from(refusals).unwrap_or(u32::MAX))
+    }
+
+    /// The wait after so many failures in a row.
+    fn backoff(&self, failures: u32) -> u64 {
+        let doublings = failures.saturating_sub(1).min(32);
         let base = self.config.retry_backoff_ms;
         base.saturating_mul(1u64 << doublings)
             .min(self.config.retry_backoff_max_ms.max(base))
@@ -662,6 +667,13 @@ impl Core {
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
                 }
+                if turn.originals.is_empty() {
+                    self.notice_home(
+                        &turn.conversation,
+                        Vec::new(),
+                        "A step of the goal was cut, and I cannot confirm how far it got. It is not run again by itself; the goal goes on after your next message.".into(),
+                    );
+                }
             }
         }
         if !matches!(
@@ -706,23 +718,85 @@ impl Core {
                 original: oid.clone(),
             },
         );
-        if let Ok(o) = self.original(oid) {
-            if o.author.is_human() {
-                let why = past.map_or_else(String::new, |p| {
-                    format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
-                });
-                self.notice(
-                    Some(&o.conversation),
-                    ReturnAddress {
-                        message: o.return_address.message.clone(),
-                        ..o.return_address.clone()
-                    },
-                    vec![oid.clone()],
-                    format!(
-                        "{why}I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
-                    ),
-                );
-            }
+        let Ok(o) = self.original(oid) else { return };
+        if !o.author.is_human() {
+            self.tell_uncertain(&o);
+            return;
+        }
+        let why = past.map_or_else(String::new, |p| {
+            format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
+        });
+        self.notice(
+            Some(&o.conversation),
+            o.return_address.clone(),
+            vec![oid.clone()],
+            format!(
+                "{why}I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
+            ),
+        );
+    }
+
+    /// An item no human wrote here (a request, a question, a module's) holds
+    /// its conversation as a message does, until a human resolves it (#1667).
+    fn tell_uncertain(&mut self, o: &Original) {
+        self.notice_home(
+            &o.conversation,
+            vec![o.id.clone()],
+            format!(
+                "I cannot confirm whether an item that no person wrote here was done, and nothing else runs in this conversation until it is resolved. Resolve {}: settled, send again or dismiss.",
+                o.id
+            ),
+        );
+    }
+
+    /// A human wrote: what had no address to be told at is told now, and a
+    /// session that did not open is tried at once.
+    pub(crate) fn human_waits(&mut self, message: &OriginalId) {
+        let Some(sid) = self
+            .original(message)
+            .ok()
+            .filter(|o| o.author.is_human())
+            .and_then(|o| {
+                self.state
+                    .conversations
+                    .get(&o.conversation)?
+                    .session
+                    .clone()
+            })
+        else {
+            return;
+        };
+        let now = self.now;
+        if let Some(at) = self
+            .failures
+            .get_mut(&sid)
+            .and_then(|f| f.retry_at.as_mut())
+        {
+            *at = now;
+        }
+        let Some(SessionState::Fenced {
+            reason: FenceReason::Uncertain { original },
+        }) = self.state.sessions.get(&sid).map(|s| &s.state)
+        else {
+            return;
+        };
+        let told = self
+            .state
+            .idx
+            .covering
+            .get(original)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| self.state.deliveries.get(d))
+            .any(|d| d.kind == DeliveryKind::Notice);
+        if let Some(o) = self
+            .state
+            .originals
+            .get(original)
+            .filter(|_| !told)
+            .cloned()
+        {
+            self.tell_uncertain(&o);
         }
     }
 
@@ -1317,6 +1391,57 @@ impl Core {
         }
     }
 
+    /// The session did not open, once more. It is tried again with a new
+    /// worker, later each time, and its human is told once, from the second
+    /// time on (#1665).
+    fn did_not_open(&mut self, sid: &SessionId, reason: &str) {
+        let mut f = self.failures.remove(sid).unwrap_or_default();
+        f.count += 1;
+        let wait = self.backoff(f.count);
+        f.retry_at = Some(self.now.plus(wait));
+        let reason: String = reason.chars().take(200).collect();
+        if f.count > 1
+            && !f.told
+            && let Some(s) = self.state.sessions.get(sid).cloned()
+        {
+            f.told = self.notice_home(
+                &s.conversation,
+                Vec::new(),
+                format!("The session of this conversation does not open: {reason}. Nothing is lost: what you write waits, and I keep trying, at once when you write."),
+            );
+        }
+        self.failures.insert(sid.clone(), f);
+    }
+
+    /// Tries again the sessions that did not open and are due.
+    fn retry_opens(&mut self) {
+        let now = self.now;
+        let due: Vec<SessionId> = self
+            .failures
+            .iter_mut()
+            .filter_map(|(sid, f)| f.retry_at.take_if(|at| *at <= now).map(|_| sid.clone()))
+            .collect();
+        for sid in due {
+            if self.links.contains_key(&sid) {
+                self.end_worker(&sid);
+            } else {
+                self.start_worker(&sid);
+            }
+        }
+    }
+
+    fn start_worker(&mut self, sid: &SessionId) {
+        if let Some(s) = self.state.sessions.get(sid)
+            && s.state != SessionState::Archived
+        {
+            let harness = s.harness.clone();
+            self.effect(Effect::Start {
+                session: sid.clone(),
+                harness,
+            });
+        }
+    }
+
     /// The worker of a session is gone. `restart`: start another.
     pub(crate) fn worker_gone(&mut self, sid: &SessionId, restart: bool) {
         let link = self.links.remove(sid).unwrap_or_default();
@@ -1326,6 +1451,14 @@ impl Core {
         let resumable = link.caps().resume;
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
+                // It did not get ready in time (`on_tick`).
+                (TurnState::Preparing, None) if t.deadline <= self.now => self.finish(
+                    &t.id,
+                    TurnResult::RefusedBeforeWork {
+                        reason: RefusalReason::Unavailable,
+                        reset: None,
+                    },
+                ),
                 (TurnState::Preparing, _) => self.finish_withdrawn(&t),
                 // Another worker may own it: only an open session, or its
                 // outcome, says how it ended.
@@ -1345,11 +1478,19 @@ impl Core {
                 _ => self.finish(&t.id, TurnResult::Uncertain),
             }
         }
-        if restart && session.state != SessionState::Archived {
-            self.effect(Effect::Start {
-                session: sid.clone(),
-                harness: session.harness.clone(),
-            });
+        if !restart || session.state == SessionState::Archived {
+            return;
+        }
+        let waits = |core: &Self| core.failures.get(sid).is_some_and(|f| f.retry_at.is_some());
+        if !link.opened && !link.ending && !waits(self) {
+            self.did_not_open(sid, "its worker ended before it opened");
+            // Once may be chance: another starts at once.
+            if let Some(f) = self.failures.get_mut(sid).filter(|f| f.count == 1) {
+                f.retry_at = None;
+            }
+        }
+        if !waits(self) {
+            self.start_worker(sid);
         }
     }
 
@@ -1468,16 +1609,15 @@ impl Core {
             self.put_consultation(c);
             self.emit(EventKind::ConsultationClosed { consultation: cid });
         }
-        let live: Vec<Turn> = self
-            .live_turns()
-            .filter(|t| {
-                matches!(t.state, TurnState::Running | TurnState::Recovering)
-                    || (t.state == TurnState::Preparing && t.interrupt_requested.is_some())
-            })
-            .cloned()
-            .collect();
+        self.retry_opens();
+        let live: Vec<Turn> = self.live_turns().cloned().collect();
         for t in live {
             match t.interrupt_requested {
+                // Not ready in time: proven unsent once its worker ended.
+                None if t.state == TurnState::Preparing && t.deadline <= now => {
+                    self.end_worker(&t.session);
+                }
+                None if t.state == TurnState::Preparing => {}
                 None if t.deadline <= now => self.request_interrupt(&t, InterruptReason::Deadline),
                 // The worker that waits for a turn's owner bounds that itself;
                 // ending it would leave the owner alone with the turn.

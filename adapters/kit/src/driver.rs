@@ -33,7 +33,11 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// twice that, up to the longest wait.
 const SAVE_AGAIN: Duration = Duration::from_millis(200);
 const SAVE_AGAIN_MAX: Duration = Duration::from_secs(5);
-const RECOVER_WAIT: Duration = Duration::from_secs(8);
+/// How long a harness that outlived its worker may show nothing before the
+/// turn it ran is given up (`--option recover-wait-ms`): its end may have
+/// come while nobody listened. Once it shows anything its end will too, and
+/// only the core's deadline bounds the turn.
+const RECOVER_WAIT: Duration = Duration::from_secs(120);
 /// How often a turn that works in silence is told to the core as alive
 /// (`--option alive-every-ms`): well below any turn deadline.
 const ALIVE_EVERY: Duration = Duration::from_secs(30);
@@ -697,6 +701,8 @@ pub(crate) struct Driver<B: Backend> {
     stop_by: Option<Instant>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
+    /// The harness showed something since `follow` began.
+    shown: bool,
     /// The journal could not be written: when to try again, and the wait
     /// after that.
     unsaved: Option<(Instant, Duration)>,
@@ -830,6 +836,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         closing: None,
         stop_by: None,
         sign_at: Instant::now(),
+        shown: false,
         unsaved: None,
         tools: HashSet::new(),
         busy: false,
@@ -1004,41 +1011,47 @@ impl<B: Backend> Driver<B> {
             if let Some(status) = self.over() {
                 return status;
             }
-            match self.kit.recv(Duration::from_millis(100)) {
-                Some(Msg::Request(r)) => self.request(r),
-                Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),
-                Some(Msg::Native { generation, value }) => {
-                    self.trace(&value);
-                    let events = self.b.translate(&mut self.kit, generation, value);
-                    self.natives(events);
-                }
-                Some(Msg::NativeExit { generation }) => {
-                    let events = self.b.exited(&mut self.kit, generation);
-                    self.natives(events);
-                }
-                Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
-                Some(Msg::Closed) | None => {}
-            }
-            if let Some((token, _)) = self.asking.take_if(|(_, at)| Instant::now() >= *at) {
-                self.ask_to_continue(token);
-            }
-            let ticked = self.b.tick(&mut self.kit);
-            self.natives(ticked);
-            self.answer_tools();
-            self.words_due();
-            if let Some((_, Some(at))) = self.sync_pending
-                && Instant::now() >= at
-            {
-                // Ask the harness again for the goal state it refused.
-                let goal = self.goal.clone();
-                self.sync_pending = Some((goal.revision, None));
-                if self.b.goal_sync(&mut self.kit, &goal) {
-                    self.goal_confirmed();
-                }
-            }
-            self.flush_progress(false);
-            self.alive(None);
+            let message = self.kit.recv(Duration::from_millis(100));
+            self.step(message);
         }
+    }
+
+    /// Takes one message, if any, and does what is due.
+    fn step(&mut self, message: Option<Msg>) {
+        match message {
+            Some(Msg::Request(r)) => self.request(r),
+            Some(Msg::Closed) if self.closing.is_none() => self.on_closed(),
+            Some(Msg::Native { generation, value }) => {
+                self.trace(&value);
+                let events = self.b.translate(&mut self.kit, generation, value);
+                self.natives(events);
+            }
+            Some(Msg::NativeExit { generation }) => {
+                let events = self.b.exited(&mut self.kit, generation);
+                self.natives(events);
+            }
+            Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
+            Some(Msg::Closed) | None => {}
+        }
+        if let Some((token, _)) = self.asking.take_if(|(_, at)| Instant::now() >= *at) {
+            self.ask_to_continue(token);
+        }
+        let ticked = self.b.tick(&mut self.kit);
+        self.natives(ticked);
+        self.answer_tools();
+        self.words_due();
+        if let Some((_, Some(at))) = self.sync_pending
+            && Instant::now() >= at
+        {
+            // Ask the harness again for the goal state it refused.
+            let goal = self.goal.clone();
+            self.sync_pending = Some((goal.revision, None));
+            if self.b.goal_sync(&mut self.kit, &goal) {
+                self.goal_confirmed();
+            }
+        }
+        self.flush_progress(false);
+        self.alive(None);
     }
 
     /// Tells the core that a silent turn is at work, or waits for the native
@@ -1054,11 +1067,7 @@ impl<B: Backend> Driver<B> {
             .map_or(ALIVE_EVERY, Duration::from_millis);
         if (self.busy || !self.tools.is_empty())
             && self.alive_at.elapsed() >= every
-            && let Some(turn) = kept.or(self
-                .turn
-                .as_ref()
-                .filter(|a| a.committed && !a.recovering)
-                .map(|a| &a.id))
+            && let Some(turn) = kept.or(self.turn.as_ref().filter(|a| a.committed).map(|a| &a.id))
         {
             let turn = turn.clone();
             self.busy = false;
@@ -1174,7 +1183,7 @@ impl<B: Backend> Driver<B> {
                     fresh: None,
                 },
                 seed,
-                config,
+                *config,
                 &recovering,
             ),
             Request::Prepare { turn, inputs } => self.prepare(turn, inputs),
@@ -1314,6 +1323,7 @@ impl<B: Backend> Driver<B> {
             self.identity = other.trim().to_string();
         }
         self.config = config;
+        req.identity = self.standing();
         let native = match self.b.open(&mut self.kit, &req) {
             Ok(n) => n,
             Err(reason) => {
@@ -1343,7 +1353,9 @@ impl<B: Backend> Driver<B> {
             };
         }
         self.jpath = Some(Journal::path(&state, &native));
-        let recovered = self.recover(recovering);
+        let Some(recovered) = self.recover(recovering) else {
+            return; // The core left: this worker keeps the turn it follows.
+        };
         self.unsettled.clear();
         self.save();
         Kit::emit(&AdapterEvent::Opened {
@@ -1356,10 +1368,59 @@ impl<B: Backend> Driver<B> {
         self.journal.late.iter().for_each(emit_late);
     }
 
+    /// What the harness is told it is: its owner's words, or else its name.
+    fn standing(&self) -> String {
+        let text = self.config.standing_identity.as_ref();
+        text.unwrap_or(&self.identity).clone()
+    }
+
+    /// Follows a turn that its harness still runs, whose worker died: to its
+    /// end, a Stop, or `RECOVER_WAIT` with no sign of it. False when the core
+    /// left first (#1667).
+    fn follow(&mut self, id: &TurnId) -> bool {
+        let mut a = Active::new(id.clone(), false);
+        a.committed = true;
+        a.echoed = true;
+        a.recovering = true;
+        self.turn = Some(a);
+        let wait = self
+            .kit
+            .args
+            .option("recover-wait-ms")
+            .and_then(|v| v.parse().ok())
+            .map_or(RECOVER_WAIT, Duration::from_millis);
+        let until = Instant::now() + wait;
+        self.shown = false;
+        let mut kept = VecDeque::new();
+        while self.turn.is_some()
+            && (self.shown || Instant::now() < until)
+            && self.stop_by.is_none_or(|at| Instant::now() < at)
+        {
+            match self.kit.recv(Duration::from_millis(100)) {
+                // The rest is for the open session.
+                Some(Msg::Request(r)) if !matches!(&r, Request::Interrupt { turn } if turn == id) =>
+                {
+                    kept.push_back(Msg::Request(r));
+                }
+                message => self.step(message),
+            }
+            if self.closing.is_some() {
+                return false;
+            }
+        }
+        self.kit.backlog.append(&mut kept);
+        self.stop_by = None;
+        if self.turn.take().is_some() {
+            // The native turn never ended: the session is wedged.
+            self.b.reset(&mut self.kit);
+        }
+        true
+    }
+
     /// Late evidence for the turns the core is recovering: a turn the
-    /// native session still runs is awaited (bounded), then the journal and
-    /// the native history are read.
-    fn recover(&mut self, recovering: &[TurnId]) -> Vec<RecoveredTurn> {
+    /// native session still runs is followed, then the journal and the native
+    /// history are read. None when the core left meanwhile.
+    fn recover(&mut self, recovering: &[TurnId]) -> Option<Vec<RecoveredTurn>> {
         let busy = self.journal.busy.take();
         if let Some(id) = busy.clone().filter(|id| recovering.contains(id))
             && self
@@ -1369,35 +1430,8 @@ impl<B: Backend> Driver<B> {
                 .any(|t| t.turn == id && t.outcome.is_none())
             && self.b.busy(&mut self.kit)
         {
-            let mut a = Active::new(id.clone(), false);
-            a.committed = true;
-            a.echoed = true;
-            a.recovering = true;
-            self.turn = Some(a);
-            let wait = self
-                .kit
-                .args
-                .option("recover-wait-ms")
-                .and_then(|v| v.parse().ok())
-                .map_or(RECOVER_WAIT, Duration::from_millis);
-            let deadline = Instant::now() + wait;
-            while self.turn.is_some() && Instant::now() < deadline {
-                match self.kit.recv(Duration::from_millis(100)) {
-                    Some(Msg::Native { generation, value }) => {
-                        let ev = self.b.translate(&mut self.kit, generation, value);
-                        self.natives(ev);
-                    }
-                    Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
-                    Some(other) => {
-                        self.kit.backlog.push_back(other);
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    None => {}
-                }
-            }
-            if self.turn.take().is_some() {
-                // The native turn never ended: the session is wedged.
-                self.b.reset(&mut self.kit);
+            if !self.follow(&id) {
+                return None;
             }
         } else if self
             .journal
@@ -1466,7 +1500,7 @@ impl<B: Backend> Driver<B> {
                 });
             }
         }
-        out
+        Some(out)
     }
 
     /// New input lifts the brake (#1636); the journal is saved with the turn.
@@ -1515,8 +1549,8 @@ impl<B: Backend> Driver<B> {
         }
         self.new_input();
         let seed = self.journal.seed_pending.clone();
-        let identity = (self.b.identity_in_prompt() && !self.journal.identity_sent)
-            .then(|| self.identity.clone());
+        let identity =
+            (self.b.identity_in_prompt() && !self.journal.identity_sent).then(|| self.standing());
         let mut a = Active::new(turn.clone(), false);
         a.prompt = render::prompt(&inputs, seed.as_deref(), identity.as_deref());
         if inputs.iter().any(render::from_person) {
@@ -1698,7 +1732,30 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// A harness that outlived its worker may be read again from its start:
+    /// what came before the prompt of the turn followed is not that turn's.
+    fn own(&mut self, mut events: Vec<Native>) -> Vec<Native> {
+        let Some(id) = self.turn.as_ref().filter(|a| a.recovering).map(|a| &a.id) else {
+            return events;
+        };
+        let wanted = self
+            .journal
+            .turn(id)
+            .and_then(|t| t.attempts.iter().find(|a| !a.steer))
+            .map_or_else(|| render::continuation(""), |a| a.text.clone());
+        let wanted = render::norm(&wanted);
+        let prompt = events
+            .iter()
+            .rposition(|e| matches!(e, Native::Prompted(p) if render::norm(p).contains(&wanted)));
+        if let Some(i) = prompt {
+            events.drain(..=i);
+        }
+        events
+    }
+
     fn natives(&mut self, events: Vec<Native>) {
+        self.shown |= !events.is_empty();
+        let events = self.own(events);
         if self.closing.is_some() && !events.is_empty() {
             // Told to whoever asks (`owner`): no core hears the events.
             self.busy = true;

@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 8 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 9 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -117,6 +117,11 @@ pub struct AdapterConfig {
     /// Placeholders the adapter's helper processes need (for example a seat
     /// proxy placeholder).
     pub placeholders: Vec<(String, String)>,
+    /// The owner's standing identity (1.9, #1605), for the harness at the
+    /// highest rank it has. The adapter attests the name in `open`, never
+    /// this text. Absent: the name is all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_identity: Option<String>,
 }
 
 /// One original as handed to the harness.
@@ -349,7 +354,7 @@ pub enum Request {
         /// Continuity seed for a new native session.
         seed: Option<String>,
         /// Explicit configuration (F16).
-        config: AdapterConfig,
+        config: Box<AdapterConfig>,
         /// Turns the core is waiting to recover.
         recovering: Vec<TurnId>,
     },

@@ -95,6 +95,13 @@ K30 The images of a message reach Antigravity; one that is not at hand refuses
 K31 With an owner's list Antigravity gets the servers of it, and permission for
     their tools only, whether it calls them by name or through call_mcp_tool;
     where it would start servers of its own it is not started (#1629, #1620).
+K50 A console outlives its killed worker: the next one follows its turn for as
+    long as it shows work, answers its tools, tells the core, and reports the
+    answer of that turn and not of an earlier one. A Stop reaches it, and a core
+    that goes away meanwhile does not cut it (#1667).
+K51 The owner's standing identity reaches the harness whole, and the adapter
+    attests the name. A revision that is not valid fences no session: the last
+    valid one is served, with one notice, and one when it is valid (#1605).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1546,6 +1553,141 @@ def k30():
         assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
 
 
+def k50():
+    def followed(text, body, wait=2000):
+        """A console answered t1 and runs t2 when its worker is killed."""
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k50-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        workers = []
+
+        def worker(**request):
+            w = Worker('claude-console', state, 'h', ['--option', f'recover-wait-ms={wait}', '--option', 'alive-every-ms=200'])
+            workers.append(w)
+            w.send({**open_req(str(ws)), **request})
+            return w
+        try:
+            a = worker()
+            native = a.wait('opened', 30)['native_session']
+            submit(a, 't1', 'First [fixture:reply=The first answer]')
+            assert a.wait('outcome', 20), 'no first answer'
+            submit(a, 't2', text)
+            end = time.time() + 10
+            while not (root / 'state' / 'soak-events.jsonl').exists():
+                assert time.time() < end, 'the turn did not start'
+                time.sleep(0.05)
+            a.p.kill()
+            a.p.wait()
+            body(lambda: worker(native_session=native, recovering=['t2']), state)
+        finally:
+            for w in workers:
+                if w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def answer(got, state):
+        outcome = got and got['recovered'][0]['outcome']
+        assert outcome and outcome['result'] == 'completed', f'cut: {got}'
+        assert len(ends(state)) == 1, f'run twice: {ends(state)}'
+        return [p['text'] for p in outcome['parts']]
+
+    def works(following, state):
+        b, seen = following(), []
+        got = b.wait('opened', 30, seen)
+        said = answer(got, state)
+        assert said[-1] == 'The second answer' and 'The first answer' not in said, said
+        assert [e for e in seen if e.get('event') == 'work' and e['turn'] == 't2'], 'its work was not told'
+        assert not [e for e in seen if e.get('event') == 'external_original'], seen
+    followed('Second [fixture:soak=k50,work_first=speak,work_after=1200,tool_ms=4000,reply=The second answer]', works)
+
+    def stopped(following, state):
+        b = following()
+        b.send({'op': 'interrupt', 'turn': 't2'})
+        assert b.wait('opened', 15), 'a Stop waits for the turn it stops'
+        assert not ends(state)
+    followed('Second [fixture:soak=k50,slow=25000]', stopped, wait=30000)
+
+    def core_again(following, state):
+        b = following()
+        time.sleep(1)
+        b.p.stdin.close()
+        assert answer(following().wait('opened', 30), state) == ['The second answer']
+    followed('Second [fixture:soak=k50,slow=5000,reply=The second answer]', core_again, wait=15000)
+
+
+def k51():
+    words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
+    for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k51-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, 'h')
+        try:
+            w.send({**open_req(str(ws)), 'config': {'routes': [], 'placeholders': [], 'standing_identity': words}})
+            got = w.wait('opened', 30)
+            assert got and got['identity']['identity'] == 'k@body', f'{route}: {got}'
+            runs(w, 't1')
+            record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
+            given = record['history'][0]['text'] if route == 'acp-qwen' else record['identity']
+            assert words in given, f'{route}: {given}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k51_entry():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k51-'))
+    cmd, file = entry_config(root, []), root / 'identity.md'
+    config = json.loads((root / 'entry.json').read_text())
+    (root / 'entry.json').write_text(json.dumps({**config, 'standing_identity': str(file)}))
+    file.write_text('I am Kit.')
+    file.chmod(0o600)
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    def served(check):
+        """Starts the entry; `check` gets its health and its core's view."""
+        (root / 'ready.json').unlink(missing_ok=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end, seen = time.time() + 40, None
+            while time.time() < end:
+                time.sleep(0.2)
+                if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                    url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/'
+                    seen = [json.load(urllib.request.urlopen(url + v, timeout=5)) for v in ('health', 'observe')]
+                    if check(*seen):
+                        return
+            raise AssertionError(f'not reached: {seen}')
+        finally:
+            p.kill()
+            p.wait()
+
+    def told(view):
+        return [d['text'] for d in view['deliveries'] if 'standing identity' in d['text']]
+
+    def open_now(view):
+        return view['conversations'][0]['session_state'] == 'open'
+
+    def given():
+        return json.loads(next((root / 'entry' / 'adapter').glob('native-*.json')).read_text())['identity']
+
+    try:
+        served(lambda health, view: health['standing_identity'] == 'valid' and open_now(view) and not told(view))
+        file.write_text('x' * (16 * 1024 + 1))
+        for _ in range(2):  # one notice, also after a restart
+            served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
+                   and len(told(view)) == 1)
+        file.write_text('I am Kit again.')
+        served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
+               and given() == 'I am Kit again.')
+    finally:
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1590,7 +1732,10 @@ def main():
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
-                     ('K30 images reach Antigravity', k30)]:
+                     ('K30 images reach Antigravity', k30),
+                     ('K50 the turn of a console whose worker died is followed to its end', k50),
+                     ('K51 a harness gets its owner\'s standing identity, the core its name', k51),
+                     ('K51 an invalid standing identity holds nothing and is told once', k51_entry)]:
         if not name.startswith(only):
             continue
         try:
