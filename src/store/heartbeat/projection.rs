@@ -148,6 +148,7 @@ impl Store {
         entry: SessionKey,
         native: &str,
         physical: &str,
+        local_turn: i64,
         return_id: &str,
         batch_revision: &str,
         task_id: &str,
@@ -172,6 +173,18 @@ impl Store {
             p.human == human && p.entry == entry && p.native == native && producer::bound(&tx, &p)?,
             "Private projection owner retired"
         );
+        // A Claude-served owner entry runs its heartbeat as a general delivery,
+        // whose physical identity is `claude-delivery:<local>`, while its
+        // controller calls carry the Claude worker's own turn id. The adapter
+        // supplies the local turn (tool arguments cannot), so that local turn
+        // proves the same physical execution; every check below still applies.
+        let delivery = format!("claude-delivery:{local_turn}");
+        let physical =
+            if r.native_turn.as_deref() == Some(delivery.as_str()) && r.local == Some(local_turn) {
+                delivery.as_str()
+            } else {
+                physical
+            };
         anyhow::ensure!(
             r.native_turn.as_deref() == Some(physical)
                 && r.phase.starts_with("accepted")
