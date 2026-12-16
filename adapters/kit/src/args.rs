@@ -14,6 +14,9 @@
 //! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`
 //! and `ADAPTER [--env K=V]... [--env-file K=PATH]... [--tool T]... --mcp-exec COMMAND [ARG]...`
 //! (an MCP server the owner selected, see [`crate::servers`]).
+//!
+//! `ADAPTER --supervise PROGRAM [ARG]...` runs a harness that is a tree of
+//! processes and owns all of them ([`crate::child::supervise`]).
 
 use std::path::PathBuf;
 
@@ -88,6 +91,8 @@ pub enum Mode {
         /// Hook event name.
         event: String,
     },
+    /// The owner of a harness's processes: the program and its arguments.
+    Supervise(Vec<String>),
 }
 
 fn pair(s: &str) -> Result<(String, String), String> {
@@ -98,6 +103,9 @@ fn pair(s: &str) -> Result<(String, String), String> {
 
 /// Parses the process arguments (without the program name).
 pub fn parse(argv: &[String]) -> Result<Mode, String> {
+    if let Some(("--supervise", program)) = argv.split_first().map(|(a, p)| (a.as_str(), p)) {
+        return Ok(Mode::Supervise(program.to_vec()));
+    }
     let mut it = argv.iter();
     let mut a = Args {
         profile: "default".into(),

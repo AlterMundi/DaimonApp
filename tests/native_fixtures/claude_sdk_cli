@@ -1,0 +1,5 @@
+#!/bin/sh
+# The native fixture in its claude-sdk face, as the executable the Agent SDK
+# stand-in runs (tests/native_fixtures/fake_agent_sdk.mjs). Its state
+# directory comes from DAIMON_FIXTURE_STATE (the route's --env).
+exec python3 "$(dirname "$0")/native_fixture.py" claude-sdk "$DAIMON_FIXTURE_STATE" "$@"
