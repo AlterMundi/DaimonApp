@@ -3863,6 +3863,12 @@ def finished(parent, text, met=False):
                  preventedContinuation=False),
             dict(type="system", subtype="turn_duration", uuid=duration, parentUuid=summary)]
 
+def guarded(parent, text):
+    # A finished reply after which the guard's Stop answer ends the continuation.
+    answer = finished(parent, text)[0]
+    return [answer, dict(type="system", subtype="stop_hook_summary", uuid=str(uuid4()), parentUuid=answer["uuid"],
+                         preventedContinuation=True, stopReason="[human-waiting guard] the human is waiting")]
+
 def report():
     notice = str(uuid4())
     return [dict(type="user", uuid=notice, message={"content": "<task-notification>done</task-notification>"}),
@@ -3872,13 +3878,20 @@ def command(text):
     with (state / "typed").open("a") as out:
         out.write(text + "\n")
     root = str(uuid4())
+    if mode.startswith("guard"):  # The human-waiting guard ends the unmet goal's step.
+        return append([dict(type="attachment", uuid=root, attachment={
+            "type": "goal_status", "sentinel": True, "met": False, "condition": "finish"}), *guarded(root, "Step done.")])
     append([dict(type="attachment", uuid=root, attachment={
         "type": "goal_status", "sentinel": True, "met": False, "condition": "finish"}),
         *finished(root, "Goal done.", met=True), *(report() if mode == "report-before-settle" else [])])
 
 def paste(packet):
     queued = str(uuid4())
-    append([dict(type="user", uuid=queued, message={"content": packet}), *finished(queued, "Steer answered.")])
+    text = "Human answered." if mode.startswith("human") else "Steer answered."
+    append([dict(type="user", uuid=queued, message={"content": packet}),
+            *(guarded if mode == "guard-again" else finished)(queued, text)])
+    if mode == "human-dies":
+        worker.os._exit(9)
     return True
 
 append([dict(type="attachment", uuid="g1", attachment={
@@ -3892,13 +3905,18 @@ if mode == "queued-session":
         "type": "queued_command", "prompt": f"[Gateway original {uuid4()}]\n[attributed session context]\nResult"})])
 if mode == "draft":
     screen["now"] = f"{RULE}\n\u276f \n  a second line being written\n{FOOTER}"
+if mode == "draft-glyph":
+    screen["now"] = f"{RULE}\n\u276f a first line\n  and a second \u276f\n{FOOTER}"
+if mode == "unclear":
+    screen["now"] = "\u276f "
 if mode == "busy":
     screen["now"] = f"\u273b Thinking\u2026\n\n{RULE}\n\u276f \n{RULE}\n  esc to interrupt"
 console = SimpleNamespace(state=state, owned_server=lambda: True, running_session=lambda: native,
                           screen=lambda: screen["now"], command=command, paste=paste,
                           server_alive=lambda: True, working=lambda: False)
 start = worker.cmw.frame(3)
-start["nativeGoalRearm"] = {"goalId": "g1", "offset": offset}
+if not mode.startswith("human"):
+    start["nativeGoalRearm"] = {"goalId": "g1", "offset": offset}
 coordinates = {key: start[key] for key in ("schema", "inputId", "sessionId")}
 def outcome(value):
     if mode == "report-at-close":
@@ -3917,18 +3935,21 @@ class RearmedGoal(unittest.TestCase):
     """A goal re-armed while background work runs (#1690): that work can report
     at any moment, and the human can write at any moment."""
 
-    def turn(self, root, mode, steer=None):
-        native, started = str(uuid4()), time.monotonic()
+    def turn(self, root, mode, steer=None, native=None):
+        native, started, human = native or str(uuid4()), time.monotonic(), mode.startswith("human")
         coords = dict(schema=SCHEMA, inputId=str(uuid4()), sessionId=str(uuid4()))
         child = subprocess.Popen(["/usr/bin/python3", "-B", "-c", REARM_HARNESS, str(CONSOLE), root, native, mode],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         with child:
             try:
                 send(child, dict(**coords, type="start", resume={"sessionId": native, "scope": "fixture-scope"},
-                                 freshNativeSessionId=native, text="/goal finish", nativeGoalCommand=True,
-                                 humanOriginal=steer is not None, routedHuman=False))
+                                 freshNativeSessionId=native, routedHuman=False, humanOriginal=human or steer is not None,
+                                 **({"text": "Hola"} if human else {"text": "/goal finish", "nativeGoalCommand": True})))
                 self.assertEqual(read(child)["type"], "prepare_submission")
                 send(child, dict(**coords, type="submission_decision", committed=True, steering=steer is not None))
+                if mode == "human-dies":
+                    self.assertEqual(child.wait(timeout=4), 9)
+                    return None
                 while (frame := read(child))["type"] != "outcome":
                     if frame["type"] == "steer_ready" and steer:
                         time.sleep(1)  # The goal is finished and settling.
@@ -3974,6 +3995,55 @@ class RearmedGoal(unittest.TestCase):
             self.assertEqual((outcome["phase"], outcome["text"]), ("completed", "Steer answered."))
             self.assertEqual(self.forwarded(root), ["Goal done."])
 
+    def test_a_human_steer_after_the_guard_ended_the_unmet_goal_s_step_is_answered(self):
+        for mode in ("guard", "guard-again"):
+            with TemporaryDirectory(prefix="rearm-") as root:
+                outcome = self.turn(root, mode, steer=str(uuid4()))
+                self.assertEqual((outcome["phase"], outcome["text"]), ("completed", "Steer answered."), mode)
+                self.assertEqual(self.forwarded(root), ["Step done."])
+                # The native goal's own status is untouched.
+                self.assertFalse(load_console().goal_guard.goal_state(Path(root) / "transcript.jsonl") is None)
+
+    def test_a_second_turn_before_the_forwarder_runs_hides_no_report(self):
+        with TemporaryDirectory(prefix="rearm-") as root:
+            native, rows = str(uuid4()), Path(root) / "turn-rows"
+            self.turn(root, "report-before-settle", native=native)
+            # An independent report between the turns, and a worker that dies:
+            # Gateway recovers that answer from the transcript, so it is not posted.
+            self.assertEqual(self.turn(root, "human", native=native)["text"], "Human answered.")
+            self.turn(root, "human-dies", native=native)
+            self.assertEqual(json.loads(rows.read_text())[-1][2], None)
+            self.assertEqual(self.turn(root, "human", native=native)["text"], "Human answered.")
+            self.assertEqual(len(json.loads(rows.read_text())), 4)
+            self.assertEqual(self.forwarded(root), ["Background report."])
+            self.assertEqual(self.forwarded(root), [])
+            # Once the cursor passed them the closed turns are dropped.
+            self.turn(root, "human", native=native)
+            self.assertEqual(len(json.loads(rows.read_text())), 1)
+            self.assertEqual(self.forwarded(root), [])
+
+    def test_the_rows_of_a_turn_from_before_this_record_stay_its_own(self):
+        module = load_console()
+        with TemporaryDirectory(prefix="rearm-") as root:
+            state, transcript = Path(root), Path(root) / "a.jsonl"
+            transcript.write_text("x" * 50)
+            (state / "forward-from").write_text("40")
+            module.record_turn_rows(state, transcript, 50)
+            self.assertEqual(module.forwarder.turn_rows(state, transcript), ([(0, 40)], 50))
+            module.record_turn_rows(state, transcript, 50, 50)  # It took no row.
+            self.assertEqual(module.forwarder.turn_rows(state, transcript), ([(0, 40)], None))
+            # Another session's turns stay until the cursor of that transcript passed them.
+            module.record_turn_rows(state, state / "b.jsonl", 0, 10)
+            module.record_turn_rows(state, transcript, 60, 70)
+            self.assertEqual(module.forwarder.turn_rows(state, transcript)[0], [(0, 40), (60, 70)])
+            self.assertEqual(module.forwarder.turn_rows(state, state / "b.jsonl")[0], [(0, 10)])
+
+    def test_a_draft_that_ends_with_the_glyph_is_a_draft(self):
+        module, rule = load_console(), "─" * 20
+        screen = f"old ❯ text\n{rule}\n❯ first\n  second ❯\n{rule}\n  footer"
+        self.assertEqual(module.composer_draft(screen), "first\n  second ❯")
+        self.assertEqual(module.composer_draft(f"{rule}\n❯ \n{rule}\n  footer"), "")
+
     def test_a_queued_human_message_supersedes_it_and_an_attributed_one_does_not(self):
         with TemporaryDirectory(prefix="rearm-") as root:
             self.assertEqual(self.turn(root, "queued-human")["reason"], "claude_goal_rearm_held")
@@ -3984,7 +4054,7 @@ class RearmedGoal(unittest.TestCase):
             self.assertEqual((Path(root) / "typed").read_text(), "/goal finish\n")
 
     def test_a_draft_or_a_working_console_defers_it_without_a_keystroke(self):
-        for mode in ("draft", "busy"):
+        for mode in ("draft", "draft-glyph", "unclear", "busy"):
             with TemporaryDirectory(prefix="rearm-") as root:
                 self.assertEqual(self.turn(root, mode), {"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
                 self.assertFalse((Path(root) / "typed").exists())

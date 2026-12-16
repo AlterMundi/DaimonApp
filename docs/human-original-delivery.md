@@ -123,8 +123,8 @@ later text supersedes it, the worker lists it in the console's
 `interim-replies` and the forwarder posts it through the same
 `topics console-output` path, with the native message uuid as source, while
 the turn keeps running. The forwarder's cursor waits at a reply the worker has
-not settled; after the turn closes, an unlisted reply before `forward-from`
-was the turn's answer and is skipped. A correction reply the worker already
+not settled; after the turn closes, an unlisted reply among the rows that turn
+took (`turn-rows`) was its answer and is skipped. A correction reply the worker already
 published as `steer_reply` is listed as settled and not posted again, and a
 listed reply is never also recovered as a turn's answer from its terminal
 receipt. Each complete reply therefore reaches the topic once, as the

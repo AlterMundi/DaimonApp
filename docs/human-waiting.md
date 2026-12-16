@@ -258,12 +258,20 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   refused for lack of a turn gets its turn while that work runs. A human
   prompt queued since the request supersedes it too; attributed inputs and
   notifications do not. Right before typing, the worker checks again that
-  Claude is idle and its composer empty; otherwise it types nothing, leaves
-  the draft alone and requests the re-arm again for later.
+  Claude is idle and its whole composer is on screen and empty (the forwarder
+  uses the same `empty_composer`); on any text or an unclear screen it types
+  nothing, leaves the draft alone and requests the re-arm again for later.
 - Background work can report at any moment of a re-armed turn. Once the goal's
   own terminal is confirmed the turn reads no further, and it leaves the
-  forwarder every row it did not read (`forward-from`), so the goal's answer
-  and an independent report each reach the topic once, in either order.
+  forwarder every row it did not read, so the goal's answer and an independent
+  report each reach the topic once, in either order. The worker keeps each
+  turn's rows apart in `turn-rows` until the forwarder's cursor passed them, so
+  several turns that close before its next pass hide nothing between them. A
+  worker that died closes no turn: the next turn closes it where it starts,
+  because Gateway recovers that answer from the transcript.
+- A goal's step that the guard ended counts as the turn's terminal like a met
+  goal does: a human steer that arrives then is answered and closes the turn.
+  The native goal's own status does not change.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the

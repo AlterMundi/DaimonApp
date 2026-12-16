@@ -1931,9 +1931,9 @@ def idle_now(console):
 
 def command_ready(console):
     """Whether a command can be typed right now: Claude idle, no dialog, and
-    its composer on screen without any draft."""
+    its whole composer on screen and empty. An unclear screen is not ready."""
     screen = console.screen()
-    return "❯" in screen and not (live_working(screen) or blocking_dialog(screen) or composer_draft(screen))
+    return empty_composer(screen) and not (live_working(screen) or blocking_dialog(screen))
 
 
 def permission_modal(screen):
@@ -2023,21 +2023,23 @@ def dismiss_quota_menu(console, timeout=3):
 
 
 def composer_draft(screen):
-    """The text the composer holds, "" when it is empty or not on screen: the
-    lines after the last "❯" up to the separator under the composer (its first
-    line only when no separator is drawn). The faint prompt suggestion is
-    already gone from the screen (visible_screen)."""
+    """The text the composer holds, "" when it is empty or not on screen: what
+    follows "❯" between the composer's two separators. With only the lower one
+    drawn, the lines after the last "❯" up to it; with none, one line. The
+    faint prompt suggestion is already gone from the screen (visible_screen)."""
     if "❯" not in screen:
         return ""
+    sections = re.split(r"(?m)^─{16,}\s*$", screen)
+    if len(sections) >= 3 and "❯" in sections[-2]:
+        return sections[-2].partition("❯")[2].strip()  # A draft can hold the glyph too.
     after = screen.rsplit("❯", 1)[-1]
     parts = re.split(r"(?m)^─{16,}\s*$", after, maxsplit=1)
     text = parts[0] if len(parts) > 1 else after.split("\n", 1)[0]
     return text.strip()
 
 
-def empty_composer(screen):
-    sections = re.split(r"(?m)^─{16,}\s*$", screen)
-    return len(sections) >= 3 and re.fullmatch(r"\s*❯\s*", sections[-2]) is not None
+# Exactly an empty field between its two separators; anything else is not.
+empty_composer = goal_guard.empty_composer
 
 
 def quota_waiting(console):
@@ -2183,6 +2185,43 @@ def session_request_reply_instructions(sid, goal):
 
 INTERIM_REPLIES = "interim-replies"
 INTERIM_REPLIES_KEPT = 256
+TURN_ROWS_KEPT = 256
+
+
+def record_turn_rows(state, transcript, start, end=None):
+    """Record which transcript rows this turn took, [file name, start, end]:
+    their unlisted replies are turn answers, every other row is the forwarder's.
+    `end` is None while the turn runs. A turn is kept until the forwarder's
+    durable cursor passed it, so turns that close before its next pass do not
+    replace each other. Only the worker, which holds the writer lease, writes
+    the file. A worker that died never closed its turn: the next one closes it
+    where it starts itself, because Gateway recovers that answer from the
+    transcript."""
+    state = Path(state)
+    path = state / forwarder.TURN_ROWS
+    try:
+        turns = [[name, first, last] for name, first, last in json.loads(path.read_text())]
+    except (OSError, ValueError, TypeError):
+        turns = [[transcript.name, 0, floor] for floor in [forwarder.forward_floor(state)] if floor]
+    try:
+        cursor = json.loads((state / "forwarder-cursor").read_text())
+        read, passed = Path(cursor["path"]).name, int(cursor["offset"])
+    except (OSError, ValueError, KeyError, TypeError):
+        read, passed = None, 0
+    kept = []
+    for name, first, last in turns:
+        if last is None and (name, first) == (transcript.name, start):
+            continue  # This turn's own open entry.
+        if last is None:
+            try:
+                last = start if name == transcript.name else transcript.with_name(name).stat().st_size
+            except OSError:
+                continue
+        if last > first and not (name == read and last <= passed):
+            kept.append([name, first, last])
+    if end is None or end > start:
+        kept.append([transcript.name, start, end])
+    private_replace(path, json.dumps(kept[-TURN_ROWS_KEPT:]))
 
 
 class CompleteReplies:
@@ -3710,6 +3749,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     guard_offset = loop_guard_offset(console.state)
     guard_stopped_at = None
+    turn_start = journal.offset
+    record_turn_rows(console.state, transcript, turn_start)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
@@ -3739,6 +3780,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     root_seen = False
     goal_verified = False
     goal_cleared = False
+    # The goal's own terminal was seen, met or ended by the guard: a later
+    # steer's reply closes the turn without meeting the goal again.
     goal_finished = False
     clear_attempt = None
     checkpoint_at = time.monotonic()
@@ -3977,6 +4020,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     # the summary closes the turn, whatever rows Claude writes around it.
                     final_summary_id = row["uuid"]
                     transcript_finished_at = time.monotonic()
+                    goal_finished = goal_condition is not None
                 elif final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
                     # An ordinary reply while an earlier session goal is active: the
@@ -4006,7 +4050,6 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         elif (final_summary_id and row.get("subtype") == "turn_duration"
                               and parent == final_summary_id):
                             transcript_finished_at = time.monotonic()
-                            # A later steer's reply does not have to meet it again.
                             goal_finished = goal_condition is not None
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
@@ -4144,6 +4187,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     finally:
         try:
             # Only rows this turn read are its own; the forwarder takes the rest.
+            record_turn_rows(console.state, transcript, turn_start, journal.offset)
+            # For a forwarder that started before `turn-rows` existed.
             (console.state / "forward-from").write_text(str(journal.offset))
             (console.state / "turn-active").unlink()
         except FileNotFoundError:

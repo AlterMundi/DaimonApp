@@ -619,6 +619,13 @@ def human_prompt(row):
     return not content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message"))
 
 
+def empty_composer(screen):
+    """Whether the screen shows Claude's whole composer, both separators, with
+    nothing in it. Any text, a second line or an unclear screen is not empty."""
+    sections = re.split(r"(?m)^─{16,}\s*$", screen)
+    return len(sections) >= 3 and re.fullmatch(r"\s*❯\s*", sections[-2]) is not None
+
+
 def background_work(screen):
     sections = re.split(r"(?m)^─{16,}\s*$", screen.lower())
     return len(sections) >= 3 and BACKGROUND_WORK.search(sections[-1]) is not None

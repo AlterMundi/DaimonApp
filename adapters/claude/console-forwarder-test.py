@@ -158,6 +158,49 @@ class Forwarder(unittest.TestCase):
         (self.state / "forward-from").write_text(str(self.transcript.stat().st_size))
         (self.state / "turn-active").unlink()
 
+    def turns(self, *rows):
+        """What the worker records: [start, end] of each turn, end None while it runs."""
+        (self.state / forwarder.TURN_ROWS).write_text(json.dumps([[self.transcript.name, *row] for row in rows]))
+
+    def size(self):
+        return self.transcript.stat().st_size
+
+    def test_two_turns_that_close_before_one_pass_keep_what_lies_between_them(self):
+        self.append(reply("answer 1"))
+        first = self.size()
+        self.append(reply("background report"))
+        second = self.size()
+        self.append({"type": "user", "uuid": "p", "message": {"content": "[Gateway original x]\nHola"}}, reply("answer 2"))
+        end = self.size()
+        self.append(reply("report after it"))
+        (self.state / "forward-from").write_text(str(end))
+        gateway = Gateway()
+
+        def restarted(outcome):
+            self.cursor = forwarder.load_state(self.state / "forwarder-cursor", self.transcript)
+            gateway.plan = [outcome]
+            return self.step(gateway)
+        self.cursor.update(offset=0, scanned=0)
+        forwarder.save_state(self.state / "forwarder-cursor", self.cursor)
+        # The second turn still runs: only its own rows wait for it.
+        (self.state / "turn-active").write_text("x")
+        self.turns([0, first], [second, None])
+        self.assertEqual([restarted(outcome) for outcome in ("refused", "lost_ack", "ok")], [False, False, True])
+        self.assertEqual(list(gateway.published.values()), ["background report"])
+        self.turns([0, first], [second, end])
+        (self.state / "turn-active").unlink()
+        self.assertEqual([restarted(outcome) for outcome in ("refused", "ok", "ok")], [False, True, True])
+        self.assertEqual(list(gateway.published.values()), ["background report", "report after it"])
+        self.assertEqual(self.saved()["offset"], self.size())
+
+    def test_the_rows_of_another_transcript_s_turns_hide_nothing(self):
+        self.append(reply("a report here"))
+        self.turns()
+        (self.state / forwarder.TURN_ROWS).write_text(json.dumps([["other.jsonl", 0, 9999], ["other.jsonl", 9999, None]]))
+        gateway = Gateway()
+        self.assertTrue(self.step(gateway))
+        self.assertEqual(list(gateway.published.values()), ["a report here"])
+
     def interim(self, row, publish=True, text=None):
         item = {"source": row["uuid"], "publish": publish}
         if text is not None:
@@ -780,7 +823,8 @@ class GoalRearm(unittest.TestCase):
             self.idle = idle
 
         def screen(self):
-            return "\u276f " if self.idle else "Working (esc to interrupt)"
+            rule = "─" * 20
+            return f"{rule}\n\u276f \n{rule}\n  " + ("footer" if self.idle else "esc to interrupt")
 
     def request(self, **extra):
         self.transcript.write_text("")
@@ -832,6 +876,10 @@ class GoalRearm(unittest.TestCase):
         rule = "─" * 20
         self.assertFalse(forwarder.idle_with_empty_composer(f"{rule}\n❯ \n  second line\n{rule}\n"))
         self.assertTrue(forwarder.idle_with_empty_composer(f"{rule}\n❯ \n{rule}\n  4 background agents"))
+        # A draft can end with the glyph, and an unclear screen is not an empty composer.
+        for screen in (f"{rule}\n❯ first line\n  second ❯\n{rule}\n  footer", "❯ ", f"❯ \n{rule}\n  footer", "",
+                       f"{rule}\n❯ \n{rule}\n  esc to interrupt"):
+            self.assertFalse(forwarder.idle_with_empty_composer(screen), screen)
 
     def test_a_pending_rearm_does_not_wait_for_background_work(self):
         self.request()

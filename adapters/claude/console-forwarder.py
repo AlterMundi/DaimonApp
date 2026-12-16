@@ -9,7 +9,8 @@ complete reply that later text superseded (a native goal continuation, a
 background notification or a queued prompt kept working after it) is listed by
 the worker in `interim-replies` and posted here as its own message. The
 cursor waits at a reply the worker has not settled yet; once the turn closed,
-an unlisted reply before `forward-from` was the turn's answer and is skipped.
+an unlisted reply among the turn's own rows (`turn-rows`) was its answer and is
+skipped.
 
 Delivery accounting: the cursor advances past a reply only after Gateway
 accepted every part of it. A refused or unreachable post keeps the reply
@@ -602,21 +603,41 @@ def wait_posting_first_words(seconds, state, chat, thread, gateway, config, step
         sleep(min(rest, FIRST_RETRY_SECONDS if left is False else 0.3))
 
 
+TURN_ROWS = "turn-rows"
+
+
+def forward_floor(state):
+    try:
+        return int((Path(state) / "forward-from").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def turn_rows(state, path):
+    """([(start, end)], start of the open one or None): this transcript's rows
+    that closed Gateway turns took, and where the running turn began
+    (console-worker.py record_turn_rows). Rows between two turns are in none."""
+    try:
+        turns = [(first, last) for name, first, last in json.loads((Path(state) / TURN_ROWS).read_text())
+                 if name == path.name]
+    except (OSError, ValueError, TypeError):
+        return [(0, forward_floor(state))], None  # Only a worker from before this file wrote here.
+    return ([turn for turn in turns if turn[1] is not None],
+            next((first for first, last in turns if last is None), None))
+
+
 def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=post):
     """One pass over new transcript rows. Returns True when nothing is left pending."""
     cursor_file = state / "forwarder-cursor"
     # Read the turn marker first: the worker writes its interim replies and
-    # forward-from before it removes turn-active, so a closed turn's floor and
+    # its rows before it removes turn-active, so a closed turn's rows and
     # verdicts are complete when this pass sees no turn.
     active = (state / "turn-active").exists()
-    try:
-        floor = int((state / "forward-from").read_text())
-    except (FileNotFoundError, ValueError):
-        floor = 0
+    turns, current = turn_rows(state, path)
     interim = interim_replies(state)
     size = path.stat().st_size
-    # The cursor reads every row once for refusals; the forward floor only
-    # skips delivery of replies a Gateway turn already collected.
+    # The cursor reads every row once for refusals; a turn's rows only skip
+    # delivery of the reply that Gateway turn already collected.
     cursor["offset"] = min(cursor["offset"], size)
     with open(path, "rb") as stream:
         stream.seek(cursor["offset"])
@@ -640,6 +661,9 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     position = cursor["offset"]
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)
+        owned = any(first <= start < last for first, last in turns)
+        # Only the running turn's own rows wait for it.
+        running = not owned and (active if current is None else start >= current)
         if typed_prompt(row):
             cursor["prompt"] = True
         text = reply_text(row)
@@ -649,16 +673,16 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
                 text = None  # The worker already published it (a correction reply).
             elif isinstance(verdict, str):
                 text = verdict  # The text after a marked reply the worker published.
-            elif verdict is None and active:
+            elif verdict is None and running:
                 # Possibly this turn's answer: wait until the worker supersedes
                 # it or the turn closes.
                 cursor.update(offset=start, pending=None, done=0)
                 save_state(cursor_file, cursor)
                 return True
-            elif verdict is None and start < floor:
+            elif verdict is None and owned:
                 text = None  # A closed turn's answer, delivered by the turn.
         notice = False
-        if text is None and start >= floor and not active:
+        if text is None and not owned and not running:
             # A goal continuation the human-waiting guard ended outside a Gateway turn.
             text = guard_notice(row)
             notice = text is not None
@@ -817,15 +841,9 @@ def rearm_step(state, chat, thread, gateway, config, console=None, call=goal_rea
 
 
 def idle_with_empty_composer(screen):
-    """Claude is not working and its composer holds no draft."""
-    if not screen or any(marker in screen.lower() for marker in WORKING_MARKERS):
-        return False
-    if "❯" not in screen:
-        return False
-    after = screen.rsplit("❯", 1)[-1]
-    parts = re.split(r"(?m)^─{16,}\s*$", after, maxsplit=1)  # The separator under the composer.
-    draft = parts[0] if len(parts) > 1 else after.split("\n", 1)[0]
-    return not draft.strip()
+    """Claude is not working and its whole composer is on screen and empty."""
+    return (bool(screen) and not any(marker in screen.lower() for marker in WORKING_MARKERS)
+            and _guard().empty_composer(screen))
 
 
 def goal_command(hold):

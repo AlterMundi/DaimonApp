@@ -1647,7 +1647,8 @@ def fenced(*_):
 
 
 class Forwarder(unittest.TestCase):
-    IDLE = "some output\n────\n❯ \n────\n  ? for shortcuts"
+    RULE = "─" * 20
+    IDLE = f"some output\n{RULE}\n❯ \n{RULE}\n  ? for shortcuts"
 
     def setUp(self):
         self.tmp = TemporaryDirectory(prefix="own-goal-forward-")
@@ -1779,7 +1780,7 @@ class Forwarder(unittest.TestCase):
 
     def test_a_draft_in_the_composer_is_never_overwritten(self):
         self.hold(action="set", newCondition="new goal")
-        console = FakeConsole("────\n❯ half typed by a human\n────")
+        console = FakeConsole(self.IDLE.replace("❯ ", "❯ half typed by a human"))
         self.step(console=console)
         self.assertEqual(console.typed, [])
 
