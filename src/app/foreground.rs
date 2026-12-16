@@ -2214,17 +2214,17 @@ fn retain_complete_claude_reply(engine: ForegroundEngine, outcome: &mut Value) {
 
 /// Gateway's bound on a native worker's preparation (130 s). Tests shorten
 /// it for their own thread only, so a worker can outlive it in real time.
-fn native_worker_deadline() -> Duration {
+fn native_worker_deadline() -> std::time::Duration {
     #[cfg(test)]
     if let Some(deadline) = NATIVE_WORKER_DEADLINE_FOR_TEST.with(std::cell::Cell::get) {
         return deadline;
     }
-    Duration::from_secs(130)
+    std::time::Duration::from_secs(130)
 }
 
 #[cfg(test)]
 thread_local! {
-    static NATIVE_WORKER_DEADLINE_FOR_TEST: std::cell::Cell<Option<Duration>> =
+    static NATIVE_WORKER_DEADLINE_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -2232,7 +2232,8 @@ thread_local! {
 async fn delegated_claude_worker_turn(worker: &str) -> Result<Value> {
     // Two seconds stand for the 130-second bound; the current-thread test
     // runtime keeps the whole exchange on this thread.
-    NATIVE_WORKER_DEADLINE_FOR_TEST.with(|deadline| deadline.set(Some(Duration::from_secs(2))));
+    NATIVE_WORKER_DEADLINE_FOR_TEST
+        .with(|deadline| deadline.set(Some(std::time::Duration::from_secs(2))));
     let root = tempfile::tempdir()?;
     let script = root.path().join("worker.py");
     std::fs::write(&script, worker)?;
