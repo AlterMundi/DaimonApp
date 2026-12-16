@@ -1490,12 +1490,12 @@ def owe_first_words(state, turn, transcript=None, offset=0, now=None):
 
     With `transcript` the words go to the human at once: the opening is kept in
     its own file, which outlives this worker and this turn. From here on only
-    the forwarder writes it (console-forwarder.py first_words_step). True when
-    it was created here: an input submitted again keeps the opening that already
-    answered, or still owes the human something."""
+    the forwarder writes it (console-forwarder.py first_words_step), so an
+    input submitted again never resets it: it keeps where the search is, who may
+    read the words and what is owed. True when it was created here; only then,
+    and only when the original was provably not submitted, the caller removes it."""
     now = time.time() if now is None else now
-    known = goal_guard.opening_record(state, turn) or {}
-    created = transcript is not None and not any(known.get(key) for key in ("answered", "pieces", "notice"))
+    created = transcript is not None and not os.path.lexists(goal_guard.opening_path(state, turn))
     if created:
         private_replace(goal_guard.opening_path(state, turn), json.dumps({
             "turn": turn, "transcript": str(transcript), "offset": offset, "createdAt": now,
@@ -2185,30 +2185,42 @@ def session_request_reply_instructions(sid, goal):
 
 INTERIM_REPLIES = "interim-replies"
 INTERIM_REPLIES_KEPT = 256
-TURN_ROWS_KEPT = 256
+
+
+def forwarder_cursor(state):
+    """(transcript file name, offset) the forwarder durably read, or (None, 0)."""
+    try:
+        cursor = json.loads((Path(state) / "forwarder-cursor").read_text())
+        return Path(cursor["path"]).name, int(cursor["offset"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, 0
 
 
 def record_turn_rows(state, transcript, start, end=None):
     """Record which transcript rows this turn took, [file name, start, end]:
     their unlisted replies are turn answers, every other row is the forwarder's.
-    `end` is None while the turn runs. A turn is kept until the forwarder's
-    durable cursor passed it, so turns that close before its next pass do not
-    replace each other. Only the worker, which holds the writer lease, writes
+    `end` is None while the turn runs. A turn is kept, however many there are,
+    until the forwarder's durable cursor passed it or left its transcript (it
+    never returns to rows it left). Two turns become one entry only when no row
+    lies between them. Only the worker, which holds the writer lease, writes
     the file. A worker that died never closed its turn: the next one closes it
     where it starts itself, because Gateway recovers that answer from the
-    transcript."""
+    transcript. A record that cannot be read is never replaced: that raises."""
     state = Path(state)
     path = state / forwarder.TURN_ROWS
     try:
         turns = [[name, first, last] for name, first, last in json.loads(path.read_text())]
-    except (OSError, ValueError, TypeError):
+    except (FileNotFoundError, ValueError, TypeError):
         turns = [[transcript.name, 0, floor] for floor in [forwarder.forward_floor(state)] if floor]
-    try:
-        cursor = json.loads((state / "forwarder-cursor").read_text())
-        read, passed = Path(cursor["path"]).name, int(cursor["offset"])
-    except (OSError, ValueError, KeyError, TypeError):
-        read, passed = None, 0
+    read, passed = forwarder_cursor(state)
     kept = []
+
+    def keep(name, first, last):
+        if kept and last is not None and kept[-1][0] == name and kept[-1][2] == first:
+            kept[-1][2] = last
+        else:
+            kept.append([name, first, last])
+
     for name, first, last in turns:
         if last is None and (name, first) == (transcript.name, start):
             continue  # This turn's own open entry.
@@ -2216,12 +2228,14 @@ def record_turn_rows(state, transcript, start, end=None):
             try:
                 last = start if name == transcript.name else transcript.with_name(name).stat().st_size
             except OSError:
-                continue
-        if last > first and not (name == read and last <= passed):
-            kept.append([name, first, last])
+                pass  # Where it ended is not known: it stays open.
+        if read is not None and name not in (read, transcript.name):
+            continue
+        if last is None or last > first and not (name == read and last <= passed):
+            keep(name, first, last)
     if end is None or end > start:
-        kept.append([transcript.name, start, end])
-    private_replace(path, json.dumps(kept[-TURN_ROWS_KEPT:]))
+        keep(transcript.name, start, end)
+    private_replace(path, json.dumps(kept))
 
 
 class CompleteReplies:
@@ -2420,19 +2434,20 @@ def record_interim_reply(state, reply, published_steers=(), rest=None, publish=N
         item["publish"] = bool(publish)
     else:
         item["publish"] = not any(text.startswith(f"[Gateway reply {sid}]") for sid in published_steers)
+    with (Path(state) / INTERIM_REPLIES).open("a") as stream:
+        stream.write(json.dumps(item) + "\n")
+
+
+def trim_interim_replies(state, transcript, start):
+    """Forget all but the last verdicts, at the start of a turn (every one is
+    about an earlier row) and only when the forwarder already read those rows."""
     path = Path(state) / INTERIM_REPLIES
-    line = json.dumps(item) + "\n"
-    try:
-        kept = path.read_text().splitlines(keepends=True)
-    except FileNotFoundError:
-        kept = []
+    read, passed = forwarder_cursor(state)
+    if read != transcript.name or passed < start or not path.exists():
+        return
+    kept = path.read_text().splitlines(keepends=True)
     if len(kept) >= 2 * INTERIM_REPLIES_KEPT:
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text("".join(kept[-INTERIM_REPLIES_KEPT:]) + line)
-        os.replace(temporary, path)
-    else:
-        with path.open("a") as stream:
-            stream.write(line)
+        private_replace(path, "".join(kept[-INTERIM_REPLIES_KEPT:]))
 
 
 def interim_replies(state):
@@ -3751,6 +3766,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     guard_stopped_at = None
     turn_start = journal.offset
     record_turn_rows(console.state, transcript, turn_start)
+    trim_interim_replies(console.state, transcript, turn_start)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)

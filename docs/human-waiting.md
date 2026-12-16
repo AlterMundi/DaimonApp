@@ -191,9 +191,11 @@ first thing the human sees is what was understood and what will be done.
   opening itself: `first-words-<turn>.json`. From then on only the forwarder
   writes it; it outlives the worker and the turn. It holds three facts:
   `answered` (`words`, `reply`, `answer`), `audience` (`human` or `withheld`,
-  with the `pieces` still to post) and `notice` (`owed`, then `told`). Goal
-  continuations, session requests and results, notifications and heartbeats
-  write no opening.
+  with the `pieces` or `replies` still to post) and `notice` (`owed`, then
+  `told`). Goal continuations, session requests and results, notifications and
+  heartbeats write no opening. An original submitted again keeps its opening as
+  it is; the worker removes one only when it created it for an original that was
+  provably not submitted.
 - **Publish at once (forwarder).** While an opening has no answer the forwarder
   follows the transcript every 0.3 s, row by row whatever their size. The first
   visible text beside a tool call is posted as its own message, with the native
@@ -204,6 +206,16 @@ first thing the human sees is what was understood and what will be done.
   exit status alone is no receipt. Nothing depends on the worker, so its death
   or a forwarder restart neither loses nor repeats the words, and the turn's
   answer does not contain them.
+- **A steer's marked reply** is sent by the worker (`steer_reply`), and its text
+  in the transcript does not prove that it was. The forwarder offers it to
+  Gateway as that steer's reply (`topics console-output` with
+  `steer=<id>,session=<native session>`). Gateway answers `same` when it holds
+  that steer's reply, `running` while the turn runs and its worker can still
+  hand it over, and otherwise publishes it as the worker's frame would have been,
+  under the same identity, so the two can never both publish. Until Gateway
+  holds it the opening is not answered and an owed notice stays owed (it is not
+  sent while Gateway says `running`). A reply Gateway refuses for over a minute
+  is offered once a minute.
 - **Enforce (PreToolUse).** A main-conversation tool is refused until the human
   has the words, the answer or the system notice; where the words are not posted
   on their own, until the transcript holds visible text after the original. An
@@ -224,8 +236,11 @@ first thing the human sees is what was understood and what will be done.
   until the session answered the human, which makes it obsolete. Words written
   later are still posted.
 - **Retire.** A record goes once it owes nothing and its turn is no longer the
-  running one. Unposted pieces and an owed notice never expire; an opening that
-  holds neither is given up after a day.
+  running one. Unposted pieces and replies and an owed notice never expire. An
+  opening that holds none is given up after a day, only when its turn is over
+  and the transcript was read to its very end: one that is missing, unreadable,
+  shorter than before or ends in an unfinished row keeps the opening and its
+  offset.
 - **Audience.** An original written in another conversation writes no opening
   record: its words stay in the console, and the answer goes where it always
   went. A session's input the model read before its first words leaves their
@@ -265,9 +280,12 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   own terminal is confirmed the turn reads no further, and it leaves the
   forwarder every row it did not read, so the goal's answer and an independent
   report each reach the topic once, in either order. The worker keeps each
-  turn's rows apart in `turn-rows` until the forwarder's cursor passed them, so
-  several turns that close before its next pass hide nothing between them. A
-  worker that died closes no turn: the next turn closes it where it starts,
+  turn's rows apart in `turn-rows` until the forwarder's cursor passed them, with
+  no limit on their number, so however many turns close before its next pass
+  hide nothing between them; two become one entry only when no row lies between.
+  The verdicts in `interim-replies` are trimmed only once that cursor passed
+  their rows. A record that cannot be read passes over nothing: the forwarder
+  tries again. A worker that died closes no turn: the next turn closes it where it starts,
   because Gateway recovers that answer from the transcript.
 - A goal's step that the guard ended counts as the turn's terminal like a met
   goal does: a human steer that arrives then is answered and closes the turn.

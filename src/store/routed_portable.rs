@@ -3746,6 +3746,100 @@ impl Store {
         Ok(result)
     }
 
+    /// The marked reply of one human correction as the console's transcript
+    /// holds it, offered by the console forwarder: the turn's worker may have
+    /// died before its `steer_reply`. While the turn runs its worker owns the
+    /// reply. Afterwards it is recorded as `record_live_claude_correction`
+    /// would have done, under the same result identity, unless that already
+    /// happened or the reply was this turn's answer.
+    pub(crate) fn recover_unsent_claude_correction(
+        &self,
+        key: SessionKey,
+        human: i64,
+        correction: Uuid,
+        native: Uuid,
+        reply: Uuid,
+        text: &str,
+    ) -> Result<(super::topic_publications::ConsoleReceipt, Vec<Delivery>)> {
+        use super::topic_publications::ConsoleReceipt as Receipt;
+        let missing = || Ok((Receipt::Missing, Vec::new()));
+        let body = crate::interaction::visible_answer(text).trim();
+        if body.is_empty() {
+            return Ok((Receipt::Empty, Vec::new()));
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = correction.to_string();
+        let native = native.to_string();
+        let Some(next) = super::interaction::instruction_on(&tx, &id, human)? else {
+            return missing();
+        };
+        let Some(local) = next.local_turn else {
+            return missing();
+        };
+        if next.target != key || next.native_thread.as_deref() != Some(native.as_str()) {
+            return missing();
+        }
+        let prefix = format!("claude-correction:{id}:");
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM interaction_results WHERE local_turn=?1 AND native_thread=?2
+                AND (item_id LIKE (?3||'%') OR native_turn='gateway:claude:'||?4
+                    OR item_id='final' AND trim(body)=?5))",
+            params![local, native, prefix, id, body],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok((Receipt::Same, Vec::new()));
+        }
+        let (running, root, fenced): (bool, Option<String>, bool) = tx.query_row(
+            "SELECT t.status='running', json_extract(b.value,'$'),
+                coalesce(json_extract(i.doc,'$.native_claude_resume_fenced'),0)
+             FROM turns t LEFT JOIN bot_state b ON b.key='execution_root:'||t.id
+             LEFT JOIN interaction_instructions i ON i.id=json_extract(b.value,'$')
+             WHERE t.id=?1",
+            [local],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if running {
+            return Ok((Receipt::Running, Vec::new()));
+        }
+        let Some(root) = root.filter(|root| *root != id) else {
+            return missing();
+        };
+        let anchor = format!("gateway:claude:{root}");
+        let accepted = match next.phase {
+            Phase::Accepted => next.native_turn.as_deref() == Some(anchor.as_str()),
+            // The worker died before it could confirm the correction: the
+            // console's reply to it is the native evidence. A fenced turn
+            // keeps the owner's own recovery.
+            Phase::Uncertain => !fenced,
+            _ => false,
+        };
+        if !accepted
+            || super::stopping::fenced_on(&tx, key)?
+            || !paired_host_access_on(&tx, &next)?
+            || !current_on(&tx, &next, &self.instance_id)?
+            || super::session_requests::author_on(&tx, &next.input_id)?.is_some()
+        {
+            return missing();
+        }
+        super::interaction::transport_on(&tx, &id, human, local, Phase::Accepted, Some(&anchor))?;
+        let deliveries = super::routing::result_on(
+            &tx,
+            &self.instance_id,
+            &id,
+            human,
+            local,
+            &native,
+            &anchor,
+            &format!("{prefix}{reply}"),
+            text,
+            true,
+            true,
+        )?;
+        tx.commit()?;
+        Ok((Receipt::New, deliveries))
+    }
+
     pub(crate) fn settle_live_claude_goal_clear(
         &self,
         root: &Instruction,
@@ -7282,6 +7376,154 @@ mod tests {
             (same_generation, cut, pending),
             (true, old, "requested".into())
         );
+        Ok(())
+    }
+
+    /// The console's transcript is no receipt for a correction's marked reply.
+    /// Its worker dies before or after the hand-off, or before it confirmed the
+    /// correction at all: the reply reaches the human once in every case.
+    #[test]
+    fn a_dead_worker_s_correction_reply_is_recovered_once_by_its_own_route() -> Result<()> {
+        use super::super::topic_publications::ConsoleReceipt as Receipt;
+        use crate::interaction::{ForegroundEngine, InteractionConfig, ReturnRoute};
+        for case in [
+            "handed over",
+            "not handed over",
+            "not confirmed",
+            "the turn's answer",
+        ] {
+            let file = tempfile::NamedTempFile::new()?;
+            let defaults = super::super::tests::defaults();
+            let store = Store::open(file.path(), &[100], &defaults)?;
+            let key = SessionKey::new(100, Some(7));
+            let session = store.ensure_session(key, 100, &defaults)?;
+            let being = format!("dm:being:v1:{}", "A".repeat(43));
+            let cfg: InteractionConfig = serde_json::from_value(json!({
+                "human_id":100,"chat_id":100,"topic_id":1,
+                "targets":[{"topic_id":7,"name":"Design","harness":"claude"}],
+                "claude_foreground":{"interaction_direct":true,"worker_command":["/fixture/claude"],
+                    "transport":{"command":["/fixture/matrix"],"timeout_seconds":5,
+                        "source":{"kind":"body","being_ref":being,"embodiment_id":"embodiment:fixture"}}}
+            }))?;
+            let (_, worker) = cfg.portable_route(key).unwrap();
+            let owner = json!({"beingRef":being,"embodimentId":"embodiment:fixture","incarnationId":"current"});
+            let native = Uuid::new_v4();
+            store.conn.lock().unwrap().execute(
+                "INSERT INTO bot_state(key,value) VALUES('telegram_identity',?1)",
+                [json!({"id":123}).to_string()],
+            )?;
+            let admit = |update: i64| -> Result<Instruction> {
+                let source = SourceInput {
+                    channel: "telegram:123".into(),
+                    event_id: update.to_string(),
+                    update_id: Some(update),
+                    human_id: 100,
+                    target_sessions: vec![session.id],
+                    origin: ReturnRoute {
+                        chat_id: 100,
+                        thread_id: 7,
+                        message_id: Some(update),
+                    },
+                    text: format!("Source {update}"),
+                    telegram_files: vec![],
+                    telegram_album_members: vec![],
+                    tribu_source: None,
+                    transcription: None,
+                };
+                let raw = json!({"update_id":update,"direct_human_text":true,"message":{
+                    "date":0,"message_id":update,"message_thread_id":7,"from":{"id":100,"is_bot":false,"first_name":"Human"},
+                    "chat":{"id":100,"type":"supergroup"},"text":source.text}});
+                let conn = store.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO bot_state(key,value) VALUES(?1,'initial')",
+                    [format!("stop_input_epoch:{update}")],
+                )?;
+                conn.execute(
+                    "INSERT INTO incoming_updates(update_id,payload_json,status,instance_id,updated_at)
+                    VALUES(?1,?2,'processing',?3,?4)",
+                    params![update, raw.to_string(), store.instance_id, now_string()],
+                )?;
+                drop(conn);
+                Ok(store
+                    .interaction_admit_portable_topic(
+                        &source,
+                        key,
+                        (ForegroundEngine::Claude, &worker.transport.source, false),
+                        None,
+                    )?
+                    .0)
+            };
+            let root = admit(41)?;
+            let request = TurnRequest {
+                session_key: key,
+                from_user_id: 100,
+                prompt: root.text.clone(),
+                runtime_instructions: None,
+                attachments: vec![],
+                review_mode: None,
+                override_search_mode: None,
+            };
+            let (local, _) = store.begin_routed_portable(&root, &request)?.unwrap();
+            assert!(store.expose_routed_portable(
+                &root,
+                local,
+                &owner,
+                &json!({"native_session_id":native,"native_session_scope":"a".repeat(64),
+                    "residentAttempt":Uuid::new_v4(),"residentOutputCursor":1}),
+                false,
+                Default::default()
+            )?);
+            let steer = admit(42)?;
+            let correction = Uuid::parse_str(&steer.id)?;
+            store.interaction_transport(&steer.id, 100, local, Phase::Steering, None)?;
+            if case != "not confirmed" {
+                store.acknowledge_claude_steer(&root, local, &[&steer.id], None, false)?;
+            }
+            let reply = Uuid::new_v4();
+            let offer = |key, session| {
+                store.recover_unsent_claude_correction(key, 100, correction, session, reply, "Sí.")
+            };
+            if case == "handed over" {
+                let sent =
+                    store.record_live_claude_correction(&root, local, correction, reply, "Sí.")?;
+                assert_eq!(sent.len(), 1);
+                assert_eq!(offer(key, native)?.0, Receipt::Same);
+            } else {
+                // The worker may still hand it over.
+                assert_eq!(offer(key, native)?.0, Receipt::Running, "{case}");
+            }
+            let outcome = if case == "the turn's answer" {
+                json!({"phase":"completed","sessionId":native,"text":"Sí.","steerSubmitted":[steer.id],
+                    "steerResults":[{"ids":[steer.id],"text":null}]})
+            } else {
+                json!({"phase":"uncertain","sessionId":native,"steerSubmitted":[steer.id]})
+            };
+            store.finish_routed_portable(&root, local, &outcome, None, None)?;
+            if case == "not confirmed" {
+                store.interaction_transport(&steer.id, 100, local, Phase::Uncertain, None)?;
+            }
+            assert_eq!(offer(key, Uuid::new_v4())?.0, Receipt::Missing);
+            assert_eq!(
+                offer(SessionKey::new(100, Some(8)), native)?.0,
+                Receipt::Missing
+            );
+            let (receipt, sent) = offer(key, native)?;
+            if matches!(case, "handed over" | "the turn's answer") {
+                assert_eq!((receipt, sent.len()), (Receipt::Same, 0), "{case}");
+            } else {
+                assert_eq!((receipt, sent.len()), (Receipt::New, 1), "{case}");
+                assert_eq!(sent[0].origin.message_id, Some(42));
+                assert_eq!(sent[0].body, "Sí.");
+                assert_eq!(sent[0].internal, Some(false));
+            }
+            assert_eq!(offer(key, native)?.0, Receipt::Same);
+            // A worker that comes back with the same reply adds nothing.
+            assert!(
+                store
+                    .record_live_claude_correction(&root, local, correction, reply, "Sí.")?
+                    .is_empty()
+            );
+        }
         Ok(())
     }
 

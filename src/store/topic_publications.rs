@@ -843,6 +843,8 @@ pub enum ConsoleReceipt {
     Empty,
     /// Not retained: the topic has no turn to anchor it to.
     Missing,
+    /// A correction's reply whose turn still runs: its worker hands it over.
+    Running,
 }
 
 impl ConsoleReceipt {
@@ -855,6 +857,7 @@ impl ConsoleReceipt {
             Self::Same => "same",
             Self::Empty => "empty",
             Self::Missing => "none",
+            Self::Running => "running",
         }
     }
 }

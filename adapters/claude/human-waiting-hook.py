@@ -191,24 +191,24 @@ UPDATE_BLOCK = re.compile(r"^[ \t]*\[Gateway update\][ \t]*\n(.*?)^[ \t]*\[Gatew
                           re.M | re.S)
 
 
-def closed_marked_reply(text, sid):
-    """Whether `text` opens with closed marked replies, one of them to `sid`
-    (the form the console worker publishes as that steer's answer)."""
-    while True:
-        opening = MARKED_OPEN.match(text)
-        if not opening:
-            return False
-        current = opening.group(1)
-        closing = f"[Gateway end reply {current}]"
+def marked_replies(text):
+    """[(steer, reply)]: the closed marked replies `text` opens with (the form
+    the console worker publishes as each steer's answer)."""
+    found = []
+    while opening := MARKED_OPEN.match(text):
+        closing = f"[Gateway end reply {opening.group(1)}]"
         lines = text[opening.end():].splitlines(keepends=True)
-        for index, line in enumerate(lines):
-            if line.strip() == closing:
-                if current == sid:
-                    return any(part.strip() for part in lines[:index])
-                text = "".join(lines[index + 1:]).lstrip()
-                break
-        else:
-            return False
+        end = next((index for index, line in enumerate(lines) if line.strip() == closing), None)
+        if end is None:
+            break
+        found.append((opening.group(1), "".join(lines[:end]).strip()))
+        text = "".join(lines[end + 1:]).lstrip()
+    return found
+
+
+def closed_marked_reply(text, sid):
+    """Whether `text` opens with closed marked replies, one of them to `sid`."""
+    return any(steer == sid and reply for steer, reply in marked_replies(text))
 
 
 def steer_answered(rows, sid, live):
@@ -381,7 +381,7 @@ def words_written(record, rows, turn):
     the forwarder, or in rows it did not read yet."""
     if record is None or not record.get("root"):
         return steer_answered(rows, turn, False) is True
-    return bool(record.get("pieces")) or any(
+    return bool(record.get("pieces") or record.get("replies")) or any(
         visible_text(row) for here, row in rows if here >= record.get("offset", 0))
 
 

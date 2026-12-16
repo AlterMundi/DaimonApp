@@ -2906,7 +2906,7 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
         self.assertEqual(replies.observe(synthetic, self.native), (answer["uuid"], "Answer"))
         self.assertIsNone(replies.candidate)
 
-    def test_handed_over_replies_are_recorded_bounded_and_published_corrections_are_passed(self):
+    def test_handed_over_replies_are_recorded_and_forgotten_only_once_the_forwarder_read_them(self):
         with TemporaryDirectory() as root:
             state = Path(root)
             first, correction = str(uuid4()), str(uuid4())
@@ -2916,8 +2916,16 @@ class CompleteRepliesInsideATurn(unittest.TestCase):
             self.assertEqual(self.module.interim_replies(state), {first: True, correction: False})
             for _ in range(2 * self.module.INTERIM_REPLIES_KEPT):
                 self.module.record_interim_reply(state, (str(uuid4()), "x"))
+            transcript = state / "a.jsonl"
+            for cursor in (None, {"path": str(transcript), "offset": 99}, {"path": str(state / "b.jsonl"), "offset": 999}):
+                if cursor:
+                    (state / "forwarder-cursor").write_text(json.dumps(cursor))
+                self.module.trim_interim_replies(state, transcript, 100)
+                self.assertIn(first, self.module.interim_replies(state))
+            (state / "forwarder-cursor").write_text(json.dumps({"path": str(transcript), "offset": 100}))
+            self.module.trim_interim_replies(state, transcript, 100)
             lines = (state / self.module.INTERIM_REPLIES).read_text().splitlines()
-            self.assertLessEqual(len(lines), 2 * self.module.INTERIM_REPLIES_KEPT)
+            self.assertEqual(len(lines), self.module.INTERIM_REPLIES_KEPT)
             self.assertNotIn(first, self.module.interim_replies(state))
 
     def test_session_authored_steers_get_no_reply_markers(self):
@@ -3783,13 +3791,17 @@ class FirstWords(unittest.TestCase):
         with TemporaryDirectory(prefix="first-words-") as root:
             state, turn = Path(root), str(uuid4())
             path = module.goal_guard.opening_path(state, turn)
-            for facts, created in (({}, True), ({"pieces": [["a", "a", "x"]]}, False), ({"notice": "owed"}, False),
-                                   ({"answered": "words"}, False)):
+            for facts in ({}, {"audience": "withheld", "root": True}, {"pieces": [["a", "a", "x"]]},
+                          {"replies": [["s", "a", "x"]]}, {"notice": "owed"}, {"answered": "words"}):
                 self.assertTrue(module.owe_first_words(state, turn, state / "transcript.jsonl", 0))
                 path.write_text(json.dumps({**json.loads(path.read_text()), **facts}))
-                self.assertEqual(module.owe_first_words(state, turn, state / "transcript.jsonl", 5), created, facts)
-                self.assertEqual(json.loads(path.read_text())["offset"], 5 if created else 0)
+                kept = path.read_text()
+                self.assertFalse(module.owe_first_words(state, turn, state / "transcript.jsonl", 5), facts)
+                self.assertEqual(path.read_text(), kept)
                 path.unlink()
+            # One that cannot be read now may still owe something.
+            path.mkdir()
+            self.assertFalse(module.owe_first_words(state, turn, state / "transcript.jsonl", 5))
 
     def test_a_turn_without_tools_sends_only_its_answer(self):
         with TemporaryDirectory(prefix="first-words-") as root:
@@ -4014,7 +4026,7 @@ class RearmedGoal(unittest.TestCase):
             self.turn(root, "human-dies", native=native)
             self.assertEqual(json.loads(rows.read_text())[-1][2], None)
             self.assertEqual(self.turn(root, "human", native=native)["text"], "Human answered.")
-            self.assertEqual(len(json.loads(rows.read_text())), 4)
+            self.assertEqual(len(json.loads(rows.read_text())), 3)  # Two of them touch: one entry.
             self.assertEqual(self.forwarded(root), ["Background report."])
             self.assertEqual(self.forwarded(root), [])
             # Once the cursor passed them the closed turns are dropped.
@@ -4037,6 +4049,58 @@ class RearmedGoal(unittest.TestCase):
             module.record_turn_rows(state, transcript, 60, 70)
             self.assertEqual(module.forwarder.turn_rows(state, transcript)[0], [(0, 40), (60, 70)])
             self.assertEqual(module.forwarder.turn_rows(state, state / "b.jsonl")[0], [(0, 10)])
+
+    def test_no_turn_is_forgotten_before_the_forwarder_read_it(self):
+        # 300 turns closed while the forwarder was away, with one independent
+        # report between two of them; every process starts anew.
+        with TemporaryDirectory(prefix="rearm-") as root:
+            state, transcript = Path(root), Path(root) / "transcript.jsonl"
+            transcript.write_text("")
+            (state / "forwarder-cursor").write_text(json.dumps({"path": str(transcript), "offset": 0, "scanned": 0}))
+
+            def reply(text):
+                with transcript.open("a") as out:
+                    out.write(json.dumps({"type": "assistant", "uuid": str(uuid4()), "isSidechain": False, "message": {
+                        "stop_reason": "end_turn", "content": [{"type": "text", "text": text}]}}) + "\n")
+                return transcript.stat().st_size
+
+            end = 0
+            for index in range(300):
+                start = end
+                if index == 150:
+                    start = reply("Background report.")
+                elif index % 2:  # Rows that say nothing to anyone also separate turns.
+                    with transcript.open("a") as out:
+                        out.write(json.dumps({"type": "system", "uuid": str(uuid4())}) + "\n")
+                    start = transcript.stat().st_size
+                module = load_console() if index in (0, 256) else module
+                module.record_turn_rows(state, transcript, start)
+                end = reply(f"Answer {index}")
+                module.record_turn_rows(state, transcript, start, end)
+            (state / "transcript-path").write_text(str(transcript))
+            kept = json.loads((state / module.forwarder.TURN_ROWS).read_text())
+            self.assertEqual((kept[0][1], kept[-1][2], len(kept)), (0, end, 152))  # Touching turns are one entry.
+            self.assertEqual(self.forwarded(root), ["Background report."])
+            self.assertEqual(self.forwarded(root), [])
+            module.record_turn_rows(state, transcript, end)
+            self.assertEqual(json.loads((state / module.forwarder.TURN_ROWS).read_text()), [["transcript.jsonl", end, None]])
+
+    def test_a_failed_read_forgets_no_turn(self):
+        module = load_console()
+        with TemporaryDirectory(prefix="rearm-") as root:
+            state, transcript, rows = Path(root), Path(root) / "a.jsonl", Path(root) / "turn-rows"
+            module.record_turn_rows(state, state / "b.jsonl", 10)
+            # Where another transcript's open turn ended cannot be read now.
+            module.record_turn_rows(state, transcript, 0, 5)
+            self.assertEqual(json.loads(rows.read_text()), [["b.jsonl", 10, None], ["a.jsonl", 0, 5]])
+            # The forwarder left b.jsonl: it never goes back to its rows.
+            (state / "forwarder-cursor").write_text(json.dumps({"path": str(transcript), "offset": 0}))
+            module.record_turn_rows(state, transcript, 7, 9)
+            self.assertEqual(json.loads(rows.read_text()), [["a.jsonl", 0, 5], ["a.jsonl", 7, 9]])
+            kept = rows.read_text()
+            with patch.object(Path, "read_text", side_effect=PermissionError("I/O")), self.assertRaises(OSError):
+                module.record_turn_rows(state, transcript, 9, 12)
+            self.assertEqual(rows.read_text(), kept)
 
     def test_a_draft_that_ends_with_the_glyph_is_a_draft(self):
         module, rule = load_console(), "─" * 20
