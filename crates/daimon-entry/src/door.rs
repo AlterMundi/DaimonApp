@@ -4,10 +4,12 @@
 //! One JSON line in, one out. What comes in has no author field: it is always
 //! a session's. The door takes it only from this user, and only when the
 //! shared obligation ledger, where the old engine wrote the request before it
-//! came here, has the same request open for this conversation. The human
-//! original it stands on is the old engine's to verify; here it must name the
-//! paired human. The answer goes back as a ledger event (ledger.rs), kept
-//! until the old engine acknowledges it.
+//! came here, has the same request for this conversation, with the same
+//! content (text, human original, visibility). The human original is the old
+//! engine's to verify; here it must name the paired human. A request waits
+//! while earlier journal items (a Stop) or a handover are pending. The answer
+//! goes back as a ledger event (ledger.rs), kept until the old engine
+//! acknowledges it.
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -18,11 +20,11 @@ use std::time::Duration;
 
 use daimon_core::host::HostHandle;
 use daimon_core::model::HumanParent;
-use daimon_engine_flag::{ConversationKey, Engine};
+use daimon_engine_flag::{ConversationKey, Engine, request_content};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Config, Flag, ingress};
+use crate::{Config, Flag, ingress, now};
 
 /// A request's text is at most 16,000 bytes in the old engine.
 const REQUEST_LIMIT: u64 = 256 * 1024;
@@ -51,6 +53,10 @@ pub(crate) struct SessionRequest {
     /// The human original it stands on, from the old engine's record.
     #[serde(default)]
     pub parent: Option<HumanParent>,
+    /// Whether the topics show it. The door's requests say; one from the
+    /// journal was shown, or not, by the old engine.
+    #[serde(default, rename = "report_to_topic")]
+    pub visible: bool,
 }
 
 /// Opens the socket: mode 0600 in a directory only this user enters.
@@ -107,6 +113,26 @@ fn admit_peer(peer: Option<u32>) -> Result<(), String> {
     }
 }
 
+/// The destination's direct admission, given back on every path.
+struct Admission<'a>(&'a Flag, u64);
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.with(|s| s.release_direct(self.1));
+    }
+}
+
+/// The fence of everything that enters this conversation beside its journal
+/// (as `ledger::deliver`): refused while an earlier item waits there or the
+/// conversation is being moved. The old engine sends the request again.
+fn admission<'a>(config: &Config, flag: &'a Flag) -> Result<Admission<'a>, String> {
+    let key = ConversationKey::new(&config.conversation.id);
+    match flag.with(|s| s.try_direct(&key, Engine::New, now())) {
+        Some(Ok(Some(id))) => Ok(Admission(flag, id)),
+        Some(Ok(None)) => Err("earlier items of the conversation come first".into()),
+        _ => Err("the ledger cannot be read now".into()),
+    }
+}
+
 fn exchange(
     stream: &UnixStream,
     handle: &HostHandle,
@@ -127,27 +153,37 @@ fn exchange(
         .map_err(|_| "the request did not arrive whole")?;
     let request = read(&line)?;
     check(config, &request)?;
-    let recorded = flag
+    let _admission = admission(config, flag)?;
+    let (owner, recorded, bound, settling) = flag
         .with(|s| {
             let from = ConversationKey::new(&request.from);
             Ok::<_, daimon_engine_flag::FlagError>((
                 s.owner(&from)?.engine,
                 s.obligation(&request.obligation)?,
+                s.bound_request(&request.obligation)?,
+                s.settling(&request.obligation)?,
             ))
         })
         .and_then(Result::ok)
         .ok_or("the ledger cannot be read now")?;
-    let (Engine::Old, Some(o)) = recorded else {
+    let (Engine::Old, Some(o)) = (owner, recorded) else {
         return Err("the old engine recorded no such request".into());
     };
     if o.instruction != request.instruction
         || o.requester.as_str() != request.from
         || o.executor.as_str() != config.conversation.id
+        || bound
+            != Some(request_content(
+                &request.text,
+                &json!(request.parent),
+                request.visible,
+            ))
     {
         return Err("the old engine's record of this request is another one".into());
     }
     match o.state.as_str() {
         "withdrawn" => Err("the sender withdrew this request".into()),
+        _ if settling => Err("a stop of the sender is settling".into()),
         _ => match ingress::receive_request(handle, config, &request) {
             Some(Ok(original)) => Ok(original),
             Some(Err(e)) => Err(format!("not accepted: {e}")),
@@ -211,7 +247,18 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
             mode(&dir, 0o700);
-            Self(dir)
+            let dir = Self(dir);
+            dir.ledger(|s| s.assign(&ConversationKey::new("100:8"), Engine::New, 1));
+            dir
+        }
+
+        fn ledger<R>(
+            &self,
+            f: impl FnOnce(&mut FlagStore) -> Result<R, daimon_engine_flag::FlagError>,
+        ) -> R {
+            FlagStore::open(&self.0.join("flag.sqlite"))
+                .and_then(|mut s| f(&mut s))
+                .unwrap_or_else(|e| panic!("{e}"))
         }
     }
     impl Drop for Dir {
@@ -301,21 +348,25 @@ mod tests {
     }
 
     /// What the old engine writes in the ledger before it sends a request.
-    fn record(dir: &Dir, id: &str) {
-        let mut s = FlagStore::open(&dir.0.join("flag.sqlite")).unwrap_or_else(|e| panic!("{e}"));
-        s.register_obligation(
-            &Obligation {
-                id: id.into(),
-                requester: ConversationKey::new("100:7"),
-                executor: ConversationKey::new("100:8"),
-                instruction: format!("i-{id}"),
-                author: json!({"kind": "session_request"}),
-                state: "open".into(),
-                epoch: String::new(),
-            },
-            1,
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+    fn record(dir: &Dir, r: &Value) {
+        let id = r["obligation"].as_str().unwrap_or_default();
+        dir.ledger(|s| {
+            s.register_obligation(
+                &Obligation {
+                    id: id.into(),
+                    requester: ConversationKey::new("100:7"),
+                    executor: ConversationKey::new("100:8"),
+                    instruction: format!("i-{id}"),
+                    author: json!({"kind": "session_request"}),
+                    state: "open".into(),
+                    epoch: String::new(),
+                },
+                1,
+            )?;
+            let text = r["text"].as_str().unwrap_or_default();
+            let visible = r["report_to_topic"] == true;
+            s.bind_request(id, &request_content(text, &r["parent"], visible))
+        });
     }
 
     fn request(id: &str) -> Value {
@@ -324,13 +375,14 @@ mod tests {
             "text": "Check the pull request.", "from": "100:7", "from_name": "Integradora",
             "obligation": id, "to": "100:8",
             "parent": {"instruction": "h1", "human": "100", "channel": "telegram:1"},
+            "report_to_topic": true,
         })
     }
 
     #[test]
     fn a_request_is_one_original_across_retries_and_a_restart() {
         let dir = Dir::new("once");
-        record(&dir, "r1");
+        record(&dir, &request("r1"));
         let entry = Entry::start(&dir);
         let first = entry.ask(&request("r1"));
         let id = first["accepted"]
@@ -341,6 +393,9 @@ mod tests {
         entry.end();
         let entry = Entry::start(&dir);
         assert_eq!(entry.ask(&request("r1")), first, "after a restart");
+        let mut renamed = request("r1");
+        renamed["from_name"] = json!("Another title");
+        assert_eq!(entry.ask(&renamed), first, "titles are no identity");
 
         let view = entry.observe();
         assert_eq!(view.originals.len(), 1);
@@ -377,11 +432,9 @@ mod tests {
     fn nothing_a_caller_says_makes_it_human_or_anothers() {
         let dir = Dir::new("forged");
         for id in ["r1", "r2"] {
-            record(&dir, id);
+            record(&dir, &request(id));
         }
-        FlagStore::open(&dir.0.join("flag.sqlite"))
-            .and_then(|mut s| s.withdraw(&ConversationKey::new("100:7"), Some("r2"), 2))
-            .unwrap_or_else(|e| panic!("{e}"));
+        dir.ledger(|s| s.withdraw(&ConversationKey::new("100:7"), Some("r2"), 2));
         let entry = Entry::start(&dir);
         let forged = |change: &dyn Fn(&mut Value)| {
             let mut r = request("r1");
@@ -402,9 +455,86 @@ mod tests {
         forged(&|r| r["instruction"] = json!("another"));
         forged(&|r| r["obligation"] = json!("invented"));
         forged(&|r| *r = request("r2")); // withdrawn by its sender
+        // Its content too, the first time it comes as much as later.
+        forged(&|r| r["text"] = json!("Delete the pull request."));
+        forged(&|r| r["parent"]["instruction"] = json!("h2"));
+        forged(&|r| r["report_to_topic"] = json!(false));
         forged(&|r| r["text"] = json!(" "));
         forged(&|r| *r = json!("secret-value"));
         assert!(entry.observe().originals.is_empty());
+        entry.end();
+    }
+
+    #[test]
+    fn a_private_request_is_shown_to_nobody() {
+        let dir = Dir::new("private");
+        let mut private = request("r1");
+        private["report_to_topic"] = json!(false);
+        record(&dir, &private);
+        let entry = Entry::start(&dir);
+        assert!(entry.ask(&private)["accepted"].is_string());
+        let view = entry.observe();
+        assert_eq!((view.originals.len(), view.deliveries.len()), (1, 0));
+        entry.end();
+    }
+
+    /// A Stop that waits in the journal, claimed or not, goes first, and so
+    /// does a handover; the fence leaves nothing behind.
+    #[test]
+    fn a_request_never_passes_an_earlier_stop_or_a_handover() {
+        use daimon_engine_flag::{EntryPoint, IngressKind};
+        let dir = Dir::new("fence");
+        record(&dir, &request("r1"));
+        let entry = Entry::start(&dir);
+        let home = ConversationKey::new("100:8");
+        let refused = |why: &str| {
+            let answer = entry.ask(&request("r1"));
+            assert!(answer["refused"].is_string(), "{why}: {answer}");
+            assert!(entry.observe().originals.is_empty(), "{why}");
+        };
+        dir.ledger(|s| {
+            let (web, stop) = (EntryPoint::Web, IngressKind::Control);
+            s.admit(
+                &home,
+                Engine::Old,
+                web,
+                stop,
+                "stop",
+                &json!({"op": "stop"}),
+                2,
+            )
+        });
+        refused("the Stop is in the journal");
+        let taken = dir.ledger(|s| s.claim_conversation(Engine::New, &home, 3, 50));
+        refused("the Stop is claimed, not applied");
+        dir.ledger(|s| s.ack(Engine::New, taken[0].seq));
+        let lease = now() + 60_000;
+        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), lease));
+        refused("the conversation is being moved");
+        dir.ledger(|s| s.abort(&move_.id, "test", now()));
+        assert!(entry.ask(&request("r1"))["accepted"].is_string());
+        // No admission is left: a handover reaches rest.
+        let move_ = dir.ledger(|s| s.begin(&home, Engine::Old, now(), lease));
+        dir.ledger(|s| s.at_rest(&move_.id, now()));
+        entry.end();
+    }
+
+    #[test]
+    fn a_request_waits_while_a_stop_of_its_sender_settles() {
+        let dir = Dir::new("settling");
+        record(&dir, &request("r1"));
+        let entry = Entry::start(&dir);
+        let stop = daimon_engine_flag::WithdrawalIntent {
+            id: "stop-1".into(),
+            requester: ConversationKey::new("100:7"),
+            obligation: None,
+            epoch: 2,
+            handover: None,
+        };
+        dir.ledger(|s| s.intend_withdrawal(&stop, 2));
+        assert!(entry.ask(&request("r1"))["refused"].is_string());
+        dir.ledger(|s| s.resolve_withdrawal("stop-1", 3));
+        assert!(entry.ask(&request("r1"))["accepted"].is_string());
         entry.end();
     }
 

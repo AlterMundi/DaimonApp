@@ -57,6 +57,13 @@ fn first_class(o: &Original) -> bool {
     o.author.is_human() || o.refers_to.is_some()
 }
 
+/// A request of another engine's conversation never shares a turn: its answer
+/// returns to that conversation alone (#1694). One of this core's has that
+/// conversation's own audience, which already keeps it apart.
+fn alone(o: &Original) -> bool {
+    matches!(o.author, Author::Session { .. })
+}
+
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
 /// admitted under different id spaces (core-spec §5.1, M4).
@@ -380,12 +387,15 @@ impl Core {
         // originals meant for different audiences never share one (a private
         // message is never mixed into a public answer). The others wait for
         // their own turn.
-        let Some(audience) = class.first().map(|o| o.audience.clone()) else {
+        let Some(lead) = class.first() else {
             return Vec::new();
         };
+        if alone(lead) {
+            return vec![lead.id.clone()];
+        }
         class
             .iter()
-            .filter(|o| o.audience == audience)
+            .filter(|o| o.audience == lead.audience && !alone(o))
             .map(|o| o.id.clone())
             .collect()
     }

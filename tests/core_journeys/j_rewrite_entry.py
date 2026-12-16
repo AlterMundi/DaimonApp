@@ -67,6 +67,10 @@ D3. the entry is down: the request is kept, the sender is told, and it is
    answer is ready: it gets it once when it is back.
 D4. a stopped #Rewrite keeps the request; after /resume the human's message
    is served first.
+D5. a request kept private (report_to_topic false) runs and returns, and no
+   topic shows it.
+D6. a Stop that waits in the journal goes before a request that comes while
+   the entry starts: nothing runs until /resume, then once.
 
 usage: j_rewrite_entry.py <daimon-entry> <daimon-reference-adapter> <telecodex> <daimon-engine-flag>
 """
@@ -276,7 +280,7 @@ def exchange(x):
     counts_a = {'rewrite_harness_read_request': x.harness_read('Integradora asks Rewrite for the state.'),
                 'events': len(events), 'event_kinds': [e['kind'] for e in events],
                 'integradora_harness_read_reply': x.old_read(m1),
-                'rewrite_telegram_posts_of_reply': len([m for m in x.posts(m1) if not m['text'].startswith('← Request from #')])}
+                'rewrite_telegram_posts_of_reply': len(x.posts(m1))}
     assert counts_a['rewrite_harness_read_request'] == 1, counts_a
     assert counts_a['events'] == 1 and counts_a['event_kinds'] == ['completed'], counts_a
     assert counts_a['integradora_harness_read_reply'] == 1, counts_a
@@ -653,10 +657,10 @@ def through_the_door(x):
     def asked(needle):
         return x.originals(lambda o: needle in o['text'])
 
-    def send(name, text):
+    def send(name, text, **more):
         """The session_request of the turn that serves the latest human
         message in Alpha."""
-        args = {'parent_instruction': j.instructions(7)[-1][0], 'request_id': name, 'selector': '/self#Beta', 'text': text}
+        args = {'parent_instruction': j.instructions(7)[-1][0], 'request_id': name, 'selector': '/self#Beta', 'text': text, **more}
         ok, result = j.tool(7, 'session_request', args)
         assert ok and result['kind'] == 'local_session_request', result
         return args, result
@@ -711,7 +715,8 @@ def through_the_door(x):
     settled(ask)
     [original] = asked(ask)
     direct = {'instruction': first['instruction']['id'], 'text': args['text'], 'from': x.alpha, 'from_name': 'Alpha',
-              'obligation': request, 'to': x.rewrite, 'parent': original['author']['parent']}
+              'obligation': request, 'to': x.rewrite, 'parent': original['author']['parent'],
+              'report_to_topic': True}
     assert door(direct) == {'accepted': taken}
     answer_human('Alpha waits for Rewrite.')
     counts = {'one_original': [o['id'] for o in asked(ask)] == [taken],
@@ -729,7 +734,9 @@ def through_the_door(x):
 
     # D2. Forgeries.
     before = len(x.originals())
-    forged = {'human_author': {**direct, 'author': {'kind': 'human', 'id': '100'}},
+    forged = {'another_text': {**direct, 'text': 'Something else.'},
+              'another_original': {**direct, 'parent': {**direct['parent'], 'instruction': 'invented'}},
+              'human_author': {**direct, 'author': {'kind': 'human', 'id': '100'}},
               'another_human': {**direct, 'parent': {**direct['parent'], 'human': '101'}},
               'no_parent': {**direct, 'parent': None},
               'another_sender': {**direct, 'from': f'{x.chat}:9'},
@@ -780,7 +787,46 @@ def through_the_door(x):
     order = [next(i for i, t in enumerate(history) if needle in t) for needle in (message, held)]
     counts = {'human_first': order == sorted(order), 'answer': returned(sent['request']['id'], answer)}
     assert counts == {'human_first': True, 'answer': {'events': 1, 'read': 1}}, counts
+    answer_human('Alpha read the held answer.')
     report('D4 a stopped #Rewrite keeps it, the human first', counts)
+
+    # D5. Private: no topic shows it.
+    n = time.time_ns()
+    secret, answer = f'door-private-{n}', f'door-private-answer-{n}'
+    human(f'ask quietly {n}')
+    _, sent = send('door-4', f'{secret} [fixture:reply={answer}]', report_to_topic=False)
+    settled(secret)
+    answer_human('Alpha waits quietly.')
+    counts = {'answer': returned(sent['request']['id'], answer)}
+    everywhere = [m['text'] for m in list(x.bot.sent)] + [m.get('text', '') for m, _ in list(j.messages)]
+    counts['posts'] = sum(secret in t for t in everywhere)
+    counts['shown_in_rewrite'] = sum(t.startswith('← Request from #') for t in everywhere)
+    counts['shown_in_alpha'] = sum(t.startswith('→ Request to #') for t in everywhere)
+    assert counts == {'answer': {'events': 1, 'read': 1}, 'posts': 0, 'shown_in_rewrite': 3, 'shown_in_alpha': 3}, counts
+    answer_human('Alpha read the private answer.')
+    report('D5 a private request is shown in no topic', counts)
+
+    # D6. The Stop in the journal goes first.
+    n = time.time_ns()
+    after, answer = f'door-after-stop-{n}', f'door-after-stop-answer-{n}'
+    human(f'ask behind a stop {n}')
+    x.kill()
+    def stops():
+        return sum(e['kind'] == 'control' for e in cli(x.store, 'journal', x.rewrite))
+    earlier = stops()
+    x.say('/stop')
+    wait('the Stop is in the journal', lambda: stops() > earlier)
+    _, sent = send('door-5', f'{after} [fixture:reply={answer}]')
+    answer_human('Alpha waits behind a Stop.')
+    x.start()
+    wait('the door took it', lambda: asked(after), 30)
+    time.sleep(3)
+    assert x.harness_read(after) == 0, 'ran under the Stop'
+    x.say('/resume')
+    settled(after)
+    counts = {'harness_read': x.harness_read(after), 'answer': returned(sent['request']['id'], answer)}
+    assert counts == {'harness_read': 1, 'answer': {'events': 1, 'read': 1}}, counts
+    report('D6 a Stop in the journal goes before the request', counts)
 
 
 def main():

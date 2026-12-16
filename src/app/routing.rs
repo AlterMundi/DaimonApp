@@ -2325,6 +2325,7 @@ async fn hand_through_door(
     i: &Instruction,
     door: &std::path::Path,
     obligation: &str,
+    visible: bool,
     mut request: serde_json::Value,
 ) -> Result<()> {
     use crate::engine_flag::Handed;
@@ -2338,9 +2339,15 @@ async fn hand_through_door(
     }
     let sent = async {
         request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
-        request["parent"] = store
+        let parent = store
             .engine_flag_human_parent(obligation)?
             .context("The request stands on no human original of this engine")?;
+        flag.bind_request(
+            obligation,
+            &daimon_engine_flag::request_content(&i.text, &parent, visible),
+        )?;
+        request["parent"] = parent;
+        request["report_to_topic"] = serde_json::json!(visible);
         crate::engine_door::submit(door, &request).await
     }
     .await;
@@ -2412,7 +2419,8 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         .filter(|a| a["kind"] == "session_request")
         .and_then(|a| {
             let caller = serde_json::from_value::<SessionKey>(a["session"].clone()).ok()?;
-            Some((caller, a["local_request"].as_str()?.to_string()))
+            let visible = a["report_to_topic"] == true;
+            Some((caller, a["local_request"].as_str()?.to_string(), visible))
         });
     // Core rewrite entry (docs/core-rewrite-entry.md): a topic owned by the
     // new engine never receives an instruction routed by a human from another
@@ -2438,12 +2446,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // Only where the flag is engaged for the requester or this target (M5
     // finding 5: inert for every other conversation).
     let engaged = match &request {
-        Some((caller, _)) => {
+        Some((caller, ..)) => {
             app.shared.engine_flag.engaged(*caller)? || app.shared.engine_flag.engaged(i.target)?
         }
         None => false,
     };
-    if let Some((_, obligation)) = request.as_ref().filter(|_| engaged) {
+    if let Some((_, obligation, _)) = request.as_ref().filter(|_| engaged) {
         if app.shared.engine_flag.withdrawn(obligation)? {
             app.shared
                 .store
@@ -2460,7 +2468,7 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         let mut payload = serde_json::json!({
             "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
         });
-        if let Some((caller, obligation)) = &request {
+        if let Some((caller, obligation, _)) = &request {
             let title = app
                 .shared
                 .store
@@ -2474,8 +2482,8 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
         }
         payload
     };
-    if let (Some(door), Some((_, obligation))) = (door, &request) {
-        return hand_through_door(app, &i, door, obligation, payload()).await;
+    if let (Some(door), Some((_, obligation, visible))) = (door, &request) {
+        return hand_through_door(app, &i, door, obligation, *visible, payload()).await;
     }
     let route = app.shared.engine_flag.admit(
         i.target,

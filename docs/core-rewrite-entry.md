@@ -92,10 +92,11 @@ network.
 1. The old engine admits the request as any other, with the human original it
    stands on, and records it in the obligation ledger. It shows
    `→ Request to #...` in the sender's topic.
-2. It sends one JSON line through the door: instruction, text, sender,
-   obligation, recipient, and the human original, read from its own store
-   (the one at the start of the chain, when the sender is itself a helper). A
-   request with no such original is not sent.
+2. It reads the human original from its own store (the one at the start of the
+   chain, when the sender is itself a helper; a request with none is not sent)
+   and binds the request's content to its ledger record, once: text, human
+   original and visibility (`bind_request`). Titles are not part of it. Then
+   it sends one JSON line through the door.
 3. The entry answers `{"accepted": ORIGINAL}` or `{"refused": REASON}`. The
    same instruction always gives the same original. Until it is accepted the
    old engine keeps the request and sends it again by itself, every 2 seconds
@@ -103,14 +104,22 @@ network.
 4. The original's author is the session (`Author::Session`: conversation,
    title, request, human original). The model reads it in the message's
    author; the human sees `← Request from #...` in #Rewrite's topic, once.
-5. The answer is a ledger event, kept until the old engine acknowledges it.
+   With `report_to_topic: false` neither topic shows the request.
+5. The request runs in a turn of its own, so its answer is nobody else's. The
+   answer is a ledger event, kept until the old engine acknowledges it.
    It wakes the sender. A sender whose harness takes at most 8 KiB in one
-   handoff gets the start, and reads the whole with `session_receive`.
+   handoff gets the start, and reads the whole with `session_receive`, which shows only
+   what the ledger admitted for that sender, never a suppressed or undecided
+   result.
 
 What the entry checks before it takes a request: the caller is this user
 (the peer's uid; the socket is 0600 in a directory 0700); there is no author
 field; the human is the paired one; the old engine owns the sender; and the
-ledger has that same request for this conversation, not withdrawn. The
+ledger has that same request for this conversation, with that same content,
+not withdrawn and with no Stop of the sender settling. It takes the
+conversation's direct admission first, as a returned result does: while an
+earlier journal item (a Stop) or a handover is pending, the request is refused
+and comes again. The
 verification of the human original is the old engine's. The entry never takes
 a request as the human's: it gives #Rewrite's turn no human authority, so a
 `consult` from it is refused.
@@ -118,6 +127,11 @@ a request as the human's: it gives #Rewrite's turn no human authority, so a
 It waits as any other input: for a Stop, for the loop brake (it does not lift
 a pause, and counts as one step of a consultation chain), and behind the
 human's messages.
+
+An entry from before #1694 kept these requests as a module's, and this one
+would not return their answers: it refuses to start while such a request has
+no answer in the ledger and is not withdrawn. Requests still in the journal
+need nothing; that form did not change.
 
 Limits: a request the sender's Stop withdraws after the door took it still
 runs in #Rewrite, and its result is suppressed; goals are refused through the
@@ -270,8 +284,9 @@ items wait (order kept).
 ## Evidence
 
 `tests/core_journeys/j_rewrite_entry.py` (CI, with the release build of the
-old engine): the door (rows D1-D4: once across retries and each side down,
-forgeries, Stop and the human first), the exchange both ways with counts, a lost ledger receipt, a
+old engine): the door (rows D1-D6: once across retries and each side down,
+forgeries, Stop and the human first, a private request, a Stop still in the
+journal), the exchange both ways with counts, a lost ledger receipt, a
 later turn that quotes the consultation never being its answer (row 2b), a lost
 journal ack across a restart (same native session, seed given once, next
 message a literal human original), Stop/Resume with a return pending.

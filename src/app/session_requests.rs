@@ -657,7 +657,7 @@ pub(super) fn tool_call(
                     } else {None};
                     // The new engine's results are in the ledger, whole (#1694).
                     let canonical_result=match canonical_result {
-                        None => Some(app.shared.engine_flag.results(&id)?).filter(|r|!r.is_empty()).map(|r|json!({"kind":"session_result","origin":"new_engine","results":r})),
+                        None => Some(app.shared.engine_flag.results(retained.caller,&id)?).filter(|r|!r.is_empty()).map(|r|json!({"kind":"session_result","origin":"new_engine","results":r})),
                         found => found,
                     };
                     let mut response=json!({"request":retained,"canonical_result":canonical_result,"new_return_instruction":admitted,"policy":"Only retained canonical evidence was selected. No helper work was replayed."});
@@ -787,7 +787,7 @@ pub(super) fn tool_call(
                             &args.request_id,targets[0],&args.text,&closed,portable_local,&cfg,args.report_to_topic,args.hold,arbiter)?,
                         None if across => app.shared.store.interaction_session_request_across(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
-                            &args.request_id,targets[0],&args.text,&closed,portable_local,&cfg,args.hold)?,
+                            &args.request_id,targets[0],&args.text,&closed,portable_local,&cfg,args.report_to_topic,args.hold)?,
                         None => app.shared.store.interaction_session_request_scoped(
                             key,human,&request.native_session,&request.native_turn,&args.parent_instruction,
                             &args.request_id,targets[0],&args.text,&closed,portable_local,Some(&cfg),args.report_to_topic,args.hold,goal_call)?,

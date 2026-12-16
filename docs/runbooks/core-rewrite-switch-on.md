@@ -136,7 +136,11 @@ between, requests to #Rewrite are refused as before.
 1. Entry: new package (step 1), `install -d -m 700 $ST/door`, add
    `"door": "$ST/door/door.sock"` to `$ST/entry.json`, start the unit with the new
    package. `stat -c %a $ST/door/door.sock` is `600`. Once #Rewrite has taken a
-   request, an entry from before #1694 cannot read its store.
+   request, an entry from before #1694 cannot read its store. The entry refuses
+   to start, naming them, if an earlier one took session requests (only with
+   `cross_engine` on) whose answers are not in the ledger: let the earlier entry
+   finish them, or stop the conversations that asked, then start again. The
+   isolated deployment has none; there is no conversion.
 2. Gateway: in the profile's `[engine_flag]` add, with absolute paths,
    `doors = { "CHAT:THREAD" = "/.../daimon-rewrite/door/door.sock" }`
    (`cross_engine` stays off), and deploy a release from master as usual.

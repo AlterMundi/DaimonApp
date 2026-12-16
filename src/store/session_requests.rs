@@ -1765,8 +1765,8 @@ impl Store {
     }
 
     /// A request to a conversation the new engine serves (#1694), admitted
-    /// as any other and always visible in the sender's topic. Only the new
-    /// engine writes in the receiving one.
+    /// as any other and visible unless the sender says otherwise. Here only
+    /// the sender's topic shows it: the new engine writes in the other one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn interaction_session_request_across(
         &self,
@@ -1781,6 +1781,7 @@ impl Store {
         closed: &tokio_util::sync::CancellationToken,
         portable_local: Option<i64>,
         config: &crate::interaction::InteractionConfig,
+        report_to_topic: Option<bool>,
         hold: Option<HoldSpec>,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         self.session_request_admission(
@@ -1795,7 +1796,7 @@ impl Store {
             closed,
             portable_local,
             Some(config),
-            None,
+            report_to_topic,
             hold,
             false,
             None,
@@ -2052,6 +2053,8 @@ impl Store {
         // private opt-out.
         let requested_report = report_to_topic;
         let report_to_topic = match requested_report {
+            Some(false) => false,
+            _ if across => true,
             Some(true) => {
                 anyhow::ensure!(
                     config.is_some_and(|cfg| cfg.supports_visible_handoff(target))
@@ -2061,8 +2064,6 @@ impl Store {
                 );
                 true
             }
-            Some(false) => false,
-            None if across => true,
             None => {
                 !claude_goal
                     && !onward
@@ -5585,6 +5586,7 @@ mod tests {
                 None,
                 &profile,
                 None,
+                None,
             )
         };
         let (call, sent, fresh) = across(&caller, "native-7", "parent-turn", &parent.id).unwrap();
@@ -5604,6 +5606,31 @@ mod tests {
         let human_parent = |id: &str| store.engine_flag_human_parent(id).unwrap();
         assert_eq!(human_parent(&call.id), Some(original.clone()));
         assert_eq!(human_parent("invented"), None);
+
+        // Kept private, no topic shows it, and a retry cannot change that.
+        let private = |report: Option<bool>| {
+            store.interaction_session_request_across(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "private",
+                rewrite,
+                "Look at this quietly.",
+                &Default::default(),
+                None,
+                &profile,
+                report,
+                None,
+            )
+        };
+        let (quiet, input, _) = private(Some(false)).unwrap();
+        assert!(!quiet.report_to_topic);
+        assert_eq!(handoff_notices(&store).len(), 1);
+        let author = store.interaction_author(&input.id, 100).unwrap().unwrap();
+        assert!(author["report_to_topic"].is_null());
+        assert!(private(Some(true)).is_err());
 
         // A helper hands on: the same human original, not the helper's input.
         let (_, child, _) = store
@@ -5674,6 +5701,7 @@ mod tests {
                 &Default::default(),
                 None,
                 &profile,
+                None,
                 None,
             )
             .unwrap();

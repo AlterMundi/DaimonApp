@@ -446,19 +446,24 @@ impl EngineFlag {
         Ok(self.with(|s| s.obligation(id))?.flatten())
     }
 
-    /// The whole results of a request the other engine answered, oldest first.
-    pub(crate) fn results(&self, request: &str) -> Result<Vec<Value>> {
-        let Some(o) = self.obligation(request)? else {
-            return Ok(Vec::new());
-        };
+    /// The whole results the other engine returned to this conversation for
+    /// its request, oldest first: only those admitted, never one a Stop
+    /// suppressed or nobody decided yet.
+    pub(crate) fn results(&self, requester: SessionKey, request: &str) -> Result<Vec<Value>> {
         let events = self
-            .with(|s| s.obligation_events(&o.requester))?
+            .with(|s| s.admitted_events(&key(requester), request))?
             .unwrap_or_default();
         Ok(events
             .into_iter()
-            .filter(|e| e.obligation.id == request && e.emitted_by != Engine::Old)
+            .filter(|e| e.emitted_by != Engine::Old)
             .map(|e| serde_json::json!({"event": e.event_id, "kind": e.kind, "text": e.body["text"]}))
             .collect())
+    }
+
+    /// Binds what a request asks to its ledger record, before it is sent.
+    pub(crate) fn bind_request(&self, obligation: &str, content: &Value) -> Result<()> {
+        self.with(|s| s.bind_request(obligation, content))?
+            .context("Engine flag not configured")
     }
 
     /// Records an obligation this engine hands to the other one.
@@ -724,6 +729,52 @@ mod tests {
         assert!(!f.door_due("i1"), "not before the retry interval");
         f.door_answered("i2", Handed::Accepted("o1".into()));
         assert!(!f.door_due("i2"));
+    }
+
+    /// #1694: `session_receive` reads what the ledger gave this requester: a
+    /// result its Stop suppressed, or nobody decided yet, is not there.
+    #[test]
+    fn a_suppressed_result_is_not_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flag.sqlite");
+        let topic = |thread_id| SessionKey {
+            chat_id: -1001,
+            thread_id,
+        };
+        let (asks, rewrite) = (topic(7), topic(8));
+        let mut entry = FlagStore::open(&path).unwrap();
+        entry.assign(&key(rewrite), Engine::New, now()).unwrap();
+        let f = EngineFlag::open(Some(&EngineFlagConfig {
+            store: path,
+            topics: Vec::new(),
+            cross_engine: false,
+            doors: Default::default(),
+        }))
+        .unwrap();
+        let mut answered = |id: &str| {
+            f.register_obligation(&obligation(id, asks, rewrite, id, "e"))
+                .unwrap();
+            let (event, body) = (format!("{id}:1"), serde_json::json!({"text": id}));
+            let kind = EventKind::Completed;
+            entry
+                .emit(id, &event, kind, &body, Engine::New, now())
+                .unwrap();
+            event
+        };
+        let (kept, dropped) = (answered("kept"), answered("dropped"));
+        let read = |id: &str| f.results(asks, id).unwrap();
+        assert!(read("kept").is_empty(), "undecided");
+        f.admit_effect(&kept).unwrap();
+        f.withdraw(&key(asks), &["kept".into(), "dropped".into()])
+            .unwrap();
+        assert_eq!(
+            f.admit_effect(&dropped).unwrap(),
+            EffectAdmission::Withdrawn
+        );
+        f.deliver(&dropped, "suppressed:request withdrawn").unwrap();
+        assert!(read("dropped").is_empty());
+        assert_eq!(read("kept")[0]["text"], "kept");
+        assert!(f.results(topic(9), "kept").unwrap().is_empty());
     }
 
     #[test]

@@ -101,6 +101,20 @@ fn log_step(
     Ok(())
 }
 
+fn content_in(conn: &rusqlite::Connection, obligation: &str) -> Result<Option<Value>, FlagError> {
+    let content: Option<Option<String>> = conn
+        .query_row(
+            "SELECT content FROM obligations WHERE id = ?1",
+            params![obligation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(content
+        .flatten()
+        .map(|c| serde_json::from_str(&c))
+        .transpose()?)
+}
+
 type Undelivered = Result<(String, String, String, bool), String>;
 
 /// An event not yet delivered, `(obligation, kind, state, admitted)`, read for the
@@ -132,7 +146,68 @@ fn undelivered(
     Ok(Ok((obligation, kind, state, admitted)))
 }
 
+/// What a request asks, beyond the ids its obligation names: the text, the
+/// human original it stands on and whether the topics show it. Never the
+/// titles, which change.
+#[must_use]
+pub fn request_content(text: &str, parent: &Value, visible: bool) -> Value {
+    serde_json::json!({"text": text, "parent": parent, "report_to_topic": visible})
+}
+
 impl FlagStore {
+    /// Records what a registered request asks ([`request_content`]), once,
+    /// before it is sent: the executor runs this content and no other.
+    /// Another content for the same obligation is a visible conflict.
+    pub fn bind_request(&mut self, obligation: &str, content: &Value) -> Result<(), FlagError> {
+        let tx = self.tx()?;
+        tx.execute(
+            "UPDATE obligations SET content = ?2 WHERE id = ?1 AND content IS NULL",
+            params![obligation, content.to_string()],
+        )?;
+        if content_in(&tx, obligation)?.as_ref() != Some(content) {
+            return Err(FlagError::ObligationConflict(obligation.into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The content [`FlagStore::bind_request`] recorded, if any.
+    pub fn bound_request(&self, obligation: &str) -> Result<Option<Value>, FlagError> {
+        content_in(&self.conn, obligation)
+    }
+
+    /// Whether a stop of the requester that covers the obligation is still
+    /// settling: nothing of it is decided meanwhile.
+    pub fn settling(&self, obligation: &str) -> Result<bool, FlagError> {
+        crate::intent::closes(&self.conn, obligation)
+    }
+
+    /// The events of one obligation that its requester was given: admitted
+    /// before any withdrawal ([`FlagStore::admit_effect`]) and not
+    /// suppressed. One nobody decided yet is not among them.
+    pub fn admitted_events(
+        &self,
+        requester: &ConversationKey,
+        obligation: &str,
+    ) -> Result<Vec<ObligationEvent>, FlagError> {
+        let admitted: Vec<String> = self
+            .effect_order(obligation)?
+            .into_iter()
+            .filter(|(step, _)| step == "admitted")
+            .filter_map(|(_, event)| event)
+            .collect();
+        let mut events = self.obligation_events(requester)?;
+        events.retain(|e| {
+            e.obligation.id == obligation
+                && &e.obligation.requester == requester
+                && match &e.receipt {
+                    Some(receipt) => !receipt.starts_with("suppressed:"),
+                    None => admitted.contains(&e.event_id),
+                }
+        });
+        Ok(events)
+    }
+
     /// Records an obligation (idempotent). The same id with another
     /// requester, executor or instruction is a visible conflict.
     pub fn register_obligation(&mut self, o: &Obligation, now: u64) -> Result<(), FlagError> {

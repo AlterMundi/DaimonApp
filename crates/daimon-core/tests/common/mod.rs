@@ -279,6 +279,11 @@ impl Sim {
 
     pub fn request_from(&mut self, conv: &str, text: &str, author: Author) -> OriginalId {
         let t = self.t();
+        // Request r1 is instruction i1, r2 is i2.
+        let dedup = match &author {
+            Author::Session { request, .. } => request.replacen('r', "i", 1),
+            _ => "i1".into(),
+        };
         let received = self.core.receive(
             t,
             Incoming {
@@ -294,7 +299,7 @@ impl Sim {
                     message: None,
                 },
                 audience: Audience::Everyone,
-                dedup: Some("instruction:i1".into()),
+                dedup: Some(format!("instruction:{dedup}")),
                 envelope: None,
             },
         );

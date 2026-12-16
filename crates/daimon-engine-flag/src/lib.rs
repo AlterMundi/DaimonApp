@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 pub use handover::{Handover, Step, StopOutcome, WriterEvidence};
 pub use intent::WithdrawalIntent;
 pub use journal::{Admission, EntryPoint, IngressKind, JournalEntry};
-pub use obligation::{EffectAdmission, Obligation, ObligationEvent};
+pub use obligation::{EffectAdmission, Obligation, ObligationEvent, request_content};
 // The shared contract: `EventKind` is its `Disposition`, `declaration` its
 // reader, `disposition` its rule (the old engine computes the rule's four
 // inputs from its records), `declared_disposition` the rule applied to a

@@ -711,7 +711,8 @@ is bounded is the chain (#1679): each consultation keeps how many led to it
 (`depth`), and after `consult_chain_limit` (5; a real chain is a few hops) the
 next is refused `consultation_chain_too_long`. A request of another engine's
 conversation (#1694) is one step of that chain; it is no outside input, and
-waits for a pause to be lifted as a return does. Nobody is paused, and the
+waits for a pause to be lifted as a return does. It never shares a turn, so
+its answer returns to that conversation alone. Nobody is paused, and the
 questions under way are still answered. The outcome of a continuation that began
 before the count started again (a correction reached it) is not counted. A
 session neither replaces nor clears a paused goal (`paused`): the human

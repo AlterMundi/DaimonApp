@@ -15,8 +15,8 @@
 mod cases;
 
 use daimon_engine_flag::{
-    ConversationKey, EffectAdmission, Engine, EntryPoint, EventKind, FlagStore, IngressKind,
-    Obligation, declaration, declared_disposition,
+    ConversationKey, EffectAdmission, Engine, EntryPoint, EventKind, FlagError, FlagStore,
+    IngressKind, Obligation, declaration, declared_disposition, request_content,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -381,7 +381,7 @@ fn a_store_created_before_epoch_and_withdrawal_is_migrated_with_its_ids_and_rece
             r.get(0)
         })
         .unwrap();
-    assert_eq!(version, "2");
+    assert_eq!(version, "3");
     // Opening a migrated store again changes nothing.
     FlagStore::open(&path).unwrap();
 }
@@ -538,4 +538,70 @@ fn an_admitted_event_waits_while_its_stop_settles_after_the_withdrawal() {
         s.admit_effect(ev, Engine::Old, 8).unwrap(),
         EffectAdmission::Admitted
     );
+}
+
+/// #1694: a request's content is bound once. Another text, human original or
+/// visibility under the same id is a conflict and changes nothing.
+#[test]
+fn a_request_keeps_the_content_it_was_bound_to() {
+    let mut s = FlagStore::memory().unwrap();
+    let parent = json!({"instruction": "h1", "human": "100", "channel": "telegram:1"});
+    let content = request_content("Check it.", &parent, true);
+    assert!(matches!(
+        s.bind_request("req-1", &content),
+        Err(FlagError::ObligationConflict(_))
+    ));
+    s.register_obligation(&obligation(), 1).unwrap();
+    assert_eq!(s.bound_request("req-1").unwrap(), None);
+    s.bind_request("req-1", &content).unwrap();
+    s.bind_request("req-1", &content).unwrap();
+    for other in [
+        request_content("Delete it.", &parent, true),
+        request_content("Check it.", &json!({"instruction": "h2"}), true),
+        request_content("Check it.", &parent, false),
+    ] {
+        assert!(matches!(
+            s.bind_request("req-1", &other),
+            Err(FlagError::ObligationConflict(_))
+        ));
+    }
+    s.register_obligation(&obligation(), 2).unwrap();
+    assert_eq!(s.bound_request("req-1").unwrap(), Some(content));
+}
+
+/// #1694: the requester reads back what it was given and nothing else: not
+/// an undecided event, one suppressed by its Stop, or another's. One admitted
+/// before the Stop stays.
+#[test]
+fn only_admitted_events_are_the_requesters_to_read() {
+    let mut s = FlagStore::memory().unwrap();
+    s.register_obligation(&obligation(), 1).unwrap();
+    let read = |s: &FlagStore, who: &ConversationKey| -> Vec<String> {
+        let events = s.admitted_events(who, "req-1").unwrap();
+        events.into_iter().map(|e| e.event_id).collect()
+    };
+    for (n, id) in ["before", "after"].into_iter().enumerate() {
+        let body = json!({"text": id});
+        s.emit(
+            "req-1",
+            id,
+            EventKind::FinalUnconfirmed,
+            &body,
+            Engine::New,
+            2 + n as u64,
+        )
+        .unwrap();
+    }
+    assert!(read(&s, &alpha()).is_empty(), "undecided");
+    let admitted = s.admit_effect("before", Engine::Old, 4).unwrap();
+    assert_eq!(admitted, EffectAdmission::Admitted);
+    s.withdraw(&alpha(), None, 5).unwrap();
+    assert_eq!(read(&s, &alpha()), ["before"]);
+    let late = s.admit_effect("after", Engine::Old, 6).unwrap();
+    assert_eq!(late, EffectAdmission::Withdrawn);
+    s.deliver("after", Engine::Old, "suppressed:request withdrawn", 7)
+        .unwrap();
+    s.deliver("before", Engine::Old, "instr-9", 8).unwrap();
+    assert_eq!(read(&s, &alpha()), ["before"]);
+    assert!(read(&s, &ConversationKey::topic(100, 8)).is_empty());
 }

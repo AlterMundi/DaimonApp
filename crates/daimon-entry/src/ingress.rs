@@ -188,8 +188,9 @@ fn apply(handle: &HostHandle, config: &Config, flag: &Flag, e: &JournalEntry) ->
 
 /// A request of an old-engine conversation, from the door or the journal:
 /// one original of that session, whatever is sent again, and in the same
-/// commit the post that shows it in this conversation's topic. Its answer
-/// stays internal and returns through the ledger.
+/// commit the post that shows it in this conversation's topic, unless the
+/// sender kept it private. Its answer stays internal and returns through the
+/// ledger.
 pub(crate) fn receive_request(
     handle: &HostHandle,
     config: &Config,
@@ -208,11 +209,12 @@ pub(crate) fn receive_request(
         conversation: config.conversation.id.clone(),
         message: None,
     };
-    let post = visible(request);
+    let post = request.visible.then(|| visible(request));
     let key = format!("request:{}", request.instruction);
     call(handle, move |core, now| {
         core.apply_once(now, &key, |core, now| {
-            if !core.receive(now, incoming.clone())?.duplicate {
+            let fresh = !core.receive(now, incoming.clone())?.duplicate;
+            if let Some(post) = post.filter(|_| fresh) {
                 core.notify(now, home, post)?;
             }
             Ok(())
