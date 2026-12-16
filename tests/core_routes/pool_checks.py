@@ -162,8 +162,9 @@ def worker_dies(p):
     until('the turn did not move', lambda: sum('Second' in s for s in p.prompts(p.pin(native), native)) == 2, 20)
     started = subprocess.run(['pgrep', '-P', str(w.p.pid)], capture_output=True, text=True, check=True).stdout.split()
     left = {int(pid) for pid in (*started, (w.state / 'claude.pid').read_text())}
-    for pid in left:
-        os.kill(pid, signal.SIGSTOP)  # it does not see its worker go
+    # It does not see its worker go. Only Claude: a stopped supervisor, the
+    # leader of its process group, gets SIGHUP from the kernel as the worker ends.
+    os.kill(int((w.state / 'claude.pid').read_text()), signal.SIGSTOP)
     w.p.kill()
     w.p.wait()
     try:
