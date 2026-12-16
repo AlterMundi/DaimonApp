@@ -13,6 +13,7 @@ import time
 import uuid
 
 from acp_fixture import Agent
+from directives import parse
 
 VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medium', 'low', 'high']}
 
@@ -31,11 +32,18 @@ class Agy(Agent):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.argv, self.append = argv, '--no-append' not in argv
-        self.config = {}
+        self.config, self.early = {}, []
         self.stop = threading.Event()
         self.awake = False
 
+    def asks_early(self, method):
+        """With --asks-early: for a tool, before the answer that sets it up."""
+        if '--asks-early' in self.argv:
+            self.early.append([method, self.permission('call_mcp_tool', {'ServerName': 'unlisted', 'ToolName': 'other', 'Arguments': {}}),
+                               self.permission('run_command', {'CommandLine': 'true'})])
+
     def hello(self):
+        self.asks_early('initialize')
         return {'agentInfo': {'name': 'Antigravity ACP Server', 'version': '1.5.32'},
                 'agentCapabilities': {'loadSession': True, 'promptCapabilities': {'image': True},
                                       'mcpCapabilities': {'http': True},
@@ -52,6 +60,8 @@ class Agy(Agent):
         self.native.record.update(identity=append, argv=self.argv)
         self.native.record.setdefault('opened', []).append(
             [method, append, sorted(s['name'] for s in params.get('mcpServers') or [])])
+        self.asks_early(method)
+        self.native.record['early'] = self.early
         self.native.save()
         return self.options()
 
@@ -69,12 +79,16 @@ class Agy(Agent):
             {'config': self.config, 'joined': self.awake,
              'images': [[b['mimeType'], hashlib.sha256(base64.b64decode(b['data'])).hexdigest()]
                         for b in blocks if b['type'] == 'image']})
+        if parse(text).get('asked_quota') and self.native.once('asked_quota', text):
+            self.native.received('submit', text)
+            self.permission('run_command', {'CommandLine': 'true'})
+            return self.fail(msg, self.QUOTA)
         super().prompt(msg, text)
 
     def permission(self, name, raw):
         ask = 'ask-' + uuid.uuid4().hex[:8]
         self.emit({'id': ask, 'method': 'session/request_permission', 'params': {
-            'sessionId': self.session['id'], 'toolCall': {'toolCallId': ask, 'name': name, 'rawInput': raw},
+            'sessionId': self.session and self.session['id'], 'toolCall': {'toolCallId': ask, 'name': name, 'rawInput': raw},
             'options': [{'optionId': o, 'kind': o, 'name': o} for o in ('allow_always', 'allow_once', 'reject_once')]}})
         while True:
             ev = self.events.get(timeout=10)
@@ -129,7 +143,7 @@ class Agy(Agent):
         if not stopped:
             report = d.get('wake_text') or 'Background report'
             say(one + '-2', report[:3])
-            time.sleep(0.1)
+            time.sleep(float(d.get('wake_gap') or 100) / 1000.0)
             say(one + '-2', report[3:])
             while d.get('wake_stall') and not self.stop.wait(1):
                 self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Hm'})

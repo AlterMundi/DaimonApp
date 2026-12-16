@@ -1,4 +1,6 @@
 use daimon_adapter_kit::Transport;
+use daimon_core::ids::{AttemptId, OriginalId};
+use daimon_core::model::InputKind;
 
 use super::*;
 
@@ -39,7 +41,11 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
             worked: true
         }
     );
+    let quoted = format!("The log says: {QUOTA_REFUSAL}");
+    let followed = format!("{QUOTA_REFUSAL} was the answer of the tool");
     for unproven in [
+        quoted.as_str(),
+        followed.as_str(),
         "Rate limit reached (429)",
         "quota exceeded",
         "Internal error",
@@ -62,6 +68,42 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
         refusal(&error("Server overloaded"), true, &a, ""),
         End::Failed(_)
     ));
+}
+
+#[test]
+fn an_asker_is_one_author_in_one_place_or_the_system() {
+    let of = |inputs: &[(&str, Option<&str>)]| {
+        let inputs = inputs.iter().map(|(author, place)| TurnInput {
+            original: OriginalId::new("o"),
+            attempt: AttemptId::new("a"),
+            author: (*author).into(),
+            place: place.map(Into::into),
+            kind: InputKind::Text,
+            text: String::new(),
+            attachments: Vec::new(),
+        });
+        Asker::of(&inputs.collect::<Vec<_>>())
+    };
+    let by = |author: Option<&str>| {
+        Some(Asker {
+            author: author.map(Into::into),
+            place: "room".into(),
+        })
+    };
+    let (room, private) = (Some("room"), Some("private"));
+    let ana = by(Some("human:1"));
+    assert_eq!(of(&[("human:1", room)]), ana);
+    assert_eq!(of(&[("module:alert", room), ("human:1", room)]), ana);
+    assert_ne!(of(&[("human:1", private)]), ana);
+    for system in ["core", "module:alert"] {
+        assert_eq!(of(&[(system, room)]), by(None));
+    }
+    let other = "module:session_request o-1 from Other";
+    assert_eq!(of(&[(other, room)]), by(Some(other)));
+    assert_eq!(of(&[("human:1", room), ("human:2", room)]), None);
+    assert_eq!(of(&[("human:1", room), ("human:1", private)]), None);
+    assert_eq!(of(&[("human:1", None)]), None);
+    assert_eq!(of(&[]), None);
 }
 
 #[test]
@@ -172,6 +214,15 @@ fn a_tool_of_a_server_outside_the_list_is_not_allowed_in_any_shape() {
         json!({}),
     ] {
         assert!(!allowed(&no, &list), "{no}");
+    }
+    // One name, two readings: `team` with `b_other`, or `team_b` with `other`.
+    for list in [
+        [server("team", &[]), server("team_b", &["digest"])],
+        [server("team_b", &["digest"]), server("team", &[])],
+    ] {
+        assert!(!allowed(&json!({ "name": "mcp_team_b_other" }), &list));
+        assert!(allowed(&json!({ "name": "mcp_team_b_digest" }), &list));
+        assert!(allowed(&json!({ "name": "mcp_team_x" }), &list));
     }
 }
 

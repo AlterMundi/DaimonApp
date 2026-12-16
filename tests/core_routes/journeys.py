@@ -482,7 +482,10 @@ def j18(route):
 
         # A turn nobody asked for works as before.
         item = e.attention('topic', 'alert', 'a1', 'Look around [fixture:work_first=mute]')['original']
-        e.wait_outcome(lambda o: next((x for x in o['originals'] if x['id'] == item), None), 'settled', 20)
+        # Antigravity's text may be the report of the person's earlier tool: it
+        # is kept, and the module has no answer (#1629).
+        end = 'unanswered' if route == 'acp-antigravity' else 'settled'
+        e.wait_outcome(lambda o: next((x for x in o['originals'] if x['id'] == item), None), end, 20)
         did = effects('[alert] Look around')
         assert len(did) == 1 or route not in REFUSES, did
         assert did and all(x['refusals'] == 0 for x in did) and not seen(NO_ANSWER_YET), did

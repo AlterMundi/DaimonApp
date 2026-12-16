@@ -76,7 +76,9 @@ K26 Antigravity gets the standing identity at system rank at every start, resume
     not opened (#1629).
 K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
-K28 What Antigravity does with no prompt open is published once, with the one
+K28 What comes while a prompt is open is its answer only where nobody else can
+    have work left in the session, and is kept otherwise.
+    What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
     that prompt back; text cut by the end of the adapter is kept. Goose and Muse
@@ -1050,9 +1052,9 @@ class Agy:
         self.seen += got
         return next(e for e in got if e['event'] in ('opened', 'open_failed'))
 
-    def submit(self, tid, text, attachments=()):
+    def submit(self, tid, text, attachments=(), author='human:1', place='room'):
         prepare, commit = turn(tid, text)
-        prepare['inputs'][0]['attachments'] = list(attachments)
+        prepare['inputs'][0].update(attachments=list(attachments), author=author, place=place)
         self.w.send(prepare)
         self.w.send(commit)
 
@@ -1064,8 +1066,8 @@ class Agy:
                 return got['result']
         raise AssertionError(f'no outcome of {tid}: {self.seen}')
 
-    def run(self, tid, text, attachments=()):
-        self.submit(tid, text, attachments)
+    def run(self, tid, text, attachments=(), **asked):
+        self.submit(tid, text, attachments, **asked)
         return self.outcome(tid)
 
     def watch(self, seconds):
@@ -1110,6 +1112,26 @@ def k25():
         assert a.open(native, [])['event'] == 'opened'
         a.run('t2', 'Work [fixture:asks=mine/x]')
         assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k25_early():
+    """What the agent asks before its session is set up gets no grant."""
+    with Agy(['--native-arg', '--asks-early']) as a:
+        listed_none = ['--mcp-servers', owner_list(a.root, []), '--env', f'HOME={a.root}', *a.extra]
+        for extra in (listed_none, a.extra):
+            no = ['reject_once'] * 2
+            native = a.open(None, extra)['native_session']
+            assert a.record()['early'] == [['initialize', *no], ['session/new', *no]], a.record()['early']
+            a.open(native, extra)
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+            time.sleep(0.5)
+            a.run('t1', 'After its process died [fixture:asks=unlisted/other]')
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            then = [['reject_once'] * 2, ['allow_once'] * 2][extra is a.extra]
+            assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': then[0], 'unlisted/other': then}, a.record()['asked']
+            for old in a.state.glob('native-*.json'):
+                old.unlink()
 
 
 def k26():
@@ -1219,6 +1241,53 @@ def k28_cut():
         assert a.late() == [('t1', 'Looking'), ('t1', 'Cut')], a.late()
 
 
+def k28_private():
+    """Work left behind by one person reports while another one's prompt is
+    open: nobody can tell the report from the answer, so both are kept. The
+    one person whose work it can be is answered, in the same place only."""
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=350,wake_text=PRIVATE_A]')
+        got = a.run('t2', 'Other request [fixture:slow=1800]', author='human:2')
+        told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+        assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+        assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+        assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'My alarm [fixture:background=600000]')
+
+        def answered(tid, **asked):
+            return bool(answer(a.run(tid, 'A question', **asked)))
+        for round in ('a', 'b'):  # and after a restart
+            assert answered(round + '1'), 'the one person whose work it can be has no answer'
+            assert not answered(round + '2', author='human:2'), 'answered to another person'
+            assert not answered(round + '3', place='elsewhere'), 'answered in another place'
+            assert not answered(round + '5', author='module:alert', place='internal'), 'given to a module'
+            a.run(round + '6', 'Look around [fixture:background=600000]', author='module:alert', place='internal')
+            assert not answered(round + '4', place=None), 'answered to who knows where'
+            a.open(native)
+        a.run('t3', 'Mine too [fixture:background=600000]', author='human:2')
+        assert not answered('t4') and not answered('t5', author='human:2'), 'two may have work left'
+        for known in a.state.glob('*.left'):
+            known.unlink()
+        a.open(native)
+        assert not answered('t6'), 'a session of unknown past'
+
+
+def k28_gap():
+    """A message of the agent's own goes on after a silence, when the next
+    prompt is open already: it stays with its turn."""
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=200,wake_gap=4500,wake_text=PRIVATE_A]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = a.run('t2', 'Another thing [fixture:slow=3000]')
+        assert len(answer(got)) == 1 and 'Another thing' in answer(got)[0] and 'VATE_A' not in answer(got)[0], got
+        assert a.late() == [('t1', 'Looking'), ('t1', 'PRI'), ('t1', 'VATE_A')], a.late()
+
+
 def k28_kept():
     """The core dies with a prompt waiting for the agent's own turn."""
     def left(a, native, tid, text, then=()):
@@ -1271,6 +1340,11 @@ def k29():
             got = a.run(tid, f'{tid} [fixture:{how}]')
             assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
         assert a.run('t6', 'D [fixture:refuse=Rate limit reached (429)]') == {'result': 'uncertain'}, a.seen
+        quoted = f'The log says: {said}'
+        assert a.run('t7', f'E [fixture:refuse={quoted}]') == {'result': 'uncertain'}, a.seen
+        # It may have run the command it was allowed.
+        got = a.run('t8', 'F [fixture:asked_quota]')
+        assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
 
 
 def k30():
@@ -1322,10 +1396,13 @@ def main():
                      ('K23 a Codex approval request is declined', k23),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
                      ('K25 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k25),
+                     ('K25 nothing is granted before the session is set up', k25_early),
                      ('K26 Antigravity has its identity at system rank, also after a resume', k26),
                      ('K27 Antigravity runs the chosen model and effort', k27),
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
+                     ('K28 what may be another person\'s report is kept, not answered', k28_private),
+                     ('K28 a message of its own that pauses stays with its turn', k28_gap),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
                      ('K30 images reach Antigravity', k30)]:

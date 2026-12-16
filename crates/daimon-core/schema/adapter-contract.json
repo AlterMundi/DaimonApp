@@ -1873,6 +1873,13 @@
           "$ref": "#/$defs/OriginalId",
           "description": "The original."
         },
+        "place": {
+          "description": "Names where the answer goes and who may read it there (1.8, #1629):\nequal names, equal readers. Absent: not known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "text": {
           "description": "Text.",
           "type": "string"

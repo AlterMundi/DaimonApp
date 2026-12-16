@@ -83,8 +83,14 @@ cannot act out.
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
-   owner. Only its exact quota sentence, before any activity, is a refusal
-   that may be sent again.
+   owner. ACP does not say what a text answers either, so while a prompt is
+   open its text is the answer only if every turn that ran a tool in the
+   session was asked by the same author for the same readers (`place` of the
+   input, contract 1.8), or by the system (an alert); otherwise all of it is
+   kept, also after a restart, and the turn counts as unanswered.
+   Nothing is granted before the session is set up. Only its exact quota
+   sentence, before any activity or grant, is a refusal that may be sent
+   again.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server and a fake ACP agent. Each acts out the directives

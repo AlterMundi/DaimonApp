@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{Args, End, Server};
+use daimon_core::contract::TurnInput;
 use daimon_core::model::Attachment;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -31,7 +33,7 @@ const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// any activity for it. Only a proven refusal may be sent again by itself.
 pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> End {
     let message = error["message"].as_str().unwrap_or_default();
-    if message.len() <= MAX_QUOTA_MESSAGE && message.contains(QUOTA_REFUSAL) {
+    if message.len() <= MAX_QUOTA_MESSAGE && is_quota(message) {
         let reset = instant(message);
         return End::Quota {
             reset: if worked {
@@ -45,6 +47,47 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
     match super::quota(error) {
         Some(End::Busy) if !worked => End::Busy,
         _ => End::Failed(format!("session/prompt: {error}")),
+    }
+}
+
+/// The refusal itself, with at most its reset behind it: not a text that
+/// quotes it.
+fn is_quota(message: &str) -> bool {
+    let Some(rest) = message.trim().strip_prefix(QUOTA_REFUSAL) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let resets = ["It resets at ", "Quota resets at ", "Resets at "];
+    rest.is_empty() || (resets.iter().any(|r| rest.starts_with(r)) && !rest.contains('\n'))
+}
+
+/// Who asked for a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Asker {
+    /// The one person or conversation who wrote it. None: the system did (an
+    /// alert, an inbox), for nobody in particular.
+    pub(crate) author: Option<String>,
+    /// Where the answer goes and who reads it.
+    place: String,
+}
+
+impl Asker {
+    /// None when it is not one, or not known.
+    pub(crate) fn of(inputs: &[TurnInput]) -> Option<Self> {
+        let place = inputs.first()?.place.clone()?;
+        let mut author = None;
+        for i in inputs {
+            // A module also carries the requests and results of other sessions.
+            let module = i.author.strip_prefix("module:");
+            let system = i.author == "core" || module.is_some_and(|m| !m.starts_with("session_"));
+            let written = (!system).then(|| i.author.clone());
+            let another = written.is_some() && author.is_some() && author != written;
+            if another || i.place.as_ref() != Some(&place) {
+                return None;
+            }
+            author = author.or(written);
+        }
+        Some(Self { author, place })
     }
 }
 
@@ -195,7 +238,8 @@ pub(crate) fn identity(init: &Value, text: &str) -> Result<Value, String> {
 /// With an owner's list, whether this tool call may run: the agent's own
 /// tools, and of MCP only what the list gives. The agent names an MCP tool
 /// `mcp_SERVER_TOOL`, or calls it through `call_mcp_tool`; a malformed call of
-/// that is never taken for a tool of its own.
+/// that is never taken for a tool of its own, and a name that can be read as
+/// tools of several servers needs the grant of each.
 pub(crate) fn allowed(call: &Value, servers: &[Server]) -> bool {
     let gives = |s: &Server, tool: &str| s.tools.is_empty() || s.tools.iter().any(|t| t == tool);
     match call["name"].as_str() {
@@ -209,11 +253,11 @@ pub(crate) fn allowed(call: &Value, servers: &[Server]) -> bool {
             arguments && servers.iter().any(|s| s.name == server && gives(s, tool))
         }
         Some(name) => name.strip_prefix("mcp_").is_none_or(|rest| {
-            servers.iter().any(|s| {
-                rest.strip_prefix(s.name.as_str())
-                    .and_then(|r| r.strip_prefix('_'))
-                    .is_some_and(|tool| gives(s, tool))
-            })
+            let mut read = servers.iter().filter_map(|s| {
+                let tool = rest.strip_prefix(s.name.as_str())?.strip_prefix('_')?;
+                Some(gives(s, tool))
+            });
+            read.next() == Some(true) && read.all(|given| given)
         }),
         None => false,
     }

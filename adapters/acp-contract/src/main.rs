@@ -14,7 +14,10 @@
 //!
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
-//! meanwhile waits for its end, so that each text keeps its one owner.
+//! meanwhile waits for its end, so that each text keeps its one owner. ACP
+//! does not say what a text answers, so text that comes while a prompt is open
+//! is its answer only when no other person can have work left here; any other
+//! is kept.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +34,8 @@ use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, Spend};
 use serde_json::{Value, json};
+
+use antigravity::Asker;
 
 const START: Duration = Duration::from_secs(60);
 const AGENTS: [&str; 5] = ["qwen", "goose", "antigravity", "muse", "minimax"];
@@ -59,6 +64,27 @@ enum Origin {
     Unknown,
 }
 
+impl Origin {
+    fn tool(&self) -> Option<String> {
+        match self {
+            Self::Turn(tool) => Some(tool.clone()),
+            Self::Nothing | Self::Unknown => None,
+        }
+    }
+}
+
+/// What the agent may do when it asks.
+#[derive(Default)]
+enum Grants {
+    /// Nothing: its session is not set up.
+    #[default]
+    Nothing,
+    /// Everything: the owner listed no MCP servers.
+    All,
+    /// Its own tools, and those of the servers it runs with.
+    Listed(Vec<Server>),
+}
+
 #[derive(Default)]
 struct Acp {
     antigravity: bool,
@@ -67,8 +93,7 @@ struct Acp {
     meta: Value,
     /// The model in use, by the agent's own configuration.
     model: String,
-    /// The MCP servers the agent runs with, when the owner listed them.
-    granted: Option<Vec<Server>>,
+    grants: Grants,
     http: bool,
     outside: Option<Outside>,
     /// The committed prompt that waits for the end of that turn, and whether
@@ -77,6 +102,13 @@ struct Acp {
     withdrawn: bool,
     origin: Origin,
     turn_ran_tool: bool,
+    asker: Option<Asker>,
+    /// Who asked for the turns of this session that ran a tool, and may have
+    /// work left here. None when it is not known. Kept in `left_path`.
+    left: Option<Vec<Asker>>,
+    left_path: PathBuf,
+    /// The messages of the agent's own turns, each with the tool its turn is of.
+    own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
     proc: Option<Proc>,
     session: String,
@@ -92,6 +124,11 @@ struct Acp {
     started: bool,
     history: Vec<String>,
     user_count: u64,
+}
+
+/// Beside the journal of the session.
+fn left_path(kit: &Kit, session: &str) -> PathBuf {
+    Journal::path(&kit.args.state_dir, session).with_extension("left")
 }
 
 fn quota(error: &Value) -> Option<End> {
@@ -179,17 +216,20 @@ impl Acp {
         }
     }
 
-    fn answer_request(&mut self, v: &Value) {
+    /// Answers a request of the agent; true when that lets a tool run.
+    fn answer_request(&mut self, v: &Value) -> bool {
+        let mut granted = false;
         let reply = if v["method"] == "session/request_permission" {
             let call = &v["params"]["toolCall"];
-            let refuse = self
-                .granted
-                .as_ref()
-                .is_some_and(|g| !antigravity::allowed(call, g));
-            let (once, any) = if refuse {
-                ("reject_once", "reject")
-            } else {
+            let allow = match &self.grants {
+                Grants::Nothing => false,
+                Grants::All => true,
+                Grants::Listed(servers) => antigravity::allowed(call, servers),
+            };
+            let (once, any) = if allow {
                 ("allow_once", "allow")
+            } else {
+                ("reject_once", "reject")
             };
             let options = v["params"]["options"]
                 .as_array()
@@ -200,6 +240,7 @@ impl Acp {
                     .iter()
                     .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(any)))
             });
+            granted = allow && pick.is_some();
             match pick {
                 Some(o) => {
                     json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "outcome": { "outcome": "selected", "optionId": o["optionId"] } } })
@@ -212,6 +253,7 @@ impl Acp {
             json!({ "jsonrpc": "2.0", "id": v["id"], "error": { "code": -32601, "message": "client operation unavailable" } })
         };
         self.send(&reply);
+        granted
     }
 
     /// The parameters of a `session/new` or `session/load`, and the MCP
@@ -241,7 +283,10 @@ impl Acp {
     /// The agent runs the session with these servers; `state` is its answer.
     fn serving(&mut self, kit: &mut Kit, offer: &Offer, state: Value) -> Result<(), String> {
         kit.mcp_applied(offer);
-        self.granted = kit.args.servers.is_some().then(|| offer.servers.clone());
+        self.grants = match kit.args.servers {
+            Some(_) => Grants::Listed(offer.servers.clone()),
+            None => Grants::All,
+        };
         if self.antigravity {
             self.configure(kit, state)?;
         }
@@ -293,6 +338,7 @@ impl Acp {
             extra.push("--include-default-customizations=false".to_string());
         }
         let p = kit.spawn(&extra, cwd)?;
+        self.grants = Grants::Nothing;
         self.proc = Some(p);
         let init = self
             .call(kit, "initialize", &json!({ "protocolVersion": 1, "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false } }), START)
@@ -337,6 +383,7 @@ impl Acp {
     fn reload(&mut self, kit: &mut Kit, cwd: &str) -> Result<(), Value> {
         self.origin = Origin::Unknown;
         self.outside = None;
+        self.own_messages.clear();
         self.load(kit, cwd, START)
     }
 
@@ -371,7 +418,10 @@ impl Acp {
                 self.message_id = id;
                 self.message
                     .push_str(u["content"]["text"].as_str().unwrap_or_default());
-                out.push(Native::Text(self.message.clone()));
+                out.push(match self.owned(self.message.clone()) {
+                    Native::Part(text) => Native::Text(text),
+                    _ => Native::Busy,
+                });
             }
             "tool_call" | "tool_call_update" => {
                 let id = u["toolCallId"].as_str().unwrap_or_default().to_string();
@@ -388,12 +438,7 @@ impl Acp {
                     // permission, and without a reason: the agent reads
                     // it as the person's own refusal.
                     out.push(Native::Unrefused);
-                    if !std::mem::replace(&mut self.turn_ran_tool, true) {
-                        self.origin = match self.origin {
-                            Origin::Nothing => Origin::Turn(id.clone()),
-                            _ => Origin::Unknown,
-                        };
-                    }
+                    self.may_leave_work(&id);
                 }
                 let over = matches!(u["status"].as_str(), Some("completed" | "failed"));
                 if !over || kind == "tool_call" {
@@ -408,11 +453,84 @@ impl Acp {
         }
     }
 
+    /// The open prompt runs this tool, or may: it can leave work that reports
+    /// later.
+    fn may_leave_work(&mut self, tool: &str) {
+        if std::mem::replace(&mut self.turn_ran_tool, true) {
+            return;
+        }
+        self.origin = match self.origin {
+            Origin::Nothing => Origin::Turn(tool.into()),
+            _ => Origin::Unknown,
+        };
+        if self.antigravity {
+            let left = self.left.take().zip(self.asker.clone());
+            self.left = left.map(|(mut left, asker)| {
+                if asker.author.is_some() && !left.contains(&asker) {
+                    left.push(asker);
+                }
+                left
+            });
+            self.save_left();
+        }
+    }
+
+    /// A session without this file has an unknown past.
+    fn save_left(&self) {
+        let saved = self.left.as_ref().is_some_and(|left| {
+            std::fs::write(&self.left_path, json!(left).to_string())
+                .inspect_err(|e| eprintln!("{}: {e}", self.left_path.display()))
+                .is_ok()
+        });
+        if !saved {
+            let _ = std::fs::remove_file(&self.left_path);
+        }
+    }
+
+    /// The message being written, as text of the turn it is proven to be of.
+    /// With a prompt open that is the prompt's only when nobody else can have
+    /// work left in the session.
+    fn owned(&self, text: String) -> Native {
+        if !self.antigravity || self.prompt.is_none() {
+            return Native::Part(text);
+        }
+        let own = self.message_id.as_ref();
+        if let Some(tool) = own.and_then(|id| self.own_messages.get(id)) {
+            let tool = tool.clone();
+            return Native::Elsewhere { tool, text };
+        }
+        let alone = self
+            .left
+            .as_ref()
+            .is_some_and(|left| left.iter().all(|who| Some(who) == self.asker.as_ref()));
+        if alone {
+            Native::Part(text)
+        } else {
+            Native::Elsewhere { tool: None, text }
+        }
+    }
+
     /// The message being written is whole.
     fn end_message(&mut self, out: &mut Vec<Native>) {
         let text = std::mem::take(&mut self.message);
         if !text.trim().is_empty() {
-            out.push(Native::Part(text));
+            out.push(self.owned(text));
+        }
+    }
+
+    /// The open prompt ends without an answer: a message cut by that stays a
+    /// draft of it, unless it is not proven to be its own.
+    fn cut_message(&mut self, out: &mut Vec<Native>) {
+        if matches!(self.owned(String::new()), Native::Elsewhere { .. }) {
+            self.end_message(out);
+        }
+    }
+
+    /// The agent works on our prompt: it reached the model.
+    fn reached(&mut self, out: &mut Vec<Native>) {
+        if let Some((_, prompt)) = self.prompt.as_ref().filter(|_| !self.started) {
+            out.push(Native::Prompted(prompt.clone()));
+            self.started = true;
         }
     }
 
@@ -431,10 +549,10 @@ impl Acp {
             }
             self.message.clear();
             self.message_id = None;
-            out.push(Native::Woken(match &self.origin {
-                Origin::Turn(tool) => Some(tool.clone()),
-                Origin::Nothing | Origin::Unknown => None,
-            }));
+            out.push(Native::Woken(self.origin.tool()));
+        }
+        if let Some(id) = u["messageId"].as_str() {
+            self.own_messages.insert(id.into(), self.origin.tool());
         }
         let o = self.outside.get_or_insert_with(|| Outside {
             tools: HashSet::new(),
@@ -509,6 +627,10 @@ impl Backend for Acp {
                 return Err("the agent cannot load a session".into());
             }
             self.session.clone_from(id);
+            self.left_path = left_path(kit, id);
+            self.left = std::fs::read(&self.left_path)
+                .ok()
+                .and_then(|left| serde_json::from_slice(&left).ok());
             self.reload(kit, &req.workspace)
                 .map_err(|e| format!("session/load: {e}"))?;
         } else {
@@ -521,6 +643,11 @@ impl Backend for Acp {
                 .ok_or("session/new returned no session")?
                 .to_string();
             self.serving(kit, &offer, r)?;
+            if self.antigravity {
+                self.left_path = left_path(kit, &self.session);
+                self.left = Some(Vec::new());
+                self.save_left();
+            }
         }
         Ok(self.session.clone())
     }
@@ -545,6 +672,7 @@ impl Backend for Acp {
         if self.antigravity {
             let attached = inputs.iter().flat_map(|i| &i.attachments);
             self.images = antigravity::images(&kit.args, attached)?;
+            self.asker = Asker::of(inputs);
         }
         Ok(())
     }
@@ -598,31 +726,35 @@ impl Backend for Acp {
         }
         let mut out = Vec::new();
         if v.get("method").is_some() && v.get("id").is_some() {
-            self.answer_request(&v);
+            if v["method"] == "session/request_permission" {
+                self.reached(&mut out);
+            }
+            if self.answer_request(&v) && self.prompt.is_some() {
+                // Whether the tool ran may never be told.
+                out.push(Native::Work(Spend::default()));
+                let call = &v["params"]["toolCall"];
+                self.may_leave_work(call["toolCallId"].as_str().unwrap_or_default());
+            }
             return out;
         }
         if v["method"] == "session/update" {
             let u = &v["params"]["update"];
-            let Some((_, prompt)) = self.prompt.clone() else {
+            if self.prompt.is_none() {
                 // Only Antigravity is known to send nothing old here.
                 if self.antigravity {
                     self.own_turn(u, &mut out);
                 }
                 return out;
-            };
+            }
             let kind = u["sessionUpdate"].as_str().unwrap_or_default();
-            if !self.started
-                && !matches!(
-                    kind,
-                    "available_commands_update"
-                        | "current_mode_update"
-                        | "session_info_update"
-                        | "usage_update"
-                )
-            {
-                // The agent is working on our prompt: it reached the model.
-                self.started = true;
-                out.push(Native::Prompted(prompt));
+            if !matches!(
+                kind,
+                "available_commands_update"
+                    | "current_mode_update"
+                    | "session_info_update"
+                    | "usage_update"
+            ) {
+                self.reached(&mut out);
             }
             if kind == "user_message_chunk" {
                 out.push(Native::Prompted(
@@ -645,13 +777,13 @@ impl Backend for Acp {
             return out;
         }
         if self.prompt.as_ref().is_some_and(|(p, _)| *p == id) {
-            let (_, prompt) = self.prompt.take().unwrap_or_default();
-            if !self.started {
-                out.push(Native::Prompted(prompt));
-            }
+            let worked = self.started;
+            self.reached(&mut out);
             if let Some(e) = v.get("error") {
+                self.cut_message(&mut out);
+                self.prompt = None;
                 out.push(Native::Ended(if self.antigravity {
-                    antigravity::refusal(e, self.started, &kit.args, &self.model)
+                    antigravity::refusal(e, worked, &kit.args, &self.model)
                 } else {
                     // Refused: the kit reports it before work only when no text or
                     // tool came first, uncertain otherwise.
@@ -660,6 +792,7 @@ impl Backend for Acp {
                 return out;
             }
             self.end_message(&mut out);
+            self.prompt = None;
             out.push(Native::Ended(match v["result"]["stopReason"].as_str() {
                 Some("cancelled") => End::Interrupted,
                 Some("end_turn") => End::Completed,
@@ -685,6 +818,8 @@ impl Backend for Acp {
             self.proc = None;
             let mut out = Vec::new();
             self.end_own_turn(&mut out);
+            self.cut_message(&mut out);
+            self.prompt = None;
             if self.held.take().is_some() {
                 // It never left the adapter.
                 out.push(Native::Ended(End::Unavailable));

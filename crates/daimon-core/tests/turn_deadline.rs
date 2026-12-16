@@ -110,6 +110,25 @@ fn say_private(s: &mut Sim, text: &str) -> OriginalId {
 }
 
 #[test]
+fn inputs_for_the_same_readers_name_one_place() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let mut place = |private: bool| {
+        if private {
+            say_private(&mut s, "a question");
+        } else {
+            s.say("c1", "a question");
+        }
+        let (turn, inputs) = s.start(&sid);
+        s.complete(&sid, &turn, "an answer");
+        inputs[0].place.clone().expect("a place")
+    };
+    let (open, private) = (place(false), place(true));
+    assert_ne!(open, private);
+    assert_eq!((open, private), (place(false), place(true)));
+}
+
+#[test]
 fn a_turn_that_shows_work_outlives_the_deadline() {
     let mut s = Sim::new();
     let sid = s.conversation("c1", "alpha");
