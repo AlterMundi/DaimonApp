@@ -12,7 +12,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, Surface, TurnResult, Visibility,
+    ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Surface,
+    TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -529,6 +530,157 @@ fn consultations_opened_between_turns_are_bounded() {
     s.say("c1", "go on");
     let reply = by_token(&mut s, consult_c2());
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// Asks another conversation with the session's own capability.
+fn forward(s: &mut Sim, from: &str, to: &str) -> ControllerReply {
+    let token = s.core.controller_token(&c(from)).unwrap();
+    let t = s.t();
+    let ask = ControllerOp::Consult {
+        to: c(to),
+        question: "and you?".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Private,
+    };
+    let reply = s.core.controller(t, &token, ask).unwrap();
+    s.drain();
+    reply
+}
+
+/// Conversations that each may ask the next one.
+fn ring(s: &mut Sim, names: &[&str]) -> Vec<SessionId> {
+    let sids = names.iter().map(|n| s.conversation(n, "alpha")).collect();
+    for (i, name) in names.iter().enumerate() {
+        let t = s.t();
+        let next = c(names[(i + 1) % names.len()]);
+        s.core.set_reachable(t, &c(name), vec![next]).unwrap();
+    }
+    sids
+}
+
+fn nobody_paused(s: &Sim) -> bool {
+    let all = s.obs().conversations;
+    all.iter().all(|v| v.loop_paused.is_none())
+}
+
+fn all_answered(s: &Sim) -> bool {
+    let all = s.obs().consultations;
+    all.iter()
+        .all(|x| matches!(x.state, ConsultationState::Returned { .. }))
+}
+
+/// Conversations that forward every question while they serve it, two of
+/// them or a ring (#1679): the chain ends at its bound, also with two
+/// consultations a turn or a restart after every turn. Every question is
+/// answered and nobody is paused.
+#[test]
+fn a_chain_of_consultations_ends_at_its_bound() {
+    for (names, fan, restart) in [
+        (&["c1", "c2"][..], 1, false),
+        (&["c1", "c2"][..], 1, true),
+        (&["c1", "c2"][..], 2, false),
+        (&["c1", "c2", "c3"][..], 1, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+        let sids = ring(&mut s, names);
+        s.say("c1", "start");
+        s.serve(&sids[0], "started");
+        let reply = forward(&mut s, "c1", "c2");
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        let mut refused = 0;
+        let mut turns = 0;
+        while let Some(i) = sids.iter().position(|sid| {
+            s.sent
+                .iter()
+                .any(|(x, r)| x == sid && matches!(r, Request::Prepare { .. }))
+        }) {
+            turns += 1;
+            assert!(turns < 200, "{names:?} still run");
+            let (turn, _) = s.start(&sids[i]);
+            let obs = s.obs();
+            let served = obs.turns.iter().find(|t| t.id == turn).unwrap();
+            let asked = obs
+                .originals
+                .iter()
+                .any(|o| served.originals.contains(&o.id) && o.obligation.is_some());
+            for _ in 0..if asked { fan } else { 0 } {
+                match forward(&mut s, names[i], names[(i + 1) % names.len()]) {
+                    ControllerReply::Ok { .. } => {}
+                    ControllerReply::Refused { reason } => {
+                        assert_eq!(reason, ControllerRefusal::ConsultationChainTooLong);
+                        refused += 1;
+                    }
+                }
+            }
+            s.complete(&sids[i], &turn, "answered");
+            if restart {
+                let now = s.now + 10;
+                drop(s);
+                s = Sim::reopen(&path, limited(), caps(), now);
+                for sid in &sids {
+                    s.boot(sid);
+                }
+            }
+        }
+        let all = s.obs().consultations;
+        let limit = limited().consult_chain_limit;
+        assert!(refused > 0);
+        assert_eq!(all.iter().map(|x| x.depth).max(), Some(limit - 1));
+        if fan == 1 {
+            assert_eq!(all.len(), limit as usize, "{names:?}, restart {restart}");
+        }
+        assert!(all_answered(&s), "a question was not answered");
+        assert!(nobody_paused(&s));
+    }
+}
+
+/// A topic that forwards one question for each it is asked serves any number
+/// of them with no human in it: each is a short chain of its own.
+#[test]
+fn many_forwarded_questions_pause_nobody() {
+    let mut s = sim(caps());
+    let sids = ring(&mut s, &["c1", "c2", "c3"]);
+    for i in 0..200 {
+        s.say("c1", &format!("question {i}"));
+        let (turn, _) = s.start(&sids[0]);
+        consult(&mut s, &sids[0], &turn);
+        s.complete(&sids[0], &turn, "asked");
+        let (serving, _) = s.start(&sids[1]);
+        let reply = forward(&mut s, "c2", "c3");
+        assert!(
+            matches!(reply, ControllerReply::Ok { .. }),
+            "{i}: {reply:?}"
+        );
+        s.serve(&sids[2], &format!("c3 knows {i}"));
+        s.complete(&sids[1], &serving, &format!("c2 answers {i}"));
+        s.serve(&sids[1], "noted");
+        s.serve(&sids[0], "the answer");
+    }
+    assert!(nobody_paused(&s));
+    assert!(all_answered(&s));
+}
+
+/// Asking again from a return's turn is the same step of the chain: it
+/// neither restarts the chain nor makes it longer.
+#[test]
+fn a_return_keeps_its_place_in_the_chain() {
+    let mut s = sim(caps());
+    let sids = ring(&mut s, &["c1", "c2", "c3"]);
+    s.say("c1", "ask c2");
+    let (turn, _) = s.start(&sids[0]);
+    consult(&mut s, &sids[0], &turn);
+    s.complete(&sids[0], &turn, "asked");
+    let (turn, _) = s.start(&sids[1]);
+    forward(&mut s, "c2", "c3");
+    s.complete(&sids[1], &turn, "c2 answers");
+    s.serve(&sids[2], "c3 answers");
+    s.start(&sids[1]);
+    let reply = forward(&mut s, "c2", "c3");
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    let depths: Vec<u32> = s.obs().consultations.iter().map(|x| x.depth).collect();
+    assert_eq!(depths, [0, 1, 1]);
 }
 
 /// The notice of a pause is the conversation's: a handover waits for it (as

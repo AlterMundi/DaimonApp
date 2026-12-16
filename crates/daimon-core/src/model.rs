@@ -822,10 +822,19 @@ pub struct Consultation {
     /// resume. Set in the stop's own transaction; never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain_revoked: bool,
+    /// How many consultations led to this one, each opened while serving the
+    /// one before (#1679).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub depth: u32,
     /// The consulted side's harness stopped `result` early (#1637): the
     /// return says so after the authored `answer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_early: Option<EarlyStop>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Goal status.

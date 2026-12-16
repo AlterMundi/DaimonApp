@@ -251,6 +251,10 @@ pub enum ControllerRefusal {
     /// The human stopped the conversation, the loop brake paused it, or its
     /// goal is paused: a human message or decision comes first (1.4, #1636).
     Paused,
+    /// The question this turn serves already comes from a chain of as many
+    /// consultations as are allowed, each opened to serve the one before:
+    /// answer it without forwarding it (1.7, #1679).
+    ConsultationChainTooLong,
 }
 
 /// How the harness answered a steer.

@@ -703,7 +703,12 @@ count again and lifts the pause; a consultation's return does so for
 continuations unless it repeats the previous return, and never for the rounds.
 A round is charged to the turn that runs, once, whatever turn the call names;
 a consultation opened while none runs is a round of its own, refused
-`paused` once a bound is spent. The outcome of a continuation that began
+`paused` once a bound is spent. Forwarding a question while serving it is no
+round, so a conversation may do that for any number of separate questions. What
+is bounded is the chain (#1679): each consultation keeps how many led to it
+(`depth`), and after `consult_chain_limit` (5; a real chain is a few hops) the
+next is refused `consultation_chain_too_long`. Nobody is paused, and the
+questions under way are still answered. The outcome of a continuation that began
 before the count started again (a correction reached it) is not counted. A
 session neither replaces nor clears a paused goal (`paused`): the human
 resumes it first. In a stopped or stopping conversation it neither consults

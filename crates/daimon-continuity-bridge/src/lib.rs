@@ -1419,6 +1419,7 @@ fn carry_more(
             // a stop recorded there already ended its chain on that side.
             goal_revision: None,
             chain_revoked: false,
+            depth: 0,
             stopped_early: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
