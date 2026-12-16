@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JTurn, Journal};
-use crate::{bridge, mcp, render};
+use crate::{bridge, launch, mcp, render};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
@@ -592,6 +592,12 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             socket,
             placeholders,
         }) => mcp::main(&socket, &placeholders),
+        Ok(Mode::McpExec {
+            command,
+            env,
+            tools,
+        }) => launch::main(&command, &env, &tools),
+        Ok(Mode::Checked) => 0,
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Adapter(args)) => run(backend, args),
         Err(e) => {

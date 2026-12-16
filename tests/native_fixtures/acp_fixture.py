@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark
+from directives import Native, compose, controller, owner_servers, parse, soak_mark
 
 
 class Agent:
@@ -65,6 +65,7 @@ class Agent:
         for s in p.get('mcpServers') or []:
             if s.get('name') == 'daimon':
                 self.mcp = (s['command'], s.get('args', []))
+        owner_servers(self.state, {s['name']: s for s in p.get('mcpServers') or []})
 
     def run(self):
         while True:

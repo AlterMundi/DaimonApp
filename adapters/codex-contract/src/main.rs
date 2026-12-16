@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc, SteerAnswer};
+use daimon_adapter_kit::{
+    Backend, End, Journal, Kit, Native, OpenReq, Proc, SteerAnswer, Transport,
+};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
 use daimon_core::model::GoalStatus;
@@ -213,11 +215,24 @@ impl Codex {
     }
 
     fn thread_params(kit: &Kit, req: &OpenReq, cwd: &str) -> Value {
+        let servers: serde_json::Map<String, Value> = kit
+            .mcp_servers("codex", true, &req.mcp)
+            .into_iter()
+            .map(|s| {
+                let config = match s.transport {
+                    Transport::Stdio { command, args } => {
+                        json!({ "command": command, "args": args })
+                    }
+                    Transport::Http { url } => json!({ "url": url }),
+                };
+                (s.name, config)
+            })
+            .collect();
         let mut p = json!({
             "cwd": cwd,
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
-            "config": { "mcp_servers": { "daimon": { "command": req.mcp[0], "args": &req.mcp[1..] } } },
+            "config": { "mcp_servers": servers },
         });
         if !req.identity.is_empty() {
             p["developerInstructions"] = json!(req.identity);

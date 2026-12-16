@@ -70,6 +70,9 @@ cannot act out.
    with `--env`; helpers the harness launches (MCP server, hooks) find the
    adapter only through the socket path and placeholders in their own
    arguments.
+8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
+   its custody checks; an adapter only writes it in its harness's format
+   ([core-rewrite-entry](../core-rewrite-entry.md)).
 
 ## Consequences
 

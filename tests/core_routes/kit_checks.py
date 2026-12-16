@@ -25,9 +25,18 @@ K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
 K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
+K9  One owner's list of MCP servers (#1630) reaches the harness on every route
+    that consumes it: a listed server is started by the harness with its secret
+    and only its allowed tools; one that fails custody, lacks its secret or its
+    program, or is for another harness is not there, the reason is reported by
+    name, the turn runs, and the secret is in no file, output or command line.
+K10 A malformed list, or one that takes the controller's name, refuses the
+    start of the adapter and of the production entry, with the reason.
+K11 The production entry reports the servers left out in its health.
 
 usage: kit_checks.py TARGET_DIR
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -39,17 +48,18 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
-from routes import adapter_args, program
+from routes import FIXTURE, ROUTES, adapter_args, program
 
 TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness):
-        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTE_PROFILE[route],
-                                   '--state-dir', state, *adapter_args(route)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL):
+        self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
+                                   '--state-dir', state, *adapter_args(route), *extra],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={})
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -415,6 +425,121 @@ def k8():
     codex_turns(body)
 
 
+TOKEN = 'kit-k9-value-' + os.urandom(8).hex()
+MCP_SERVER = str(pathlib.Path(FIXTURE).with_name('mcp_server.py'))
+# claude-sdk: its configuration is written in main.rs, which #1674 is changing.
+MCP_ROUTES = [r for r in ROUTES if r != 'claude-sdk']
+
+
+def owner_list(root, servers):
+    path = root / 'mcp-list.json'
+    path.write_text(json.dumps({'servers': servers}))
+    path.chmod(0o600)
+    return str(path)
+
+
+def listed(root):
+    token, shared = root / 'token', root / 'shared-binding'
+    for p, mode in ((token, 0o600), (shared, 0o644)):
+        p.write_text(TOKEN + '\n')
+        p.chmod(mode)
+    server = {'command': sys.executable, 'args': [MCP_SERVER]}
+    return [{'name': 'good', **server, 'env': {'TOKEN': {'file': str(token)}}, 'tools': ['digest'],
+             'harnesses': ['claude', 'codex', 'qwen', 'goose', 'antigravity', 'muse', 'minimax']},
+            {'name': 'plain', **server},
+            {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
+            {'name': 'exposed', 'command': sys.executable, 'args': [MCP_SERVER, str(shared)],
+             'custody': {'kind': 'private_file', 'path': str(shared)}},
+            {'name': 'secretless', **server, 'env': {'TOKEN': {'file': str(root / 'absent')}}},
+            {'name': 'gone', 'command': str(root / 'no-such-program')}]
+
+
+def k9(route):
+    harness = {'claude-console': 'claude'}.get(route, route.removeprefix('acp-'))
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    other = next(h for h in ('codex', 'qwen') if h != harness)
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': [other]}]
+    with open(root / 'stderr', 'w') as err:
+        w = Worker(route, str(state), route, ['--mcp-servers', owner_list(root, servers)], err)
+    try:
+        seen = []
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30, seen), 'did not open'
+        for r in turn('t1', 'Hello'):
+            w.send(r)
+        out = w.wait('outcome', 20, seen)
+        assert out and out['result']['result'] == 'completed', f'the turn did not run: {out}'
+        used = json.loads((state / 'mcp-used.json').read_text())
+        http = not route.startswith('acp-')  # the ACP fixture does not declare HTTP servers
+        assert set(used) == {'good', 'plain', *(['remote'] if http else [])}, f'the harness got {sorted(used)}'
+        good = used['good']
+        assert good['digest'] == [True, hashlib.sha256(TOKEN.encode()).hexdigest()], 'the server did not get its secret'
+        assert good['tools'] == ['digest'] and good['other'] is None, f'a tool outside the list: {good}'
+        assert used['plain']['tools'] == ['digest', 'other'], used['plain']
+        report = json.loads((state / 'mcp-servers.json').read_text())
+        assert report['harness'] == harness, report
+        got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
+        assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env TOKEN'), ('gone', 'no-such-program'),
+                             *([] if http else [('remote', 'HTTP')])):
+            assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
+        kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+        assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(state)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def entry_config(root, servers):
+    path = root / 'entry.json'
+    path.write_text(json.dumps({
+        'dir': str(root / 'entry'), 'flag_store': str(root / 'flag.sqlite'), 'ready_file': str(root / 'ready.json'),
+        'adapter': {'program': program(TARGET, 'codex'), 'profile': 'app-server', 'args': adapter_args('codex'),
+                    'mcp_servers': owner_list(root, servers)},
+        'conversation': {'id': '100:8', 'name': 'Kit', 'harness': 'codex'}, 'telegram': 'http://127.0.0.1:9/bot',
+        'status': '127.0.0.1:0', 'human': '100', 'being': 'b', 'embodiment': 'e'}))
+    return [str(pathlib.Path(TARGET) / 'daimon-entry'), str(path)]
+
+
+def k10():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k10-'))
+    try:
+        for server, reason in (({'name': 'a', 'command': '/x', 'env': {'T': TOKEN}}, 'invalid value'),
+                               ({'name': 'a', 'command': '/x', 'typo': 1}, 'unknown field'),
+                               ({'name': 'daimon', 'command': '/x'}, 'belongs to the controller')):
+            adapter = [program(TARGET, 'codex'), '--mcp-servers', owner_list(root, [server])]
+            for cmd in (adapter, entry_config(root, [server])):
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode and reason in r.stderr and 'MCP server list' in r.stderr, f'{server["name"]}: {r}'
+                assert TOKEN not in r.stderr + r.stdout, 'the refusal repeats a value'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k11():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k11-'))
+    cmd = entry_config(root, listed(root))
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        end, health = time.time() + 30, {}
+        while not isinstance(health.get('mcp_servers'), dict) and time.time() < end:
+            time.sleep(0.1)
+            if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/health'
+                health = json.load(urllib.request.urlopen(url, timeout=5))
+        left = {s['name'] for s in health['mcp_servers']['servers'] if s['state'] == 'left_out'}
+        assert health['ok'] and left == {'exposed', 'secretless', 'gone'}, health
+    finally:
+        p.kill()
+        p.wait()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -426,7 +551,11 @@ def main():
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
-                     ('K8 a late answer to an earlier start leaves the next turn alone', k8)]:
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8),
+                     *((f'K9 {r}: the owner\'s MCP servers reach the harness, the rest are left out', lambda r=r: k9(r))
+                       for r in MCP_ROUTES),
+                     ('K10 a malformed MCP server list refuses the start', k10),
+                     ('K11 the entry\'s health names the MCP servers left out', k11)]:
         try:
             fn()
             print('PASS', name, flush=True)

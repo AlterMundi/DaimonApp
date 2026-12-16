@@ -80,6 +80,59 @@ review must be done before it is switched on in production:
   redelivery in the entry, after #1580 (which corrects that decision) is on
   master, in its own PR.
 
+## MCP servers of the owner (#1630)
+
+`adapter.mcp_servers` in the entry's configuration names one list of MCP
+servers for whatever harness serves the conversation; without the entry, the
+adapter takes it as `--mcp-servers FILE`. Only the owner's configuration
+selects them: no session, message or model can. The kit
+(`adapters/kit/src/servers.rs`) reads the list and each adapter only writes the
+result in its harness's own format. The file is JSON, private to the user
+(mode 0600):
+
+```json
+{"servers": [
+  {"name": "daimon_drive", "command": "/opt/daimon/bin/daimon-drive", "args": ["mcp"],
+   "env": {"DRIVE_TOKEN": {"file": "/opt/daimon/private/drive-token"}},
+   "tools": ["drive_whoami", "drive_search"], "harnesses": ["claude", "codex"]},
+  {"name": "dmk_recall", "command": "/opt/daimon/bin/recall-mcp",
+   "args": ["--binding", "/opt/daimon/private/dmk.json"],
+   "custody": {"kind": "dmk_recall", "binding": "/opt/daimon/private/dmk.json",
+               "being_ref": "BEING", "body_ref": "BODY"}},
+  {"name": "docs", "url": "https://mcp.example.org/mcp"}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | Letters, digits, `_` and `-`, no `__`, used once. `daimon` is the controller's and is refused |
+| `command`, `args` | A stdio server; the command is an absolute path. Arguments are visible on the host: no secrets there |
+| `url` | Instead of `command`: an HTTP server, `https` or loopback `http`, with no credentials. It takes none of the fields below except `harnesses` |
+| `env` | Variable → `{"file": PATH}`, never a value |
+| `tools` | Only these tools exist for the harness (default: all) |
+| `harnesses` | `claude`, `codex`, `qwen`, `goose`, `antigravity`, `muse`, `minimax` (default: all) |
+| `custody` | A check that must hold: `private_file` (`path`), `shared_skills` (`directory`), `dmk_recall` (`binding`, `being_ref`, `body_ref`), `home_publisher` (`credential`), `matrix_chat` (`connection`, `observation`, `being_ref`, `embodiment_id`, `incarnation_id`). They are the old engine's checks, and the server's command line must use what was checked |
+
+A server with `env` or `tools` is started through the adapter's own helper
+(`--mcp-exec`): it reads the files into that server's environment and filters
+its tools, so the harness, its configuration and every command line hold only
+paths. A reference is a file and not the name of a variable: the adapter's own
+environment is empty, and the harness's is readable by the model's tools.
+
+A malformed list refuses the start, with the reason and never a value. At each
+native start the servers are checked again; one whose program, secret or
+custody is missing, or that the harness cannot take, is left out and the
+conversation goes on. `GET /v1/health` gives the latest result in
+`mcp_servers` (the adapter writes it to `mcp-servers.json` in its state
+directory): `configured`, `left_out` with its `reason`, or `not_selected` for
+this harness. `configured` means the harness was given the server, not that it
+loaded it.
+
+Consumed by Codex, the ACP agents and the Claude console. **Claude's `sdk`
+profile does not consume it yet**: its health says `not reported by the
+adapter`. The change is one line in `mcp_config`
+(`adapters/claude-contract/src/main.rs`), with the `agent-sdk` profile (#1674).
+
 ## Telegram writes
 
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a

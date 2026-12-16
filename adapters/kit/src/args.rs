@@ -1,16 +1,22 @@
 //! Command line of an adapter and of its helper processes.
 //!
 //! `ADAPTER --profile P --state-dir D [--native PROGRAM] [--native-arg A]...
-//! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--test-faults]`
+//! [--version-arg A]... [--env K=V]... [--env-file K=PATH]... [--option K=V]... [--mcp-servers LIST] [--test-faults] [--check-config]`
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
 //! environment given with `--env` (F16).
 //!
+//! `--check-config` reads the configuration and exits: 0, or 2 with the reason.
+//!
 //! Helpers the harness launches (stripped of any environment):
-//! `ADAPTER --mcp SOCKET [--placeholder K=V]...` and `ADAPTER --hook SOCKET EVENT`.
+//! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`
+//! and `ADAPTER [--env-file K=PATH]... [--tool T]... --mcp-exec COMMAND [ARG]...`
+//! (an MCP server the owner selected, see [`crate::servers`]).
 
 use std::path::PathBuf;
+
+use crate::servers::Servers;
 
 /// The adapter's configuration.
 #[derive(Debug, Clone, Default)]
@@ -29,6 +35,8 @@ pub struct Args {
     pub version_args: Vec<String>,
     /// The harness's whole environment.
     pub env: Vec<(String, String)>,
+    /// The MCP servers the owner selected (`--mcp-servers`).
+    pub servers: Option<Servers>,
     /// Backend options.
     pub options: Vec<(String, String)>,
     /// Honour the worker-crash directives of the conformance suite.
@@ -58,6 +66,17 @@ pub enum Mode {
         /// Placeholders the helper was given.
         placeholders: Vec<(String, String)>,
     },
+    /// The configuration was read and is valid (`--check-config`).
+    Checked,
+    /// An MCP server the owner selected.
+    McpExec {
+        /// Its command line.
+        command: Vec<String>,
+        /// Its secrets.
+        env: Vec<(String, String)>,
+        /// Its allowed tools; all when empty.
+        tools: Vec<String>,
+    },
     /// A hook helper.
     Hook {
         /// Bridge socket.
@@ -86,6 +105,8 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     let mut placeholders = Vec::new();
     let mut mcp = None;
     let mut hook = None;
+    let mut check = false;
+    let mut tools = Vec::new();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -104,6 +125,16 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 let (k, path) = pair(&value()?)?;
                 let v = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
                 a.env.push((k, v.trim().to_string()));
+            }
+            "--mcp-servers" => a.servers = Some(Servers::load(&PathBuf::from(value()?))?),
+            "--check-config" => check = true,
+            "--tool" => tools.push(value()?),
+            "--mcp-exec" => {
+                return Ok(Mode::McpExec {
+                    command: it.cloned().collect(),
+                    env: a.env,
+                    tools,
+                });
             }
             "--option" => a.options.push(pair(&value()?)?),
             "--test-faults" => a.test_faults = true,
@@ -124,6 +155,9 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     }
     if let Some((socket, event)) = hook {
         return Ok(Mode::Hook { socket, event });
+    }
+    if check {
+        return Ok(Mode::Checked);
     }
     if !version_given {
         a.version_args.push("--version".into());

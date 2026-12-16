@@ -1,0 +1,311 @@
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::net::UnixListener;
+
+use super::*;
+
+fn parse(servers: &Value) -> Result<Servers, String> {
+    Servers::parse(json!({ "servers": servers }).to_string().as_bytes())
+}
+
+fn refused(server: &Value) -> String {
+    parse(&json!([server])).expect_err("the list must be refused")
+}
+
+fn private(dir: &Path, name: &str, content: &str) -> PathBuf {
+    use std::io::Write as _;
+    let path = dir.join(name);
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut f| f.write_all(content.as_bytes()))
+        .expect("fixture");
+    path
+}
+
+/// One server whose custody is checked against `args`.
+fn custody(custody: &Value, args: &[String]) -> Result<Server, String> {
+    let list =
+        parse(&json!([{ "name": "s", "command": "/bin/sh", "args": args, "custody": custody }]));
+    list.expect("valid list").0[0].ready(true, "/helper")
+}
+
+#[test]
+fn a_malformed_list_is_refused_naming_the_server() {
+    for (server, reason) in [
+        (json!({ "name": "a" }), "either command or url"),
+        (
+            json!({ "name": "a", "command": "/x", "url": "https://h" }),
+            "either command or url",
+        ),
+        (json!({ "name": "a", "command": "relative" }), "absolute"),
+        (json!({ "name": "a b", "command": "/x" }), "invalid name"),
+        (json!({ "name": "a__b", "command": "/x" }), "invalid name"),
+        (
+            json!({ "name": "a", "command": "/x", "typo": 1 }),
+            "unknown field",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "tools": [] }),
+            "tools",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "harnesses": ["cdoex"] }),
+            "unknown harness cdoex",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "env": { "T": {} } }),
+            "missing field `file`",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "custody": { "kind": "other" } }),
+            "unknown variant",
+        ),
+        (
+            json!({ "name": "a", "url": "http://example.org/mcp" }),
+            "https",
+        ),
+        (
+            json!({ "name": "a", "url": "http://127.0.0.1.example.org/" }),
+            "https",
+        ),
+        (
+            json!({ "name": "a", "url": "https://h/mcp", "tools": ["t"] }),
+            "need a command",
+        ),
+    ] {
+        let error = refused(&server);
+        assert!(error.contains(reason), "{server}: {error}");
+    }
+    let twice = json!([{ "name": "a", "command": "/x" }, { "name": "A", "command": "/y" }]);
+    assert!(parse(&twice).unwrap_err().contains("used twice"));
+}
+
+#[test]
+fn the_controllers_name_is_refused() {
+    for name in ["daimon", "Daimon"] {
+        let error = refused(&json!({ "name": name, "command": "/x" }));
+        assert!(error.contains("belongs to the controller"), "{error}");
+    }
+}
+
+#[test]
+fn a_value_written_in_place_of_its_reference_is_not_repeated() {
+    let value = "hunter2, expected";
+    for server in [
+        json!({ "name": "a", "command": "/x", "env": { "T": value } }),
+        json!({ "name": "a", "command": "/x", "env": value }),
+        json!({ "name": "a", "command": "/x", "env": { "T": { "value": value } } }),
+        json!({ "name": "a", "command": "/x", "env": { "T": { "file": value } } }),
+        json!({ "name": "a", "url": format!("https://u:{value}@h/") }),
+        json!({ "name": "a", "url": format!("https://h/?t={value}") }),
+    ] {
+        let error = refused(&server);
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+}
+
+#[test]
+fn secrets_stay_references_and_a_missing_one_leaves_the_server_out() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ready = |file: &Path| {
+        let list = parse(&json!([{ "name": "s", "command": "/bin/sh", "args": ["-c"],
+                                   "env": { "T": { "file": file } }, "tools": ["read"] }]));
+        list.expect("valid list").0[0].ready(true, "/helper")
+    };
+    let token = private(dir.path(), "token", "hunter2\n");
+    let variable = format!("T={}", token.display());
+    let expected = Transport::Stdio {
+        command: "/helper".into(),
+        args: [
+            "--env-file",
+            &variable,
+            "--tool",
+            "read",
+            "--mcp-exec",
+            "/bin/sh",
+            "-c",
+        ]
+        .map(String::from)
+        .to_vec(),
+    };
+    assert_eq!(ready(&token).expect("ready").transport, expected);
+    let gone = ready(&dir.path().join("gone")).unwrap_err();
+    assert!(gone.contains("env T") && gone.contains("gone"), "{gone}");
+    let empty = private(dir.path(), "empty", "\n");
+    assert!(ready(&empty).unwrap_err().contains("holds no value"));
+}
+
+#[test]
+fn file_custody_checks_owner_mode_and_links() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = private(dir.path(), "binding", "x");
+    let check = |p: &Path, arg: &Path| {
+        custody(
+            &json!({ "kind": "private_file", "path": p }),
+            &[arg.display().to_string()],
+        )
+    };
+    assert!(check(&path, &path).is_ok());
+    assert!(
+        check(&path, Path::new("/other"))
+            .unwrap_err()
+            .contains("not given")
+    );
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).expect("link");
+    assert!(check(&link, &link).is_err());
+    let second = dir.path().join("second");
+    std::fs::hard_link(&path, &second).expect("hard link");
+    assert!(
+        check(&path, &path)
+            .unwrap_err()
+            .contains("not a private file")
+    );
+    std::fs::remove_file(&second).expect("remove");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    assert!(
+        check(&path, &path)
+            .unwrap_err()
+            .contains("not a private file")
+    );
+
+    let skills = dir.path().join("skills");
+    std::fs::create_dir(&skills).expect("dir");
+    let check = |mode| {
+        std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(mode)).expect("mode");
+        custody(
+            &json!({ "kind": "shared_skills", "directory": skills }),
+            &[skills.display().to_string()],
+        )
+    };
+    assert!(check(0o755).is_ok());
+    assert!(
+        check(0o775)
+            .unwrap_err()
+            .contains("only this user can write")
+    );
+}
+
+#[test]
+fn memory_and_home_custody_check_the_binding() {
+    let dir = tempfile::tempdir().expect("dir");
+    let binding = private(
+        dir.path(),
+        "dmk",
+        &json!({ "schema": "hmk.deep-recall.binding/v1", "being_ref": "b", "body_ref": "body-1",
+                 "pools": [{ "name": "shared" }] })
+        .to_string(),
+    );
+    let check = |body: &str| {
+        custody(
+            &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body }),
+            &["--binding".into(), binding.display().to_string()],
+        )
+    };
+    assert!(check("body-1").is_ok());
+    assert!(
+        check("body-2")
+            .unwrap_err()
+            .contains("selected being and body")
+    );
+
+    let grant = |name: &str, expires: i64| {
+        let path = private(
+            dir.path(),
+            name,
+            &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0123456789abcdef01234567",
+                     "authorization": "hunter2", "expires": expires })
+            .to_string(),
+        );
+        custody(
+            &json!({ "kind": "home_publisher", "credential": path }),
+            &["--credential".into(), path.display().to_string()],
+        )
+    };
+    assert!(grant("live", 4_000_000_000).is_ok());
+    assert!(grant("old", 1).unwrap_err().contains("expired"));
+}
+
+#[test]
+fn matrix_custody_binds_the_grant_to_this_body() {
+    let dir = tempfile::tempdir().expect("dir");
+    let socket = dir.path().join("matrix.sock");
+    let _listener = UnixListener::bind(&socket).expect("socket");
+    let server = json!({ "body_ref": "r", "embodiment_id": "e", "incarnation_id": "i", "principal_id": "p" });
+    let client = |name: &str, methods: &Value| {
+        private(
+            dir.path(),
+            name,
+            &json!({ "schema": "dm.local.client-config/v3", "runtime_id": "rt", "expected_server": server,
+                     "capability": { "schema": "dm.local.capability/v2", "status": "active", "methods": methods,
+                                     "validity": { "mode": "until-revoked", "not_before_ms": 1 } } })
+            .to_string(),
+        )
+    };
+    let methods = json!([
+        "messaging.send",
+        "messaging.inbox",
+        "messaging.reply",
+        "messaging.delivery"
+    ]);
+    let observed = client("observed", &json!([]));
+    let observation = private(
+        dir.path(),
+        "observation",
+        &json!({ "source": { "being_ref": "b", "embodiment_id": "e" },
+                 "observation": { "client_config": observed, "socket": socket } })
+        .to_string(),
+    );
+    let connect = |name: &str, methods: &Value| {
+        let binding = private(
+            dir.path(),
+            &format!("{name}-binding"),
+            &json!({ "schema": "dm.agent-chat.binding/v1", "socket": socket,
+                     "client_config": client(&format!("{name}-client"), methods) })
+            .to_string(),
+        );
+        let command = [
+            "/usr/bin/python3",
+            "-I",
+            "-m",
+            "daimon_matrix.agent_chat",
+            "--binding",
+            &binding.display().to_string(),
+        ]
+        .map(String::from);
+        let file = private(dir.path(), name, &json!({ "command": command }).to_string());
+        (file, command.to_vec())
+    };
+    let check = |connection: &Path, command: &[String], incarnation: &str| {
+        let mut args = command.to_vec();
+        args.push("mcp".into());
+        custody(
+            &json!({ "kind": "matrix_chat", "connection": connection, "observation": observation,
+                     "being_ref": "b", "embodiment_id": "e", "incarnation_id": incarnation }),
+            &args,
+        )
+    };
+    let (own, command) = connect("own", &methods);
+    check(&own, &command, "i").expect("this body's grant");
+    assert!(
+        check(&own, &command, "other")
+            .unwrap_err()
+            .contains("not of the selected body")
+    );
+    // Another body's server behind this body's validated connection.
+    let (_, foreign) = connect("foreign", &methods);
+    assert!(
+        check(&own, &foreign, "i")
+            .unwrap_err()
+            .contains("does not run the validated")
+    );
+    let (wide, command) = connect("wide", &json!(["messaging.send", "admin.all"]));
+    assert!(
+        check(&wide, &command, "i")
+            .unwrap_err()
+            .contains("exactly the messaging methods")
+    );
+}

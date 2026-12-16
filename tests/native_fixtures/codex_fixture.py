@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark, strip, working
+from directives import Native, compose, controller, owner_servers, parse, soak_mark, strip, working
 
 
 class AppServer:
@@ -81,6 +81,7 @@ class AppServer:
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
+        owner_servers(self.state, servers)
         if params.get('cwd'):
             self.cwd = params['cwd']
 

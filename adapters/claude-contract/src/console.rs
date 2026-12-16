@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
+use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, Transport, bridge};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -27,6 +27,24 @@ pub struct Console {
     parts_since_prompt: usize,
     seq: u64,
     ticks: u32,
+}
+
+/// Claude Code's MCP configuration with the controller and the owner's servers.
+pub fn mcp_servers(kit: &Kit, req: &OpenReq) -> Value {
+    let servers: serde_json::Map<String, Value> = kit
+        .mcp_servers("claude", true, &req.mcp)
+        .into_iter()
+        .map(|s| {
+            let config = match s.transport {
+                Transport::Stdio { command, args } => {
+                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+                }
+                Transport::Http { url } => json!({ "type": "http", "url": url }),
+            };
+            (s.name, config)
+        })
+        .collect();
+    json!({ "mcpServers": servers })
 }
 
 fn quote(s: &str) -> String {
@@ -311,6 +329,12 @@ impl Console {
         ));
         std::fs::write(&path, settings.to_string()).map_err(|e| e.to_string())?;
         self.args = crate::common_args(kit, req, &native, req.started)?;
+        // common_args wrote the controller alone; the `sdk` profile still
+        // starts with that (#1630, #1674).
+        if let Some(i) = self.args.iter().position(|a| a == "--mcp-config") {
+            std::fs::write(&self.args[i + 1], mcp_servers(kit, req).to_string())
+                .map_err(|e| e.to_string())?;
+        }
         self.args.push("--settings".into());
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);

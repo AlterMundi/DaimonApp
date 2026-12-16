@@ -105,6 +105,10 @@ pub(crate) struct AdapterFile {
     profile: String,
     #[serde(default)]
     args: Vec<String>,
+    /// The owner's list of MCP servers for the harness, read by the adapter
+    /// (`--mcp-servers`).
+    #[serde(default)]
+    mcp_servers: Option<PathBuf>,
 }
 
 /// The conversation this entry serves.
@@ -166,7 +170,43 @@ impl Launcher for EntryLauncher {
             .arg(&self.state_dir)
             .args(&self.adapter.args)
             .env_clear();
+        if let Some(list) = &self.adapter.mcp_servers {
+            cmd.arg("--mcp-servers").arg(list);
+        }
         Some(cmd)
+    }
+}
+
+impl EntryLauncher {
+    /// With an owner's MCP list, the adapter checks its configuration before
+    /// anything starts: a malformed list refuses the start.
+    fn check(&self, harness: &str) -> Result<(), String> {
+        if self.adapter.mcp_servers.is_none() {
+            return Ok(());
+        }
+        let out = self
+            .command(&SessionId::new("check"), &HarnessName::new(harness))
+            .ok_or("no adapter")?
+            .arg("--check-config")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("adapter {}: {e}", self.adapter.program.display()))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "adapter configuration: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+
+    /// Where the adapter reports, at each native start, which of the owner's
+    /// MCP servers it configured and why it left others out.
+    fn mcp_report(&self) -> Option<PathBuf> {
+        self.adapter
+            .mcp_servers
+            .as_ref()
+            .map(|_| self.state_dir.join("mcp-servers.json"))
     }
 }
 
@@ -393,6 +433,11 @@ fn writer_lock(
 
 fn run(config: Config) -> Result<(), String> {
     std::fs::create_dir_all(&config.dir).map_err(|e| e.to_string())?;
+    let launcher = EntryLauncher {
+        adapter: config.adapter.clone(),
+        state_dir: config.dir.join("adapter"),
+    };
+    launcher.check(&config.conversation.harness)?;
     let key = ConversationKey::new(&config.conversation.id);
     // One writer per conversation key, before anything else: a second entry
     // for the same key (whatever its directory) refuses to start. The lock
@@ -424,10 +469,10 @@ fn run(config: Config) -> Result<(), String> {
     let mut core = Core::open(core_store, core_config(&config), Timestamp::now())
         .map_err(|e| e.to_string())?;
     prepare(&mut core, &config, seed_text(&config)?).map_err(|e| e.to_string())?;
-    let launcher = EntryLauncher {
-        adapter: config.adapter.clone(),
-        state_dir: config.dir.join("adapter"),
-    };
+    let mcp_report = launcher.mcp_report();
+    if let Some(stale) = &mcp_report {
+        let _ = std::fs::remove_file(stale);
+    }
     let mut host = Host::new(core, Box::new(launcher), Box::new(SystemClock));
     let handle = host.handle();
     let config = Arc::new(config);
@@ -444,7 +489,11 @@ fn run(config: Config) -> Result<(), String> {
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     {
         let handle = handle.clone();
-        std::thread::spawn(move || http::serve(&listener, move |req| status(&handle, req)));
+        std::thread::spawn(move || {
+            http::serve(&listener, move |req| {
+                status(&handle, mcp_report.as_deref(), req)
+            });
+        });
     }
     let mut ready = std::fs::File::create(&config.ready_file).map_err(|e| e.to_string())?;
     let _ = writeln!(
@@ -455,9 +504,26 @@ fn run(config: Config) -> Result<(), String> {
     host.run(|| false).map_err(|e| e.to_string())
 }
 
-fn status(handle: &HostHandle, req: &http::Request) -> (u16, String) {
+/// The entry serves with or without the owner's MCP servers: one left out is
+/// named here with its reason and `ok` stays true.
+fn health(mcp_report: Option<&std::path::Path>) -> serde_json::Value {
+    let mut health = json!({ "ok": true });
+    if let Some(path) = mcp_report {
+        health["mcp_servers"] = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!("not reported by the adapter"));
+    }
+    health
+}
+
+fn status(
+    handle: &HostHandle,
+    mcp_report: Option<&std::path::Path>,
+    req: &http::Request,
+) -> (u16, String) {
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/health") => (200, json!({ "ok": true }).to_string()),
+        ("GET", "/v1/health") => (200, health(mcp_report).to_string()),
         ("GET", "/v1/observe") => {
             match call(handle, |core, _| serde_json::to_value(core.observe())) {
                 Some(Ok(v)) => (200, v.to_string()),

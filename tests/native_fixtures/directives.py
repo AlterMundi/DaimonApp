@@ -116,6 +116,27 @@ class Mcp:
             self.proc.kill()
 
 
+def owner_servers(state, servers):
+    """Uses every MCP server of the configuration the harness got, besides the
+    controller, as a harness would; what it found goes to mcp-used.json."""
+    used = {}
+    for name, spec in servers.items():
+        if name == 'daimon':
+            continue
+        if spec.get('url'):
+            used[name] = {'url': spec['url']}
+            continue
+        m = Mcp(spec['command'], spec.get('args', []))
+        try:
+            used[name] = {'command': [spec['command'], *spec.get('args', [])],
+                          'tools': [t['name'] for t in (m.call('tools/list', {}) or {}).get('tools', [])],
+                          'digest': m.tool('digest', {}), 'other': m.call('tools/call', {'name': 'other', 'arguments': {}})}
+        finally:
+            m.close()
+    if used:
+        (pathlib.Path(state) / 'mcp-used.json').write_text(json.dumps(used))
+
+
 def controller(mcp_spec, d, prompt):
     """The model's controller calls a directive asks for; returns what the
     answer says about them."""
