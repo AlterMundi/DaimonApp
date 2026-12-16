@@ -34,6 +34,27 @@ impl Sdk {
             "--replay-user-messages".into(),
             "--include-partial-messages".into(),
         ];
+        // The Agent SDK profile: the bridge takes the same lines and
+        // arguments, plus where the SDK and the Claude executable are.
+        if kit.args.profile == "agent-sdk" {
+            let module = kit
+                .args
+                .option("agent-sdk")
+                .ok_or("the agent-sdk profile needs the option agent-sdk (the SDK module)")?;
+            let claude = kit
+                .args
+                .option("claude")
+                .ok_or("the agent-sdk profile needs the option claude (the Claude executable)")?;
+            extra.splice(
+                0..0,
+                [
+                    "--agent-sdk-module".to_string(),
+                    module.to_string(),
+                    "--claude-executable".to_string(),
+                    claude.to_string(),
+                ],
+            );
+        }
         extra.extend(self.args.iter().cloned());
         let at = extra
             .iter()

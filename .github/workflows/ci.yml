@@ -261,7 +261,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Qualify foreground harness worker contracts
         run: |
-          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/muse/*.test.mjs
+          node --test adapters/acp/*.test.mjs adapters/claude/*.test.mjs adapters/claude-contract/*.test.mjs adapters/muse/*.test.mjs
           python3 -B adapters/antigravity/provider_gate_test.py
           python3 -B adapters/claude/code-mode-worker-test.py
           python3 -B scripts/harness_identity_appendix.py static

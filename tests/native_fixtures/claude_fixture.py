@@ -64,7 +64,10 @@ class Harness:
         self.native.save()
         self.mcp = None
         if self.o['mcp']:
-            spec = json.loads(pathlib.Path(self.o['mcp']).read_text())['mcpServers'].get('daimon')
+            # A path, or the JSON itself (as the Agent SDK passes it).
+            raw = self.o['mcp']
+            raw = raw if raw.lstrip().startswith('{') else pathlib.Path(raw).read_text()
+            spec = json.loads(raw)['mcpServers'].get('daimon')
             if spec:
                 self.mcp = (spec['command'], spec.get('args', []))
         self.events = queue.Queue()

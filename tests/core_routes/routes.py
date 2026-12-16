@@ -6,14 +6,20 @@ harness in CI. A route is what the parity soak and the M3 journeys run.
   python3 -B tests/core_routes/routes.py TARGET_DIR    # list the routes
 """
 import pathlib
+import shutil
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = str(HERE.parent / 'native_fixtures' / 'native_fixture.py')
+FIXTURES = HERE.parent / 'native_fixtures'
+BRIDGE = str(HERE.parent.parent / 'adapters' / 'claude-contract' / 'agent-sdk-bridge.mjs')
 
 # name: (adapter executable, profile, fixture face)
 ROUTES = {
     'claude-sdk': ('daimon-claude-adapter', 'sdk', 'claude-sdk'),
+    # The Agent SDK profile (#1628): Node runs the bridge, the Agent SDK
+    # stand-in runs the same fixture face as the Claude executable.
+    'claude-agent-sdk': ('daimon-claude-adapter', 'agent-sdk', 'claude-sdk'),
     'claude-console': ('daimon-claude-adapter', 'console', 'claude-console'),
     'codex': ('daimon-codex-adapter', 'app-server', 'codex'),
     'acp-qwen': ('daimon-acp-adapter', 'qwen', 'acp'),
@@ -30,9 +36,19 @@ OPTIONS = {'claude-console': ['recover-wait-ms=2000']}
 
 def adapter_args(route, test_faults=True):
     """The adapter's own configuration for a route: the fixture harness."""
-    _, _, face = ROUTES[route]
-    args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
-            '--version-arg', 'version', '--version-arg', '{state_dir}']
+    _, profile, face = ROUTES[route]
+    if profile == 'agent-sdk':
+        cli = str(FIXTURES / 'claude_sdk_cli')
+        args = ['--native', shutil.which('node') or 'node', '--native-arg', BRIDGE,
+                '--version-arg', BRIDGE, '--version-arg', '--version',
+                '--version-arg', '--claude-executable', '--version-arg', cli,
+                '--version-arg', '--version-key', '--version-arg', '{state_dir}',
+                '--env', 'DAIMON_FIXTURE_STATE={state_dir}',
+                '--option', f'agent-sdk={FIXTURES / "fake_agent_sdk.mjs"}',
+                '--option', f'claude={cli}']
+    else:
+        args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',
+                '--version-arg', 'version', '--version-arg', '{state_dir}']
     for o in OPTIONS.get(route, []):
         args += ['--option', o]
     if test_faults:

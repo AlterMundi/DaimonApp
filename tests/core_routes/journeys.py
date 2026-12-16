@@ -447,15 +447,16 @@ def main():
     cases = []
     if 'claude-console' in SELECTED:
         cases.append(('M4 claude-console: a probe keeps the person attached; the writer yields for one handover and stays yielded until it ends', console_writer_yields))
-    if 'claude-sdk' in SELECTED and 'codex' in SELECTED:
-        cases += [('J4 claude-sdk -> codex', lambda: j4_cross('claude-sdk', 'codex')),
-                  ('J4 codex -> claude-sdk', lambda: j4_cross('codex', 'claude-sdk'))]
+    for claude in ('claude-sdk', 'claude-agent-sdk'):
+        if claude in SELECTED and 'codex' in SELECTED:
+            cases += [(f'J4 {claude} -> codex', lambda c=claude: j4_cross(c, 'codex')),
+                      (f'J4 codex -> {claude}', lambda c=claude: j4_cross('codex', c))]
     if 'claude-console' in SELECTED and 'codex' in SELECTED:
         cases += [('J4 claude-console -> codex', lambda: j4_cross('claude-console', 'codex')),
                   ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
-    for r in ('claude-sdk', 'claude-console', 'codex'):
+    for r in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
     for r in SELECTED:

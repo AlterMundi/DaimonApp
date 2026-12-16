@@ -1,10 +1,15 @@
 //! # Claude adapter of the Daimon core contract (core-spec A.3, M3)
 //!
-//! One adapter, two modes, chosen by profile:
+//! One adapter, three profiles in two modes:
 //!
 //! - `sdk`: Claude Code in stream-JSON mode. Steers are written into the
 //!   running turn and acknowledged by their replay; interrupt is the
 //!   control request; the Stop hook is a control callback.
+//! - `agent-sdk`: the same mode through the official Agent SDK (#1628), in
+//!   standard mode (no Code Mode). The native program is Node running
+//!   `agent-sdk-bridge.mjs`, which takes the same stream-JSON lines and
+//!   arguments and drives the SDK's `query()`; the options `agent-sdk` (the
+//!   SDK's module) and `claude` (the Claude Code executable) are required.
 //! - `console`: the interactive console in its own tmux server. Input is
 //!   pasted, the transcript is followed, and command hooks reach the
 //!   adapter through the bridge socket. Someone typing into the console is
@@ -43,7 +48,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         ..Capabilities::default()
     };
     match profile {
-        "sdk" => Some(sdk),
+        "sdk" | "agent-sdk" => Some(sdk),
         "console" => Some(Capabilities {
             external_writer: true,
             ..sdk
