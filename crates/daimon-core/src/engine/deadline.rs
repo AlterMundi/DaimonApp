@@ -39,6 +39,8 @@ impl Core {
             AdapterEvent::Prepared { turn }
             | AdapterEvent::Accepted { turn, .. }
             | AdapterEvent::Progress { turn, .. }
+            | AdapterEvent::Message { turn, .. }
+            | AdapterEvent::Silent { turn }
             | AdapterEvent::Work { turn, .. }
             | AdapterEvent::ControllerCall {
                 turn: Some(turn), ..

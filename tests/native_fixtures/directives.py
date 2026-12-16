@@ -11,10 +11,13 @@ import pathlib
 import re
 import subprocess
 import time
+import uuid
 
 KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold', 'parts', 'private', 'quota_once', 'busy_once', 'quota_after_work',
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
+        # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
+        'nested', 'result_only', 'final', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
         # #1680: a tool runs, silent, for the turn's whole wait; work left in
         # the background wakes the session MS after the turn, for wake_slow.
         # With end_first, Claude streams a message's end before the message
@@ -24,7 +27,14 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # wake_anon names no tool, wake_text is what it says.
         # deaf: the harness never hears an interrupt; approval: Codex asks to
         # run a command, and approval.json keeps the answer.
-        'deaf', 'approval', 'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text'}
+        'deaf', 'approval',
+        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text',
+        # With stop_first, the console's stop hook runs before the transcript
+        # holds the last message.
+        'stop_first',
+        # #1687: how the model starts to work (see `first_work`), in a turn
+        # or after the steer that carries it.
+        'work_first', 'tool_ms'}
 
 
 def parse(text):
@@ -38,8 +48,47 @@ def parse(text):
     return d
 
 
+def unruled(text):
+    """Without the kit's rule of the first words (#1687), which no model
+    repeats and only the last input of a prompt carries."""
+    return re.sub(r'\n\[Before any tool call, [^\]]*\]', '', text)
+
+
 def strip(text):
+    """The text without its directives."""
+    text = unruled(text)
     return re.sub(r'\[fixture:[^\]]*\]', '', text).strip()
+
+
+def first_work(native, d, text, say, start, finish, asked=None):
+    """A model that works (#1687). `work_first=speak` says what it will do
+    and then calls its tool; `parallel` calls two tools at once without a
+    word, and `obey` one: both speak once they are asked to; `mute` never
+    does. `start(tools, step)` calls tools in one model message and returns
+    those that run; `finish(tool)` is after their work, `tool_ms` later.
+    `asked()` tells whether the model was steered, where nothing refuses."""
+    mode = d.get('work_first')
+    if not mode:
+        return
+    name = strip(text).split('\n\n')[-1].split(': ', 1)[-1][:40]
+    both, refusals = mode == 'parallel', 0
+    for step in range(1 if mode == 'speak' else 5):
+        told = mode in ('obey', 'parallel', 'mute') and (refusals or (asked and asked()))
+        if mode == 'speak' or (told and mode != 'mute'):
+            say(f'Understood: {name}')
+            mode = 'spoke'
+        tools = [f'w{step}a', f'w{step}b'] if both else [f'w{step}']
+        ran = start(tools, f'msg-{uuid.uuid4()}')
+        refusals += len(ran) < len(tools)
+        if ran:
+            time.sleep(float(d.get('tool_ms') or 300) / 1000.0)
+        for tool in ran:
+            finish(tool)
+            native.record.setdefault('effects', []).append(
+                {'tool': tool, 'for': name, 'refusals': refusals, 't': time.time()})
+            native.save()
+        if ran and (asked is None or mode == 'spoke' or step >= 2):
+            return
 
 
 class Native:
@@ -72,7 +121,7 @@ class Native:
     def once(self, key, text):
         # Once per input carrying the directive, whatever else shares its turn.
         blocks = [b for b in text.split('\n\n') if '[fixture:' in b and key in b] or [text]
-        tag = key + '@' + hashlib.sha256(blocks[0].encode()).hexdigest()[:16]
+        tag = key + '@' + hashlib.sha256(unruled(blocks[0]).encode()).hexdigest()[:16]
         lock = self.state / 'fixture-once.lock'
         with open(lock, 'a') as f:
             fcntl.flock(f, fcntl.LOCK_EX)

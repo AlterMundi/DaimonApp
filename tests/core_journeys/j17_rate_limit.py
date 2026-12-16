@@ -55,7 +55,7 @@ def a_refused_draft_is_retired():
     while it is the latest, and the final reply takes the next free write of
     the chat (one write per second per chat)."""
     convs = [{'id': 'topic', 'harness': 'reference', 'telegram': list(A)}]
-    e = Entry(ENTRY, ADAPTER, conversations=convs, pacing_ms=1000)
+    e = Entry(ENTRY, ADAPTER, profile='one-audience', conversations=convs, pacing_ms=1000)
     try:
         e.wait('session open', lambda o: all(c['native_session'] for c in o['conversations']))
         e.bot.refuse_when = lambda method, body: 400 if method == 'sendMessageDraft' else None

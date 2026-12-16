@@ -232,7 +232,7 @@ impl Core {
     /// live turns are looked at (a1), not the history.
     pub fn drafts(&self, surface: Surface) -> Vec<DraftView> {
         self.live_turns()
-            .filter(|t| t.state == TurnState::Running)
+            .filter(|t| self.may_speak(t))
             .filter_map(|t| {
                 let text = t.progress.last()?.clone();
                 let first = t

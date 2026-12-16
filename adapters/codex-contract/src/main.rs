@@ -19,12 +19,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
     Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+    bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -69,12 +71,20 @@ struct Codex {
     goal_inflight: bool,
     /// A newer goal state waits for that answer.
     goal_dirty: bool,
+    /// The tool calls held by our `PreToolUse` hook, the ones it asked
+    /// about, and the model steps seen (each ends with its token usage).
+    held_tools: HashMap<String, Sender<Value>>,
+    asked_tools: HashSet<String>,
+    steps: u64,
+    /// The trust of that hook alone (`hooks.state` of the thread).
+    trust: Value,
 }
 
 struct OpenParams {
     conversation: ConversationId,
     identity: String,
     mcp: Vec<String>,
+    hook: String,
 }
 
 enum Pending {
@@ -104,6 +114,18 @@ fn user_text(item: &Value) -> String {
         })
         .unwrap_or_default()
 }
+
+/// Tools a hook cannot hold where Codex starts them unasked (a web search
+/// runs at the provider).
+const TOOLS: [&str; 7] = [
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "collabAgentToolCall",
+    "webSearch",
+    "imageGeneration",
+];
 
 /// The MCP servers Codex's own configuration defines, each as the override
 /// that turns it off. An untrusted project's layer counts too: starting a
@@ -272,6 +294,31 @@ impl Codex {
         }
     }
 
+    /// Codex runs a hook only once it is trusted by its hash: ours is, and
+    /// no other by this. Without it (an earlier Codex, hooks turned off) no
+    /// tool is held, and the kit steers instead.
+    fn trust_hook(&mut self, kit: &mut Kit, cwd: &Path) {
+        let Some(hook) = self.open_req.as_ref().map(|o| o.hook.clone()) else {
+            return;
+        };
+        let Some(mut p) = self.proc.take() else {
+            return;
+        };
+        let listed = kit.rpc(&mut p, "hooks/list", &json!({ "cwds": [cwd] }), START);
+        self.proc = Some(p);
+        let listed = listed.unwrap_or_default();
+        let ours = listed["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["hooks"].as_array())
+            .flatten()
+            .find(|h| h["command"] == json!(hook) && h["source"] == "sessionFlags");
+        self.trust = ours.map_or(Value::Null, |h| {
+            json!({ h["key"].as_str().unwrap_or_default(): { "trusted_hash": h["currentHash"] } })
+        });
+    }
+
     /// The thread's parameters and the MCP servers they give it. With an
     /// owner's list, no other server starts: Codex merges a thread's servers
     /// into those of its profile and project, so each of these is turned off
@@ -330,6 +377,9 @@ impl Codex {
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
             "config": config,
         });
+        if !self.trust.is_null() {
+            p["config"]["hooks.state"] = self.trust.clone();
+        }
         if !req.identity.is_empty() {
             p["developerInstructions"] = json!(req.identity);
         }
@@ -340,13 +390,22 @@ impl Codex {
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path) -> Result<(), String> {
-        let mut p = kit.spawn(&[], cwd)?;
+        // Words before work (#1687): our hook is asked before each tool.
+        let hook = self.open_req.as_ref().map(|o| json!(o.hook).to_string());
+        let extra: Vec<String> = hook.map_or_else(Vec::new, |h| {
+            let set = format!(
+                "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={h},timeout=3600}}]}}]"
+            );
+            vec!["-c".into(), set]
+        });
+        let mut p = kit.spawn(&extra, cwd)?;
         kit.rpc(&mut p, "initialize", &json!({ "clientInfo": { "name": "daimon-core", "version": env!("CARGO_PKG_VERSION") } }), START)
             .map_err(|e| format!("initialize: {e}"))?;
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
         self.proc = Some(p);
         // A goal write to an earlier process will never be answered.
         self.goal_inflight = false;
+        self.trust_hook(kit, cwd);
         Ok(())
     }
 
@@ -394,12 +453,13 @@ impl Backend for Codex {
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         self.workspace = PathBuf::from(&req.workspace);
         let ws = self.workspace.clone();
-        self.start(kit, &ws)?;
         self.open_req = Some(OpenParams {
             conversation: req.conversation.clone(),
             identity: req.identity.clone(),
             mcp: req.mcp.clone(),
+            hook: bridge::hook_command(&req.helper, &req.socket, "PreToolUse"),
         });
+        self.start(kit, &ws)?;
         if let Some(thread) = &req.native {
             self.thread.clone_from(thread);
             self.resume_when_free(kit, req, &req.workspace)
@@ -441,6 +501,7 @@ impl Backend for Codex {
         self.error = None;
         self.turn = None;
         self.held.clear();
+        self.asked_tools.clear();
         self.starting = true;
         let params = json!({ "threadId": self.thread, "input": text_input(text) });
         let sent = self.send(
@@ -630,7 +691,7 @@ impl Backend for Codex {
                         self.draft.clear();
                         let text = item["text"].as_str().unwrap_or_default().to_string();
                         if item["phase"] == "commentary" {
-                            out.push(Native::Text(text));
+                            out.push(Native::Aside(text));
                         } else if !text.trim().is_empty() {
                             out.push(Native::Part(text));
                         }
@@ -653,13 +714,13 @@ impl Backend for Codex {
                     item["type"].as_str(),
                     Some("userMessage" | "agentMessage" | "reasoning" | "plan") | None
                 );
-                out.extend(
-                    item["id"]
-                        .as_str()
-                        .filter(|_| tool)
-                        .map(|id| Native::ToolStart(id.to_string())),
-                );
+                let id = item["id"].as_str().unwrap_or_default();
+                out.extend(tool.then(|| Native::ToolStart(id.to_string())));
+                if TOOLS.iter().any(|t| item["type"] == *t) && !self.asked_tools.contains(id) {
+                    out.push(Native::Unrefused);
+                }
             }
+            "thread/tokenUsage/updated" => self.steps += 1,
             m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
@@ -735,6 +796,40 @@ impl Backend for Codex {
     fn answer_stop(&mut self, kit: &mut Kit, _token: &str, prompt: Option<&str>) {
         if let Some(prompt) = prompt {
             let _ = self.submit(kit, prompt);
+        }
+    }
+
+    fn hook(
+        &mut self,
+        _kit: &mut Kit,
+        _event: &str,
+        input: &Value,
+        reply: Sender<Value>,
+    ) -> Vec<Native> {
+        let name = input["tool_name"].as_str().unwrap_or_default();
+        // A subagent speaks to nobody, and these tools speak to the person.
+        if !input["agent_id"].is_null()
+            || name.contains("message_to_user")
+            || name.contains("request_user_input")
+        {
+            let _ = reply.send(json!({}));
+            return Vec::new();
+        }
+        let token = input["tool_use_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.asked_tools.insert(token.clone());
+        self.held_tools.insert(token.clone(), reply);
+        vec![Native::ToolAsk {
+            token,
+            step: Some(self.steps.to_string()),
+        }]
+    }
+
+    fn answer_tool(&mut self, _kit: &mut Kit, token: &str, refuse: Option<&str>) {
+        if let Some(reply) = self.held_tools.remove(token) {
+            let _ = reply.send(json!({ "output": bridge::tool_answer(refuse) }));
         }
     }
 

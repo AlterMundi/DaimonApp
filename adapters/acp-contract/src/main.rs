@@ -39,7 +39,6 @@ struct Acp {
     seq: u64,
     message: String,
     message_id: Option<String>,
-    parts: Vec<String>,
     started: bool,
     history: Vec<String>,
     user_count: u64,
@@ -249,7 +248,6 @@ impl Backend for Acp {
         self.user_count += 1;
         let id = self.next("p");
         self.prompt = Some((id.clone(), text.to_string()));
-        self.parts.clear();
         self.message.clear();
         self.message_id = None;
         self.started = false;
@@ -332,7 +330,7 @@ impl Backend for Acp {
                         && id != self.message_id
                         && !self.message.trim().is_empty()
                     {
-                        self.parts.push(std::mem::take(&mut self.message));
+                        out.push(Native::Part(std::mem::take(&mut self.message)));
                     }
                     self.message_id = id;
                     self.message
@@ -340,11 +338,21 @@ impl Backend for Acp {
                     out.push(Native::Text(self.message.clone()));
                 }
                 "tool_call" | "tool_call_update" => {
+                    // A tool call closes the message written before it.
+                    if kind == "tool_call" && !self.message.trim().is_empty() {
+                        out.push(Native::Part(std::mem::take(&mut self.message)));
+                    }
                     out.push(Native::Work(Spend {
                         tokens: 0,
                         seconds: 0,
                     }));
                     let id = u["toolCallId"].as_str().unwrap_or_default().to_string();
+                    if kind == "tool_call" {
+                        // ACP can refuse a tool only where the agent asks for
+                        // permission, and without a reason: the agent reads
+                        // it as the person's own refusal.
+                        out.push(Native::Unrefused);
+                    }
                     out.push(
                         if matches!(u["status"].as_str(), Some("completed" | "failed")) {
                             Native::ToolEnd(id)
@@ -387,10 +395,7 @@ impl Backend for Acp {
                 return out;
             }
             if !self.message.trim().is_empty() {
-                self.parts.push(std::mem::take(&mut self.message));
-            }
-            for p in self.parts.drain(..) {
-                out.push(Native::Part(p));
+                out.push(Native::Part(std::mem::take(&mut self.message)));
             }
             out.push(Native::Ended(match v["result"]["stopReason"].as_str() {
                 Some("cancelled") => End::Interrupted,

@@ -608,6 +608,7 @@ impl Core {
             },
             created_at: self.now,
             late: None,
+            said: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id,

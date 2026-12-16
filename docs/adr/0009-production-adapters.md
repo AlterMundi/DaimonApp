@@ -44,9 +44,22 @@ cannot act out.
    at once and the goal paused again; the model completing or replacing its
    goal natively becomes the session's controller call.
 3. **Claude, one adapter, two modes.** `sdk` drives Claude Code over
-   stream-JSON (`--replay-user-messages` echoes are the acceptance receipt,
-   `interrupt` is a control request, the turn ends at the model's
-   `end_turn`). `console` runs the interactive console in its own tmux
+   stream-JSON. Every message carries an identity of its own; its
+   `--replay-user-messages` echo, matched by that identity, is the
+   acceptance receipt. `interrupt` is a control request that also cancels
+   what Claude still has queued, and names it. A steer is written only to a
+   Claude that declared it can do that (`interrupt_cancel_queued_v1`), and
+   one that keeps a message all the same is terminated. The turn ends at its result,
+   or at its Stop hook when a goal may continue; a subagent's frames and the
+   drafts decide neither. The text its end gives is delivered unless its
+   last message said the same. `agent-sdk` (#1628) reads the same frames from the
+   official Agent SDK, run by a Node bridge in standard mode: Claude Code's
+   own policy decides every permission, a Stop that cannot be proven
+   terminates Claude before it is reported, and the end of the bridge or of
+   the adapter takes Claude and its tools with it: the bridge runs under a
+   supervisor (`--supervise`, Linux only) that is the child subreaper of all
+   of them before any exists, and whose own end, the one the adapter sees,
+   comes when none is left. `console` runs the interactive console in its own tmux
    server, which outlives a worker: input is pasted, the transcript is
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing
@@ -68,7 +81,8 @@ cannot act out.
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server and a fake ACP agent. Each acts out the directives
    in its own native protocol, so the suite checks the real adapter's
-   translation. The worker-crash directives (`crash_before_commit_once`,
+   translation. The `agent-sdk` route runs on a stand-in of the SDK and, in
+   CI, also on the pinned official one, both over the same fake Claude Code. The worker-crash directives (`crash_before_commit_once`,
    `crash_after_accept_once`) are about the adapter process itself; the kit
    honours them only with `--test-faults`.
 7. **Nothing ambient** (F16): the harness gets exactly the environment given
@@ -94,7 +108,13 @@ cannot act out.
    to end. So is a harness that outlived its worker. The core says "Stopped"
    only when the next worker opened the session, or reports the outcome.
    With no core for 30 min and nothing from the harness, the turn is stopped.
-   While its core is away, the session's controller calls are refused at once.
+   While its core is away, the session's controller calls are refused at once,
+   the stop hooks and tool calls the harness holds are let go, and no tool is
+   refused, and nothing steered, for first words that nobody can read (#1687).
+   The supervisor of `agent-sdk` is part of the harness here: it lives as long
+   as its worker keeps the turn, and what ends an owner, or the harness it left,
+   ends the supervisor and all below it. The bridge proves a Stop, or ends
+   Claude, within 3 s, before the worker's own 4 s.
 
    A service manager that kills the whole control group cuts the turn anyway:
    a unit of the new core needs `KillMode=process`, or a stop only when no turn

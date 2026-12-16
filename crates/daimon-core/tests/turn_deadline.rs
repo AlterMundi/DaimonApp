@@ -4,7 +4,9 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, SteerAck};
+use daimon_core::contract::{
+    AdapterEvent, Capabilities, ContinuationDecision, ControllerOp, Request, SteerAck,
+};
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart,
@@ -204,7 +206,12 @@ fn a_silent_turn_is_stopped_with_its_text_and_one_notice() {
 
 #[test]
 fn a_hung_worker_is_ended_with_one_notice() {
-    let mut s = Sim::new();
+    // A draft is shown only where the adapter names no audience per part.
+    let plain = Capabilities {
+        part_audiences: false,
+        ..caps()
+    };
+    let mut s = Sim::with(config(), Store::memory().unwrap(), plain);
     let sid = s.conversation("c1", "alpha");
     let o = s.say("c1", "hang");
     let (turn, _) = s.start(&sid);

@@ -14,6 +14,7 @@ use daimon_core::{CoreConfig, Store};
 fn no_steer() -> Capabilities {
     Capabilities {
         steer: false,
+        part_audiences: false,
         ..common::caps()
     }
 }
