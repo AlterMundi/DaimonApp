@@ -542,6 +542,7 @@ impl Fixture {
                     turn: t.turn.clone(),
                     attempts: t.attempts.clone(),
                     outcome: t.outcome.clone(),
+                    stopped_early: None,
                 });
                 t.unreported = false;
             }
@@ -552,6 +553,7 @@ impl Fixture {
                     turn: turn.clone(),
                     attempts: Vec::new(),
                     outcome: None,
+                    stopped_early: None,
                 });
             }
         }
@@ -600,6 +602,7 @@ impl Fixture {
                     reset: Some(daimon_core::ids::Timestamp::now().plus(600)),
                 },
                 ran_tool: Some(false),
+                stopped_early: None,
             });
             return;
         }
@@ -611,6 +614,7 @@ impl Fixture {
                     reset: Some(daimon_core::ids::Timestamp::now().plus(300)),
                 },
                 ran_tool: Some(false),
+                stopped_early: None,
             });
             return;
         }
@@ -723,6 +727,7 @@ impl Fixture {
                 turn: turn.clone(),
                 result,
                 ran_tool: Some(true),
+                stopped_early: None,
             });
             return;
         }
@@ -908,6 +913,7 @@ impl Fixture {
             turn: turn.clone(),
             result,
             ran_tool: None,
+            stopped_early: None,
         });
     }
 
@@ -1067,6 +1073,7 @@ impl Fixture {
             turn: turn.clone(),
             result,
             ran_tool: Some(ran_tool),
+            stopped_early: None,
         });
         for attempt in late_acks {
             Self::emit(&AdapterEvent::Steered {

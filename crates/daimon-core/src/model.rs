@@ -488,6 +488,9 @@ pub struct Turn {
     pub progress: Vec<String>,
     /// Consultations opened from this turn.
     pub consultations: Vec<ConsultationId>,
+    /// Its completed result stops before the answer's end (#1637).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
 }
 
 impl Turn {
@@ -497,6 +500,11 @@ impl Turn {
             self.state,
             TurnState::Preparing | TurnState::Running | TurnState::Recovering
         )
+    }
+
+    /// True when it completed with no part at all.
+    pub(crate) fn wrote_nothing(&self) -> bool {
+        matches!(&self.state, TurnState::Finished { result: TurnResult::Completed { parts }, .. } if parts.is_empty())
     }
 }
 
@@ -571,6 +579,40 @@ impl TurnResult {
     /// True for every result except `uncertain`: a proven fact.
     pub fn is_proven(&self) -> bool {
         !matches!(self, TurnResult::Uncertain)
+    }
+}
+
+/// The harness ended a completed turn before its answer's own end (an
+/// output or request limit, a refusal), as the adapter reports it (#1637).
+/// It is the harness's status, never part of the authored answer: what the
+/// worker declared is read without it, and [`EarlyStop::notice`] renders it
+/// for whoever receives the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EarlyStop {
+    /// The harness's own reason.
+    pub reason: String,
+    /// The same conversation can continue the answer. False when unknown,
+    /// and for a refusal.
+    #[serde(default)]
+    pub can_continue: bool,
+}
+
+impl EarlyStop {
+    /// What the receiver reads: after the answer's text (`answered`), or
+    /// instead of it when the turn wrote none.
+    #[must_use]
+    pub fn notice(&self, answered: bool) -> String {
+        let what = if answered {
+            "This answer may be incomplete: the harness stopped it early"
+        } else {
+            "No answer: the harness stopped before writing any text"
+        };
+        let next = if self.can_continue {
+            " Ask the same conversation to continue."
+        } else {
+            ""
+        };
+        format!("[{what} ({}).{next}]", self.reason)
     }
 }
 
@@ -748,6 +790,10 @@ pub struct Consultation {
     /// resume. Set in the stop's own transaction; never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain_revoked: bool,
+    /// The consulted side's harness stopped `result` early (#1637): the
+    /// return says so after the authored `answer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
 }
 
 /// Goal status.

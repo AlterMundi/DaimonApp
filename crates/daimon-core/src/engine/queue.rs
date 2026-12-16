@@ -440,6 +440,7 @@ impl Core {
             interrupt_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
+            stopped_early: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),
@@ -537,14 +538,21 @@ impl Core {
             })
     }
 
-    /// Queues a core notice at the conversation's home. False: it has none.
+    /// Queues a core notice at the conversation's home, or about a private
+    /// item (a message, or the return of one's question) at that item's own
+    /// address, not where someone wrote last. False: it has no address.
     pub(crate) fn notice_home(
         &mut self,
         conversation: &ConversationId,
         covers: Vec<OriginalId>,
         text: String,
     ) -> bool {
-        let Some(home) = self.home_address(conversation) else {
+        let private = covers
+            .iter()
+            .filter_map(|o| self.state.originals.get(o))
+            .find(|o| matches!(o.audience, Audience::Human { .. }))
+            .map(|o| o.return_address.clone());
+        let Some(home) = private.or_else(|| self.home_address(conversation)) else {
             return false;
         };
         self.notice(Some(conversation), home, covers, text);
@@ -553,6 +561,9 @@ impl Core {
 
     /// Queues a core notice to an address. `conversation`: the one it is
     /// about, so that a handover waits for it (it may cover no original).
+    /// About given originals, it is for their audience (one per turn), so a
+    /// private one stays private. An item between conversations has no human
+    /// audience of its own.
     pub(crate) fn notice(
         &mut self,
         conversation: Option<&ConversationId>,
@@ -562,13 +573,19 @@ impl Core {
     ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
+        let audience = covers
+            .first()
+            .and_then(|o| self.state.originals.get(o))
+            .map(|o| o.audience.clone())
+            .filter(|a| !matches!(a, Audience::Conversation { .. }))
+            .unwrap_or(Audience::Everyone);
         self.put_delivery(Delivery {
             id: id.clone(),
             conversation: conversation.cloned(),
             turn: None,
             covers,
             destination: address,
-            audience: Audience::Everyone,
+            audience,
             part: 0,
             parts: 1,
             kind: DeliveryKind::Notice,

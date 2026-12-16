@@ -129,6 +129,10 @@ def j4_audiences(route):
         empty = e.telegram_original(obs, u2)['id']
         assert not answers(obs, empty), 'an empty result was delivered as an answer'
         assert not any('(no text)' in m.get('text', '') for m in e.bot.sent), 'a made-up answer'
+        silent = e.web_send('topic', 'Private, say nothing [fixture:reply_empty]', 'w2', audience='200')
+        obs = e.wait_outcome(lambda o: e.web_original(o, 'w2'), 'unanswered', timeout=30)
+        about = [(d['kind'], d['audience']) for d in obs['deliveries'] if silent in d['covers']]
+        assert about == [('notice', {'kind': 'human', 'id': '200'})], about
     finally:
         e.close()
 

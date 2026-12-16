@@ -508,6 +508,7 @@ impl Core {
                     interrupt_requested: None,
                     progress: Vec::new(),
                     consultations: Vec::new(),
+                    stopped_early: None,
                 });
                 self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
@@ -856,6 +857,7 @@ impl Core {
             answer: None,
             goal_revision: goal.map(|(revision, _)| revision),
             chain_revoked: false,
+            stopped_early: None,
         });
         if let Some(h) = original {
             if let Some(mut o) = self.state.originals.get(&h).cloned() {

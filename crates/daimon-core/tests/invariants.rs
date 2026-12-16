@@ -142,6 +142,7 @@ fn steer_attempt_states_and_late_ack() {
                         audience: None,
                     }],
                 }),
+                stopped_early: None,
             }],
         },
     );
@@ -1054,6 +1055,7 @@ fn dissociated_receipts_change_nothing() {
             turn: t2.clone(),
             result: TurnResult::Uncertain,
             ran_tool: None,
+            stopped_early: None,
         },
     );
     let after = serde_json::to_string(
@@ -1260,6 +1262,7 @@ fn recovered_prepared_only_turn_is_withdrawn() {
                 turn: turn.clone(),
                 attempts: vec![(inputs[0].attempt.clone(), SteerAck::Declined)],
                 outcome: None,
+                stopped_early: None,
             }],
         },
     );

@@ -13,9 +13,9 @@ use crate::events::EventKind;
 use crate::ids::{AttemptId, ConsultationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
-    DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause, InterruptReason,
-    ObligationState, Original, Phase, Receipts, ResultPart, ReturnAddress, SessionState, Surface,
-    Turn, TurnResult, TurnState,
+    DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
+    InterruptReason, ObligationState, Original, Phase, Receipts, ResultPart, ReturnAddress,
+    SessionState, Surface, Turn, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -147,6 +147,7 @@ impl Core {
                 turn,
                 result,
                 ran_tool,
+                stopped_early,
             } => {
                 if self
                     .state
@@ -155,6 +156,7 @@ impl Core {
                     .is_some_and(|t| t.session == *sid)
                 {
                     self.count_idle(&turn, &result, ran_tool);
+                    self.stopped_early(&turn, stopped_early);
                     self.finish(&turn, result);
                 }
             }
@@ -719,7 +721,7 @@ impl Core {
                     .get(cid)
                     .is_some_and(|c| &c.request == oid);
                 if request {
-                    self.consultation_return(cid, parts);
+                    self.consultation_return(cid, parts, turn.stopped_early.clone());
                     self.answered(oid, &turn.id);
                     continue;
                 }
@@ -871,6 +873,32 @@ impl Core {
                 text,
             );
         }
+        // The harness's status follows the authored parts as a notice of its
+        // own, so no reader of the answer takes it for the worker's text.
+        let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
+        if let Some(stopped) = stopped.filter(|_| n > 0) {
+            self.create_delivery(
+                turn.cloned(),
+                covers.to_vec(),
+                destination.clone(),
+                audience.clone(),
+                0,
+                1,
+                DeliveryKind::Notice,
+                stopped.notice(true),
+            );
+        }
+    }
+
+    /// Keeps the harness's early stop with the live turn it was reported
+    /// for, before its outcome is written.
+    fn stopped_early(&mut self, turn: &TurnId, stopped: Option<EarlyStop>) {
+        if stopped.is_some()
+            && let Some(mut t) = self.state.turns.get(turn).filter(|t| t.is_live()).cloned()
+        {
+            t.stopped_early = stopped;
+            self.put_turn(t);
+        }
     }
 
     /// A steer whose acknowledgement arrived after its turn completed: it is
@@ -985,7 +1013,12 @@ impl Core {
     /// The consulted side answered: its result closes the consultation and
     /// becomes a return original of the owner, referring to the human
     /// original (never a copy of its obligation). An arbiter answers once.
-    pub(crate) fn consultation_return(&mut self, cid: &ConsultationId, parts: &[ResultPart]) {
+    pub(crate) fn consultation_return(
+        &mut self,
+        cid: &ConsultationId,
+        parts: &[ResultPart],
+        stopped: Option<EarlyStop>,
+    ) {
         let Some(mut c) = self.state.consultations.get(cid).cloned() else {
             return;
         };
@@ -994,7 +1027,16 @@ impl Core {
         }
         let text = self.rendered(&c, parts);
         c.answer = Some(text.clone());
-        let rid = self.queue_return(&c, text);
+        // The status goes to the requester beside the authored answer, and
+        // with a result it may not see any part of, not at all.
+        let shown = parts.is_empty() || parts.iter().any(|p| self.shown(&c, p));
+        let returned = match stopped.as_ref().filter(|_| shown) {
+            Some(s) if parts.is_empty() => s.notice(false),
+            Some(s) => format!("{text}\n\n{}", s.notice(true)),
+            None => text,
+        };
+        let rid = self.queue_return(&c, returned);
+        c.stopped_early = stopped;
         c.result = parts.to_vec();
         c.state = ConsultationState::Returned { original: rid };
         self.put_consultation(c);
@@ -1003,19 +1045,24 @@ impl Core {
         });
     }
 
-    /// The return text of a consulted result: each part keeps its audience,
-    /// so it carries only the parts authorized for the human original's
-    /// audience (public parts when there is none); the whole result is kept
-    /// on the consultation.
-    pub(crate) fn rendered(&self, c: &crate::model::Consultation, parts: &[ResultPart]) -> String {
+    /// Whether a part of a consulted result may go into its return.
+    fn shown(&self, c: &crate::model::Consultation, part: &ResultPart) -> bool {
         let audience = c
             .original
             .as_ref()
             .and_then(|h| self.original(h).ok())
             .map_or(Audience::Everyone, |h| h.audience);
+        authorized(part, &audience)
+    }
+
+    /// The return text of a consulted result: each part keeps its audience,
+    /// so it carries only the parts authorized for the human original's
+    /// audience (public parts when there is none); the whole result is kept
+    /// on the consultation.
+    pub(crate) fn rendered(&self, c: &crate::model::Consultation, parts: &[ResultPart]) -> String {
         let shown: Vec<&str> = parts
             .iter()
-            .filter(|p| authorized(p, &audience))
+            .filter(|p| self.shown(c, p))
             .map(|p| p.text.as_str())
             .collect();
         let withheld = parts.len() - shown.len();
@@ -1028,16 +1075,27 @@ impl Core {
         text
     }
 
-    /// No part of a result is authorized for this original's audience.
+    /// No part of a result is authorized for this original's audience, or
+    /// the harness stopped before writing any.
     fn unanswered(&mut self, o: &Original, turn: &TurnId) {
         self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
         if o.author.is_human() {
+            let why = self
+                .state
+                .turns
+                .get(turn)
+                .filter(|t| t.wrote_nothing())
+                .and_then(|t| Some(t.stopped_early.as_ref()?.notice(false)))
+                .map_or_else(
+                    || "No part of the answer is authorized for you, so this".to_string(),
+                    |notice| format!("{notice} This"),
+                );
             self.notice(
                 Some(&o.conversation),
                 o.return_address.clone(),
                 vec![o.id.clone()],
                 format!(
-                    "No part of the answer is authorized for you, so this message stays open. Resolve {}: settled, send again or dismiss.",
+                    "{why} message stays open. Resolve {}: settled, send again or dismiss.",
                     o.id
                 ),
             );
@@ -1163,8 +1221,12 @@ impl Core {
                     self.acknowledge(sid, Some(&t.id), attempt, *ack);
                 }
             }
+            let stopped = evidence.as_ref().and_then(|e| e.stopped_early.clone());
             match evidence.and_then(|e| e.outcome) {
-                Some(result) => self.finish(&t.id, result),
+                Some(result) => {
+                    self.stopped_early(&t.id, stopped);
+                    self.finish(&t.id, result);
+                }
                 // The stop or hold asked for this turn to end; the worker
                 // that ran it is gone (a new one just opened): interrupted.
                 // Every attempt proven not sent (the harness never committed

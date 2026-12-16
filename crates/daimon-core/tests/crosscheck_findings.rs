@@ -571,6 +571,48 @@ fn an_imported_requester_stop_survives_when_the_answer_here_is_ahead() {
     );
 }
 
+/// Follow-up of the review of #1671: a bundle that differs from the local
+/// copy only in the consultation's `chain_revoked` bit (digest rebuilt) is
+/// never clean, (a) with both copies open and (b) with an answer returned
+/// here ahead of the bundle's open copy. The read changes nothing here.
+#[test]
+fn verify_reports_a_revocation_only_the_bundle_carries() {
+    for answered_here in [false, true] {
+        let mut s = Sim::new();
+        let (_, beta, _, cid) = consult(&mut s);
+        let t = s.t();
+        s.core.hold_for_handover(t, &c("c1"), "out").unwrap();
+        let clean = s.core.export_conversation(&c("c1")).unwrap();
+        if answered_here {
+            let t = s.t();
+            s.core.release_handover(t, &c("c2")).unwrap();
+            s.drain();
+            s.serve(&beta, "beta knows this");
+        }
+        let before = s.obs().consultations;
+        assert_eq!(before[0].state != ConsultationState::Open, answered_here);
+        assert!(!before[0].chain_revoked);
+        assert!(s.core.verify_conversation(&clean).unwrap().is_empty());
+
+        let mut docs = clean.docs;
+        let theirs = docs
+            .get_mut("consultation")
+            .unwrap()
+            .get_mut(&cid.0)
+            .unwrap();
+        assert_eq!(theirs["state"]["state"], "open");
+        theirs["chain_revoked"] = true.into();
+        let revoked = ConversationBundle::new(c("c1"), docs);
+        assert!(revoked.intact());
+        let found = s.core.verify_conversation(&revoked).unwrap();
+        assert!(
+            found.contains(&format!("consultation {cid} changed")),
+            "answered here: {answered_here}: {found:?}"
+        );
+        assert_eq!(s.obs().consultations, before);
+    }
+}
+
 /// Item 4: two closed copies of a consultation that disagree (another
 /// result, or another outcome) are a conflict: verify reports it, and the
 /// import is refused with a typed error before the owner changes, nothing

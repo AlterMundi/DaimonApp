@@ -14,8 +14,8 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend, TurnResult,
-    Visibility,
+    ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
+    TurnResult, Visibility,
 };
 use serde_json::{Value, json};
 
@@ -63,6 +63,10 @@ pub enum Msg {
 pub enum End {
     /// It completed; its text came as parts and drafts.
     Completed,
+    /// It completed, but the harness stopped the answer before its end (an
+    /// output or request limit, a refusal): what it produced is kept as it
+    /// is, and this status goes to the core beside it (#1637).
+    Incomplete(EarlyStop),
     /// It stopped on the adapter's interrupt.
     Interrupted,
     /// A quota refused it; `worked` when a tool ran or text came first.
@@ -550,6 +554,7 @@ struct Active {
     progress_pending: bool,
     recovering: bool,
     continuation: bool,
+    stopped_early: Option<EarlyStop>,
 }
 
 impl Active {
@@ -575,6 +580,7 @@ impl Active {
             progress_pending: false,
             recovering: false,
             continuation,
+            stopped_early: None,
         }
     }
 }
@@ -1244,6 +1250,7 @@ impl<B: Backend> Driver<B> {
                     turn: id.clone(),
                     attempts: Vec::new(),
                     outcome: None,
+                    stopped_early: None,
                 });
             }
         }
@@ -1267,6 +1274,7 @@ impl<B: Backend> Driver<B> {
                     reset: None,
                 },
                 ran_tool: None,
+                stopped_early: None,
             });
             return;
         }
@@ -1288,6 +1296,7 @@ impl<B: Backend> Driver<B> {
                     reset: None,
                 },
                 ran_tool: None,
+                stopped_early: None,
             });
             return;
         }
@@ -1315,6 +1324,7 @@ impl<B: Backend> Driver<B> {
                 .collect(),
             outcome: None,
             unreported: false,
+            stopped_early: None,
         });
         self.turn = Some(a);
         if !self.save() {
@@ -1328,6 +1338,7 @@ impl<B: Backend> Driver<B> {
                     reset: None,
                 },
                 ran_tool: None,
+                stopped_early: None,
             });
             return;
         }
@@ -1670,6 +1681,13 @@ impl<B: Backend> Driver<B> {
     }
 
     fn ended(&mut self, end: &End) {
+        if let End::Incomplete(stopped) = end {
+            // It completed; the core is told why it is short (#1637).
+            if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+                a.stopped_early = Some(stopped.clone());
+            }
+            return self.ended(&End::Completed);
+        }
         let Some(a) = self.turn.as_mut() else { return };
         if !a.committed {
             return;
@@ -1712,7 +1730,9 @@ impl<B: Backend> Driver<B> {
                 reason: RefusalReason::Unavailable,
                 reset: None,
             },
-            End::Busy | End::Unavailable | End::Failed(_) => TurnResult::Uncertain,
+            End::Busy | End::Unavailable | End::Failed(_) | End::Incomplete(_) => {
+                TurnResult::Uncertain
+            }
         };
         self.end_turn(result);
     }
@@ -1720,8 +1740,12 @@ impl<B: Backend> Driver<B> {
     fn end_turn(&mut self, result: TurnResult) {
         let Some(a) = self.turn.take() else { return };
         let silent = a.recovering || self.closing.is_some();
+        let stopped_early = a
+            .stopped_early
+            .filter(|_| matches!(result, TurnResult::Completed { .. }));
         if let Some(t) = self.journal.turn(&a.id) {
             t.outcome = Some(result.clone());
+            t.stopped_early.clone_from(&stopped_early);
             t.unreported = silent && !a.recovering;
         }
         if a.continuation
@@ -1753,6 +1777,7 @@ impl<B: Backend> Driver<B> {
                 turn: a.id,
                 result,
                 ran_tool: Some(a.worked),
+                stopped_early,
             });
         }
     }
@@ -1853,6 +1878,7 @@ impl<B: Backend> Driver<B> {
                         reset: None,
                     },
                     ran_tool: None,
+                    stopped_early: None,
                 });
             }
             ContinuationDecision::Continue { turn } => {
@@ -1862,6 +1888,7 @@ impl<B: Backend> Driver<B> {
                     attempts: Vec::new(),
                     outcome: None,
                     unreported: false,
+                    stopped_early: None,
                 });
                 self.journal.busy = Some(turn.clone());
                 self.turn = Some(Active::new(turn.clone(), true));
@@ -1879,6 +1906,7 @@ impl<B: Backend> Driver<B> {
                             reset: None,
                         },
                         ran_tool: None,
+                        stopped_early: None,
                     });
                     return;
                 }
