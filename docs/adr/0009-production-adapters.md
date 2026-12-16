@@ -120,7 +120,10 @@ cannot act out.
    to end. So is a harness that outlived its worker. The core says "Stopped"
    only when the next worker opened the session, or reports the outcome.
    With no core for 30 min and nothing from the harness, the turn is stopped.
-   While its core is away, the session's controller calls are refused at once,
+   An outcome that the journal cannot take keeps its worker too, with the lock:
+   it tries again, at most 5 s apart, and leaves once it is written. A Stop, or
+   a core that waits for no turn, bounds that to 4 s more, and the log says what
+   is lost. While its core is away, the session's controller calls are refused at once,
    the stop hooks and tool calls the harness holds are let go, and no tool is
    refused, and nothing steered, for first words that nobody can read (#1687).
    The supervisor of `agent-sdk` is part of the harness here: it lives as long
