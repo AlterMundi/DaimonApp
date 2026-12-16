@@ -165,14 +165,32 @@ def background_items(rows):
     return tracker.items(), tracker.last_reply
 
 
-def parse(raw):
+def parse(raw, stops=None):
+    """Rows that can matter. A stop call's result row carries no marker (its
+    toolUseResult is {"message", "task_id", "task_type", "command"}), so the
+    ids of stop calls already seen are kept in stops, across readings when
+    the caller keeps the set, and the row naming one of them is read too."""
+    stops = set() if stops is None else stops
     rows = []
     for line in raw.split(b"\n"):
-        if any(marker in line for marker in MARKERS):
-            try:
-                rows.append(json.loads(line))
-            except ValueError:
+        if not (any(marker in line for marker in MARKERS) or any(stop in line for stop in stops)):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        rows.append(row)
+        content = row.get("message", {}).get("content") if isinstance(row, dict) and isinstance(
+            row.get("message"), dict) else None
+        for item in content if isinstance(content, list) else []:
+            if not isinstance(item, dict):
                 continue
+            if item.get("type") == "tool_use" and item.get("name") in STOP_TOOLS and isinstance(item.get("id"), str):
+                stops.add(json.dumps(item["id"]).encode())
+                while len(stops) > MAX_CALLS:
+                    stops.pop()
+            elif item.get("type") == "tool_result" and isinstance(item.get("tool_use_id"), str):
+                stops.discard(json.dumps(item["tool_use_id"]).encode())
     return rows
 
 
@@ -182,6 +200,7 @@ class Reader:
 
     def __init__(self, path):
         self.path, self.identity, self.offset, self.tracker = str(path), None, 0, Tracker()
+        self.stops = set()
 
     def refresh(self):
         with open(self.path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as stream:
@@ -189,7 +208,7 @@ class Reader:
             identity = (seen.st_dev, seen.st_ino)
             if identity != self.identity or seen.st_size < self.offset:
                 # Another or a rewritten file: start again from its tail.
-                self.identity, self.tracker = identity, Tracker()
+                self.identity, self.tracker, self.stops = identity, Tracker(), set()
                 self.offset = max(0, seen.st_size - READ_BYTES)
                 if self.offset:
                     stream.seek(self.offset - 1)
@@ -200,7 +219,7 @@ class Reader:
             raw = stream.read(min(READ_BYTES, seen.st_size - self.offset))
         end = raw.rfind(b"\n") + 1
         if end:
-            self.tracker.feed(parse(raw[:end]))
+            self.tracker.feed(parse(raw[:end], self.stops))
             self.offset += end
         return self.tracker
 

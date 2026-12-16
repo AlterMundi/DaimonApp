@@ -144,6 +144,33 @@ class BackgroundWork(unittest.TestCase):
             self.assertEqual(value["items"][0]["description"], "Task 0")
             self.assertNotIn("agent-u0", json.dumps(value))
 
+    def test_a_task_stop_result_row_without_markers_ends_the_work(self):
+        # The result row of a TaskStop as Claude Code writes it (2026-12, task id
+        # and command replaced): no marker, only the stop call's tool_use_id.
+        launch = [use("toolu_launch", "Bash", "2026-12-16T09:33:00Z", command="rg astra",
+                      description="Find how Astra was invoked before", run_in_background=True),
+                  result("toolu_launch", "2026-12-16T09:33:01Z", {"stdout": "", "backgroundTaskId": "bmi90tcb8"})]
+        stop = use("toolu_stop", "TaskStop", "2026-12-16T09:40:00Z", task_id="bmi90tcb8")
+        stopped = {"type": "user", "timestamp": "2026-12-16T09:40:01Z", "isSidechain": False,
+                   "toolUseResult": {"message": "Successfully stopped task: bmi90tcb8 (rg astra)",
+                                     "task_id": "bmi90tcb8", "task_type": "local_bash", "command": "rg astra"},
+                   "message": {"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": "toolu_stop", "content": "", "is_error": False}]}}
+        line = compact([stopped]).encode()
+        self.assertFalse(any(marker in line for marker in background.MARKERS))
+        rows = background.parse(compact([*launch, stop, stopped]).encode())
+        self.assertEqual(background.background_items(rows)[0], [])
+        # Without the stop call seen first, the bare result row is still skipped.
+        self.assertEqual(background.parse(line), [])
+        # Stop call and result in two separate readings of one long-lived reader.
+        with tempfile.TemporaryDirectory() as temporary:
+            state, path = self.write_console(Path(temporary), [*launch, stop])
+            cache, started = {}, lambda topic, native: 0
+            self.assertEqual(len(background.observe(state, process=started, cache=cache)["items"]), 1)
+            with path.open("a") as stream:
+                stream.write('"x"}\n' + compact([stopped]))
+            self.assertEqual(background.observe(state, process=started, cache=cache)["items"], [])
+
     def test_a_long_lived_reader_reads_only_what_was_appended(self):
         with tempfile.TemporaryDirectory() as temporary:
             state, path = self.write_console(Path(temporary), agent("a", "2026-12-09T09:00:00Z", "First task"))
@@ -155,7 +182,7 @@ class BackgroundWork(unittest.TestCase):
             self.assertEqual(consumed, path.stat().st_size - len('{"partial":'))
             parsed = []
             original = background.parse
-            background.parse = lambda raw: parsed.append(len(raw)) or original(raw)
+            background.parse = lambda raw, *rest: parsed.append(len(raw)) or original(raw, *rest)
             try:
                 self.assertEqual(background.observe(state, process=started, cache=cache), first)
                 self.assertEqual(parsed, [])  # Nothing complete was appended.
