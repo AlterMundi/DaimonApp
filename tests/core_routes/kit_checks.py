@@ -693,8 +693,9 @@ def k14():
                 seen = []
                 assert w.wait('outcome', 20, seen), f'{route}: no outcome'
                 beats = [e for e in seen if e['event'] == 'work' and e['turn'] == tid]
-                # Two at most are not the tool's: its own receipts, the first draft's.
-                assert (len(beats) >= 5) if alive else (len(beats) <= 2), f'{route} {text}: {len(beats)} receipts'
+                # Three at most are not a tool's: the end of the turn before, the
+                # first draft and the answer.
+                assert (len(beats) >= 5) if alive else (len(beats) <= 3), f'{route} {text}: {len(beats)} receipts'
         finally:
             w.close()
             subprocess.run(['pkill', '-f', state], check=False)
