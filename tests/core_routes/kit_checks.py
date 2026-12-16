@@ -50,6 +50,13 @@ K15 An interrupted turn's outcome carries what it had written. What its
 K16 Claude streams a message's end before the message itself, after a
     subagent's own message and end: the answer and the background report are
     each published once, the report with the turn that started it (#1680).
+K17 A person's message has no words and the agent can only be steered: the
+    words are asked for once, and while one long tool runs the core is told
+    after the wait, once; for a module's message neither happens (#1687).
+K18 A Codex that runs no hook of ours is steered instead: it speaks, works
+    on, and nothing is refused (#1687).
+K19 The console's stop hook runs before its transcript holds the last message
+    of a turn that had already spoken: the outcome carries both, once (#1687).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -748,6 +755,74 @@ def k16():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def steers(state):
+    return [h['text'] for p in pathlib.Path(state).glob('native-*.json') for h in json.loads(p.read_text())['history']
+            if h['via'] == 'steer']
+
+
+def k17():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k17-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('acp-minimax', state, 'minimax', ['--option', 'words-wait-ms=500'])
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        for tid, author, told in (('t1', 'human:1', 1), ('t2', 'module:heartbeat', 0)):
+            prepare, commit = turn(tid, 'Build [fixture:long_tool,slow=2500]')
+            prepare['inputs'][0]['author'] = author
+            w.send(prepare)
+            assert w.wait('prepared', 10), 'not prepared'
+            w.send(commit)
+            seen = []
+            assert w.wait('outcome', 20, seen), 'no outcome'
+            assert [e['turn'] for e in seen if e['event'] == 'silent'] == [tid] * told, seen
+            assert len(steers(state)) == 1, steers(state)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k18():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k18-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    state.mkdir()
+    (state / 'no-hooks').touch()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        submit(w, 't1', 'Build [fixture:work_first=obey]')
+        seen = []
+        assert w.wait('outcome', 20, seen), 'no outcome'
+        assert [(e['number'], e['text']) for e in seen if e['event'] == 'message'][0] == (0, 'Understood: Build'), seen
+        assert len(steers(state)) == 1 and not [e for e in seen if e['event'] == 'silent'], (steers(state), seen)
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k19():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k19-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-console', state, 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        submit(w, 't1', 'Build [fixture:work_first=speak,stop_first,reply=Built]')
+        seen = []
+        w.wait('never', 5, seen)
+        out = [[p['text'] for p in e['result']['parts']] for e in seen if e['event'] == 'outcome']
+        assert out == [['Understood: Build', 'Built']], seen
+        assert not [e for e in seen if e['event'] == 'late_text'], seen
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -768,7 +843,10 @@ def main():
                      ('K13 a topic gets its own Home grant only', k13),
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
                      ('K15 text written outside any turn reaches the core once, also if it was away', k15),
-                     ('K16 a message whose end is streamed before it is published once', k16)]:
+                     ('K16 a message whose end is streamed before it is published once', k16),
+                     ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
+                     ('K18 a Codex without our hook is steered for its words', k18),
+                     ('K19 the last message of a console that stops before writing it is kept', k19)]:
         try:
             fn()
             print('PASS', name, flush=True)

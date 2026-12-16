@@ -25,6 +25,7 @@ pub mod launch;
 pub mod mcp;
 pub mod render;
 pub mod servers;
+mod words;
 
 pub use args::{Args, Mode};
 pub use child::Proc;

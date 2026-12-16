@@ -145,10 +145,15 @@ class Soak:
         with bot.lock:
             shown = [m for m in bot.sent + bot.drafts
                      if m.get('chat_id') == chat and m.get('message_thread_id') == thread and tag in m.get('text', '')]
-            complete = [m for m in bot.sent if m.get('x_kind') == 'answer' and tag in m.get('text', '')
+            complete = [m for m in bot.sent if m.get('x_kind') in ('answer', 'progress') and tag in m.get('text', '')
                         and m.get('message_thread_id') == thread]
             notices = [m for m in bot.sent if m.get('x_kind') == 'notice' and m.get('message_thread_id') == thread
                        and m.get('t', 0) >= o['sent']]
+        if any(m['x_kind'] == 'progress' for m in complete):
+            # A message told while its turn ran is (part of) the answer once
+            # the core made it so at the turn's end (#1687).
+            answers = {d['id'] for d in self.entry.observe()['deliveries'] if d['kind'] == 'answer'}
+            complete = [m for m in complete if m['x_kind'] == 'answer' or m.get('x_delivery') in answers]
         return (min((m['t'] for m in shown), default=None), min((m['t'] for m in complete), default=None), notices)
 
     def view(self, o, obs):

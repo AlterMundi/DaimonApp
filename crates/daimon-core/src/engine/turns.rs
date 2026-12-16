@@ -110,22 +110,11 @@ impl Core {
                 self.acknowledge(sid, Some(&turn), &attempt, SteerAck::Incorporated);
             }
             AdapterEvent::Steered { attempt, ack } => self.acknowledge(sid, None, &attempt, ack),
-            AdapterEvent::Progress { turn, text } => {
-                if let Some(mut t) = self.state.turns.get(&turn).cloned() {
-                    if t.is_live() && &t.session == sid {
-                        t.progress.push(text);
-                        let keep = self.config.progress_keep;
-                        if t.progress.len() > keep {
-                            let cut = t.progress.len() - keep;
-                            t.progress.drain(..cut);
-                        }
-                        // A draft is replaceable: kept in memory, not
-                        // written (a4). Exposure, outcome, receipts and
-                        // spend stay durable.
-                        self.put_turn_volatile(t);
-                    }
-                }
+            AdapterEvent::Progress { turn, text } => self.draft(sid, &turn, text),
+            AdapterEvent::Message { turn, number, text } => {
+                self.message(sid, &turn, number, text);
             }
+            AdapterEvent::Silent { turn } => self.silent(sid, &turn),
             AdapterEvent::Work { turn, spend } => {
                 let ours = self
                     .state
@@ -202,6 +191,23 @@ impl Core {
             } => self.on_continuation_braked(sid, goal_revision, &reason),
             AdapterEvent::ExternalOriginal { label, text } => {
                 self.external_original(sid, label, text);
+            }
+        }
+    }
+
+    /// The turn's latest draft.
+    pub(crate) fn draft(&mut self, sid: &SessionId, turn: &TurnId, text: String) {
+        if let Some(mut t) = self.state.turns.get(turn).cloned() {
+            if t.is_live() && &t.session == sid {
+                t.progress.push(text);
+                let keep = self.config.progress_keep;
+                if t.progress.len() > keep {
+                    let cut = t.progress.len() - keep;
+                    t.progress.drain(..cut);
+                }
+                // A draft is replaceable: kept in memory, not written (a4).
+                // Exposure, outcome, receipts and spend stay durable.
+                self.put_turn_volatile(t);
             }
         }
     }
@@ -857,7 +863,8 @@ impl Core {
     /// with the same destination, audience and coverage. They are written
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
-    /// part is published (`publication_receipt`).
+    /// part is published (`publication_receipt`). A part delivered while the
+    /// turn ran takes its place in the answer and is not sent again (#1687).
     pub(crate) fn deliver_parts(
         &mut self,
         turn: Option<&TurnId>,
@@ -867,22 +874,50 @@ impl Core {
         kind: DeliveryKind,
         parts: &[&ResultPart],
     ) {
-        let texts: Vec<String> = parts
+        let mut said = turn.map_or_else(Vec::new, |t| self.said(t, destination, audience));
+        let pieces: Vec<(String, Option<Delivery>)> = parts
             .iter()
-            .flat_map(|p| surface_texts(destination.surface, &p.text))
+            .flat_map(|p| {
+                let texts = surface_texts(destination.surface, &p.text);
+                let sent = said
+                    .iter()
+                    .position(|m| m.iter().map(|d| &d.text).eq(&texts))
+                    .map_or_else(Vec::new, |i| said.remove(i));
+                let sent = sent.into_iter().map(Some).chain(std::iter::repeat(None));
+                texts.into_iter().zip(sent).collect::<Vec<_>>()
+            })
             .collect();
-        let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
-        for (i, text) in texts.into_iter().enumerate() {
-            self.create_delivery(
-                turn.cloned(),
-                covers.to_vec(),
-                destination.clone(),
-                audience.clone(),
-                u32::try_from(i).unwrap_or(u32::MAX),
-                n,
-                kind,
-                text,
-            );
+        let n = u32::try_from(pieces.len()).unwrap_or(u32::MAX);
+        let mut taken = false;
+        for (i, (text, sent)) in (0..n).zip(pieces) {
+            match sent {
+                Some(mut d) if kind == DeliveryKind::Answer => {
+                    d.kind = kind;
+                    d.covers = covers.to_vec();
+                    (d.part, d.parts) = (i, n);
+                    self.put_delivery(d);
+                    taken = true;
+                }
+                Some(_) => {}
+                None => {
+                    self.create_delivery(
+                        turn.cloned(),
+                        covers.to_vec(),
+                        destination.clone(),
+                        audience.clone(),
+                        i,
+                        n,
+                        kind,
+                        text,
+                    );
+                }
+            }
+        }
+        if taken {
+            // Every part may have been published before the turn ended.
+            for oid in covers {
+                self.publication_receipt(oid);
+            }
         }
         // The harness's status follows the authored parts as a notice of its
         // own, so no reader of the answer takes it for the worker's text.
@@ -1012,6 +1047,7 @@ impl Core {
             },
             created_at: self.now,
             late: None,
+            said: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id.clone(),

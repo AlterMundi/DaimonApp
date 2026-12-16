@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark
+from directives import Native, compose, controller, first_work, parse, soak_mark
 
 
 class Agent:
@@ -113,6 +113,30 @@ class Agent:
             else:
                 self.fail(msg, f'unknown method {m}', -32601)
 
+    def first_work(self, d, text):
+        """ACP refuses nothing with a reason: the tool runs, and an agent
+        that steers may be asked for its words meanwhile."""
+        def start(tools, step):
+            for t in tools:
+                self.update(sessionUpdate='tool_call', toolCallId=t, title='run', status='in_progress')
+            return tools
+
+        def asked():
+            end = time.monotonic() + 0.3
+            while time.monotonic() < end:
+                ev = self.get(0.02)
+                if isinstance(ev, dict) and ev.get('method') == 'mcode/session/steer':
+                    self.native.received('steer', ev['params']['text'])
+                    self.ok(ev, {'accepted': True})
+                    return True
+                if ev is not None:
+                    self.deferred.append(ev)
+                    time.sleep(0.02)
+            return False
+        first_work(self.native, d, text,
+                   lambda t: self.update(sessionUpdate='agent_message_chunk', content={'type': 'text', 'text': t}), start,
+                   lambda t: self.update(sessionUpdate='tool_call_update', toolCallId=t, status='completed'), asked)
+
     def prompt(self, msg, text):
         d = parse(text)
         earlier = len(self.native.record['history'])
@@ -138,6 +162,7 @@ class Agent:
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
+        self.first_work(d, text)
         if d.get('long_tool'):
             self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = False
@@ -160,6 +185,7 @@ class Agent:
                 self.save()
                 if not d.get('steer_silent'):
                     self.ok(ev, {'accepted': True})
+                self.first_work(parse(s), s)
                 continue
             self.deferred.append(ev)
         if d.get('long_tool'):

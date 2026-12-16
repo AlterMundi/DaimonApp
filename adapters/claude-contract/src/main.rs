@@ -223,6 +223,17 @@ impl Backend for Claude {
     fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
         each!(self, kit, m => m.answer_stop(token, prompt));
     }
+    fn answer_tool(&mut self, kit: &mut Kit, token: &str, refuse: Option<&str>) {
+        each!(self, kit, m => m.answer_tool(token, refuse));
+    }
+    fn words_lag(&self) -> std::time::Duration {
+        // The console's hook runs while the transcript, which shows the
+        // text of the same message, is still being written.
+        match self.0 {
+            Some(Mode::Console(_)) => std::time::Duration::from_millis(500),
+            _ => std::time::Duration::ZERO,
+        }
+    }
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
         each!(self, kit, m => m.relocate(kit, workspace))
     }

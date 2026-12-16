@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc};
+use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc, bridge};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -37,6 +37,8 @@ pub struct Sdk {
     limited: bool,
     limit_reset: Option<u64>,
     interrupting: bool,
+    /// The id of the model's message being read.
+    message: String,
 }
 
 impl Sdk {
@@ -61,6 +63,7 @@ impl Sdk {
         let mut p = kit.spawn(&extra, workspace)?;
         let init = json!({ "type": "control_request", "request_id": "init",
             "request": { "subtype": "initialize", "hooks": {
+                "PreToolUse": [{ "matcher": null, "hookCallbackIds": ["tool"] }],
                 "Stop": [{ "matcher": null, "hookCallbackIds": ["stop"] }],
                 "UserPromptSubmit": [{ "matcher": null, "hookCallbackIds": ["prompt"] }] } } });
         if !p.send(&init) {
@@ -140,6 +143,11 @@ impl Sdk {
         self.respond(&json!(token), &r);
     }
 
+    pub fn answer_tool(&mut self, token: &str, refuse: Option<&str>) {
+        let r = refuse.map_or(json!({}), |_| bridge::tool_answer(refuse));
+        self.respond(&json!(token), &r);
+    }
+
     pub fn translate(&mut self, _kit: &mut Kit, generation: u64, v: &Value) -> Vec<Native> {
         if self
             .proc
@@ -166,6 +174,13 @@ impl Sdk {
                         out.extend(woken_by(prompt));
                         out.push(Native::Prompted(prompt.into()));
                         self.respond(&v["request_id"], &json!({}));
+                    }
+                    // A subagent speaks to nobody: its tools are not held.
+                    (Some("hook_callback"), Some("tool")) if r["input"]["agent_id"].is_null() => {
+                        out.push(Native::ToolAsk {
+                            token: v["request_id"].as_str().unwrap_or_default().into(),
+                            step: Some(self.message.clone()),
+                        });
                     }
                     (Some("can_use_tool"), _) => {
                         self.respond(
@@ -218,6 +233,7 @@ impl Sdk {
                         self.limited = true;
                     }
                 } else {
+                    self.message = v["message"]["id"].as_str().unwrap_or_default().into();
                     let content = &v["message"]["content"];
                     let tools = transcript::tools(content, "tool_use", "id");
                     if !tools.is_empty() {

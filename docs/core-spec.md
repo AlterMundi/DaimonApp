@@ -747,6 +747,26 @@ out, and is not at rest until it was published. With no outside input, `automati
 them again at each open. The adapter,
 which sees the answers, may brake earlier on repetition with no tool run
 (`continuation_braked`): it is the same pause, lifted the same way.
+*Words before work* (#1687): after a human message the first thing the human
+sees is what was understood and what will be done, in every model and harness.
+A message the harness completes while its turn runs (`message {turn, number,
+text}`) is delivered in that same commit to the humans who wrote in the turn,
+at their address and audience, as a reply to the first of them not answered
+yet. The outcome still carries every part; the core matches them, in order, to
+what it delivered, makes those the answer's own parts and delivers only the
+rest, also after a restart of the core or the worker. An adapter that names a
+part's audience only in the outcome (`part_audiences`) has its messages held
+until then. Nothing is told early once the turn was asked to stop. While a human
+of the turn (or one whose correction entered it) has no words, the adapter
+refuses each tool call with a reason that asks for them, at most twice in a
+row, parallel calls being one; where the harness cannot refuse, it steers once
+with the same text. After that the tool runs and the adapter reports
+`silent {turn}`: the core tells the human, as the system, that the message
+arrived and has no answer yet, once per original. The only delay is 60 seconds
+after such a steer (`words-wait-ms`), because a harness reads it only between
+tools; everywhere else a tool event decides. The input of a turn with a human
+message ends with one line that states the rule. Turns no human asked for, and
+subagents, are not touched.
 *Hold*: a renewable lease on one session or conversation with owner, reason
 and orphan recovery; it never retires standing records. *Controller*: a
 per-session capability valid outside turns, refused after the session's
@@ -783,7 +803,8 @@ or the adapter's configuration, never from the harness's ambient environment
 
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
 `work(spend)`, `controller_call(op, args)`, `outcome(result)`,
-`late_text(id, turn?, text)` (1.6). `outcome` is the only terminal
+`late_text(id, turn?, text)` (1.6), `message(turn, number, text)` and
+`silent(turn)` (1.7, optional). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
 provider.

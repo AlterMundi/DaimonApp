@@ -1490,6 +1490,7 @@ fn carry_more(
                 ),
                 created_at: Timestamp(0),
                 late: None,
+                said: None,
             };
             put(docs, "delivery", &d.id.0.clone(), &d)?;
         }
@@ -1533,6 +1534,7 @@ fn carry_more(
                 state: delivery_state(state, message),
                 created_at: Timestamp(0),
                 late: None,
+                said: None,
             };
             put(docs, "delivery", &x.id.0.clone(), &x)?;
         }

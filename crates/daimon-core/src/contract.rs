@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 6 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 7 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -449,6 +449,25 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Text.
         text: String,
+    },
+    /// The harness completed an authored message while its turn goes on (1.7,
+    /// optional, #1687): the core delivers it at once where a person waits.
+    /// The outcome still carries every part of the result, and the core then
+    /// delivers only the rest.
+    Message {
+        /// Turn.
+        turn: TurnId,
+        /// Its number in the turn: the same one is the same message.
+        number: u32,
+        /// Text.
+        text: String,
+    },
+    /// Work goes on for a person's message that has no words yet, after
+    /// everything the adapter could do to get them first (1.7, optional,
+    /// #1687): the core tells the person so.
+    Silent {
+        /// Turn.
+        turn: TurnId,
     },
     /// Work happened (a tool ran, or still runs) with this spend. It is also
     /// the evidence that keeps a turn within its deadline, which measures

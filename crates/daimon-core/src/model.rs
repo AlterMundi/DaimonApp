@@ -726,6 +726,10 @@ pub struct Delivery {
     /// conversation on the one notice that a text was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late: Option<String>,
+    /// The number of the message it publishes, delivered while its turn ran
+    /// (#1687).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<u32>,
 }
 
 /// The consulted side's scope.

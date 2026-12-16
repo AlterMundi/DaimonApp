@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JLate, JTurn, Journal};
+use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -116,6 +117,18 @@ pub enum Native {
     Text(String),
     /// A complete message of the answer.
     Part(String),
+    /// A complete message the harness keeps out of its answer (Codex's
+    /// commentary).
+    Aside(String),
+    /// The harness holds a tool call until [`Backend::answer_tool`].
+    ToolAsk {
+        /// The backend's name for it.
+        token: String,
+        /// The model step that made it, when known.
+        step: Option<String>,
+    },
+    /// A tool started that the harness let nobody refuse.
+    Unrefused,
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
@@ -257,6 +270,13 @@ pub trait Backend {
     }
     /// Answers a stop hook: continue with `prompt`, or let the turn end.
     fn answer_stop(&mut self, _kit: &mut Kit, _token: &str, _prompt: Option<&str>) {}
+    /// Answers a tool call the harness holds ([`Native::ToolAsk`]): refused
+    /// with this reason, or allowed.
+    fn answer_tool(&mut self, _kit: &mut Kit, _token: &str, _refuse: Option<&str>) {}
+    /// How much later than a tool call its message's own text may be seen.
+    fn words_lag(&self) -> Duration {
+        Duration::ZERO
+    }
     /// Moves the session to another workspace; `Ok` once it serves there.
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String>;
     /// The native history's current position (a transcript line, a count of
@@ -535,8 +555,8 @@ impl Kit {
     }
 }
 
-struct Active {
-    id: TurnId,
+pub(crate) struct Active {
+    pub(crate) id: TurnId,
     inputs: Vec<TurnInput>,
     prompt: String,
     committed: bool,
@@ -553,9 +573,10 @@ struct Active {
     spend: Spend,
     progress_at: Option<Instant>,
     progress_pending: bool,
-    recovering: bool,
+    pub(crate) recovering: bool,
     continuation: bool,
     stopped_early: Option<EarlyStop>,
+    pub(crate) words: Words,
 }
 
 impl Active {
@@ -582,6 +603,7 @@ impl Active {
             recovering: false,
             continuation,
             stopped_early: None,
+            words: Words::default(),
         }
     }
 
@@ -608,10 +630,10 @@ fn result_parts<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<ResultPart> {
         .collect()
 }
 
-struct Driver<B: Backend> {
-    b: B,
-    kit: Kit,
-    caps: Capabilities,
+pub(crate) struct Driver<B: Backend> {
+    pub(crate) b: B,
+    pub(crate) kit: Kit,
+    pub(crate) caps: Capabilities,
     journal: Journal,
     jpath: Option<PathBuf>,
     lock: Option<File>,
@@ -623,10 +645,12 @@ struct Driver<B: Backend> {
     /// A goal revision the harness has not confirmed yet, and when to ask
     /// again: no `goal_synced` and no continuation until it confirms.
     sync_pending: Option<(u64, Option<Instant>)>,
-    turn: Option<Active>,
+    pub(crate) turn: Option<Active>,
+    /// Tool calls the harness holds (#1687).
+    pub(crate) asked: Vec<Asked>,
     calls: HashMap<RequestId, Sender<Value>>,
     hook: Option<(String, RequestId)>,
-    closing: Option<Instant>,
+    pub(crate) closing: Option<Instant>,
     gone_told: bool,
     /// Tools the harness runs now, and whether it showed other activity
     /// since the core was last told (`alive`).
@@ -747,6 +771,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         active_seen: false,
         sync_pending: None,
         turn: None,
+        asked: Vec::new(),
         calls: HashMap::new(),
         hook: None,
         closing: None,
@@ -935,6 +960,8 @@ impl<B: Backend> Driver<B> {
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
+            self.answer_tools();
+            self.words_due();
             if let Some((_, Some(at))) = self.sync_pending
                 && Instant::now() >= at
             {
@@ -1372,6 +1399,9 @@ impl<B: Backend> Driver<B> {
             .then(|| self.identity.clone());
         let mut a = Active::new(turn.clone(), false);
         a.prompt = render::prompt(&inputs, seed.as_deref(), identity.as_deref());
+        if inputs.iter().any(render::from_person) {
+            a.words.owe();
+        }
         a.inputs = inputs;
         self.journal.push(JTurn {
             turn: turn.clone(),
@@ -1379,9 +1409,10 @@ impl<B: Backend> Driver<B> {
             attempts: a
                 .inputs
                 .iter()
-                .map(|i| JAttempt {
+                .zip(render::inputs(&a.inputs))
+                .map(|(i, text)| JAttempt {
                     attempt: i.attempt.clone(),
-                    text: render::input(i),
+                    text,
                     steer: false,
                     ack: None,
                     anchor: None,
@@ -1461,7 +1492,7 @@ impl<B: Backend> Driver<B> {
             return;
         }
         self.new_input();
-        let text = render::input(&input);
+        let text = render::steer(&input);
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {
@@ -1553,7 +1584,7 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn in_turn(&self) -> bool {
+    pub(crate) fn in_turn(&self) -> bool {
         self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
     }
 
@@ -1642,12 +1673,30 @@ impl<B: Backend> Driver<B> {
                     self.accept();
                     if let Some(a) = self.turn.as_mut() {
                         a.draft.clone_from(&text);
-                        a.parts.push(text);
-                        a.progress_pending = true;
+                        a.parts.push(text.clone());
                     }
-                    self.flush_progress(false);
+                    self.said(text);
                 }
             }
+            Native::Aside(text) => {
+                self.seen();
+                if self.in_turn() && !text.trim().is_empty() {
+                    self.accept();
+                    if let Some(a) = self.turn.as_mut() {
+                        a.draft.clone_from(&text);
+                    }
+                    self.said(text);
+                }
+            }
+            Native::ToolAsk { token, step } => {
+                self.asked.push(Asked {
+                    token,
+                    step,
+                    at: Instant::now(),
+                });
+                self.answer_tools();
+            }
+            Native::Unrefused => self.unrefused(),
             Native::Work(spend) => {
                 if self.turn.as_ref().is_some_and(|a| a.committed && a.echoed) {
                     self.accept();
@@ -1710,12 +1759,32 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    /// A message of the turn is complete: the core may deliver it now.
+    fn said(&mut self, text: String) {
+        let Some(a) = self.turn.as_mut().filter(|a| !a.recovering) else {
+            return;
+        };
+        a.progress_pending = false;
+        let number = a.words.said();
+        Kit::emit(&AdapterEvent::Message {
+            turn: a.id.clone(),
+            number,
+            text,
+        });
+    }
+
     fn steer_answered(&mut self, attempt: &AttemptId, answer: SteerAnswer) {
+        if self.words_steered(attempt, answer != SteerAnswer::Declined) {
+            return;
+        }
         let Some(a) = self.turn.as_mut() else { return };
         let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
             return;
         };
-        a.steers.remove(i);
+        let steer = a.steers.remove(i);
+        if answer != SteerAnswer::Declined && render::from_person(&steer) {
+            a.words.owe();
+        }
         if answer == SteerAnswer::Queued {
             a.ended = false; // it runs next: another end follows
         }
@@ -1754,7 +1823,7 @@ impl<B: Backend> Driver<B> {
         let steered = self.turn.as_ref().and_then(|a| {
             a.steers
                 .iter()
-                .find(|s| render::norm(&render::input(s)) == key)
+                .find(|s| render::norm(&render::steer(s)) == key)
                 .map(|s| s.attempt.clone())
         });
         if let Some(attempt) = steered {

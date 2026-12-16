@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark, strip, working
+from directives import Native, compose, controller, first_work, parse, soak_mark, strip, working
 
 CONT = 'Continue working on the goal: '
 
@@ -158,6 +158,7 @@ class Harness:
             self.soak('first_text')
         if not d.get('reply_empty'):
             self.draft(working(d))
+        self.first_work(d, text)
         if d.get('long_tool'):
             self.tool('long', started=True)
         if d.get('background'):
@@ -182,6 +183,7 @@ class Harness:
                 self.native.received('steer', s)
                 self.entry('user', s)
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
+                self.first_work(parse(s), s)
                 continue
             self.deferred.append(ev)
         if d.get('long_tool'):
@@ -191,13 +193,36 @@ class Harness:
     def work(self):
         pass
 
-    def tool(self, tool, started):
-        """A tool call starts, or its result arrives."""
+    def tool(self, tool, started, message=None, refused=None):
+        """A tool call starts, or its result (or its refusal) arrives."""
         kind, content = ('assistant', {'type': 'tool_use', 'id': tool, 'name': 'Bash', 'input': {}}) if started \
-            else ('user', {'type': 'tool_result', 'tool_use_id': tool, 'content': 'done'})
-        self.entry(kind, [content])
-        return {'type': kind, 'parent_tool_use_id': None, 'session_id': self.session,
-                'message': {'role': kind, 'content': [content]}}
+            else ('user', {'type': 'tool_result', 'tool_use_id': tool, 'content': refused or 'done',
+                           'is_error': bool(refused)})
+        body = {'role': kind, 'content': [content], **({'id': message} if message else {})}
+        self.entry(kind, [content], message=body)
+        return {'type': kind, 'parent_tool_use_id': None, 'session_id': self.session, 'message': body}
+
+    def first_work(self, d, text):
+        """As Claude Code 2.1.346 does: each block of a message is reported,
+        then its hook is asked, also with the permission checks bypassed."""
+        def start(tools, message):
+            ran = []
+            for tool in tools:
+                tool_id = f'{tool}-{uuid.uuid4()}'
+                self.tool(tool_id, True, message)
+                out = self.ask_hook('PreToolUse', {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
+                                                   'tool_input': {}, 'tool_use_id': tool_id})
+                out = out.get('hookSpecificOutput') or {}
+                if out.get('permissionDecision') == 'deny':
+                    self.tool(tool_id, False, refused='PreToolUse:Bash hook error: ' + out['permissionDecisionReason'])
+                else:
+                    ran.append(tool_id)
+            return ran
+        first_work(self.native, d, text, lambda t: self.answer_part(t, last=False), start,
+                   lambda tool: self.tool(tool, False))
+
+    def ask_hook(self, event, payload):
+        raise NotImplementedError
 
     def background(self, d):
         pass
@@ -213,6 +238,7 @@ class Harness:
             if self.native.record.get('finish_after') and n >= self.native.record['finish_after']:
                 controller(self.mcp, {'goal_clear': True}, text)  # the session decides it is done
         parts = compose(text, d, consulted, steered, hook, earlier, cont_text, self.native.record['history'])
+        self.stop_first = bool(d.get('stop_first'))
         if hasattr(self, 'soak'):
             self.soak('first_text')
             self.soak('terminal')
@@ -324,8 +350,11 @@ class Sdk(Harness):
                    'message': {'model': 'fixture', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}],
                                'usage': {'input_tokens': 1200, 'output_tokens': 34}}})
 
-    def tool(self, tool, started):
-        self.emit(super().tool(tool, started))
+    def tool(self, tool, started, message=None, refused=None):
+        self.emit(super().tool(tool, started, message, refused))
+
+    def ask_hook(self, event, payload):
+        return self.call_hook(event, payload)
 
     def background(self, d):
         """A command left in the background: its tool call returns at once."""
@@ -429,6 +458,7 @@ class Console(Harness):
         settings = json.loads(pathlib.Path(self.o['settings']).read_text()) if self.o['settings'] else {}
         self.hooks = settings.get('hooks', {})
         self.socket = None
+        self.stop_first, self.unwritten = False, None
         for matchers in self.hooks.values():
             for m in matchers:
                 for h in m.get('hooks', []):
@@ -532,11 +562,20 @@ class Console(Harness):
         e = {'type': 'assistant', 'sessionId': self.session, 'uuid': str(uuid.uuid4()), 'cwd': self.cwd,
              'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': text}],
                          'stop_reason': 'end_turn' if last else 'tool_use', 'usage': {'output_tokens': 5}}}
+        if last and self.stop_first:
+            self.unwritten = (text, e)
+            return
+        self.write(e)
+
+    def write(self, e):
         with self.transcript.open('a') as f:
             f.write(json.dumps(e) + '\n')
 
     def work(self):
         self.entry('assistant', [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}])
+
+    def ask_hook(self, event, payload):
+        return self.run_hook(event, payload)
 
     def refused(self, kind, worked):
         text = 'Claude AI usage limit reached' if kind == 'quota' else 'API Error: Overloaded'
@@ -546,7 +585,12 @@ class Console(Harness):
         pass
 
     def stop_hook(self, continuation):
-        r = self.run_hook('Stop', {'stop_hook_active': continuation})
+        text, e = self.unwritten or (None, None)
+        said = {'last_assistant_message': text} if text else {}
+        r = self.run_hook('Stop', {'stop_hook_active': continuation, **said})
+        if e:
+            self.write(e)
+            self.unwritten = None
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def is_steer(self, ev):
