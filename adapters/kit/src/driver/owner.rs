@@ -3,14 +3,14 @@
 //! running turn until the outcome is in the journal, and then leaves. The
 //! next worker waits for the lock; meanwhile it tells the core that the turn
 //! is at work, and passes the core's interrupt on to the owner, through the
-//! socket the owner left in the lock file, for that session and that turn
+//! socket the owner left beside the lock, for that session and that turn
 //! only. An owner that cannot be asked, or does not obey, is ended, and only
 //! its end gives up the lock: the core hears nothing of the turn before.
 //! An outcome the journal cannot take keeps its worker too, which tries again
 //! until it can or a stop comes.
 
 use std::fs::{File, TryLockError};
-use std::io::{Read as _, Seek as _, Write as _};
+use std::path::Path;
 
 use daimon_core::process::ProcessId;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ const LEAVE: Duration = Duration::from_secs(3);
 const ORPHAN: Duration = Duration::from_secs(30 * 60);
 const END: Duration = Duration::from_secs(2);
 
-/// What the lock file says of its holder.
+/// What the holder of a lock says of itself, in a file beside the lock.
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
     worker: Option<ProcessId>,
@@ -45,31 +45,33 @@ struct Record {
 }
 
 impl Record {
-    fn read(mut file: &File) -> Self {
-        let mut text = String::new();
-        let _ = file.rewind();
-        let _ = file.read_to_string(&mut text);
-        serde_json::from_str(&text).unwrap_or_default()
+    fn read(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|body| serde_json::from_slice(&body).ok())
+            .unwrap_or_default()
     }
 }
 
 /// The one-writer lock of a native session, held.
 pub(super) struct Lock {
-    file: File,
+    /// Held open for the lock on it; it has no content.
+    _file: File,
+    path: PathBuf,
     record: Record,
     /// The file may not say what the record does.
     stale: bool,
 }
 
 impl Lock {
-    /// In place and cut only after: on a full disk the file still names its
-    /// holder, who could not be asked to stop otherwise.
+    /// Replaced whole: after a write that fails, even halfway, the file still
+    /// names its holder, who could not be asked to stop otherwise.
     fn write(&mut self) -> std::io::Result<()> {
         self.stale = true;
         let body = serde_json::to_vec(&self.record).map_err(std::io::Error::other)?;
-        self.file.rewind()?;
-        self.file.write_all(&body)?;
-        self.file.set_len(body.len() as u64)?;
+        let tmp = self.path.with_extension("owner-tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &self.path)?;
         self.stale = false;
         Ok(())
     }
@@ -85,12 +87,13 @@ impl<B: Backend> Driver<B> {
         recovering: &[TurnId],
     ) -> std::io::Result<bool> {
         let state = self.kit.args.state_dir.clone();
+        let path = state.join(format!("adapter-{}.lock", safe(native)));
         let file = File::options()
-            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(state.join(format!("adapter-{}.lock", safe(native))))?;
+            .open(&path)?;
+        let path = path.with_extension("owner");
         let awaited = recovering.first();
         let mut stop: Option<Instant> = None;
         let mut answered: Option<Instant> = None;
@@ -100,12 +103,12 @@ impl<B: Backend> Driver<B> {
             match file.try_lock() {
                 // The owner is gone; a harness it left running is not a
                 // writer anyone can follow.
-                Ok(()) if Record::read(&file).natives.iter().all(|p| p.terminate(END)) => {
+                Ok(()) if Record::read(&path).natives.iter().all(|p| p.terminate(END)) => {
                     break true;
                 }
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => {
-                    let owner = Record::read(&file);
+                    let owner = Record::read(&path);
                     let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
                     if awaited.is_none() && (left.is_some() || unsaved) {
                         // Nobody waits for the turn it runs, or ran.
@@ -155,7 +158,8 @@ impl<B: Backend> Driver<B> {
         self.kit.backlog = kept;
         if taken {
             let mut lock = Lock {
-                file,
+                _file: file,
+                path,
                 record: Record {
                     worker: ProcessId::of(std::process::id()),
                     ..Record::default()

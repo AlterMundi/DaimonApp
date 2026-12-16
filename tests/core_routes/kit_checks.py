@@ -79,6 +79,7 @@ import json
 import os
 import pathlib
 import queue
+import resource
 import shutil
 import signal
 import stat
@@ -95,10 +96,11 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL):
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
                                    '--state-dir', state, *adapter_args(route), *extra],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={},
+                                  preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -897,8 +899,8 @@ def left_turn(route, text, body):
             assert time.time() < end, f'{route}: the turn did not start'
             time.sleep(0.05)
 
-        def following(recovering, stop=False):
-            b = Worker(route, state, 'h')
+        def following(recovering, stop=False, before=None):
+            b = Worker(route, state, 'h', before=before)
             workers.append(b)
             b.send({**open_req(str(ws), native), 'recovering': recovering})
             if stop:
@@ -1047,6 +1049,30 @@ def k25():
         left_turn(route, text, never)
 
 
+def k25_short():
+    """A worker that can write only the start of what names it, and nothing
+    of its journal, is still found by the next one."""
+    def short(a, following, state, waits):
+        record = json.loads(next(pathlib.Path(state).glob('adapter-*.owner')).read_text())
+        size = len(json.dumps({**record, 'natives': []}, separators=(',', ':'))) + 8
+        assert a.wait('outcome', 20), 'the turn did not end'
+        a.close()
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+        b = following(['t1'], before=limit)
+        assert b.wait('opened', 20), 'the limited worker did not open'
+        b.p.stdin.close()
+        c = following(['t1'] if waits else [], stop=waits)
+        assert c.wait('opened', 12), f'nobody can end the worker (waits: {waits})'
+        assert b.p.wait(1) == 5, f'it did not leave by itself: {b.p.returncode}'
+
+    for waits in (True, False):
+        left_turn('codex', 'Work [fixture:slow=300,soak=journal]',
+                  lambda a, following, state, waits=waits: short(a, following, state, waits))
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1076,7 +1102,8 @@ def main():
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K23 a Codex approval request is declined', k23),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
-                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25)]:
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 a worker that could not finish writing who it is can still be ended', k25_short)]:
         try:
             fn()
             print('PASS', name, flush=True)
