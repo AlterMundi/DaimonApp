@@ -135,10 +135,9 @@ prompt or a granted continuation is sent refuses the turn before work, zero
 exposures) and K3 (a Codex goal change not yet confirmed by Codex, answered late
 or refused once, is not reported as synced and grants no continuation). K9 is
 the case of the owner's MCP servers ([core-rewrite-entry](../core-rewrite-entry.md))
-on every route that consumes them; K10 and K11 check the refused start and the
-entry's health; K12 that Codex starts none of its own servers with a list; K13
-that a surviving console is replaced when its servers changed; K14 that a topic
-gets its own Home grant only.
+on Codex and of every other profile's refusal; K10 and K11 check the refused
+start and the entry's health; K12 that Codex starts none of its own servers
+with a list; K13 that a topic gets its own Home grant only.
 
 `tests/core_routes/soak.py TARGET --negative-control` disarms every fault and
 passes only when the evaluator reports none of them as contained;

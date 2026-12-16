@@ -8,16 +8,11 @@ use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use daimon_adapter_kit::{End, Kit, Msg, Native, Offer, OpenReq, Server, Transport, bridge};
-use daimon_core::ids::ConversationId;
+use daimon_adapter_kit::{End, Kit, Msg, Native, OpenReq, bridge};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
 use crate::transcript;
-
-const CONTROLLER: &str = daimon_adapter_kit::servers::CONTROLLER;
-/// How long a console may keep working before it is taken for wedged.
-const UNSETTLED: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct Console {
@@ -25,40 +20,13 @@ pub struct Console {
     socket: PathBuf,
     workspace: PathBuf,
     args: Vec<String>,
-    /// The controller's command line and the conversation it serves.
-    mcp: Vec<String>,
-    conversation: String,
-    /// The MCP configuration the running console was launched with.
-    mcp_config: PathBuf,
-    /// The native session holds turns of an earlier worker.
-    started: bool,
     survived: bool,
-    /// Since when a console with other MCP servers is seen working.
-    unsettled: Option<std::time::Instant>,
     pub transcript: Option<String>,
     offset: u64,
     stops: HashMap<String, Sender<Value>>,
     parts_since_prompt: usize,
     seq: u64,
     ticks: u32,
-}
-
-/// Claude Code's MCP configuration with these servers.
-pub fn servers_config(servers: &[Server]) -> Value {
-    let servers: serde_json::Map<String, Value> = servers
-        .iter()
-        .cloned()
-        .map(|s| {
-            let config = match s.transport {
-                Transport::Stdio { command, args } => {
-                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
-                }
-                Transport::Http { url } => json!({ "type": "http", "url": url }),
-            };
-            (s.name, config)
-        })
-        .collect();
-    json!({ "mcpServers": servers })
 }
 
 fn quote(s: &str) -> String {
@@ -213,68 +181,6 @@ impl Console {
         })
     }
 
-    fn offer(&self, kit: &Kit) -> Offer {
-        let conversation = ConversationId::new(&self.conversation);
-        kit.mcp_servers("claude", true, &self.mcp, &conversation)
-    }
-
-    /// The running console was launched with exactly these servers of the
-    /// owner (filters and custody are in their command lines).
-    fn runs_with(&self, offer: &Offer) -> bool {
-        let mut launched = std::fs::read(&self.mcp_config)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_else(|| servers_config(&[]));
-        if let Some(servers) = launched["mcpServers"].as_object_mut() {
-            servers.remove(CONTROLLER);
-        }
-        launched == servers_config(offer.selected())
-    }
-
-    /// The console shows that it is working: the status line under the edit
-    /// field or just above it offers to stop it.
-    fn working(&self) -> bool {
-        let screen = self.screen().unwrap_or_default();
-        let screen = String::from_utf8_lossy(&screen);
-        let shown = screen.lines().rev().filter(|l| !l.trim().is_empty());
-        shown
-            .take(10)
-            .any(|l| l.contains("esc to interrupt") || l.contains("esc to cancel"))
-    }
-
-    /// Waits for a turn typed into the console (the worker's own has ended), as
-    /// long as for a recovered turn. One that takes longer is not cut until
-    /// [`UNSETTLED`]: the console is replaced at a later call.
-    fn settled(&mut self, kit: &mut Kit) -> bool {
-        let wait = kit
-            .args
-            .option("recover-wait-ms")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8_000);
-        let deadline = std::time::Instant::now() + Duration::from_millis(wait);
-        while self.working() && std::time::Instant::now() < deadline {
-            let hook = kit.wait_msg(
-                Duration::from_millis(200),
-                |m| matches!(m, Msg::Bridge { request, .. } if request["kind"] == "hook"),
-            );
-            if let Some(Msg::Bridge { reply, .. }) = hook {
-                let _ = reply.send(json!({}));
-            }
-        }
-        if !self.working() {
-            return true;
-        }
-        let since = self.unsettled.get_or_insert_with(std::time::Instant::now);
-        since.elapsed() > UNSETTLED
-    }
-
-    /// The native session can be resumed: Claude Code has written it.
-    fn resumable(&self) -> bool {
-        self.transcript
-            .as_ref()
-            .map_or(self.started, |t| std::path::Path::new(t).exists())
-    }
-
     /// People may attach to the console again.
     fn reclaim_writer(&mut self) {
         if self.alive() {
@@ -298,9 +204,6 @@ impl Console {
         {
             argv[i] = if resume { "--resume" } else { "--session-id" }.into();
         }
-        let offer = self.offer(kit);
-        std::fs::write(&self.mcp_config, servers_config(&offer.servers).to_string())
-            .map_err(|e| format!("MCP configuration: {e}"))?;
         let env: Vec<String> = kit
             .args
             .env
@@ -322,7 +225,7 @@ impl Console {
         let script = self.socket.with_extension("launch.sh");
         write_launch_script(&script, &cmd).map_err(|e| format!("launch script: {e}"))?;
         let launch = launch_command(&script);
-        let new_session = [
+        if !self.tmux(&[
             "new-session",
             "-d",
             "-s",
@@ -334,12 +237,7 @@ impl Console {
             "-c",
             &ws,
             &launch,
-        ];
-        // A server killed just before may still answer on the socket.
-        if !(0..20).any(|n| {
-            std::thread::sleep(Duration::from_millis(if n > 0 { 50 } else { 0 }));
-            self.tmux(&new_session)
-        }) {
+        ]) {
             return Err("tmux could not start the console".into());
         }
         // Wait for the console's SessionStart hook; an unattended start may
@@ -363,7 +261,6 @@ impl Console {
                 }
                 let _ = reply.send(json!({}));
                 self.workspace.clone_from(workspace);
-                kit.mcp_applied(&offer);
                 Ok(())
             }
             _ if self.alive() => {
@@ -414,16 +311,6 @@ impl Console {
         ));
         std::fs::write(&path, settings.to_string()).map_err(|e| e.to_string())?;
         self.args = crate::common_args(kit, req, &native, req.started)?;
-        // common_args wrote the controller alone; the `sdk` profile still
-        // starts with that (#1630, #1674). The console's own file is written
-        // at each launch, so it says what the running console has.
-        self.mcp_config = path.with_extension("mcp.json");
-        if let Some(i) = self.args.iter().position(|a| a == "--mcp-config") {
-            self.args[i + 1] = self.mcp_config.display().to_string();
-        }
-        self.mcp.clone_from(&req.mcp);
-        self.conversation = req.conversation.to_string();
-        self.started = req.started;
         self.args.push("--settings".into());
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);
@@ -433,10 +320,6 @@ impl Console {
             // worker's start no longer holds the writer).
             self.survived = true;
             self.reclaim_writer();
-            let offer = self.offer(kit);
-            if self.runs_with(&offer) {
-                kit.mcp_applied(&offer);
-            }
         } else {
             let ws = self.workspace.clone();
             self.launch(kit, &ws, req.started, Self::timeout(kit))?;
@@ -448,28 +331,13 @@ impl Console {
         self.survived && self.alive()
     }
 
-    /// The console, running with the servers that may run now: one launched
-    /// with others is replaced, resuming its session. While it works, an error:
-    /// the turn is refused before work and the core offers it again.
     pub fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
-        let unheard = self.transcript.is_none();
         if self.alive() {
-            if self.runs_with(&self.offer(kit)) {
-                return Ok(());
-            }
-            if !self.settled(kit) {
-                return Err("the console still runs a turn with its earlier MCP servers".into());
-            }
-            self.unsettled = None;
-            self.tmux(&["kill-server"]);
-            self.survived = false;
+            return Ok(());
         }
         let ws = self.workspace.clone();
-        self.launch(kit, &ws, self.resumable(), Self::timeout(kit))?;
-        if unheard {
-            self.skip_to_end();
-        }
-        Ok(())
+        let resume = self.transcript.is_some();
+        self.launch(kit, &ws, resume, Self::timeout(kit))
     }
 
     /// The console's screen now (None when tmux cannot show it).
@@ -736,7 +604,8 @@ impl Console {
         self.tmux(&["kill-server"]);
         self.survived = false;
         let ws = self.workspace.clone();
-        let _ = self.launch(kit, &ws, self.resumable(), Self::timeout(kit));
+        let resume = self.transcript.is_some();
+        let _ = self.launch(kit, &ws, resume, Self::timeout(kit));
         self.skip_to_end();
     }
 }

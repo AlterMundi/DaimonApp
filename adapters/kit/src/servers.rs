@@ -26,15 +26,7 @@ pub const CONTROLLER: &str = "daimon";
 /// The report of the latest native start, in the state directory.
 pub const REPORT: &str = "mcp-servers.json";
 /// The harnesses a server can be limited to.
-const HARNESSES: [&str; 7] = [
-    "claude",
-    "codex",
-    "qwen",
-    "goose",
-    "antigravity",
-    "muse",
-    "minimax",
-];
+const HARNESSES: [&str; 5] = ["claude", "codex", "goose", "antigravity", "muse"];
 
 /// How a harness reaches a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +52,8 @@ pub struct Server {
     pub name: String,
     /// How to reach it.
     pub transport: Transport,
+    /// Its only tools; all when empty.
+    pub tools: Vec<String>,
 }
 
 /// What a native start gives the harness.
@@ -91,7 +85,6 @@ struct Selected {
     server: Server,
     /// Variable → the file that holds its value.
     env: BTreeMap<String, PathBuf>,
-    tools: Vec<String>,
     harnesses: Option<Vec<String>>,
     custody: Option<Custody>,
 }
@@ -262,9 +255,9 @@ impl Selected {
             server: Server {
                 name: s.name,
                 transport,
+                tools: s.tools.unwrap_or_default(),
             },
             env,
-            tools: s.tools.unwrap_or_default(),
             harnesses: s.harnesses,
             custody: s.custody,
         })
@@ -275,17 +268,12 @@ impl Selected {
     /// helper, which gives it none of the harness's environment.
     fn ready(
         &self,
-        http: bool,
         helper: &str,
         home: Option<&str>,
         conversation: &ConversationId,
     ) -> Result<Option<Server>, String> {
         let Transport::Stdio { command, args } = &self.server.transport else {
-            return if http {
-                Ok(Some(self.server.clone()))
-            } else {
-                Err("this harness takes no HTTP servers".into())
-            };
+            return Ok(Some(self.server.clone()));
         };
         let line = match &self.custody {
             None => std::iter::once(command).chain(args).cloned().collect(),
@@ -310,7 +298,7 @@ impl Selected {
             }
             launch.extend(["--env-file".into(), format!("{name}={}", file.display())]);
         }
-        for tool in &self.tools {
+        for tool in &self.server.tools {
             launch.extend(["--tool".into(), tool.clone()]);
         }
         launch.push("--mcp-exec".into());
@@ -321,6 +309,7 @@ impl Selected {
                 command: helper.into(),
                 args: launch,
             },
+            tools: self.server.tools.clone(),
         }))
     }
 }
@@ -329,12 +318,10 @@ impl Kit {
     /// The MCP servers to configure in `harness` for a native start of
     /// `conversation`: the controller (its command line is `OpenReq::mcp`),
     /// then the owner's servers for this harness and conversation that can run
-    /// now. `http`: the harness takes HTTP servers. Once the harness runs with
-    /// them, [`Kit::mcp_applied`] reports it.
+    /// now. Once the harness runs with them, [`Kit::mcp_applied`] reports it.
     pub fn mcp_servers(
         &self,
         harness: &str,
-        http: bool,
         controller: &[String],
         conversation: &ConversationId,
     ) -> Offer {
@@ -349,6 +336,7 @@ impl Kit {
                     command: helper.clone(),
                     args,
                 },
+                tools: Vec::new(),
             }],
             harness: harness.into(),
             report: Vec::new(),
@@ -362,7 +350,7 @@ impl Kit {
                 .as_ref()
                 .is_none_or(|h| h.iter().any(|h| h == harness));
             let ready = if chosen {
-                s.ready(http, &helper, home, conversation)
+                s.ready(&helper, home, conversation)
             } else {
                 Ok(None)
             };

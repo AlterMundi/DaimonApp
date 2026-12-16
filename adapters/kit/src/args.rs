@@ -39,6 +39,8 @@ pub struct Args {
     pub env: Vec<(String, String)>,
     /// The MCP servers the owner selected (`--mcp-servers`).
     pub servers: Option<Servers>,
+    /// Only check the configuration (`--check-config`).
+    pub check: bool,
     /// Backend options.
     pub options: Vec<(String, String)>,
     /// Honour the worker-crash directives of the conformance suite.
@@ -68,8 +70,6 @@ pub enum Mode {
         /// Placeholders the helper was given.
         placeholders: Vec<(String, String)>,
     },
-    /// The configuration was read and is valid (`--check-config`).
-    Checked,
     /// An MCP server the owner selected.
     McpExec {
         /// Its command line.
@@ -109,7 +109,6 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     let mut placeholders = Vec::new();
     let mut mcp = None;
     let mut hook = None;
-    let mut check = false;
     let mut tools = Vec::new();
     let mut secrets = Vec::new();
     while let Some(arg) = it.next() {
@@ -133,7 +132,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 a.env.push((k, v));
             }
             "--mcp-servers" => a.servers = Some(Servers::load(&PathBuf::from(value()?))?),
-            "--check-config" => check = true,
+            "--check-config" => a.check = true,
             "--tool" => tools.push(value()?),
             "--mcp-exec" => {
                 return Ok(Mode::McpExec {
@@ -162,9 +161,6 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     }
     if let Some((socket, event)) = hook {
         return Ok(Mode::Hook { socket, event });
-    }
-    if check {
-        return Ok(Mode::Checked);
     }
     if !version_given {
         a.version_args.push("--version".into());

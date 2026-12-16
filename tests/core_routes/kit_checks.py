@@ -25,14 +25,15 @@ K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
 K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
-K9  One owner's list of MCP servers (#1630) reaches the harness on every route
-    that consumes it: a listed server is started by the harness with its secret
-    and only its allowed tools; one that fails custody, lacks its secret or its
+K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
+    started by the harness with its secret and only its allowed tools, which
+    run without an approval; one that fails custody, lacks its secret or its
     program, or is for another harness is not there, the reason is reported by
     name, the turn runs, and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
-    nobody writes to holds no turn.
+    nobody writes to holds no turn. Every other profile refuses to start with a
+    list, even an empty one, the entry's check included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
     without any value of the list.
@@ -40,11 +41,7 @@ K11 The production entry reports the servers left out in its health.
 K12 With an owner's list, even an empty one, Codex starts no MCP server of its
     profile, its project or its plugins: at start, resume and workspace change.
     Without a list they start as before.
-K13 A console that outlives its worker keeps running while the owner's servers
-    are the same. When they changed, or one no longer qualifies, it is replaced
-    after its turn ends and before the next one, in the same native session, and
-    only then are the new servers reported.
-K14 A topic gets its own Home grant and never another topic's.
+K13 A topic gets its own Home grant and never another topic's.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -439,8 +436,6 @@ def k8():
 
 TOKEN = 'kit-k9-value-' + os.urandom(8).hex()
 MCP_SERVER = str(pathlib.Path(FIXTURE).with_name('mcp_server.py'))
-# claude-sdk: its configuration is written in main.rs, which #1674 is changing.
-MCP_ROUTES = [r for r in ROUTES if r != 'claude-sdk']
 
 
 def owner_list(root, servers):
@@ -459,7 +454,7 @@ def listed(root):
     pipe = root / 'pipe'
     os.mkfifo(pipe, 0o600)
     return [{'name': 'good', **server, 'env': {'TOKEN': {'file': str(token)}}, 'tools': ['digest'],
-             'harnesses': ['claude', 'codex', 'qwen', 'goose', 'antigravity', 'muse', 'minimax']},
+             'harnesses': ['claude', 'codex']},
             {'name': 'plain', **server},
             {'name': 'remote', 'url': 'http://127.0.0.1:9/mcp'},
             {'name': 'leaky', 'command': sys.executable, 'args': [MCP_SERVER, '--leak'],
@@ -470,16 +465,28 @@ def listed(root):
             {'name': 'gone', 'command': str(root / 'no-such-program')}]
 
 
-def k9(route):
-    harness = {'claude-console': 'claude'}.get(route, route.removeprefix('acp-'))
+def k9_refused():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
+    try:
+        for route in [r for r in ROUTES if r != 'codex']:
+            for check in ([], ['--check-config']):
+                cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
+                       *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode == 2 and f'profile {ROUTES[route][1]} takes no MCP server list' in r.stderr, f'{route}: {r}'
+        assert not (root / 'state').exists(), 'something started'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k9():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
     state, ws = root / 'state', root / 'ws'
     ws.mkdir()
-    other = next(h for h in ('codex', 'qwen') if h != harness)
-    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': [other]}]
+    servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['claude']}]
     with open(root / 'stderr', 'w') as err:
-        w = Worker(route, str(state), route, ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
-                                              '--mcp-servers', owner_list(root, servers)], err)
+        w = Worker('codex', str(state), 'codex', ['--env', 'HARNESS_ONLY=1', '--env', 'HOME=/nonexistent',
+                                                  '--mcp-servers', owner_list(root, servers)], err)
     try:
         seen = []
         w.send(open_req(str(ws)))
@@ -489,28 +496,28 @@ def k9(route):
         out = w.wait('outcome', 20, seen)
         assert out and out['result']['result'] == 'completed', f'the turn did not run: {out}'
         used = json.loads((state / 'mcp-used.json').read_text())
-        http = not route.startswith('acp-')  # the ACP fixture does not declare HTTP servers
-        assert set(used) == {'good', 'plain', 'leaky', *(['remote'] if http else [])}, f'the harness got {sorted(used)}'
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, f'the harness got {sorted(used)}'
         good = used['good']
-        assert good['digest'] == [True, hashlib.sha256(TOKEN.encode()).hexdigest()], 'the server did not get its secret'
-        assert good['tools'] == ['digest'] and good['other'] is None, f'a tool outside the list: {good}'
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        # Only the owner's selection is approved: not the controller, nor a tool left out.
+        assert good['runs'] == ['digest'] and used['plain']['runs'] == ['digest', 'other'], (good, used['plain'])
+        assert used['remote']['default_tools_approval_mode'] == 'approve' and 'approval' not in json.dumps(used['daimon']), used
         assert used['plain']['tools'] == ['digest', 'other'], used['plain']
-        names = set(used['plain']['other']['content'][0]['text'].split()) - {'LC_CTYPE'}  # Python's own
+        names = set(used['plain']['other']['result']['content'][0]['text'].split()) - {'LC_CTYPE'}  # Python's own
         assert names == {'HOME', 'PATH'}, f'the server got {sorted(names)}'
-        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['error']), used['leaky']
+        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['digest']['error']), used['leaky']
         report = json.loads((state / 'mcp-servers.json').read_text())
-        assert report['harness'] == harness, report
+        assert report['harness'] == 'codex', report
         got = {s['name']: (s['state'], s.get('reason', '')) for s in report['servers']}
         assert got['good'][0] == got['plain'][0] == 'configured' and got['elsewhere'][0] == 'not_selected', got
-        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command'),
-                             *([] if http else [('remote', 'HTTP')])):
+        for name, reason in (('exposed', 'custody'), ('secretless', 'env'), ('stuck', 'env'), ('gone', 'command')):
             assert got[name][0] == 'left_out' and reason in got[name][1], f'{name}: {got[name]}'
         assert str(root) not in json.dumps(report), f'a reason repeats a path: {got}'
         kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
         assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
     finally:
         w.close()
-        subprocess.run(['pkill', '-f', str(state)], check=False)
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -530,13 +537,8 @@ def k10():
     try:
         for server, reason in (({'name': 'a', 'command': '/x', 'env': {'T': TOKEN}}, 'invalid type'),
                                ({'name': 'a', 'command': '/x', TOKEN: 1}, 'unknown field'),
-                               ({'name': 'a', 'command': '/x', 'harnesses': [TOKEN]}, 'unknown harness'),
-                               ({'name': 'a', 'command': '/x', 'custody': {'kind': TOKEN}}, 'unknown variant'),
-                               ({'name': 'a', 'command': '/x', 'args': ['--credential=/y'], 'custody': {
-                                   'kind': 'home_publisher', 'chat_id': 100, 'base': 'https://h', 'grants': '/g'}},
-                                'custody sets'),
                                ({'name': 'daimon', 'command': '/x'}, 'belongs to the controller')):
-            adapter = [program(TARGET, 'codex'), '--mcp-servers', owner_list(root, [server])]
+            adapter = [program(TARGET, 'codex'), '--profile', 'app-server', '--mcp-servers', owner_list(root, [server])]
             for cmd in (adapter, entry_config(root, [server])):
                 r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
                 assert r.returncode and reason in r.stderr and 'MCP server list' in r.stderr, f'{server["name"]}: {r}'
@@ -627,107 +629,9 @@ def k12():
             shutil.rmtree(root, ignore_errors=True)
 
 
-def console_tmux(state, *args):
-    script = next(state.glob('b-*.launch.sh'), None)  # beside the console's own socket
-    if not script:
-        return None
-    sock = str(script).replace('.launch.sh', '.sock')
-    r = subprocess.run(['tmux', '-S', sock, *args], capture_output=True, text=True, timeout=10)
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
 def k13():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kk', dir='/tmp'))  # short: the sockets stay in the state directory
-    state, ws, key = root / 's', root / 'ws', root / 'key'
-    ws.mkdir()
-    key.write_text('k')
-    key.chmod(0o600)
-    server = {'command': sys.executable, 'args': [MCP_SERVER]}
-    keyed = {'name': 'keyed', **server, 'custody': {'kind': 'private_file', 'path': str(key)}}
-    both, narrow = [{'name': 'plain', **server}, keyed], [{'name': 'plain', **server, 'tools': ['digest']}, keyed]
-    used, report = state / 'mcp-used.json', state / 'mcp-servers.json'
-    native = None
-
-    def worker(servers, recovering=()):
-        w = Worker('claude-console', str(state), 'claude-console', ['--mcp-servers', owner_list(root, servers)])
-        w.send({**open_req(str(ws), native), 'recovering': list(recovering)})
-        return w
-
-    def opened(w):
-        ev = w.wait('opened', 30)
-        assert ev, 'did not open'
-        return ev
-
-    def tools():
-        return {n: s['tools'] for n, s in json.loads(used.read_text()).items()}
-
-    def pane():
-        return console_tmux(state, 'list-panes', '-t', 'main', '-F', '#{pane_pid}')
-
-    w = worker(both)
-    try:
-        native = opened(w)['native_session']
-        runs(w, 't1')
-        first = pane()
-        assert first and tools() == {'plain': ['digest', 'other'], 'keyed': ['digest', 'other']}, (first, tools())
-        w.close()
-        report.unlink()
-
-        w = worker(both)
-        opened(w)
-        runs(w, 't2')
-        assert pane() == first, 'a console with the same servers was replaced'
-        assert states(state) == {'plain': 'configured', 'keyed': 'configured'}, states(state)
-
-        # Narrowed while a turn runs: it ends in the old console.
-        for r in turn('t3', 'Busy [fixture:slow=1200]'):
-            w.send(r)
-        assert w.wait('accepted', 20), 'the turn did not start'
-        w.close()
-        report.unlink()
-        w = worker(narrow, ['t3'])
-        ev = opened(w)
-        assert ev['native_session'] == native, 'another native session'
-        assert ev['recovered'][0]['outcome']['result'] == 'completed', f'the running turn was cut: {ev}'
-        second = pane()
-        assert second != first and tools() == {'plain': ['digest'], 'keyed': ['digest', 'other']}, tools()
-        assert report.stat().st_mtime_ns >= used.stat().st_mtime_ns, 'reported before the console ran with them'
-        runs(w, 't4')
-        assert pane() == second, 'replaced again'
-
-        # A check that stops holding while the worker lives.
-        key.chmod(0o644)
-        runs(w, 't5')
-        assert tools() == {'plain': ['digest']} and states(state)['keyed'] == 'left_out', (tools(), states(state))
-        key.chmod(0o600)
-        w.close()
-
-        # Someone typed into the console while no worker was there.
-        third = pane()
-        console_tmux(state, 'send-keys', '-t', 'main', 'Typed [fixture:slow=5000]', 'Enter')
-        time.sleep(0.4)
-        w = worker(both)
-        opened(w)
-        prepare, _ = turn('t6', 'Hello')
-        w.send(prepare)
-        out = w.wait('outcome', 10)
-        assert out and out['result']['result'] == 'refused_before_work', f'admitted into the old console: {out}'
-        assert pane() == third, 'replaced under a typed turn'
-        time.sleep(2)
-        runs(w, 't7')
-        assert pane() != third and set(tools()) == {'plain', 'keyed'}, tools()
-        said = ' '.join(p.read_text() for p in (state / 'projects').rglob('*.jsonl'))
-        assert 'Reply: Typed' in said, 'the typed turn was cut'
-    finally:
-        w.close()
-        console_tmux(state, 'kill-server')
-        subprocess.run(['pkill', '-f', str(state)], check=False)
-        shutil.rmtree(root, ignore_errors=True)
-
-
-def k14():
     for conversation, expected in (('100:8', 'configured'), ('100:9', 'left_out'), ('200:8', 'not_selected'), ('100', 'not_selected')):
-        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k14-'))
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k13-'))
         state, ws, grants = root / 'state', root / 'ws', root / 'grants'
         for d in (ws, grants):
             d.mkdir()
@@ -743,10 +647,10 @@ def k14():
             assert w.wait('opened', 30), 'did not open'
             runs(w, 't1')
             assert states(state) == {'home': expected}, f'{conversation}: {states(state)}'
-            used = state / 'mcp-used.json'
-            assert used.exists() == (expected == 'configured'), conversation
-            if used.exists():
-                line = json.loads(used.read_text())['home']['command']
+            used = json.loads((state / 'mcp-used.json').read_text())
+            assert ('home' in used) == (expected == 'configured'), conversation
+            if 'home' in used:
+                line = used['home']['command']
                 assert line[-4:] == ['--base', 'https://home.example.org', '--credential', str(grant)], line
         finally:
             w.close()
@@ -765,13 +669,12 @@ def main():
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
                      ('K8 a late answer to an earlier start leaves the next turn alone', k8),
-                     *((f'K9 {r}: the owner\'s MCP servers reach the harness, the rest are left out', lambda r=r: k9(r))
-                       for r in MCP_ROUTES),
+                     ('K9 the owner\'s MCP servers reach Codex, the rest are left out', k9),
+                     ('K9 every other profile refuses a list', k9_refused),
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
-                     ('K13 a surviving console is replaced when its MCP servers changed', k13),
-                     ('K14 a topic gets its own Home grant only', k14)]:
+                     ('K13 a topic gets its own Home grant only', k13)]:
         try:
             fn()
             print('PASS', name, flush=True)

@@ -17,11 +17,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Msg, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
-};
+use daimon_adapter_kit::{Backend, End, Journal, Kit, Msg, Native, OpenReq, Proc, SteerAnswer};
 use daimon_core::contract::{Capabilities, InterruptSupport};
-use daimon_core::ids::{AttemptId, ConversationId};
+use daimon_core::ids::AttemptId;
 use daimon_core::model::{EarlyStop, Spend};
 use serde_json::{Value, json};
 
@@ -34,9 +32,7 @@ struct Acp {
     session: String,
     workspace: PathBuf,
     mcp: Vec<String>,
-    conversation: String,
     can_load: bool,
-    http_mcp: bool,
     steer_method: Option<&'static str>,
     prompt: Option<(String, String)>,
     pending_steer: HashMap<String, AttemptId>,
@@ -162,23 +158,8 @@ impl Acp {
         self.send(&reply);
     }
 
-    fn servers(&self, kit: &Kit) -> (Value, Offer) {
-        let conversation = ConversationId::new(&self.conversation);
-        let offer = kit.mcp_servers(&kit.args.profile, self.http_mcp, &self.mcp, &conversation);
-        let servers = offer
-            .servers
-            .iter()
-            .cloned()
-            .map(|s| match s.transport {
-                Transport::Stdio { command, args } => {
-                    json!({ "name": s.name, "command": command, "args": args, "env": [] })
-                }
-                Transport::Http { url } => {
-                    json!({ "type": "http", "name": s.name, "url": url, "headers": [] })
-                }
-            })
-            .collect();
-        (servers, offer)
+    fn servers(&self) -> Value {
+        json!([{ "name": "daimon", "command": self.mcp[0], "args": &self.mcp[1..], "env": [] }])
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path) -> Result<(), String> {
@@ -191,17 +172,13 @@ impl Acp {
             return Err("ACP v1 required".into());
         }
         self.can_load = init["agentCapabilities"]["loadSession"] == true;
-        self.http_mcp = init["agentCapabilities"]["mcpCapabilities"]["http"] == true;
         Ok(())
     }
 
     fn load(&mut self, kit: &mut Kit, cwd: &str, timeout: Duration) -> Result<(), Value> {
         self.history.clear();
-        let (servers, offer) = self.servers(kit);
-        let params = json!({ "sessionId": self.session, "cwd": cwd, "mcpServers": servers });
-        let r = self
-            .call(kit, "session/load", &params, timeout)
-            .map(|_| kit.mcp_applied(&offer));
+        let params = json!({ "sessionId": self.session, "cwd": cwd, "mcpServers": self.servers() });
+        let r = self.call(kit, "session/load", &params, timeout).map(|_| ());
         self.user_count = self.history.len() as u64;
         r
     }
@@ -232,7 +209,6 @@ impl Backend for Acp {
         self.steer_method = (kit.args.profile == "minimax").then_some("mcode/session/steer");
         self.workspace = PathBuf::from(&req.workspace);
         self.mcp.clone_from(&req.mcp);
-        self.conversation = req.conversation.to_string();
         let ws = self.workspace.clone();
         self.start(kit, &ws)?;
         if let Some(id) = &req.native {
@@ -243,12 +219,11 @@ impl Backend for Acp {
             self.load(kit, &req.workspace, START)
                 .map_err(|e| format!("session/load: {e}"))?;
         } else {
-            let (servers, offer) = self.servers(kit);
             let r = self
                 .call(
                     kit,
                     "session/new",
-                    &json!({ "cwd": req.workspace, "mcpServers": servers }),
+                    &json!({ "cwd": req.workspace, "mcpServers": self.servers() }),
                     START,
                 )
                 .map_err(|e| format!("session/new: {e}"))?;
@@ -256,7 +231,6 @@ impl Backend for Acp {
                 .as_str()
                 .ok_or("session/new returned no session")?
                 .to_string();
-            kit.mcp_applied(&offer);
         }
         Ok(self.session.clone())
     }

@@ -8,12 +8,13 @@ import json
 import os
 import pathlib
 import queue
+import subprocess
 import sys
 import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, owner_servers, parse, soak_mark, strip, working
+from directives import Native, compose, controller, parse, soak_mark, strip, working
 
 
 def merge(below, above):
@@ -22,6 +23,23 @@ def merge(below, above):
     for k, v in above.items():
         out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
     return out
+
+
+
+def ask_server(spec, *calls):
+    """The answers of a configured MCP server, which inherits the harness's
+    environment and standard error."""
+    p = subprocess.Popen([spec['command'], *spec.get('args', [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         env={**os.environ, **(spec.get('env') or {})}, text=True)
+    answers = []
+    for n, (method, params) in enumerate((('initialize', {}), *calls)):
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': f'n-{n}', 'method': method, 'params': params}) + '\n')
+        p.stdin.flush()
+        answers.append(json.loads(p.stdout.readline()))
+        assert answers[-1]['id'] == f'n-{n}', answers[-1]
+    p.stdin.close()
+    p.wait(5)
+    return answers[1:]
 
 
 class AppServer:
@@ -91,6 +109,22 @@ class AppServer:
         own = json.loads(path.read_text()) if path.exists() else {}
         return own.get('user', {}), own.get('projects', {}).get(cwd, {}), own.get('plugins', {})
 
+    def use_servers(self, servers, asks):
+        """Lists and calls the tools of every server but the controller; what
+        it found goes to mcp-used.json. A call that would need an approval is
+        refused, as Codex does with an unannotated tool (#1633)."""
+        used = {}
+        for name, spec in servers.items():
+            if name == 'daimon' or spec.get('url'):
+                used[name] = spec
+                continue
+            listed, digest, other = ask_server(spec, ('tools/list', {}), ('tools/call', {'name': 'digest'}), ('tools/call', {'name': 'other'}))
+            modes = {t: (spec.get('tools') or {}).get(t, {}).get('approval_mode', spec.get('default_tools_approval_mode'))
+                     for t in ('digest', 'other')}
+            used[name] = {'command': [spec['command'], *spec.get('args', [])], 'tools': [t['name'] for t in listed['result']['tools']],
+                          'digest': digest, 'other': other, 'runs': [t for t, mode in modes.items() if mode == 'approve' or not asks]}
+        (self.state / 'mcp-used.json').write_text(json.dumps(used))
+
     def configure(self, params):
         """The thread's servers; starting or resuming a thread trusts its project."""
         config = params.get('config') or {}
@@ -105,7 +139,7 @@ class AppServer:
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
-        owner_servers(self.state, servers)
+        self.use_servers(servers, params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access')
         if params.get('cwd'):
             self.cwd = params['cwd']
         return None

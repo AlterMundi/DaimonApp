@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use daimon_adapter_kit::{
-    Backend, End, Journal, Kit, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+    Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -253,7 +253,7 @@ impl Codex {
         timeout: Duration,
     ) -> Result<(Value, Offer), Value> {
         const TAKEN: &str = "Codex's own configuration defines an MCP server with this name";
-        let mut offer = kit.mcp_servers("codex", true, &req.mcp, &req.conversation);
+        let mut offer = kit.mcp_servers("codex", &req.mcp, &req.conversation);
         let mut config = json!({});
         let mut servers = serde_json::Map::new();
         if kit.args.servers.is_some() {
@@ -275,10 +275,21 @@ impl Codex {
             config["features"] = json!({ "plugins": false, "apps": false });
         }
         servers.extend(offer.servers.iter().cloned().map(|s| {
-            let config = match s.transport {
+            let mut config = match s.transport {
                 Transport::Stdio { command, args } => json!({ "command": command, "args": args }),
                 Transport::Http { url } => json!({ "url": url }),
             };
+            // The owner's choice is the approval Codex would ask for: under
+            // `never` it refuses a tool with no annotations. The controller's
+            // own tools are not the owner's to approve.
+            if s.name != CONTROLLER {
+                if s.tools.is_empty() {
+                    config["default_tools_approval_mode"] = json!("approve");
+                } else {
+                    let approve = |t| (t, json!({ "approval_mode": "approve" }));
+                    config["tools"] = s.tools.into_iter().map(approve).collect();
+                }
+            }
             (s.name, config)
         }));
         config["mcp_servers"] = json!(servers);
@@ -329,6 +340,9 @@ impl Backend for Codex {
         "codex"
     }
 
+    fn takes_mcp_servers(&self, _profile: &str) -> bool {
+        true
+    }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         (profile == "app-server").then(|| Capabilities {
             resume: true,
