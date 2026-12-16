@@ -50,7 +50,7 @@ K15 An interrupted turn's outcome carries what it had written. What its
 K16 Claude streams a message's end before the message itself, after a
     subagent's own message and end: the answer and the background report are
     each published once, the report with the turn that started it (#1680).
-K17 A thread still held by the app-server of a worker that died is waited for
+K20 A thread still held by the app-server of a worker that died is waited for
     (Codex: "already has an active writer"); any other refusal fails the open.
 
 usage: kit_checks.py TARGET_DIR
@@ -747,7 +747,7 @@ def k16():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def k17():
+def k20():
     def body(w, state, ws, native):
         for r in turn('t1', 'One'):
             w.send(r)
@@ -786,7 +786,7 @@ def main():
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
                      ('K15 text written outside any turn reaches the core once, also if it was away', k15),
                      ('K16 a message whose end is streamed before it is published once', k16),
-                     ('K17 a thread its last app-server still holds is waited for', k17)]:
+                     ('K20 a thread its last app-server still holds is waited for', k20)]:
         try:
             fn()
             print('PASS', name, flush=True)
