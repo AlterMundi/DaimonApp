@@ -7,13 +7,14 @@
 //! `--option account-pool-broker=PATH/account-pool.py`.
 
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use daimon_adapter_kit::Args;
 use daimon_core::model::RefusalReason;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const SEAT: &str = include_str!("seat.py");
@@ -24,6 +25,9 @@ const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 const WAIT: Duration = Duration::from_secs(120);
 /// How many window readings wait for the end of a turn.
 const READINGS: usize = 64;
+
+/// The longest window of a plan: after it, whatever was used up is back.
+const PLAN: u64 = 7 * 24 * 3600;
 
 /// Why a session has no seat now, and when it may (milliseconds since the
 /// epoch).
@@ -41,17 +45,34 @@ pub struct Session<'a> {
     pub human: bool,
 }
 
+/// An account that is out `until` then (seconds since the epoch). Its name is
+/// opaque and stays with it where the pool names its slots anew or moves it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Out {
+    account: String,
+    until: u64,
+}
+
+/// Where Claude runs.
+#[derive(PartialEq, Eq)]
+struct Seat {
+    slot: String,
+    directory: String,
+    account: String,
+}
+
 pub struct Pool {
     file: String,
     broker: String,
     home: String,
-    /// The seat Claude runs on: its slot and its directory.
-    seat: Option<(String, String)>,
+    seat: Option<Seat>,
     /// What the provider said of this seat's windows, not recorded yet.
     windows: Vec<Value>,
-    /// The seat refused work until then (seconds since the epoch), also when
-    /// the window has no name the pool knows.
-    limit: Option<u64>,
+    /// The seats that are out and that the pool has not recorded yet.
+    out: Vec<Out>,
+    /// Where `out` is kept for the session's next worker.
+    kept: PathBuf,
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -91,7 +112,7 @@ fn ask(broker: &str, file: &str, request: &Value) -> Option<String> {
 impl Pool {
     /// The pool the owner selected, if any. The harness's environment then
     /// keeps only the seat's own way to pay.
-    pub fn configured(args: &mut Args) -> Result<Option<Self>, String> {
+    pub fn configured(args: &mut Args, native: &str) -> Result<Option<Self>, String> {
         let file = args.option("account-pool").map(String::from);
         let broker = args.option("account-pool-broker").map(String::from);
         let (file, broker) = match (file, broker) {
@@ -102,52 +123,122 @@ impl Pool {
         let home = args.env.iter().find(|(k, _)| k == "HOME");
         let home = home.ok_or("the account pool needs --env HOME")?.1.clone();
         args.env.retain(|(k, _)| !pays_elsewhere(k));
+        let kept = args.state_dir.join(format!("seat-out-{native}.json"));
         Ok(Some(Self {
             file,
             broker,
             home,
             seat: None,
             windows: Vec::new(),
-            limit: None,
+            out: Vec::new(),
+            kept,
         }))
     }
 
-    /// A `rate_limit_event`: the seat's window, for both engines.
-    pub fn read(&mut self, info: &Value) {
-        // Past its plan's quota a seat would be charged by use: it is out.
-        let out = info["isUsingOverage"] == true || info["status"] == "rejected";
-        let status = if out {
-            &json!("rejected")
-        } else {
-            &info["status"]
-        };
+    /// A `rate_limit_event`: the seat's window, for both engines. True when
+    /// the seat is on paid use, which the pool must know at once.
+    pub fn read(&mut self, info: &Value) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut seen = json!({ "window": info["rateLimitType"], "status": info["status"],
+            "utilization": info["utilization"], "resetsAt": info["resetsAt"] });
         // The reset of paid use says nothing of the plan's quota.
-        let plan = out && info["rateLimitType"] != "overage";
-        self.limit = info["resetsAt"].as_u64().filter(|_| plan);
+        let mut until = info["resetsAt"]
+            .as_u64()
+            .filter(|at| *at > now && info["rateLimitType"] != "overage");
+        // Past its plan's quota a seat would be charged by use: it is out,
+        // also when nothing says until when.
+        let paid = info["isUsingOverage"] == true;
+        if paid {
+            until = until.or(Some(now + PLAN));
+            seen["status"] = json!("rejected");
+            seen["resetsAt"] = json!(until);
+        }
+        if let (Some(until), Some(Seat { account, .. }), true) =
+            (until, &self.seat, paid || info["status"] == "rejected")
+        {
+            if let Some(o) = self.out.iter_mut().find(|o| o.account == *account) {
+                o.until = until.max(o.until);
+            } else {
+                self.out.push(Out {
+                    account: account.clone(),
+                    until,
+                });
+            }
+            if let Err(e) = self.keep() {
+                eprintln!("the limit of the seat: {e}");
+            }
+        }
         if self.windows.len() < READINGS {
-            self.windows
-                .push(json!({ "window": info["rateLimitType"], "status": status,
-                "utilization": info["utilization"], "resetsAt": info["resetsAt"] }));
+            self.windows.push(seen);
         }
+        paid
     }
 
-    fn request(&mut self, native: &str, take: &Value) -> Value {
-        json!({ "native": native, "directory": self.seat.as_ref().map(|s| &s.1),
-                "windows": std::mem::take(&mut self.windows), "limit": self.limit.take(), "take": take })
+    /// Takes over what an earlier worker of the session could not tell the
+    /// pool. Only a session that never had a seat has no file.
+    fn recall(&mut self) -> Result<(), String> {
+        let text = match std::fs::read_to_string(&self.kept) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let kept: Vec<Out> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for o in kept {
+            if self.out.iter().all(|mine| mine.account != o.account) {
+                self.out.push(o);
+            }
+        }
+        Ok(())
     }
 
-    /// Records what the turn showed, without holding up its answer. A refusal
-    /// is recorded at once: the next turn must know of it.
-    pub fn record(&mut self, native: &str) {
-        if self.windows.is_empty() && self.limit.is_none() {
-            return;
+    /// The next worker of the session must know it too. Where the file cannot
+    /// be replaced it is written over: half of it reads as broken, never as
+    /// nothing.
+    fn keep(&self) -> std::io::Result<()> {
+        let out = json!(self.out).to_string();
+        let new = self.kept.with_extension("tmp");
+        std::fs::write(&new, &out)
+            .and_then(|()| std::fs::rename(&new, &self.kept))
+            .or_else(|_| std::fs::write(&self.kept, &out))
+    }
+
+    /// Gives the broker what the provider said, and forgets a seat that is out
+    /// only once the broker has it. None when the pool did not answer.
+    fn tell(&mut self, take: &Value) -> Option<Value> {
+        let answer = ask(&self.broker, &self.file, &self.request(take))?;
+        let answer: Value = serde_json::from_str(&answer).ok()?;
+        self.windows.clear();
+        let recorded = answer["recorded"].as_array().cloned().unwrap_or_default();
+        if !recorded.is_empty() {
+            self.out.retain(|o| !recorded.contains(&json!(o.account)));
+            if let Err(e) = self.keep() {
+                // It is told once more.
+                eprintln!("the limit of the seat: {e}");
+            }
         }
-        let refused = self.limit.is_some();
-        let request = self.request(native, &Value::Null);
-        let (broker, file) = (self.broker.clone(), self.file.clone());
-        let recording = std::thread::spawn(move || ask(&broker, &file, &request));
-        if refused {
-            let _ = recording.join();
+        Some(answer)
+    }
+
+    fn request(&self, take: &Value) -> Value {
+        json!({ "directory": self.seat.as_ref().map(|s| &s.directory), "windows": self.windows,
+                "out": self.out, "take": take })
+    }
+
+    /// Records what the turn showed, without holding up its answer. A seat
+    /// that is out is recorded at once: the next turn must know of it.
+    pub fn record(&mut self) {
+        if !self.out.is_empty() {
+            self.tell(&Value::Null);
+            if !self.out.is_empty() {
+                eprintln!("the pool did not record that the seat is out; it is kept");
+            }
+        } else if !self.windows.is_empty() {
+            let request = self.request(&Value::Null);
+            self.windows.clear();
+            let (broker, file) = (self.broker.clone(), self.file.clone());
+            std::thread::spawn(move || ask(&broker, &file, &request));
         }
     }
 
@@ -162,13 +253,20 @@ impl Pool {
         // Claude files a history under the directory it really runs in.
         let workspace = std::fs::canonicalize(session.workspace)
             .unwrap_or_else(|_| session.workspace.to_path_buf());
-        let take = json!({ "home": self.home, "workspace": workspace, "started": session.started,
+        let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
                            "idle": session.idle, "human": session.human });
-        let request = self.request(session.native, &take);
-        let answer: Value = ask(&self.broker, &self.file, &request)
-            .and_then(|a| serde_json::from_str(&a).ok())
-            .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" }));
-        let (Some(slot), Some(directory)) = (answer["slot"].as_str(), answer["directory"].as_str())
+        let answer = match self.recall() {
+            Ok(()) => self
+                .tell(&take)
+                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
+            Err(e) => {
+                eprintln!("which seats are out: {}: {e}", self.kept.display());
+                json!({ "refused": "what is known of the seats cannot be read" })
+            }
+        };
+        let text = |field: &str| answer[field].as_str().map(String::from);
+        let (Some(slot), Some(directory), Some(account)) =
+            (text("slot"), text("directory"), text("account"))
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
             eprintln!("no Claude seat: {why}");
@@ -179,12 +277,26 @@ impl Pool {
                 (RefusalReason::Unavailable, None)
             });
         };
-        let seat = (slot.to_string(), directory.to_string());
+        // What this seat may report must have where to stay before it runs.
+        let unrecorded = self.out.iter().any(|o| o.account == account);
+        if let Err(e) = self.keep() {
+            eprintln!("no Claude seat: {}: {e}", self.kept.display());
+            return Err((RefusalReason::Unavailable, None));
+        }
+        if unrecorded {
+            eprintln!("no Claude seat: the pool did not record that {slot} is out");
+            return Err((RefusalReason::Unavailable, None));
+        }
+        let seat = Seat {
+            slot,
+            directory,
+            account,
+        };
         let moved = self.seat.as_ref() != Some(&seat);
         if moved {
-            eprintln!("Claude seat: {slot}");
+            eprintln!("Claude seat: {}", seat.slot);
             args.env.retain(|(k, _)| k != CONFIG_DIR);
-            args.env.push((CONFIG_DIR.into(), directory.into()));
+            args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);
         }
         Ok((moved, answer["transcript"].as_str().map(String::from)))
