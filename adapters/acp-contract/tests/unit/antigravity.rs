@@ -65,6 +65,28 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
 }
 
 #[test]
+fn a_utc_time_is_read_exactly_or_not_at_all() {
+    for (time, at) in [
+        ("1970-01-01T00:00:00Z", Some(0)),
+        ("2024-02-29T23:59:59Z", Some(1_709_251_199_000)),
+        ("2027-01-08T16:52:59Z", Some(1_799_427_179_000)),
+        ("2000-03-01T00:00:00Z", Some(951_868_800_000)),
+        ("2100-12-31T12:00:00Z", Some(4_133_937_600_000)),
+        ("2027-01-08T16:52:59.123456Z", Some(1_799_427_179_000)),
+        ("2023-02-29T00:00:00Z", None),
+        ("2100-02-29T00:00:00Z", None),
+        ("2027-13-01T00:00:00Z", None),
+        ("2027-01-01T24:00:00Z", None),
+        ("2027-1-01T00:00:00Z", None),
+        ("2027-01-01T00:00:00.Z", None),
+        ("2027-01-01T00:00:00+00:00", None),
+        ("2027-01-01", None),
+    ] {
+        assert_eq!(utc(time), at, "{time}");
+    }
+}
+
+#[test]
 fn a_refusal_gives_its_reset_only_when_it_names_one_time_to_come() {
     assert_eq!(instant(&format!("back at {SOON}.")), future(SOON));
     assert!(future(SOON).is_some());

@@ -12,7 +12,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{Args, End, Server};
 use daimon_core::model::Attachment;
-use humantime::parse_rfc3339;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -49,12 +48,45 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
     }
 }
 
-/// An RFC 3339 UTC time still to come, in milliseconds since the epoch.
+/// The milliseconds since the epoch of `YYYY-MM-DDTHH:MM:SS[.FRACTION]Z`.
+fn utc(time: &str) -> Option<u64> {
+    fn fields(text: &str, by: char, widths: [usize; 3]) -> Option<[u64; 3]> {
+        let mut parts = text.split(by);
+        let mut out = [0; 3];
+        for (n, width) in out.iter_mut().zip(widths) {
+            let digits = |p: &&str| p.len() == width && p.bytes().all(|b| b.is_ascii_digit());
+            *n = parts.next().filter(digits)?.parse().ok()?;
+        }
+        parts.next().is_none().then_some(out)
+    }
+    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let [year, month, day] = fields(date, '-', [4, 2, 2])?;
+    let [hour, minute, second] = fields(clock, ':', [2, 2, 2])?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let length = match month {
+        2 => 28 + u64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let valid = year >= 1970 && (1..=12).contains(&month) && (1..=length).contains(&day);
+    if !valid || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // Days since 1970-01-01, in years that begin in March.
+    let y = year - u64::from(month < 3);
+    let in_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + in_year - 719_468;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1_000)
+}
+
+/// The same, for a time still to come.
 fn future(time: &str) -> Option<u64> {
-    let at = parse_rfc3339(time)
-        .ok()
-        .filter(|at| *at > SystemTime::now())?;
-    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    utc(time).filter(|at| u128::from(*at) > now.as_millis())
 }
 
 /// The one UTC instant a message names; none when it names several.
@@ -62,7 +94,7 @@ fn instant(message: &str) -> Option<u64> {
     let named: HashSet<&str> = message
         .split(|c: char| !(c.is_ascii_alphanumeric() || ":.-".contains(c)))
         .map(|w| w.trim_end_matches('.'))
-        .filter(|w| parse_rfc3339(w).is_ok())
+        .filter(|w| utc(w).is_some())
         .collect();
     let mut named = named.into_iter();
     named
@@ -135,7 +167,7 @@ fn reset_of(usage: &Value, model: &str) -> Option<u64> {
     let mut latest = None;
     for bucket in group["buckets"].as_array()? {
         let time = bucket["reset_time"].as_str()?;
-        parse_rfc3339(time).ok()?;
+        utc(time)?;
         if bucket["remaining_fraction"].as_f64()? <= 0.0 {
             latest = latest.max(Some(future(time)?));
         }
