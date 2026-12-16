@@ -9,6 +9,7 @@ usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 import json
 import os
 import pathlib
+import resource
 import shutil
 import signal
 import sqlite3
@@ -140,6 +141,14 @@ def moves(p):
     assert '@private.example' not in json.dumps(w.seen), w.seen
 
 
+def runs(pid):
+    """Ended and not reaped yet is not running."""
+    try:
+        return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] not in 'ZX'
+    except OSError:
+        return False
+
+
 def worker_dies(p):
     """Claude that started on another seat in the middle of a turn is, like
     any other, ended before the next worker opens (#1633)."""
@@ -153,17 +162,18 @@ def worker_dies(p):
     until('the turn did not move', lambda: sum('Second' in s for s in p.prompts(p.pin(native), native)) == 2, 20)
     started = subprocess.run(['pgrep', '-P', str(w.p.pid)], capture_output=True, text=True, check=True).stdout.split()
     left = {int(pid) for pid in (*started, (w.state / 'claude.pid').read_text())}
-    for pid in left:
-        os.kill(pid, signal.SIGSTOP)  # it does not see its worker go
+    # It does not see its worker go. Only Claude: a stopped supervisor, the
+    # leader of its process group, gets SIGHUP from the kernel as the worker ends.
+    os.kill(int((w.state / 'claude.pid').read_text()), signal.SIGSTOP)
     w.p.kill()
     w.p.wait()
     try:
         p.worker(native).opened()
-        left = {pid for pid in left if pathlib.Path(f'/proc/{pid}').exists()}
+        left = {pid for pid in left if runs(pid)}
         assert not left, 'opened beside the Claude of a dead worker'
     finally:
         for pid in left:
-            if pathlib.Path(f'/proc/{pid}').exists():
+            if runs(pid):
                 os.kill(pid, signal.SIGKILL)
 
 
@@ -419,6 +429,222 @@ def paid_use(p):
     assert p.pin(native) != origin
 
 
+def paid_use_of_its_own(p):
+    """The provider may name no plan window, only the paid use itself: then
+    nobody knows when the plan's quota returns, and the seat is out for both
+    engines until every window of the plan has passed."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600, status='allowed', rateLimitType='overage', isUsingOverage=True, serves=True)
+    texts(w.run('t2', 'Second'))
+    texts(w.run('t3', 'Third'))
+    assert p.pin(native) != origin, f'it ran again on {origin}'
+    (until_,), = p.rows('SELECT resets FROM limits WHERE email=?', p.email(origin))
+    assert until_ - time.time() > 6.9 * 86400, until_
+    other = '22222222-2222-4222-8222-222222222222'
+    for _ in range(3):  # a round of the seats
+        chosen = p.old_engine('select', {'home': str(p.root), 'workspace': str(p.root), 'native': other, 'resumed': False, 'original': None})
+        assert chosen['slot'] != origin, chosen
+        other = other[:-1] + str(int(other[-1]) + 1)
+
+
+def paid_use_unrecorded(p):
+    """The pool takes no record when a seat reports paid use: the session does
+    not run until it does, also in another worker, and then elsewhere."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    w.send(*turn('t2', 'Second [fixture:slow=1500]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'))
+    p.file.chmod(0o644)
+    p.limit(origin, 600, status='allowed', isUsingOverage=True, serves=True)
+    assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
+    refused = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    assert w.run('t3', 'Third') == refused
+    w.p.kill()
+    w.p.wait()
+    w = p.worker(native)
+    w.opened()
+    assert w.run('t4', 'Third') == refused
+    p.file.chmod(0o600)
+    texts(w.run('t5', 'Third'))
+    assert p.pin(native) != origin and times(w, 'Third') == 1, (p.pin(native), w.history())
+    assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
+
+
+def on_paid_use(p, before=lambda kept: None):
+    """A worker that knows of paid use which the pool did not take, then dies."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    w.send(*turn('t2', 'Second [fixture:slow=1500]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'))
+    p.file.chmod(0o644)
+    before(next(w.state.glob('seat-out-*.json')))
+    p.limit(origin, 600, status='allowed', isUsingOverage=True, serves=True)
+    assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
+    assert w.run('t3', 'Third')['result'] == 'refused_before_work'
+    w.p.kill()
+    w.p.wait()
+    return native, origin, next(w.state.glob('seat-out-*.json'))
+
+
+def moved_off(p, native, origin, tid):
+    w = p.worker(native)
+    w.opened()
+    texts(w.run(tid, 'Third'))
+    assert p.pin(native) != origin, 'ran on the seat that is on paid use'
+    assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
+    w.p.kill()
+    w.p.wait()
+
+
+def paid_use_unreadable(p):
+    """What an earlier worker kept cannot be read: no turn runs on a guess."""
+    native, origin, kept = on_paid_use(p)
+    p.file.chmod(0o600)
+    text = kept.read_text()
+    for damage in ('no json', '{}', '[{}]', None):
+        kept.chmod(0) if damage is None else kept.write_text(damage)
+        w = p.worker(native)
+        w.opened()
+        assert w.run('t4', 'Third')['result'] == 'refused_before_work', damage
+        w.p.kill()
+        w.p.wait()
+        kept.chmod(0o600)
+        kept.write_text(text)
+    moved_off(p, native, origin, 't5')
+
+
+def paid_use_no_rename(p):
+    """The report cannot replace the file: it is written over it. With no file
+    to write, the turn before is refused."""
+    blocked = []
+
+    def block(kept):
+        blocked.append(kept.with_suffix('.tmp'))
+        blocked[0].mkdir()
+    native, origin, kept = on_paid_use(p, block)
+    blocked[0].rmdir()
+    p.file.chmod(0o600)
+    moved_off(p, native, origin, 't5')
+    kept.unlink()
+    kept.mkdir()
+    blocked[0].mkdir()
+    w = p.worker(native)
+    w.opened()
+    assert w.run('t6', 'Fourth')['result'] == 'refused_before_work'
+
+
+def paid_use_seat_moved(p):
+    """The seat's directory moves before the pool records it: it stays out."""
+    native, origin, kept = on_paid_use(p)
+    p.file.chmod(0o600)
+    pool = json.loads(p.file.read_text())
+    seat = next(a for a in pool['accounts'] if a['slot'] == origin)
+    old = pathlib.Path(seat['configurationDirectory'])
+    new = old.with_name(old.name + '-moved')
+    for source, target in ((old, new), (new, old)):
+        source.rename(target)
+        seat['configurationDirectory'] = str(target)
+        p.file.write_text(json.dumps(pool))
+        if target == new:  # the pool knows the session's history by its old path
+            w = p.worker(native)
+            w.opened()
+            assert w.run('t4', 'Third')['result'] == 'refused_before_work'
+            w.p.kill()
+            w.p.wait()
+    moved_off(p, native, origin, 't5')
+    # A seat that left the pool keeps its limit for when it is back.
+    kept.write_text(json.dumps([{'slot': 'gone', 'directory': str(new), 'until': int(time.time()) + 600}]))
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t6', 'Fourth'))
+    assert 'gone' in kept.read_text(), 'forgotten before the pool had it'
+
+
+def asked_to_continue(p, **seat):
+    """A session whose goal asks to continue, its seat and how to say yes.
+    `seat`: what the seat reports in the turn before."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    w.send(goal(1))
+    assert w.wait('goal_synced', 5)
+    origin = p.pin(native)
+    if seat:
+        p.limit(origin, 600, **seat)
+    texts(w.run('t2', 'Second'))
+    ask = w.wait('continuation_request', 5)
+
+    def go():
+        w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+        return w.wait('outcome', 20, turn='tc')['result']
+    return w, native, origin, go
+
+
+def goal_on_a_seat_that_is_out(p):
+    """The old engine saw the seat run out while the core decided: the
+    continuation never reaches it, and runs on another one."""
+    w, native, origin, go = asked_to_continue(p)
+    p.old_engine_saw(origin, int(time.time()) + 600)
+    result = go()
+    assert result['result'] == 'completed', result
+    assert p.pin(native) != origin, f'it went on on {origin}'
+    assert not [s for s in p.prompts(origin, native) if 'Write the report' in s], 'the seat that is out got it'
+    assert times(w, 'Write the report') == 1, w.history()
+
+
+def goal_after_paid_use(p):
+    """The turn itself said that its seat is on paid use."""
+    for kind in ('five_hour', 'overage'):
+        w, native, origin, go = asked_to_continue(p, status='allowed', rateLimitType=kind, isUsingOverage=True, serves=True)
+        result = go()
+        assert result['result'] == 'completed', result
+        assert p.pin(native) != origin, f'{kind}: it went on on {origin}'
+        w.close()
+
+
+def goal_without_the_pool(p):
+    """Nobody can say whether the seat has quota: it does not go on."""
+    w, native, origin, go = asked_to_continue(p)
+    p.file.chmod(0o644)
+    assert go() == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    assert not times(w, 'Write the report'), w.history()
+    p.file.chmod(0o600)
+    texts(w.run('t3', 'Third'))
+    assert p.pin(native) == origin
+
+
+def unregistered(p):
+    """The Claude of a moved turn gets nothing before the next worker could
+    find it: where the lock cannot name it, it is ended."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        (p.seat(s) / 'slow-start').write_text('2')
+    pid = w.state / 'claude.pid'
+    before = pid.read_text()
+    w.send(*turn('t2', 'Second'))
+    until('the turn did not move', lambda: pid.read_text() not in ('', before), 20)
+    new = int(pid.read_text())
+    size = resource.prlimit(w.p.pid, resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))
+    out = w.wait('outcome', 20, turn='t2')
+    resource.prlimit(w.p.pid, resource.RLIMIT_FSIZE, size)
+    assert out and out['result'] == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
+    assert times(w, 'Second') == 1, w.history()  # on the seat that refused it
+    until('the Claude that nobody can find lives on', lambda: not runs(new))
+    texts(w.run('t3', 'Second'))
+    assert times(w, 'Second') == 2, w.history()
+
+
 def through_the_core(p):
     """The person hears once that the message waits, with the earliest reset;
     it waits over a restart of the entry and is answered once, on that seat
@@ -476,6 +702,15 @@ CHECKS = [
     ('a turn that background work woke is not cut', own_turn_stays),
     ('a refusal counts by its own reset only', unnamed_window),
     ('a seat on paid use is out', paid_use),
+    ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
+    ('paid use counts until the pool has it', paid_use_unrecorded),
+    ('what is known of the seats cannot be read', paid_use_unreadable),
+    ('paid use is kept where no file can be replaced', paid_use_no_rename),
+    ('paid use stays with a seat that moved', paid_use_seat_moved),
+    ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
+    ('a goal leaves a seat on paid use', goal_after_paid_use),
+    ('a goal waits for the pool', goal_without_the_pool),
+    ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
     ('the person hears once and the message waits', through_the_core),

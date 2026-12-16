@@ -308,15 +308,9 @@ the background or a schedule of the session can still report. The core keeps the
 id it knows, and the adapter writes the one in use to
 `muse-session-ID.json` in its state directory; a move back to the old engine
 (R3) takes the first. That file also says whether the session had a prompt, for
-Muse removes one that never had a turn and the adapter then opens another. And it
-says who may have work in the session (`left`): whose prompt is open, or left work
-in the background. It is written before a prompt is sent, which is refused where
-it cannot be, and stays as it is while the disk takes nothing. Where the file is
-damaged the conversation does not open; without it nobody knows who has work
-there. After a restart another asker's first answer is kept and not published
-while any is left, for Muse tells the model then what became of it. A Muse that
-does not say whether work is left (`quiescent`) leaves that doubt; once there is
-none, the owner can write `[]` in `left`. The model is fixed, and every turn needs the
+Muse removes one that never had a turn and the adapter then opens another. It is
+written before the first prompt is sent, which is refused where it cannot be;
+where the file is damaged the conversation does not open. The model is fixed, and every turn needs the
 subscription account (`account/read`): with an API key it is refused before work.
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.
@@ -358,6 +352,9 @@ or today's quota refusal with its reset.
   the refusal is recorded, the session moves and the prompt runs there. The
   core sees one turn. If that seat refuses too, the next one is taken. Each
   refused try leaves its prompt and the refusal in the native history.
+- **A goal's continuation** asks for the seat too, before Claude gets it. If
+  the seat is out, or the pool does not answer, Claude's turn ends and the
+  continuation runs on another seat or is refused.
 - **After work** nothing runs again (`quota_after_work`). The next turn moves.
 - **No seat left:** the turn is refused with the earliest reset the pool knows.
   The person gets one notice with that time and the message waits.
@@ -374,7 +371,10 @@ or today's quota refusal with its reset.
   verified. With a pool the adapter removes every `ANTHROPIC_*`,
   `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_TOKEN` variable from Claude's
   environment, and `CLAUDE_CONFIG_DIR` is the seat's. A seat that reports paid
-  use past its plan is recorded as out. No billing setting is read or changed:
+  use is out for both engines as soon as it says so: until its plan window
+  resets, or for seven days (the longest window) when it names none. Until the
+  pool has recorded that, the adapter keeps it in its state directory and the
+  session does not run, also after a restart. No billing setting is read or changed:
   whether a seat may go past its plan is set in the organization.
 - **Nothing to read:** the adapter's log and the core name a seat by its slot.
   The account behind it stays inside the broker's process.

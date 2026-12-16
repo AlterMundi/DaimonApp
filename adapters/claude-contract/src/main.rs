@@ -237,7 +237,7 @@ impl Backend for Claude {
     }
     fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         match self.mode(kit) {
-            Mode::Sdk(m) => m.exited(generation),
+            Mode::Sdk(m) => m.exited(kit, generation),
             Mode::Console(_) => Vec::new(),
         }
     }
@@ -257,7 +257,10 @@ impl Backend for Claude {
         }
     }
     fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
-        each!(self, kit, m => m.answer_stop(token, prompt));
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.answer_stop(kit, token, prompt),
+            Mode::Console(m) => m.answer_stop(token, prompt),
+        }
     }
     fn answer_tool(&mut self, kit: &mut Kit, token: &str, refuse: Option<&str>) {
         each!(self, kit, m => m.answer_tool(token, refuse));

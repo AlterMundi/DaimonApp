@@ -84,16 +84,18 @@ cannot act out.
    `session/set_config_option` and images, and it also wakes by itself between
    prompts. ACP marks no end for such a turn: it is over after 3 s without
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
-   waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
-   started; with none or several, or after a resume, it is kept without an
-   owner. ACP does not say what a text answers either. But since 1.5.15 agy
+   waits, as a live turn of its worker (point 9). Its text belongs to the one
+   turn that ran tools since the process started; with none or several it is
+   kept without an owner. ACP does not say what a text answers either. But since 1.5.15 agy
    ends a prompt only when its commands, timers and subagents in the background
    are over, so what a turn left behind is no more than its daemons
    (`IsDaemon` in a tool call), or its work if it did not end in order (an
-   error after a tool, a dead process), until the next prompt that does. While
+   error after a tool), until the next prompt that does. While
    another asker (author and `place` of the input, contract 1.8) has any of
-   that in the session, also after a restart, the text of a prompt is kept and
-   the turn counts as unanswered; otherwise it is the answer. An older agy is
+   that in the session, the text of a prompt is kept and the turn counts as
+   unanswered; otherwise it is the answer. All of it ends with the process of
+   agy (seen with 1.5.32, killed and closed): a workspace change keeps it, and
+   a session loaded in a new process starts without any. An older agy is
    not opened.
    Nothing is granted before the session is set up. Only its exact quota
    sentence, before any activity or grant, is a refusal that may be sent
@@ -106,9 +108,15 @@ cannot act out.
    background in whatever turn runs then. So the rule is Antigravity's: while
    another asker has such work, the text of a prompt is kept and the turn counts
    as unanswered. Muse itself says when nothing is left, a result not yet told
-   included (`quiescent` of `session/read`); who may have work is on disk before a
-   prompt is sent, and after a restart that word counts only once a turn ran. A quota is a refusal before work only where Muse's durable log shows
-   the provider's 429 and no model step or tool of that turn.
+   included (`quiescent` of `session/read`). The adapter keeps no record of it
+   on disk. Tried with Muse 1.4.29, killed and closed in order: a command in the
+   background reports nothing after its process. Muse keeps the rest itself and
+   shows it: the end of a monitor waits for the next turn (`quiescent` is false
+   until then) or, after an ordered end, wakes the session at once, as an agent's
+   does; a schedule goes on, and each time it fires is an item of the turn. None
+   of these has a known asker. A quota is a refusal before work only where
+   Muse's durable log shows the provider's 429 and no model step or tool of that
+   turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts

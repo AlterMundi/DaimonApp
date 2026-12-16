@@ -32,7 +32,7 @@ class Muse:
         self.settings = dict(v.split('=', 1) for k, v in zip(argv, argv[1:]) if k == '-c')
         self.events = queue.Queue()
         self.deferred, self.queued = [], []
-        self.session = self.lock = self.mcp = self.wake = None
+        self.session = self.lock = self.mcp = self.wake = self.waits = None
         self.running = None
         self.steps = 0
 
@@ -89,11 +89,16 @@ class Muse:
         while True:
             msg = self.deferred.pop(0) if self.deferred else self.get(0.05)
             if msg == 'EOF':
+                if self.session and (self.dir(self.session['id']) / 'view.json').exists():
+                    self.session['closed'] = True
+                    self.save()
                 return
             if msg is not None and 'method' in msg and 'id' in msg:
                 self.request(msg)
             if self.wake and time.monotonic() >= self.wake[0]:
                 self.own_turn(self.wake[1])
+            if self.session and self.fires('idle'):
+                self.own_turn({'fire': True, 'wake_text': 'Fired'})
             while self.queued:
                 self.turn(self.queued.pop(0))
 
@@ -135,7 +140,29 @@ class Muse:
 
     def quiescent(self):
         """No turn runs, no work is in the background and no result of it waits."""
-        return self.running is None and self.wake is None and not (self.state / 'muse-unsettled').exists()
+        return self.running is None and self.wake is None and self.waits is None
+
+    def fires(self, when):
+        """What someone scheduled is due: while the session is idle, or, after a
+        process that was killed, when the next turn runs."""
+        path = self.state / 'muse-fires'
+        due = path.exists() and path.read_text() == when
+        if due:
+            path.unlink()
+        return due
+
+    def left_behind(self):
+        """What Muse 1.4.29 does with the work of the process before this one:
+        a command, and an agent when it was killed, are over without a word. Of
+        a monitor (and an agent, when it ended in order) it tells, after an
+        ordered end in a turn of its own at once, else in the next turn."""
+        left, closed = self.session.get('left', []), self.session.pop('closed', False)
+        told = [d for _, _, d in left if d.get('monitor')]
+        self.put_away()
+        if told and closed:
+            self.wake = (0, told[0])
+        elif told:
+            self.waits = told[0]
 
     def servers(self):
         plugins = self.state / 'muse-plugins.json'
@@ -175,8 +202,9 @@ class Muse:
         self.log('runtime.session.metadata', record={'system_prompt_append': {'text': identity.strip()}} if identity else {})
         spec = self.servers().get('daimon')
         self.mcp = (spec['command'], spec['args']) if spec else None
+        self.left_behind()
         self.ok(msg, {'session': {
-            'sessionId': sid, 'status': 'idle', 'workspaceRoot': self.session['workspaceRoot'],
+            'sessionId': sid, 'status': 'running' if self.wake else 'idle', 'workspaceRoot': self.session['workspaceRoot'],
             'path': str(self.dir(sid) / 'session.jsonl'), 'quiescent': self.quiescent(), 'approvalMode': {'mode': 'allowAll'}}})
 
     def use_servers(self):
@@ -328,7 +356,8 @@ class Muse:
             tool = {'itemId': 'bg-' + uuid.uuid4().hex[:8]}
             self.tool(turn, tool['itemId'])
             self.item(turn, 'toolCall', 'updated', backgroundStatus={'state': 'backgrounded'}, **tool)
-            self.session.setdefault('left', []).append((turn, tool))
+            self.session.setdefault('left', []).append((turn, tool, d))
+            self.save()
         if d.get('long_tool'):
             self.tool(turn, 'long')
         gone = False
@@ -365,9 +394,11 @@ class Muse:
             self.item(turn, 'toolCall', itemId='long')
         soak_mark(self.state, d, 'terminal')
         self.step(turn, d)
-        if (self.state / 'muse-fires').exists():  # what someone scheduled is due now
-            (self.state / 'muse-fires').unlink()
+        if self.fires('next'):
             self.item(turn, 'scheduledFire')
+        if self.waits:
+            told, self.waits = self.waits, None
+            self.say(turn, told.get('wake_text') or 'Background report')
         for part in compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history']):
             self.say(turn, part)
         # Muse's own check after each turn, which holds the turn open.
@@ -397,7 +428,7 @@ class Muse:
             ledger.write(json.dumps({'schema': receipt['schema'], 'jobId': job}) + '\n' + json.dumps(receipt) + '\n')
 
     def put_away(self):
-        for turn, tool in self.session.pop('left', []):
+        for turn, tool, _ in self.session.pop('left', []):
             self.item(turn, 'toolCall', backgroundStatus={'state': 'backgrounded'}, **tool)
 
     def own_turn(self, d):
@@ -406,6 +437,8 @@ class Muse:
         self.put_away()
         turn, tool = str(uuid.uuid4()), 'own-' + uuid.uuid4().hex[:8]
         self.begin(turn, turn)
+        if d.get('fire'):
+            self.item(turn, 'scheduledFire')
         self.item(turn, 'toolCall', 'started', itemId=tool)
         end = time.monotonic() + float(d.get('wake_slow') or 50) / 1000.0
         while time.monotonic() < end:
@@ -424,8 +457,15 @@ class Muse:
                 self.item(turn, 'toolCall', itemId=tool)
                 return self.end(turn, 'cancelled', reason='interrupted')
             self.busy_request(ev)
-        self.item(turn, 'toolCall', itemId=tool)
+        if d.get('fire'):  # it goes on in the background
+            self.item(turn, 'toolCall', 'updated', backgroundStatus={'state': 'backgrounded'}, itemId=tool)
+            self.session.setdefault('left', []).append((turn, {'itemId': tool}, d))
+            self.save()
+        else:
+            self.item(turn, 'toolCall', itemId=tool)
         self.step(turn)
         self.model(d.get('wake_model'))
         self.say(turn, d.get('wake_text') or 'Background report')
         self.end(turn, 'completed')
+        if d.get('fire'):
+            self.wake = (time.monotonic() + 600, {'wake_text': 'PRIVATE_SCHEDULE_REPORT'})
