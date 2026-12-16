@@ -21,7 +21,7 @@ serde_json = "1.0.145"
 # Antigravity: image content blocks, their digests, and quota reset times.
 base64 = "0.22.1"
 sha2 = "0.10.9"
-chrono = { version = "0.4.42", default-features = false, features = ["std"] }
+humantime = "2.3.0"
 
 [dev-dependencies]
 tempfile = "3.23.0"

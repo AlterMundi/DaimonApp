@@ -6,13 +6,13 @@ use std::collections::HashSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use chrono::DateTime;
 use daimon_adapter_kit::{Args, End, Server};
 use daimon_core::model::Attachment;
+use humantime::parse_rfc3339;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -49,14 +49,12 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
     }
 }
 
-/// An RFC 3339 time still to come, in milliseconds since the epoch.
+/// An RFC 3339 UTC time still to come, in milliseconds since the epoch.
 fn future(time: &str) -> Option<u64> {
-    let at = DateTime::parse_from_rfc3339(time).ok()?.timestamp_millis();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    u64::try_from(at).ok().filter(|at| u128::from(*at) > now)
+    let at = parse_rfc3339(time)
+        .ok()
+        .filter(|at| *at > SystemTime::now())?;
+    u64::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 /// The one UTC instant a message names; none when it names several.
@@ -64,7 +62,7 @@ fn instant(message: &str) -> Option<u64> {
     let named: HashSet<&str> = message
         .split(|c: char| !(c.is_ascii_alphanumeric() || ":.-".contains(c)))
         .map(|w| w.trim_end_matches('.'))
-        .filter(|w| w.ends_with('Z') && DateTime::parse_from_rfc3339(w).is_ok())
+        .filter(|w| parse_rfc3339(w).is_ok())
         .collect();
     let mut named = named.into_iter();
     named
@@ -137,7 +135,7 @@ fn reset_of(usage: &Value, model: &str) -> Option<u64> {
     let mut latest = None;
     for bucket in group["buckets"].as_array()? {
         let time = bucket["reset_time"].as_str()?;
-        DateTime::parse_from_rfc3339(time).ok()?;
+        parse_rfc3339(time).ok()?;
         if bucket["remaining_fraction"].as_f64()? <= 0.0 {
             latest = latest.max(Some(future(time)?));
         }

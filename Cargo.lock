@@ -251,9 +251,9 @@ name = "daimon-adapter-acp"
 version = "0.1.0"
 dependencies = [
  "base64",
- "chrono",
  "daimon-adapter-kit",
  "daimon-core",
+ "humantime",
  "serde_json",
  "sha2",
  "tempfile",
