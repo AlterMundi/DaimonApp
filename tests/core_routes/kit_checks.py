@@ -79,8 +79,7 @@ K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
 K28 What comes while a prompt is open is its answer, unless another asker has
     work left in the session: a daemon, or what a turn that did not end in order
-    left running. Then it is kept. A session whose record of that is lost or
-    unreadable does not open, and a prompt it cannot be written for is not sent.
+    left running. Then it is kept. All of that ends with the agent's process.
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
@@ -126,8 +125,8 @@ K50 A session that may have had a prompt is never replaced, and where the file
     session cannot be written down as used is not sent (#1631).
 K51 While another asker has work in the background of Muse, or after a schedule
     fires in it, the text of a prompt is kept and not taken for its answer.
-    Who may have work there is written before a prompt is sent and outlives the
-    process; only Muse, once it ran a turn, ends that doubt (#1631).
+    That work ends with its process; what Muse still tells of it goes to nobody
+    (#1631).
 K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
     was and once, though the workspace is gone or another process recovers the
     turn (#1555).
@@ -1323,13 +1322,13 @@ def k28():
         a.outcome('t6', 5)
         assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
 
-        # After a restart the session may still wake for an earlier turn.
+        # After a restart only a new turn can have started what wakes it.
         a.open(native)
         a.watch(0.5)  # what the journal kept is told again
         a.seen.clear()
         a.run('t7', 'Last [fixture:background=200,wake_text=Unknown]')
         a.watch(4.5)
-        assert a.late() == [(None, 'Looking'), (None, 'Unknown')], a.late()
+        assert a.late() == [('t7', 'Looking'), ('t7', 'Unknown')], a.late()
 
     with Agy() as a:
         # The agent dies in its own turn, with a prompt waiting: not sent, said so.
@@ -1378,64 +1377,45 @@ def k28_private():
             assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
 
     with Agy() as a:
-        native = a.open()['native_session']
+        a.open()
         a.run('t1', 'My alarm [fixture:background=600000]')
-        for round in ('a', 'b'):  # and after a restart
+        for round in ('a', 'b'):  # and in another workspace, with the same process
             assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
             assert not a.answers(round + '2', author='human:2'), 'answered to another person'
             assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
             assert not a.answers(round + '4', place=None), 'answered to who knows where'
             assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
-            a.open(native)
+            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+            assert a.w.wait('relocated', 10), 'not relocated'
         a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
         assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
 
 
-def k28_unknown():
-    """Nobody knows who left a daemon: the session does not open, rather than
-    give its report to whoever asks."""
-    def refused(a, native):
-        got = a.open(native)
-        assert got['event'] == 'open_failed' and 'nobody knows whose' in got['reason'], got
+def k28_restarted():
+    """Whatever worked in the background ended with the agent's process: after
+    a restart, and after either of them dies, everybody is answered."""
+    def restart(a, native):
+        a.open(native)
 
-    with Agy() as a:
-        native = a.open()['native_session']
-        a.run('t1', 'My alarm [fixture:background=600000]')
-        a.w.close()
-        left = next(a.state.glob('*.left'))
-        kept = left.read_text()
-        for damage in (lambda: left.write_text('?'), lambda: left.chmod(0), left.unlink):
-            damage()
-            refused(a, native)
-            left.unlink(missing_ok=True)
-            left.write_text(kept)
-        assert a.open(native)['event'] == 'opened'
-        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
-
-    with Agy() as a:
-        native = a.open()['native_session']
-        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
-        blocked.mkdir()
-        got = a.run('t1', 'Not told [fixture:background=600000]')
-        assert got['result'] == 'refused_before_work' and not a.record().get('prompts'), (got, a.record())
-        blocked.rmdir()
-        a.submit('t2', 'My alarm [fixture:slow=1500,background=600000]')
+    def worker_dies(a, native):
+        a.submit('t2', 'More [fixture:slow=5000,background=600000]', author='module:alert', place='internal')
         time.sleep(0.7)
-        blocked.mkdir()
-        assert a.outcome('t2')['result'] == 'completed'
-        refused(a, native)
+        a.w.p.kill()
+        a.w.p.wait(5)
+        a.open(native)
 
-    with Agy() as a:
-        native = a.open()['native_session']
-        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
-        a.submit('t1', 'My alarm [fixture:slow=1500,background=600000]')
-        time.sleep(0.7)
-        blocked.mkdir()
-        assert a.outcome('t1')['result'] == 'completed'
-        blocked.rmdir()
-        a.watch(1)
-        assert a.open(native)['event'] == 'opened', 'not written once it could be'
-        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
+    def agent_dies(a, native):
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+
+    for then in (restart, worker_dies, agent_dies):
+        with Agy() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'My alarm [fixture:background=600000]')
+            assert not a.answers('b1', author='human:2'), 'answered while the daemon may report'
+            then(a, native)
+            assert a.answers('b2', author='human:2') and a.answers('b3', author='module:alert', place='internal'), then.__name__
+            assert a.answers('b4'), then.__name__
 
 
 def k28_answered():
@@ -1460,23 +1440,13 @@ def k28_answered():
 
 
 def k28_failed():
-    """A turn that fails, or whose agent dies, may leave its work running. The
-    agent ends the next prompt only when all of that is over."""
-    def dies(a):
-        a.submit('t1', 'Build it [fixture:hold,work_first=mute]')
-        time.sleep(1.5)
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
-        return a.outcome('t1')
-
-    for fail in (lambda a: a.run('t1', 'Build it [fixture:quota_after_work=tool]'), dies):
-        for again in (False, True):
-            with Agy() as a:
-                native = a.open()['native_session']
-                assert fail(a)['result'] != 'completed', a.seen
-                if again:
-                    a.open(native)
-                assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
-                assert a.answers('t3', author='human:2'), 'no answer once it is over'
+    """A turn that fails may leave its work running. The agent ends the next
+    prompt only when all of that is over."""
+    with Agy() as a:
+        a.open()
+        assert a.run('t1', 'Build it [fixture:quota_after_work=tool]')['result'] != 'completed', a.seen
+        assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
+        assert a.answers('t3', author='human:2'), 'no answer once it is over'
 
 
 def k28_gap():
@@ -1904,72 +1874,60 @@ def k51():
         assert 'My report' in got and 'More' in got[-1] and a.late() == [], (got, a.late())
         a.run('t3', 'Long [fixture:background=600000]')
         assert a.answers('t4') and not a.answers('t5', author='human:2'), 'answered while the other one has work'
-        (a.state / 'muse-unsettled').touch()
-        a.open(native)
-        assert not a.answers('t6'), 'what a dead process left has no known asker'
-        (a.state / 'muse-unsettled').unlink()
-        assert a.answers('t7', author='human:2'), 'no answer when all is over'
-        (a.state / 'muse-fires').touch()
-        assert not a.answers('t8') and a.answers('t9'), 'what a schedule brings has no known asker'
+        (a.state / 'muse-fires').write_text('next')
+        assert not a.answers('t6') and a.answers('t7', author='human:3') is False, 'what a schedule brings has no known asker'
 
 
 def k51_restart():
-    """Who may have work in the session is on disk before a prompt is sent. The
-    next worker doubts until a turn has run, for what became of that work is
-    told to the model then, and Muse says that nothing is left."""
-    def files(a):
-        return next(a.state.glob('muse-session-*.json')), next(a.state.glob('muse-session-*.json')).with_suffix('.tmp')
-
-    with Muse() as a:
-        native = a.open()['native_session']
-        assert a.answers('t0') and a.open(native) and a.answers('t1', author='human:2'), 'doubted with nothing left'
-        a.run('t2', 'Mine [fixture:background=600000]')
-        a.open(native)
-        assert a.answers('t3'), 'its own asker may be told'
-        a.open(native)
-        assert not a.answers('t4', author='human:2'), 'forgotten with the process'
-        assert a.answers('t5', author='human:2'), 'no answer when all is over'
-
-        # What Muse does not say is over stays, whatever runs meanwhile.
-        a.run('t6', 'Mine [fixture:background=600000]')
-        (a.state / 'muse-unsettled').touch()
-        for n in (7, 9):
-            a.open(native)
-            assert not a.answers(f't{n}', author='human:2') and not a.answers(f't{n + 1}', author='human:3'), n
-        (a.state / 'muse-unsettled').unlink()
-        assert a.answers('t11', author='human:2'), 'no answer when all is over'
-
-    # The disk takes nothing more once the prompt is sent, and the worker dies.
-    with Muse() as a:
-        native = a.open()['native_session']
-        assert a.answers('t1', author='human:2')
-        kept, blocked = files(a)
-        a.submit('t2', 'Mine [fixture:slow=1200,background=600000]')
-        time.sleep(0.6)
-        blocked.mkdir()
-        assert a.outcome('t2')['result'] == 'completed', a.seen
-        assert a.run('t3', 'Not sent', author='human:2') == UNAVAILABLE, a.seen
+    """Work in the background ends with its process. What Muse still tells of
+    it, or of a schedule, goes to nobody, and then there is no doubt left."""
+    def die(a):
         a.w.p.kill()
         a.w.p.wait()
-        assert 'human:1' in kept.read_text(), kept.read_text()
-        blocked.rmdir()
-        a.open(native)
-        assert not a.answers('t4', author='human:2'), 'the file said less than there was'
-        assert a.answers('t5', author='human:2'), 'no answer when all is over'
+        subprocess.run(['pkill', '-9', '-f', f'muse {a.state}'], check=False)
 
-        # Without the file nobody knows; a worker that can write again does.
+    def close(a):
         a.w.close()
-        kept.unlink()
-        a.open(native)
-        assert not a.answers('t6') and a.answers('t7'), 'a lost file is not an empty one'
-        a.submit('t8', 'Mine [fixture:slow=1200]')
+
+    secret = 'PRIVATE_A'
+    for end in (die, close):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', f'Mine [fixture:background=600000,wake_text={secret}]')
+            assert not a.answers('t2', author='human:2'), 'it is at work'
+            end(a)
+            a.open(native)
+            assert a.answers('t3', author='human:2'), 'it ended with its process'
+
+            a.run('t4', f'Mine [fixture:background=600000,monitor,wake_text={secret}]')
+            end(a)
+            assert a.open(native)['event'] == 'opened', a.seen
+            if end is close:
+                assert a.w.wait('late_text', 5, a.seen), a.seen
+                a.watch(0.3)
+            got = a.run('t5', 'A question', author='human:2')
+            assert secret not in json.dumps([e for e in a.seen if e['event'] != 'late_text']), a.seen
+            assert (None, secret) in a.late(), a.late()
+            assert bool(answer(got)) == (end is close), (got, 'told in a turn of its own only after an ordered end')
+            assert a.answers('t6', author='human:2'), 'no answer when all is over'
+
+            # A schedule fires, and its turn leaves work in the background.
+            (a.state / 'muse-fires').write_text('idle')
+            assert a.w.wait('late_text', 5, a.seen), a.seen
+            assert (None, 'Fired') in a.late(), a.late()
+            assert not a.answers('t7', author='human:2'), 'the work of a schedule has no known asker'
+            end(a)
+            a.open(native)
+            assert a.answers('t8', author='human:2') and 'PRIVATE_SCHEDULE' not in json.dumps(a.seen), a.seen
+
+    # A worker that dies in the middle of a prompt leaves nobody without answers.
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.submit('t1', 'Mine [fixture:slow=5000]')
         time.sleep(0.6)
-        blocked.mkdir()
-        a.outcome('t8')
-        blocked.rmdir()
-        a.watch(0.5)
+        die(a)
         a.open(native)
-        assert a.answers('t9', author='human:2'), 'not written once it could be'
+        assert a.answers('t2', author='human:2'), 'no answer after a worker that died'
 
 
 def package(job):
@@ -2081,7 +2039,7 @@ def main():
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
                      ('K28 what may be another person\'s report is kept, not answered', k28_private),
-                     ('K28 a session does not open when nobody knows whose daemon it has', k28_unknown),
+                     ('K28 a daemon is forgotten with the process it ran in', k28_restarted),
                      ('K28 what ended with its turn keeps no later answer back', k28_answered),
                      ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
@@ -2100,7 +2058,7 @@ def main():
                      ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
                      ('K50 the Muse session in use is never guessed', k50),
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
-                     ('K51 who may have work in a Muse session is known after a restart', k51_restart),
+                     ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61)]:
         if not name.startswith(only):

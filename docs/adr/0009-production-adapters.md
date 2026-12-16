@@ -106,9 +106,15 @@ cannot act out.
    background in whatever turn runs then. So the rule is Antigravity's: while
    another asker has such work, the text of a prompt is kept and the turn counts
    as unanswered. Muse itself says when nothing is left, a result not yet told
-   included (`quiescent` of `session/read`); who may have work is on disk before a
-   prompt is sent, and after a restart that word counts only once a turn ran. A quota is a refusal before work only where Muse's durable log shows
-   the provider's 429 and no model step or tool of that turn.
+   included (`quiescent` of `session/read`). The adapter keeps no record of it
+   on disk. Tried with Muse 1.4.29, killed and closed in order: a command in the
+   background reports nothing after its process. Muse keeps the rest itself and
+   shows it: the end of a monitor waits for the next turn (`quiescent` is false
+   until then) or, after an ordered end, wakes the session at once, as an agent's
+   does; a schedule goes on, and each time it fires is an item of the turn. None
+   of these has a known asker. A quota is a refusal before work only where
+   Muse's durable log shows the provider's 429 and no model step or tool of that
+   turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts
