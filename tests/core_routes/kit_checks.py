@@ -42,6 +42,14 @@ K12 With an owner's list, even an empty one, Codex starts no MCP server of its
     profile, its project or its plugins: at start, resume and workspace change.
     Without a list they start as before.
 K13 A topic gets its own Home grant and never another topic's.
+K14 While one silent tool runs, each adapter keeps telling the core that the
+    turn is at work; a turn silent without a tool is not vouched for (#1680).
+K15 An interrupted turn's outcome carries what it had written. What its
+    background work writes later reaches the core under one id with the turn
+    that started it, also when the core was away at that moment (#1680).
+K16 Claude streams a message's end before the message itself, after a
+    subagent's own message and end: the answer and the background report are
+    each published once, the report with the turn that started it (#1680).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -657,6 +665,89 @@ def k13():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def submit(w, tid, text):
+    prepare, commit = turn(tid, text)
+    w.send(prepare)
+    assert w.wait('prepared', 10), 'not prepared'
+    w.send(commit)
+
+
+def k14():
+    for route in ('claude-sdk', 'claude-console', 'codex', 'acp-antigravity'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k14-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, route, ['--option', 'alive-every-ms=200'])
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: did not open'
+            for tid, text, alive in (('t1', 'Build [fixture:long_tool,slow=2000]', True),
+                                     ('t2', 'Hang [fixture:slow=2000]', False)):
+                submit(w, tid, text)
+                seen = []
+                assert w.wait('outcome', 20, seen), f'{route}: no outcome'
+                beats = [e for e in seen if e['event'] == 'work' and e['turn'] == tid]
+                # Two at most are not the tool's: its own receipts, the first draft's.
+                assert (len(beats) >= 5) if alive else (len(beats) <= 2), f'{route} {text}: {len(beats)} receipts'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k15():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k15-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', state, 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        submit(w, 't1', 'Long work [fixture:hold,background=600,wake_slow=700]')
+        assert w.wait('progress', 10), 'no draft'
+        time.sleep(0.3)
+        w.send({'op': 'interrupt', 'turn': 't1'})
+        out = w.wait('outcome', 10)
+        assert out and out['result']['result'] == 'interrupted', out
+        assert [p['text'] for p in out['result'].get('parts', [])] == ['Working'], out
+        time.sleep(0.6)  # the session woke and is still writing
+        w.close()
+        ids = []
+        for _ in range(2):
+            w = Worker('claude-sdk', state, 'claude')
+            w.send(open_req(str(ws), native))
+            seen = []
+            w.wait('never', 2, seen)
+            late = [e for e in seen if e['event'] == 'late_text']
+            assert [(e['turn'], e['text']) for e in late] == [('t1', 'Background report')], seen
+            ids.append(late[0]['id'])
+            w.close()
+        assert ids[0] == ids[1], 'the same text under two ids'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k16():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k16-'))
+    ws = root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', str(root / 'state'), 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        w.wait('opened', 30)
+        submit(w, 't1', 'Long work [fixture:background=500,end_first,reply=Started]')
+        seen = []
+        w.wait('never', 2.5, seen)
+        out = [e for e in seen if e['event'] == 'outcome']
+        assert [[p['text'] for p in e['result']['parts']] for e in out] == [['Started']], seen
+        late = [(e['turn'], e['text']) for e in seen if e['event'] == 'late_text']
+        assert late == [('t1', 'Background report')], late
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -674,7 +765,10 @@ def main():
                      ('K10 a malformed MCP server list refuses the start', k10),
                      ('K11 the entry\'s health names the MCP servers left out', k11),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
-                     ('K13 a topic gets its own Home grant only', k13)]:
+                     ('K13 a topic gets its own Home grant only', k13),
+                     ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
+                     ('K15 text written outside any turn reaches the core once, also if it was away', k15),
+                     ('K16 a message whose end is streamed before it is published once', k16)]:
         try:
             fn()
             print('PASS', name, flush=True)

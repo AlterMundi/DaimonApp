@@ -570,12 +570,23 @@ pub enum TurnResult {
     Interrupted {
         /// Why.
         cause: InterruptCause,
+        /// What it had written by then (contract 1.6).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<ResultPart>,
     },
     /// Exposed with no outcome.
     Uncertain,
 }
 
 impl TurnResult {
+    /// Stopped for this cause, with nothing written that is known.
+    pub fn interrupted(cause: InterruptCause) -> Self {
+        TurnResult::Interrupted {
+            cause,
+            parts: Vec::new(),
+        }
+    }
+
     /// True for every result except `uncertain`: a proven fact.
     pub fn is_proven(&self) -> bool {
         !matches!(self, TurnResult::Uncertain)
@@ -583,11 +594,12 @@ impl TurnResult {
 }
 
 /// The harness ended a completed turn before its answer's own end (an
-/// output or request limit, a refusal), as the adapter reports it (#1637).
-/// It is the harness's status, never part of the authored answer: what the
-/// worker declared is read without it, and [`EarlyStop::notice`] renders it
-/// for whoever receives the answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// output or request limit, a refusal), as the adapter reports it (#1637);
+/// or the core stopped the turn at its deadline (#1680).
+/// It is a status, never part of the authored answer: what the worker
+/// declared is read without it, and [`EarlyStop::notice`] renders it for
+/// whoever receives the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EarlyStop {
     /// The harness's own reason.
     pub reason: String,
@@ -595,6 +607,9 @@ pub struct EarlyStop {
     /// and for a refusal.
     #[serde(default)]
     pub can_continue: bool,
+    /// Set by the core only: its deadline stopped the turn, not the harness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline: bool,
 }
 
 impl EarlyStop {
@@ -602,15 +617,23 @@ impl EarlyStop {
     /// instead of it when the turn wrote none.
     #[must_use]
     pub fn notice(&self, answered: bool) -> String {
-        let what = if answered {
-            "This answer may be incomplete: the harness stopped it early"
-        } else {
-            "No answer: the harness stopped before writing any text"
-        };
         let next = if self.can_continue {
             " Ask the same conversation to continue."
         } else {
             ""
+        };
+        if self.deadline {
+            let what = if answered {
+                "This answer is incomplete"
+            } else {
+                "No answer"
+            };
+            return format!("[{what}: {}, so it was stopped.{next}]", self.reason);
+        }
+        let what = if answered {
+            "This answer may be incomplete: the harness stopped it early"
+        } else {
+            "No answer: the harness stopped before writing any text"
         };
         format!("[{what} ({}).{next}]", self.reason)
     }
@@ -698,6 +721,11 @@ pub struct Delivery {
     pub state: DeliveryState,
     /// When it was created.
     pub created_at: Timestamp,
+    /// The id of the late text it publishes (#1680); then `turn` is the one
+    /// that gave the destination and the audience. `kept:` and the
+    /// conversation on the one notice that a text was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late: Option<String>,
 }
 
 /// The consulted side's scope.
@@ -1035,6 +1063,25 @@ pub struct Conversation {
     /// tell it; told at the first human message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub untold_pause: Option<String>,
+    /// Texts its native session wrote outside any turn whose request is not
+    /// certain: never published, shown by `observe` (#1680).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_texts: Vec<KeptText>,
+}
+
+/// A text a native session wrote outside any turn, kept until the request
+/// that started the work is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptText {
+    /// Its stable id, from the adapter.
+    pub id: String,
+    /// The turn named for it, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    /// Text.
+    pub text: String,
+    /// When it arrived.
+    pub at: Timestamp,
 }
 
 /// Turns a conversation ran on its own, with no human message and no new
@@ -1050,6 +1097,8 @@ pub struct Automatic {
     pub idle: u32,
     /// Continuations and turns answering a return that consulted again.
     pub consult_rounds: u32,
+    /// Texts the native session wrote outside any turn (#1680).
+    pub late_texts: u32,
     /// The last continuation granted in this count: the outcome of an
     /// earlier one is not counted.
     pub turn: Option<TurnId>,

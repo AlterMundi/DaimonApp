@@ -10,6 +10,7 @@ fn recovered_evidence_keeps_the_early_stop() {
     let stop = EarlyStop {
         reason: "refusal".into(),
         can_continue: false,
+        ..EarlyStop::default()
     };
     let turn = JTurn {
         turn: TurnId::new("t1"),

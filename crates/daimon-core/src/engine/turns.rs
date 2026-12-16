@@ -15,7 +15,7 @@ use crate::model::{
     AttemptState, AttemptVia, Audience, Author, ConsultationState, Delivery, DeliveryKind,
     DeliveryState, EarlyStop, Evidence, EvidenceKind, FenceReason, InputKind, InterruptCause,
     InterruptReason, ObligationState, Original, Phase, Receipts, ResultPart, ReturnAddress,
-    SessionState, Surface, Turn, TurnResult, TurnState,
+    SessionState, Spend, Surface, Turn, TurnResult, TurnState,
 };
 
 /// What a return appends to the consulted answer: the human's corrections
@@ -53,6 +53,7 @@ impl Core {
         let Some(session) = self.state.sessions.get(sid).cloned() else {
             return;
         };
+        self.saw_work(sid, &event);
         match event {
             AdapterEvent::Descriptor { descriptor } => self.on_descriptor(&session, descriptor),
             AdapterEvent::Opened {
@@ -135,7 +136,7 @@ impl Core {
                     .state
                     .goals
                     .get(&session.conversation)
-                    .filter(|_| ours)
+                    .filter(|_| ours && spend != Spend::default())
                     .cloned()
                 {
                     g.accounting.tokens += spend.tokens;
@@ -159,6 +160,9 @@ impl Core {
                     self.stopped_early(&turn, stopped_early);
                     self.finish(&turn, result);
                 }
+            }
+            AdapterEvent::LateText { id, turn, text } => {
+                self.late_text(&session, &id, turn.as_ref(), &text);
             }
             AdapterEvent::ControllerCall { call, turn, op } => {
                 let reply = if self.link(sid).caps().controller_tools {
@@ -510,6 +514,14 @@ impl Core {
         if !turn.is_live() {
             return;
         }
+        let past_deadline = self.past_deadline(&turn);
+        if matches!(
+            &result,
+            TurnResult::Interrupted { cause, .. }
+                if !matches!(cause, InterruptCause::QuotaAfterWork { .. })
+        ) {
+            turn.stopped_early.clone_from(&past_deadline);
+        }
         turn.state = TurnState::Finished {
             result,
             at: self.now,
@@ -605,7 +617,10 @@ impl Core {
                     }
                 }
             }
-            TurnResult::Interrupted { cause } => {
+            TurnResult::Interrupted { cause, parts } => {
+                if let Some(stopped) = &turn.stopped_early {
+                    self.tell_deadline(&turn, &exposed, parts, stopped);
+                }
                 for oid in &exposed {
                     let phase = match cause {
                         InterruptCause::QuotaAfterWork { .. } => Phase::Reconciliation {
@@ -628,8 +643,11 @@ impl Core {
                 }
             }
             TurnResult::Uncertain => {
+                if past_deadline.is_some() {
+                    self.deliver_last_draft(&turn, &exposed);
+                }
                 for oid in &exposed {
-                    self.mark_uncertain(&turn.session, oid);
+                    self.mark_uncertain(&turn.session, oid, past_deadline.as_ref());
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -650,7 +668,7 @@ impl Core {
             }
         }
         for oid in &unacknowledged_steers {
-            self.mark_uncertain(&turn.session, oid);
+            self.mark_uncertain(&turn.session, oid, None);
         }
     }
 
@@ -666,8 +684,9 @@ impl Core {
     }
 
     /// An exposed original with no outcome: uncertain, fences its session,
-    /// shown to the human with a resolve action.
-    pub(crate) fn mark_uncertain(&mut self, sid: &SessionId, oid: &OriginalId) {
+    /// shown to the human with a resolve action. `past`: its turn was asked
+    /// to stop at its deadline and never confirmed it.
+    fn mark_uncertain(&mut self, sid: &SessionId, oid: &OriginalId, past: Option<&EarlyStop>) {
         if !self.set_phase(oid, Phase::Uncertain { since: self.now }) {
             return;
         }
@@ -679,6 +698,9 @@ impl Core {
         );
         if let Ok(o) = self.original(oid) {
             if o.author.is_human() {
+                let why = past.map_or_else(String::new, |p| {
+                    format!("Stopped: {}, and it did not confirm the stop. ", p.reason)
+                });
                 self.notice(
                     Some(&o.conversation),
                     ReturnAddress {
@@ -687,7 +709,7 @@ impl Core {
                     },
                     vec![oid.clone()],
                     format!(
-                        "I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
+                        "{why}I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
                     ),
                 );
             }
@@ -836,7 +858,7 @@ impl Core {
     /// with the result, before anything is posted: each part gets its own
     /// receipt, and the originals they cover are settled only once every
     /// part is published (`publication_receipt`).
-    fn deliver_parts(
+    pub(crate) fn deliver_parts(
         &mut self,
         turn: Option<&TurnId>,
         covers: &[OriginalId],
@@ -845,20 +867,9 @@ impl Core {
         kind: DeliveryKind,
         parts: &[&ResultPart],
     ) {
-        let internal = destination.surface == Surface::Internal;
         let texts: Vec<String> = parts
             .iter()
-            .flat_map(|p| {
-                let text = if internal {
-                    p.text.clone()
-                } else {
-                    crate::declaration::strip(&p.text)
-                };
-                match destination.surface.text_limit() {
-                    Some(limit) => crate::segment::segments(&text, limit),
-                    None => vec![text],
-                }
-            })
+            .flat_map(|p| surface_texts(destination.surface, &p.text))
             .collect();
         let n = u32::try_from(texts.len()).unwrap_or(u32::MAX);
         for (i, text) in texts.into_iter().enumerate() {
@@ -876,7 +887,8 @@ impl Core {
         // The harness's status follows the authored parts as a notice of its
         // own, so no reader of the answer takes it for the worker's text.
         let stopped = turn.and_then(|t| self.state.turns.get(t)?.stopped_early.clone());
-        if let Some(stopped) = stopped.filter(|_| n > 0) {
+        // A turn stopped at its deadline tells each original (`tell_deadline`).
+        if let Some(stopped) = stopped.filter(|s| n > 0 && !s.deadline) {
             self.create_delivery(
                 turn.cloned(),
                 covers.to_vec(),
@@ -920,6 +932,7 @@ impl Core {
             .filter(|d| {
                 d.turn.as_ref() == Some(turn)
                     && d.kind == DeliveryKind::Answer
+                    && d.late.is_none()
                     && d.destination.surface == o.return_address.surface
                     && d.destination.conversation == o.return_address.conversation
                     && d.audience == o.audience
@@ -968,7 +981,7 @@ impl Core {
         parts: u32,
         kind: DeliveryKind,
         text: String,
-    ) {
+    ) -> DeliveryId {
         let id = DeliveryId::new(self.next_id("d"));
         let internal = destination.surface == Surface::Internal;
         // A `<daimon-result>` declaration is evidence for the requesting
@@ -998,9 +1011,10 @@ impl Core {
                 DeliveryState::Pending
             },
             created_at: self.now,
+            late: None,
         });
         self.emit(EventKind::Delivery {
-            delivery: id,
+            delivery: id.clone(),
             state: if internal { "published" } else { "pending" }.into(),
         });
         if internal && kind == DeliveryKind::Answer {
@@ -1008,6 +1022,7 @@ impl Core {
                 self.publication_receipt(&oid);
             }
         }
+        id
     }
 
     /// The consulted side answered: its result closes the consultation and
@@ -1244,18 +1259,12 @@ impl Core {
                     self.finish_withdrawn(&current);
                 }
                 None => match t.interrupt_requested {
-                    Some((_, InterruptReason::Human)) => self.finish(
-                        &t.id,
-                        TurnResult::Interrupted {
-                            cause: InterruptCause::WorkerEnded,
-                        },
-                    ),
-                    Some((_, InterruptReason::Hold)) => self.finish(
-                        &t.id,
-                        TurnResult::Interrupted {
-                            cause: InterruptCause::Hold,
-                        },
-                    ),
+                    Some((_, InterruptReason::Human)) => {
+                        self.finish(&t.id, TurnResult::interrupted(InterruptCause::WorkerEnded));
+                    }
+                    Some((_, InterruptReason::Hold)) => {
+                        self.finish(&t.id, TurnResult::interrupted(InterruptCause::Hold));
+                    }
                     _ => self.finish(&t.id, TurnResult::Uncertain),
                 },
             }
@@ -1278,18 +1287,12 @@ impl Core {
         if let Some(t) = self.live_turn(sid) {
             match (&t.state, t.interrupt_requested) {
                 (TurnState::Preparing, _) => self.finish_withdrawn(&t),
-                (_, Some((_, InterruptReason::Human))) => self.finish(
-                    &t.id,
-                    TurnResult::Interrupted {
-                        cause: InterruptCause::WorkerEnded,
-                    },
-                ),
-                (_, Some((_, InterruptReason::Hold))) => self.finish(
-                    &t.id,
-                    TurnResult::Interrupted {
-                        cause: InterruptCause::Hold,
-                    },
-                ),
+                (_, Some((_, InterruptReason::Human))) => {
+                    self.finish(&t.id, TurnResult::interrupted(InterruptCause::WorkerEnded));
+                }
+                (_, Some((_, InterruptReason::Hold))) => {
+                    self.finish(&t.id, TurnResult::interrupted(InterruptCause::Hold));
+                }
                 (TurnState::Running, _) if resumable => {
                     let mut t = t.clone();
                     t.state = TurnState::Recovering;
@@ -1471,8 +1474,22 @@ impl Core {
     }
 }
 
+/// A text as a surface publishes it: without the worker's declaration, in
+/// pieces within the surface's length limit.
+pub(crate) fn surface_texts(surface: Surface, text: &str) -> Vec<String> {
+    let text = if surface == Surface::Internal {
+        text.to_string()
+    } else {
+        crate::declaration::strip(text)
+    };
+    match surface.text_limit() {
+        Some(limit) => crate::segment::segments(&text, limit),
+        None => vec![text],
+    }
+}
+
 /// A part is shown to an audience when it is public or addressed to it.
-fn authorized(part: &ResultPart, audience: &Audience) -> bool {
+pub(crate) fn authorized(part: &ResultPart, audience: &Audience) -> bool {
     part.audience.as_ref().is_none_or(|a| a == audience)
 }
 

@@ -13,6 +13,7 @@
 
 mod brake;
 mod control;
+mod deadline;
 mod handover;
 mod queue;
 mod turns;
@@ -46,9 +47,13 @@ pub use queue::{Incoming, Received};
 /// Tunables of the core. Every bound of F12 is here.
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
-    /// How long a turn may run before the core asks it to stop and, without
-    /// an outcome, records it uncertain.
+    /// How long a turn may stay silent (no text, tool, acknowledgement or
+    /// call from its adapter) before the core asks it to stop and, without
+    /// an outcome, records it uncertain. Evidence of work starts it again.
     pub turn_deadline_ms: u64,
+    /// How long a turn may run whatever it reports: the safety net for a
+    /// harness that hangs inside a tool. Never below `turn_deadline_ms`.
+    pub turn_max_ms: u64,
     /// How long after an interrupt request the core ends the worker.
     pub interrupt_grace_ms: u64,
     /// Retry delay of a `retained_unsent` original without a reset time,
@@ -92,7 +97,8 @@ pub struct CoreConfig {
 impl Default for CoreConfig {
     fn default() -> Self {
         Self {
-            turn_deadline_ms: 10 * 60 * 1000,
+            turn_deadline_ms: 30 * 60 * 1000,
+            turn_max_ms: 12 * 60 * 60 * 1000,
             interrupt_grace_ms: 5_000,
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
