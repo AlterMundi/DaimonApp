@@ -64,9 +64,8 @@ fn is_quota(message: &str) -> bool {
 /// Who asked for a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Asker {
-    /// The one person or conversation who wrote it. None: the system did (an
-    /// alert, an inbox), for nobody in particular.
-    pub(crate) author: Option<String>,
+    /// The one person, conversation or module who wrote it.
+    author: String,
     /// Where the answer goes and who reads it.
     place: String,
 }
@@ -74,20 +73,46 @@ pub(crate) struct Asker {
 impl Asker {
     /// None when it is not one, or not known.
     pub(crate) fn of(inputs: &[TurnInput]) -> Option<Self> {
-        let place = inputs.first()?.place.clone()?;
-        let mut author = None;
-        for i in inputs {
-            // A module also carries the requests and results of other sessions.
-            let module = i.author.strip_prefix("module:");
-            let system = i.author == "core" || module.is_some_and(|m| !m.starts_with("session_"));
-            let written = (!system).then(|| i.author.clone());
-            let another = written.is_some() && author.is_some() && author != written;
-            if another || i.place.as_ref() != Some(&place) {
-                return None;
-            }
-            author = author.or(written);
-        }
-        Some(Self { author, place })
+        let first = inputs.first()?;
+        let same = |i: &TurnInput| i.author == first.author && i.place == first.place;
+        Some(Self {
+            author: first.author.clone(),
+            place: first.place.clone().filter(|_| inputs.iter().all(same))?,
+        })
+    }
+}
+
+/// The agent ends a prompt when its work in the background is over only since
+/// this version, by its own change log; before, any tool could report later.
+const OLDEST: [u32; 3] = [1, 5, 15];
+
+pub(crate) fn supported(init: &Value) -> Result<(), String> {
+    let version = init["agentInfo"]["version"].as_str().unwrap_or_default();
+    let parts: Option<Vec<u32>> = version.split('.').map(|p| p.parse().ok()).collect();
+    if parts.is_some_and(|p| p.as_slice() >= OLDEST.as_slice()) {
+        return Ok(());
+    }
+    Err(format!(
+        "agy 1.5.15 or later is needed, and this is {version:?}"
+    ))
+}
+
+/// Whether a tool call starts a daemon, which its prompt does not wait for: a
+/// command or a schedule with `IsDaemon`. One of them without its arguments
+/// may; a later update that names none tells nothing.
+pub(crate) fn is_daemon(call: &Value) -> Option<bool> {
+    if !matches!(
+        call["name"].as_str(),
+        None | Some("run_command" | "schedule")
+    ) {
+        return Some(false);
+    }
+    match call["rawInput"].as_object().filter(|raw| !raw.is_empty()) {
+        Some(raw) => Some(!matches!(
+            raw.get("IsDaemon"),
+            None | Some(Value::Bool(false))
+        )),
+        None => (call["sessionUpdate"] != "tool_call_update").then_some(true),
     }
 }
 

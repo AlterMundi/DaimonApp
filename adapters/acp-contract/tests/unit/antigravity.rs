@@ -71,7 +71,7 @@ fn only_the_exact_refusal_is_a_quota_and_only_an_idle_agent_a_proven_one() {
 }
 
 #[test]
-fn an_asker_is_one_author_in_one_place_or_the_system() {
+fn an_asker_is_one_author_in_one_place() {
     let of = |inputs: &[(&str, Option<&str>)]| {
         let inputs = inputs.iter().map(|(author, place)| TurnInput {
             original: OriginalId::new("o"),
@@ -84,26 +84,63 @@ fn an_asker_is_one_author_in_one_place_or_the_system() {
         });
         Asker::of(&inputs.collect::<Vec<_>>())
     };
-    let by = |author: Option<&str>| {
+    let by = |author: &str| {
         Some(Asker {
-            author: author.map(Into::into),
+            author: author.into(),
             place: "room".into(),
         })
     };
     let (room, private) = (Some("room"), Some("private"));
-    let ana = by(Some("human:1"));
+    let ana = by("human:1");
     assert_eq!(of(&[("human:1", room)]), ana);
-    assert_eq!(of(&[("module:alert", room), ("human:1", room)]), ana);
+    assert_eq!(of(&[("human:1", room), ("human:1", room)]), ana);
+    assert_eq!(of(&[("module:alert", room), ("human:1", room)]), None);
     assert_ne!(of(&[("human:1", private)]), ana);
-    for system in ["core", "module:alert"] {
-        assert_eq!(of(&[(system, room)]), by(None));
+    for other in [
+        "core",
+        "module:alert",
+        "module:session_request o-1 from Other",
+    ] {
+        assert_eq!(of(&[(other, room)]), by(other));
     }
-    let other = "module:session_request o-1 from Other";
-    assert_eq!(of(&[(other, room)]), by(Some(other)));
     assert_eq!(of(&[("human:1", room), ("human:2", room)]), None);
     assert_eq!(of(&[("human:1", room), ("human:1", private)]), None);
     assert_eq!(of(&[("human:1", None)]), None);
     assert_eq!(of(&[]), None);
+}
+
+#[test]
+fn only_a_daemon_outlives_its_prompt() {
+    let call = |name: &str, raw: Value| is_daemon(&json!({ "name": name, "rawInput": raw }));
+    for name in ["run_command", "schedule"] {
+        assert_eq!(call(name, json!({ "IsDaemon": true })), Some(true));
+        assert_eq!(call(name, json!({ "IsDaemon": false })), Some(false));
+        assert_eq!(call(name, json!({ "CommandLine": "make" })), Some(false));
+        for untold in [Value::Null, json!({})] {
+            assert_eq!(call(name, untold), Some(true), "{name}");
+        }
+        let update = json!({ "sessionUpdate": "tool_call_update", "name": name });
+        assert_eq!(is_daemon(&update), None, "{name}");
+    }
+    assert_eq!(call("invoke_subagent", Value::Null), Some(false));
+    assert_eq!(is_daemon(&json!({})), Some(true));
+}
+
+#[test]
+fn an_agent_that_does_not_wait_for_its_work_is_not_used() {
+    for (version, taken) in [
+        ("1.5.15", true),
+        ("1.5.32", true),
+        ("1.10.0", true),
+        ("2.0.0", true),
+        ("1.5.14", false),
+        ("1.4.99", false),
+        ("", false),
+        ("new", false),
+    ] {
+        let init = json!({ "agentInfo": { "version": version } });
+        assert_eq!(supported(&init).is_ok(), taken, "{version}");
+    }
 }
 
 #[test]

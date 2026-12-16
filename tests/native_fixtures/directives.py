@@ -42,7 +42,8 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # wake_gap is the time between the two pieces of its report;
         # asked_quota runs out of quota once, right after asking to run a
         # command and before it reports that it did.
-        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota'}
+        # awaits is background work, for MS, whose end the prompt waits for.
+        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits'}
 
 
 def parse(text):

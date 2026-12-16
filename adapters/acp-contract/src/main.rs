@@ -15,9 +15,10 @@
 //! Antigravity alone (`antigravity`, #1629) also wakes by itself between
 //! prompts. What it does then is a turn of its own: a prompt committed
 //! meanwhile waits for its end, so that each text keeps its one owner. ACP
-//! does not say what a text answers, so text that comes while a prompt is open
-//! is its answer only when no other person can have work left here; any other
-//! is kept.
+//! does not say what a text answers. The agent ends a prompt once the work of
+//! it in the background is over, daemons apart, so text that comes while a
+//! prompt is open is its answer unless another asker has a daemon here, or a
+//! turn that did not end in order; then it is kept.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +34,7 @@ use daimon_adapter_kit::{
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, Spend};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use antigravity::Asker;
@@ -85,6 +87,17 @@ enum Grants {
     Listed(Vec<Server>),
 }
 
+/// What a prompt may have at work in the session.
+#[derive(Serialize, Deserialize)]
+struct Left {
+    /// None when it is not known.
+    asker: Option<Asker>,
+    /// It did not end in order, so its work in the background may go on.
+    unfinished: bool,
+    /// Its tool calls that outlive any prompt.
+    daemons: HashSet<String>,
+}
+
 #[derive(Default)]
 struct Acp {
     antigravity: bool,
@@ -102,10 +115,9 @@ struct Acp {
     withdrawn: bool,
     origin: Origin,
     turn_ran_tool: bool,
-    asker: Option<Asker>,
-    /// Who asked for the turns of this session that ran a tool, and may have
-    /// work left here. None when it is not known. Kept in `left_path`.
-    left: Option<Vec<Asker>>,
+    /// Of the turn in hand, and of those before it. Kept in `left_path`.
+    now: Option<Left>,
+    left: Vec<Left>,
     left_path: PathBuf,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
@@ -348,6 +360,9 @@ impl Acp {
         }
         self.can_load = init["agentCapabilities"]["loadSession"] == true;
         self.http = init["agentCapabilities"]["mcpCapabilities"]["http"] == true;
+        if self.antigravity {
+            antigravity::supported(&init)?;
+        }
         if let Some(text) = identity.filter(|_| self.antigravity) {
             self.meta = antigravity::identity(&init, text)?;
         }
@@ -384,6 +399,7 @@ impl Acp {
         self.origin = Origin::Unknown;
         self.outside = None;
         self.own_messages.clear();
+        self.read_left();
         self.load(kit, cwd, START)
     }
 
@@ -395,6 +411,11 @@ impl Acp {
         self.message_id = None;
         self.started = false;
         self.turn_ran_tool = false;
+        if let Some(now) = &mut self.now {
+            // Until its end is seen.
+            now.unfinished = true;
+            self.save_left();
+        }
         let mut blocks = vec![json!({ "type": "text", "text": text })];
         blocks.append(&mut self.images);
         let v = json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt",
@@ -440,6 +461,7 @@ impl Acp {
                     out.push(Native::Unrefused);
                     self.may_leave_work(&id);
                 }
+                self.note_daemon(u);
                 let over = matches!(u["status"].as_str(), Some("completed" | "failed"));
                 if !over || kind == "tool_call" {
                     out.push(Native::ToolStart(id.clone()));
@@ -463,33 +485,59 @@ impl Acp {
             Origin::Nothing => Origin::Turn(tool.into()),
             _ => Origin::Unknown,
         };
-        if self.antigravity {
-            let left = self.left.take().zip(self.asker.clone());
-            self.left = left.map(|(mut left, asker)| {
-                if asker.author.is_some() && !left.contains(&asker) {
-                    left.push(asker);
-                }
-                left
-            });
+    }
+
+    /// A tool call of the open prompt, as far as it is told yet.
+    fn note_daemon(&mut self, call: &Value) {
+        let Some(now) = self.now.as_mut().filter(|_| self.prompt.is_some()) else {
+            return;
+        };
+        let id = call["toolCallId"].as_str().unwrap_or_default();
+        let changed = match antigravity::is_daemon(call) {
+            Some(true) => now.daemons.insert(id.into()),
+            Some(false) => now.daemons.remove(id),
+            None => false,
+        };
+        if changed {
             self.save_left();
         }
     }
 
-    /// A session without this file has an unknown past.
-    fn save_left(&self) {
-        let saved = self.left.as_ref().is_some_and(|left| {
-            std::fs::write(&self.left_path, json!(left).to_string())
-                .inspect_err(|e| eprintln!("{}: {e}", self.left_path.display()))
-                .is_ok()
-        });
-        if !saved {
-            let _ = std::fs::remove_file(&self.left_path);
+    /// The open prompt is over. `unfinished`: not in order, and its work in
+    /// the background may go on.
+    fn prompt_over(&mut self, unfinished: bool) {
+        self.prompt = None;
+        if let Some(now) = self.now.take() {
+            self.left.push(Left { unfinished, ..now });
+            self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
+            self.save_left();
         }
     }
 
+    fn save_left(&self) {
+        let left: Vec<&Left> = self.left.iter().chain(&self.now).collect();
+        if let Err(e) = std::fs::write(&self.left_path, json!(left).to_string()) {
+            eprintln!("{}: {e}", self.left_path.display());
+        }
+    }
+
+    /// A session without this file had no turn of this adapter.
+    fn read_left(&mut self) {
+        self.left = match std::fs::read(&self.left_path) {
+            Ok(left) => serde_json::from_slice(&left).unwrap_or_else(|_| {
+                vec![Left {
+                    asker: None,
+                    unfinished: true,
+                    daemons: HashSet::new(),
+                }]
+            }),
+            Err(_) => Vec::new(),
+        };
+    }
+
     /// The message being written, as text of the turn it is proven to be of.
-    /// With a prompt open that is the prompt's only when nobody else can have
-    /// work left in the session.
+    /// With a prompt open that is the prompt's only when no other asker has
+    /// anything at work in the session.
     fn owned(&self, text: String) -> Native {
         if !self.antigravity || self.prompt.is_none() {
             return Native::Part(text);
@@ -499,14 +547,12 @@ impl Acp {
             let tool = tool.clone();
             return Native::Elsewhere { tool, text };
         }
-        let alone = self
-            .left
-            .as_ref()
-            .is_some_and(|left| left.iter().all(|who| Some(who) == self.asker.as_ref()));
-        if alone {
-            Native::Part(text)
-        } else {
+        let asker = self.now.as_ref().and_then(|now| now.asker.as_ref());
+        let other = |l: &Left| l.asker.is_none() || l.asker.as_ref() != asker;
+        if self.left.iter().any(other) {
             Native::Elsewhere { tool: None, text }
+        } else {
+            Native::Part(text)
         }
     }
 
@@ -628,9 +674,6 @@ impl Backend for Acp {
             }
             self.session.clone_from(id);
             self.left_path = left_path(kit, id);
-            self.left = std::fs::read(&self.left_path)
-                .ok()
-                .and_then(|left| serde_json::from_slice(&left).ok());
             self.reload(kit, &req.workspace)
                 .map_err(|e| format!("session/load: {e}"))?;
         } else {
@@ -643,11 +686,7 @@ impl Backend for Acp {
                 .ok_or("session/new returned no session")?
                 .to_string();
             self.serving(kit, &offer, r)?;
-            if self.antigravity {
-                self.left_path = left_path(kit, &self.session);
-                self.left = Some(Vec::new());
-                self.save_left();
-            }
+            self.left_path = left_path(kit, &self.session);
         }
         Ok(self.session.clone())
     }
@@ -672,7 +711,11 @@ impl Backend for Acp {
         if self.antigravity {
             let attached = inputs.iter().flat_map(|i| &i.attachments);
             self.images = antigravity::images(&kit.args, attached)?;
-            self.asker = Asker::of(inputs);
+            self.now = Some(Left {
+                asker: Asker::of(inputs),
+                unfinished: false,
+                daemons: HashSet::new(),
+            });
         }
         Ok(())
     }
@@ -734,6 +777,7 @@ impl Backend for Acp {
                 out.push(Native::Work(Spend::default()));
                 let call = &v["params"]["toolCall"];
                 self.may_leave_work(call["toolCallId"].as_str().unwrap_or_default());
+                self.note_daemon(call);
             }
             return out;
         }
@@ -781,7 +825,7 @@ impl Backend for Acp {
             self.reached(&mut out);
             if let Some(e) = v.get("error") {
                 self.cut_message(&mut out);
-                self.prompt = None;
+                self.prompt_over(self.turn_ran_tool);
                 out.push(Native::Ended(if self.antigravity {
                     antigravity::refusal(e, worked, &kit.args, &self.model)
                 } else {
@@ -792,8 +836,17 @@ impl Backend for Acp {
                 return out;
             }
             self.end_message(&mut out);
-            self.prompt = None;
-            out.push(Native::Ended(match v["result"]["stopReason"].as_str() {
+            let stop = v["result"]["stopReason"].as_str();
+            let in_order = matches!(stop, Some("end_turn" | "cancelled"));
+            if in_order {
+                // The agent waited for the rest of the session's work, or
+                // stopped it.
+                for l in &mut self.left {
+                    l.unfinished = false;
+                }
+            }
+            self.prompt_over(!in_order && self.turn_ran_tool);
+            out.push(Native::Ended(match stop {
                 Some("cancelled") => End::Interrupted,
                 Some("end_turn") => End::Completed,
                 // The answer was cut at the source, never a whole one (#1637).
@@ -819,7 +872,9 @@ impl Backend for Acp {
             let mut out = Vec::new();
             self.end_own_turn(&mut out);
             self.cut_message(&mut out);
-            self.prompt = None;
+            if self.prompt.is_some() {
+                self.prompt_over(self.started);
+            }
             if self.held.take().is_some() {
                 // It never left the adapter.
                 out.push(Native::Ended(End::Unavailable));

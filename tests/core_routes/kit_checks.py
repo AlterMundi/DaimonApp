@@ -72,16 +72,14 @@ K25 A turn's outcome that the journal cannot take stays with its worker, also
     when its core is gone: the answer is recovered once the disk writes again.
     Where it never does, a Stop (or a core that waits for no turn) still ends
     that worker, which says what is lost.
-K31 With an owner's list Antigravity gets the servers of it, and permission for
-    their tools only, whether it calls them by name or through call_mcp_tool;
-    where it would start servers of its own it is not started (#1629, #1620).
 K26 Antigravity gets the standing identity at system rank at every start, resume
     and workspace change, never in a prompt; one that cannot take it there is
     not opened (#1629).
 K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
-K28 What comes while a prompt is open is its answer only where nobody else can
-    have work left in the session, and is kept otherwise.
+K28 What comes while a prompt is open is its answer, unless another asker has
+    work left in the session: a daemon, or what a turn that did not end in order
+    left running. Then it is kept.
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
@@ -92,6 +90,9 @@ K29 Antigravity's quota refusal is told with its reset, from the refusal or from
     again by itself (#1629).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
+K31 With an owner's list Antigravity gets the servers of it, and permission for
+    their tools only, whether it calls them by name or through call_mcp_tool;
+    where it would start servers of its own it is not started (#1629, #1620).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1119,6 +1120,9 @@ class Agy:
         self.submit(tid, text, attachments, **asked)
         return self.outcome(tid)
 
+    def answers(self, tid, **asked):
+        return bool(answer(self.run(tid, 'A question', **asked)))
+
     def watch(self, seconds):
         self.w.wait('never', seconds, self.seen)
 
@@ -1291,38 +1295,75 @@ def k28_cut():
 
 
 def k28_private():
-    """Work left behind by one person reports while another one's prompt is
-    open: nobody can tell the report from the answer, so both are kept. The
-    one person whose work it can be is answered, in the same place only."""
-    with Agy() as a:
-        a.open()
-        a.run('t1', 'My alarm [fixture:background=350,wake_text=PRIVATE_A]')
-        got = a.run('t2', 'Other request [fixture:slow=1800]', author='human:2')
-        told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
-        assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
-        assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
-        assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
+    """A daemon of one asker reports while another one's prompt is open: nobody
+    can tell the report from the answer, so both are kept. The one whose daemon
+    it is gets an answer, in the same place only."""
+    for asker in ({}, {'author': 'module:alert', 'place': 'internal'}):
+        with Agy() as a:
+            a.open()
+            a.run('t1', 'My alarm [fixture:background=350,wake_text=PRIVATE_A]', **asker)
+            got = a.run('t2', 'Other request [fixture:slow=1800]', author='human:2')
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
 
     with Agy() as a:
         native = a.open()['native_session']
         a.run('t1', 'My alarm [fixture:background=600000]')
-
-        def answered(tid, **asked):
-            return bool(answer(a.run(tid, 'A question', **asked)))
         for round in ('a', 'b'):  # and after a restart
-            assert answered(round + '1'), 'the one person whose work it can be has no answer'
-            assert not answered(round + '2', author='human:2'), 'answered to another person'
-            assert not answered(round + '3', place='elsewhere'), 'answered in another place'
-            assert not answered(round + '5', author='module:alert', place='internal'), 'given to a module'
-            a.run(round + '6', 'Look around [fixture:background=600000]', author='module:alert', place='internal')
-            assert not answered(round + '4', place=None), 'answered to who knows where'
+            assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
+            assert not a.answers(round + '2', author='human:2'), 'answered to another person'
+            assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
+            assert not a.answers(round + '4', place=None), 'answered to who knows where'
+            assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
             a.open(native)
-        a.run('t3', 'Mine too [fixture:background=600000]', author='human:2')
-        assert not answered('t4') and not answered('t5', author='human:2'), 'two may have work left'
-        for known in a.state.glob('*.left'):
-            known.unlink()
+        a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
+        assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
+        next(a.state.glob('*.left')).write_text('?')
         a.open(native)
-        assert not answered('t6'), 'a session of unknown past'
+        assert not a.answers('t5', author='human:3'), 'what is left cannot be read'
+
+
+def k28_answered():
+    """What ended with its turn leaves no doubt: whoever asks next is answered."""
+    others = {'request': {'author': 'module:session_request o-1 from Other', 'place': 'internal'},
+              'alert': {'author': 'module:alert', 'place': 'internal'},
+              'person': {'author': 'human:2'}, 'place': {'place': 'elsewhere'}}
+    with Agy() as a:
+        native = a.open()['native_session']
+        for n, work in enumerate(('work_first=mute', 'awaits=300', 'asks=any/tool')):
+            got = a.run(f't{n}', f'Build it [fixture:{work}]')
+            assert 'Reply: human:1: Build it' in answer(got)[-1], got
+            assert ('Background report' in answer(got)) == ('awaits' in work), got
+            for who, asked in others.items():
+                assert a.answers(f't{n}-{who}', **asked), f'{who} has no answer after {work}'
+        a.open(native)
+        assert a.answers('t3', author='human:2'), 'no answer after a restart'
+        # No tool ran: nothing is left.
+        assert a.run('t4', 'Hello [fixture:quota_after_work=thought]')['result'] != 'completed'
+        assert a.answers('t5', author='human:2'), 'no answer after a failure without tools'
+        assert a.late() == [], a.late()
+
+
+def k28_failed():
+    """A turn that fails, or whose agent dies, may leave its work running. The
+    agent ends the next prompt only when all of that is over."""
+    def dies(a):
+        a.submit('t1', 'Build it [fixture:hold,work_first=mute]')
+        time.sleep(1.5)
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        return a.outcome('t1')
+
+    for fail in (lambda a: a.run('t1', 'Build it [fixture:quota_after_work=tool]'), dies):
+        for again in (False, True):
+            with Agy() as a:
+                native = a.open()['native_session']
+                assert fail(a)['result'] != 'completed', a.seen
+                if again:
+                    a.open(native)
+                assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
+                assert a.answers('t3', author='human:2'), 'no answer once it is over'
 
 
 def k28_gap():
@@ -1452,6 +1493,8 @@ def main():
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
                      ('K28 what may be another person\'s report is kept, not answered', k28_private),
+                     ('K28 what ended with its turn keeps no later answer back', k28_answered),
+                     ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),

@@ -83,11 +83,15 @@ cannot act out.
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
-   owner. ACP does not say what a text answers either, so while a prompt is
-   open its text is the answer only if every turn that ran a tool in the
-   session was asked by the same author for the same readers (`place` of the
-   input, contract 1.8), or by the system (an alert); otherwise all of it is
-   kept, also after a restart, and the turn counts as unanswered.
+   owner. ACP does not say what a text answers either. But since 1.5.15 agy
+   ends a prompt only when its commands, timers and subagents in the background
+   are over, so what a turn left behind is no more than its daemons
+   (`IsDaemon` in a tool call), or its work if it did not end in order (an
+   error after a tool, a dead process), until the next prompt that does. While
+   another asker (author and `place` of the input, contract 1.8) has any of
+   that in the session, also after a restart, the text of a prompt is kept and
+   the turn counts as unanswered; otherwise it is the answer. An older agy is
+   not opened.
    Nothing is granted before the session is set up. Only its exact quota
    sentence, before any activity or grant, is a refusal that may be sent
    again.

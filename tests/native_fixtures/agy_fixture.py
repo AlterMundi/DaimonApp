@@ -2,7 +2,9 @@
 acp_fixture.py with what only Antigravity does. It takes the standing
 identity at system rank, HTTP MCP servers, images, and a model and an effort
 (each process starts at its defaults); it asks permission for MCP tools by its
-own names; work left in the background wakes it when no prompt is open."""
+own names. It names every tool call and gives its arguments, and ends a prompt only
+when the work of it in the background is over (`awaits`); a daemon
+(`background`) stays, and wakes it when no prompt is open."""
 import base64
 import hashlib
 import os
@@ -101,9 +103,23 @@ class Agy(Agent):
         while self.awake:  # it finishes what it does before it leaves
             time.sleep(0.1)
 
+    def update(self, **u):
+        if u['sessionUpdate'] in ('tool_call', 'tool_call_update'):
+            u.setdefault('name', 'read_file')
+        super().update(**u)
+
     def at_work(self, d):
+        tool = 'bg-' + uuid.uuid4().hex[:8]
         if d.get('background'):
-            self.update(sessionUpdate='tool_call', toolCallId='bg-' + uuid.uuid4().hex[:8], title='schedule', status='completed')
+            self.update(sessionUpdate='tool_call', toolCallId=tool, name='schedule', title='schedule', status='completed',
+                        rawInput={'CronExpression': '* * * * *', 'Prompt': 'Report', 'IsDaemon': True})
+        if d.get('awaits'):
+            self.update(sessionUpdate='tool_call', toolCallId=tool, name='run_command', title='Build', status='in_progress',
+                        rawInput={'CommandLine': 'make', 'WaitMsBeforeAsync': 100})
+            self.update(sessionUpdate='agent_message_chunk', messageId=tool, content={'type': 'text', 'text': 'Started'})
+            time.sleep(float(d['awaits']) / 1000.0)
+            self.update(sessionUpdate='tool_call_update', toolCallId=tool, name='run_command', status='completed')
+            self.update(sessionUpdate='agent_message_chunk', messageId=tool + '-2', content={'type': 'text', 'text': 'Background report'})
         if not d.get('asks'):
             return
         asked = {'run_command': self.permission('run_command', {'CommandLine': 'true'}),
