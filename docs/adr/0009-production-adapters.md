@@ -86,8 +86,19 @@ cannot act out.
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
-   owner. Only its exact quota sentence, before any activity, is a refusal
-   that may be sent again. Muse (#1631) is in the same adapter but not over
+   owner. ACP does not say what a text answers either. But since 1.5.15 agy
+   ends a prompt only when its commands, timers and subagents in the background
+   are over, so what a turn left behind is no more than its daemons
+   (`IsDaemon` in a tool call), or its work if it did not end in order (an
+   error after a tool, a dead process), until the next prompt that does. While
+   another asker (author and `place` of the input, contract 1.8) has any of
+   that in the session, also after a restart, the text of a prompt is kept and
+   the turn counts as unanswered; otherwise it is the answer. An older agy is
+   not opened.
+   Nothing is granted before the session is set up. Only its exact quota
+   sentence, before any activity or grant, is a refusal that may be sent
+   again.
+   Muse (#1631) is in the same adapter but not over
    ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
    runs as `muse serve` (MSP v1), one process for the life of the session where
    the old engine starts one per turn. Its own turns have an id and an end, so
@@ -127,7 +138,10 @@ cannot act out.
    to end. So is a harness that outlived its worker. The core says "Stopped"
    only when the next worker opened the session, or reports the outcome.
    With no core for 30 min and nothing from the harness, the turn is stopped.
-   While its core is away, the session's controller calls are refused at once,
+   An outcome that the journal cannot take keeps its worker too, with the lock:
+   it tries again, at most 5 s apart, and leaves once it is written. A Stop, or
+   a core that waits for no turn, bounds that to 4 s more, and the log says what
+   is lost. While its core is away, the session's controller calls are refused at once,
    the stop hooks and tool calls the harness holds are let go, and no tool is
    refused, and nothing steered, for first words that nobody can read (#1687).
    The supervisor of `agent-sdk` is part of the harness here: it lives as long

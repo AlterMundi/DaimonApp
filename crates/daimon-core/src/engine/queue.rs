@@ -434,6 +434,10 @@ impl Core {
             original: o.id.clone(),
             attempt: attempt.clone(),
             author,
+            place: Some(format!(
+                "{:?} {} {:?}",
+                o.return_address.surface, o.return_address.conversation, o.audience
+            )),
             kind: o.kind.clone(),
             text: o.text.clone(),
             attachments: o.attachments.clone(),

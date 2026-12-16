@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 7 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 8 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -128,6 +128,10 @@ pub struct TurnInput {
     pub attempt: AttemptId,
     /// Author label for the prompt.
     pub author: String,
+    /// Names where the answer goes and who may read it there (1.8, #1629):
+    /// equal names, equal readers. Absent: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     /// Input kind.
     pub kind: InputKind,
     /// Text.

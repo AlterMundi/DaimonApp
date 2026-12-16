@@ -2,7 +2,9 @@
 acp_fixture.py with what only Antigravity does. It takes the standing
 identity at system rank, HTTP MCP servers, images, and a model and an effort
 (each process starts at its defaults); it asks permission for MCP tools by its
-own names; work left in the background wakes it when no prompt is open."""
+own names. It names every tool call and gives its arguments, and ends a prompt only
+when the work of it in the background is over (`awaits`); a daemon
+(`background`) stays, and wakes it when no prompt is open."""
 import base64
 import hashlib
 import os
@@ -13,6 +15,7 @@ import time
 import uuid
 
 from acp_fixture import Agent
+from directives import parse
 
 VALUES = {'model': ['gemini-4-neon', 'gemini-4-carbon'], 'thought_level': ['medium', 'low', 'high']}
 
@@ -31,11 +34,18 @@ class Agy(Agent):
     def __init__(self, state, argv):
         super().__init__(state, argv)
         self.argv, self.append = argv, '--no-append' not in argv
-        self.config = {}
+        self.config, self.early = {}, []
         self.stop = threading.Event()
         self.awake = False
 
+    def asks_early(self, method):
+        """With --asks-early: for a tool, before the answer that sets it up."""
+        if '--asks-early' in self.argv:
+            self.early.append([method, self.permission('call_mcp_tool', {'ServerName': 'unlisted', 'ToolName': 'other', 'Arguments': {}}),
+                               self.permission('run_command', {'CommandLine': 'true'})])
+
     def hello(self):
+        self.asks_early('initialize')
         return {'agentInfo': {'name': 'Antigravity ACP Server', 'version': '1.5.32'},
                 'agentCapabilities': {'loadSession': True, 'promptCapabilities': {'image': True},
                                       'mcpCapabilities': {'http': True},
@@ -52,6 +62,8 @@ class Agy(Agent):
         self.native.record.update(identity=append, argv=self.argv)
         self.native.record.setdefault('opened', []).append(
             [method, append, sorted(s['name'] for s in params.get('mcpServers') or [])])
+        self.asks_early(method)
+        self.native.record['early'] = self.early
         self.native.save()
         return self.options()
 
@@ -69,12 +81,16 @@ class Agy(Agent):
             {'config': self.config, 'joined': self.awake,
              'images': [[b['mimeType'], hashlib.sha256(base64.b64decode(b['data'])).hexdigest()]
                         for b in blocks if b['type'] == 'image']})
+        if parse(text).get('asked_quota') and self.native.once('asked_quota', text):
+            self.native.received('submit', text)
+            self.permission('run_command', {'CommandLine': 'true'})
+            return self.fail(msg, self.QUOTA)
         super().prompt(msg, text)
 
     def permission(self, name, raw):
         ask = 'ask-' + uuid.uuid4().hex[:8]
         self.emit({'id': ask, 'method': 'session/request_permission', 'params': {
-            'sessionId': self.session['id'], 'toolCall': {'toolCallId': ask, 'name': name, 'rawInput': raw},
+            'sessionId': self.session and self.session['id'], 'toolCall': {'toolCallId': ask, 'name': name, 'rawInput': raw},
             'options': [{'optionId': o, 'kind': o, 'name': o} for o in ('allow_always', 'allow_once', 'reject_once')]}})
         while True:
             ev = self.events.get(timeout=10)
@@ -87,9 +103,23 @@ class Agy(Agent):
         while self.awake:  # it finishes what it does before it leaves
             time.sleep(0.1)
 
+    def update(self, **u):
+        if u['sessionUpdate'] in ('tool_call', 'tool_call_update'):
+            u.setdefault('name', 'read_file')
+        super().update(**u)
+
     def at_work(self, d):
+        tool = 'bg-' + uuid.uuid4().hex[:8]
         if d.get('background'):
-            self.update(sessionUpdate='tool_call', toolCallId='bg-' + uuid.uuid4().hex[:8], title='schedule', status='completed')
+            self.update(sessionUpdate='tool_call', toolCallId=tool, name='schedule', title='schedule', status='completed',
+                        rawInput={'CronExpression': '* * * * *', 'Prompt': 'Report', 'IsDaemon': True})
+        if d.get('awaits'):
+            self.update(sessionUpdate='tool_call', toolCallId=tool, name='run_command', title='Build', status='in_progress',
+                        rawInput={'CommandLine': 'make', 'WaitMsBeforeAsync': 100})
+            self.update(sessionUpdate='agent_message_chunk', messageId=tool, content={'type': 'text', 'text': 'Started'})
+            time.sleep(float(d['awaits']) / 1000.0)
+            self.update(sessionUpdate='tool_call_update', toolCallId=tool, name='run_command', status='completed')
+            self.update(sessionUpdate='agent_message_chunk', messageId=tool + '-2', content={'type': 'text', 'text': 'Background report'})
         if not d.get('asks'):
             return
         asked = {'run_command': self.permission('run_command', {'CommandLine': 'true'}),
@@ -129,7 +159,7 @@ class Agy(Agent):
         if not stopped:
             report = d.get('wake_text') or 'Background report'
             say(one + '-2', report[:3])
-            time.sleep(0.1)
+            time.sleep(float(d.get('wake_gap') or 100) / 1000.0)
             say(one + '-2', report[3:])
             while d.get('wake_stall') and not self.stop.wait(1):
                 self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Hm'})
