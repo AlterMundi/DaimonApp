@@ -1,0 +1,681 @@
+//! #1680: the turn deadline measures silence, a turn it stops tells its
+//! human, and what a native session writes outside any turn is published once.
+
+mod common;
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, SteerAck};
+use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
+use daimon_core::model::{
+    Audience, Author, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart,
+    Spend, Surface, TurnResult, Visibility,
+};
+use daimon_core::{CoreConfig, Store};
+
+fn interrupted(text: &str) -> TurnResult {
+    TurnResult::Interrupted {
+        cause: InterruptCause::Requested,
+        parts: vec![ResultPart {
+            text: text.into(),
+            audience: None,
+        }],
+    }
+}
+
+fn work(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
+    s.event(
+        sid,
+        AdapterEvent::Work {
+            turn: turn.clone(),
+            spend: Spend::default(),
+        },
+    );
+}
+
+fn asked_to_stop(s: &mut Sim, sid: &SessionId) -> bool {
+    s.take_request(sid, |r| matches!(r, Request::Interrupt { .. }))
+        .is_some()
+}
+
+fn late(s: &mut Sim, sid: &SessionId, id: &str, turn: Option<&TurnId>, text: &str) {
+    s.event(
+        sid,
+        AdapterEvent::LateText {
+            id: id.into(),
+            turn: turn.cloned(),
+            text: text.into(),
+        },
+    );
+}
+
+/// What the human can be shown now.
+fn shown(s: &Sim) -> Vec<Delivery> {
+    s.core.pending_deliveries(Surface::Telegram)
+}
+
+fn texts(s: &Sim) -> Vec<String> {
+    shown(s).into_iter().map(|d| d.text).collect()
+}
+
+/// Every late text with a destination, on any surface.
+fn published_late(s: &Sim) -> Vec<Delivery> {
+    let mut all = s.obs().deliveries;
+    all.retain(|d| d.late.is_some() && d.kind == DeliveryKind::Answer);
+    all
+}
+
+/// The harness takes the message steered into its turn.
+fn steered(s: &mut Sim, sid: &SessionId) {
+    let Some(Request::Steer { input, .. }) =
+        s.take_request(sid, |r| matches!(r, Request::Steer { .. }))
+    else {
+        panic!("no steer");
+    };
+    s.event(
+        sid,
+        AdapterEvent::Steered {
+            attempt: input.attempt,
+            ack: SteerAck::Incorporated,
+        },
+    );
+}
+
+fn notices(s: &Sim) -> Vec<Delivery> {
+    let mut all = s.obs().deliveries;
+    all.retain(|d| d.kind == DeliveryKind::Notice);
+    all
+}
+
+fn publish(s: &mut Sim) {
+    for d in shown(s) {
+        let t = s.t();
+        s.core.delivery_sending(t, &d.id).unwrap();
+        s.core.delivery_published(t, &d.id, None).unwrap();
+    }
+}
+
+fn say_private(s: &mut Sim, text: &str) -> OriginalId {
+    s.say_as(
+        "c1",
+        text,
+        Surface::Telegram,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("100"),
+        },
+    )
+}
+
+#[test]
+fn a_turn_that_shows_work_outlives_the_deadline() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let o = s.say("c1", "build it");
+    let (turn, _) = s.start(&sid);
+    for i in 0..20 {
+        s.advance(9_000);
+        if i % 2 == 0 {
+            work(&mut s, &sid, &turn);
+        } else {
+            s.event(
+                &sid,
+                AdapterEvent::Progress {
+                    turn: turn.clone(),
+                    text: format!("step {i}"),
+                },
+            );
+        }
+        assert!(!asked_to_stop(&mut s, &sid), "cut at step {i}");
+    }
+    s.complete(&sid, &turn, "built");
+    assert_eq!(s.outcome_of(&o), "settled");
+    assert_eq!(texts(&s), ["built"]);
+}
+
+#[test]
+fn the_limit_of_a_whole_turn_still_stops_it() {
+    let limited = CoreConfig {
+        turn_max_ms: 30_000,
+        ..config()
+    };
+    let mut s = Sim::with(limited, Store::memory().unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "loop");
+    let (turn, _) = s.start(&sid);
+    let mut steps = 0;
+    while !asked_to_stop(&mut s, &sid) {
+        steps += 1;
+        assert!(steps < 10, "never stopped");
+        s.advance(5_000);
+        work(&mut s, &sid, &turn);
+    }
+    assert!((5..=6).contains(&steps), "{steps}");
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    assert_eq!(
+        texts(&s),
+        [
+            "[No answer: the turn reached the limit of 30 seconds, so it was stopped. Ask the same conversation to continue.]"
+        ]
+    );
+}
+
+#[test]
+fn a_silent_turn_is_stopped_with_its_text_and_one_notice() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let o = s.say("c1", "hang");
+    let (turn, _) = s.start(&sid);
+    s.advance(9_000);
+    assert!(!asked_to_stop(&mut s, &sid));
+    s.advance(2_000);
+    assert!(asked_to_stop(&mut s, &sid));
+    // An interrupt already asked stands, whatever arrives now.
+    work(&mut s, &sid, &turn);
+    s.outcome(&sid, &turn, interrupted("half of it"));
+    for _ in 0..5 {
+        s.advance(60_000);
+    }
+    let seen = shown(&s);
+    assert_eq!(
+        seen.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(),
+        [
+            "half of it",
+            "[This answer is incomplete: the turn showed no sign of work for 10 seconds, so it was stopped. Ask the same conversation to continue.]"
+        ]
+    );
+    let own = s.original(&o);
+    assert_eq!(own.outcome, "interrupted");
+    for d in &seen {
+        assert_eq!(d.covers, std::slice::from_ref(&o));
+        assert_eq!(d.destination.message.as_deref(), Some("m1"));
+    }
+    assert_eq!(notices(&s).len(), 1);
+    assert!(s.ended.is_empty(), "the worker confirmed the stop");
+    // The request can be resumed at once.
+    let again = s.say("c1", "continue");
+    s.serve(&sid, "the rest");
+    assert_eq!(s.outcome_of(&again), "settled");
+}
+
+#[test]
+fn a_hung_worker_is_ended_with_one_notice() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let o = s.say("c1", "hang");
+    let (turn, _) = s.start(&sid);
+    s.event(
+        &sid,
+        AdapterEvent::Progress {
+            turn,
+            text: "I was saying".into(),
+        },
+    );
+    s.advance(11_000);
+    assert!(asked_to_stop(&mut s, &sid));
+    s.advance(2_000);
+    assert_eq!(s.ended, std::slice::from_ref(&sid));
+    s.exit(&sid);
+    s.boot(&sid);
+    s.advance(60_000);
+    assert_eq!(s.outcome_of(&o), "uncertain");
+    let seen = shown(&s);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0].text, "I was saying");
+    assert_eq!(seen[0].kind, DeliveryKind::Progress);
+    assert!(
+        seen[1].text.contains("no sign of work for 10 seconds") && seen[1].text.contains("Resolve"),
+        "{}",
+        seen[1].text
+    );
+    assert_eq!(notices(&s).len(), 1);
+}
+
+#[test]
+fn a_private_originals_notice_stays_private() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let o = say_private(&mut s, "between us");
+    let (turn, _) = s.start(&sid);
+    s.advance(11_000);
+    assert!(asked_to_stop(&mut s, &sid));
+    s.outcome(&sid, &turn, interrupted("a secret"));
+    // A later public message moves the conversation's home, not the notice.
+    s.say("c1", "public");
+    let about: Vec<Delivery> = shown(&s)
+        .into_iter()
+        .filter(|d| d.covers.contains(&o))
+        .collect();
+    assert_eq!(about.len(), 2);
+    for d in shown(&s) {
+        assert_ne!(d.audience, Audience::Everyone, "{d:?}");
+        assert_eq!(d.destination.message.as_deref(), Some("m1"));
+    }
+    // So does what its work writes later.
+    let public = s.start(&sid).0;
+    s.complete(&sid, &public, "to all");
+    late(&mut s, &sid, "l1", Some(&turn), "its secret report");
+    late(&mut s, &sid, "l2", Some(&public), "public report");
+    let written = published_late(&s);
+    assert_eq!(written.len(), 2);
+    for d in written {
+        let private = d.late.as_deref() == Some("l1");
+        assert_eq!(d.audience != Audience::Everyone, private, "{d:?}");
+    }
+}
+
+#[test]
+fn every_original_of_a_stopped_turn_gets_its_own_notice() {
+    for text in ["", "half of it"] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let m1 = s.say("c1", "work");
+        let (turn, _) = s.start(&sid);
+        let m2 = s.say("c1", "and this");
+        steered(&mut s, &sid);
+        s.advance(11_000);
+        assert!(asked_to_stop(&mut s, &sid));
+        s.outcome(&sid, &turn, interrupted(text));
+        let told: Vec<_> = notices(&s)
+            .into_iter()
+            .map(|d| (d.destination.message.unwrap(), d.covers))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("m1".to_string(), vec![m1.clone()]),
+                ("m2".to_string(), vec![m2.clone()])
+            ],
+            "{text:?}"
+        );
+        for d in notices(&s) {
+            assert_eq!(d.text.contains("incomplete"), !text.is_empty(), "{d:?}");
+        }
+        // The answer they share is delivered once.
+        let mut answers = shown(&s);
+        answers.retain(|d| d.kind != DeliveryKind::Notice);
+        assert_eq!(answers.len(), usize::from(!text.is_empty()), "{answers:?}");
+        for d in answers {
+            assert_eq!(d.covers, [m1.clone(), m2.clone()]);
+        }
+    }
+}
+
+#[test]
+fn late_text_of_an_unknown_request_is_kept_and_shown_to_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    say_private(&mut s, "a long job");
+    let job = s.serve(&sid, "started");
+    let other = HumanId::new("200");
+    s.say_as(
+        "c1",
+        "an unrelated question",
+        Surface::Web,
+        InputKind::Text,
+        Author::Human { id: other.clone() },
+        Audience::Human { id: other },
+    );
+    s.serve(&sid, "answered");
+    late(&mut s, &sid, "l1", None, "the job's report");
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    late(&mut s, &sid, "l1", None, "the job's report");
+    assert_eq!(published_late(&s), []);
+    let kept = s.obs().conversations[0].kept_texts.clone();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].id.as_str(), kept[0].text.as_str()),
+        ("l1", "the job's report")
+    );
+    // Even that it exists would tell one human of the other's private work.
+    assert_eq!(notices(&s), []);
+    // The same text, once its request is known.
+    late(&mut s, &sid, "l1", Some(&job), "the job's report");
+    late(&mut s, &sid, "l1", Some(&job), "the job's report");
+    late(&mut s, &sid, "l1", None, "the job's report");
+    let written = published_late(&s);
+    assert_eq!(written.len(), 1);
+    assert_eq!(written[0].destination.surface, Surface::Telegram);
+    assert_eq!(
+        written[0].audience,
+        Audience::Human {
+            id: HumanId::new("100")
+        }
+    );
+    assert_eq!(s.obs().conversations[0].kept_texts, []);
+}
+
+#[test]
+fn the_human_is_told_once_that_texts_are_kept() {
+    for private in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        if private {
+            say_private(&mut s, "a job");
+        } else {
+            s.say("c1", "a job");
+        }
+        s.serve(&sid, "started");
+        publish(&mut s);
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        publish(&mut s);
+        for id in ["l1", "l2", "l1"] {
+            late(&mut s, &sid, id, None, "secret words");
+        }
+        assert_eq!(shown(&s), [], "told while stopped");
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        let told: Vec<Delivery> = shown(&s)
+            .into_iter()
+            .filter(|d| d.text.contains("kept_texts"))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(!told[0].text.contains("secret words"));
+        assert_eq!(told[0].kind, DeliveryKind::Notice);
+        assert_eq!(told[0].destination.message, None);
+        assert_eq!(told[0].audience != Audience::Everyone, private);
+        publish(&mut s);
+        late(&mut s, &sid, "l3", None, "more");
+        assert_eq!(shown(&s), []);
+        assert_eq!(s.obs().conversations[0].kept_texts.len(), 3);
+    }
+}
+
+#[test]
+fn late_text_of_a_goal_continuation_goes_where_it_answers() {
+    for (answer, moved) in [(true, true), (false, false), (false, true)] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "finish it".into(), human())
+            .unwrap();
+        let goal_revision = s.obs().goals[0].revision;
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision,
+            },
+        );
+        let Some(Request::Continuation {
+            decision: ContinuationDecision::Continue { turn },
+            ..
+        }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+        else {
+            panic!("not continued");
+        };
+        if answer {
+            s.complete(&sid, &turn, "left it running");
+        } else {
+            s.outcome(&sid, &turn, TurnResult::Completed { parts: Vec::new() });
+        }
+        if moved {
+            s.say_as(
+                "c1",
+                "from elsewhere",
+                Surface::Web,
+                InputKind::Text,
+                human(),
+                Audience::Everyone,
+            );
+        }
+        late(&mut s, &sid, "l1", Some(&turn), "the report");
+        let written = published_late(&s);
+        // It wrote nothing, and its humans write from two places: kept.
+        assert_eq!(written.len(), usize::from(answer || !moved));
+        for d in written {
+            assert_eq!(d.destination.surface, Surface::Telegram);
+            assert_eq!(d.destination.message, None);
+            assert_eq!(d.audience, Audience::Everyone);
+            if answer {
+                let all = s.obs().deliveries;
+                let own = all.iter().find(|d| d.text == "left it running").unwrap();
+                assert_eq!(
+                    (&own.destination, &own.audience),
+                    (&d.destination, &d.audience)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn late_text_of_a_turn_with_two_private_destinations_is_kept() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    say_private(&mut s, "a long job");
+    let (turn, _) = s.start(&sid);
+    s.say_as(
+        "c1",
+        "mine too",
+        Surface::Web,
+        InputKind::Text,
+        human(),
+        Audience::Human {
+            id: HumanId::new("100"),
+        },
+    );
+    steered(&mut s, &sid);
+    s.complete(&sid, &turn, "started");
+    late(&mut s, &sid, "l1", Some(&turn), "whose report?");
+    assert_eq!(published_late(&s), []);
+    let kept = &s.obs().conversations[0].kept_texts;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].turn.as_ref(), Some(&turn));
+}
+
+#[test]
+fn a_human_stop_gets_no_deadline_notice() {
+    for past_deadline in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let o = s.say("c1", "work");
+        let (turn, _) = s.start(&sid);
+        if past_deadline {
+            s.advance(11_000);
+        }
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.outcome(&sid, &turn, interrupted("half of it"));
+        s.advance(60_000);
+        assert_eq!(s.outcome_of(&o), "interrupted");
+        for text in texts(&s) {
+            assert!(text.starts_with("Stop"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn late_text_reaches_the_human_once_also_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let mut s = Sim::with(config(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let o = s.say("c1", "long work");
+    let (turn, _) = s.start(&sid);
+    s.advance(11_000);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    let live = s.obs().turns.len();
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    let now = s.now + 10;
+    drop(s);
+    let mut s = Sim::reopen(&path, config(), caps(), now);
+    s.boot(&sid);
+    // The adapter sends again what the core may have missed.
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    late(
+        &mut s,
+        &sid,
+        "l2",
+        Some(&turn),
+        "written while the core was away",
+    );
+    let written = published_late(&s);
+    assert_eq!(
+        written.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(),
+        ["the report", "written while the core was away"]
+    );
+    for d in &written {
+        assert_eq!(d.kind, DeliveryKind::Answer);
+        assert_eq!(d.destination.message.as_deref(), Some("m1"));
+    }
+    // It is no answer of the turn, and starts none.
+    assert_eq!(s.original(&o).answers, 0);
+    assert_eq!(s.obs().turns.len(), live);
+}
+
+#[test]
+fn late_text_waits_while_the_conversation_is_stopped() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let (turn, _) = s.start(&sid);
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    s.advance(60_000);
+    assert!(!texts(&s).contains(&"the report".to_string()));
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert!(texts(&s).contains(&"the report".to_string()));
+}
+
+#[test]
+fn a_handover_does_not_let_a_stopped_late_text_out() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let turn = s.serve(&sid, "started");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    let t = s.t();
+    s.core.hold_for_handover(t, &c("c1"), "out").unwrap();
+    assert!(!texts(&s).contains(&"the report".to_string()));
+    publish(&mut s);
+    // It would be lost on the other engine: the handover waits for it.
+    assert!(s.core.rest(&c("c1")).unwrap().delivering);
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert_eq!(texts(&s).last().unwrap(), "the report");
+    publish(&mut s);
+    assert!(!s.core.rest(&c("c1")).unwrap().delivering);
+}
+
+#[test]
+fn a_stop_holds_a_late_text_the_surface_already_read() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "work");
+    let turn = s.serve(&sid, "started");
+    publish(&mut s);
+    late(&mut s, &sid, "l1", Some(&turn), "the report");
+    let read = shown(&s).pop().unwrap();
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    assert!(s.core.delivery_sending(t, &read.id).is_err());
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    assert!(shown(&s).iter().any(|d| d.id == read.id));
+    s.core.delivery_sending(t, &read.id).unwrap();
+}
+
+#[test]
+fn a_session_that_keeps_waking_itself_is_paused() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    s.say("c1", "watch it");
+    let turn = s.serve(&sid, "watching");
+    let limit = config().automatic_limit as usize;
+    for i in 0..limit + 10 {
+        late(&mut s, &sid, &format!("l{i}"), Some(&turn), "again");
+        publish(&mut s);
+    }
+    let published = |s: &Sim| {
+        let all = s.obs().deliveries;
+        all.iter()
+            .filter(|d| d.late.is_some() && d.state != daimon_core::model::DeliveryState::Pending)
+            .count()
+    };
+    assert_eq!(published(&s), limit);
+    assert_eq!(notices(&s).len(), 1);
+    assert!(notices(&s)[0].text.starts_with("Paused: "));
+    // Nothing is lost: the next message lets the rest through.
+    s.say("c1", "go on");
+    assert_eq!(shown(&s).len(), 10);
+}
+
+#[test]
+fn a_consulting_conversation_is_told_of_the_deadline() {
+    let mut s = Sim::new();
+    let alpha = s.conversation("c1", "alpha");
+    let beta = s.conversation("c2", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.say("c1", "ask beta");
+    let (turn, _) = s.start(&alpha);
+    s.event(
+        &alpha,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("c2"),
+                question: "what does beta know?".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    s.complete(&alpha, &turn, "consulting");
+    let (asked, _) = s.start(&beta);
+    s.advance(11_000);
+    assert!(asked_to_stop(&mut s, &beta));
+    s.outcome(&beta, &asked, interrupted("half of it"));
+    let (_, inputs) = s.start(&alpha);
+    assert!(
+        inputs[0].text.contains("half of it") && inputs[0].text.contains("no sign of work"),
+        "{}",
+        inputs[0].text
+    );
+}
+
+#[test]
+fn a_session_request_is_told_of_the_deadline() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let o = s.session_request("c1", "check it");
+    let (turn, _) = s.start(&sid);
+    s.advance(11_000);
+    s.outcome(
+        &sid,
+        &turn,
+        TurnResult::interrupted(InterruptCause::Requested),
+    );
+    let answers = s.obs().logical_answers(&o);
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].rendered("").contains("no sign of work"));
+}

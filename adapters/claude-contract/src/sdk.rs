@@ -11,6 +11,23 @@ use serde_json::{Value, json};
 
 use crate::transcript;
 
+/// The background work a prompt of the harness's own reports: one wake for
+/// each `<task-notification>`, by its tool call where it names one.
+fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
+    const TAG: &str = "<task-notification>";
+    prompt
+        .trim_start()
+        .strip_prefix(TAG)
+        .into_iter()
+        .flat_map(|all| all.split(TAG))
+        .map(|one| {
+            let tool = one
+                .split_once("<tool-use-id>")
+                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
+            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        })
+}
+
 #[derive(Default)]
 pub struct Sdk {
     proc: Option<Proc>,
@@ -277,6 +294,13 @@ impl Sdk {
                             out.push(Native::StopHook(id.to_string()));
                         }
                     }
+                    // The prompt hook names no message: its replay is the
+                    // evidence, and follows before any answer. It only tells
+                    // whose background work woke the session.
+                    (Some("hook_callback"), Some("prompt")) => {
+                        out.extend(woken_by(r["input"]["prompt"].as_str().unwrap_or_default()));
+                        self.respond(&v["request_id"], &json!({}));
+                    }
                     // Claude Code's own policy decides; nobody here can
                     // grant more than it does.
                     (Some("can_use_tool"), _) => {
@@ -285,13 +309,12 @@ impl Sdk {
                             &json!({ "behavior": "deny", "message": "no one can grant this here" }),
                         );
                     }
-                    // The prompt hook names no message: its replay is the
-                    // evidence, and follows before any answer.
                     _ => self.respond(&v["request_id"], &json!({})),
                 }
             }
             "control_response" => out.extend(self.stopped(&v["response"])),
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
+                out.extend(woken_by(&transcript::text(&v["message"]["content"])));
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
             "system" if v["subtype"] == "init" => {
@@ -300,9 +323,22 @@ impl Sdk {
                 self.cancels = Some(can);
                 out.extend(self.release(can));
             }
-            // A subagent's frames say nothing about this turn's answer or
-            // end; and a message's end is not the turn's.
-            "stream_event" if v["parent_tool_use_id"].is_null() => {
+            "system" if v["subtype"] == "task_notification" => {
+                out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
+            }
+            // A subagent works: its frames say nothing else about this
+            // turn's answer or end. A message's end is not the turn's.
+            "user" | "assistant" | "stream_event" if !v["parent_tool_use_id"].is_null() => {
+                out.push(Native::Busy);
+            }
+            "user" => {
+                let ended =
+                    transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
+                out.extend(ended.into_iter().map(Native::ToolEnd));
+            }
+            "tool_progress" => out.push(Native::Busy),
+            "stream_event" => {
+                out.push(Native::Busy);
                 let e = &v["event"];
                 if e["type"] == "message_start" {
                     self.draft.clear();
@@ -313,7 +349,7 @@ impl Sdk {
                     out.push(Native::Text(self.draft.clone()));
                 }
             }
-            "assistant" if v["parent_tool_use_id"].is_null() => {
+            "assistant" => {
                 let error = v["error"]
                     .as_str()
                     .or_else(|| (v["message"]["model"] == "<synthetic>").then_some("synthetic"));
@@ -323,16 +359,16 @@ impl Sdk {
                     }
                 } else {
                     let content = &v["message"]["content"];
-                    let tools = content
-                        .as_array()
-                        .is_some_and(|b| b.iter().any(|x| x["type"] == "tool_use"));
-                    if tools {
+                    let tools = transcript::tools(content, "tool_use", "id");
+                    let ran = !tools.is_empty();
+                    if ran {
                         let u = &v["message"]["usage"];
                         out.push(Native::Work(Spend {
                             tokens: u["output_tokens"].as_u64().unwrap_or(0)
                                 + u["input_tokens"].as_u64().unwrap_or(0),
                             seconds: 0,
                         }));
+                        out.extend(tools.into_iter().map(Native::ToolStart));
                     }
                     let t = transcript::text(content);
                     if !t.trim().is_empty() {
@@ -344,7 +380,7 @@ impl Sdk {
                         self.last.push(t.clone());
                         out.push(Native::Part(t));
                     }
-                    if tools {
+                    if ran {
                         self.last.clear(); // what came before it is not the end
                     }
                 }

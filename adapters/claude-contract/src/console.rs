@@ -447,6 +447,11 @@ impl Console {
         for e in transcript::read_new(&path, &mut self.offset) {
             let text = transcript::text(&e["message"]["content"]);
             match e["type"].as_str() {
+                Some("user") if e["message"]["content"][0]["type"] == "tool_result" => {
+                    let ended =
+                        transcript::tools(&e["message"]["content"], "tool_result", "tool_use_id");
+                    out.extend(ended.into_iter().map(Native::ToolEnd));
+                }
                 Some("user") if text.starts_with("[Request interrupted") => {
                     out.push(Native::Ended(End::Interrupted));
                 }
@@ -468,13 +473,13 @@ impl Console {
                     }));
                 }
                 Some("assistant") => {
+                    out.push(Native::Busy);
                     let content = &e["message"]["content"];
-                    if content
-                        .as_array()
-                        .is_some_and(|b| b.iter().any(|x| x["type"] == "tool_use"))
-                    {
+                    let tools = transcript::tools(content, "tool_use", "id");
+                    if !tools.is_empty() {
                         let tokens = e["message"]["usage"]["output_tokens"].as_u64().unwrap_or(0);
                         out.push(Native::Work(Spend { tokens, seconds: 0 }));
+                        out.extend(tools.into_iter().map(Native::ToolStart));
                     }
                     let has_text = !text.trim().is_empty();
                     if has_text {

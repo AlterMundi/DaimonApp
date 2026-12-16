@@ -176,6 +176,10 @@ class Harness:
             self.soak('first_text')
         if not d.get('reply_empty'):
             self.draft(working(d))
+        if d.get('long_tool'):
+            self.tool('long', started=True)
+        if d.get('background'):
+            self.background(d)
         while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
@@ -198,9 +202,22 @@ class Harness:
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
                 continue
             self.deferred.append(ev)
+        if d.get('long_tool'):
+            self.tool('long', started=False)
         return self.complete(text, d, consulted, steered, hook, earlier, continuation)
 
     def work(self):
+        pass
+
+    def tool(self, tool, started):
+        """A tool call starts, or its result arrives."""
+        kind, content = ('assistant', {'type': 'tool_use', 'id': tool, 'name': 'Bash', 'input': {}}) if started \
+            else ('user', {'type': 'tool_result', 'tool_use_id': tool, 'content': 'done'})
+        self.entry(kind, [content])
+        return {'type': kind, 'parent_tool_use_id': None, 'session_id': self.session,
+                'message': {'role': kind, 'content': [content]}}
+
+    def background(self, d):
         pass
 
     def complete(self, text, d, consulted, steered, hook, earlier, continuation, final=False):
@@ -263,6 +280,9 @@ class Sdk(Harness):
         self.keeps = self.old or self.cwd.endswith('#keepqueue')
         (self.state / 'claude-argv.json').write_text(json.dumps(argv))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
+        self.wakes = []
+        self.end_first = False
+        self.early = None
 
         def reader():
             for line in sys.stdin:
@@ -409,8 +429,18 @@ class Sdk(Harness):
         self.emit({'type': 'stream_event', 'event': {'type': 'content_block_delta',
                                                      'delta': {'type': 'text_delta', 'text': text}}})
 
+    def ended_early(self, text):
+        for tool, said in (('toolu_child', 'A subagent speaks'), (None, text)):
+            for event in ({'type': 'message_start'},
+                          {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': said}},
+                          {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}):
+                self.emit({'type': 'stream_event', 'parent_tool_use_id': tool, 'event': event})
+
     def answer_part(self, text, last=True):
         self.entry('assistant', [{'type': 'text', 'text': text}])
+        if self.end_first:
+            self.ended_early(text)
+            last = False
         self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
                    'message': {'model': 'fixture', 'content': [{'type': 'text', 'text': text}],
                                'usage': {'input_tokens': 10, 'output_tokens': 5}}})
@@ -427,6 +457,38 @@ class Sdk(Harness):
         ids, self.consumed = self.consumed, []
         named = {'user_message_uuid': ids[-1], 'user_message_uuids': ids} if ids else {}
         self.emit({'type': 'result', 'session_id': self.session, **named, **fields})
+
+    def tool(self, tool, started):
+        self.emit(super().tool(tool, started))
+
+    def background(self, d):
+        """A command left in the background: its tool call returns at once."""
+        tool = f'bg-{uuid.uuid4()}'
+        self.end_first = bool(d.get('end_first'))
+        self.tool(tool, started=True)
+        self.tool(tool, started=False)
+        if d.get('wake') == 'early':
+            self.early = (tool, d)
+        else:
+            self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+
+    def notified(self, tool, d):
+        named = {} if d.get('wake_anon') else {'tool_use_id': tool}
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
+                   'task_id': 'task-' + tool, **named, 'status': 'completed'})
+
+    def wake(self, tool, d):
+        """Its end wakes the session: a native turn nobody submitted."""
+        self.notified(tool, d)
+        if d.get('wake') == 'notice':
+            return
+        self.said = '' if d.get('wake') == 'silent' else d.get('wake_text') or 'Background report'
+        if self.said:
+            self.draft('Reading the result')
+            time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
+            self.answer_part(self.said)
+        self.stop_hook(False)
+        self.finished()
 
     def refused(self, kind, worked):
         if kind == 'quota':
@@ -449,6 +511,9 @@ class Sdk(Harness):
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
+        if self.early:
+            self.notified(*self.early)
+            self.early = None
         time.sleep(self.late)
         self.result(subtype='success', is_error=False, result=self.said)
 
@@ -487,7 +552,11 @@ class Sdk(Harness):
 
     def run(self):
         while True:
-            ev = self.get(1.0)
+            due = [w for w in self.wakes if w[0] <= time.monotonic()]
+            for w in due:
+                self.wakes.remove(w)
+                self.wake(*w[1:])
+            ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:
                 continue
             if ev == 'EOF':

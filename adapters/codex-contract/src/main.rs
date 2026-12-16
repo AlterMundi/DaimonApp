@@ -604,8 +604,10 @@ impl Backend for Codex {
                             out.push(Native::Part(text));
                         }
                     }
-                    "reasoning" | "plan" => {}
+                    "reasoning" | "plan" => out.push(Native::Busy),
                     _ => {
+                        let id = item["id"].as_str().unwrap_or_default();
+                        out.push(Native::ToolEnd(id.to_string()));
                         self.worked = true;
                         out.push(Native::Work(Spend {
                             tokens: 0,
@@ -614,6 +616,20 @@ impl Backend for Codex {
                     }
                 }
             }
+            "item/started" => {
+                let item = &p["item"];
+                let tool = !matches!(
+                    item["type"].as_str(),
+                    Some("userMessage" | "agentMessage" | "reasoning" | "plan") | None
+                );
+                out.extend(
+                    item["id"]
+                        .as_str()
+                        .filter(|_| tool)
+                        .map(|id| Native::ToolStart(id.to_string())),
+                );
+            }
+            m if m.starts_with("item/") => out.push(Native::Busy),
             "error" if p["willRetry"] != true => self.error = Some(p["error"].clone()),
             "turn/completed" => {
                 let turn = &p["turn"];
@@ -642,7 +658,11 @@ impl Backend for Codex {
                 };
                 let id = turn["id"].as_str().unwrap_or_default();
                 if !self.starting && self.turn.as_deref() != Some(id) {
-                    return out; // the end of a turn this adapter interrupted
+                    // The end of a turn this adapter interrupted.
+                    if self.turn.is_none() && !self.starting {
+                        out.push(Native::Ended(End::Completed));
+                    }
+                    return out;
                 }
                 self.after_turn = end == End::Completed;
                 self.turn = None;

@@ -16,7 +16,15 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'crash_before_commit_once', 'crash_after_accept_once', 'lost_outcome_once', 'consult', 'arbiter',
         'consulted_slow', 'goal', 'goal_clear', 'hook_delay', 'external', 'env_probe', 'steer_silent', 'soak', 'native_goal_active', 'steer_drop', 'reply_empty', 'repeat_continuations', 'finish_after', 'tool_steps', 'stop_reason',
         # Claude's stream-JSON face only (tests/core_routes/claude_checks.py)
-        'nested', 'result_only', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers'}
+        'nested', 'result_only', 'late_result', 'ask_tool', 'tool_sleep', 'steer_drop_first', 'eof_exit', 'says_first', 'queue_steers',
+        # #1680: a tool runs, silent, for the turn's whole wait; work left in
+        # the background wakes the session MS after the turn, for wake_slow.
+        # With end_first, Claude streams a message's end before the message
+        # itself, after a subagent's own message and end.
+        # wake=silent says nothing, wake=notice only notifies (the next wake
+        # reports for both), wake=early notifies before the turn's own result;
+        # wake_anon names no tool, wake_text is what it says.
+        'long_tool', 'background', 'wake_slow', 'end_first', 'wake', 'wake_anon', 'wake_text'}
 
 
 def parse(text):

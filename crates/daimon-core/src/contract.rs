@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 5 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 6 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -450,7 +450,10 @@ pub enum AdapterEvent {
         /// Text.
         text: String,
     },
-    /// Work happened (a tool ran) with this spend.
+    /// Work happened (a tool ran, or still runs) with this spend. It is also
+    /// the evidence that keeps a turn within its deadline, which measures
+    /// silence: an adapter repeats it, with no spend, while one tool runs
+    /// for long or the model works without writing text (1.6).
     Work {
         /// Turn.
         turn: TurnId,
@@ -480,6 +483,18 @@ pub enum AdapterEvent {
         /// (1.5, #1637). Absent: nothing to report.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stopped_early: Option<EarlyStop>,
+    },
+    /// Text the native session wrote outside any turn: after an interrupt,
+    /// or woken by its own background work (1.6, #1680). Sent again with the
+    /// same id after a reopen, for a core that may have missed it.
+    LateText {
+        /// Its id, unique and stable: the core publishes each one once.
+        id: String,
+        /// The turn that started the work, when the adapter knows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnId>,
+        /// Text.
+        text: String,
     },
     /// Answer to a steer.
     Steered {

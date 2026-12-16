@@ -293,6 +293,11 @@ impl Backend for Claude {
             None => None,
         }
     }
+    fn late_text(&self) -> bool {
+        // The console is followed by its transcript, which a new worker
+        // reads again from the start; its human sees that text there.
+        matches!(self.0, Some(Mode::Sdk(_)))
+    }
     fn tick(&mut self, kit: &mut Kit) -> Vec<daimon_adapter_kit::Native> {
         match self.mode(kit) {
             Mode::Console(m) => m.tick(kit),
