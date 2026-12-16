@@ -105,6 +105,13 @@ pub enum SteerAnswer {
 pub enum Native {
     /// A prompt reached the model (an echo or a prompt hook), by its text.
     Prompted(String),
+    /// The committed prompt reached the model, named by the harness itself
+    /// (not matched by its text).
+    Echoed,
+    /// The committed prompt is proven never to have run: a Stop took it back.
+    NeverRan,
+    /// The drafts so far were provisional: only the parts are the answer.
+    DraftsOver,
     /// The answer to a steer, by its attempt: equal texts are different
     /// messages.
     SteerAck {
@@ -141,8 +148,6 @@ pub enum Native {
     /// Background work woke the native session: the tool that started it,
     /// where the harness names it.
     Woken(Option<String>),
-    /// The last message of the native turn ended; [`Native::Ended`] follows.
-    MessageOver,
     /// The native turn ended.
     Ended(End),
     /// The native turn is ending and asks whether to continue; answer with
@@ -248,6 +253,12 @@ pub trait Backend {
     /// user message then never credits one. Otherwise the echo of its text
     /// is the only answer.
     fn answers_steers(&self) -> bool {
+        false
+    }
+    /// True when the harness reports each turn's result after its stop
+    /// hook: the turn then ends there, unless the hook must decide a goal's
+    /// continuation first.
+    fn result_follows_stop(&self) -> bool {
         false
     }
     /// Asks the native turn to stop.
@@ -382,6 +393,16 @@ impl Kit {
     /// Starts the native program with `extra` arguments after the
     /// configured ones, in `cwd`, with exactly the configured environment.
     pub fn spawn(&mut self, extra: &[String], cwd: &Path) -> Result<crate::Proc, String> {
+        self.start(extra, cwd, false)
+    }
+
+    /// The same, for a program that runs the harness as its own child: the
+    /// end of one takes the other, and its tools, with it.
+    pub fn spawn_tree(&mut self, extra: &[String], cwd: &Path) -> Result<crate::Proc, String> {
+        self.start(extra, cwd, true)
+    }
+
+    fn start(&mut self, extra: &[String], cwd: &Path, tree: bool) -> Result<crate::Proc, String> {
         let program = self.args.native.clone().ok_or("no --native program")?;
         let mut argv = self.args.native_args.clone();
         argv.extend_from_slice(extra);
@@ -394,6 +415,7 @@ impl Kit {
             &self.args.state_dir.join("native-stderr.log"),
             self.tx.clone(),
             self.generation,
+            tree,
         )
         .map_err(|e| format!("cannot start {program} in {}: {e}", cwd.display()))
     }
@@ -650,6 +672,8 @@ pub(crate) struct Driver<B: Backend> {
     pub(crate) asked: Vec<Asked>,
     calls: HashMap<RequestId, Sender<Value>>,
     hook: Option<(String, RequestId)>,
+    /// A stop hook whose question to the core waits (test faults only).
+    asking: Option<(String, Instant)>,
     pub(crate) closing: Option<Instant>,
     gone_told: bool,
     /// Tools the harness runs now, and whether it showed other activity
@@ -687,6 +711,7 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             tools,
         }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
+        Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
         Ok(Mode::Adapter(args))
             if args.servers.is_some() && !backend.takes_mcp_servers(&args.profile) =>
         {
@@ -774,6 +799,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         asked: Vec::new(),
         calls: HashMap::new(),
         hook: None,
+        asking: None,
         closing: None,
         gone_told: false,
         tools: HashSet::new(),
@@ -927,6 +953,17 @@ fn directive(inputs: &[TurnInput], name: &str) -> Option<String> {
         .map(|i| format!("{name}@{}", i.original.0))
 }
 
+/// The value of the suite's `hook_delay` directive, in milliseconds.
+fn hook_delay(inputs: &[TurnInput]) -> Option<Duration> {
+    inputs
+        .iter()
+        .flat_map(|i| i.text.split("[fixture:").skip(1))
+        .filter_map(|d| d.split(']').next())
+        .flat_map(|d| d.split(','))
+        .find_map(|k| k.trim().strip_prefix("hook_delay=")?.parse().ok())
+        .map(Duration::from_millis)
+}
+
 impl<B: Backend> Driver<B> {
     fn run(&mut self) -> i32 {
         loop {
@@ -957,6 +994,9 @@ impl<B: Backend> Driver<B> {
                 }
                 Some(Msg::Bridge { request, reply }) => self.bridge(&request, reply),
                 Some(Msg::Closed) | None => {}
+            }
+            if let Some((token, _)) = self.asking.take_if(|(_, at)| Instant::now() >= *at) {
+                self.ask_to_continue(token);
             }
             let ticked = self.b.tick(&mut self.kit);
             self.natives(ticked);
@@ -1031,7 +1071,8 @@ impl<B: Backend> Driver<B> {
 
     fn on_closed(&mut self) {
         self.closing = Some(Instant::now());
-        if let Some((token, _)) = self.hook.take() {
+        let waiting = self.asking.take().map(|(token, _)| token);
+        if let Some(token) = waiting.or_else(|| self.hook.take().map(|(token, _)| token)) {
             self.b.answer_stop(&mut self.kit, &token, None);
         }
         if self.turn.as_ref().is_some_and(|a| a.committed) {
@@ -1371,6 +1412,19 @@ impl<B: Backend> Driver<B> {
     }
 
     fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
+        if self.jpath.is_none() {
+            // The session never opened: nothing is accepted here.
+            Kit::emit(&AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::RefusedBeforeWork {
+                    reason: RefusalReason::Unavailable,
+                    reset: None,
+                },
+                ran_tool: None,
+                stopped_early: None,
+            });
+            return;
+        }
         if self.kit.args.test_faults
             && let Some(tag) = directive(&inputs, "crash_before_commit_once")
             && !self.journal.faults.contains(&tag)
@@ -1653,6 +1707,23 @@ impl<B: Backend> Driver<B> {
             }
             Native::Prompted(text) => self.prompted(&text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
+            Native::Echoed => {
+                if let Some(a) = self.turn.as_mut().filter(|a| a.committed) {
+                    a.echoed = true;
+                }
+            }
+            Native::NeverRan => {
+                if self.turn.as_ref().is_some_and(|a| !a.echoed) {
+                    self.ended(&End::Interrupted);
+                }
+            }
+            Native::DraftsOver => {
+                if let Some(a) = self.turn.as_mut().filter(|a| a.committed && a.echoed) {
+                    a.draft.clear();
+                } else {
+                    self.outside_draft.clear();
+                }
+            }
             Native::Text(draft) => {
                 self.seen();
                 // An empty chunk is no evidence that the model started.
@@ -1710,15 +1781,6 @@ impl<B: Backend> Driver<B> {
                             });
                         }
                     }
-                }
-            }
-            // It ends a turn whose answer is complete. A draft may still be
-            // followed by its whole message, and outside a turn only the
-            // native turn's own end closes what was written.
-            Native::MessageOver => {
-                let complete = |a: &Active| a.draft.is_empty() || a.parts.last() == Some(&a.draft);
-                if self.in_turn() && self.turn.as_ref().is_some_and(complete) {
-                    self.ended(&End::Completed);
                 }
             }
             Native::Ended(end) => {
@@ -2008,20 +2070,37 @@ impl<B: Backend> Driver<B> {
             .turn
             .as_ref()
             .is_some_and(|a| !a.committed || !a.echoed);
-        if self.turn.is_some() && !next_queued {
+        // An unconfirmed native goal state grants no continuation.
+        let asks = self.closing.is_none()
+            && self.caps.native_goal.is_some()
+            && self.active_seen
+            && self.sync_pending.is_none();
+        // Where the turn ends at its stop hook, the suite's hook_delay is the
+        // time between the outcome and the question (A.4 fixture vocabulary).
+        let later = self
+            .turn
+            .as_ref()
+            .filter(|_| self.kit.args.test_faults && self.b.result_follows_stop())
+            .and_then(|a| hook_delay(&a.inputs));
+        if self.turn.is_some() && !next_queued && (asks || !self.b.result_follows_stop()) {
             self.accept();
             let r = self.completed();
             self.end_turn(r);
         }
-        if self.closing.is_some()
-            || self.caps.native_goal.is_none()
-            || !self.active_seen
-            || self.sync_pending.is_some()
-        {
-            // An unconfirmed native goal state grants no continuation.
+        if !asks {
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
         }
+        if let Some(wait) = later {
+            self.asking = Some((token, Instant::now() + wait));
+            return;
+        }
+        self.ask_to_continue(token);
+    }
+
+    /// Asks the core whether the native session continues its goal, unless
+    /// the brake holds.
+    fn ask_to_continue(&mut self, token: String) {
         if self.journal.counted_revision != self.rev_seen {
             self.journal.counted_revision = self.rev_seen;
             self.new_input();
