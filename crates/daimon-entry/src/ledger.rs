@@ -478,8 +478,9 @@ mod tests {
     /// declaration, reaches only the one it is for.
     #[test]
     fn an_answer_reaches_only_the_conversation_that_asked() {
-        let path = std::env::temp_dir().join(format!("two-requesters-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = std::env::temp_dir().join(format!("two-requesters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("core.db");
         let store = daimon_core::Store::open(&path).unwrap_or_else(|e| panic!("{e}"));
         let mut s = sim::Sim::with(sim::config(), store, sim::caps());
         let sid = s.conversation("100:8", "h");
@@ -518,7 +519,8 @@ mod tests {
                 ("100:9".to_string(), json!("only for B"))
             ]
         );
-        let _ = std::fs::remove_file(&path);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1694: a request taken by an entry from before it holds the start

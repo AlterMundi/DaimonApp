@@ -793,6 +793,9 @@ def through_the_door(x):
     # D5. Private: no topic shows it.
     n = time.time_ns()
     secret, answer = f'door-private-{n}', f'door-private-answer-{n}'
+    for needle in (late, held):
+        shown(7, '→ Request to #', needle)
+        shown(8, '← Request from #', needle)
     human(f'ask quietly {n}')
     _, sent = send('door-4', f'{secret} [fixture:reply={answer}]', report_to_topic=False)
     settled(secret)
