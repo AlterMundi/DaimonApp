@@ -930,6 +930,8 @@ jobs:
         run: python3 -B tests/core_routes/conformance.py target/debug --jobs 1 --json conformance-routes.json
       - name: Claude's stream-JSON profiles, Stop, evidence, turn ends, permissions and process ownership (#1674)
         run: python3 -B tests/core_routes/claude_checks.py target/debug
+      - name: The Claude account pool, the old engine's own broker under both engines (#1628)
+        run: python3 -B tests/core_routes/pool_checks.py target/debug
       - name: The same, the conformance suite and the bridge tests on the pinned official Agent SDK (no model, the Claude fixture)
         run: |
           npm ci --prefix tests/native_fixtures/agent-sdk --ignore-scripts --omit=optional --omit=peer --no-audit --no-fund

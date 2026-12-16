@@ -620,7 +620,7 @@ impl Core {
                                 format!(
                                     "Not started ({}). Your message is kept and is sent again at {}.",
                                     reason_name(*reason),
-                                    retry_at.0
+                                    people_time(retry_at)
                                 ),
                             );
                         }
@@ -1562,6 +1562,23 @@ fn result_name(r: &TurnResult) -> &'static str {
         TurnResult::Interrupted { .. } => "interrupted",
         TurnResult::Uncertain => "uncertain",
     }
+}
+
+/// A time as the people of the tribe read it (Argentina, UTC-3, as the old
+/// engine's `limits.rs`): `15:40 on 2026-12-16 (UTC-3)`.
+fn people_time(t: Timestamp) -> String {
+    let minutes = (t.0 / 60_000).saturating_sub(3 * 60);
+    // The civil date of a day count (H. Hinnant's algorithm).
+    let z = minutes / 1_440 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    let (hour, minute) = (minutes / 60 % 24, minutes % 60);
+    format!("{hour:02}:{minute:02} on {year}-{month:02}-{day:02} (UTC-3)")
 }
 
 fn reason_name(r: crate::model::RefusalReason) -> &'static str {

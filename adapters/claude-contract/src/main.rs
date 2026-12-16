@@ -15,6 +15,10 @@
 //!   adapter through the bridge socket. Someone typing into the console is
 //!   reported as an attributed original (`external_writer`).
 //!
+//! With the owner's account pool (`pool.rs`, #1628) the first two take the
+//! session's Claude seat before each turn, and run a turn that its seat
+//! refused for quota before any work on another one.
+//!
 //! In both modes the Stop hook asks the core before every native
 //! continuation of a goal (J5/J7): the turn's outcome is written first, then
 //! the adapter sends `continuation_request` and holds the hook until the
@@ -23,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 mod console;
+mod pool;
 mod sdk;
 mod transcript;
 
@@ -31,6 +36,7 @@ use std::fmt::Write as _;
 use daimon_adapter_kit::{Backend, Kit, OpenReq};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
+use daimon_core::model::RefusalReason;
 
 /// Capabilities per profile.
 pub fn capabilities(profile: &str) -> Option<Capabilities> {
@@ -129,8 +135,8 @@ pub fn common_args(
 }
 
 enum Mode {
-    Sdk(sdk::Sdk),
-    Console(console::Console),
+    Sdk(Box<sdk::Sdk>),
+    Console(Box<console::Console>),
 }
 
 /// The mode, and where the transcript was counted up to (a2).
@@ -140,9 +146,9 @@ impl Claude {
     fn mode(&mut self, kit: &Kit) -> &mut Mode {
         self.0.get_or_insert_with(|| {
             if kit.args.profile == "console" {
-                Mode::Console(console::Console::default())
+                Mode::Console(Box::default())
             } else {
-                Mode::Sdk(sdk::Sdk::default())
+                Mode::Sdk(Box::default())
             }
         })
     }
@@ -168,6 +174,9 @@ impl Backend for Claude {
         Some(new_id())
     }
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
+        if kit.args.profile == "console" && kit.args.option("account-pool").is_some() {
+            return Err("the console profile runs on one seat: it takes no account pool".into());
+        }
         each!(self, kit, m => m.open(kit, req))
     }
     fn busy(&mut self, kit: &mut Kit) -> bool {
@@ -178,6 +187,13 @@ impl Backend for Claude {
     }
     fn revive(&mut self, kit: &mut Kit) -> Result<(), String> {
         each!(self, kit, m => m.revive(kit))
+    }
+    fn refusal(&self) -> (RefusalReason, Option<u64>) {
+        match &self.0 {
+            Some(Mode::Sdk(m)) => m.refusal,
+            _ => None,
+        }
+        .unwrap_or((RefusalReason::Unavailable, None))
     }
     fn yield_writer(&mut self, kit: &mut Kit, handover: Option<&str>) -> Option<String> {
         match self.mode(kit) {
@@ -221,7 +237,7 @@ impl Backend for Claude {
     }
     fn exited(&mut self, kit: &mut Kit, generation: u64) -> Vec<daimon_adapter_kit::Native> {
         match self.mode(kit) {
-            Mode::Sdk(m) => m.exited(generation),
+            Mode::Sdk(m) => m.exited(kit, generation),
             Mode::Console(_) => Vec::new(),
         }
     }
@@ -241,7 +257,10 @@ impl Backend for Claude {
         }
     }
     fn answer_stop(&mut self, kit: &mut Kit, token: &str, prompt: Option<&str>) {
-        each!(self, kit, m => m.answer_stop(token, prompt));
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.answer_stop(kit, token, prompt),
+            Mode::Console(m) => m.answer_stop(token, prompt),
+        }
     }
     fn answer_tool(&mut self, kit: &mut Kit, token: &str, refuse: Option<&str>) {
         each!(self, kit, m => m.answer_tool(token, refuse));

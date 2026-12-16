@@ -26,7 +26,7 @@ core (`crates/daimon-core`) for the conversations the engine flag names
 
 What it deliberately does not have: R2/R3 routes, handover holds, a way
 back, direct Telegram polling, a web ingress, drafts and reactions (the
-projection of a running turn), media reading (#1554), pool rotation.
+projection of a running turn), media reading (#1554).
 
 ## One writer
 
@@ -243,6 +243,64 @@ start only the listed servers refuses to start with one, even an empty one:
 - `muse` refuses servers given per session, and `goose` was not available to
   test; each needs the same proof with its real program.
 
+## The Claude account pool (#1628)
+
+With two options of the adapter, a conversation runs on our pool of Claude
+seats instead of one fixed seat:
+
+```
+--option account-pool=POOL_FILE
+--option account-pool-broker=RELEASE/adapters/claude/account-pool.py
+```
+
+`POOL_FILE` is the one the old engine's owner profile names in
+`accountPoolFile`. The rules are those of
+[claude-credential-pool](claude-credential-pool.md), because the code is: the
+adapter (`adapters/claude-contract/src/pool.rs`, `seat.py`) runs the serving
+release's own broker. The core knows nothing of seats: it sees a served turn,
+or today's quota refusal with its reset.
+
+- **Before each turn** the adapter asks for the session's seat. It is the
+  session's pin in the pool, so it is the same after a restart. While that seat
+  has quota the session stays, whatever the others have. If it is limited,
+  expired or logged out, the broker moves the session: it copies the history,
+  checks it, moves the pin, and Claude resumes the same native session there.
+- **A seat that refuses the turn before any work** (no model output, no tool):
+  the refusal is recorded, the session moves and the prompt runs there. The
+  core sees one turn. If that seat refuses too, the next one is taken. Each
+  refused try leaves its prompt and the refusal in the native history.
+- **A goal's continuation** asks for the seat too, before Claude gets it. If
+  the seat is out, or the pool does not answer, Claude's turn ends and the
+  continuation runs on another seat or is refused.
+- **After work** nothing runs again (`quota_after_work`). The next turn moves.
+- **No seat left:** the turn is refused with the earliest reset the pool knows.
+  The person gets one notice with that time and the message waits.
+- **Not moved in the turn:** one that took a correction, and one refused while
+  Claude has work in the background or a turn of its own, which would end with
+  its process. The core offers these again after its ordinary wait, with no
+  reset: that notice names the next try, not a reset.
+- **A refusal with no reset** proves nothing about the seat: the session stays
+  and the core waits, as without a pool.
+- **A session from before the pool** has no pin. It starts on the seat that
+  holds its history, which must be in the pool; if none does, its turns are
+  refused and nothing starts empty.
+- **Payment.** The broker takes only a seat whose own subscription login it
+  verified. With a pool the adapter removes every `ANTHROPIC_*`,
+  `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_TOKEN` variable from Claude's
+  environment, and `CLAUDE_CONFIG_DIR` is the seat's. A seat that reports paid
+  use is out for both engines as soon as it says so: until its plan window
+  resets, or for seven days (the longest window) when it names none. Until the
+  pool has recorded that, the adapter keeps it in its state directory and the
+  session does not run, also after a restart. No billing setting is read or changed:
+  whether a seat may go past its plan is set in the organization.
+- **Nothing to read:** the adapter's log and the core name a seat by its slot.
+  The account behind it stays inside the broker's process.
+
+If the pool cannot be read, the turn is refused as unavailable and tried again:
+Claude never starts on a default login. `console` refuses the options. Claude
+now starts with the first turn and not when the session opens, so a Claude that
+cannot start shows as a refused turn.
+
 ## Telegram writes
 
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
@@ -317,5 +375,5 @@ Results in the receipt `rewrite-entry-20261213.md`.
    answer is found only as a local Codex turn that names the obligation, and
    the portable route has no durable obligation → instruction → turn link
    yet (item 5).
-3. P2: drafts, reactions, account rotation; media are answered with a note
+3. P2: drafts, reactions; media are answered with a note
    and not read (#1554).
