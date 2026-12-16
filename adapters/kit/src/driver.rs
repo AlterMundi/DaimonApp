@@ -487,6 +487,8 @@ struct Active {
     echoed: bool,
     accepted: bool,
     steers: Vec<TurnInput>,
+    /// The native turn completed while steers were unanswered.
+    ended: bool,
     parts: Vec<String>,
     draft: String,
     worked: bool,
@@ -507,6 +509,7 @@ impl Active {
             echoed: continuation,
             accepted: continuation,
             steers: Vec::new(),
+            ended: false,
             parts: Vec::new(),
             draft: String::new(),
             worked: false,
@@ -1396,6 +1399,15 @@ impl<B: Backend> Driver<B> {
                         attempt: s.attempt,
                         ack,
                     });
+                    if let Some(a) = self.turn.as_mut().filter(|a| a.ended) {
+                        if incorporated {
+                            a.ended = false; // it runs next: another end follows
+                        } else if a.steers.is_empty() {
+                            // Every steer came too late: no other end will
+                            // come, the one already seen is the turn's.
+                            self.ended(&End::Completed);
+                        }
+                    }
                 }
             }
             Native::Text(draft) => {
@@ -1543,7 +1555,7 @@ impl<B: Backend> Driver<B> {
     }
 
     fn ended(&mut self, end: &End) {
-        let Some(a) = self.turn.as_ref() else { return };
+        let Some(a) = self.turn.as_mut() else { return };
         if !a.committed {
             return;
         }
@@ -1553,7 +1565,10 @@ impl<B: Backend> Driver<B> {
             return;
         }
         if *end == End::Completed && !a.steers.is_empty() && self.closing.is_none() {
-            return; // queued steers run next in the same native session
+            // Queued steers run next in the same native session, unless the
+            // harness declines them (see `Native::SteerAck`).
+            a.ended = true;
+            return;
         }
         let worked = a.worked || !a.parts.is_empty() || !a.draft.is_empty();
         let spend = a.spend.tokens;

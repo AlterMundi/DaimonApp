@@ -11,6 +11,9 @@ K2  A journal that cannot be written before the prompt is sent leaves zero
 K3  A native goal state Codex has not confirmed (answer delayed, or refused
     once) is never reported as synced and grants no continuation until Codex
     confirms it (review M3 r2, point 4).
+K5  A steer that reaches Codex after its turn ended is declined and the turn
+    still reports its outcome; so does one sent after that end, before the
+    first is answered (J4 codex -> claude lost the outcome this way).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -243,12 +246,54 @@ def k3():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def steer(turn_id, attempt, text):
+    return {'op': 'steer', 'turn': turn_id, 'input': {'original': 'o-' + attempt, 'attempt': attempt, 'author': 'human:1',
+                                                      'kind': {'kind': 'text'}, 'text': text, 'attachments': []}}
+
+
+def k5():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k5-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        # The fixture ends its turn with the steer unread, and reads (and
+        # refuses) it only 1.5 s later.
+        prepare, commit = turn('t1', 'Busy [fixture:hold,steer_late,hook_delay=1500]')
+        w.send(prepare)
+        w.send(commit)
+        assert w.wait('accepted', 20), 'the turn did not start'
+        w.send(steer('t1', 'late-1', 'A correction'))
+        end = time.time() + 10
+        while '"status": "completed"' not in threads_text(state) and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        w.send(steer('t1', 'late-2', 'Another correction'))
+        seen = []
+        out = w.wait('outcome', 10, seen)
+        acks = {e['attempt']: e['ack'] for e in seen if e.get('event') == 'steered'}
+        assert acks == {'late-1': 'declined', 'late-2': 'declined'}, f'late steers: {acks}, outcome {out}'
+        assert out and out['result']['result'] == 'completed', f'the end of the turn was lost: {out}'
+        # The session serves the next turn.
+        prepare, commit = turn('t2', 'A correction, again')
+        w.send(prepare)
+        w.send(commit)
+        out = w.wait('outcome', 20)
+        assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
-                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3)]:
+                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3),
+                     ('K5 a steer after the native end is declined and the outcome is kept', k5)]:
         try:
             fn()
             print('PASS', name, flush=True)

@@ -50,7 +50,8 @@ cannot act out.
    awaited (`recover-wait-ms`) and then reported by the next worker.
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
-   `turn/steer` (held until the native turn id is known), `turn/interrupt`,
+   `turn/steer` (held until the native turn id is known, declined once the
+   turn ended), `turn/interrupt`,
    `thread/read` for evidence, the MCP helper in the thread configuration.
 5. **One ACP adapter for the family**: the profile names the agent, the
    command is configuration. ACP has no instruction channel, so the standing

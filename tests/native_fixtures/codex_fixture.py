@@ -248,6 +248,9 @@ class AppServer:
                 return self.finish(turn, 'interrupted')
             if m == 'turn/steer' and d.get('steer_drop'):
                 continue  # lost: no record, no answer
+            if m == 'turn/steer' and d.get('steer_late'):
+                self.deferred.append(msg)  # read only after the turn ended: refused then
+                break
             if m == 'turn/steer':
                 if p.get('expectedTurnId') != tid:
                     self.fail(msg, 'expected turn mismatch')

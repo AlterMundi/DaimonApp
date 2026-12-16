@@ -332,6 +332,9 @@ impl Backend for Codex {
     }
 
     fn steer(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+        if self.turn.is_none() && !self.starting {
+            return Err("the native turn already ended".into());
+        }
         if self.turn.is_none() {
             // The native turn id is not known yet: the steer waits for it.
             self.held.push(text.to_string());
