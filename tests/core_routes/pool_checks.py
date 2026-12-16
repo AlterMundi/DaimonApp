@@ -627,11 +627,29 @@ def paid_use_seat_moved(p):
             w.p.wait()
     moved_off(p, native, origin, 't5')
     # A seat that left the pool keeps its limit for when it is back.
-    kept.write_text(json.dumps([{'slot': 'gone', 'directory': str(new), 'until': int(time.time()) + 600}]))
+    kept.write_text(json.dumps([{'account': 'gone', 'until': int(time.time()) + 600}]))
     w = p.worker(native)
     w.opened()
     texts(w.run('t6', 'Fourth'))
     assert 'gone' in kept.read_text(), 'forgotten before the pool had it'
+
+
+def paid_use_seats_renamed(p):
+    """A slot without a name is called by its place in the list. The limit
+    stays with the account it is of, and no other one gets it."""
+    pool = json.loads(p.file.read_text())
+    for account in pool['accounts']:
+        del account['slot']
+    p.file.write_text(json.dumps(pool))
+    native, origin, _ = on_paid_use(p)
+    first = next(a for a in pool['accounts'] if a['email'] == p.email(origin))
+    pool['accounts'].remove(first)
+    pool['accounts'].append(first)
+    p.file.write_text(json.dumps(pool))
+    p.file.chmod(0o600)
+    moved_off(p, native, origin, 't4')
+    assert not any('Third' in s for s in p.prompts(origin, native)), 'the seat on paid use got the prompt'
+    assert [e for e, in p.rows('SELECT email FROM limits')] == [p.email(origin)], p.rows('SELECT * FROM limits')
 
 
 def asked_to_continue(p, **seat):
@@ -777,6 +795,7 @@ CHECKS = [
     ('what is known of the seats cannot be read', paid_use_unreadable),
     ('paid use is kept where no file can be replaced', paid_use_no_rename),
     ('paid use stays with a seat that moved', paid_use_seat_moved),
+    ('paid use stays with a seat that has another name', paid_use_seats_renamed),
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
     ('a goal leaves a seat on paid use', goal_after_paid_use),
     ('a goal waits for the pool', goal_without_the_pool),

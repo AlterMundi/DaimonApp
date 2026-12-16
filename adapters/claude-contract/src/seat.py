@@ -5,8 +5,9 @@ request on standard input. BROKER is the old engine's own
 `adapters/claude/account-pool.py`: its rules, its pool file, its
 `rotation.sqlite3` and its one immediate transaction serve both engines. This
 only puts its steps in order for a session of the new core. The answer names a
-slot and its directory, never an account.
+slot, its directory and an opaque name of its account, never the account.
 """
+import hashlib
 import importlib.util
 import json
 import sys
@@ -20,22 +21,28 @@ def load(path):
     return broker
 
 
-def exclude(broker, pool, *, slot, directory, until):
-    """Keeps both engines off a seat until then. It is the broker's own limit,
-    which each release of it reads; its functions take one only for a window of
-    the plan or for the seat a session is pinned to now. A seat keeps its slot
-    where its directory moves. False when the pool has no such seat: nobody can
-    run on it, and the adapter keeps the limit."""
-    account = next((a for a in pool["accounts"] if a["slot"] == slot), None) or broker.slot_for_directory(pool, directory)
-    if account is None:
+def opaque(account):
+    """The pool knows an account by its address alone: a slot without a name
+    changes with the order of the list, and a directory can move."""
+    return hashlib.sha256(account["email"].encode()).hexdigest()
+
+
+def exclude(broker, pool, *, account, until):
+    """Keeps both engines off an account until then. It is the broker's own
+    limit, which each release of it reads; its functions take one only for a
+    window of the plan or for the seat a session is pinned to now. False when
+    the pool has no such account: nobody can run on it, and the adapter keeps
+    the limit."""
+    email = next((a["email"] for a in pool["accounts"] if opaque(a) == account), None)
+    if email is None:
         return False
     with broker.Transaction(pool) as db:
         db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
-                      DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (account["email"], until))
+                      DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (email, until))
     return True
 
 
-def account(count):
+def tell(count):
     """The broker's alerts never change which seat a session gets."""
     try:
         count()
@@ -71,7 +78,7 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
     if offer and not idle:
         # Its own work keeps it on a seat that is out. The broker counts for
         # how long, and alerts past its bound (#1666).
-        account(lambda: broker.move_blocked(pool, native, "session_not_idle"))
+        tell(lambda: broker.move_blocked(pool, native, "session_not_idle"))
     elif offer:
         transfer = broker.begin_transfer(
             pool, native=native, decision=offer["decision"], origin=offer["from"]["slot"], target=offer["to"]["slot"])
@@ -83,9 +90,10 @@ def take(broker, pool, *, native, home, workspace, started, idle, human):
         # long before the seat's reset: no time is given then.
         resets = (chosen.get("decision") or {}).get("resetsAt") or chosen.get("resetsAt")
         return {"refused": chosen["reason"], "resetsAt": resets if idle else None}
-    account(lambda: unblock(broker, pool, native))
+    tell(lambda: unblock(broker, pool, native))
     path = history(chosen)
-    return {"slot": chosen["slot"], "directory": chosen["configurationDirectory"],
+    account = next(a for a in pool["accounts"] if a["slot"] == chosen["slot"])
+    return {"slot": chosen["slot"], "account": opaque(account), "directory": chosen["configurationDirectory"],
             "transcript": str(path) if path.is_file() else None}
 
 
@@ -96,7 +104,7 @@ def main():
     # What the provider said of a seat counts for both engines, before any choice.
     if request["windows"]:
         broker.record_usage(pool, None, request["windows"], directory=request["directory"])
-    recorded = [out["slot"] for out in request["out"] if exclude(broker, pool, **out)]
+    recorded = [out["account"] for out in request["out"] if exclude(broker, pool, **out)]
     taken = take(broker, pool, **request["take"]) if request["take"] else {}
     print(json.dumps({**taken, "recorded": recorded}))
 
