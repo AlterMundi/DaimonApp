@@ -57,7 +57,7 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{AttemptId, ConversationId, HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
+    Audience, ConsultScope, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend, TurnFile,
     TurnResult, Visibility,
 };
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,7 @@ struct Directives {
     finish_after: Option<u32>,
     steer_ack_late: bool,
     draft: Option<String>,
+    file: Option<String>,
 }
 
 fn parse(text: &str) -> Directives {
@@ -141,6 +142,7 @@ fn parse(text: &str) -> Directives {
                 "private_only" => d.private_only = Some(value),
                 "steer_ack_late" => d.steer_ack_late = true,
                 "draft" => d.draft = Some(value),
+                "file" => d.file = Some(value),
                 _ => {}
             }
         }
@@ -920,6 +922,37 @@ impl Fixture {
         self.persist();
     }
 
+    /// The file a directive asks for, made in the workspace. Its content is its
+    /// name, but for one named `big`, which no surface takes.
+    fn make(&self, c: &Current) -> Vec<TurnFile> {
+        let Some(name) = &c.directives.file else {
+            return Vec::new();
+        };
+        let path = Path::new(&self.record.workspace).join(name);
+        let body = name.as_bytes();
+        let mut bytes = body.len() as u64;
+        let mut made = std::fs::write(&path, body);
+        if name.starts_with("big") {
+            bytes = daimon_core::files::MAX_FILE_BYTES + 1;
+            made = made.and_then(|()| File::options().write(true).open(&path)?.set_len(bytes));
+        }
+        if let Err(e) = made {
+            eprintln!("{name} was not made: {e}");
+        }
+        vec![TurnFile {
+            path: path.display().to_string(),
+            name: name.clone(),
+            media_type: if name.contains(".png") {
+                "image/png".into()
+            } else {
+                "application/octet-stream".into()
+            },
+            bytes,
+            digest: daimon_core::files::digest(body),
+            audience: None,
+        }]
+    }
+
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
         if c.continuation && parse(&self.goal.objective).reply_empty {
             return Vec::new();
@@ -1031,6 +1064,7 @@ impl Fixture {
             return;
         }
         let parts = self.compose(c);
+        let files = self.make(c);
         let continuation = c.continuation;
         let external = c.directives.external.clone();
         let hook_delay = c.directives.hook_delay_ms;
@@ -1064,7 +1098,7 @@ impl Fixture {
                 });
             }
         }
-        let result = TurnResult::Completed { parts };
+        let result = TurnResult::Completed { parts, files };
         self.record_outcome(turn, &result);
         Self::emit(&AdapterEvent::Outcome {
             turn: turn.clone(),
@@ -1139,8 +1173,8 @@ impl Fixture {
             && c.committed
             && !c.lost
         {
-            let parts = self.compose(&c);
-            self.record_outcome(&c.turn, &TurnResult::Completed { parts });
+            let (parts, files) = (self.compose(&c), self.make(&c));
+            self.record_outcome(&c.turn, &TurnResult::Completed { parts, files });
         }
         self.persist();
     }

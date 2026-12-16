@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 8 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 9 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -117,6 +117,11 @@ pub struct AdapterConfig {
     /// Placeholders the adapter's helper processes need (for example a seat
     /// proxy placeholder).
     pub placeholders: Vec<(String, String)>,
+    /// A directory of this session alone where the adapter keeps a copy of the
+    /// files its turns made until the core has them (1.9, #1555). Absent: it
+    /// names them where they are, in the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<String>,
 }
 
 /// One original as handed to the harness.

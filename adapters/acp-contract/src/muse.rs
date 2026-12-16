@@ -34,6 +34,7 @@ use crate::antigravity::{Asker, IMAGES, images};
 
 mod lean;
 mod log;
+mod models;
 mod own;
 
 const START: Duration = Duration::from_secs(30);
@@ -101,6 +102,8 @@ pub(crate) struct Muse {
     unsent: bool,
     images: Vec<Value>,
     image_note: String,
+    /// How much of the ledger of generation jobs was read.
+    ledger: u64,
     /// The continuity block of a lean resume, until a prompt with it runs.
     seed: Option<String>,
 }
@@ -850,6 +853,17 @@ impl Muse {
 
     fn turn_completed(&mut self, kit: &Kit, p: &Value, out: &mut Vec<Native>) {
         self.cut(out);
+        // While another asker has work here a file may be theirs, as a text may.
+        let doubt = self.doubt();
+        for made in models::since(&self.workspace, &mut self.ledger) {
+            let (path, name, digest) = (made.path, made.name, made.digest);
+            out.push(if doubt {
+                let text = daimon_adapter_kit::files::ready(&name, &path);
+                Native::Elsewhere { tool: None, text }
+            } else {
+                Native::File { path, name, digest }
+            });
+        }
         self.running = None;
         for work in self.work.values_mut() {
             work.background = true;
@@ -1007,6 +1021,7 @@ impl Backend for Muse {
         }
         lean::threshold(&kit.args)?;
         self.workspace = PathBuf::from(&req.workspace);
+        self.ledger = models::length(&self.workspace);
         self.conversation.clone_from(&req.conversation.0);
         self.identity.clone_from(&req.identity);
         self.mcp.clone_from(&req.mcp);
@@ -1206,6 +1221,7 @@ impl Backend for Muse {
         let session = self.session.clone();
         self.launch(kit, &to, Some(&session), RELOCATE)?;
         self.workspace = to;
+        self.ledger = models::length(&self.workspace);
         Ok(())
     }
 

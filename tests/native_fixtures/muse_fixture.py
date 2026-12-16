@@ -323,6 +323,7 @@ class Muse:
         if not d.get('reply_empty'):
             self.note('item/delta', True, itemId=draft, field='text', delta=working(d))
         self.first_work(turn, d, text)
+        self.model(d.get('model'))
         if d.get('background'):
             tool = {'itemId': 'bg-' + uuid.uuid4().hex[:8]}
             self.tool(turn, tool['itemId'])
@@ -378,6 +379,23 @@ class Muse:
         if d.get('background'):
             self.wake = (time.monotonic() + float(d['background']) / 1000.0, d)
 
+    def model(self, job):
+        """A 3D job whose package is saved and written down, as the generation
+        tools' server does (adapters/muse/models.mjs)."""
+        if not job:
+            return
+        root = pathlib.Path(self.session['workspaceRoot'])
+        folder = root / 'generated_models' / job
+        folder.mkdir(parents=True)
+        def made(name, **more):
+            (folder / name).write_text(f'{name} of {job}')
+            return {'path': str(folder / name), 'sha256': hashlib.sha256((folder / name).read_bytes()).hexdigest(), **more}
+        receipt = {'schema': 'daimon-gateway.muse-3d-job/v1', 'jobId': job, 'conceptImage': made('concept.png')['path'],
+                   'saved': {'directory': str(folder), 'primary': made('model.glb'), 'preview': made('preview.png')['path'],
+                             'companions': [made('skin.bin', kind='texture')]}}
+        with open(root / '.muse-3d-jobs.jsonl', 'a') as ledger:
+            ledger.write(json.dumps({'schema': receipt['schema'], 'jobId': job}) + '\n' + json.dumps(receipt) + '\n')
+
     def put_away(self):
         for turn, tool in self.session.pop('left', []):
             self.item(turn, 'toolCall', backgroundStatus={'state': 'backgrounded'}, **tool)
@@ -408,5 +426,6 @@ class Muse:
             self.busy_request(ev)
         self.item(turn, 'toolCall', itemId=tool)
         self.step(turn)
+        self.model(d.get('wake_model'))
         self.say(turn, d.get('wake_text') or 'Background report')
         self.end(turn, 'completed')

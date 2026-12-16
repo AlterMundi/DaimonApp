@@ -251,6 +251,7 @@ fn run(config: &Config) -> Result<(), String> {
         adapter: daimon_core::contract::AdapterConfig {
             routes: Vec::new(),
             placeholders: config.placeholders.clone(),
+            outputs: None,
         },
         ..defaults
     };
@@ -879,6 +880,7 @@ fn kind_name(d: &Delivery) -> &'static str {
         daimon_core::model::DeliveryKind::Answer => "answer",
         daimon_core::model::DeliveryKind::Progress => "progress",
         daimon_core::model::DeliveryKind::Notice => "notice",
+        daimon_core::model::DeliveryKind::File => "file",
     }
 }
 

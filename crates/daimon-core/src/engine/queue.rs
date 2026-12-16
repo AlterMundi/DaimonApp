@@ -283,7 +283,10 @@ impl Core {
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
-                config: self.config.adapter.clone(),
+                config: crate::contract::AdapterConfig {
+                    outputs: self.outputs(&session.id),
+                    ..self.config.adapter.clone()
+                },
                 recovering,
             },
         );
@@ -627,6 +630,7 @@ impl Core {
             parts: 1,
             kind: DeliveryKind::Notice,
             text,
+            file: None,
             state: if internal {
                 DeliveryState::Published {
                     message: None,

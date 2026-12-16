@@ -1195,12 +1195,17 @@ impl Core {
             if !matches!(d.state, DeliveryState::Uncertain { .. }) {
                 return Err(CoreError::NotUncertain(id.0.clone()));
             }
-            d.state = if action == ResolveAction::SendAgain {
+            let again = action == ResolveAction::SendAgain;
+            if again && !core.sendable(&d) {
+                return Err(CoreError::Rejected(format!("{id}: its file is not here")));
+            }
+            d.state = if again {
                 DeliveryState::Pending
             } else {
                 DeliveryState::Resolved { action }
             };
-            core.put_delivery(d);
+            core.put_delivery(d.clone());
+            core.release_file(&d);
             Ok(())
         })
     }
@@ -1275,7 +1280,8 @@ impl Core {
                 _ => None,
             })?;
             let d = delivery(core, id)?;
-            if d.kind == DeliveryKind::Answer {
+            core.release_file(&d);
+            if matches!(d.kind, DeliveryKind::Answer | DeliveryKind::File) {
                 for oid in &d.covers {
                     core.publication_receipt(oid);
                 }
@@ -1300,9 +1306,14 @@ impl Core {
         now: Timestamp,
         id: &DeliveryId,
     ) -> Result<(), CoreError> {
-        self.delivery_transition(now, id, |d, now| match d.state {
-            DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
-            _ => None,
+        self.run(now, |core| {
+            core.delivery_transition(now, id, |d, now| match d.state {
+                DeliveryState::Sending { .. } => Some(DeliveryState::Uncertain { since: now }),
+                _ => None,
+            })?;
+            let d = delivery(core, id)?;
+            core.file_unconfirmed(&d);
+            Ok(())
         })
     }
 

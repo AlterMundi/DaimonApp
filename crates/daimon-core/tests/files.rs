@@ -1,0 +1,381 @@
+//! The files a turn made (#1555, #1631): kept with the outcome, sent once to
+//! whom they are for, and never lost in silence.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Sim, c, caps, config, human};
+use daimon_core::contract::AdapterEvent;
+use daimon_core::engine::NewConversation;
+use daimon_core::files::{MAX_FILE_BYTES, digest};
+use daimon_core::ids::{HarnessName, HumanId, OriginalId, SessionId, TurnId};
+use daimon_core::model::{
+    Audience, Delivery, DeliveryKind, DeliveryState, Embodiment, InputKind, ResolveAction,
+    ResultPart, Surface, TurnFile, TurnResult,
+};
+use daimon_core::{CoreConfig, Store};
+
+struct Place {
+    dir: tempfile::TempDir,
+    s: Sim,
+    sid: SessionId,
+}
+
+fn settings(dir: &Path) -> CoreConfig {
+    let mut config = config();
+    config.adapter.outputs = Some(dir.join("outputs").display().to_string());
+    config
+}
+
+/// A conversation whose workspace is a real directory.
+fn place() -> Place {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("ws")).unwrap();
+    let store = Store::open(&dir.path().join("core.sqlite")).unwrap();
+    let mut s = Sim::with(settings(dir.path()), store, caps());
+    let t = s.t();
+    let new = NewConversation {
+        id: c("a"),
+        owner: "test".into(),
+        participants: vec![HumanId::new("100")],
+        workspace: dir.path().join("ws").display().to_string(),
+        embodiment: Embodiment {
+            being: "b".into(),
+            embodiment: "e".into(),
+        },
+        arbiter: false,
+    };
+    s.core.create_conversation(t, new).unwrap();
+    let t = s.t();
+    let sid = s
+        .core
+        .select_harness(t, &c("a"), HarnessName::new("h"), human(), None)
+        .unwrap();
+    s.drain();
+    s.boot(&sid);
+    Place { dir, s, sid }
+}
+
+fn file_at(path: &Path, body: &[u8]) -> TurnFile {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+    TurnFile {
+        path: path.display().to_string(),
+        name: path.file_name().unwrap().to_str().unwrap().into(),
+        media_type: "application/octet-stream".into(),
+        bytes: body.len() as u64,
+        digest: digest(body),
+        audience: None,
+    }
+}
+
+fn done(text: &str, files: Vec<TurnFile>) -> TurnResult {
+    let parts = (!text.is_empty()).then(|| ResultPart {
+        text: text.into(),
+        audience: None,
+    });
+    TurnResult::Completed {
+        parts: parts.into_iter().collect(),
+        files,
+    }
+}
+
+impl Place {
+    fn ws(&self) -> PathBuf {
+        self.dir.path().join("ws")
+    }
+
+    fn run(&mut self, result: TurnResult) -> (OriginalId, TurnId) {
+        let asked = self.s.say("a", "make it");
+        let (turn, _) = self.s.start(&self.sid);
+        self.s.outcome(&self.sid, &turn, result);
+        (asked, turn)
+    }
+
+    fn all(&self, kind: DeliveryKind) -> Vec<Delivery> {
+        let mut all = self.s.obs().deliveries;
+        all.retain(|d| d.kind == kind);
+        all
+    }
+
+    fn one(&self) -> Delivery {
+        let files = self.all(DeliveryKind::File);
+        assert_eq!(files.len(), 1, "{files:?}");
+        files[0].clone()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        let all = self.all(DeliveryKind::Notice);
+        all.into_iter().map(|d| d.text).collect()
+    }
+
+    fn kept(&self, f: &TurnFile) -> Option<Vec<u8>> {
+        self.s.core.file(&f.digest).unwrap()
+    }
+
+    fn sending(&mut self, d: &Delivery) {
+        let t = self.s.t();
+        self.s.core.delivery_sending(t, &d.id).unwrap();
+    }
+}
+
+#[test]
+fn a_file_is_kept_with_the_outcome_and_survives_the_workspace_and_a_restart() {
+    let mut p = place();
+    let mut f = file_at(&p.ws().join("out/model.glb"), b"a model");
+    f.media_type = "model/x\r\nX-Other: header".into();
+    let (asked, _) = p.run(done("Here it is", vec![f.clone()]));
+    std::fs::remove_dir_all(p.ws()).unwrap();
+    let d = p.one();
+    assert_eq!(
+        d.file.as_ref().unwrap().media_type,
+        "application/octet-stream"
+    );
+    assert_eq!(
+        (d.text.as_str(), &d.state),
+        ("model.glb", &DeliveryState::Pending)
+    );
+    assert_eq!(d.covers, std::slice::from_ref(&asked));
+    assert_eq!(d.destination.conversation, "a@Telegram");
+
+    let path = p.dir.path().join("core.sqlite");
+    p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+    assert_eq!(p.one(), d, "another delivery after a restart");
+    assert_eq!(p.kept(&f).as_deref(), Some(&b"a model"[..]));
+
+    // The answer is published when its text and its file are.
+    for d in [p.all(DeliveryKind::Answer)[0].clone(), d] {
+        assert!(p.s.original(&asked).receipts.publication.is_none());
+        p.sending(&d);
+        let t = p.s.t();
+        p.s.core.delivery_published(t, &d.id, None).unwrap();
+    }
+    assert!(p.s.original(&asked).receipts.publication.is_some());
+    assert_eq!(p.kept(&f), None, "bytes nobody needs are still kept");
+}
+
+#[test]
+fn a_file_is_sent_once_per_turn_and_digest() {
+    let mut p = place();
+    let f = file_at(&p.ws().join("a.glb"), b"same");
+    let twin = file_at(&p.ws().join("b.glb"), b"same");
+    let result = done("Done", vec![f.clone(), twin, f.clone()]);
+    let (_, turn) = p.run(result.clone());
+    p.s.outcome(&p.sid.clone(), &turn, result);
+    let first = p.one();
+    // The next turn may send it again; the copy stays while either needs it.
+    p.run(done("Again", vec![f.clone()]));
+    let files = p.all(DeliveryKind::File);
+    assert_eq!(files.len(), 2);
+    for (d, kept) in [(first, true), (files[1].clone(), false)] {
+        p.sending(&d);
+        let t = p.s.t();
+        p.s.core.delivery_published(t, &d.id, None).unwrap();
+        assert_eq!(p.kept(&f).is_some(), kept);
+    }
+}
+
+#[test]
+fn a_file_the_core_may_not_read_is_refused_and_told() {
+    let mut p = place();
+    let (ws, out) = (p.ws(), p.dir.path().join("private"));
+    let mut secret = file_at(&out.join("secret"), b"secret");
+    let mut files = vec![secret.clone()];
+    secret.path = ws.join("../private/secret").display().to_string();
+    files.push(secret.clone());
+    std::os::unix::fs::symlink(out.join("secret"), ws.join("link")).unwrap();
+    secret.path = ws.join("link").display().to_string();
+    files.push(secret.clone());
+    std::os::unix::fs::symlink(&out, ws.join("dir")).unwrap();
+    secret.path = ws.join("dir/secret").display().to_string();
+    files.push(secret.clone());
+    // Another session's outputs, a directory, a file that is gone and one
+    // that is not what the adapter saw.
+    files.push(file_at(&p.dir.path().join("outputs/other/0"), b"secret"));
+    secret.path = ws.display().to_string();
+    files.push(secret.clone());
+    secret.path = ws.join("gone").display().to_string();
+    files.push(secret);
+    let mut changed = file_at(&ws.join("changed"), b"before");
+    std::fs::write(ws.join("changed"), b"after!").unwrap();
+    changed.name = "a/b\n\"c".into();
+    files.push(changed);
+    for (n, f) in files.iter_mut().enumerate() {
+        if f.digest == digest(b"secret") {
+            f.name = format!("f{n}");
+        }
+    }
+    p.run(done("Done", files));
+    assert!(p.all(DeliveryKind::File).is_empty());
+    assert_eq!(
+        p.notices(),
+        [
+            "[Not sent. f0: it is outside the workspace. f1: it is outside the workspace. \
+          f2: there is a link in its path. f3: there is a link in its path. \
+          f4: it is outside the workspace. f5: it is outside the workspace. \
+          f6: it is not there any more. a_b_c: it changed after the turn.]"
+        ]
+    );
+}
+
+#[test]
+fn the_copy_in_the_session_s_own_output_directory_is_taken() {
+    let mut p = place();
+    let own = p.dir.path().join("outputs").join(&p.sid.0).join("0");
+    let f = file_at(&own, b"a copy");
+    p.run(done("Done", vec![f.clone()]));
+    assert_eq!(p.one().file.unwrap().digest, f.digest);
+}
+
+#[test]
+fn a_file_over_the_limit_is_told_with_its_place() {
+    let mut p = place();
+    let mut f = file_at(&p.ws().join("big.glb"), b"");
+    f.bytes = MAX_FILE_BYTES + 100_000;
+    p.run(done("Done", vec![f.clone()]));
+    assert!(p.all(DeliveryKind::File).is_empty());
+    let told = format!(
+        "[Not sent. big.glb: its 50.1 MB are over the limit of 50.0 MB. It stays at {}.]",
+        f.path
+    );
+    assert_eq!(p.notices(), [told]);
+}
+
+#[test]
+fn a_turn_sends_ten_files_and_says_which_are_left() {
+    let mut p = place();
+    let files = (0..12).map(|n| file_at(&p.ws().join(format!("f{n}")), &[n]));
+    let files: Vec<TurnFile> = files.collect();
+    p.run(done("Done", files));
+    assert_eq!(p.all(DeliveryKind::File).len(), 10);
+    let told =
+        "[Not sent. f10: a turn sends at most 10 files. f11: a turn sends at most 10 files.]";
+    assert_eq!(p.notices(), [told]);
+}
+
+#[test]
+fn a_file_goes_only_to_the_audience_it_names() {
+    let mut p = place();
+    let one = |id: &str| Audience::Human {
+        id: HumanId::new(id),
+    };
+    let sid = p.sid.clone();
+    let (surface, kind) = (Surface::Telegram, InputKind::Text);
+    let author = daimon_core::model::Author::Human {
+        id: HumanId::new("101"),
+    };
+    p.s.say_as("a", "for me", surface, kind, author, one("101"));
+    let (turn, _) = p.s.start(&sid);
+    let mut named = file_at(&p.ws().join("named"), b"for 101");
+    named.audience = Some(one("101"));
+    let unnamed = file_at(&p.ws().join("unnamed"), b"for who asked");
+    let mut other = file_at(&p.ws().join("other"), b"for 102");
+    other.audience = Some(one("102"));
+    p.s.outcome(&sid, &turn, done("Done", vec![named, unnamed, other]));
+    let sent = p.all(DeliveryKind::File);
+    let went: Vec<&str> = sent.iter().map(|d| d.text.as_str()).collect();
+    assert_eq!(went, ["named", "unnamed"]);
+    let told = p.all(DeliveryKind::Notice);
+    assert_eq!(told.len(), 1);
+    assert_eq!(
+        told[0].text,
+        "[1 file(s) of this turn were not sent: it is not certain who they are for.]"
+    );
+    assert!(sent.iter().chain(&told).all(|d| d.audience == one("101")));
+}
+
+#[test]
+fn an_unconfirmed_file_is_told_once_kept_and_never_sent_again_by_itself() {
+    for restart in [false, true] {
+        let mut p = place();
+        let f = file_at(&p.ws().join("m.glb"), b"a model");
+        p.run(done("Done", vec![f.clone()]));
+        let d = p.one();
+        p.sending(&d);
+        if restart {
+            let path = p.dir.path().join("core.sqlite");
+            p.s = Sim::reopen(&path, settings(p.dir.path()), caps(), p.s.now);
+        } else {
+            let t = p.s.t();
+            p.s.core.delivery_unacknowledged(t, &d.id).unwrap();
+        }
+        assert!(matches!(p.one().state, DeliveryState::Uncertain { .. }));
+        assert!(p.kept(&f).is_some());
+        let told =
+            "[I cannot confirm that m.glb arrived. It is kept and not sent again by itself.]";
+        assert_eq!(p.notices(), [told], "restart: {restart}");
+        let pending = p.s.core.pending_deliveries(Surface::Telegram);
+        assert!(pending.iter().all(|d| d.kind != DeliveryKind::File));
+        // Only a human sends it again; a dismissed one is dropped.
+        for (action, kept) in [
+            (ResolveAction::SendAgain, true),
+            (ResolveAction::Dismissed, false),
+        ] {
+            let t = p.s.t();
+            p.s.core.resolve_delivery(t, &d.id, action).unwrap();
+            assert_eq!(p.kept(&f).is_some(), kept);
+            if kept {
+                p.sending(&d);
+                let t = p.s.t();
+                p.s.core.delivery_unacknowledged(t, &d.id).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_without_a_word_answers_the_message() {
+    let mut p = place();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    let (asked, _) = p.run(done("", vec![f]));
+    assert_eq!(p.s.outcome_of(&asked), "settled");
+    let d = p.one();
+    p.sending(&d);
+    let t = p.s.t();
+    p.s.core.delivery_published(t, &d.id, None).unwrap();
+    assert!(p.s.original(&asked).receipts.publication.is_some());
+}
+
+#[test]
+fn another_conversation_is_told_the_names_only() {
+    let mut p = place();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    let asked = p.s.session_request("a", "make it");
+    let (turn, _) = p.s.start(&p.sid.clone());
+    p.s.outcome(&p.sid.clone(), &turn, done("Done", vec![f]));
+    assert!(p.all(DeliveryKind::File).is_empty());
+    let answer = &p.s.obs().logical_answers(&asked)[0];
+    let texts: Vec<&str> = answer.parts.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(
+        texts,
+        ["[It made m.glb, which stays in its workspace.]", "Done"]
+    );
+}
+
+#[test]
+fn a_failed_commit_keeps_no_file() {
+    let mut p = place();
+    let f = file_at(&p.ws().join("m.glb"), b"a model");
+    p.s.say("a", "make it");
+    let (turn, _) = p.s.start(&p.sid.clone());
+    p.s.core.inject_commit_failures(1);
+    let event = || AdapterEvent::Outcome {
+        turn: turn.clone(),
+        result: done("Done", vec![f.clone()]),
+        ran_tool: None,
+        stopped_early: None,
+    };
+    let t = p.s.t();
+    assert!(p.s.core.on_adapter(t, &p.sid, event()).is_err());
+    assert_eq!(p.kept(&f), None);
+    p.s.advance(1);
+    assert_eq!(
+        p.kept(&f),
+        None,
+        "a later commit wrote the file of a failed one"
+    );
+    let t = p.s.t();
+    p.s.core.on_adapter(t, &p.sid, event()).unwrap();
+    assert!(p.kept(&f).is_some());
+}

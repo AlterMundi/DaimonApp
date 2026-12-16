@@ -14,6 +14,7 @@
 mod brake;
 mod control;
 mod deadline;
+mod files;
 mod handover;
 mod queue;
 mod turns;
@@ -125,6 +126,8 @@ impl Default for CoreConfig {
 /// What the core asks of the adapter workers. Carried out by the host after
 /// the operation that produced it has committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A handful at a time, each moved once: a box would save nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     /// Start the worker of a session (or start it again after it went away).
     Start {
@@ -307,6 +310,8 @@ pub struct Core {
     depth: u32,
     /// Meta values written with the operation's commit.
     meta_writes: Vec<(String, String)>,
+    /// Files kept (or dropped, `None`) with it, by digest.
+    pub(crate) file_writes: BTreeMap<String, Option<Vec<u8>>>,
     /// Calls of [`Core::observe`] (the full view), for the benchmark.
     pub(crate) observe_calls: std::cell::Cell<u64>,
     /// The operation changed state in memory only ([`Core::put_turn_volatile`]).
@@ -450,6 +455,7 @@ impl Core {
             ticks: 0,
             depth: 0,
             meta_writes: Vec::new(),
+            file_writes: BTreeMap::new(),
             observe_calls: std::cell::Cell::new(0),
             volatile: false,
             wake: std::sync::Arc::default(),
@@ -542,6 +548,7 @@ impl Core {
         });
         if outcome.is_err() {
             self.meta_writes.clear();
+            self.file_writes.clear();
             // One recovery for a failed operation and a failed commit: no
             // effect of this operation reaches an adapter, the worker links
             // are as they were, the handover evidence and yield requests are
@@ -608,8 +615,10 @@ impl Core {
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.clone())),
         );
-        self.store.commit(&docs, &meta, &self.events)?;
+        self.store
+            .commit(&docs, &self.file_writes, &meta, &self.events)?;
         self.meta_writes.clear();
+        self.file_writes.clear();
         self.dirty.clear();
         self.events.clear();
         Ok(())

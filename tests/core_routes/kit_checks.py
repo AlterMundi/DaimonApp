@@ -128,6 +128,12 @@ K51 While another asker has work in the background of Muse, or after a schedule
     fires in it, the text of a prompt is kept and not taken for its answer.
     Who may have work there is written before a prompt is sent and outlives the
     process; only Muse, once it ran a turn, ends that doubt (#1631).
+K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
+    was and once, though the workspace is gone or another process recovers the
+    turn (#1555).
+K61 A package that no outcome can carry is told, with its place: one of Muse's
+    own turn, of a turn that was stopped, or of nobody known. One that changed
+    is declared with the content it was to have, so the core refuses it.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1138,7 +1144,7 @@ class Agy:
         self.root = pathlib.Path(tempfile.mkdtemp(prefix='kit-agy-'))
         self.state, self.ws = self.root / 'state', self.root / 'ws'
         self.ws.mkdir()
-        self.seen, self.w = [], None
+        self.seen, self.w, self.outputs = [], None, None
 
     def __enter__(self):
         return self
@@ -1153,7 +1159,10 @@ class Agy:
             self.w.close()
         with open(self.root / 'stderr', 'a') as err:
             self.w = Worker(self.route, str(self.state), 'h', self.extra if extra is None else extra, err)
-        self.w.send({**open_req(str(self.ws), native), 'recovering': list(recovering)})
+        asked = {**open_req(str(self.ws), native), 'recovering': list(recovering)}
+        if self.outputs:
+            asked['config']['outputs'] = str(self.outputs)
+        self.w.send(asked)
         for request in then:
             self.w.send(request)
         got = []
@@ -1963,6 +1972,77 @@ def k51_restart():
         assert a.answers('t9', author='human:2'), 'not written once it could be'
 
 
+def package(job):
+    """What the person gets of a job: name, type and content."""
+    return [(f'muse-3d-{job}.glb', 'model/gltf-binary', f'model.glb of {job}'),
+            (f'muse-3d-{job}-preview.png', 'image/png', f'preview.png of {job}'),
+            (f'muse-3d-{job}-concept.png', 'image/png', f'concept.png of {job}'),
+            (f'muse-3d-{job}-texture-skin.bin', 'application/octet-stream', f'skin.bin of {job}')]
+
+
+def k60():
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        native = a.open()['native_session']
+
+        def made(result):
+            files = result.get('files', [])
+            for f in files:
+                body = pathlib.Path(f['path'])
+                assert body.parent == a.outputs and stat.S_IMODE(body.stat().st_mode) == 0o600, f
+                assert f['digest'] == 'sha256:' + hashlib.sha256(body.read_bytes()).hexdigest(), f
+                assert f['bytes'] == body.stat().st_size, f
+            return [(f['name'], f['media_type'], pathlib.Path(f['path']).read_text()) for f in files]
+
+        got = a.run('t1', 'A chair [fixture:model=j1]')
+        shutil.rmtree(a.ws / 'generated_models')
+        assert answer(got) and made(got) == package('j1'), got
+        assert stat.S_IMODE(a.outputs.stat().st_mode) == 0o700
+        assert made(a.run('t2', 'Nothing more')) == [], 'sent again by the next turn'
+        got = a.open(native, recovering=['t1'])['recovered'][0]['outcome']
+        assert [f['name'] for f in got['files']] == [n for n, _, _ in package('j1')], got
+        assert made(a.run('t3', 'And now?')) == [], 'sent again after a restart'
+        assert made(a.run('t4', 'A table [fixture:model=j2]')) == package('j2')
+        assert a.late() == [], a.late()
+
+
+def k61():
+    def told(job, turn, a):
+        files = ['model.glb', 'preview.png', 'concept.png', 'skin.bin']
+        return [(turn, f'[{name} is ready in the workspace: {a.ws}/generated_models/{job}/{file}]')
+                for (name, _, _), file in zip(package(job), files)]
+
+    with Muse() as a:
+        a.open()
+        a.run('t1', 'A chair [fixture:background=200,wake_model=own,wake_text=Done]')
+        a.watch(1)
+        assert sorted(a.late()) == sorted([*told('own', 't1', a), ('t1', 'Done')]), a.late()
+        a.seen.clear()
+        a.submit('t2', 'A table [fixture:hold,model=stopped]')
+        time.sleep(0.6)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        assert a.outcome('t2')['result'] == 'interrupted', a.seen
+        a.watch(0.5)
+        assert a.late() == told('stopped', 't2', a), a.late()
+        a.seen.clear()
+        a.run('t3', 'Mine [fixture:background=600000]')
+        got = a.run('t4', 'Other request [fixture:model=whose]', author='human:2')
+        assert 'files' not in got and [t for t in a.late() if 'is ready' in t[1]] == told('whose', None, a), (got, a.late())
+
+    with Muse() as a:
+        a.outputs = a.root / 'outputs' / 's~1'
+        a.open()
+        a.submit('t1', 'A chair [fixture:slow=1500,model=j1]')
+        model = a.ws / 'generated_models' / 'j1' / 'model.glb'
+        end = time.time() + 10
+        while not (a.ws / '.muse-3d-jobs.jsonl').exists() and time.time() < end:
+            time.sleep(0.02)
+        model.write_text('something else')
+        got = a.outcome('t1')['files']
+        was = 'sha256:' + hashlib.sha256(b'model.glb of j1').hexdigest()
+        assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2020,7 +2100,9 @@ def main():
                      ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
                      ('K50 the Muse session in use is never guessed', k50),
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
-                     ('K51 who may have work in a Muse session is known after a restart', k51_restart)]:
+                     ('K51 who may have work in a Muse session is known after a restart', k51_restart),
+                     ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
+                     ('K61 a Muse package no outcome can carry is told', k61)]:
         if not name.startswith(only):
             continue
         try:

@@ -13,6 +13,8 @@ only, through engine-neutral observations:
 
 Everything is synthetic, local and isolated; no model and no network.
 """
+import email
+import email.policy
 import glob
 import json
 import os
@@ -34,8 +36,23 @@ ENGINE = os.environ.get('CORE_JOURNEY_ENGINE', '')
 TOKEN = 'TEST'
 
 
+def upload(content_type, body):
+    """An upload as the human gets it: `file` is its name, type and content."""
+    message = email.message_from_bytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + body,
+                                       policy=email.policy.HTTP)
+    out = {}
+    for part in message.iter_parts():
+        name, data = part.get_param('name', header='content-disposition'), part.get_payload(decode=True)
+        if part.get_filename() is None:
+            out[name] = json.loads(data)
+        else:
+            out['file'] = (part.get_filename(), part.get_content_type(), data)
+    return out
+
+
 class FakeBot:
-    """A fake Telegram Bot API: getUpdates, sendMessage, setMessageReaction."""
+    """A fake Telegram Bot API: getUpdates, sendMessage, sendPhoto,
+    sendDocument, setMessageReaction."""
 
     def __init__(self):
         self.lock = threading.Condition()
@@ -60,9 +77,11 @@ class FakeBot:
 
             def do_POST(self):
                 length = int(self.headers.get('Content-Length') or 0)
-                body = json.loads(self.rfile.read(length) or b'{}')
+                body = self.rfile.read(length) or b'{}'
+                kind = self.headers.get('Content-Type') or ''
+                body = upload(kind, body) if kind.startswith('multipart/') else json.loads(body)
                 method = self.path.rsplit('/', 1)[-1]
-                if method in ('sendMessage', 'sendMessageDraft', 'setMessageReaction'):
+                if method in ('sendMessage', 'sendPhoto', 'sendDocument', 'sendMessageDraft', 'setMessageReaction'):
                     with bot.lock:
                         limited = bool(bot.limit_when and bot.limit_when(method, body))
                         if limited:
@@ -84,11 +103,11 @@ class FakeBot:
                                 break
                             bot.lock.wait(0.05)
                     return self.reply({'ok': True, 'result': ready})
-                if method == 'sendMessage':
+                if method in ('sendMessage', 'sendPhoto', 'sendDocument'):
                     with bot.lock:
                         message_id = bot.next_message
                         bot.next_message += 1
-                        record = dict(body, message_id=message_id, t=time.monotonic())
+                        record = dict(body, message_id=message_id, x_method=method, t=time.monotonic())
                         bot.sent.append(record)
                         drop = bool(bot.drop_when and bot.drop_when(body))
                         hold = bool(bot.hold_when and bot.hold_when(body))

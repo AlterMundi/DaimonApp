@@ -14,7 +14,7 @@ use daimon_core::contract::{
 use daimon_core::ids::{AttemptId, ConversationId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     ConsultScope, EarlyStop, GoalStatus, InterruptCause, RefusalReason, ResultPart, Spend,
-    TurnResult, Visibility,
+    TurnFile, TurnResult, Visibility,
 };
 use serde_json::{Value, json};
 
@@ -137,6 +137,16 @@ pub enum Native {
         tool: Option<String>,
         /// Text.
         text: String,
+    },
+    /// The turn made a file for whoever asked (#1555), named by its path in
+    /// the workspace and, where it is known, its digest.
+    File {
+        /// Where it is.
+        path: PathBuf,
+        /// The name the person sees.
+        name: String,
+        /// `sha256:` and the hexadecimal digest it must have.
+        digest: Option<String>,
     },
     /// The harness holds a tool call until [`Backend::answer_tool`].
     ToolAsk {
@@ -612,6 +622,8 @@ pub(crate) struct Active {
     /// Its stop hook, which came before those answers.
     stop: Option<String>,
     parts: Vec<String>,
+    /// With what is told of each where the turn does not complete.
+    files: Vec<(String, TurnFile)>,
     draft: String,
     worked: bool,
     spend: Spend,
@@ -636,6 +648,7 @@ impl Active {
             ended: false,
             stop: None,
             parts: Vec::new(),
+            files: Vec::new(),
             draft: String::new(),
             worked: false,
             spend: Spend {
@@ -1350,6 +1363,7 @@ impl<B: Backend> Driver<B> {
                 ..Journal::default()
             };
         }
+        self.journal.workspace.clone_from(&req.workspace);
         self.jpath = Some(Journal::path(&state, &native));
         let recovered = self.recover(recovering);
         self.unsettled.clear();
@@ -1749,6 +1763,22 @@ impl<B: Backend> Driver<B> {
         emit_late(&late);
     }
 
+    /// A file goes out with its turn. One made outside any turn is told, as
+    /// late text is.
+    fn made(&mut self, path: &Path, name: &str, digest: Option<String>) {
+        let ready = crate::files::ready(name, path);
+        if !self.in_turn() {
+            return self.late(self.origin(), ready);
+        }
+        let outputs = self.config.outputs.as_ref().map(PathBuf::from);
+        let workspace = PathBuf::from(&self.journal.workspace);
+        if let Some(a) = self.turn.as_mut() {
+            let n = a.files.len();
+            let file = crate::files::declare(&workspace, outputs.as_deref(), n, path, name, digest);
+            a.files.push((ready, file));
+        }
+    }
+
     /// What the native session did outside any turn is over.
     fn outside_over(&mut self) {
         let draft = std::mem::take(&mut self.outside_draft);
@@ -1773,6 +1803,7 @@ impl<B: Backend> Driver<B> {
                 let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
                 self.late(turn, text);
             }
+            Native::File { path, name, digest } => self.made(&path, &name, digest),
             Native::ToolStart(id) => {
                 self.tools.insert(id.clone());
                 let turn = if self.in_turn() {
@@ -2027,6 +2058,9 @@ impl<B: Backend> Driver<B> {
             parts.extend(a.map(|a| a.draft.as_str()).filter(|d| !d.trim().is_empty()));
         }
         TurnResult::Completed {
+            files: a.map_or_else(Vec::new, |a| {
+                a.files.iter().map(|(_, f)| f.clone()).collect()
+            }),
             parts: result_parts(parts.into_iter()),
         }
     }
@@ -2108,7 +2142,7 @@ impl<B: Backend> Driver<B> {
             t.unreported = silent && !a.recovering;
         }
         if a.continuation
-            && let TurnResult::Completed { parts } = &result
+            && let TurnResult::Completed { parts, .. } = &result
         {
             // Progress is a tool that ran or a different answer; the same
             // answer twice with no tool is not.
@@ -2131,13 +2165,18 @@ impl<B: Backend> Driver<B> {
         }
         self.journal.busy = None;
         self.save();
+        // Only a completed turn carries files; the others' are told.
+        let completed = matches!(result, TurnResult::Completed { .. });
         if !silent {
             Kit::emit(&AdapterEvent::Outcome {
-                turn: a.id,
+                turn: a.id.clone(),
                 result,
                 ran_tool: Some(a.worked),
                 stopped_early,
             });
+        }
+        for (ready, _) in a.files.into_iter().filter(|_| !completed) {
+            self.late(Some(a.id.clone()), ready);
         }
     }
 

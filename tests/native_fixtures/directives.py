@@ -50,7 +50,9 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # The result of its work in the background is told in the turn that
         # runs then (wake_joins); an interrupt of its own turn takes effect
         # late, or is refused (wake_stop=late|refused).
-        'wake_joins', 'wake_stop'}
+        'wake_joins', 'wake_stop',
+        # #1555, Muse's face: the 3D job it saves in this turn, or in its own.
+        'model', 'wake_model'}
 
 
 def parse(text):

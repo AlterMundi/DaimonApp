@@ -247,7 +247,7 @@ fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &AttemptId)
             recovered: vec![RecoveredTurn {
                 turn: turn.clone(),
                 attempts: vec![(attempt.clone(), SteerAck::Incorporated)],
-                outcome: Some(TurnResult::Completed { parts: Vec::new() }),
+                outcome: Some(TurnResult::completed(Vec::new())),
                 stopped_early: Some(EarlyStop {
                     reason: "refusal".into(),
                     can_continue: false,
@@ -292,6 +292,7 @@ fn the_status_goes_only_to_those_who_receive_the_answer() {
                         text: "half".into(),
                         audience: Some(only("100")),
                     }],
+                    files: Vec::new(),
                 },
                 ran_tool: None,
                 stopped_early: Some(EarlyStop {
