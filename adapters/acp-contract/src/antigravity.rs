@@ -13,7 +13,6 @@ use base64::engine::general_purpose::STANDARD;
 use daimon_adapter_kit::{Args, End, Server};
 use daimon_core::contract::TurnInput;
 use daimon_core::model::Attachment;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -62,7 +61,7 @@ fn is_quota(message: &str) -> bool {
 }
 
 /// Who asked for a turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Asker {
     /// The one person, conversation or module who wrote it.
     author: String,
