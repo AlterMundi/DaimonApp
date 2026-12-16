@@ -25,8 +25,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use daimon_adapter_kit::{
-    Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
-    bridge,
+    Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Picture, Proc, SteerAnswer,
+    Transport, bridge,
 };
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
 use daimon_core::ids::{AttemptId, ConversationId};
@@ -78,6 +78,8 @@ struct Codex {
     steps: u64,
     /// The trust of that hook alone (`hooks.state` of the thread).
     trust: Value,
+    /// The pictures of this turn's messages, by the text they go with.
+    pictures: HashMap<String, Vec<Picture>>,
 }
 
 struct OpenParams {
@@ -97,10 +99,6 @@ enum Pending {
         thread: String,
         revision: u64,
     },
-}
-
-fn text_input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text, "text_elements": [] }])
 }
 
 fn user_text(item: &Value) -> String {
@@ -154,6 +152,14 @@ fn ambient(read: &Value) -> serde_json::Map<String, Value> {
 }
 
 impl Codex {
+    /// A message as Codex takes it, with its pictures.
+    fn input(&self, text: &str) -> Value {
+        let mut input = vec![json!({ "type": "text", "text": text, "text_elements": [] })];
+        let pictures = self.pictures.get(text).into_iter().flatten();
+        input.extend(pictures.map(|p| json!({ "type": "localImage", "path": p.path })));
+        input.into()
+    }
+
     fn flush_held(&mut self, out: &mut Vec<Native>) {
         for (attempt, text) in std::mem::take(&mut self.held) {
             if self.steer_now(&attempt, &text).is_err() {
@@ -168,7 +174,7 @@ impl Codex {
     fn steer_now(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
         let turn = self.turn.clone().unwrap_or_default();
         let params =
-            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(text) });
+            json!({ "threadId": self.thread, "expectedTurnId": turn, "input": self.input(text) });
         self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
@@ -446,6 +452,7 @@ impl Backend for Codex {
             acceptance_receipt: true,
             work_receipt: true,
             controller_tools: true,
+            attachments: vec!["image/*".into()],
             ..Capabilities::default()
         })
     }
@@ -495,6 +502,18 @@ impl Backend for Codex {
             .map_err(|e| e.to_string())
     }
 
+    fn opens_files(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
+        if !steer {
+            self.pictures.clear();
+        }
+        self.pictures.insert(text.into(), pictures);
+        Ok(())
+    }
+
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.draft.clear();
         self.worked = false;
@@ -503,7 +522,7 @@ impl Backend for Codex {
         self.held.clear();
         self.asked_tools.clear();
         self.starting = true;
-        let params = json!({ "threadId": self.thread, "input": text_input(text) });
+        let params = json!({ "threadId": self.thread, "input": self.input(text) });
         let sent = self.send(
             "turn/start",
             &params,

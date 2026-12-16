@@ -33,7 +33,7 @@ mod transcript;
 
 use std::fmt::Write as _;
 
-use daimon_adapter_kit::{Backend, Kit, OpenReq};
+use daimon_adapter_kit::{Backend, Kit, OpenReq, Picture};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
 use daimon_core::ids::AttemptId;
 use daimon_core::model::RefusalReason;
@@ -52,7 +52,7 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
         acceptance_receipt: true,
         work_receipt: true,
         controller_tools: true,
-        attachments: vec!["audio/*".into()],
+        attachments: vec!["image/*".into(), "audio/*".into()],
         ..Capabilities::default()
     };
     match profile {
@@ -204,6 +204,13 @@ impl Backend for Claude {
     }
     fn opens_files(&self) -> bool {
         true
+    }
+    fn show(&mut self, text: &str, pictures: Vec<Picture>, steer: bool) -> Result<(), String> {
+        match &mut self.0 {
+            Some(Mode::Sdk(m)) => m.show(text, &pictures, steer),
+            // A console takes text only: Claude opens them by their path.
+            _ => Ok(()),
+        }
     }
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         each!(self, kit, m => m.submit(kit, text))

@@ -29,13 +29,17 @@ use serde_json::{Value, json};
 use crate::http::{self, Sent};
 use crate::{Config, call};
 
-/// The largest picture the harnesses take in one prompt.
+/// The largest picture that goes in a prompt.
 const MAX_PICTURE: u64 = 4 * 1024 * 1024;
 /// The largest file Telegram lets a bot download.
-const MAX_SOUND: u64 = 20 * 1024 * 1024;
+const MAX_FILE: u64 = 20 * 1024 * 1024;
 /// The longest speech that is written down.
 const MAX_SECONDS: u64 = 120;
 const RATE: u64 = 16_000;
+const PNG: &str = "image/png";
+const JPEG: &str = "image/jpeg";
+const GIF: &str = "image/gif";
+const WEBP: &str = "image/webp";
 /// How long a file stays once no waiting message carries it.
 const KEPT: Duration = Duration::from_secs(24 * 3600);
 /// How much of a transcript the person is shown.
@@ -118,7 +122,7 @@ pub(crate) fn brought(m: &Value) -> Option<Brought> {
         "voice" => Kind::Voice,
         "audio" => Kind::Audio,
         "document" if media_type.starts_with("audio/") => Kind::Audio,
-        "document" if media_type == "image/png" || media_type == "image/jpeg" => Kind::Picture,
+        "document" if media_type.starts_with("image/") => Kind::Picture,
         _ => Kind::Other,
     };
     Some(Brought {
@@ -266,7 +270,7 @@ impl Reader {
             Kind::Picture => self.picture(brought),
             Kind::Voice => self.voice(brought, &receipt),
             Kind::Audio => self.audio(brought),
-            Kind::Other => Err("only pictures (PNG or JPEG) and sound are".into()),
+            Kind::Other => Err("only pictures and sound are".into()),
         };
         let got = got.unwrap_or_else(Got::Nothing);
         if let Err(e) = write(
@@ -286,7 +290,10 @@ impl Reader {
         let now = SystemTime::now();
         for dir in [self.config.attachments(), self.config.dir.join("media")] {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let name = format!("sha256:{}", entry.file_name().to_string_lossy());
+                // Adapters give a picture a second name there, with its ending.
+                let name = PathBuf::from(entry.file_name());
+                let name = name.file_stem().unwrap_or_default().to_string_lossy();
+                let name = format!("sha256:{name}");
                 let old = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -299,16 +306,19 @@ impl Reader {
     }
 
     fn picture(&self, b: &Brought) -> Result<Got, String> {
-        if !self.taken(&b.media_type)? {
-            return Err("the harness of this conversation takes no pictures".into());
+        // One that takes any picture opens what it is not shown as a file.
+        let any = self.taken("image/*")?;
+        if !any && !self.taken(&b.media_type)? {
+            return Err("the harness of this conversation takes no such picture".into());
         }
-        let body = self.download(b, MAX_PICTURE)?;
-        let media_type = if body.starts_with(b"\x89PNG\r\n\x1a\n") {
-            "image/png"
-        } else if body.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else {
-            return Err("it is not a PNG or JPEG picture".into());
+        let body = self.download(b, if any { MAX_FILE } else { MAX_PICTURE })?;
+        let media_type = match picture_type(&body) {
+            Some(is) if any || self.taken(is)? => is,
+            None if any && [PNG, JPEG, GIF, WEBP].contains(&b.media_type.as_str()) => {
+                "application/octet-stream"
+            }
+            None if any => &b.media_type,
+            _ => return Err("it is not the picture it says".into()),
         };
         self.keep(b, media_type, &body).map(|(a, _)| Got::File(a))
     }
@@ -317,7 +327,7 @@ impl Reader {
         if !self.taken(&b.media_type)? {
             return Err("the harness of this conversation takes no sound".into());
         }
-        let body = self.download(b, MAX_SOUND)?;
+        let body = self.download(b, MAX_FILE)?;
         let (file, _) = self.keep(b, &b.media_type, &body)?;
         Ok(Got::File(file))
     }
@@ -331,7 +341,7 @@ impl Reader {
                 Err("it is longer than two minutes".into())
             };
         }
-        let (file, path) = self.keep(b, &b.media_type, &self.download(b, MAX_SOUND)?)?;
+        let (file, path) = self.keep(b, &b.media_type, &self.download(b, MAX_FILE)?)?;
         let said = self.transcribe(&path, receipt);
         if !taken {
             let _ = std::fs::remove_file(&path);
@@ -433,6 +443,18 @@ impl Reader {
     }
 }
 
+/// The type of a picture a model is shown, by its content.
+fn picture_type(body: &[u8]) -> Option<&'static str> {
+    let webp = body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP");
+    match body {
+        _ if body.starts_with(b"\x89PNG\r\n\x1a\n") => Some(PNG),
+        _ if body.starts_with(b"\xff\xd8\xff") => Some(JPEG),
+        _ if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") => Some(GIF),
+        _ if webp => Some(WEBP),
+        _ => None,
+    }
+}
+
 /// The text of a finished transcript.
 fn said(out: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(out).ok()?;
@@ -495,7 +517,11 @@ mod tests {
         assert_eq!(kind(json!({"text": "x", "photo": [], "voice": {}})), None);
         let doc = |mime: &str| json!({"document": {"file_id": "d", "mime_type": mime}});
         assert_eq!(kind(doc("image/png")), Some(("document", Kind::Picture)));
-        assert_eq!(kind(doc("image/webp")), Some(("document", Kind::Other)));
+        assert_eq!(kind(doc("image/webp")), Some(("document", Kind::Picture)));
+        assert_eq!(
+            kind(doc("application/pdf")),
+            Some(("document", Kind::Other))
+        );
         assert_eq!(kind(doc("audio/mp4")), Some(("document", Kind::Audio)));
         let audio = json!({"audio": {"file_id": "a", "duration": 3}});
         assert_eq!(kind(audio), Some(("audio", Kind::Audio)));
@@ -503,6 +529,20 @@ mod tests {
         assert_eq!(kind(voice), Some(("voice", Kind::Voice)));
         let video = json!({"video": {"file_id": "v"}});
         assert_eq!(kind(video), Some(("video", Kind::Other)));
+    }
+
+    #[test]
+    fn a_picture_is_what_its_content_says() {
+        for (body, is) in [
+            (&b"\x89PNG\r\n\x1a\n."[..], Some(PNG)),
+            (b"\xff\xd8\xff.", Some(JPEG)),
+            (b"GIF89a.", Some(GIF)),
+            (b"RIFF\0\0\0\0WEBP.", Some(WEBP)),
+            (b"RIFF\0\0\0\0WAVE.", None),
+            (b"", None),
+        ] {
+            assert_eq!(picture_type(body), is, "{body:?}");
+        }
     }
 
     #[test]

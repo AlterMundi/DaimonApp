@@ -16,9 +16,48 @@ use daimon_core::model::TurnFile;
 
 use crate::args::Args;
 
+/// The types a model is shown as pictures, and how a file of each ends.
+const PICTURES: [(&str, &str); 4] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+];
+
+/// A picture of a message, for a harness that can show it to its model.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    /// Where it is.
+    pub path: PathBuf,
+    /// PNG, JPEG, GIF or WebP.
+    pub media_type: String,
+}
+
+impl Picture {
+    /// Its content, checked against the digest that names it; `None` when it
+    /// is empty or over `most` bytes.
+    pub fn read(&self, most: u64) -> Result<Option<Vec<u8>>, String> {
+        let of = |e: &str| format!("picture {}: {e}", self.path.display());
+        let file = std::fs::File::open(&self.path).map_err(|e| of(&e.to_string()))?;
+        let bytes = file.metadata().map_err(|e| of(&e.to_string()))?.len();
+        if bytes == 0 || bytes > most {
+            return Ok(None);
+        }
+        let body = read(file, most).map_err(|e| of(&e))?;
+        let name = self.path.file_stem().unwrap_or_default();
+        if digest(&body).strip_prefix("sha256:") != name.to_str() {
+            return Err(of("the content does not have this digest"));
+        }
+        Ok(Some(body))
+    }
+}
+
 /// Says in the text of a message where its files are, in the directory of
-/// originals (`--option attachments=DIR`): each is there under its digest.
-pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<(), String> {
+/// originals (`--option attachments=DIR`): each is there under its digest. A
+/// picture gets a second name there with its ending, by which a model's tool
+/// knows that it is one. Returns the pictures.
+pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<Vec<Picture>, String> {
+    let mut pictures = Vec::new();
     for a in std::mem::take(&mut input.attachments) {
         let of = |e: &str| format!("attachment {:?}: {e}", a.name);
         let dir = args.option("attachments");
@@ -27,10 +66,23 @@ pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<(), String> {
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(of("no digest"));
         }
-        let path = Path::new(dir).join(hex);
+        let mut path = Path::new(dir).join(hex);
         let found = std::fs::symlink_metadata(&path).map_err(|e| of(&e.to_string()))?;
         if !found.is_file() || found.len() != a.bytes {
             return Err(of("not the file that was kept"));
+        }
+        if let Some((_, end)) = PICTURES.iter().find(|(t, _)| *t == a.media_type) {
+            let also = path.with_extension(end);
+            match std::fs::hard_link(&path, &also) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(of(&e.to_string()));
+                }
+                _ => path = also,
+            }
+            pictures.push(Picture {
+                path: path.clone(),
+                media_type: a.media_type.clone(),
+            });
         }
         let _ = write!(
             input.text,
@@ -40,7 +92,7 @@ pub(crate) fn named(args: &Args, input: &mut TurnInput) -> Result<(), String> {
             a.media_type
         );
     }
-    Ok(())
+    Ok(pictures)
 }
 
 /// What is told of a file that no turn can send.

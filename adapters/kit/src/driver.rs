@@ -19,6 +19,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
+use crate::files::Picture;
 use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::words::{Asked, Words};
 use crate::{bridge, launch, mcp, render};
@@ -272,6 +273,12 @@ pub trait Backend {
     /// the text of their message, also in a steer, and not given to `attach`.
     fn opens_files(&self) -> bool {
         false
+    }
+    /// The pictures of those files, before their prompt or steer is written:
+    /// they go with exactly this text, whenever it is written. A new prompt
+    /// ends what earlier texts had. An error means that nothing is sent.
+    fn show(&mut self, _text: &str, _pictures: Vec<Picture>, _steer: bool) -> Result<(), String> {
+        Ok(())
     }
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
@@ -1531,28 +1538,26 @@ impl<B: Backend> Driver<B> {
             std::process::exit(3);
         }
         self.kit.from_person = inputs.iter().any(render::from_person);
-        let named = self.name_files(&mut inputs);
-        let ready = named.and_then(|()| self.b.revive(&mut self.kit));
-        if let Err(e) = ready.and_then(|()| self.b.attach(&mut self.kit, &inputs)) {
-            eprintln!("native unavailable: {e}");
-            let (reason, reset) = self.b.refusal();
-            Kit::emit(&AdapterEvent::Outcome {
-                turn,
-                result: TurnResult::RefusedBeforeWork {
-                    reason,
-                    reset: reset.map(daimon_core::ids::Timestamp),
-                },
-                ran_tool: None,
-                stopped_early: None,
-            });
-            return;
-        }
+        let prompt = match self.ready(&mut inputs) {
+            Ok(prompt) => prompt,
+            Err(e) => {
+                eprintln!("native unavailable: {e}");
+                let (reason, reset) = self.b.refusal();
+                Kit::emit(&AdapterEvent::Outcome {
+                    turn,
+                    result: TurnResult::RefusedBeforeWork {
+                        reason,
+                        reset: reset.map(daimon_core::ids::Timestamp),
+                    },
+                    ran_tool: None,
+                    stopped_early: None,
+                });
+                return;
+            }
+        };
         self.new_input();
-        let seed = self.journal.seed_pending.clone();
-        let identity = (self.b.identity_in_prompt() && !self.journal.identity_sent)
-            .then(|| self.identity.clone());
         let mut a = Active::new(turn.clone(), false);
-        a.prompt = render::prompt(&inputs, seed.as_deref(), identity.as_deref());
+        a.prompt = prompt;
         if inputs.iter().any(render::from_person) {
             a.words.owe();
         }
@@ -1629,13 +1634,27 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Names the files of each message in its text, for a model that opens them.
-    fn name_files(&self, inputs: &mut [TurnInput]) -> Result<(), String> {
-        if !self.b.opens_files() {
-            return Ok(());
+    /// Everything a prompt needs is there: its text.
+    fn ready(&mut self, inputs: &mut [TurnInput]) -> Result<String, String> {
+        let pictures = self.name_files(inputs)?;
+        self.b.revive(&mut self.kit)?;
+        self.b.attach(&mut self.kit, inputs)?;
+        let seed = self.journal.seed_pending.as_deref();
+        let identity = (self.b.identity_in_prompt() && !self.journal.identity_sent)
+            .then_some(self.identity.as_str());
+        let prompt = render::prompt(inputs, seed, identity);
+        self.b.show(&prompt, pictures, false)?;
+        Ok(prompt)
+    }
+
+    /// Names the files of each message in its text, for a model that opens
+    /// them. Returns the pictures.
+    fn name_files(&self, inputs: &mut [TurnInput]) -> Result<Vec<Picture>, String> {
+        let mut pictures = Vec::new();
+        for i in inputs.iter_mut().filter(|_| self.b.opens_files()) {
+            pictures.extend(crate::files::named(&self.kit.args, i)?);
         }
-        let mut inputs = inputs.iter_mut();
-        inputs.try_for_each(|i| crate::files::named(&self.kit.args, i))
+        Ok(pictures)
     }
 
     fn steer(&mut self, turn: &TurnId, mut input: TurnInput) {
@@ -1646,20 +1665,20 @@ impl<B: Backend> Driver<B> {
             });
         };
         // A steer is text: a file it cannot name waits for a turn, which takes it.
-        let named = self.name_files(std::slice::from_mut(&mut input));
+        let pictures = self.name_files(std::slice::from_mut(&mut input));
+        let text = render::steer(&input);
         let ok = self.caps.steer
-            && named.is_ok()
             && input.attachments.is_empty()
             && self
                 .turn
                 .as_ref()
-                .is_some_and(|a| &a.id == turn && a.committed && !a.recovering);
+                .is_some_and(|a| &a.id == turn && a.committed && !a.recovering)
+            && pictures.is_ok_and(|p| self.b.show(&text, p, true).is_ok());
         if !ok {
             decline(input.attempt);
             return;
         }
         self.new_input();
-        let text = render::steer(&input);
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
         if let Some(t) = self.journal.turn(turn) {

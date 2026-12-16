@@ -141,6 +141,11 @@ K63 A harness gets of a Telegram message only what it declares: Antigravity
 K64 Claude gets where a voice message, a longer one and a song are, beside the
     words of the first, also in a running turn. A file that is gone refuses the
     turn before work (#1538, #1554).
+K65 Claude is shown the pictures of a message, also of one steered into a turn:
+    as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
+    another type, and every one in a console by its path (#1554).
+K66 Codex is shown them as its own local images, in a turn and in a steer; one
+    of another type by its path (#1554).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2041,6 +2046,10 @@ def k63():
         x.send('a1', b'a song', 'audio')
         wait('the notice', lambda: x.texts('The audio was not read: the harness of this conversation takes no sound'))
         assert x.asked() == ['good morning'] and x.bot.downloads == ['p1', 'v1'], (x.asked(), x.bot.downloads)
+        for file_id, body, kind, size, why in (('w', b'x', 'webp', 1, 'takes no such picture'), ('g', b'GIF89a', 'png', 6, 'not the picture it says'),
+                                               ('l', b'x', 'png', 5 << 20, 'over 4 MB')):
+            x.send(file_id, body, 'document', file={'mime_type': 'image/' + kind, 'file_size': size})
+            wait(why, lambda: x.texts(why))
 
 
 def k64():
@@ -2071,6 +2080,58 @@ def k64():
         a.open()
         gone = {'name': 'voice.ogg', 'media_type': 'audio/ogg', 'bytes': 1, 'digest': 'sha256:' + '0' * 64}
         assert a.run('t1', 'Never sent', [gone]) == UNAVAILABLE and a.answers('t2'), a.seen
+
+
+def shown(route, pictures):
+    """What a harness that opens files gets of pictures. `pictures` reads, from
+    the fixture's record, what it was shown of them."""
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import JPEG, PNG, In, wait
+    large = PNG + bytes(5 << 20)
+    webp, gif = b'RIFF\0\0\0\0WEBP picture', b'GIF89a picture'
+    with In(adapter={'program': program(TARGET, route), 'profile': ROUTES[route][1], 'args': adapter_args(route)}) as x:
+        def kept(body, end):
+            return x.root / 'entry' / 'attachments' / (hashlib.sha256(body).hexdigest() + end)
+
+        def named(body, end):
+            path = kept(body, end)
+            return x.texts(str(path)) if path.exists() and path.read_bytes() == body else []
+
+        x.send('p1', JPEG, 'photo', caption='What is this?')
+        [answer] = wait('the answer', lambda: named(JPEG, '.jpg'))
+        assert 'What is this?' in answer, answer
+        for n, (body, kind, end) in enumerate(((gif, 'image/gif', '.gif'), (webp, 'image/webp', '.webp'), (large, 'image/png', '.png'),
+                                                (b'another', 'image/heic', ''), (b'not one', 'image/png', ''))):
+            x.send(f'd{n}', body, 'document', file={'mime_type': kind})
+            wait(kind, lambda: named(body, end))
+        x.say('Work [fixture:slow=4000]')
+        wait('the turn', lambda: any(t['state'] == 'running' for t in x.observe()['turns']))
+        x.send('p2', PNG, 'photo')
+        [answer] = wait('the steered picture', lambda: named(PNG, '.png'))
+        assert 'Reply: ' in answer and 'Work' in answer, answer
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        record = json.loads(record.read_text())
+        pictures(record, [(JPEG, 'image/jpeg', kept(JPEG, '.jpg')), (gif, 'image/gif', kept(gif, '.gif')),
+                          (webp, 'image/webp', kept(webp, '.webp')), (large, 'image/png', kept(large, '.png')),
+                          (PNG, 'image/png', kept(PNG, '.png'))])
+
+
+def k65():
+    def blocks(record, sent):
+        want = [[[kind, hashlib.sha256(body).hexdigest()]] for body, kind, _ in sent if len(body) <= 4 << 20]
+        assert len(want) == 4 and list(record['images'].values()) == want, record['images']
+
+    shown('claude-sdk', blocks)
+    shown('claude-agent-sdk', blocks)
+    shown('claude-console', lambda record, sent: None)
+
+
+def k66():
+    def local(record, sent):
+        assert record['images'] == [[str(path)] for _, _, path in sent], record['images']
+
+    shown('codex', local)
 
 
 def main():
@@ -2135,7 +2196,9 @@ def main():
                      ('K61 a Muse package no outcome can carry is told', k61),
                      ('K62 a message with a picture is not steered', k62),
                      ('K63 a harness gets of a message only what it declares', k63),
-                     ('K64 Claude gets where the sound of a message is', k64)]:
+                     ('K64 Claude gets where the sound of a message is', k64),
+                     ('K65 Claude is shown the pictures of a message', k65),
+                     ('K66 Codex is shown the pictures of a message', k66)]:
         if not name.startswith(only):
             continue
         try:

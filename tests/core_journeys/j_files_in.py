@@ -15,7 +15,7 @@ N5. what cannot be read is told with its reason and the caption still arrives.
 N6. a clip over two minutes, and any sound that is not a voice message, goes as
     a file, never written down, to a harness that declares sound (#1538).
 What a harness that takes pictures only gets, and one that opens files by their
-path: K63 and K64 of core_routes/kit_checks.py.
+path: K63 to K66 of core_routes/kit_checks.py.
 
 usage: j_files_in.py <daimon-test-entry> <daimon-reference-adapter>
 """
@@ -157,8 +157,8 @@ def unread():
                 ('b', b'broken', 'voice', {}, 'cannot be decoded'),
                 ('c', b'', 'voice', {}, 'could not be written down'),
                 ('d', b'x', 'video', {}, 'only pictures'),
-                ('e', b'GIF89a', 'document', {'file': {'mime_type': 'image/png'}}, 'not a PNG or JPEG'),
-                ('f', b'x', 'document', {'file': {'mime_type': 'image/png', 'file_size': 5 << 20}}, 'over 4 MB')):
+                ('e', b'x', 'document', {'file': {'mime_type': 'application/pdf'}}, 'only pictures'),
+                ('f', b'x', 'document', {'file': {'mime_type': 'image/png', 'file_size': 21 << 20}}, 'over 20 MB')):
             x.send(file_id, body, kind, **extra)
             wait(why, lambda: x.texts(f'The {kind} was not read: ') and x.texts(why))
         assert not x.originals(), x.originals()

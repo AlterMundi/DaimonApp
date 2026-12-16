@@ -32,7 +32,7 @@ are neither a picture nor sound.
 
 ## Pictures and voice of a message (#1554)
 
-Telegram's photos, PNG or JPEG documents, voice and audio are read before their
+Telegram's photos, picture documents, voice and audio are read before their
 message is received; the conversation's later messages wait, in order, and a Stop
 does not (the file is then told as not read). The relay's `downloadFile` takes a
 file id and gives the bytes back, so neither the token nor Telegram's path leaves
@@ -40,10 +40,20 @@ it. It cannot tell which chat a file id comes from; the entry asks only for
 those of its own updates. A file is kept once in `DIR/attachments` (0700, files
 0600, named by SHA-256) and goes with its message as an attachment **when the
 harness declares its type**; a day after no waiting message carries it, it is
-removed. A picture is at most 4 MiB, sound 20 MiB; a turn takes at most 8 files
-and 4 MiB together. A steer is text, so a message with a file waits for the next
-turn, except in Claude: its adapter declares sound and names each file in the text
-of its message, by its path in `DIR/attachments`, as the old engine does.
+removed. A file is at most 20 MiB (Telegram's limit for bots); a turn takes at
+most 8 files and 4 MiB together, or one larger file. What a harness gets:
+
+| Harness | Declares | A picture | Any other declared file |
+|---|---|---|---|
+| Claude, `sdk` and `agent-sdk` | `image/*`, `audio/*` | Image block of the user message (PNG, JPEG, GIF, WebP, up to 4 MiB a message), and its path | Its path |
+| Claude, `console` | The same | Its path: a console takes text only | Its path |
+| Codex | `image/*` | `localImage` of `turn/start` and `turn/steer` (the same four types), and its path | Its path |
+| Antigravity, Muse | PNG, JPEG | In the prompt, up to 4 MiB | None is declared |
+
+The path is in `DIR/attachments`, in the text of the message, as in the old engine;
+there a picture has a second name with its ending, by which Claude's tools know it.
+With Claude and Codex such a message is also steered into a running turn, with
+its picture. With the others it waits for the next turn.
 
 Only a voice message is written down, as in the old engine and by the same command.
 `audio` messages and sound sent as documents are files like another, whatever

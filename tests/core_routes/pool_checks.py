@@ -6,6 +6,7 @@ seats made here; Claude is the native fixture. No account, no network.
 
 usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -119,13 +120,20 @@ def times(w, text):
 
 def moves(p):
     """A turn refused before any work runs once on another seat, in the same
-    session with its history. Both engines read where it went and why."""
-    w = p.worker()
+    session with its history and its picture (#1554). Both engines read where it went and why."""
+    picture = hashlib.sha256(b'a picture').hexdigest()
+    (p.root / picture).write_bytes(b'a picture')
+    w = p.worker(options=[*p.options(), f'attachments={p.root}'])
     native = w.opened()
     texts(w.run('t1', 'First'))
     origin = p.pin(native)
     resets = p.limit(origin, 600)
-    answer = texts(w.run('t2', 'Second [fixture:reply=Served]'))
+    prepare, commit = turn('t2', 'Second [fixture:reply=Served]')
+    prepare['inputs'][0]['attachments'] = [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 9, 'digest': f'sha256:{picture}'}]
+    w.send(prepare, commit)
+    answer = texts(w.wait('outcome', 15, turn='t2')['result'])
+    shown = [i for r in w.state.glob('native-*.json') for i in json.loads(r.read_text())['images'].values()]
+    assert shown == [[['image/jpeg', picture]]] * 2, f'the other seat was not shown the picture: {shown}'
     assert answer == ['Served'], answer
     target = p.pin(native)
     assert target != origin, f'it stayed on {origin}'
