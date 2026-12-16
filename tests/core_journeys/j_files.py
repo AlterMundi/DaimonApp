@@ -16,6 +16,7 @@ usage: j_files.py <daimon-test-entry> <daimon-reference-adapter>
 (daimon-entry and daimon-engine-flag are taken from beside them)
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -47,6 +48,9 @@ class Rig:
     """The production entry behind the relay, with the flag store as its
     ingress (the old engine's part is played by `say`)."""
 
+    def __init__(self, **config):
+        self.config = config
+
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='core-files-')
         self.root = pathlib.Path(self.tmp.name)
@@ -65,7 +69,8 @@ class Rig:
             'conversation': {'id': KEY, 'name': 'Files', 'harness': 'reference'},
             'flag_store': str(self.root / 'flag.sqlite'), 'telegram': self.relay, 'telegram_pacing_ms': 0,
             'status': '127.0.0.1:0', 'ready_file': str(self.root / 'ready.json'),
-            'human': '100', 'being': 'test-being', 'embodiment': 'test-body'}))
+            'human': '100', 'being': 'test-being', 'embodiment': 'test-body',
+            **{k: v(self.root) if callable(v) else v for k, v in self.config.items()}}))
         self.start()
         return self
 
@@ -86,7 +91,8 @@ class Rig:
         ready = self.root / 'ready.json'
         ready.unlink(missing_ok=True)
         with open(self.root / 'entry.log', 'ab') as log:
-            self.entry = subprocess.Popen([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log)
+            self.entry = subprocess.Popen([str(BIN / 'daimon-entry'), str(self.root / 'entry.json')], stdout=log, stderr=log,
+                                          env={**os.environ, 'PATH': f'{self.root}/bin:{os.environ["PATH"]}'})
         self.procs.append(self.entry)
         wait('the entry', lambda: ready.exists() and ready.read_text().strip())
         self.status = 'http://' + json.loads(ready.read_text())['status']
@@ -96,10 +102,14 @@ class Rig:
         self.entry.wait(10)
         self.start()
 
-    def say(self, text):
+    def say(self, text=None, control=None, **extra):
         self.n += 1
         update = {'update_id': self.n, 'message': {
-            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, 'text': text}}
+            'message_id': self.n, 'chat': {'id': CHAT}, 'message_thread_id': THREAD, 'from': {'id': 100}, **extra}}
+        if text is not None:
+            update['message']['text'] = text
+        if control:
+            update['x_control'] = control
         self.flag('admit', KEY, 'old', 'telegram', 'human', f'tg:{self.n}', json.dumps(update))
         return self.n
 
@@ -115,9 +125,12 @@ class Rig:
         with self.bot.lock:
             return [w for w in self.bot.writes if w.get('file', ('',))[0] == name]
 
-    def delivery(self, name):
+    def observe(self):
         with urllib.request.urlopen(self.status + '/v1/observe', timeout=10) as r:
-            found = [d for d in json.loads(r.read())['deliveries'] if (d.get('file') or {}).get('name') == name]
+            return json.loads(r.read())
+
+    def delivery(self, name):
+        found = [d for d in self.observe()['deliveries'] if (d.get('file') or {}).get('name') == name]
         assert len(found) == 1, found
         return found[0]['state']['state']
 

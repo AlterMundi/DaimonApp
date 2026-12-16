@@ -654,7 +654,8 @@ attempt id and ends in one of: *not sent* (proven), *incorporated*
 evidence to the same attempt and never opens a new one. *Turn*: one adapter
 execution; at most one per session. A human original that arrives while a turn
 runs is offered through `steer` when declared, whatever its kind (text,
-quoted reply, voice transcript, file); only the turn's own outcome closes it
+quoted reply, voice transcript, file; where a steer can carry only text the
+adapter declines one with files, and the next turn takes it, #1554); only the turn's own outcome closes it
 to steering (F13). *Result*: `completed`,
 `refused_before_work(reason, reset?)`, `interrupted` or `uncertain`, written
 once; no later writer replaces a proven result with `uncertain` (F10). The

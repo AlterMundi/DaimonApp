@@ -64,6 +64,23 @@ fn alone(o: &Original) -> bool {
     matches!(o.author, Author::Session { .. })
 }
 
+/// The files one turn brings together, as the harnesses take them in one prompt
+/// (#1554): the first that has any, then in order while they fit.
+fn files_fit() -> impl FnMut(&Original) -> bool {
+    const FILES: usize = 8;
+    const BYTES: u64 = 4 * 1024 * 1024;
+    let (mut files, mut bytes) = (0, 0_u64);
+    move |o| {
+        let first = files == 0;
+        files += o.attachments.len();
+        bytes = o
+            .attachments
+            .iter()
+            .fold(bytes, |n, a| n.saturating_add(a.bytes));
+        first || o.attachments.is_empty() || (files <= FILES && bytes <= BYTES)
+    }
+}
+
 /// Admission order: the reception receipt, then the id. It travels with
 /// the original through a handover; the id alone does not order originals
 /// admitted under different id spaces (core-spec §5.1, M4).
@@ -404,9 +421,11 @@ impl Core {
         if alone(lead) {
             return vec![lead.id.clone()];
         }
+        let mut fits = files_fit();
         class
             .iter()
             .filter(|o| o.audience == lead.audience && !alone(o))
+            .take_while(|o| fits(o))
             .map(|o| o.id.clone())
             .collect()
     }

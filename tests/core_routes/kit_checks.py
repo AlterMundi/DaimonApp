@@ -134,6 +134,10 @@ K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
 K61 A package that no outcome can carry is told, with its place: one of Muse's
     own turn, of a turn that was stopped, or of nobody known. One that changed
     is declared with the content it was to have, so the core refuses it.
+K62 A message with a picture is not steered into a running turn, where the
+    picture would be lost: it is declined and the next turn takes it (#1554).
+K63 A harness gets of a Telegram message only what it declares: Antigravity
+    sees the picture and gets the words of a clip, which is not kept (#1554).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2043,6 +2047,37 @@ def k61():
         assert (got[0]['path'], got[0]['digest']) == (str(model), was) and len(got) == 4, got
 
 
+def k62():
+    with Muse() as a:
+        a.open()
+        a.submit('t1', 'Work [fixture:slow=1500]')
+        time.sleep(0.6)
+        for attempt, files in (('s1', [{'name': 'photo.jpg', 'media_type': 'image/jpeg', 'bytes': 1, 'digest': 'sha256:0'}]), ('s2', [])):
+            request = steer('t1', attempt, 'Look')
+            request['input']['attachments'] = files
+            a.w.send(request)
+        a.outcome('t1')
+        acks = {e['attempt']: e['ack'] for e in a.seen if e['event'] == 'steered'}
+        assert acks == {'s1': 'declined', 's2': 'incorporated'}, acks
+
+
+def k63():
+    sys.path.append(str(pathlib.Path(__file__).resolve().parents[1] / 'core_journeys'))
+    sys.argv[1:] = [f'{TARGET}/daimon-test-entry', f'{TARGET}/daimon-reference-adapter']
+    from j_files_in import PNG, In, wait
+    route = 'acp-antigravity'
+    with In(adapter={'program': program(TARGET, route), 'profile': 'antigravity', 'args': adapter_args(route)}) as x:
+        x.send('p1', PNG, 'photo', caption='What is this?')
+        x.send('v1', b'good morning')
+        wait('both answers', lambda: x.texts('What is this?') and [t for t in x.texts('good morning') if 'Reply' in t])
+        [record] = (x.root / 'entry' / 'adapter').glob('native-*.json')
+        seen = [image for p in json.loads(record.read_text())['prompts'] for image in p['images']]
+        assert seen == [['image/png', hashlib.sha256(PNG).hexdigest()]], seen
+        picture, voice = x.originals()
+        assert picture['attachments'][0]['media_type'] == 'image/png' and voice['attachments'] == [], (picture, voice)
+        assert len(list((x.root / 'entry' / 'attachments').iterdir())) == 1, 'the clip was left'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2102,7 +2137,9 @@ def main():
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
                      ('K51 who may have work in a Muse session is known after a restart', k51_restart),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
-                     ('K61 a Muse package no outcome can carry is told', k61)]:
+                     ('K61 a Muse package no outcome can carry is told', k61),
+                     ('K62 a message with a picture is not steered', k62),
+                     ('K63 a harness gets of a message only what it declares', k63)]:
         if not name.startswith(only):
             continue
         try:

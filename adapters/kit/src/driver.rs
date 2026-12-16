@@ -1626,7 +1626,9 @@ impl<B: Backend> Driver<B> {
                 ack: SteerAck::Declined,
             });
         };
+        // A steer is text: what brings files waits for a turn, which takes them.
         let ok = self.caps.steer
+            && input.attachments.is_empty()
             && self
                 .turn
                 .as_ref()

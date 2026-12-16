@@ -7,12 +7,13 @@
 //! with the receipts of a text. The bytes are dropped when no delivery needs
 //! them any more. A file that is not sent is always told.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::Core;
 use crate::error::CoreError;
 use crate::files::{MAX_FILE_BYTES, digest, open_inside, read};
-use crate::ids::OriginalId;
+use crate::ids::{ConversationId, OriginalId};
 use crate::model::{
     Audience, Delivery, DeliveryKind, DeliveryState, ResultPart, ReturnAddress, Surface, Turn,
     TurnFile,
@@ -26,6 +27,33 @@ impl Core {
     /// The bytes of a file that still has to be delivered.
     pub fn file(&self, digest: &str) -> Result<Option<Vec<u8>>, CoreError> {
         self.store.file(digest)
+    }
+
+    /// Whether the harness of a conversation takes files of this type; `None`
+    /// until its worker has said what it can do.
+    #[must_use]
+    pub fn takes(&self, conversation: &ConversationId, media_type: &str) -> Option<bool> {
+        let session = self
+            .state
+            .conversations
+            .get(conversation)?
+            .session
+            .clone()?;
+        let kinds = self.link(&session).descriptor?.capabilities.attachments;
+        let group = media_type.split('/').next().unwrap_or_default();
+        Some(kinds.iter().any(|k| {
+            k == media_type || k == "*/*" || k.strip_suffix("/*").is_some_and(|g| g == group)
+        }))
+    }
+
+    /// The digests of the files that originals not settled yet still carry.
+    #[must_use]
+    pub fn attached(&self) -> BTreeSet<String> {
+        let originals = self.state.originals.values();
+        originals
+            .filter(|o| !o.phase.is_terminal())
+            .flat_map(|o| o.attachments.iter().map(|a| a.digest.clone()))
+            .collect()
     }
 
     /// Whether this audience may have the file: the one it names; without a

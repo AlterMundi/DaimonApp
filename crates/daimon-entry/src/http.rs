@@ -14,7 +14,7 @@ pub enum Sent {
         /// Status code.
         status: u16,
         /// Body.
-        body: String,
+        body: Vec<u8>,
     },
     /// The connection could not be made: nothing was sent.
     Refused,
@@ -90,10 +90,7 @@ pub fn post(url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Se
     if read.is_err() {
         return Sent::Unacknowledged;
     }
-    Sent::Answered {
-        status,
-        body: String::from_utf8_lossy(&body).into_owned(),
-    }
+    Sent::Answered { status, body }
 }
 
 /// One server request.

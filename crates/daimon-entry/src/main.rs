@@ -31,6 +31,7 @@ mod door;
 mod http;
 mod ingress;
 mod ledger;
+mod media;
 mod telegram;
 
 use std::io::Write as _;
@@ -88,6 +89,10 @@ pub(crate) struct Config {
     /// Core tunables.
     #[serde(default)]
     pub core: Tunables,
+    /// Who writes down what a voice message says. None: a voice message is
+    /// answered with that.
+    #[serde(default)]
+    pub voice: Option<media::Voice>,
     /// Requests across engines (the obligation ledger both ways). Off (the
     /// default, the isolated start): consultations of old-engine
     /// conversations are refused before they open and session requests from
@@ -99,6 +104,13 @@ pub(crate) struct Config {
     /// off. None: no door.
     #[serde(default)]
     pub door: Option<PathBuf>,
+}
+
+impl Config {
+    /// Where the files of messages are, each named by its SHA-256.
+    pub fn attachments(&self) -> PathBuf {
+        self.dir.join("attachments")
+    }
 }
 
 fn pacing() -> u64 {
@@ -168,6 +180,7 @@ pub(crate) struct Tunables {
 struct EntryLauncher {
     adapter: AdapterFile,
     state_dir: PathBuf,
+    attachments: PathBuf,
 }
 
 impl Launcher for EntryLauncher {
@@ -179,6 +192,8 @@ impl Launcher for EntryLauncher {
             .arg(&self.adapter.profile)
             .arg("--state-dir")
             .arg(&self.state_dir)
+            .arg("--option")
+            .arg(format!("attachments={}", self.attachments.display()))
             .args(&self.adapter.args)
             .env_clear();
         if let Some(list) = &self.adapter.mcp_servers {
@@ -452,6 +467,7 @@ fn run(config: Config) -> Result<(), String> {
     let launcher = EntryLauncher {
         adapter: config.adapter.clone(),
         state_dir: config.dir.join("adapter"),
+        attachments: config.attachments(),
     };
     launcher.check(&config.conversation.harness)?;
     let key = ConversationKey::new(&config.conversation.id);
