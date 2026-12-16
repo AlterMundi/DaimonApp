@@ -122,7 +122,9 @@ a hung turn should be found sooner or later than that.
 
 A report that background work wrote outside any turn, and whose request the core
 cannot tell for certain, is sent to nobody: look for it in
-`conversations[].kept_texts` of `GET /v1/observe`. One held by a Stop is a
+`conversations[].kept_texts` of `GET /v1/observe`. The first one of a
+conversation gives its human one notice, left out where it could reveal one
+human's private work to another. A report held by a Stop is a
 pending delivery there, and a handover waits until it was published (Resume).
 
 The seed is read only when the conversation is created in the entry's store,

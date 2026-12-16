@@ -722,7 +722,8 @@ pub struct Delivery {
     /// When it was created.
     pub created_at: Timestamp,
     /// The id of the late text it publishes (#1680); then `turn` is the one
-    /// whose originals gave the destination and the audience.
+    /// that gave the destination and the audience. `kept:` and the
+    /// conversation on the one notice that a text was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late: Option<String>,
 }

@@ -9,12 +9,13 @@
 use std::collections::BTreeMap;
 
 use super::Core;
+use super::queue::admission;
 use super::turns::{authorized, surface_texts};
 use crate::contract::{AdapterEvent, SteerAck};
-use crate::ids::{ConversationId, OriginalId, SessionId, Timestamp, TurnId};
+use crate::ids::{ConversationId, DeliveryId, OriginalId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Audience, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason, KeptText,
-    ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
+    Audience, Author, ConsultationState, Delivery, DeliveryKind, EarlyStop, InterruptReason,
+    KeptText, ObligationState, Phase, ResultPart, ReturnAddress, Session, Surface, Turn,
 };
 
 /// A place to tell something: the destination and its audience, and the
@@ -286,6 +287,7 @@ impl Core {
                 });
                 self.put_conversation(conv);
                 self.count_late_text(conversation);
+                self.tell_kept(conversation);
             }
             (None, Some(_)) => self.count_late_text(conversation),
         }
@@ -305,17 +307,105 @@ impl Core {
                 DeliveryKind::Answer,
                 text,
             );
-            if let Some(mut d) = self.state.deliveries.get(&delivery).cloned() {
-                d.conversation = Some(conversation.clone());
-                d.late = Some(id.to_string());
-                self.put_delivery(d);
-            }
+            self.mark_late(&delivery, conversation, id.to_string());
         }
     }
 
-    /// The one address and audience this turn was asked from; `None` when
-    /// the turn is unknown, nobody's message started it, or its messages
-    /// came from different ones. Two messages of one place name neither.
+    fn mark_late(&mut self, delivery: &DeliveryId, conversation: &ConversationId, late: String) {
+        if let Some(mut d) = self.state.deliveries.get(delivery).cloned() {
+            d.conversation = Some(conversation.clone());
+            d.late = Some(late);
+            self.put_delivery(d);
+        }
+    }
+
+    /// Tells the conversation's human, once per conversation, that a text
+    /// was kept and where to read it; it waits like a late text.
+    fn tell_kept(&mut self, conversation: &ConversationId) {
+        let late = format!("kept:{conversation}");
+        let told = self
+            .state
+            .deliveries
+            .values()
+            .any(|d| d.late.as_ref() == Some(&late));
+        if told {
+            return;
+        }
+        let Some((address, audience)) = self.kept_told_at(conversation) else {
+            return;
+        };
+        let delivery = self.create_delivery(
+            None,
+            Vec::new(),
+            address,
+            audience,
+            0,
+            1,
+            DeliveryKind::Notice,
+            "[A background report was kept and not sent: I cannot tell for certain which request it belongs to. Read it in `kept_texts` of this conversation, at GET /v1/observe of the daimon's entry. Later ones are added there without another notice.]".into(),
+        );
+        self.mark_late(&delivery, conversation, late);
+    }
+
+    /// Where that notice is safe. With something private here the report may
+    /// be about it, so it goes only to that human, and only if nobody else
+    /// wrote here: to anyone else it would reveal that private work ran.
+    fn kept_told_at(&self, conversation: &ConversationId) -> Option<(ReturnAddress, Audience)> {
+        let here = || {
+            self.state
+                .originals
+                .values()
+                .filter(|o| &o.conversation == conversation)
+        };
+        let Some(private) = here().find(|o| matches!(o.audience, Audience::Human { .. })) else {
+            return Some((self.home_address(conversation)?, Audience::Everyone));
+        };
+        let Audience::Human { id: only } = &private.audience else {
+            return None;
+        };
+        let alone = here().all(|o| {
+            !matches!(&o.audience, Audience::Human { id } if id != only)
+                && !matches!(&o.author, Author::Human { id } if id != only)
+        });
+        let last = here()
+            .filter(|o| alone && o.author.is_human() && o.audience == private.audience)
+            .max_by(|a, b| admission(a).cmp(&admission(b)))?;
+        let address = ReturnAddress {
+            message: None,
+            ..last.return_address.clone()
+        };
+        Some((address, last.audience.clone()))
+    }
+
+    /// Where a goal continuation answers: where what it wrote was delivered,
+    /// or the conversation's home if all its humans write from one place.
+    fn continuation_at(&self, turn: &Turn) -> Option<(ReturnAddress, Audience)> {
+        let home = self.home_address(&turn.conversation)?;
+        let mut answered = self
+            .state
+            .deliveries
+            .values()
+            .filter(|d| d.turn.as_ref() == Some(&turn.id) && d.late.is_none());
+        if let Some(first) = answered.next() {
+            let (to, audience) = (&first.destination, &first.audience);
+            return answered
+                .all(|d| &d.destination == to && &d.audience == audience)
+                .then(|| (to.clone(), audience.clone()));
+        }
+        self.state
+            .originals
+            .values()
+            .filter(|o| o.conversation == turn.conversation && o.author.is_human())
+            .all(|o| {
+                let a = &o.return_address;
+                (a.surface, &a.conversation) == (home.surface, &home.conversation)
+            })
+            .then_some((home, Audience::Everyone))
+    }
+
+    /// The one address and audience this turn was asked from, or answers to
+    /// as a goal continuation; `None` when the turn is unknown or they are
+    /// not certain. Two messages of one place name neither.
     fn asked_from(
         &self,
         conversation: &ConversationId,
@@ -325,7 +415,10 @@ impl Core {
         if &turn.conversation != conversation {
             return None;
         }
-        let first = self.state.originals.get(turn.originals.first()?)?;
+        let Some(first) = turn.originals.first() else {
+            return self.continuation_at(turn);
+        };
+        let first = self.state.originals.get(first)?;
         let mut address = first.return_address.clone();
         for o in &turn.originals {
             let o = self.state.originals.get(o)?;

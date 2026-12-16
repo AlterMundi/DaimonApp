@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ControllerOp, Request, SteerAck};
+use daimon_core::contract::{AdapterEvent, ContinuationDecision, ControllerOp, Request, SteerAck};
 use daimon_core::ids::{HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, Author, ConsultScope, Delivery, DeliveryKind, InputKind, InterruptCause, ResultPart,
@@ -60,7 +60,7 @@ fn texts(s: &Sim) -> Vec<String> {
 /// Every late text with a destination, on any surface.
 fn published_late(s: &Sim) -> Vec<Delivery> {
     let mut all = s.obs().deliveries;
-    all.retain(|d| d.late.is_some());
+    all.retain(|d| d.late.is_some() && d.kind == DeliveryKind::Answer);
     all
 }
 
@@ -336,6 +336,8 @@ fn late_text_of_an_unknown_request_is_kept_and_shown_to_nobody() {
         (kept[0].id.as_str(), kept[0].text.as_str()),
         ("l1", "the job's report")
     );
+    // Even that it exists would tell one human of the other's private work.
+    assert_eq!(notices(&s), []);
     // The same text, once its request is known.
     late(&mut s, &sid, "l1", Some(&job), "the job's report");
     late(&mut s, &sid, "l1", Some(&job), "the job's report");
@@ -350,6 +352,104 @@ fn late_text_of_an_unknown_request_is_kept_and_shown_to_nobody() {
         }
     );
     assert_eq!(s.obs().conversations[0].kept_texts, []);
+}
+
+#[test]
+fn the_human_is_told_once_that_texts_are_kept() {
+    for private in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        if private {
+            say_private(&mut s, "a job");
+        } else {
+            s.say("c1", "a job");
+        }
+        s.serve(&sid, "started");
+        publish(&mut s);
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        publish(&mut s);
+        for id in ["l1", "l2", "l1"] {
+            late(&mut s, &sid, id, None, "secret words");
+        }
+        assert_eq!(shown(&s), [], "told while stopped");
+        let t = s.t();
+        s.core.resume(t, &c("c1")).unwrap();
+        let told: Vec<Delivery> = shown(&s)
+            .into_iter()
+            .filter(|d| d.text.contains("kept_texts"))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(!told[0].text.contains("secret words"));
+        assert_eq!(told[0].kind, DeliveryKind::Notice);
+        assert_eq!(told[0].destination.message, None);
+        assert_eq!(told[0].audience != Audience::Everyone, private);
+        publish(&mut s);
+        late(&mut s, &sid, "l3", None, "more");
+        assert_eq!(shown(&s), []);
+        assert_eq!(s.obs().conversations[0].kept_texts.len(), 3);
+    }
+}
+
+#[test]
+fn late_text_of_a_goal_continuation_goes_where_it_answers() {
+    for (answer, moved) in [(true, true), (false, false), (false, true)] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        let t = s.t();
+        s.core
+            .set_goal(t, &c("c1"), "finish it".into(), human())
+            .unwrap();
+        let goal_revision = s.obs().goals[0].revision;
+        s.event(
+            &sid,
+            AdapterEvent::ContinuationRequest {
+                request: RequestId::new("r"),
+                goal_revision,
+            },
+        );
+        let Some(Request::Continuation {
+            decision: ContinuationDecision::Continue { turn },
+            ..
+        }) = s.take_request(&sid, |r| matches!(r, Request::Continuation { .. }))
+        else {
+            panic!("not continued");
+        };
+        if answer {
+            s.complete(&sid, &turn, "left it running");
+        } else {
+            s.outcome(&sid, &turn, TurnResult::Completed { parts: Vec::new() });
+        }
+        if moved {
+            s.say_as(
+                "c1",
+                "from elsewhere",
+                Surface::Web,
+                InputKind::Text,
+                human(),
+                Audience::Everyone,
+            );
+        }
+        late(&mut s, &sid, "l1", Some(&turn), "the report");
+        let written = published_late(&s);
+        // It wrote nothing, and its humans write from two places: kept.
+        assert_eq!(written.len(), usize::from(answer || !moved));
+        for d in written {
+            assert_eq!(d.destination.surface, Surface::Telegram);
+            assert_eq!(d.destination.message, None);
+            assert_eq!(d.audience, Audience::Everyone);
+            if answer {
+                let all = s.obs().deliveries;
+                let own = all.iter().find(|d| d.text == "left it running").unwrap();
+                assert_eq!(
+                    (&own.destination, &own.audience),
+                    (&d.destination, &d.audience)
+                );
+            }
+        }
+    }
 }
 
 #[test]

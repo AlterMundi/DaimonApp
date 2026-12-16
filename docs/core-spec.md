@@ -730,11 +730,17 @@ keep their own words.
 interrupt or woken by its own background work, is published as its own text
 (`late_text {id, turn?, text}`), once per id, where the request that started the
 work is answered and for its audience. When that request is not certain (the
-adapter cannot name the turn, the turn is a goal continuation, or its messages
-came from different destinations), nothing is guessed: the text is kept under
+adapter cannot name the turn, or its messages came from different
+destinations), nothing is guessed: the text is kept under
 its id on the conversation, published nowhere, and shown by `observe` as
 `conversations[].kept_texts` (`GET /v1/observe` of the entry); the same id
-reported again with its turn publishes it. It answers nothing and starts no
+reported again with its turn publishes it. A goal continuation's late text goes
+where its own answers went (with none, to the conversation's home if its humans
+all write from one place). The first kept text of a conversation gives one
+notice, which says where to read it and nothing about it, at the conversation's
+home; where a message here was private it goes only to that human, and not at
+all if someone else wrote here too, since it would reveal that private work
+ran. It waits as a late text does. A late text answers nothing and starts no
 turn. While the conversation is stopped or paused by the brake it waits for the
 human, checked again when a surface takes it to send; a handover does not let it
 out, and is not at rest until it was published. With no outside input, `automatic_limit` of them pause the conversation. The adapter keeps them in its journal and sends
