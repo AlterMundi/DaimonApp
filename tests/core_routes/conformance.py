@@ -50,6 +50,7 @@ def main():
             failed |= bool(bad)
             print(f"{'FAIL' if bad else 'PASS'} {route:16} passed {counts['passed']:2} failed {counts['failed']:2} skipped {counts['skipped']:2}", flush=True)
             if bad:
+                print('failed:', ', '.join(summary[route]['failures']) or 'the suite itself')
                 print(text[-4000:])
     if report:
         pathlib.Path(report).write_text(json.dumps(summary, indent=1))

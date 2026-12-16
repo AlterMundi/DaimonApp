@@ -35,7 +35,12 @@ cannot act out.
    mirrored into the thread's native goal held `paused`, so Codex's own
    goal runner never starts a turn; the thread going idle after a turn is
    the point where the adapter asks the core, and a granted continuation is
-   started with `turn/start`. A native turn nobody started is interrupted
+   started with `turn/start`. Codex 0.177.4 and 0.178.0 report that idle
+   status before the turn's own end; the adapter asks once, after the end,
+   whichever comes first. They interrupt a running turn when their input
+   closes, so it stays open until the turn ended (point 9). They refuse an MCP tool that would need an approval under
+   `never`, so the controller tools carry annotations saying they touch only
+   the core's own records (#1633). A native turn nobody started is interrupted
    at once and the goal paused again; the model completing or replacing its
    goal natively becomes the session's controller call.
 3. **Claude, one adapter, two modes.** `sdk` drives Claude Code over
@@ -59,7 +64,7 @@ cannot act out.
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing
    into the console is reported as an attributed original
-   (`external_writer`). A console turn running when a worker restarts is
+   (`external_writer`). A console outlives a worker that crashed: its turn is
    awaited (`recover-wait-ms`) and then reported by the next worker.
 4. **Codex behind the contract** (goal handling in point 2): one `codex app-server` per session over
    standard I/O; `thread/start` or `thread/resume`, `turn/start`,
@@ -76,7 +81,7 @@ cannot act out.
    `session/set_config_option` and images, and it also wakes by itself between
    prompts. ACP marks no end for such a turn: it is over after 3 s without
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
-   waits. Its text belongs to the one turn that ran tools since the process
+   waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
    owner. Only its exact quota sentence, before any activity, is a refusal
    that may be sent again.
@@ -97,6 +102,32 @@ cannot act out.
    profile whose harness may also start servers of its own refuses the list
    (Antigravity: refuses to start where it would find any)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
+9. **The worker that holds a session's lock owns its live turn, also when the
+   core restarts** (#1633, `adapters/kit/src/driver/owner.rs`). It is the one
+   process that holds the harness's input, sees the turn end and can write its
+   outcome, in every adapter; another owner would need to take over pipes it
+   does not have. So the host leaves a worker with a running turn alone, the
+   worker keeps the turn until its outcome is in the journal, and then it
+   leaves. The next worker waits for the lock; meanwhile it tells the core
+   that the turn shows work, so the silence deadline stands for it, and it
+   passes a Stop or a deadline on through the socket the lock file names, for
+   that session and turn only. A harness that does not stop in 4 s is ended by
+   its owner. An owner that does not answer is ended by the next worker with
+   everything below it: that exact process (number, start time and boot), seen
+   to end. So is a harness that outlived its worker. The core says "Stopped"
+   only when the next worker opened the session, or reports the outcome.
+   With no core for 30 min and nothing from the harness, the turn is stopped.
+   While its core is away, the session's controller calls are refused at once,
+   the stop hooks and tool calls the harness holds are let go, and no tool is
+   refused, and nothing steered, for first words that nobody can read (#1687).
+   The supervisor of `agent-sdk` is part of the harness here: it lives as long
+   as its worker keeps the turn, and what ends an owner, or the harness it left,
+   ends the supervisor and all below it. The bridge proves a Stop, or ends
+   Claude, within 3 s, before the worker's own 4 s.
+
+   A service manager that kills the whole control group cuts the turn anyway:
+   a unit of the new core needs `KillMode=process`, or a stop only when no turn
+   runs.
 
 ## Consequences
 

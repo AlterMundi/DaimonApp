@@ -756,13 +756,6 @@ impl Backend for Acp {
         Some(self.user_count)
     }
 
-    fn client_gone(&mut self, _kit: &mut Kit) -> bool {
-        if let Some(p) = self.proc.as_mut() {
-            p.close_input();
-        }
-        true
-    }
-
     fn shutdown(&mut self, _kit: &mut Kit) {
         if let Some(mut p) = self.proc.take() {
             p.finish(1_000);

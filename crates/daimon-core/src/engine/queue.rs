@@ -269,6 +269,11 @@ impl Core {
             .filter(|t| t.session == session.id && t.state == TurnState::Recovering)
             .map(|t| t.id.clone())
             .collect();
+        let stopping: Vec<TurnId> = self
+            .live_turns()
+            .filter(|t| recovering.contains(&t.id) && t.interrupt_requested.is_some())
+            .map(|t| t.id.clone())
+            .collect();
         self.send(
             &session.id,
             Request::Open {
@@ -282,6 +287,9 @@ impl Core {
                 recovering,
             },
         );
+        for turn in stopping {
+            self.send(&session.id, Request::Interrupt { turn });
+        }
         if let Some(link) = self.links.get_mut(&session.id) {
             link.open_sent = true;
         }

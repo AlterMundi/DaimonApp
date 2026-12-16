@@ -400,11 +400,20 @@ def bridge_killed(w, extra='', victim=parent):
 
 
 def adapter_closed(w):
-    """The adapter's own end, with a turn that does not finish by itself."""
+    """The core goes away and the turn does not finish by itself: the adapter
+    keeps it, with Claude and its tool, until the next one asks for its end."""
     claude, tool = tool_running(w)
-    w.close()
-    until(f'Claude {claude} outlived the adapter', lambda: not running(claude), 2)
-    until(f'the tool {tool} outlived the adapter', lambda: not running(tool), 2)
+    native = next(e['native_session'] for e in w.seen if e.get('event') == 'opened')
+    w.p.stdin.close()
+    time.sleep(3)
+    assert w.p.poll() is None and running(claude) and running(tool), 'a restart of the core cut the turn'
+    after = Worker(TARGET, 'claude-agent-sdk', native=native, root=w.root)
+    try:
+        after.opened()  # it recovers no turn: nobody waits for this one
+        assert not running(claude) and not running(tool), 'opened beside the Claude before it'
+        assert w.p.wait(5) is not None
+    finally:
+        after.close()
 
 
 def bridge_killed_eof(w):
@@ -432,10 +441,12 @@ def supervisor_killed(w):
     claude, tool = tool_running(w, ',eof_exit')
     bridge = parent(claude)
     os.kill(parent(bridge), signal.SIGKILL)
+    w.send({'op': 'interrupt', 'turn': 't1'})
     w.close()
     until('something outlived its owner', lambda: not any(map(running, (bridge, claude, tool))), 3)
 
 
+TARGET = sys.argv[1] if len(sys.argv) > 1 else 'target/debug'
 BOTH = ('claude-agent-sdk', 'claude-sdk')
 BRIDGE = ('claude-agent-sdk',)
 DEFAULT_MODE = {'options': ['permission-mode=default']}
@@ -467,7 +478,7 @@ CHECKS = [
     ('8 a killed bridge takes Claude and its tool', bridge_killed, BRIDGE, {}),
     *[(f'8 the same when Claude leaves first ({i})', bridge_killed_eof, BRIDGE, {}) for i in range(1, 9)],
     ('8 a killed Claude takes its tool', claude_killed, BRIDGE, {}),
-    ('8 a closed adapter takes Claude and its tool', adapter_closed, BRIDGE, {}),
+    ('8 a closed adapter keeps its turn until the next one ends it', adapter_closed, BRIDGE, {}),
     ('8 a killed adapter takes Claude and its tool', adapter_killed, BRIDGE, {}),
     ('8 the same when Claude leaves first', adapter_killed_eof, BRIDGE, {}),
     ('8 a killed supervisor leaves nothing', supervisor_killed, BRIDGE, {}),

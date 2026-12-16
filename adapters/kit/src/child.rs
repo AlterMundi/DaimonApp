@@ -270,9 +270,9 @@ impl Proc {
             .is_ok()
     }
 
-    /// Closes the process's input (end of the client).
-    pub fn close_input(&mut self) {
-        self.stdin = None;
+    /// Its process number.
+    pub fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Its number, while it is not reaped.

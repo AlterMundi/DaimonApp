@@ -58,6 +58,16 @@ K18 A Codex that runs no hook of ours is steered instead: it speaks, works
     on, and nothing is refused (#1687).
 K19 The console's stop hook runs before its transcript holds the last message
     of a turn that had already spoken: the outcome carries both, once (#1687).
+K20 A thread still held by the app-server of a worker that died is waited for
+    (Codex: "already has an active writer"); any other refusal fails the open.
+K21 The worker whose core died keeps its turn. A frozen one is ended, with its
+    harness, before the next worker opens, and the turn it ran never ends
+    later; one that still has a core is never ended, whatever the next asks.
+K22 A harness that outlives its killed worker is ended before the next worker
+    opens; so is a turn that the new core does not know.
+K23 Codex's requests to approve a command or a file change are declined.
+K24 While no core hears it, nobody can read the first words: a turn that its
+    worker keeps is refused no tool for them, none waits, and it is not steered.
 K25 With an owner's list Antigravity gets the servers of it, and permission for
     their tools only, whether it calls them by name or through call_mcp_tool;
     where it would start servers of its own it is not started (#1629, #1620).
@@ -68,8 +78,9 @@ K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
 K28 What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
-    waits for its end, and an interrupt takes that prompt back; text cut by the
-    end of the adapter is kept. Goose and Muse are as before (#1629).
+    waits for its end, also when the core died meanwhile, and an interrupt takes
+    that prompt back; text cut by the end of the adapter is kept. Goose and Muse
+    are as before (#1629).
 K29 Antigravity's quota refusal is told with its reset, from the refusal or from
     `agy usage`; after any activity, or with another error, nothing is sent
     again by itself (#1629).
@@ -84,6 +95,7 @@ import os
 import pathlib
 import queue
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -135,9 +147,6 @@ class Worker:
             self.p.wait(10)
         except Exception:  # noqa: BLE001
             self.p.kill()
-
-
-ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
 
 
 def open_req(ws, native=None, conversation='c'):
@@ -842,6 +851,172 @@ def k19():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k20():
+    def body(w, state, ws, native):
+        for r in turn('t1', 'One'):
+            w.send(r)
+        assert w.wait('outcome', 10), 'no outcome'
+        w.close()
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('3')
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send(open_req(str(ws), native))
+            got = again.wait('opened', 10)
+            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
+def ends(state):
+    """The marked turns that a fixture harness ran to their end."""
+    path = pathlib.Path(state) / 'soak-events.jsonl'
+    return [e for e in map(json.loads, path.read_text().splitlines()) if e['kind'] == 'terminal'] if path.exists() else []
+
+
+def started_at(pid):
+    """When this process started; None when it does not run."""
+    try:
+        fields = pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except OSError:
+        return None
+    return None if fields[0] == 'Z' else fields[19]
+
+
+def below(pid):
+    """Every process below this one, with its start."""
+    found = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True).stdout.split()
+    return [x for c in found for x in [(c, started_at(c)), *below(c)]]
+
+
+def left(tree):
+    return [pid for pid, start in tree if start and started_at(pid) == start]
+
+
+def left_turn(route, text, body):
+    """A worker runs a turn; `body` gets it, what opens the next worker, the
+    state directory and the native session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-left-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    workers = [Worker(route, state, 'h')]
+    a = workers[0]
+    try:
+        a.send(open_req(str(ws)))
+        native = a.wait('opened', 30)['native_session']
+        submit(a, 't1', text)
+        end = time.time() + 10
+        while not (root / 'state' / 'soak-events.jsonl').exists():
+            assert time.time() < end, f'{route}: the turn did not start'
+            time.sleep(0.05)
+
+        def following(recovering, stop=False):
+            b = Worker(route, state, 'h')
+            workers.append(b)
+            b.send({**open_req(str(ws), native), 'recovering': recovering})
+            if stop:
+                b.send({'op': 'interrupt', 'turn': 't1'})
+            return b
+        body(a, following, state)
+    finally:
+        for w in workers:
+            if w.p.poll() is None:
+                w.p.send_signal(signal.SIGCONT)
+                w.close()
+        subprocess.run(['pkill', '-f', state], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k21():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+        def frozen(a, following, state, route=route):
+            tree = below(a.p.pid)
+            a.p.send_signal(signal.SIGSTOP)
+            a.p.stdin.close()
+            b = following(['t1'], stop=True)
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            got = b.wait('opened', 15)
+            assert got and got['recovered'][0]['outcome'] is None, f'{route}: {got}'
+            assert a.p.poll() == -signal.SIGKILL, f'{route}: the owner was left: {a.p.poll()}'
+            assert not left(tree), f'{route}: opened beside {left(tree)}'
+            time.sleep(7)
+            assert not ends(state), f'{route}: the turn went on after its stop'
+        left_turn(route, 'Work [fixture:slow=8000,soak=frozen]', frozen)
+
+    def attached(a, following, state):
+        b = following(['t1'], stop=True)
+        out = a.wait('outcome', 20)
+        assert out and out['result']['result'] == 'completed', f'a live owner was disturbed: {out}'
+        assert b.wait('opened', 1) is None, 'opened beside a live owner'
+        a.close()
+        assert b.wait('opened', 10), 'never opened'
+    left_turn('codex', 'Work [fixture:slow=9000,soak=attached]', attached)
+
+
+def k22():
+    def killed(a, following, state):
+        tree = below(a.p.pid)
+        a.p.kill()
+        a.p.wait()
+        time.sleep(0.5)
+        assert left(tree), 'the fixture did not outlive its worker'
+        b = following(['t1'])
+        assert b.wait('opened', 10), 'did not open'
+        assert not left(tree), f'opened beside the harness of a dead worker: {left(tree)}'
+        time.sleep(5)
+        assert not ends(state), 'the turn of a dead worker went on'
+    # Under the supervisor the whole tree is the harness, as without it.
+    for route in ('acp-qwen', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=5000,soak=killed,deaf]', killed)
+
+    def unknown(a, following, state):
+        a.p.stdin.close()
+        b = following([])
+        assert b.wait('opened', 5), 'waited for a turn nobody asks for'
+        assert not ends(state)
+    for route in ('acp-qwen', 'claude-agent-sdk'):
+        left_turn(route, 'Work [fixture:slow=8000,soak=unknown]', unknown)
+
+
+def k23():
+    def body(w, state, ws, native):
+        submit(w, 't1', 'Try [fixture:approval]')
+        assert w.wait('outcome', 15), 'no outcome'
+        said = [m['result'] for m in json.loads((pathlib.Path(state) / 'approval.json').read_text())]
+        assert said == [{'decision': 'decline'}] * 2, said
+    codex_turns(body)
+
+
+def k24():
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-minimax'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k24-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        a = Worker(route, state, 'h')
+        b = None
+        try:
+            a.send(open_req(str(ws)))
+            native = a.wait('opened', 30)['native_session']
+            # The core dies with its commit: the tool is called after that.
+            submit(a, 't1', 'Build [fixture:work_first=mute,slow=1500]')
+            a.p.stdin.close()
+            assert a.p.wait(15) == 0, f'{route}: {a.p.returncode}'
+            b = Worker(route, state, 'h')
+            b.send({**open_req(str(ws), native), 'recovering': ['t1']})
+            got = b.wait('opened', 30)
+            assert got and (got['recovered'][0]['outcome'] or {}).get('result') == 'completed', f'{route}: {got}'
+            did = [e for p in pathlib.Path(state).glob('native-*.json') for e in json.loads(p.read_text()).get('effects', [])]
+            assert did and did[0]['refusals'] == 0, f'{route}: {did}'
+            assert not steers(state), f'{route}: {steers(state)}'
+        finally:
+            for w in (a, b):
+                if w and w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 class Agy:
     """One adapter of the route with its state, and what its agent recorded."""
 
@@ -860,12 +1035,14 @@ class Agy:
             self.w.close()
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def open(self, native=None, extra=None):
+    def open(self, native=None, extra=None, recovering=(), then=()):
         if self.w:
             self.w.close()
         with open(self.root / 'stderr', 'a') as err:
             self.w = Worker(self.route, str(self.state), 'h', self.extra if extra is None else extra, err)
-        self.w.send(open_req(str(self.ws), native))
+        self.w.send({**open_req(str(self.ws), native), 'recovering': list(recovering)})
+        for request in then:
+            self.w.send(request)
         got = []
         end = time.time() + 20
         while time.time() < end and not any(e['event'] in ('opened', 'open_failed') for e in got):
@@ -1042,6 +1219,38 @@ def k28_cut():
         assert a.late() == [('t1', 'Looking'), ('t1', 'Cut')], a.late()
 
 
+def k28_kept():
+    """The core dies with a prompt waiting for the agent's own turn."""
+    def left(a, native, tid, text, then=()):
+        a.submit(tid, text)
+        time.sleep(0.5)
+        owner, a.w = a.w, None
+        try:
+            owner.p.stdin.close()
+            a.seen.clear()
+            got = a.open(native, recovering=[tid], then=then)
+            assert owner.p.wait(1) == 0, 'the owner did not leave by itself'
+        finally:
+            owner.close()
+        a.watch(0.5)
+        return got['recovered'][0]['outcome']
+
+    with Agy() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Remind me [fixture:background=200,wake_slow=2500,wake_text=Time is up]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = left(a, native, 't2', 'Another thing')
+        assert got and got['result'] == 'completed' and 'Another thing' in answer(got)[0], got
+        assert a.late() == [('t1', 'Looking'), ('t1', 'Time is up')], a.late()
+        assert [p['joined'] for p in a.record()['prompts']] == [False, False], 'the prompt went into the agent\'s own turn'
+
+        a.run('t3', 'Again [fixture:background=200,wake_slow=20000]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = left(a, native, 't4', 'Never mind', [{'op': 'interrupt', 'turn': 't4'}])
+        assert got and got['result'] == 'interrupted', got
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+
+
 def k29():
     soon, later = int(time.time()) + 3600, int(time.time()) + 7200
     def utc(t):
@@ -1107,11 +1316,17 @@ def main():
                      ('K17 an agent that can only be steered is asked for words once, then the core is told', k17),
                      ('K18 a Codex without our hook is steered for its words', k18),
                      ('K19 the last message of a console that stops before writing it is kept', k19),
+                     ('K20 a thread its last app-server still holds is waited for', k20),
+                     ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
+                     ('K22 nothing a dead worker or core left works beside the next worker', k22),
+                     ('K23 a Codex approval request is declined', k23),
+                     ('K24 a turn whose core died is refused no tool and asked for no words', k24),
                      ('K25 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k25),
                      ('K26 Antigravity has its identity at system rank, also after a resume', k26),
                      ('K27 Antigravity runs the chosen model and effort', k27),
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
+                     ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
                      ('K30 images reach Antigravity', k30)]:
         if not name.startswith(only):
