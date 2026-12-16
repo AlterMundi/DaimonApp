@@ -656,9 +656,20 @@ quoted reply, voice transcript, file); only the turn's own outcome closes it
 to steering (F13). *Result*: `completed`,
 `refused_before_work(reason, reset?)`, `interrupted` or `uncertain`, written
 once; no later writer replaces a proven result with `uncertain` (F10). The
-result describes the harness only. *Delivery*: one per destination and per
-published part, with its own receipt; a partially published answer is a
-delivery state (that delivery stays uncertain), not a result, and it never
+result describes the harness only. Its text is kept, returned, exported and
+delivered whole (#1637): no hop of the core or its adapters shortens it; a
+surface's length limit splits it into ordered parts. When the harness
+stopped the answer before its end (an output or request limit, a refusal),
+the adapter reports it beside the result (`stopped_early {reason,
+can_continue}`, optional, contract 1.5), never inside the text. What the
+worker declared is read from the authored text alone; then the status is
+rendered for whoever receives the answer, as a notice of its own or after the
+returned text, and only a limit is said to have more: the continuation handle
+is the same conversation. Stopped with no text, a consultation or a session
+request returns the status, and a human original stays open with a notice that
+says why. A notice about an original is for that original's audience only. Any bound added later must reach the receiver the same way.
+*Delivery*: one per destination and per published part, with its own receipt;
+a partially published answer is a delivery state (that delivery stays uncertain), not a result, and it never
 stops the conversation from admitting originals or the human from stopping
 it. A quota exhausted after acceptance or after a tool ran is not
 `refused_before_work`: account, session, effects and observed spend are kept

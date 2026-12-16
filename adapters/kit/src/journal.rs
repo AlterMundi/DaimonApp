@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use daimon_core::contract::{RecoveredTurn, SteerAck};
 use daimon_core::ids::{AttemptId, TurnId};
-use daimon_core::model::TurnResult;
+use daimon_core::model::{EarlyStop, TurnResult};
 use serde::{Deserialize, Serialize};
 
 /// One attempt handed to the harness.
@@ -45,6 +45,9 @@ pub struct JTurn {
     pub outcome: Option<TurnResult>,
     /// The outcome was never sent to the core.
     pub unreported: bool,
+    /// The harness stopped the completed outcome early (#1637).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
 }
 
 /// The journal.
@@ -151,6 +154,7 @@ impl Journal {
                 .filter_map(|a| a.ack.map(|ack| (a.attempt.clone(), ack)))
                 .collect(),
             outcome: t.outcome.clone(),
+            stopped_early: t.stopped_early.clone(),
         }
     }
 }

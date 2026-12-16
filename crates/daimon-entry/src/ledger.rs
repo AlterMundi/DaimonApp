@@ -14,16 +14,14 @@
 //!   same return. A stop withdraws the requests first: a later answer is
 //!   suppressed.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use daimon_core::CoreError;
 use daimon_core::engine::Incoming;
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId};
-use daimon_core::model::{
-    Audience, Author, ConsultationState, DeliveryKind, InputKind, ReturnAddress, Surface,
-};
+use daimon_core::model::{Audience, Author, ConsultationState, InputKind, ReturnAddress, Surface};
+use daimon_core::observe::{LogicalAnswer, Observation};
 use daimon_engine_flag::{
     ConversationKey, Engine, EntryPoint, EventKind, IngressKind, Obligation, ObligationEvent,
 };
@@ -145,87 +143,68 @@ pub(crate) fn disposition(
     Some((kind, body.trim().to_string()))
 }
 
-type Answer = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    BTreeMap<String, Vec<(u32, u32, String, String)>>,
-);
+/// The event one logical answer is: its kind, its id's suffix and its body.
+/// The disposition is read from the authored text alone; the harness's
+/// status (#1637) is rendered after it, only for an answer that is returned.
+fn event(
+    answer: &LogicalAnswer,
+    obligation: &str,
+    instruction: &str,
+    original: &str,
+) -> Option<(EventKind, String, Value)> {
+    let (kind, body) = disposition(&answer.text(), obligation, instruction, original)?;
+    let parts: Vec<Value> = answer
+        .parts
+        .iter()
+        .map(|(id, text)| json!({"delivery": id, "text": text}))
+        .collect();
+    let mut value = json!({
+        "text": answer.rendered(&body), "parts": parts, "history": format!("core:{original}"),
+    });
+    if let Some(stopped) = &answer.stopped_early {
+        value["stopped_early"] = json!(stopped);
+    }
+    Some((kind, format!("{}:{}", kind.as_str(), answer.result), value))
+}
 
 /// Executor: one event per logical answer to an attributed request.
 fn emit(handle: &HostHandle, flag: &Flag) {
-    let answered: Vec<Answer> = call(handle, |core, _| {
-        let view = core.observe();
-        view.originals
-            .iter()
-            .filter_map(|o| {
-                let instruction = o
-                    .dedup
-                    .as_deref()?
-                    .strip_prefix("instruction:")?
-                    .to_string();
-                let Author::Module { name } = &o.author else {
-                    return None;
-                };
-                let (obligation, requester) = obligation_of(name)?;
-                let mut results: BTreeMap<String, Vec<_>> = BTreeMap::new();
-                for d in view
-                    .deliveries
-                    .iter()
-                    .filter(|d| d.kind == DeliveryKind::Answer && d.covers.contains(&o.id))
-                {
-                    let result = d.turn.as_ref().map_or(&d.id.0, |t| &t.0).clone();
-                    results.entry(result).or_default().push((
-                        d.part,
-                        d.parts,
-                        d.id.0.clone(),
-                        d.text.clone(),
-                    ));
-                }
-                Some((
-                    obligation,
-                    requester,
-                    o.conversation.0.clone(),
-                    instruction,
-                    o.id.0.clone(),
-                    results,
-                ))
-            })
-            .collect()
-    })
-    .unwrap_or_default();
-    for (obligation, requester, executor, instruction, original, results) in answered {
+    if let Some(view) = call(handle, |core, _| core.observe()) {
+        emit_answers(&view, flag);
+    }
+}
+
+fn emit_answers(view: &Observation, flag: &Flag) {
+    for original in &view.originals {
+        let Some(instruction) = original
+            .dedup
+            .as_deref()
+            .and_then(|d| d.strip_prefix("instruction:"))
+        else {
+            continue;
+        };
+        let Author::Module { name } = &original.author else {
+            continue;
+        };
+        let Some((obligation, requester)) = obligation_of(name) else {
+            continue;
+        };
         let o = Obligation {
             id: obligation.clone(),
             requester: ConversationKey::new(&requester),
-            executor: ConversationKey::new(&executor),
-            instruction: instruction.clone(),
+            executor: ConversationKey::new(original.conversation.as_str()),
+            instruction: instruction.to_string(),
             author: json!({"kind": "session_request", "from": requester}),
             state: "open".into(),
             epoch: String::new(),
         };
-        for (result, mut parts) in results {
-            parts.sort();
-            if parts.len() != parts[0].1 as usize {
-                continue;
-            }
-            let joined = parts
-                .iter()
-                .map(|p| p.3.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let Some((kind, body)) = disposition(&joined, &obligation, &instruction, &original)
+        for answer in view.logical_answers(&original.id) {
+            let Some((kind, suffix, body)) =
+                event(&answer, &obligation, instruction, original.id.as_str())
             else {
                 continue;
             };
-            let event = format!("{obligation}:{}:{result}", kind.as_str());
-            let parts: Vec<Value> = parts
-                .iter()
-                .map(|p| json!({"delivery": p.2, "text": p.3}))
-                .collect();
-            let body = json!({"text": body, "parts": parts, "history": format!("core:{original}")});
+            let event = format!("{obligation}:{suffix}");
             if let Some(Err(e)) = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(&obligation, &event, kind, &body, Engine::New, now())
@@ -419,8 +398,17 @@ fn forward(handle: &HostHandle, config: &Config, flag: &Flag) {
 }
 
 #[cfg(test)]
+#[path = "../../daimon-core/tests/common/early_stop_cases.rs"]
+mod early_stop_cases;
+
+#[cfg(test)]
+#[path = "../../daimon-core/tests/common/mod.rs"]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use daimon_engine_flag::FlagStore;
 
     #[test]
     fn the_obligation_and_its_requester_come_from_the_author() {
@@ -448,5 +436,34 @@ mod tests {
         );
         let uncovered = "ok\n<daimon-result>{\"requests\":[\"r1\"],\"covered\":[\"x\"],\"completed\":[\"r1\"]}</daimon-result>";
         assert_eq!(disposition(uncovered, "r1", "i1", "o1"), None);
+    }
+
+    /// #1637: each case goes from the core's outcome to the shared ledger;
+    /// the status never changes the authored answer's disposition, and the
+    /// raw parts stay as evidence.
+    #[test]
+    fn an_early_stop_keeps_the_authored_disposition_through_the_ledger() {
+        for (authored, kind, text) in early_stop_cases::CASES {
+            let mut s = sim::Sim::new();
+            let sid = s.conversation("100:8", "h");
+            s.session_request("100:8", "what do you know?");
+            let (turn, _) = s.start(&sid);
+            s.stop_early(&sid, &turn, *authored, early_stop_cases::STOP);
+            let Ok(store) = FlagStore::memory() else {
+                panic!("no flag store");
+            };
+            let flag = Flag(std::sync::Mutex::new(store));
+            emit_answers(&s.obs(), &flag);
+            emit_answers(&s.obs(), &flag);
+            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+                panic!("the ledger cannot be read");
+            };
+            assert_eq!(events.len(), usize::from(kind.is_some()), "{authored:?}");
+            let Some(e) = events.first() else { continue };
+            assert_eq!(Some(e.kind.as_str()), *kind, "{authored:?}");
+            assert_eq!(e.body["text"].as_str(), *text);
+            assert_eq!(e.body["stopped_early"]["reason"], early_stop_cases::STOP.0);
+            assert_eq!(e.body["parts"][0]["text"].as_str(), *authored);
+        }
     }
 }

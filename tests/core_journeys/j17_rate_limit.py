@@ -25,6 +25,15 @@ def rate_limit_stops_every_writer():
         e.wait('both answered', lambda o: all((e.telegram_original(o, u) or {}).get('outcome') == 'settled'
                                               for u in (ua, ub)), timeout=20)
         e.wait('both replies visible', lambda o: len([m for m in e.bot.sent if m.get('x_kind') == 'answer']) >= 2)
+
+        def rewritten():
+            with e.bot.lock:
+                reactions = [w for w in e.bot.writes if w['x_method'] == 'setMessageReaction']
+            refused = {w['original'] for w in reactions if w['x_limited']}
+            return any(w['original'] in refused for w in reactions if not w['x_limited'])
+        # It follows the replies by some milliseconds: both can be visible
+        # before it is written.
+        e.wait('the refused reaction written again', lambda o: rewritten())
         with e.bot.lock:
             writes = list(e.bot.writes)
         limited = [w for w in writes if w['x_limited']]

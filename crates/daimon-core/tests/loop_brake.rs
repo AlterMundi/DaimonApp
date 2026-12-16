@@ -129,6 +129,7 @@ fn work_times(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>) {
                     }],
                 },
                 ran_tool,
+                stopped_early: None,
             },
         );
     }
@@ -733,6 +734,7 @@ fn a_corrected_continuation_is_not_idle() {
                     }],
                 },
                 ran_tool: Some(false),
+                stopped_early: None,
             },
         );
         if ack == SteerAck::Declined {

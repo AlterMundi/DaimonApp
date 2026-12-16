@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use daimon_adapter_kit::{Backend, End, Journal, Kit, Msg, Native, OpenReq, Proc, SteerAnswer};
 use daimon_core::contract::{Capabilities, InterruptSupport};
 use daimon_core::ids::AttemptId;
-use daimon_core::model::Spend;
+use daimon_core::model::{EarlyStop, Spend};
 use serde_json::{Value, json};
 
 const START: Duration = Duration::from_secs(60);
@@ -383,7 +383,13 @@ impl Backend for Acp {
             }
             out.push(Native::Ended(match v["result"]["stopReason"].as_str() {
                 Some("cancelled") => End::Interrupted,
-                Some(_) => End::Completed,
+                Some("end_turn") => End::Completed,
+                // The answer was cut at the source, never a whole one (#1637).
+                // Only the two limits leave something to continue.
+                Some(reason) => End::Incomplete(EarlyStop {
+                    reason: reason.into(),
+                    can_continue: matches!(reason, "max_tokens" | "max_turn_requests"),
+                }),
                 None => End::Failed("no stop reason".into()),
             }));
         }

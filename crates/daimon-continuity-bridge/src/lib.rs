@@ -741,12 +741,32 @@ fn instruction_settles(core: &ConversationBundle, old: &Value, o: &Value, instr:
     daimon_core::declaration::completes(&answers(core, orig), &[instr, orig], &requests)
 }
 
-/// The answer as history keeps it: what a person could read, no declaration.
+/// The harness's early stop of the turn that answered an original (#1637).
+fn stopped_early(core: &ConversationBundle, id: &str) -> Option<daimon_core::model::EarlyStop> {
+    let covers = |d: &&Value| {
+        d["covers"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == id))
+    };
+    let turns = core.docs.get("turn")?;
+    core.docs
+        .get("delivery")?
+        .values()
+        .filter(|d| d["kind"] == "answer" && covers(d))
+        .filter_map(|d| turns.get(d["turn"].as_str()?)?.get("stopped_early"))
+        .find_map(|s| serde_json::from_value(s.clone()).ok())
+}
+
+/// The answer as history keeps it: what a person could read, no declaration,
+/// then the harness's status when it stopped the answer early.
 fn answer_of(core: &ConversationBundle, id: &str) -> String {
-    let parts: Vec<_> = answers(core, id)
+    let mut parts: Vec<_> = answers(core, id)
         .iter()
         .map(|t| daimon_core::declaration::strip(t))
         .collect();
+    if !parts.is_empty() {
+        parts.extend(stopped_early(core, id).map(|s| s.notice(true)));
+    }
     parts.join("\n\n")
 }
 
@@ -1398,6 +1418,7 @@ fn carry_more(
             // a stop recorded there already ended its chain on that side.
             goal_revision: None,
             chain_revoked: false,
+            stopped_early: None,
             opened_at: opened,
             id: ConsultationId::new(format!("c-{id}")),
             from: ConversationId::new(key("caller_chat", "caller_topic")),

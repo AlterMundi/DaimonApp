@@ -637,7 +637,7 @@ impl Core {
                     if here.state == ConsultationState::Open
                         && matches!(theirs.state, ConsultationState::Returned { .. })
                     {
-                        forward.push((here.id.clone(), theirs.result));
+                        forward.push((here.id.clone(), theirs.result, theirs.stopped_early));
                     }
                 } else if !ahead {
                     continue;
@@ -665,8 +665,8 @@ impl Core {
             }
             // The consulted side answered on the other engine: the return
             // is queued here for its owner, exactly as a local answer.
-            for (cid, result) in forward {
-                core.consultation_return(&cid, &result);
+            for (cid, result, stopped) in forward {
+                core.consultation_return(&cid, &result, stopped);
             }
             for cid in revoked {
                 if let Some(mut c) = core.state.consultations.get(&cid).cloned() {
