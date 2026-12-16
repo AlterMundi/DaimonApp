@@ -1109,21 +1109,22 @@ class Journal:
         self.rows = []
 
     def poll(self):
+        """The new complete rows, one by one. `offset` is the end of the last row
+        handed out, so a turn that closes halfway accounts for no row it did
+        not take: the forwarder starts there."""
         if not self.path.exists():
-            return []
+            return
         with open(self.path, "rb") as stream:
             stream.seek(self.offset)
             raw = stream.read(16 * 1024 * 1024)
-        end = raw.rfind(b"\n") + 1
-        self.offset += end
-        fresh = []
-        for line in raw[:end].splitlines():
+        for line in raw[:raw.rfind(b"\n") + 1].splitlines(keepends=True):
+            self.offset += len(line)
             try:
-                fresh.append(json.loads(line))
+                row = json.loads(line)
             except ValueError:
                 continue
-        self.rows.extend(fresh)
-        return fresh
+            self.rows.append(row)
+            yield row
 
 
 def text_of(row):
@@ -1947,6 +1948,13 @@ def await_workspace(console, workspace, limit=None):
 
 def idle_now(console):
     return not console.working()
+
+
+def command_ready(console):
+    """Whether a command can be typed right now: Claude idle, no dialog, and
+    its composer on screen without any draft."""
+    screen = console.screen()
+    return "❯" in screen and not (live_working(screen) or blocking_dialog(screen) or composer_draft(screen))
 
 
 def permission_modal(screen):
@@ -3753,6 +3761,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     root_seen = False
     goal_verified = False
     goal_cleared = False
+    goal_finished = False
     clear_attempt = None
     checkpoint_at = time.monotonic()
     checkpoint_text = ""
@@ -3775,12 +3784,28 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     deadline = time.monotonic() + TURN_DEADLINE_SECONDS
     boundary_at = None
     last_accepted_at = 0.0
+
+    def goal_settling():
+        """The goal's own terminal is confirmed and every steer is answered.
+        What follows in the transcript (the report of a background task) is not
+        this turn's: it is left to the forwarder and never reopens the goal."""
+        return (goal_condition is not None and transcript_finished_at is not None
+                and set(submitted_steers).issubset(published_steers.union(answered_steers)))
+
     try:
         try:
             if "nativeGoalRearm" in start:
                 expected = start["nativeGoalRearm"] or {}
                 if not goal_condition or goal_guard.rearm_superseded(
                         console.state, transcript, {**expected, "condition": goal_condition}):
+                    return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
+                if not command_ready(console):
+                    # Claude works or somebody is writing: type nothing and ask
+                    # again later; the forwarder waits for an idle, empty console.
+                    goal_guard.request_rearm(console.state, {
+                        "condition": goal_condition,
+                        "id": expected.get("goalId") or (goal_guard.goal_state(transcript) or {}).get("id"),
+                        "offset": expected.get("offset", journal.offset)}, tried=True)
                     return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
             if command_turn:
                 console.command(packet)
@@ -3857,7 +3882,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                             "reason": "console_correction_write_unconfirmed"})
             if listener is not None and listener in ready:
                 bridge.serve()
-            for row in journal.poll():
+            for row in () if goal_settling() else journal.poll():
                 if decider is not None:
                     decider.observe(row, native)
                 superseded = replies.observe(row, native)
@@ -3883,7 +3908,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         submitted_control = None
                 if goal_condition and native_goal_set(row, native, goal_condition):
                     goal_verified = True
-                    goal_cleared = False
+                    goal_cleared = goal_finished = False
                     if not root_seen and observe:
                         cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                     root_seen = True
@@ -3996,17 +4021,21 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     elif row.get("type") == "system":
                         if (row.get("subtype") == "stop_hook_summary" and parent
                                 and parent in {final_answer_id, final_goal_status_id, final_prompt_snapshot_id}
-                                and (not goal_condition or final_goal_status_id or goal_cleared)
+                                and (not goal_condition or final_goal_status_id or goal_cleared or goal_finished)
                                 and row.get("preventedContinuation") is False):
                             final_summary_id = row.get("uuid")
                         elif (final_summary_id and row.get("subtype") == "turn_duration"
                               and parent == final_summary_id):
                             transcript_finished_at = time.monotonic()
+                            # A later steer's reply does not have to meet it again.
+                            goal_finished = goal_condition is not None
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
                     if found and found.group(1).strip():
                         last_text = found.group(1).strip()
+                if goal_settling():
+                    break
             if published_steers - released_steers:
                 # A published answer no longer holds the turn's tools.
                 release_steer_replies(console.state, published_steers)
@@ -4144,8 +4173,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
     finally:
         try:
-            size = transcript.stat().st_size if transcript.exists() else 0
-            (console.state / "forward-from").write_text(str(size))
+            # Only rows this turn read are its own; the forwarder takes the rest.
+            (console.state / "forward-from").write_text(str(journal.offset))
             (console.state / "turn-active").unlink()
         except FileNotFoundError:
             pass

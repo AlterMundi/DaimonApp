@@ -1373,11 +1373,14 @@ def out_of_turn_blocked(state_dir, transcript):
 REARM = "goal-rearm.json"
 
 
-def request_rearm(state_dir, goal):
-    """Ask the console forwarder to have Gateway re-arm this exact goal."""
+def request_rearm(state_dir, goal, tried=False):
+    """Ask the console forwarder to have Gateway re-arm this exact goal;
+    `tried` waits one retry interval first."""
     try:
         record = {"operation": str(uuid.uuid4()), "condition": goal["condition"],
                   "goalId": goal.get("id"), "offset": goal["offset"], "at": int(time.time())}
+        if tried:
+            record["triedAt"] = record["at"]
         path = Path(state_dir) / REARM
         temporary = path.with_name(f"{REARM}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(record))

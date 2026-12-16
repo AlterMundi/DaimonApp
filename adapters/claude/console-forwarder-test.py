@@ -642,6 +642,23 @@ class GoalRearm(unittest.TestCase):
                                                call=unexpected, now=1001))
         self.assertFalse((self.state / forwarder.REARM).exists())
 
+    def test_a_queued_human_prompt_supersedes_a_rearm_and_an_attributed_one_does_not(self):
+        for text, calls in (("[Gateway original h]\nPará.", 0),
+                            ("[Gateway original s]\n[attributed session context]\nResult", 1),
+                            ("<task-notification>done</task-notification>", 1)):
+            self.request()
+            self.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt": text}})
+            asked = []
+            forwarder.rearm_step(self.state, "100", "7", "gw", "cfg", console=self.Idle(),
+                                 call=lambda *a: asked.append(a) or {"rearmed": True}, now=1001)
+            self.assertEqual(len(asked), calls, text)
+            self.assertFalse((self.state / forwarder.REARM).exists())
+
+    def test_a_draft_below_an_empty_first_line_holds_the_console(self):
+        rule = "─" * 20
+        self.assertFalse(forwarder.idle_with_empty_composer(f"{rule}\n❯ \n  second line\n{rule}\n"))
+        self.assertTrue(forwarder.idle_with_empty_composer(f"{rule}\n❯ \n{rule}\n  4 background agents"))
+
     def test_a_pending_rearm_does_not_wait_for_background_work(self):
         self.request()
         console = self.Idle()

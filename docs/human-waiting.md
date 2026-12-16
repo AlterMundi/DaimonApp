@@ -239,7 +239,15 @@ continuation, a restart, a hook). For the own topic (no `selector`):
   and rechecks before writing to the console. A stale request must not
   replace a held or superseded goal. Active background work holds ordinary
   continuations, but not a re-arm: a step the goal asked for and Gateway
-  refused for lack of a turn gets its turn while that work runs.
+  refused for lack of a turn gets its turn while that work runs. A human
+  prompt queued since the request supersedes it too; attributed inputs and
+  notifications do not. Right before typing, the worker checks again that
+  Claude is idle and its composer empty; otherwise it types nothing, leaves
+  the draft alone and requests the re-arm again for later.
+- Background work can report at any moment of a re-armed turn. Once the goal's
+  own terminal is confirmed the turn reads no further, and it leaves the
+  forwarder every row it did not read (`forward-from`), so the goal's answer
+  and an independent report each reach the topic once, in either order.
 - `clear`, `complete` and `set` go to Gateway when a turn is open. When
   Gateway admits them it records, types and announces them as before, and the
   hold applies at once. When Gateway refuses (a Coordinated Stop holds the

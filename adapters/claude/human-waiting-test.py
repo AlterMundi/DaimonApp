@@ -1051,6 +1051,32 @@ class Guard(unittest.TestCase):
         # One refused step is one re-arm: the next Stop waits for the background work again.
         self.assertEqual(hook.stop_decision(event, state, background=busy)["decision"], "goal_background_work")
 
+    def test_each_refused_step_is_one_rearm_and_fast_relaunches_still_stop(self):
+        # The complete Stop hook: a goal whose every turn ends in a fresh refusal.
+        self.transcript.write_text(json.dumps(goal_rows("finish", uid="g1")) + "\n")
+        (self.state / "transcript-path").write_text(str(self.transcript))
+
+        def round_(second):
+            at = f"2026-12-16T10:{second // 60:02}:{second % 60:02}Z"
+            with self.transcript.open("a") as stream:
+                stream.write(json.dumps({"type": "assistant", "uuid": str(uuid4()), "timestamp": at, "message": {
+                    "stop_reason": "end_turn", "content": [{"type": "text", "text": f"Step {second}."}]}}) + "\n")
+            mcp.record_out_of_turn(self.state / "controller.sock",
+                                   {"name": "interaction_controller", "arguments": {"operation": "session_request"}})
+            return self.stop()["stopReason"]
+        seen = set()
+        for number in range(4):
+            self.assertIn("needs a Gateway turn", round_(number * 60))
+            seen.add(json.loads((self.state / "goal-rearm.json").read_text())["operation"])
+            self.assertFalse((self.state / "out-of-turn-blocked.json").exists())
+        self.assertEqual(len(seen), 4)
+        (self.state / "goal-rearm.json").unlink()
+        reasons = [round_(600 + number) for number in range(8)]
+        self.assertIn("relaunching itself", reasons[-1])
+        (self.state / "goal-rearm.json").unlink()
+        self.assertIn("relaunching itself", round_(609))
+        self.assertFalse((self.state / "goal-rearm.json").exists())
+
     def test_installed_hooks_run_no_interpreter_when_nobody_waits(self):
         sys.modules.pop("console_worker", None)
         try:

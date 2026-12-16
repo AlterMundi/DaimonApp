@@ -764,7 +764,9 @@ def idle_with_empty_composer(screen):
         return False
     if "❯" not in screen:
         return False
-    draft = screen.rsplit("❯", 1)[-1].split("\n", 1)[0]
+    after = screen.rsplit("❯", 1)[-1]
+    parts = re.split(r"(?m)^─{16,}\s*$", after, maxsplit=1)  # The separator under the composer.
+    draft = parts[0] if len(parts) > 1 else after.split("\n", 1)[0]
     return not draft.strip()
 
 
