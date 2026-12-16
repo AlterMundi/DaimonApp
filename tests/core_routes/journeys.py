@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """M3 parity journeys on each production adapter's route, through the test
 entry and the new core (core-spec §2.1, M3 gate): J4 in both directions
-between Claude and Codex, and J8 to J15 per route (J6 needs the attention
+between Claude and Codex, and J8 to J18 per route (J6 needs the attention
 module, M4). Outcomes only, observed on the fake surfaces, the fixture
 harnesses' native records and the core's observation view.
 
 usage: journeys.py TARGET_DIR [route...]
 """
 import json
+import os
 import pathlib
 import sys
 import time
@@ -426,6 +427,93 @@ def j16_wakes(route):
             e.close()
 
 
+# ---- J18: after a person's message, words before work (#1687) ---------------
+REFUSES = ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex')
+STEERS = ('claude-sdk', 'claude-agent-sdk', 'codex', 'acp-minimax')
+NO_ANSWER_YET = 'there is no answer to it yet'
+RULE = '[Before any tool call'
+
+
+def j18(route):
+    """What the person sees, and when: the fake bot's clock against the
+    native record of when each tool had its effect."""
+    e = entry(route, attention={'heartbeat': [], 'heartbeat_ms': 0})
+    clock = time.time() - time.monotonic()
+
+    def effects(name):
+        return [x for r in records(e) for x in r.get('effects', []) if x['for'] == name]
+
+    def seen(needle, place=TOPIC):
+        return [m for m in e.bot.messages(*place) if needle in m.get('text', '')]
+
+    def ask(name, mode, place=TOPIC, more=''):
+        u, m = e.bot.send(*place, f'{name} [fixture:work_first={mode},tool_ms=1200{more}]')
+        obs = tg_settled(e, u)
+        e.wait('the answer published', lambda _: [m for m in seen(name, place) if 'Reply:' in m['text']])
+        assert e.telegram_original(obs, u)['answers'] == 1, name
+        return m, effects(name), seen(f'Understood: {name}', place), seen(NO_ANSWER_YET, place)
+
+    try:
+        # A model that says what it will do: the person reads it before the
+        # work has any effect, at the place they wrote.
+        m, did, words, told = ask('Paint it', 'speak')
+        assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+        assert did and words[0]['t'] + clock < did[0]['t'], f'the words came after the work: {words} {did}'
+        assert did[0]['refusals'] == 0 and not told, (did, told)
+
+        # One that goes straight to its tools speaks first once it is refused
+        # (two tools at once are one refusal), or once it is steered.
+        for name, mode, tools in (('Build it', 'obey', 1), ('Test it', 'parallel', 2)):
+            m, did, words, told = ask(name, mode, OTHER)
+            if route in REFUSES:
+                assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+                assert len(did) == tools and all(x['refusals'] == 1 for x in did), did
+                assert words[0]['t'] + clock < did[0]['t'], f'the words came after the work: {words} {did}'
+                assert not told, told
+            elif route in STEERS:
+                assert len(words) == 1 and words[0]['t'] + clock < did[-1]['t'], (words, did)
+                assert not told, told
+
+        # One that never speaks is not held for ever: the system says so.
+        m, did, words, told = ask('Say nothing', 'mute', GENERAL)
+        assert did and did[0]['refusals'] == (2 if route in REFUSES else 0), did
+        assert not words and len(told) == 1, (words, told)
+        assert told[0]['reply_parameters']['message_id'] == m, told
+
+        # A turn nobody asked for works as before.
+        item = e.attention('topic', 'alert', 'a1', 'Look around [fixture:work_first=mute]')['original']
+        e.wait_outcome(lambda o: next((x for x in o['originals'] if x['id'] == item), None), 'settled', 20)
+        did = effects('[alert] Look around')
+        assert len(did) == 1 or route not in REFUSES, did
+        assert did and all(x['refusals'] == 0 for x in did) and not seen(NO_ANSWER_YET), did
+        inputs = [h['text'] for r in records(e) for h in r['history']]
+        assert all((RULE in t) == ('Look around' not in t) for t in inputs if 'fixture:' in t), inputs
+
+        # A correction that enters the running turn is owed its own words.
+        if route in STEERS:
+            u, _ = e.bot.send(*TOPIC, 'Long job [fixture:work_first=speak,tool_ms=100,slow=3000]')
+            assert shown(e, TOPIC, 'Understood: Long job'), 'no words for the first message'
+            time.sleep(0.5)
+            m, did, words, told = ask('In red', 'obey')
+            assert [(t['via'], t['state']) for t in e.telegram_original(e.observe(), u + 1)['attempts']] == [('steer', 'incorporated')]
+            assert len(words) == 1 and words[0]['reply_parameters']['message_id'] == m, words
+            assert words[0]['t'] + clock < did[-1]['t'], (words, did)
+            if route in REFUSES:
+                assert did[0]['refusals'] == 1, did
+            assert not told, told
+        check_j1_invariants(e, e.observe())
+
+        # What was told is not told again after the Gateway process dies.
+        u, _ = e.bot.send(*TOPIC, 'Then restart [fixture:work_first=speak,tool_ms=1500]')
+        assert shown(e, TOPIC, 'Understood: Then restart', 20)
+        e.restart()
+        e.wait('an end', lambda o: e.telegram_original(o, u)['outcome'] in ('settled', 'interrupted', 'uncertain'), 25)
+        time.sleep(1)
+        assert len(seen('Understood: Then restart')) == 1, 'told twice across a restart'
+    finally:
+        e.close()
+
+
 # ---- M4: the console's evidence that its external writer yielded ------------
 def console_socket(e, conv):
     """The conversation's console tmux socket, named as the adapter kit
@@ -563,7 +651,10 @@ def main():
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
-                  (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r))]
+                  (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r)),
+                  (f'J18 {r}', lambda r=r: j18(r))]
+    only = os.environ.get('CORE_JOURNEY_CASE')
+    cases = [c for c in cases if not only or only in c[0]]
     failed = []
     results = {}
     for name, fn in cases:

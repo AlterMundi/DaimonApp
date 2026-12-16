@@ -65,7 +65,8 @@ class Worker:
         return ev['native_session']
 
     def history(self):
-        return [h['text'].removeprefix('human:1: ') for p in self.state.glob('native-*.json') for h in json.loads(p.read_text())['history']]
+        # Without the rule the kit adds for the model (#1687).
+        return [h['text'].removeprefix('human:1: ').split('\n[Before any tool call')[0] for p in self.state.glob('native-*.json') for h in json.loads(p.read_text())['history']]
 
     def run(self, tid, text, timeout=15):
         self.send(*turn(tid, text))

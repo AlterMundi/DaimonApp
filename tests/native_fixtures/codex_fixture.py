@@ -14,7 +14,10 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark, strip, working
+from directives import Native, compose, controller, first_work, parse, soak_mark, strip, working
+
+
+HOOK_KEY, HOOK_HASH = '/<session-flags>/config.toml:pre_tool_use:0:0', 'sha256:fixture'
 
 
 def merge(below, above):
@@ -53,6 +56,15 @@ class AppServer:
         self.thread = None
         self.mcp = None
         self.cwd = os.getcwd()
+        # One command hook before each tool, as `-c hooks.PreToolUse=...`
+        # gives it: it runs only in a thread that trusts its hash.
+        self.hook = None
+        for a in argv:
+            # A Codex without hooks: the state directory says so.
+            if a.startswith('hooks.PreToolUse=') and not (pathlib.Path(state) / 'no-hooks').exists():
+                self.hook = json.loads(a.split('command=', 1)[1].rsplit(',timeout', 1)[0])
+        self.trusted = False
+        self.steps = 0
 
         def reader():
             for line in sys.stdin:
@@ -139,6 +151,8 @@ class AppServer:
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
+        state = (params.get('config') or {}).get('hooks.state') or {}
+        self.trusted = state.get(HOOK_KEY, {}).get('trusted_hash') == HOOK_HASH
         self.use_servers(servers, params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access')
         if params.get('cwd'):
             self.cwd = params['cwd']
@@ -158,6 +172,10 @@ class AppServer:
             p = msg.get('params') or {}
             if method == 'initialize':
                 self.ok(msg, {'userAgent': 'codex-fixture'})
+            elif method == 'hooks/list':
+                hooks = [{'key': HOOK_KEY, 'eventName': 'preToolUse', 'command': self.hook, 'source': 'sessionFlags',
+                          'currentHash': HOOK_HASH, 'trustStatus': 'untrusted'}] if self.hook else []
+                self.ok(msg, {'data': [{'cwd': self.cwd, 'hooks': hooks, 'warnings': [], 'errors': []}]})
             elif method == 'config/read':
                 # A project not trusted yet is a layer, not in effect.
                 user, project, _ = self.ambient(p.get('cwd') or self.cwd)
@@ -267,6 +285,44 @@ class AppServer:
         self.save()
         self.note('item/completed', {'turnId': turn['id'], 'item': item, 'completedAtMs': int(time.time() * 1000)})
 
+    def first_work(self, turn, d, text):
+        """As codex-cli 0.177.4 does: a refused call is no item, and the
+        step's token usage comes after its parallel hooks."""
+        def allowed(tool):
+            if not (self.hook and self.trusted):
+                return True
+            r = subprocess.run(['/bin/sh', '-c', self.hook], capture_output=True, text=True, env={}, input=json.dumps({
+                'session_id': self.thread['id'], 'turn_id': turn['id'], 'hook_event_name': 'PreToolUse',
+                'tool_name': 'Bash', 'tool_input': {'command': 'true'}, 'tool_use_id': tool}))
+            out = json.loads(r.stdout).get('hookSpecificOutput', {}) if r.stdout.strip() else {}
+            return out.get('permissionDecision') != 'deny'
+
+        def start(tools, step):
+            tools = [f'{t}-{uuid.uuid4()}' for t in tools]
+            ran = [t for t in tools if allowed(t)]
+            for t in ran:
+                self.note('item/started', {'turnId': turn['id'], 'item': {'type': 'commandExecution', 'id': t}})
+            self.note('thread/tokenUsage/updated', {'turnId': turn['id'], 'tokenUsage': {}})
+            return ran
+
+        def asked():
+            # Nothing refuses: the steer may come while the tool runs.
+            end = time.monotonic() + 0.3
+            while time.monotonic() < end:
+                msg = self.get(0.02)
+                if isinstance(msg, dict) and msg.get('method') == 'turn/steer':
+                    s = ''.join(i.get('text', '') for i in msg['params'].get('input', []))
+                    self.native.received('steer', s)
+                    self.ok(msg, {'turnId': turn['id']})
+                    return True
+                if msg is not None:
+                    self.deferred.append(msg)
+            return False
+        first_work(self.native, d, text,
+                   lambda t: self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': t, 'phase': 'commentary'}),
+                   start, lambda t: self.item(turn, {'type': 'commandExecution', 'id': t, 'status': 'completed'}),
+                   None if self.hook and self.trusted else asked)
+
     def finish(self, turn, status, error=None):
         turn['status'] = status
         if error:
@@ -335,6 +391,7 @@ class AppServer:
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
+        self.first_work(turn, d, text)
         command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
         if d.get('long_tool'):
             self.note('item/started', {'turnId': tid, 'item': command})
@@ -376,6 +433,7 @@ class AppServer:
                 self.save()
                 if not d.get('steer_silent'):
                     self.ok(msg, {'turnId': tid})
+                self.first_work(turn, parse(s), s)
                 continue
             self.deferred.append(msg)
         if d.get('long_tool'):

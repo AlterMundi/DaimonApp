@@ -23,10 +23,20 @@ pub struct Console {
     survived: bool,
     pub transcript: Option<String>,
     offset: u64,
-    stops: HashMap<String, Sender<Value>>,
-    parts_since_prompt: usize,
+    /// The stop and tool hooks that wait for their answer.
+    held: HashMap<String, Sender<Value>>,
+    /// The text of the messages since the prompt, without its spaces.
+    since_prompt: String,
+    /// The answer a stop hook gave before the transcript did.
+    from_stop: Option<String>,
     seq: u64,
     ticks: u32,
+}
+
+/// A text without its spaces: a message of several blocks is one text in the
+/// stop hook and several in the transcript.
+fn packed(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 fn quote(s: &str) -> String {
@@ -304,7 +314,7 @@ impl Console {
             // dialog would hold it before any hook runs.
             "skipDangerousModePermissionPrompt": true,
             "hooks": {
-            "SessionStart": hook("SessionStart"), "UserPromptSubmit": hook("UserPromptSubmit"), "Stop": hook("Stop") } });
+            "SessionStart": hook("SessionStart"), "UserPromptSubmit": hook("UserPromptSubmit"), "PreToolUse": hook("PreToolUse"), "Stop": hook("Stop") } });
         let path = kit.args.state_dir.join(format!(
             "console-{}.json",
             daimon_adapter_kit::journal::safe(&native)
@@ -456,7 +466,7 @@ impl Console {
                     out.push(Native::Ended(End::Interrupted));
                 }
                 Some("user") if !text.trim().is_empty() => {
-                    self.parts_since_prompt = 0;
+                    self.since_prompt.clear();
                     out.push(Native::Prompted(text));
                 }
                 Some("assistant") if e["isApiErrorMessage"] == true => {
@@ -483,8 +493,11 @@ impl Console {
                     }
                     let has_text = !text.trim().is_empty();
                     if has_text {
-                        self.parts_since_prompt += 1;
-                        out.push(Native::Part(text));
+                        let packed = packed(&text);
+                        if self.from_stop.take().as_ref() != Some(&packed) {
+                            self.since_prompt += &packed;
+                            out.push(Native::Part(text));
+                        }
                     }
                     // A thinking-only entry can carry end_turn before the
                     // text is written: only an answer with text ends the turn.
@@ -524,20 +537,24 @@ impl Console {
                 let _ = reply.send(json!({}));
             }
             "Stop" => {
-                // The hook may run before the transcript holds the answer.
-                if self.parts_since_prompt == 0
-                    && let Some(text) = input["last_assistant_message"]
-                        .as_str()
-                        .filter(|t| !t.trim().is_empty())
+                // The hook may run before the transcript holds the answer,
+                // also after other messages of the turn (#1687).
+                if let Some(text) = input["last_assistant_message"]
+                    .as_str()
+                    .filter(|t| !self.since_prompt.ends_with(&packed(t)))
                 {
+                    self.from_stop = Some(packed(text));
                     out.push(Native::Part(text.to_string()));
                 }
-                self.parts_since_prompt = 0;
-                self.seq += 1;
-                let token = format!("stop-{}", self.seq);
-                self.stops.insert(token.clone(), reply);
-                out.push(Native::StopHook(token));
+                self.since_prompt.clear();
+                out.push(Native::StopHook(self.hold(reply)));
             }
+            // A subagent speaks to nobody: its tools are not held.
+            "PreToolUse" if input["agent_id"].is_null() => out.push(Native::ToolAsk {
+                // The transcript may still show the message before this one.
+                step: None,
+                token: self.hold(reply),
+            }),
             _ => {
                 let _ = reply.send(json!({}));
             }
@@ -545,12 +562,26 @@ impl Console {
         out
     }
 
-    pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
-        if let Some(reply) = self.stops.remove(token) {
-            let output =
-                prompt.map_or(Value::Null, |p| json!({ "decision": "block", "reason": p }));
+    fn hold(&mut self, reply: Sender<Value>) -> String {
+        self.seq += 1;
+        let token = format!("hook-{}", self.seq);
+        self.held.insert(token.clone(), reply);
+        token
+    }
+
+    fn release(&mut self, token: &str, output: &Value) {
+        if let Some(reply) = self.held.remove(token) {
             let _ = reply.send(json!({ "output": output }));
         }
+    }
+
+    pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
+        let output = prompt.map_or(Value::Null, |p| json!({ "decision": "block", "reason": p }));
+        self.release(token, &output);
+    }
+
+    pub fn answer_tool(&mut self, token: &str, refuse: Option<&str>) {
+        self.release(token, &bridge::tool_answer(refuse));
     }
 
     pub fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {

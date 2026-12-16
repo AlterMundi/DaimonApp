@@ -592,7 +592,7 @@ fn web(
             flag::handover(handle, op, &json!({ "conversation": conv }))
         }
         ("GET", ["v1", "conversations", id, "messages"]) => {
-            let list: Vec<WebMessage> = history
+            let mut list: Vec<WebMessage> = history
                 .lock()
                 .map(|h| {
                     h.iter()
@@ -601,6 +601,16 @@ fn web(
                         .collect()
                 })
                 .unwrap_or_default();
+            // What was told while the turn ran became (part of) the answer
+            // at its end (#1687): the client reads it as it is now.
+            if list.iter().any(|m| m.kind == "progress") {
+                let now = call(handle, |core, _| core.observe().deliveries).unwrap_or_default();
+                for m in list.iter_mut().filter(|m| m.kind == "progress") {
+                    if let Some(d) = now.iter().find(|d| d.id.0 == m.delivery) {
+                        *m = web_message(d);
+                    }
+                }
+            }
             ok(&json!({ "messages": list }))
         }
         ("POST", ["v1", "conversations", id, "control"]) => {

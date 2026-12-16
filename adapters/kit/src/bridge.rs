@@ -93,6 +93,22 @@ pub fn call(path: &Path, request: &Value, connect_ms: u64) -> Result<Value, Stri
     serde_json::from_str(&line).map_err(|e| e.to_string())
 }
 
+/// The command line that runs the hook helper for an event.
+pub fn hook_command(helper: &str, socket: &Path, event: &str) -> String {
+    [helper, "--hook", &socket.display().to_string(), event]
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .join(" ")
+}
+
+/// A `PreToolUse` hook's answer, the same for Claude Code and Codex: refuse
+/// the tool call with this reason, or say nothing about it.
+pub fn tool_answer(refuse: Option<&str>) -> Value {
+    refuse.map_or(Value::Null, |reason| {
+        json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse",
+            "permissionDecision": "deny", "permissionDecisionReason": reason } })
+    })
+}
+
 /// The hook helper: reads the hook input on standard input, asks the
 /// adapter and prints its answer for the harness. A hook that cannot reach
 /// the adapter prints nothing: the harness goes on as if no hook ran.

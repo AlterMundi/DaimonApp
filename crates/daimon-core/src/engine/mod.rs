@@ -17,6 +17,7 @@ mod deadline;
 mod handover;
 mod queue;
 mod turns;
+mod words;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

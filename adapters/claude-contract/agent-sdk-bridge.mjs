@@ -15,7 +15,8 @@
 //   end of input                      hooks settle, the running turn ends (see `closeInput`)
 //
 //   SDK -> bridge                     bridge -> adapter
-//   Stop / UserPromptSubmit hooks     control_request hook_callback ("stop", "prompt")
+//   Stop / UserPromptSubmit / PreToolUse hooks
+//                                     control_request hook_callback ("stop", "prompt", "tool")
 //   every native message              written as is, in order
 //
 // Permissions stay with Claude Code's own policy: no canUseTool is given, so
@@ -267,6 +268,7 @@ async function run(o) {
     return new Promise((resolve) => { pending.set(id, resolve); });
   };
   const hooks = {
+    PreToolUse: [{ hooks: [hook('tool')] }],
     Stop: [{ hooks: [hook('stop')] }],
     UserPromptSubmit: [{ hooks: [hook('prompt')] }],
   };
