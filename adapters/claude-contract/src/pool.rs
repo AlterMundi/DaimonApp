@@ -45,21 +45,28 @@ pub struct Session<'a> {
     pub human: bool,
 }
 
-/// A seat that is out `until` then (seconds since the epoch).
+/// An account that is out `until` then (seconds since the epoch). Its name is
+/// opaque and stays with it where the pool names its slots anew or moves it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Out {
+    account: String,
+    until: u64,
+}
+
+/// Where Claude runs.
+#[derive(PartialEq, Eq)]
+struct Seat {
     slot: String,
     directory: String,
-    until: u64,
+    account: String,
 }
 
 pub struct Pool {
     file: String,
     broker: String,
     home: String,
-    /// The seat Claude runs on: its slot and its directory.
-    seat: Option<(String, String)>,
+    seat: Option<Seat>,
     /// What the provider said of this seat's windows, not recorded yet.
     windows: Vec<Value>,
     /// The seats that are out and that the pool has not recorded yet.
@@ -148,15 +155,14 @@ impl Pool {
             seen["status"] = json!("rejected");
             seen["resetsAt"] = json!(until);
         }
-        if let (Some(until), Some((slot, directory)), true) =
+        if let (Some(until), Some(Seat { account, .. }), true) =
             (until, &self.seat, paid || info["status"] == "rejected")
         {
-            if let Some(o) = self.out.iter_mut().find(|o| o.slot == *slot) {
+            if let Some(o) = self.out.iter_mut().find(|o| o.account == *account) {
                 o.until = until.max(o.until);
             } else {
                 self.out.push(Out {
-                    slot: slot.clone(),
-                    directory: directory.clone(),
+                    account: account.clone(),
                     until,
                 });
             }
@@ -180,7 +186,7 @@ impl Pool {
         };
         let kept: Vec<Out> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         for o in kept {
-            if self.out.iter().all(|mine| mine.slot != o.slot) {
+            if self.out.iter().all(|mine| mine.account != o.account) {
                 self.out.push(o);
             }
         }
@@ -206,7 +212,7 @@ impl Pool {
         self.windows.clear();
         let recorded = answer["recorded"].as_array().cloned().unwrap_or_default();
         if !recorded.is_empty() {
-            self.out.retain(|o| !recorded.contains(&json!(o.slot)));
+            self.out.retain(|o| !recorded.contains(&json!(o.account)));
             if let Err(e) = self.keep() {
                 // It is told once more.
                 eprintln!("the limit of the seat: {e}");
@@ -216,7 +222,7 @@ impl Pool {
     }
 
     fn request(&self, take: &Value) -> Value {
-        json!({ "directory": self.seat.as_ref().map(|s| &s.1), "windows": self.windows,
+        json!({ "directory": self.seat.as_ref().map(|s| &s.directory), "windows": self.windows,
                 "out": self.out, "take": take })
     }
 
@@ -258,7 +264,9 @@ impl Pool {
                 json!({ "refused": "what is known of the seats cannot be read" })
             }
         };
-        let (Some(slot), Some(directory)) = (answer["slot"].as_str(), answer["directory"].as_str())
+        let text = |field: &str| answer[field].as_str().map(String::from);
+        let (Some(slot), Some(directory), Some(account)) =
+            (text("slot"), text("directory"), text("account"))
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
             eprintln!("no Claude seat: {why}");
@@ -270,7 +278,7 @@ impl Pool {
             });
         };
         // What this seat may report must have where to stay before it runs.
-        let unrecorded = self.out.iter().any(|o| o.slot == slot);
+        let unrecorded = self.out.iter().any(|o| o.account == account);
         if let Err(e) = self.keep() {
             eprintln!("no Claude seat: {}: {e}", self.kept.display());
             return Err((RefusalReason::Unavailable, None));
@@ -279,12 +287,16 @@ impl Pool {
             eprintln!("no Claude seat: the pool did not record that {slot} is out");
             return Err((RefusalReason::Unavailable, None));
         }
-        let seat = (slot.to_string(), directory.to_string());
+        let seat = Seat {
+            slot,
+            directory,
+            account,
+        };
         let moved = self.seat.as_ref() != Some(&seat);
         if moved {
-            eprintln!("Claude seat: {slot}");
+            eprintln!("Claude seat: {}", seat.slot);
             args.env.retain(|(k, _)| k != CONFIG_DIR);
-            args.env.push((CONFIG_DIR.into(), directory.into()));
+            args.env.push((CONFIG_DIR.into(), seat.directory.clone()));
             self.seat = Some(seat);
         }
         Ok((moved, answer["transcript"].as_str().map(String::from)))
