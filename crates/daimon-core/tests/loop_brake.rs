@@ -8,11 +8,11 @@ mod common;
 use common::{Sim, c, caps, config, human};
 use daimon_core::contract::{
     AdapterEvent, Capabilities, ContinuationDecision, ContinuationRefusal, ControllerOp,
-    ControllerReply, Request,
+    ControllerRefusal, ControllerReply, Request, SteerAck,
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, TurnResult, Visibility,
+    ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -45,19 +45,46 @@ fn op(s: &mut Sim, sid: &SessionId, turn: &TurnId, op: ControllerOp) -> Controll
     }
 }
 
+fn consult_c2() -> ControllerOp {
+    ControllerOp::Consult {
+        to: c("c2"),
+        question: "and now?".into(),
+        scope: ConsultScope::Conversation,
+        visibility: Visibility::Private,
+    }
+}
+
 fn consult(s: &mut Sim, sid: &SessionId, turn: &TurnId) {
-    let reply = op(
-        s,
-        sid,
-        turn,
-        ControllerOp::Consult {
-            to: c("c2"),
-            question: "and now?".into(),
-            scope: ConsultScope::Conversation,
-            visibility: Visibility::Private,
-        },
-    );
+    let reply = op(s, sid, turn, consult_c2());
     assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// A call with the session's own capability, which names no turn.
+fn by_token(s: &mut Sim, op: ControllerOp) -> ControllerReply {
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let reply = s.core.controller(t, &token, op).unwrap();
+    s.drain();
+    reply
+}
+
+/// A second conversation c1 may consult.
+fn consultable(s: &mut Sim) -> SessionId {
+    let beta = s.conversation("c2", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    beta
+}
+
+/// The transport publishes what is pending, notices or the rest.
+fn publish(s: &mut Sim, notices: bool) {
+    for d in s.core.pending_deliveries(Surface::Telegram) {
+        if (d.kind == DeliveryKind::Notice) == notices {
+            let t = s.t();
+            s.core.delivery_sending(t, &d.id).unwrap();
+            s.core.delivery_published(t, &d.id, None).unwrap();
+        }
+    }
 }
 
 /// The harness asks to continue the current goal; the turn, or the refusal.
@@ -109,13 +136,9 @@ fn work_times(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>) {
 
 /// The session replaces its goal from outside any turn.
 fn set_own_goal(s: &mut Sim) {
-    let token = s.core.controller_token(&c("c1")).unwrap();
-    let t = s.t();
     let objective = "my own idea".into();
-    s.core
-        .controller(t, &token, ControllerOp::GoalSet { objective })
-        .unwrap();
-    s.drain();
+    let reply = by_token(s, ControllerOp::GoalSet { objective });
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
 }
 
 fn paused(s: &Sim) -> Option<String> {
@@ -354,14 +377,15 @@ fn a_fan_out_is_not_a_loop() {
 }
 
 /// A consultation's new answer is a new result for a goal that waited for
-/// it; the same answer again is not.
+/// it; the same answer again is not, and waits: never exposed while paused,
+/// not even after a restart, and once after a human message.
 #[test]
-fn a_new_return_lets_the_goal_go_on_and_a_repeated_one_does_not() {
-    let mut s = sim(caps());
+fn a_new_return_lets_the_goal_go_on_and_a_repeated_one_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
     let sid = with_goal(&mut s);
-    let beta = s.conversation("c2", "alpha");
-    let t = s.t();
-    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    let beta = consultable(&mut s);
     for (answer, lifted) in [("the build is red", true), ("the build is red", false)] {
         let turn = ask(&mut s, &sid).unwrap();
         consult(&mut s, &sid, &turn);
@@ -369,8 +393,302 @@ fn a_new_return_lets_the_goal_go_on_and_a_repeated_one_does_not() {
         continue_times(&mut s, &sid, LIMIT - 1);
         assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
         s.serve(&beta, answer);
-        s.serve(&sid, "noted");
         assert_eq!(paused(&s).is_none(), lifted, "{answer}");
+        if lifted {
+            s.serve(&sid, "noted");
+        }
+    }
+    assert!(s.take_prepare(&sid).is_none(), "served while paused");
+    let now = s.now;
+    drop(s);
+    let mut s = Sim::reopen(&path, limited(), caps(), now);
+    s.boot(&sid);
+    s.advance(1_000);
+    assert!(s.take_prepare(&sid).is_none(), "served after a restart");
+    s.say("c1", "go on");
+    let mut served = 0;
+    while let Some(i) = s
+        .sent
+        .iter()
+        .position(|(x, r)| x == &sid && matches!(r, Request::Prepare { .. }))
+    {
+        if let Request::Prepare { inputs, .. } = &s.sent[i].1 {
+            served += inputs
+                .iter()
+                .filter(|i| i.text.contains("the build is red"))
+                .count();
+        }
+        s.serve(&sid, "noted");
+    }
+    assert_eq!(served, 1);
+}
+
+/// A return is not steered into a running turn while paused either.
+#[test]
+fn a_repeated_return_is_not_steered_while_paused() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    let beta = consultable(&mut s);
+    s.say("c1", "ask c2");
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn);
+    s.complete(&sid, &turn, "asked");
+    s.serve(&beta, "the build is red");
+    s.serve(&sid, "noted");
+    s.say("c1", "ask c2 again");
+    let (turn, _) = s.start(&sid);
+    consult(&mut s, &sid, &turn);
+    let goal_revision = s.obs().goals[0].revision;
+    s.event(
+        &sid,
+        AdapterEvent::ContinuationBraked {
+            goal_revision,
+            reason: "same answer twice".into(),
+        },
+    );
+    s.serve(&beta, "the build is red");
+    assert!(
+        s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+            .is_none(),
+        "steered while paused"
+    );
+    s.complete(&sid, &turn, "asked");
+    assert!(s.take_prepare(&sid).is_none(), "served while paused");
+    s.say("c1", "go on");
+    assert_eq!(s.start(&sid).1.len(), 2, "the return and the message");
+}
+
+/// A consultation opened with the session's own capability, or under a turn
+/// id the core does not know, is charged to the turn that runs, once, and
+/// carries no human authority.
+#[test]
+fn a_consultation_that_names_no_turn_is_charged_to_the_one_that_runs() {
+    for unknown in [false, true] {
+        let mut s = sim(caps());
+        let sid = with_goal(&mut s);
+        let beta = consultable(&mut s);
+        let mut turn = ask(&mut s, &sid).unwrap();
+        for i in 1..=LIMIT {
+            assert_eq!(paused(&s), None, "round {i}");
+            for _ in 0..2 {
+                let reply = if unknown {
+                    op(&mut s, &sid, &TurnId::new("t-unknown"), consult_c2())
+                } else {
+                    by_token(&mut s, consult_c2())
+                };
+                assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+            }
+            s.complete(&sid, &turn, "asked");
+            while s
+                .sent
+                .iter()
+                .any(|(x, r)| x == &beta && matches!(r, Request::Prepare { .. }))
+            {
+                s.serve(&beta, &format!("thought {i}"));
+            }
+            if i < LIMIT {
+                turn = s.start(&sid).0;
+            }
+        }
+        assert!(s.take_prepare(&sid).is_none(), "the chain went on");
+        assert!(paused(&s).is_some());
+        assert_eq!(notices(&s), 1);
+        assert!(
+            s.obs()
+                .consultations
+                .iter()
+                .all(|c| c.original.is_none() && c.goal_revision.is_none())
+        );
+    }
+}
+
+/// Between turns each opening is a round, and none is taken once the bound
+/// is spent; a human message allows them again.
+#[test]
+fn consultations_opened_between_turns_are_bounded() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    let beta = consultable(&mut s);
+    s.say("c1", "start");
+    s.serve(&sid, "started");
+    for i in 1..=LIMIT {
+        let reply = by_token(&mut s, consult_c2());
+        assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+        s.serve(&beta, &format!("thought {i}"));
+        if i < LIMIT {
+            s.serve(&sid, "noted");
+        }
+    }
+    let refused = ControllerReply::Refused {
+        reason: ControllerRefusal::Paused,
+    };
+    assert_eq!(by_token(&mut s, consult_c2()), refused);
+    assert!(paused(&s).is_some());
+    assert_eq!(notices(&s), 1);
+    s.say("c1", "go on");
+    let reply = by_token(&mut s, consult_c2());
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+}
+
+/// The notice of a pause is the conversation's: a handover waits for it (as
+/// for a continuation's answer, which covers no original either), and an
+/// export takes it.
+#[test]
+fn a_handover_does_not_lose_the_notice() {
+    let spaced = |space: &str| CoreConfig {
+        id_space: space.into(),
+        ..limited()
+    };
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = with_goal(&mut a);
+    publish(&mut a, false);
+    continue_times(&mut a, &sid, LIMIT);
+    assert_eq!(ask(&mut a, &sid), Err(ContinuationRefusal::Braked));
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    publish(&mut a, true);
+    assert!(a.core.rest(&c("c1")).unwrap().delivering, "the answers");
+    publish(&mut a, false);
+    let t = a.t();
+    a.core.end_writer(t, &c("c1")).unwrap();
+    assert!(a.core.rest(&c("c1")).unwrap().at_rest());
+
+    // The same with the notice as the only thing pending.
+    let mut a = Sim::with(spaced("a"), Store::memory().unwrap(), caps());
+    let sid = with_goal(&mut a);
+    continue_times(&mut a, &sid, LIMIT);
+    assert_eq!(ask(&mut a, &sid), Err(ContinuationRefusal::Braked));
+    publish(&mut a, false);
+    let t = a.t();
+    a.core.hold_for_handover(t, &c("c1"), "test").unwrap();
+    let t = a.t();
+    assert!(a.core.end_writer(t, &c("c1")).is_err(), "still to be told");
+    publish(&mut a, true);
+    let t = a.t();
+    a.core.end_writer(t, &c("c1")).unwrap();
+    assert!(a.core.rest(&c("c1")).unwrap().at_rest());
+    let bundle = a.core.export_conversation(&c("c1")).unwrap();
+    let mut b = Sim::with(spaced("b"), Store::memory().unwrap(), caps());
+    let t = b.t();
+    b.core.import_conversation(t, &bundle).unwrap();
+    b.core.activate_conversation(t, &c("c1"), "test").unwrap();
+    b.drain();
+    assert!(paused(&b).is_some());
+    assert_eq!(notices(&b), 1, "it travels");
+    assert!(b.core.pending_deliveries(Surface::Telegram).is_empty());
+}
+
+/// A goal set before any human message has nowhere to tell its pause: the
+/// notice is kept, also across a restart, and told once at the first one.
+#[test]
+fn a_pause_with_no_home_is_told_at_the_first_message() {
+    let told = |s: &Sim| {
+        s.obs()
+            .deliveries
+            .iter()
+            .filter(|d| d.kind == DeliveryKind::Notice && d.text.contains("3 automatic turns"))
+            .count()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.db");
+    let mut s = Sim::with(limited(), Store::open(&path).unwrap(), caps());
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core
+        .set_goal(t, &c("c1"), "write".into(), human())
+        .unwrap();
+    s.drain();
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert_eq!(told(&s), 0);
+    let now = s.now;
+    drop(s);
+    let mut s = Sim::reopen(&path, limited(), caps(), now);
+    s.boot(&sid);
+    for _ in 0..2 {
+        s.say("c1", "how is it going?");
+        s.serve(&sid, "ok");
+        assert_eq!(told(&s), 1);
+    }
+}
+
+/// The human stopped a braked goal: the session can neither replace it nor
+/// close it and set another, and it runs again only once the human resumes
+/// the goal itself.
+#[test]
+fn a_session_does_not_undo_the_humans_pause() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let refused = ControllerReply::Refused {
+        reason: ControllerRefusal::Paused,
+    };
+    for stopped in [true, false] {
+        let objective = "my own idea".into();
+        assert_eq!(
+            by_token(&mut s, ControllerOp::GoalSet { objective }),
+            refused
+        );
+        assert_eq!(by_token(&mut s, ControllerOp::GoalClear), refused);
+        if stopped {
+            let t = s.t();
+            s.core.resume(t, &c("c1")).unwrap();
+            s.drain();
+        }
+    }
+    assert_eq!(s.obs().goals[0].objective, "write");
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::NotActive));
+    let t = s.t();
+    s.core.resume_goal(t, &c("c1"), human()).unwrap();
+    s.drain();
+    continue_times(&mut s, &sid, 1);
+    set_own_goal(&mut s);
+}
+
+/// A human's correction arrives during a continuation, which then ends
+/// without a tool: whether the harness took the correction or not, that
+/// turn began before it and is not the first idle one after it.
+#[test]
+fn a_corrected_continuation_is_not_idle() {
+    for ack in [SteerAck::Incorporated, SteerAck::Declined] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        let turn = ask(&mut s, &sid).unwrap();
+        s.say("c1", "use the other file");
+        let Some(Request::Steer { input, .. }) =
+            s.take_request(&sid, |r| matches!(r, Request::Steer { .. }))
+        else {
+            panic!("the correction was not offered");
+        };
+        s.event(
+            &sid,
+            AdapterEvent::Steered {
+                attempt: input.attempt,
+                ack,
+            },
+        );
+        s.event(
+            &sid,
+            AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::Completed {
+                    parts: vec![ResultPart {
+                        text: "noted".into(),
+                        audience: None,
+                    }],
+                },
+                ran_tool: Some(false),
+            },
+        );
+        if ack == SteerAck::Declined {
+            s.serve(&sid, "ok");
+        }
+        work_times(&mut s, &sid, 5, Some(false));
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
     }
 }
 

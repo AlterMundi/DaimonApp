@@ -590,6 +590,7 @@ impl Core {
                         if o.author.is_human() && !told.contains(&o.return_address.conversation) {
                             told.push(o.return_address.conversation.clone());
                             self.notice(
+                                Some(&o.conversation),
                                 o.return_address.clone(),
                                 vec![o.id.clone()],
                                 format!(
@@ -614,13 +615,11 @@ impl Core {
                     self.release_obligation(oid);
                 }
                 if let InterruptCause::QuotaAfterWork { .. } = cause {
-                    if let Some(address) = self.home_address(&turn.conversation) {
-                        self.notice(
-                            address,
-                            exposed.clone(),
-                            "The quota ran out after the work started. The work so far is kept for reconciliation; nothing is sent again automatically.".into(),
-                        );
-                    }
+                    self.notice_home(
+                        &turn.conversation,
+                        exposed.clone(),
+                        "The quota ran out after the work started. The work so far is kept for reconciliation; nothing is sent again automatically.".into(),
+                    );
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -679,6 +678,7 @@ impl Core {
         if let Ok(o) = self.original(oid) {
             if o.author.is_human() {
                 self.notice(
+                    Some(&o.conversation),
                     ReturnAddress {
                         message: o.return_address.message.clone(),
                         ..o.return_address.clone()
@@ -952,6 +952,7 @@ impl Core {
         };
         self.put_delivery(Delivery {
             id: id.clone(),
+            conversation: None,
             turn,
             covers: covers.clone(),
             destination,
@@ -1032,6 +1033,7 @@ impl Core {
         self.force_phase(&o.id, Phase::Unanswered { turn: turn.clone() });
         if o.author.is_human() {
             self.notice(
+                Some(&o.conversation),
                 o.return_address.clone(),
                 vec![o.id.clone()],
                 format!(

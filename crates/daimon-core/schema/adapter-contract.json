@@ -878,6 +878,11 @@
           "const": "chain_revoked",
           "description": "The turn delivers a chain's result whose human authority ended: the\nhuman stopped the conversation after the chain began, or the goal\nthat authorized it was withdrawn or changed (#1634).",
           "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "The conversation is paused by the loop brake, or its goal is paused:\na human message or decision comes first (1.4, #1636).",
+          "type": "string"
         }
       ]
     },

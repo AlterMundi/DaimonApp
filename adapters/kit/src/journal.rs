@@ -69,9 +69,10 @@ pub struct Journal {
     /// The goal revision the repeats count for.
     #[serde(default)]
     pub counted_revision: u64,
-    /// The last continuation's answer (normalized).
-    #[serde(default)]
-    pub last_answer: String,
+    /// The last continuation's answer (normalized; it may be empty), if one
+    /// ran since the last input or work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_answer: Option<String>,
     /// How many continuations in a row repeated it.
     #[serde(default)]
     pub repeats: u32,

@@ -75,6 +75,7 @@ impl Core {
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
+                untold_pause: None,
             });
             Ok(())
         })
@@ -223,13 +224,11 @@ impl Core {
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
             if unconfirmed && core.live_turn_of(conversation).is_some() {
-                if let Some(home) = core.home_address(conversation) {
-                    core.notice(
-                        home,
-                        Vec::new(),
-                        "Stopping: the current turn has been asked to stop.".into(),
-                    );
-                }
+                core.notice_home(
+                    conversation,
+                    Vec::new(),
+                    "Stopping: the current turn has been asked to stop.".into(),
+                );
             }
             Ok(())
         })
@@ -510,7 +509,7 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                 });
-                self.count_continuation(&session.conversation);
+                self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
                     conversation: session.conversation,
@@ -603,6 +602,13 @@ impl Core {
                         .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
                 })
             });
+        // A pause is the human's: the session neither replaces nor closes a
+        // paused goal, it waits for the decision to resume it.
+        let goal_paused = self
+            .state
+            .goals
+            .get(&conv.id)
+            .is_some_and(|g| g.status == GoalStatus::Paused);
         let ok = |goal: Option<GoalView>, consultation: Option<ConsultationId>| {
             ControllerReply::Ok { goal, consultation }
         };
@@ -611,6 +617,9 @@ impl Core {
             ControllerOp::GoalSet { objective } => {
                 if arbiter_turn {
                     return refused(ControllerRefusal::OutOfScope);
+                }
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 match self.set_goal_inner(
                     &conv.id,
@@ -626,6 +635,9 @@ impl Core {
             ControllerOp::GoalClear => {
                 if arbiter_turn {
                     return refused(ControllerRefusal::OutOfScope);
+                }
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 let view = self.clear_goal_inner(
                     &conv.id,
@@ -661,9 +673,17 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
+                // The named turn only gives authority. The loop brake charges
+                // the turn that runs, whatever the call says of itself; one
+                // made while none runs is refused once a bound is spent.
+                let live = self.live_turn(sid);
+                if live.is_none() && self.loop_braked(&conv) {
+                    self.pause_spent(&conv.id);
+                    return refused(ControllerRefusal::Paused);
+                }
                 let cid = self.open_consultation(
                     &conv,
-                    turn.as_ref(),
+                    live.as_ref(),
                     original,
                     goal,
                     to,
@@ -755,7 +775,7 @@ impl Core {
     fn open_consultation(
         &mut self,
         conv: &Conversation,
-        turn: Option<&Turn>,
+        live: Option<&Turn>,
         original: Option<OriginalId>,
         goal: Option<(u64, Author)>,
         to: ConversationId,
@@ -841,9 +861,8 @@ impl Core {
                 self.put_original(o);
             }
         }
-        if let Some(t) = turn {
-            self.count_consult_round(t);
-            let mut t = t.clone();
+        self.count_consult_round(&conv.id, live);
+        if let Some(mut t) = live.cloned() {
             t.consultations.push(cid.clone());
             self.put_turn(t);
         }
@@ -1185,7 +1204,7 @@ impl Core {
         text: String,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.notice(address, Vec::new(), text);
+            core.notice(None, address, Vec::new(), text);
             Ok(())
         })
     }

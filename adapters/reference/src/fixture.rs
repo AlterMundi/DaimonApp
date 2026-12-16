@@ -26,6 +26,7 @@
 //! | `steer_silent` | incorporate steers without acknowledging them |
 //! | `steer_drop` | lose steers: neither record nor acknowledge them |
 //! | `repeat_continuations` | goal continuations give the same answer (no progress) |
+//! | `reply_empty` | in a goal's objective: its continuations say nothing |
 //! | `tool_steps` | goal continuations run a tool |
 //! | `finish_after=N` | the session completes its goal at continuation N |
 //! | `slow_prepare=MS` | answer `prepare` only after MS |
@@ -91,6 +92,7 @@ struct Directives {
     private_only: Option<String>,
     steer_drop: bool,
     repeat_continuations: bool,
+    reply_empty: bool,
     tool_steps: bool,
     finish_after: Option<u32>,
     steer_ack_late: bool,
@@ -130,6 +132,7 @@ fn parse(text: &str) -> Directives {
                 "steer_silent" => d.steer_silent = true,
                 "steer_drop" => d.steer_drop = true,
                 "repeat_continuations" => d.repeat_continuations = true,
+                "reply_empty" => d.reply_empty = true,
                 "tool_steps" => d.tool_steps = true,
                 "finish_after" => d.finish_after = value.parse().ok(),
                 "slow_prepare" => d.slow_prepare_ms = value.parse().ok(),
@@ -207,7 +210,7 @@ struct NativeRecord {
     #[serde(default)]
     finish_after: Option<u32>,
     #[serde(default)]
-    last_answer: String,
+    last_answer: Option<String>,
     #[serde(default)]
     repeats: u32,
     #[serde(default)]
@@ -563,7 +566,7 @@ impl Fixture {
     /// New input lifts the brake (#1636).
     fn new_input(&mut self) {
         self.record.repeats = 0;
-        self.record.last_answer.clear();
+        self.record.last_answer = None;
         self.record.braked = None;
     }
 
@@ -845,6 +848,7 @@ impl Fixture {
             return; // the harness loses it: no record, no acknowledgement
         }
         self.record.repeats = 0;
+        self.record.last_answer = None;
         self.record.braked = None;
         let silent = c.directives.steer_silent || c.directives.steer_ack_late;
         if c.directives.steer_ack_late {
@@ -915,6 +919,9 @@ impl Fixture {
     }
 
     fn compose(&self, c: &Current) -> Vec<ResultPart> {
+        if c.continuation && parse(&self.goal.objective).reply_empty {
+            return Vec::new();
+        }
         let earlier = self
             .record
             .history
@@ -1032,12 +1039,12 @@ impl Fixture {
             let answer: String = parts.iter().map(|p| p.text.as_str()).collect();
             if ran_tool {
                 self.record.repeats = 0;
-                self.record.last_answer.clear();
-            } else if answer == self.record.last_answer {
+                self.record.last_answer = None;
+            } else if self.record.last_answer.as_ref() == Some(&answer) {
                 self.record.repeats += 1;
             } else {
                 self.record.repeats = 0;
-                self.record.last_answer = answer;
+                self.record.last_answer = Some(answer);
             }
             if self
                 .record

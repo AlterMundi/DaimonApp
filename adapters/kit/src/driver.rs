@@ -1211,7 +1211,7 @@ impl<B: Backend> Driver<B> {
     /// New input lifts the brake (#1636); the journal is saved with the turn.
     fn new_input(&mut self) {
         self.journal.repeats = 0;
-        self.journal.last_answer.clear();
+        self.journal.last_answer = None;
         self.journal.braked = None;
     }
 
@@ -1669,12 +1669,12 @@ impl<B: Backend> Driver<B> {
             );
             if a.worked {
                 self.journal.repeats = 0;
-                self.journal.last_answer.clear();
-            } else if answer == self.journal.last_answer {
+                self.journal.last_answer = None;
+            } else if self.journal.last_answer.as_ref() == Some(&answer) {
                 self.journal.repeats += 1;
             } else {
                 self.journal.repeats = 0;
-                self.journal.last_answer = answer;
+                self.journal.last_answer = Some(answer);
             }
         }
         self.journal.busy = None;

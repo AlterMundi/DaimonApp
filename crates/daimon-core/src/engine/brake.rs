@@ -78,7 +78,7 @@ impl Core {
 
     /// Counts a continuation the core allowed. The goal's author decides its
     /// backstop: a goal the session set itself is not a human's order.
-    pub(crate) fn count_continuation(&mut self, conversation: &ConversationId) {
+    pub(crate) fn count_continuation(&mut self, conversation: &ConversationId, turn: &TurnId) {
         let human = self
             .state
             .goals
@@ -87,13 +87,15 @@ impl Core {
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.automatic.continuations += 1;
             c.automatic.own_goal += u32::from(!human);
+            c.automatic.turn = Some(turn.clone());
             self.put_conversation(c);
         }
     }
 
     /// Counts a continuation that completed without running a tool; one that
     /// ran a tool ends the idle streak. An adapter that does not say is
-    /// unknown, and changes nothing.
+    /// unknown, and changes nothing; neither does a continuation that began
+    /// before the count last started again (a correction reached it).
     pub(crate) fn count_idle(&mut self, turn: &TurnId, result: &TurnResult, ran: Option<bool>) {
         let Some(turn) = self
             .state
@@ -106,6 +108,9 @@ impl Core {
         let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
             return;
         };
+        if c.automatic.turn.as_ref() != Some(&turn.id) {
+            return;
+        }
         match (ran, result) {
             (Some(true), _) => c.automatic.idle = 0,
             (Some(false), TurnResult::Completed { .. }) => c.automatic.idle += 1,
@@ -114,19 +119,27 @@ impl Core {
         self.put_conversation(c);
     }
 
-    /// Counts a round of consultations: the first one opened by a turn that
-    /// is itself a continuation or the answer to a return.
-    pub(crate) fn count_consult_round(&mut self, turn: &Turn) {
-        let automatic = matches!(turn.kind, TurnKind::Continuation { .. })
-            || turn
-                .originals
-                .iter()
-                .filter_map(|o| self.state.originals.get(o))
-                .any(is_return);
-        if !automatic || !turn.consultations.is_empty() {
+    /// Counts a round of consultations: the first one opened while a turn
+    /// runs that is itself a continuation or the answer to a return, and
+    /// each one opened while none runs.
+    pub(crate) fn count_consult_round(
+        &mut self,
+        conversation: &ConversationId,
+        live: Option<&Turn>,
+    ) {
+        let counts = live.is_none_or(|turn| {
+            turn.consultations.is_empty()
+                && (matches!(turn.kind, TurnKind::Continuation { .. })
+                    || turn
+                        .originals
+                        .iter()
+                        .filter_map(|o| self.state.originals.get(o))
+                        .any(is_return))
+        });
+        if !counts {
             return;
         }
-        if let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() {
+        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.automatic.consult_rounds += 1;
             self.put_conversation(c);
         }
@@ -204,12 +217,32 @@ impl Core {
             conversation: conversation.clone(),
             decision: format!("braked: {reason}"),
         });
-        if let Some(address) = self.home_address(conversation) {
-            self.notice(
-                address,
-                Vec::new(),
-                format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on."),
-            );
+        let told = self.notice_home(
+            conversation,
+            Vec::new(),
+            format!("Paused: {reason}. Nothing queued is lost and no goal is marked complete; send any message to go on."),
+        );
+        if !told && let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+            c.untold_pause = Some(reason.to_string());
+            self.put_conversation(c);
+        }
+    }
+
+    /// A pause from before any human wrote here had no address to be told
+    /// at: it is told at the first one's.
+    pub(crate) fn tell_missed_pause(&mut self, conversation: &ConversationId) {
+        let Some(mut c) = self.state.conversations.get(conversation).cloned() else {
+            return;
+        };
+        let Some(reason) = c.untold_pause.take() else {
+            return;
+        };
+        if self.notice_home(
+            conversation,
+            Vec::new(),
+            format!("Paused before your message: {reason}. Nothing queued was lost; your message lifts the pause."),
+        ) {
+            self.put_conversation(c);
         }
     }
 }

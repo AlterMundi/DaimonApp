@@ -247,6 +247,9 @@ pub enum ControllerRefusal {
     /// human stopped the conversation after the chain began, or the goal
     /// that authorized it was withdrawn or changed (#1634).
     ChainRevoked,
+    /// The conversation is paused by the loop brake, or its goal is paused:
+    /// a human message or decision comes first (1.4, #1636).
+    Paused,
 }
 
 /// How the harness answered a steer.

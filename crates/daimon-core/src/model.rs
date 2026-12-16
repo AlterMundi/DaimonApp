@@ -632,6 +632,10 @@ pub enum DeliveryState {
 pub struct Delivery {
     /// Identifier.
     pub id: DeliveryId,
+    /// The conversation a notice is about; an answer has its turn and the
+    /// originals it covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<ConversationId>,
     /// The turn whose result it publishes, if any.
     pub turn: Option<TurnId>,
     /// Originals this delivery answers.
@@ -981,6 +985,10 @@ pub struct Conversation {
     /// What it ran on its own since the last outside input (#1636).
     #[serde(default, skip_serializing_if = "Automatic::is_zero")]
     pub automatic: Automatic,
+    /// Why it paused when no human had written yet, so there was nowhere to
+    /// tell it; told at the first human message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold_pause: Option<String>,
 }
 
 /// Turns a conversation ran on its own, with no human message and no new
@@ -996,6 +1004,9 @@ pub struct Automatic {
     pub idle: u32,
     /// Continuations and turns answering a return that consulted again.
     pub consult_rounds: u32,
+    /// The last continuation granted in this count: the outcome of an
+    /// earlier one is not counted.
+    pub turn: Option<TurnId>,
     /// The pause, until something new arrives.
     pub paused: Option<LoopPause>,
 }

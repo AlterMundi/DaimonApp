@@ -684,11 +684,21 @@ working on purpose, and `automatic_limit` (50) continuations of goals the
 session set itself, or rounds of consultations. At any of them the
 conversation pauses: the reason is stored on it (`automatic.paused`) and on its active goal
 (`braked`), and told once at its home; continuations are refused `braked`, a
-return waits in the queue, the goal keeps its status and nothing is dropped. A
+return waits in the queue (served or steered only once the pause is lifted),
+the goal keeps its status and nothing is dropped. With no human message yet
+there is no home: the notice is kept and told at the first one. A
 human message, a human's decision on the goal or a module's event starts the
 count again and lifts the pause; a consultation's return does so for
 continuations unless it repeats the previous return, and never for the rounds.
-Time is not counted, so a wait that runs no turn is never cut. The adapter,
+A round is charged to the turn that runs, once, whatever turn the call names;
+a consultation opened while none runs is a round of its own, refused
+`paused` once a bound is spent. The outcome of a continuation that began
+before the count started again (a correction reached it) is not counted. A
+session neither replaces nor clears a paused goal (`paused`): the human
+resumes it first. Time is not counted, so a wait that runs no turn is never
+cut. A turn that waits inside is another matter: its deadline
+(`turn_deadline_ms`, 10 minutes) is independent of the brake, so a long wait
+ends its turn and is woken by an event. The adapter,
 which sees the answers, may brake earlier on repetition with no tool run
 (`continuation_braked`): it is the same pause, lifted the same way.
 *Hold*: a renewable lease on one session or conversation with owner, reason

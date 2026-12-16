@@ -158,7 +158,7 @@ def controller(mcp_spec, d, prompt):
 
 
 def compose(prompt, d, consulted, steered, hook, earlier, continuation=None, memory=()):
-    if d.get('reply_empty') and continuation is None:
+    if d.get('reply_empty'):  # a continuation's are its goal's objective's
         return []
     if continuation is not None:
         text = continuation

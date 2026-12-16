@@ -121,8 +121,9 @@ impl Core {
         self.put_original(original);
         self.emit(EventKind::OriginalReceived {
             original: id.clone(),
-            conversation: incoming.conversation,
+            conversation: incoming.conversation.clone(),
         });
+        self.tell_missed_pause(&incoming.conversation);
         Ok(Received {
             original: id,
             duplicate: false,
@@ -183,13 +184,11 @@ impl Core {
             conversation: id.clone(),
             stopped: true,
         });
-        if let Some(home) = self.home_address(id) {
-            self.notice(
-                home,
-                Vec::new(),
-                "Stopped. Nothing more runs in this conversation until you resume it.".into(),
-            );
-        }
+        self.notice_home(
+            id,
+            Vec::new(),
+            "Stopped. Nothing more runs in this conversation until you resume it.".into(),
+        );
     }
 
     fn pump_conversation(&mut self, id: &ConversationId) {
@@ -348,7 +347,7 @@ impl Core {
                 .state
                 .conversations
                 .get(&o.conversation)
-                .is_some_and(|c| self.chain_spent(c))
+                .is_some_and(|c| c.automatic.paused.is_some() || self.chain_spent(c))
     }
 
     /// The next turn's originals. `separate`: the adapter cannot mark parts
@@ -538,12 +537,34 @@ impl Core {
             })
     }
 
-    /// Queues a core notice to an address.
-    pub(crate) fn notice(&mut self, address: ReturnAddress, covers: Vec<OriginalId>, text: String) {
+    /// Queues a core notice at the conversation's home. False: it has none.
+    pub(crate) fn notice_home(
+        &mut self,
+        conversation: &ConversationId,
+        covers: Vec<OriginalId>,
+        text: String,
+    ) -> bool {
+        let Some(home) = self.home_address(conversation) else {
+            return false;
+        };
+        self.notice(Some(conversation), home, covers, text);
+        true
+    }
+
+    /// Queues a core notice to an address. `conversation`: the one it is
+    /// about, so that a handover waits for it (it may cover no original).
+    pub(crate) fn notice(
+        &mut self,
+        conversation: Option<&ConversationId>,
+        address: ReturnAddress,
+        covers: Vec<OriginalId>,
+        text: String,
+    ) {
         let id = crate::ids::DeliveryId::new(self.next_id("d"));
         let internal = address.surface == Surface::Internal;
         self.put_delivery(Delivery {
             id: id.clone(),
+            conversation: conversation.cloned(),
             turn: None,
             covers,
             destination: address,

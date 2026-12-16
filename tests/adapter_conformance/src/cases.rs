@@ -143,6 +143,11 @@ pub fn all_cases() -> Vec<Case> {
             run: goal_brakes,
         },
         Case {
+            name: "goal_first_empty_continuation_is_not_a_repetition",
+            needs: native_goal,
+            run: goal_empty,
+        },
+        Case {
             name: "goal_pauses_when_idle_not_while_it_works",
             needs: native_goal,
             run: goal_idle,
@@ -935,6 +940,36 @@ fn goal_brakes(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     x.wait("goal continues", Duration::from_secs(10), |o| {
         continuation_turns(o, "c1") > n
     })?;
+    Ok(())
+}
+
+/// A first continuation that says nothing repeats no answer: the brake on
+/// repetition needs the second one (#1636).
+fn goal_empty(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    let id = x.say("c1", "Hello")?;
+    x.wait_outcome(&id, "settled")?;
+    x.core()
+        .set_goal(
+            Timestamp::now(),
+            &ConversationId::new("c1"),
+            "Say nothing [fixture:reply_empty]".into(),
+            Author::Human {
+                id: HumanId::new(HUMAN),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    x.apply();
+    let id = x.say("c1", "Go on")?;
+    x.wait_outcome(&id, "settled")?;
+    x.wait("brake recorded", Duration::from_secs(10), |o| {
+        o.goals.iter().any(|g| g.braked.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(
+        n == 2,
+        "{n} continuations before the brake (expected two empty answers)"
+    );
     Ok(())
 }
 
