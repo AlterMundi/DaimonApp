@@ -717,11 +717,9 @@ impl Fixture {
                 turn: turn.clone(),
                 spend,
             });
-            let result = TurnResult::Interrupted {
-                cause: InterruptCause::QuotaAfterWork {
-                    observed_spend: spend.tokens,
-                },
-            };
+            let result = TurnResult::interrupted(InterruptCause::QuotaAfterWork {
+                observed_spend: spend.tokens,
+            });
             self.record_outcome(turn, &result);
             Self::emit(&AdapterEvent::Outcome {
                 turn: turn.clone(),
@@ -905,9 +903,7 @@ impl Fixture {
         self.current = None;
         self.timers
             .retain(|(_, t)| !matches!(t, Timer::Complete(id) | Timer::Prepared(id) if id == turn));
-        let result = TurnResult::Interrupted {
-            cause: InterruptCause::Requested,
-        };
+        let result = TurnResult::interrupted(InterruptCause::Requested);
         self.record_outcome(turn, &result);
         Self::emit(&AdapterEvent::Outcome {
             turn: turn.clone(),

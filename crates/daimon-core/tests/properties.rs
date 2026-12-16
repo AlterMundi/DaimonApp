@@ -66,9 +66,7 @@ fn result(kind: u8) -> TurnResult {
             reason: RefusalReason::Busy,
             reset: None,
         },
-        3 => TurnResult::Interrupted {
-            cause: InterruptCause::Requested,
-        },
+        3 => TurnResult::interrupted(InterruptCause::Requested),
         _ => TurnResult::Uncertain,
     }
 }

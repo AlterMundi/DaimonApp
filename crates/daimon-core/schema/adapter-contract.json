@@ -179,7 +179,7 @@
           "type": "object"
         },
         {
-          "description": "Work happened (a tool ran) with this spend.",
+          "description": "Work happened (a tool ran, or still runs) with this spend. It is also\nthe evidence that keeps a turn within its deadline, which measures\nsilence: an adapter repeats it, with no spend, while one tool runs\nfor long or the model works without writing text (1.6).",
           "properties": {
             "event": {
               "const": "work",
@@ -273,6 +273,40 @@
             "event",
             "turn",
             "result"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Text the native session wrote outside any turn: after an interrupt,\nor woken by its own background work (1.6, #1680). Sent again with the\nsame id after a reopen, for a core that may have missed it.",
+          "properties": {
+            "event": {
+              "const": "late_text",
+              "type": "string"
+            },
+            "id": {
+              "description": "Its id, unique and stable: the core publishes each one once.",
+              "type": "string"
+            },
+            "text": {
+              "description": "Text.",
+              "type": "string"
+            },
+            "turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The turn that started the work, when the adapter knows it."
+            }
+          },
+          "required": [
+            "event",
+            "id",
+            "text"
           ],
           "type": "object"
         },
@@ -993,11 +1027,15 @@
       "type": "object"
     },
     "EarlyStop": {
-      "description": "The harness ended a completed turn before its answer's own end (an\noutput or request limit, a refusal), as the adapter reports it (#1637).\nIt is the harness's status, never part of the authored answer: what the\nworker declared is read without it, and [`EarlyStop::notice`] renders it\nfor whoever receives the answer.",
+      "description": "The harness ended a completed turn before its answer's own end (an\noutput or request limit, a refusal), as the adapter reports it (#1637);\nor the core stopped the turn at its deadline (#1680).\nIt is a status, never part of the authored answer: what the worker\ndeclared is read without it, and [`EarlyStop::notice`] renders it for\nwhoever receives the answer.",
       "properties": {
         "can_continue": {
           "default": false,
           "description": "The same conversation can continue the answer. False when unknown,\nand for a refusal.",
+          "type": "boolean"
+        },
+        "deadline": {
+          "description": "Set by the core only: its deadline stopped the turn, not the harness.",
           "type": "boolean"
         },
         "reason": {
@@ -1856,6 +1894,13 @@
             "cause": {
               "$ref": "#/$defs/InterruptCause",
               "description": "Why."
+            },
+            "parts": {
+              "description": "What it had written by then (contract 1.6).",
+              "items": {
+                "$ref": "#/$defs/ResultPart"
+              },
+              "type": "array"
             },
             "result": {
               "const": "interrupted",
