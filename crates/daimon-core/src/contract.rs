@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 3 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 4 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -163,7 +163,8 @@ pub enum ContinuationRefusal {
     Held,
     /// A turn is already running.
     Busy,
-    /// The adapter's brake stopped this revision (1.2).
+    /// The loop brake, the adapter's or the core's, paused the conversation
+    /// until a human message or a new external result (1.2, #1636).
     Braked,
 }
 
@@ -231,7 +232,8 @@ pub enum ControllerReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerRefusal {
-    /// The capability belongs to an older session revision.
+    /// The capability belongs to an older session revision, or the call
+    /// names a turn of the session that already ended.
     StaleCapability,
     /// The adapter did not declare `controller_tools`.
     NotDeclared,
@@ -246,6 +248,9 @@ pub enum ControllerRefusal {
     /// human stopped the conversation after the chain began, or the goal
     /// that authorized it was withdrawn or changed (#1634).
     ChainRevoked,
+    /// The human stopped the conversation, the loop brake paused it, or its
+    /// goal is paused: a human message or decision comes first (1.4, #1636).
+    Paused,
 }
 
 /// How the harness answered a steer.
@@ -464,6 +469,10 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Result.
         result: TurnResult,
+        /// Whether a tool ran in the turn, when the adapter can tell (1.4,
+        /// #1636). Absent means unknown, never "no".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ran_tool: Option<bool>,
     },
     /// Answer to a steer.
     Steered {

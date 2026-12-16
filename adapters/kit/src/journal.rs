@@ -62,14 +62,17 @@ pub struct Journal {
     pub transcript: Option<String>,
     /// Turns, oldest first (bounded).
     pub turns: Vec<JTurn>,
-    /// Goal continuations granted for the current goal revision.
+    /// No longer counted (the core does, #1636); written so that an earlier
+    /// version still reads the journal.
+    #[serde(default)]
     pub continuations: u32,
-    /// The goal revision the continuations count for.
+    /// The goal revision the repeats count for.
     #[serde(default)]
     pub counted_revision: u64,
-    /// The last continuation's answer (normalized).
-    #[serde(default)]
-    pub last_answer: String,
+    /// The last continuation's answer (normalized; it may be empty), if one
+    /// ran since the last input or work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_answer: Option<String>,
     /// How many continuations in a row repeated it.
     #[serde(default)]
     pub repeats: u32,

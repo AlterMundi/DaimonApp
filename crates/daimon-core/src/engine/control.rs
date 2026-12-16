@@ -74,6 +74,8 @@ impl Core {
                 stop: None,
                 reachable: Vec::new(),
                 arbiter: new.arbiter,
+                automatic: crate::model::Automatic::default(),
+                untold_pause: None,
             });
             Ok(())
         })
@@ -222,13 +224,11 @@ impl Core {
                 .and_then(|c| c.stop.as_ref())
                 .is_some_and(|s| s.confirmed_at.is_none());
             if unconfirmed && core.live_turn_of(conversation).is_some() {
-                if let Some(home) = core.home_address(conversation) {
-                    core.notice(
-                        home,
-                        Vec::new(),
-                        "Stopping: the current turn has been asked to stop.".into(),
-                    );
-                }
+                core.notice_home(
+                    conversation,
+                    Vec::new(),
+                    "Stopping: the current turn has been asked to stop.".into(),
+                );
             }
             Ok(())
         })
@@ -244,6 +244,7 @@ impl Core {
         self.run(now, |core| {
             let mut conv = core.conversation(conversation)?;
             if conv.stop.take().is_some() {
+                conv.automatic = crate::model::Automatic::default();
                 core.put_conversation(conv);
                 core.emit(EventKind::StopChanged {
                     conversation: conversation.clone(),
@@ -264,7 +265,10 @@ impl Core {
         objective: String,
         by: Author,
     ) -> Result<GoalView, CoreError> {
-        self.run(now, |core| core.set_goal_inner(conversation, objective, by))
+        self.run(now, |core| {
+            core.outside_input(conversation, &by);
+            core.set_goal_inner(conversation, objective, by)
+        })
     }
 
     fn set_goal_inner(
@@ -337,7 +341,7 @@ impl Core {
         }
     }
 
-    /// Resumes a paused goal.
+    /// Resumes a goal that is paused, or that the loop brake stopped.
     pub fn resume_goal(
         &mut self,
         now: Timestamp,
@@ -346,7 +350,9 @@ impl Core {
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
             if let Some(mut g) = core.state.goals.get(conversation).cloned() {
-                if g.status == GoalStatus::Paused {
+                let braked = g.braked.take().is_some();
+                core.outside_input(conversation, &by);
+                if g.status == GoalStatus::Paused || (g.status == GoalStatus::Active && braked) {
                     g.status = GoalStatus::Active;
                     g.paused_by = None;
                     g.revision += 1;
@@ -431,13 +437,6 @@ impl Core {
         if goal.revision != goal_revision {
             return Err(ContinuationRefusal::StaleRevision);
         }
-        if goal
-            .braked
-            .as_ref()
-            .is_some_and(|b| b.revision == goal_revision)
-        {
-            return Err(ContinuationRefusal::Braked);
-        }
         let pending = self.state.originals.values().any(|o| {
             o.conversation == conv.id
                 && (o.author.is_human() || o.refers_to.is_some())
@@ -452,11 +451,19 @@ impl Core {
         if self.live_turn(sid).is_some() {
             return Err(ContinuationRefusal::Busy);
         }
+        if goal
+            .braked
+            .as_ref()
+            .is_some_and(|b| b.revision == goal_revision)
+            || self.loop_braked(conv)
+        {
+            return Err(ContinuationRefusal::Braked);
+        }
         Ok(())
     }
 
-    /// The adapter braked a goal revision: recorded on the goal (which keeps
-    /// its status) and shown at the conversation's home.
+    /// The adapter braked a goal revision: the conversation pauses with the
+    /// adapter's reason.
     pub(crate) fn on_continuation_braked(
         &mut self,
         sid: &SessionId,
@@ -466,28 +473,14 @@ impl Core {
         let Some(conv) = self.state.sessions.get(sid).map(|s| s.conversation.clone()) else {
             return;
         };
-        let Some(mut g) = self.state.goals.get(&conv).cloned() else {
-            return;
-        };
-        if g.revision != goal_revision {
-            return; // a newer revision is not braked by an older verdict
-        }
-        g.braked = Some(crate::model::Brake {
-            revision: goal_revision,
-            reason: reason.to_string(),
-            at: self.now,
-        });
-        self.put_goal(g);
-        self.emit(EventKind::ContinuationDecided {
-            conversation: conv.clone(),
-            decision: format!("braked: {reason}"),
-        });
-        if let Some(address) = self.home_address(&conv) {
-            self.notice(
-                address,
-                Vec::new(),
-                format!("The goal stopped continuing: {reason}. It is not marked complete; change it or resume it to go on."),
-            );
+        // A newer revision is not braked by an older verdict.
+        if self
+            .state
+            .goals
+            .get(&conv)
+            .is_some_and(|g| g.revision == goal_revision)
+        {
+            self.pause_loop(&conv, reason);
         }
     }
 
@@ -516,13 +509,21 @@ impl Core {
                     progress: Vec::new(),
                     consultations: Vec::new(),
                 });
+                self.count_continuation(&session.conversation, &turn);
                 self.emit(EventKind::TurnStarted {
                     turn: turn.clone(),
                     conversation: session.conversation,
                 });
                 ContinuationDecision::Continue { turn }
             }
-            Err(reason) => ContinuationDecision::Refuse { reason },
+            Err(reason) => {
+                if reason == ContinuationRefusal::Braked
+                    && let Some(s) = self.state.sessions.get(sid).cloned()
+                {
+                    self.pause_spent(&s.conversation);
+                }
+                ContinuationDecision::Refuse { reason }
+            }
         };
         if let Some(s) = self.state.sessions.get(sid) {
             let conversation = s.conversation.clone();
@@ -585,13 +586,18 @@ impl Core {
         let Some(conv) = self.state.conversations.get(&session.conversation).cloned() else {
             return refused(ControllerRefusal::StaleCapability);
         };
-        let turn = turn
-            .and_then(|t| self.state.turns.get(t).cloned())
-            .filter(|t| t.session == *sid);
+        // The turn that runs sets the limits of every call, whatever turn the
+        // call names; only a call that names it has its authority.
+        let live = self.live_turn(sid);
+        let named = live.as_ref().filter(|t| turn == Some(&t.id));
+        let ended = named.is_none()
+            && turn
+                .and_then(|t| self.state.turns.get(t))
+                .is_some_and(|t| t.session == *sid);
         // An arbiter (or a turn answering an arbiter consultation) answers
         // once: no goal and no forwarding.
         let arbiter_turn = conv.arbiter
-            || turn.as_ref().is_some_and(|t| {
+            || live.as_ref().is_some_and(|t| {
                 t.originals.iter().any(|o| {
                     self.state
                         .originals
@@ -601,14 +607,33 @@ impl Core {
                         .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
                 })
             });
+        if op != ControllerOp::GoalGet {
+            if ended {
+                return refused(ControllerRefusal::StaleCapability);
+            }
+            if arbiter_turn {
+                return refused(ControllerRefusal::OutOfScope);
+            }
+            // Stopped, or stopping: only the human's controls act.
+            if conv.stop.is_some() {
+                return refused(ControllerRefusal::Paused);
+            }
+        }
+        // A pause is the human's: the session neither replaces nor closes a
+        // paused goal, it waits for the decision to resume it.
+        let goal_paused = self
+            .state
+            .goals
+            .get(&conv.id)
+            .is_some_and(|g| g.status == GoalStatus::Paused);
         let ok = |goal: Option<GoalView>, consultation: Option<ConsultationId>| {
             ControllerReply::Ok { goal, consultation }
         };
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 match self.set_goal_inner(
                     &conv.id,
@@ -622,8 +647,8 @@ impl Core {
                 }
             }
             ControllerOp::GoalClear => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
+                if goal_paused {
+                    return refused(ControllerRefusal::Paused);
                 }
                 let view = self.clear_goal_inner(
                     &conv.id,
@@ -639,18 +664,15 @@ impl Core {
                 scope,
                 visibility,
             } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
-                }
                 if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
                     return refused(ControllerRefusal::Unreachable);
                 }
-                let (original, goal) = match turn.as_ref().map(|t| self.chain_authority(&conv, t)) {
+                let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
                     Some(Authority::Revoked) => {
                         return refused(ControllerRefusal::ChainRevoked);
                     }
                     Some(Authority::None) => {
-                        if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals) {
+                        if named.is_some_and(|t| t.kind == TurnKind::Originals) {
                             return refused(ControllerRefusal::NoOriginal);
                         }
                         (None, None)
@@ -659,9 +681,15 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
+                // The loop brake charges the turn that runs; a call made while
+                // none runs is refused once a bound is spent.
+                if live.is_none() && self.loop_braked(&conv) {
+                    self.pause_spent(&conv.id);
+                    return refused(ControllerRefusal::Paused);
+                }
                 let cid = self.open_consultation(
                     &conv,
-                    turn.as_ref(),
+                    live.as_ref(),
                     original,
                     goal,
                     to,
@@ -753,7 +781,7 @@ impl Core {
     fn open_consultation(
         &mut self,
         conv: &Conversation,
-        turn: Option<&Turn>,
+        live: Option<&Turn>,
         original: Option<OriginalId>,
         goal: Option<(u64, Author)>,
         to: ConversationId,
@@ -839,8 +867,8 @@ impl Core {
                 self.put_original(o);
             }
         }
-        if let Some(t) = turn {
-            let mut t = t.clone();
+        self.count_consult_round(&conv.id, live);
+        if let Some(mut t) = live.cloned() {
             t.consultations.push(cid.clone());
             self.put_turn(t);
         }
@@ -1182,7 +1210,7 @@ impl Core {
         text: String,
     ) -> Result<(), CoreError> {
         self.run(now, |core| {
-            core.notice(address, Vec::new(), text);
+            core.notice(None, address, Vec::new(), text);
             Ok(())
         })
     }
@@ -1293,6 +1321,12 @@ impl Core {
         s.external_writes = true;
         let conversation = s.conversation.clone();
         self.put_session(s);
+        self.outside_input(
+            &conversation,
+            &Author::ExternalWriter {
+                label: label.clone(),
+            },
+        );
         let id = OriginalId::new(self.next_id("o"));
         self.put_original(Original {
             id: id.clone(),

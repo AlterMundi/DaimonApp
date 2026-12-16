@@ -121,6 +121,8 @@ class Harness:
         d = parse(text)
         if d.get('repeat_continuations'):
             self.native.record['repeat'] = True
+        if d.get('tool_steps'):
+            self.native.record['tool_steps'] = True
         if d.get('finish_after'):
             self.native.record['finish_after'] = int(d['finish_after'])
         earlier = len(self.native.record['history'])
@@ -145,6 +147,8 @@ class Harness:
         if d.get('quota_after_work') and self.native.once('quota_after_work', text):
             self.work()
             return self.refused('quota', True)
+        if continuation and self.native.record.get('tool_steps'):
+            self.work()
         consulted, hook = controller(self.mcp, d, text)
         steered = []
         hold = bool(d.get('hold'))

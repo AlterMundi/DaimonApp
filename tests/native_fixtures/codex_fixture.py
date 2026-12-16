@@ -307,11 +307,15 @@ class AppServer:
         cont = None
         if d.get('repeat_continuations'):
             self.thread['repeat'] = True
+        if d.get('tool_steps'):
+            self.thread['tool_steps'] = True
         if d.get('finish_after'):
             self.thread['finish_after'] = int(d['finish_after'])
         if text.startswith('Continue working on the goal: '):
             self.thread['continuations'] = n = self.thread.get('continuations', 0) + 1
             objective = text[len('Continue working on the goal: '):]
+            if self.thread.get('tool_steps'):
+                self.item(turn, {'type': 'commandExecution', 'id': str(uuid.uuid4()), 'command': 'true', 'status': 'completed'})
             cont = f'Continuing goal: {objective}' if self.thread.get('repeat') else f'Continuing goal: {objective} (step {n})'
             if self.thread.get('finish_after') and n >= self.thread['finish_after']:
                 controller(self.mcp, {'goal_clear': True}, text)

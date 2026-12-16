@@ -23,11 +23,6 @@ use crate::args::{self, Args, Mode};
 use crate::journal::{JAttempt, JTurn, Journal};
 use crate::{bridge, mcp, render};
 
-/// The brake stays in the adapter (review B4, M3-1): it stops asking to
-/// continue a goal revision when two continuations in a row gave the same
-/// answer (repetition without progress), or after this many continuations
-/// of one revision (spend without a decision). It never completes the goal.
-pub const MAX_CONTINUATIONS: u32 = 50;
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// After the core went away, the running turn has this long to end while
@@ -114,7 +109,8 @@ pub enum Native {
     Text(String),
     /// A complete message of the answer.
     Part(String),
-    /// Work happened (a tool ran) with this spend.
+    /// Work happened (a tool ran) with this spend. Every backend reports it:
+    /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
     /// The native turn ended.
     Ended(End),
@@ -1212,6 +1208,13 @@ impl<B: Backend> Driver<B> {
         out
     }
 
+    /// New input lifts the brake (#1636); the journal is saved with the turn.
+    fn new_input(&mut self) {
+        self.journal.repeats = 0;
+        self.journal.last_answer = None;
+        self.journal.braked = None;
+    }
+
     fn prepare(&mut self, turn: TurnId, inputs: Vec<TurnInput>) {
         if self.kit.args.test_faults
             && let Some(tag) = directive(&inputs, "crash_before_commit_once")
@@ -1230,9 +1233,11 @@ impl<B: Backend> Driver<B> {
                     reason: RefusalReason::Unavailable,
                     reset: None,
                 },
+                ran_tool: None,
             });
             return;
         }
+        self.new_input();
         let seed = self.journal.seed_pending.clone();
         let identity = (self.b.identity_in_prompt() && !self.journal.identity_sent)
             .then(|| self.identity.clone());
@@ -1268,6 +1273,7 @@ impl<B: Backend> Driver<B> {
                     reason: RefusalReason::Unavailable,
                     reset: None,
                 },
+                ran_tool: None,
             });
             return;
         }
@@ -1323,6 +1329,7 @@ impl<B: Backend> Driver<B> {
             decline(input.attempt);
             return;
         }
+        self.new_input();
         let text = render::input(&input);
         let anchor = self.b.anchor(&mut self.kit);
         let anchor_id = anchor.and_then(|_| self.b.anchor_id(&mut self.kit));
@@ -1547,6 +1554,7 @@ impl<B: Backend> Driver<B> {
             || key.starts_with(&render::norm(&render::continuation("")))
             || key.starts_with("Stop hook feedback");
         if !ours && self.caps.external_writer {
+            self.new_input();
             Kit::emit(&AdapterEvent::ExternalOriginal {
                 label: "console".into(),
                 text: text.trim().to_string(),
@@ -1650,7 +1658,8 @@ impl<B: Backend> Driver<B> {
         if a.continuation
             && let TurnResult::Completed { parts } = &result
         {
-            // Progress is a different answer; the same answer twice is not.
+            // Progress is a tool that ran or a different answer; the same
+            // answer twice with no tool is not.
             let answer = render::norm(
                 &parts
                     .iter()
@@ -1658,17 +1667,24 @@ impl<B: Backend> Driver<B> {
                     .collect::<Vec<_>>()
                     .join(" "),
             );
-            if answer == self.journal.last_answer {
+            if a.worked {
+                self.journal.repeats = 0;
+                self.journal.last_answer = None;
+            } else if self.journal.last_answer.as_ref() == Some(&answer) {
                 self.journal.repeats += 1;
             } else {
                 self.journal.repeats = 0;
-                self.journal.last_answer = answer;
+                self.journal.last_answer = Some(answer);
             }
         }
         self.journal.busy = None;
         self.save();
         if !silent {
-            Kit::emit(&AdapterEvent::Outcome { turn: a.id, result });
+            Kit::emit(&AdapterEvent::Outcome {
+                turn: a.id,
+                result,
+                ran_tool: Some(a.worked),
+            });
         }
     }
 
@@ -1708,31 +1724,22 @@ impl<B: Backend> Driver<B> {
         }
         if self.journal.counted_revision != self.rev_seen {
             self.journal.counted_revision = self.rev_seen;
-            self.journal.continuations = 0;
-            self.journal.repeats = 0;
-            self.journal.last_answer.clear();
+            self.new_input();
         }
         if self.journal.braked == Some(self.rev_seen) {
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
         }
-        let reason = if self.journal.repeats >= 1 {
-            Some("two continuations in a row gave the same answer".to_string())
-        } else if self.journal.continuations >= MAX_CONTINUATIONS {
-            Some(format!(
-                "{MAX_CONTINUATIONS} continuations of one goal revision"
-            ))
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            // Stop asking; the goal keeps its status (only an explicit
-            // decision completes it) and the core records why.
+        if self.journal.repeats >= 1 {
+            // The adapter's brake (review B4, M3-1): repetition without
+            // progress, which only the adapter sees. The core bounds the rest
+            // (#1636). Stop asking; the goal keeps its status (only an
+            // explicit decision completes it) and the core records why.
             self.journal.braked = Some(self.rev_seen);
             self.save();
             Kit::emit(&AdapterEvent::ContinuationBraked {
                 goal_revision: self.rev_seen,
-                reason,
+                reason: "two continuations in a row gave the same answer".to_string(),
             });
             self.b.answer_stop(&mut self.kit, &token, None);
             return;
@@ -1759,10 +1766,10 @@ impl<B: Backend> Driver<B> {
                         reason: RefusalReason::Busy,
                         reset: None,
                     },
+                    ran_tool: None,
                 });
             }
             ContinuationDecision::Continue { turn } => {
-                self.journal.continuations += 1;
                 self.journal.push(JTurn {
                     turn: turn.clone(),
                     native: None,
@@ -1778,7 +1785,6 @@ impl<B: Backend> Driver<B> {
                     self.turn = None;
                     self.journal.turns.pop();
                     self.journal.busy = None;
-                    self.journal.continuations -= 1;
                     self.b.answer_stop(&mut self.kit, &token, None);
                     Kit::emit(&AdapterEvent::Outcome {
                         turn,
@@ -1786,6 +1792,7 @@ impl<B: Backend> Driver<B> {
                             reason: RefusalReason::Unavailable,
                             reset: None,
                         },
+                        ran_tool: None,
                     });
                     return;
                 }
