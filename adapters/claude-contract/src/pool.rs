@@ -7,7 +7,7 @@
 //! `--option account-pool-broker=PATH/account-pool.py`.
 
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -24,6 +24,9 @@ const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 const WAIT: Duration = Duration::from_secs(120);
 /// How many window readings wait for the end of a turn.
 const READINGS: usize = 64;
+
+/// The longest window of a plan: after it, whatever was used up is back.
+const PLAN: u64 = 7 * 24 * 3600;
 
 /// Why a session has no seat now, and when it may (milliseconds since the
 /// epoch).
@@ -49,9 +52,11 @@ pub struct Pool {
     seat: Option<(String, String)>,
     /// What the provider said of this seat's windows, not recorded yet.
     windows: Vec<Value>,
-    /// The seat refused work until then (seconds since the epoch), also when
-    /// the window has no name the pool knows.
-    limit: Option<u64>,
+    /// The seat is out `until` then (seconds since the epoch), and the pool
+    /// has not recorded it yet: its `directory`, for `seat.py`.
+    out: Option<Value>,
+    /// Where `out` is kept for the session's next worker.
+    kept: PathBuf,
 }
 
 /// Variables that would take Claude off the seat's own login, to a key, a
@@ -91,7 +96,7 @@ fn ask(broker: &str, file: &str, request: &Value) -> Option<String> {
 impl Pool {
     /// The pool the owner selected, if any. The harness's environment then
     /// keeps only the seat's own way to pay.
-    pub fn configured(args: &mut Args) -> Result<Option<Self>, String> {
+    pub fn configured(args: &mut Args, native: &str) -> Result<Option<Self>, String> {
         let file = args.option("account-pool").map(String::from);
         let broker = args.option("account-pool-broker").map(String::from);
         let (file, broker) = match (file, broker) {
@@ -102,52 +107,99 @@ impl Pool {
         let home = args.env.iter().find(|(k, _)| k == "HOME");
         let home = home.ok_or("the account pool needs --env HOME")?.1.clone();
         args.env.retain(|(k, _)| !pays_elsewhere(k));
+        let kept = args.state_dir.join(format!("seat-out-{native}.json"));
+        let out = std::fs::read_to_string(&kept).ok();
+        let out = out.and_then(|text| serde_json::from_str(&text).ok());
         Ok(Some(Self {
             file,
             broker,
             home,
             seat: None,
             windows: Vec::new(),
-            limit: None,
+            out,
+            kept,
         }))
     }
 
-    /// A `rate_limit_event`: the seat's window, for both engines.
-    pub fn read(&mut self, info: &Value) {
-        // Past its plan's quota a seat would be charged by use: it is out.
-        let out = info["isUsingOverage"] == true || info["status"] == "rejected";
-        let status = if out {
-            &json!("rejected")
-        } else {
-            &info["status"]
-        };
+    /// A `rate_limit_event`: the seat's window, for both engines. True when
+    /// the seat is on paid use, which the pool must know at once.
+    pub fn read(&mut self, info: &Value) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut seen = json!({ "window": info["rateLimitType"], "status": info["status"],
+            "utilization": info["utilization"], "resetsAt": info["resetsAt"] });
         // The reset of paid use says nothing of the plan's quota.
-        let plan = out && info["rateLimitType"] != "overage";
-        self.limit = info["resetsAt"].as_u64().filter(|_| plan);
+        let mut until = info["resetsAt"]
+            .as_u64()
+            .filter(|at| *at > now && info["rateLimitType"] != "overage");
+        // Past its plan's quota a seat would be charged by use: it is out,
+        // also when nothing says until when.
+        let paid = info["isUsingOverage"] == true;
+        if paid {
+            until = until.or(Some(now + PLAN));
+            seen["status"] = json!("rejected");
+            seen["resetsAt"] = json!(until);
+        }
+        if let (Some(until), Some((_, directory)), true) =
+            (until, &self.seat, paid || info["status"] == "rejected")
+        {
+            let before = self.out.as_ref().and_then(|o| o["until"].as_u64());
+            self.out =
+                Some(json!({ "directory": directory, "until": until.max(before.unwrap_or(0)) }));
+            self.keep();
+        }
         if self.windows.len() < READINGS {
-            self.windows
-                .push(json!({ "window": info["rateLimitType"], "status": status,
-                "utilization": info["utilization"], "resetsAt": info["resetsAt"] }));
+            self.windows.push(seen);
+        }
+        paid
+    }
+
+    /// The next worker of the session must know it too.
+    fn keep(&self) {
+        let kept = match &self.out {
+            Some(out) => {
+                let new = self.kept.with_extension("tmp");
+                std::fs::write(&new, out.to_string())
+                    .and_then(|()| std::fs::rename(&new, &self.kept))
+            }
+            None if self.kept.exists() => std::fs::remove_file(&self.kept),
+            None => Ok(()),
+        };
+        if let Err(e) = kept {
+            eprintln!("the limit of the seat: {e}");
         }
     }
 
-    fn request(&mut self, native: &str, take: &Value) -> Value {
-        json!({ "native": native, "directory": self.seat.as_ref().map(|s| &s.1),
-                "windows": std::mem::take(&mut self.windows), "limit": self.limit.take(), "take": take })
+    /// Gives the broker what the provider said, and forgets it only once the
+    /// broker has it. None when the pool did not answer.
+    fn tell(&mut self, take: &Value) -> Option<Value> {
+        let answer = ask(&self.broker, &self.file, &self.request(take))?;
+        let answer = serde_json::from_str(&answer).ok()?;
+        self.windows.clear();
+        if self.out.take().is_some() {
+            self.keep();
+        }
+        Some(answer)
     }
 
-    /// Records what the turn showed, without holding up its answer. A refusal
-    /// is recorded at once: the next turn must know of it.
-    pub fn record(&mut self, native: &str) {
-        if self.windows.is_empty() && self.limit.is_none() {
-            return;
-        }
-        let refused = self.limit.is_some();
-        let request = self.request(native, &Value::Null);
-        let (broker, file) = (self.broker.clone(), self.file.clone());
-        let recording = std::thread::spawn(move || ask(&broker, &file, &request));
-        if refused {
-            let _ = recording.join();
+    fn request(&self, take: &Value) -> Value {
+        json!({ "directory": self.seat.as_ref().map(|s| &s.1), "windows": self.windows,
+                "out": self.out, "take": take })
+    }
+
+    /// Records what the turn showed, without holding up its answer. A seat
+    /// that is out is recorded at once: the next turn must know of it.
+    pub fn record(&mut self) {
+        if self.out.is_some() {
+            if self.tell(&Value::Null).is_none() {
+                eprintln!("the pool did not record that the seat is out; it is kept");
+            }
+        } else if !self.windows.is_empty() {
+            let request = self.request(&Value::Null);
+            self.windows.clear();
+            let (broker, file) = (self.broker.clone(), self.file.clone());
+            std::thread::spawn(move || ask(&broker, &file, &request));
         }
     }
 
@@ -162,11 +214,10 @@ impl Pool {
         // Claude files a history under the directory it really runs in.
         let workspace = std::fs::canonicalize(session.workspace)
             .unwrap_or_else(|_| session.workspace.to_path_buf());
-        let take = json!({ "home": self.home, "workspace": workspace, "started": session.started,
+        let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
                            "idle": session.idle, "human": session.human });
-        let request = self.request(session.native, &take);
-        let answer: Value = ask(&self.broker, &self.file, &request)
-            .and_then(|a| serde_json::from_str(&a).ok())
+        let answer = self
+            .tell(&take)
             .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" }));
         let (Some(slot), Some(directory)) = (answer["slot"].as_str(), answer["directory"].as_str())
         else {

@@ -91,15 +91,17 @@ class Harness:
 
     def seat_out(self, worked):
         """The limit of this seat (`limit.json` in it), while it lasts: it
-        refuses before any work, or after some with `after_work`."""
+        refuses before any work, or after some with `after_work`. Asked with
+        None as a turn ends."""
         try:
             limit = json.loads((pathlib.Path(self.seat or '/nonexistent') / 'limit.json').read_text())
         except OSError:
             return None
         if limit['resetsAt'] <= time.time():
             return None
-        if limit.get('serves'):  # it only tells, and goes on
-            self.emit({'type': 'rate_limit_event', 'rate_limit_info': limit})
+        if limit.get('serves'):  # it goes on, and tells as the turn ends
+            if worked is None:
+                self.emit({'type': 'rate_limit_event', 'rate_limit_info': limit})
             return None
         return limit if limit.get('after_work', False) == worked else None
 
@@ -263,6 +265,7 @@ class Harness:
         pass
 
     def complete(self, text, d, consulted, steered, hook, earlier, continuation, final=False):
+        self.seat_out(None)
         cont_text = None
         if continuation is not None:
             self.native.record['turns'] = self.native.record.get('turns', 0) + 1
@@ -632,6 +635,8 @@ class Sdk(Harness):
                         for m in matchers:
                             for cb in m.get('hookCallbackIds', []):
                                 self.hooks[cb] = event
+                    if self.seat and (slow := pathlib.Path(self.seat) / 'slow-start').exists():
+                        time.sleep(float(slow.read_text()))
                     self.respond(ev['request_id'], {'commands': []})
                 elif req.get('subtype') == 'interrupt':
                     self.receipt(ev)

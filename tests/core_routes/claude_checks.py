@@ -34,7 +34,8 @@ class Worker:
             args += ['--env', e]
         self.p = subprocess.Popen([program(target, route), '--harness', 'claude', '--profile', ROUTES[route][1],
                                    '--state-dir', str(self.state), *args],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={},
+                                  restore_signals=False)  # a write over a size limit fails, and kills nobody
         self.seen, self.q = [], queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
         self.send({'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': str(ws), 'identity': 'k@body',

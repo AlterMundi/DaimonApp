@@ -19,6 +19,16 @@ def load(path):
     return broker
 
 
+def exclude(broker, pool, *, directory, until):
+    """Keeps both engines off a seat until then. It is the broker's own limit,
+    which each release of it reads; its functions take one only for a window of
+    the plan or for the seat a session is pinned to now."""
+    if account := broker.slot_for_directory(pool, directory):
+        with broker.Transaction(pool) as db:
+            db.execute("""INSERT INTO limits VALUES(?,?) ON CONFLICT(email)
+                          DO UPDATE SET resets=MAX(limits.resets, excluded.resets)""", (account["email"], until))
+
+
 def take(broker, pool, *, native, home, workspace, started, idle, human):
     """The session's own seat while it has quota, or else the one it moved to."""
     def history(account):
@@ -59,10 +69,10 @@ def main():
     # What the provider said of a seat counts for both engines, before any choice.
     if request["windows"]:
         broker.record_usage(pool, None, request["windows"], directory=request["directory"])
-    if request["limit"]:
-        broker.record_limit(pool, request["native"], request["limit"])
-    if request["take"]:
-        print(json.dumps(take(broker, pool, native=request["native"], **request["take"])))
+    if request["out"]:
+        exclude(broker, pool, **request["out"])
+    # An answer says that all of it is recorded.
+    print(json.dumps(take(broker, pool, **request["take"]) if request["take"] else {}))
 
 
 try:

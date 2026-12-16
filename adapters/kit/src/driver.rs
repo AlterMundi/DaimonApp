@@ -153,6 +153,10 @@ pub enum Native {
     Woken(Option<String>),
     /// The native turn ended.
     Ended(End),
+    /// Nothing came of the turn's prompt and a new harness process is to run
+    /// it: this is the prompt, given once the session's lock names that
+    /// process.
+    Again(String),
     /// The native turn is ending and asks whether to continue; answer with
     /// [`Backend::answer_stop`].
     StopHook(String),
@@ -1706,10 +1710,6 @@ impl<B: Backend> Driver<B> {
             self.busy = true;
             self.sign_at = Instant::now();
         }
-        // A turn may have moved to a harness started for it (the Claude pool).
-        if let Err(e) = self.record_natives() {
-            eprintln!("lock: {e}");
-        }
         for e in events {
             self.native(e);
         }
@@ -1866,6 +1866,14 @@ impl<B: Backend> Driver<B> {
                 self.result_due = false;
                 if !of_a_turn {
                     self.woken.clear();
+                }
+            }
+            Native::Again(prompt) => {
+                let known = self.record_natives().map_err(|e| format!("lock: {e}"));
+                if let Err(e) = known.and_then(|()| self.b.submit(&mut self.kit, &prompt)) {
+                    eprintln!("the turn's new harness is ended: {e}");
+                    self.b.kill(&mut self.kit);
+                    self.native(Native::Ended(End::Unavailable));
                 }
             }
             Native::StopHook(token) => self.stop_hook(token),

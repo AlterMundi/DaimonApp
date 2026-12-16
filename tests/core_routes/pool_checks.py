@@ -9,6 +9,7 @@ usage: pool_checks.py TARGET_DIR [claude-agent-sdk|claude-sdk]...
 import json
 import os
 import pathlib
+import resource
 import shutil
 import signal
 import sqlite3
@@ -419,6 +420,130 @@ def paid_use(p):
     assert p.pin(native) != origin
 
 
+def paid_use_of_its_own(p):
+    """The provider may name no plan window, only the paid use itself: then
+    nobody knows when the plan's quota returns, and the seat is out for both
+    engines until every window of the plan has passed."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600, status='allowed', rateLimitType='overage', isUsingOverage=True, serves=True)
+    texts(w.run('t2', 'Second'))
+    texts(w.run('t3', 'Third'))
+    assert p.pin(native) != origin, f'it ran again on {origin}'
+    (until_,), = p.rows('SELECT resets FROM limits WHERE email=?', p.email(origin))
+    assert until_ - time.time() > 6.9 * 86400, until_
+    other = '22222222-2222-4222-8222-222222222222'
+    for _ in range(3):  # a round of the seats
+        chosen = p.old_engine('select', {'home': str(p.root), 'workspace': str(p.root), 'native': other, 'resumed': False, 'original': None})
+        assert chosen['slot'] != origin, chosen
+        other = other[:-1] + str(int(other[-1]) + 1)
+
+
+def paid_use_unrecorded(p):
+    """The pool takes no record when a seat reports paid use: the session does
+    not run until it does, also in another worker, and then elsewhere."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    w.send(*turn('t2', 'Second [fixture:slow=1500]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'))
+    p.file.chmod(0o644)
+    p.limit(origin, 600, status='allowed', isUsingOverage=True, serves=True)
+    assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
+    refused = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    assert w.run('t3', 'Third') == refused
+    w.p.kill()
+    w.p.wait()
+    w = p.worker(native)
+    w.opened()
+    assert w.run('t4', 'Third') == refused
+    p.file.chmod(0o600)
+    texts(w.run('t5', 'Third'))
+    assert p.pin(native) != origin and times(w, 'Third') == 1, (p.pin(native), w.history())
+    assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
+
+
+def asked_to_continue(p, **seat):
+    """A session whose goal asks to continue, its seat and how to say yes.
+    `seat`: what the seat reports in the turn before."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    w.send(goal(1))
+    assert w.wait('goal_synced', 5)
+    origin = p.pin(native)
+    if seat:
+        p.limit(origin, 600, **seat)
+    texts(w.run('t2', 'Second'))
+    ask = w.wait('continuation_request', 5)
+
+    def go():
+        w.send({'op': 'continuation', 'request': ask['request'], 'decision': {'decision': 'continue', 'turn': 'tc'}})
+        return w.wait('outcome', 20, turn='tc')['result']
+    return w, native, origin, go
+
+
+def goal_on_a_seat_that_is_out(p):
+    """The old engine saw the seat run out while the core decided: the
+    continuation never reaches it, and runs on another one."""
+    w, native, origin, go = asked_to_continue(p)
+    p.old_engine_saw(origin, int(time.time()) + 600)
+    result = go()
+    assert result['result'] == 'completed', result
+    assert p.pin(native) != origin, f'it went on on {origin}'
+    assert not [s for s in p.prompts(origin, native) if 'Write the report' in s], 'the seat that is out got it'
+    assert times(w, 'Write the report') == 1, w.history()
+
+
+def goal_after_paid_use(p):
+    """The turn itself said that its seat is on paid use."""
+    for kind in ('five_hour', 'overage'):
+        w, native, origin, go = asked_to_continue(p, status='allowed', rateLimitType=kind, isUsingOverage=True, serves=True)
+        result = go()
+        assert result['result'] == 'completed', result
+        assert p.pin(native) != origin, f'{kind}: it went on on {origin}'
+        w.close()
+
+
+def goal_without_the_pool(p):
+    """Nobody can say whether the seat has quota: it does not go on."""
+    w, native, origin, go = asked_to_continue(p)
+    p.file.chmod(0o644)
+    assert go() == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+    assert not times(w, 'Write the report'), w.history()
+    p.file.chmod(0o600)
+    texts(w.run('t3', 'Third'))
+    assert p.pin(native) == origin
+
+
+def unregistered(p):
+    """The Claude of a moved turn gets nothing before the next worker could
+    find it: where the lock cannot name it, it is ended."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    p.limit(origin, 600)
+    for s in {'s1', 's2', 's3'} - {origin}:
+        (p.seat(s) / 'slow-start').write_text('2')
+    pid = w.state / 'claude.pid'
+    before = pid.read_text()
+    w.send(*turn('t2', 'Second'))
+    until('the turn did not move', lambda: pid.read_text() not in ('', before), 20)
+    new = int(pid.read_text())
+    size = resource.prlimit(w.p.pid, resource.RLIMIT_FSIZE, (0, resource.RLIM_INFINITY))
+    out = w.wait('outcome', 20, turn='t2')
+    resource.prlimit(w.p.pid, resource.RLIMIT_FSIZE, size)
+    assert out and out['result'] == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, out
+    assert times(w, 'Second') == 1, w.history()  # on the seat that refused it
+    until('the Claude that nobody can find lives on', lambda: not pathlib.Path(f'/proc/{new}').exists())
+    texts(w.run('t3', 'Second'))
+    assert times(w, 'Second') == 2, w.history()
+
+
 def through_the_core(p):
     """The person hears once that the message waits, with the earliest reset;
     it waits over a restart of the entry and is answered once, on that seat
@@ -476,6 +601,12 @@ CHECKS = [
     ('a turn that background work woke is not cut', own_turn_stays),
     ('a refusal counts by its own reset only', unnamed_window),
     ('a seat on paid use is out', paid_use),
+    ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
+    ('paid use counts until the pool has it', paid_use_unrecorded),
+    ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
+    ('a goal leaves a seat on paid use', goal_after_paid_use),
+    ('a goal waits for the pool', goal_without_the_pool),
+    ('a Claude that cannot be registered gets no input', unregistered),
     ('without the pool there is no seat', pool_gone),
     ('both engines share one round robin', both_engines),
     ('the person hears once and the message waits', through_the_core),
