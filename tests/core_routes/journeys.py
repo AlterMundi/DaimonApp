@@ -295,7 +295,8 @@ def j11(route):
 
 # ---- J12: quota refuses before work and never changes provider -------------
 def j12(route):
-    e = entry(route)
+    # The retry waits long enough for the refused state to be observed.
+    e = entry(route, core={'turn_deadline_ms': 15000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 1500})
     try:
         before = None
         u, _ = e.bot.send(*TOPIC, 'Needs quota [fixture:quota_once]')
