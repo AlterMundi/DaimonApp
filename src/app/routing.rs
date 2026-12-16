@@ -2254,8 +2254,7 @@ pub(super) fn dispatch_admission_allowed(
             .is_some_and(|u| u.allowed)
     {
         finished(shared, i.target, &i.id, i.human_id);
-        if shared.store.interaction_source(&i.id, i.human_id)?.channel == "local-session-result" {
-            tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+        if retained_silently(shared, i)? {
             return Ok(false);
         }
         notice(
@@ -2270,6 +2269,26 @@ pub(super) fn dispatch_admission_allowed(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether an input that stays unsent leaves the human nothing to recover: a
+/// session's result, or a round of a goal that was paused, completed, cleared
+/// or replaced while the round waited. A round of a goal that is still active
+/// is told like any other input.
+pub(super) fn retained_silently(shared: &AppShared, i: &Instruction) -> Result<bool> {
+    let channel = shared.store.interaction_source(&i.id, i.human_id)?.channel;
+    if channel == "local-session-result" {
+        tracing::warn!(instruction = %i.id, "Attributed result was retained without native submission");
+        return Ok(true);
+    }
+    let void = channel == crate::store::GOAL_CHANNEL
+        && !shared
+            .store
+            .interaction_session_input_allowed(&i.id, i.human_id)?;
+    if void {
+        tracing::info!(instruction = %i.id, "Goal round dropped: its goal is no longer active");
+    }
+    Ok(void)
 }
 
 pub(super) async fn recover_retained_telegram(
