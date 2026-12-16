@@ -114,6 +114,11 @@ class Muse:
             view, end = self.session['view'], int(p.get('cursor') or len(self.session['view']))
             start = max(0, end - min(p['limit'], 7))  # short pages, so that callers must turn them
             self.ok(msg, {'events': view[start:end], 'nextCursor': str(start) if start else None})
+        elif m == 'session/read':
+            self.ok(msg, {'session': {'sessionId': self.session['id'], 'quiescent': self.quiescent()}})
+        elif m == 'schedule/list':
+            path = self.state / 'muse-schedules.json'
+            self.ok(msg, {'schedules': json.loads(path.read_text()) if path.exists() else []})
         elif m == 'turn/start':
             self.turn(msg)
         elif m == 'turn/interrupt':
@@ -127,6 +132,10 @@ class Muse:
             self.accept(msg)
         else:
             self.fail(msg, 'methodNotFound', f'unknown method {m}')
+
+    def quiescent(self):
+        """No turn runs, no work is in the background and no result of it waits."""
+        return self.running is None and self.wake is None and not (self.state / 'muse-unsettled').exists()
 
     def servers(self):
         plugins = self.state / 'muse-plugins.json'
@@ -168,7 +177,7 @@ class Muse:
         self.mcp = (spec['command'], spec['args']) if spec else None
         self.ok(msg, {'session': {
             'sessionId': sid, 'status': 'idle', 'workspaceRoot': self.session['workspaceRoot'],
-            'path': str(self.dir(sid) / 'session.jsonl'), 'approvalMode': {'mode': 'allowAll'}}})
+            'path': str(self.dir(sid) / 'session.jsonl'), 'quiescent': self.quiescent(), 'approvalMode': {'mode': 'allowAll'}}})
 
     def use_servers(self):
         """Lists and calls the tools of every stdio server but the controller."""
@@ -260,7 +269,7 @@ class Muse:
             self.note('turn/unqueued', turnId=p['turnId'], commandId=p['turnId'])
         elif m == 'turn/steer':
             self.fail(msg, 'commandRejected', 'expected turn mismatch')
-        elif m in ('account/read', 'mcpServer/readInventory', 'view/page'):
+        elif m in ('account/read', 'mcpServer/readInventory', 'view/page', 'session/read', 'schedule/list'):
             self.request(msg)
         else:
             self.deferred.append(msg)
@@ -317,13 +326,18 @@ class Muse:
         if d.get('background'):
             tool = {'itemId': 'bg-' + uuid.uuid4().hex[:8]}
             self.tool(turn, tool['itemId'])
-            self.item(turn, 'toolCall', 'updated', background=True, **tool)
+            self.item(turn, 'toolCall', 'updated', backgroundStatus={'state': 'backgrounded'}, **tool)
             self.session.setdefault('left', []).append((turn, tool))
         if d.get('long_tool'):
             self.tool(turn, 'long')
         gone = False
         while (hold and time.monotonic() < ends) or time.monotonic() - start < delay:
             ev = self.get(0.02)
+            if self.wake and self.wake[1].get('wake_joins') and time.monotonic() >= self.wake[0]:
+                # The result of that work is told to the model in this turn.
+                told, self.wake = self.wake[1], None
+                self.put_away()
+                self.say(turn, told.get('wake_text') or 'Background report')
             m = ev.get('method') if isinstance(ev, dict) else None
             if ev is None:
                 continue
@@ -350,6 +364,9 @@ class Muse:
             self.item(turn, 'toolCall', itemId='long')
         soak_mark(self.state, d, 'terminal')
         self.step(turn, d)
+        if (self.state / 'muse-fires').exists():  # what someone scheduled is due now
+            (self.state / 'muse-fires').unlink()
+            self.item(turn, 'scheduledFire')
         for part in compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history']):
             self.say(turn, part)
         # Muse's own check after each turn, which holds the turn open.
@@ -361,11 +378,14 @@ class Muse:
         if d.get('background'):
             self.wake = (time.monotonic() + float(d['background']) / 1000.0, d)
 
+    def put_away(self):
+        for turn, tool in self.session.pop('left', []):
+            self.item(turn, 'toolCall', backgroundStatus={'state': 'backgrounded'}, **tool)
+
     def own_turn(self, d):
         """The background work is done: a turn of Muse's own."""
         self.wake = None
-        for turn, tool in self.session.pop('left', []):
-            self.item(turn, 'toolCall', background=True, **tool)
+        self.put_away()
         turn, tool = str(uuid.uuid4()), 'own-' + uuid.uuid4().hex[:8]
         self.begin(turn, turn)
         self.item(turn, 'toolCall', 'started', itemId=tool)
@@ -376,8 +396,13 @@ class Muse:
                 sys.exit(0)
             if ev is None or 'method' not in ev:
                 continue
+            if ev['method'] == 'turn/interrupt' and d.get('wake_stop') == 'refused':
+                self.fail(ev, 'commandRejected')
+                continue
             if ev['method'] == 'turn/interrupt':
                 self.accept(ev, turnId=turn)
+                if d.get('wake_stop') == 'late':
+                    time.sleep(1.2)
                 self.item(turn, 'toolCall', itemId=tool)
                 return self.end(turn, 'cancelled', reason='interrupted')
             self.busy_request(ev)

@@ -258,10 +258,14 @@ also written to `telegram_images/` in the workspace, for the tools that take a
 path); `lean-resume-tokens` (1024 to 4000000), the old engine's
 `lean_resume_tokens`: a session whose last model step carried that many tokens
 is left on disk as history and the next turn goes on in a new one, led by the
-topic's `CONTINUITY.md`, its goal and its last six exchanges. The core keeps the
+topic's `CONTINUITY.md`, its goal and its last six exchanges. It waits while work in
+the background or a schedule of the session can still report. The core keeps the
 id it knows, and the adapter writes the one in use to
 `muse-session-ID.json` in its state directory; a move back to the old engine
-(R3) takes the first. The model is fixed, and every turn needs the
+(R3) takes the first. That file also says whether the session had a prompt, for
+Muse removes one that never had a turn and the adapter then opens another. It is
+written before the first prompt is sent, which is refused where it cannot be;
+where the file is damaged the conversation does not open. The model is fixed, and every turn needs the
 subscription account (`account/read`): with an API key it is refused before work.
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.

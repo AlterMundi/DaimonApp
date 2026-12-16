@@ -39,7 +39,7 @@ pub(super) struct InUse {
     pub session: String,
     /// The one a lean resume left for it.
     pub before: Option<String>,
-    /// No prompt has started a turn in it.
+    /// No prompt was ever sent to it, or Muse proved that it ran none.
     pub unused: bool,
 }
 
@@ -51,16 +51,23 @@ impl InUse {
         std::fs::rename(&tmp, path)
     }
 
-    pub(super) fn read(path: &Path, named: &str) -> Self {
-        let kept = std::fs::read(path).ok();
-        let kept: Value = kept
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        Self {
-            session: kept["session"].as_str().unwrap_or(named).into(),
+    /// Without the file it is the one the core names; a file that cannot be
+    /// read says nothing, and then no session is in use for certain.
+    pub(super) fn read(path: &Path, named: &str) -> Result<Self, String> {
+        let damaged = |e: &str| format!("{} does not say the session in use: {e}", path.display());
+        let kept: Value = match std::fs::read(path) {
+            Ok(kept) => serde_json::from_slice(&kept).map_err(|e| damaged(&e.to_string()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({ "session": named }),
+            Err(e) => return Err(damaged(&e.to_string())),
+        };
+        Ok(Self {
+            session: kept["session"]
+                .as_str()
+                .ok_or_else(|| damaged("it names none"))?
+                .into(),
             before: kept["before"].as_str().map(str::to_string),
             unused: kept["unused"] == true,
-        }
+        })
     }
 }
 

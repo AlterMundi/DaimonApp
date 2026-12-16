@@ -10,6 +10,9 @@
 //!
 //! Muse also wakes by itself, for work it left in the background. That turn
 //! has its own id and end; a prompt committed meanwhile waits in Muse's queue.
+//! But Muse gives the result of such work to the model in whatever turn runs
+//! then, so while another asker has any, the text of a prompt is kept and not
+//! taken for its answer (the rule of Antigravity, #1629).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -27,7 +30,7 @@ use daimon_core::ids::{AttemptId, ConversationId, RequestId};
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
-use crate::antigravity::{IMAGES, images};
+use crate::antigravity::{Asker, IMAGES, images};
 
 mod lean;
 mod log;
@@ -39,6 +42,8 @@ const RELOCATE: Duration = Duration::from_secs(3);
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 /// The kind of Muse's error for a session it does not have.
 const NOT_FOUND: &str = "\"sessionNotFound\"";
+/// How long Muse may take to put away a turn that just ended.
+const SETTLE: Duration = Duration::from_secs(2);
 const GOAL_WAIT: Duration = Duration::from_secs(2);
 /// The one model of the Contributor subscription.
 const MODEL: &str = "muse-wonder-1.0-contributor";
@@ -51,7 +56,7 @@ pub(crate) struct Muse {
     proc: Option<Proc>,
     /// The session Muse runs, its durable log and its last user message.
     session: String,
-    /// Whether no prompt started a turn in it, and the session it goes on from.
+    /// Whether no prompt was sent to it, and the session it goes on from.
     unused: bool,
     before: Option<String>,
     /// A session without a turn that this one took the place of.
@@ -75,12 +80,46 @@ pub(crate) struct Muse {
     running: Option<String>,
     /// The message being written: its item and its text so far.
     draft: (String, String),
-    /// Tools left in the background, and whether each has ended.
-    background: HashMap<String, bool>,
+    /// The turn and the asker Muse works for now.
+    of: Whose,
+    /// The tools that run, and those that outlived their turn. What these
+    /// wrote reaches the model in any later turn, so an entry stays until Muse
+    /// says that nothing is left.
+    work: HashMap<String, Work>,
+    /// Those of `work` that Muse was done with before the prompt in hand.
+    settled: Vec<String>,
+    /// Who asks for the prompt in hand.
+    asker: Option<Asker>,
+    /// The committed prompt could not be sent, which is still to be told.
+    unsent: bool,
     images: Vec<Value>,
     image_note: String,
-    /// The continuity block of a lean resume, not yet sent.
+    /// The continuity block of a lean resume, until a prompt with it runs.
     seed: Option<String>,
+}
+
+/// The native turn that started something, and its asker where known.
+#[derive(Clone, Default, PartialEq)]
+struct Whose {
+    turn: String,
+    asker: Option<Asker>,
+}
+
+struct Work {
+    of: Whose,
+    /// It went to the background, or its turn ended before it.
+    background: bool,
+    over: bool,
+}
+
+impl Work {
+    fn unknown() -> Self {
+        Self {
+            of: Whose::default(),
+            background: true,
+            over: true,
+        }
+    }
 }
 
 /// The turn of the committed prompt.
@@ -88,8 +127,13 @@ struct Ours {
     /// Its id; the command's own until Muse names another.
     turn: String,
     command: String,
+    asker: Option<Asker>,
+    /// No prompt was sent to this session before.
+    first: bool,
     started: bool,
     stop: bool,
+    /// Taken back from the queue, while Muse still runs another turn.
+    withdrawn: bool,
     /// Steers that wait for its start.
     held: Vec<(AttemptId, String)>,
 }
@@ -217,7 +261,7 @@ impl Muse {
         let mut session = session.map(str::to_string);
         let mut opened = Self::open_session(kit, &mut p, cwd, session.as_deref(), timeout);
         if self.unused && opened.as_ref().is_err_and(|e| e.contains(NOT_FOUND)) {
-            // Muse does not find a session that never had a turn.
+            // Muse removes a session that never had a turn.
             self.replaced = session;
             session = self.before.take();
             if session.is_some() {
@@ -246,6 +290,10 @@ impl Muse {
         let names = offer.servers.iter().map(|s| s.name.clone());
         self.granted = kit.args.servers.is_some().then(|| names.collect());
         self.unused |= session.is_none();
+        if opened["quiescent"] == false {
+            // Left by a process that is gone; whose it is, is not known.
+            self.work.insert(String::new(), Work::unknown());
+        }
         if let Err(e) = self.check_servers(kit).and_then(|()| self.keep(kit)) {
             self.kill(kit);
             return Err(e);
@@ -261,7 +309,7 @@ impl Muse {
         }
         self.alias = self.alias(kit);
         let now = self.in_use();
-        if now == lean::InUse::read(&self.alias, &self.named) {
+        if lean::InUse::read(&self.alias, &self.named).is_ok_and(|kept| kept == now) {
             return Ok(());
         }
         now.write(&self.alias)
@@ -429,18 +477,112 @@ impl Muse {
         let ws = self.workspace.clone();
         self.launch(kit, &ws, Some(id), START)?;
         self.read_last_user(kit)?;
-        if !self.unused || self.last_user.is_some() || self.before.is_none() {
+        if self.last_user.is_some() || self.before.is_none() {
             return Ok(());
         }
         // Muse did find the session, but its first prompt, with the account of
         // the topic, never arrived: the one before it goes on.
-        let before = self.before.take();
+        let (before, unused) = (self.before.take(), self.unused);
         (self.unused, self.seed) = (false, None);
         if let Err(e) = self.launch(kit, &ws, before.as_deref(), START) {
-            (self.unused, self.before) = (true, before);
+            (self.unused, self.before) = (unused, before);
             return Err(e);
         }
         self.read_last_user(kit)
+    }
+
+    /// Asks Muse whether anything is left of the work it had in the background.
+    /// It counts a result that the model has not been told yet.
+    fn settle(&mut self, kit: &mut Kit) -> Result<(), String> {
+        self.settled.clear();
+        let end = Instant::now() + SETTLE;
+        while !self.work.is_empty() {
+            let params = json!({ "sessionId": self.session });
+            let read = self.call(kit, "session/read", &params)?;
+            if read["session"]["quiescent"] == true {
+                self.settled = self.work.keys().cloned().collect();
+                return Ok(());
+            }
+            // It may still be putting away the turn that just ended.
+            let over = self.running.is_none() && self.work.values().all(|w| w.over);
+            if !over || Instant::now() > end {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    /// Nothing of this session can still report, now or on a schedule. With
+    /// work not yet put away, its report may be among what Muse wrote and
+    /// nobody read, so it is for the next turn to see.
+    fn at_rest(&mut self, kit: &mut Kit) -> bool {
+        if self.running.is_some() || !self.work.is_empty() {
+            return false;
+        }
+        let params = json!({ "sessionId": self.session });
+        let planned = self.call(kit, "schedule/list", &params);
+        planned.is_ok_and(|p| p["schedules"].as_array().is_some_and(Vec::is_empty))
+    }
+
+    /// The one turn all the work in the background is of, if it is one.
+    fn origin(&self) -> Option<(&String, &Work)> {
+        let first = self.work.iter().next()?;
+        let one = self.work.values().all(|w| w.of == first.1.of);
+        Some(first).filter(|_| one)
+    }
+
+    /// Whether another asker has work in the session whose result the model
+    /// may be told, and repeat, in our turn.
+    fn doubt(&self) -> bool {
+        let Some(ours) = self.ours.as_ref().filter(|o| o.started) else {
+            return false;
+        };
+        self.work
+            .values()
+            .any(|w| w.of.turn != ours.turn && (w.of.asker.is_none() || w.of.asker != ours.asker))
+    }
+
+    /// A message of the turn that runs: its answer, unless that is in doubt.
+    fn told(&self, text: String, native: fn(String) -> Native) -> Option<Native> {
+        if text.trim().is_empty() {
+            None
+        } else if self.doubt() {
+            Some(Native::Elsewhere { tool: None, text })
+        } else {
+            Some(native(text))
+        }
+    }
+
+    /// A message cut by the end of its turn. The kit has it as a draft, unless
+    /// it was in doubt.
+    fn cut(&mut self, out: &mut Vec<Native>) {
+        let (_, text) = std::mem::take(&mut self.draft);
+        if self.doubt() {
+            out.extend(self.told(text, Native::Part));
+        }
+    }
+
+    /// Follows a tool of the turn that runs, or of an earlier one.
+    fn track(&mut self, id: &str, item: &Value, over: bool) {
+        if self.running.is_some() && item["turnId"] == json!(self.running) {
+            let of = self.of.clone();
+            self.work.entry(id.into()).or_insert(Work {
+                of,
+                background: false,
+                over: false,
+            });
+        }
+        let Some(work) = self.work.get_mut(id) else {
+            return;
+        };
+        work.background |= item["background"] == true
+            || item["backgroundStatus"].is_object()
+            || item["releaseCause"].is_string();
+        work.over |= over;
+        if work.over && !work.background {
+            self.work.remove(id);
+        }
     }
 
     /// A session past the owner's threshold is left as history, and a new one
@@ -547,8 +689,8 @@ impl Muse {
             }
             return;
         }
-        if is_tool(item) && item["background"] == true {
-            *self.background.entry(id.to_string()).or_default() |= over;
+        if is_tool(item) {
+            self.track(id, item, over);
         }
         if self.running.is_none() || item["turnId"] != json!(self.running) {
             // The rest of an earlier turn's tool.
@@ -564,11 +706,16 @@ impl Muse {
             }
             self.draft = Default::default();
             let text = item["text"].as_str().unwrap_or_default().to_string();
-            if item["messagePhase"] == "commentary" {
-                out.push(Native::Aside(text));
-            } else if !text.trim().is_empty() {
-                out.push(Native::Part(text));
-            }
+            let aside = item["messagePhase"] == "commentary";
+            out.extend(self.told(text, if aside { Native::Aside } else { Native::Part }));
+        } else if matches!(item["kind"].as_str(), Some("scheduledFire" | "peerMessage")) {
+            // It brings what somebody asked for another time, or elsewhere.
+            self.work.insert(id.into(), Work::unknown());
+            out.push(if self.ours.as_ref().is_some_and(|o| o.started) {
+                Native::DraftsOver
+            } else {
+                Native::Woken(None)
+            });
         } else if is_tool(item) {
             out.push(Native::Work(Spend::default()));
             if method == "item/started" {
@@ -592,15 +739,23 @@ impl Muse {
             .filter(|o| o.turn == turn || p["commandId"] == o.command);
         let Some(ours) = ours else {
             // Work in the background woke Muse; whose it is, is known only
-            // when there is just one.
-            let mut left = self.background.keys();
-            out.push(Native::Woken(
-                left.next().filter(|_| left.next().is_none()).cloned(),
-            ));
+            // when all of it is of one turn.
+            let of = self.origin().map(|(id, w)| (id.clone(), w.of.clone()));
+            let (tool, of) = of.unzip();
+            self.of = of.unwrap_or_default();
+            out.push(Native::Woken(tool));
             return;
         };
         ours.turn.clone_from(&turn);
         ours.started = true;
+        self.of = Whose {
+            turn: turn.clone(),
+            asker: ours.asker.clone(),
+        };
+        self.seed = None;
+        for id in self.settled.drain(..) {
+            self.work.remove(&id);
+        }
         let (stop, held) = (ours.stop, std::mem::take(&mut ours.held));
         out.push(Native::Echoed);
         for (attempt, text) in held {
@@ -612,10 +767,16 @@ impl Muse {
         if stop {
             self.stop();
         }
-        if std::mem::take(&mut self.unused)
-            && let Err(e) = self.in_use().write(&self.alias)
-        {
-            eprintln!("the session in use cannot be written down: {e}");
+    }
+
+    /// Our prompt is proven not to have run: where it was the first one, the
+    /// session is still without a turn.
+    fn never_ran(&mut self) {
+        if self.ours.as_ref().is_some_and(|o| o.first) {
+            self.unused = true;
+            if let Err(e) = self.in_use().write(&self.alias) {
+                eprintln!("the session in use cannot be written down: {e}");
+            }
         }
     }
 
@@ -630,9 +791,11 @@ impl Muse {
     }
 
     fn turn_completed(&mut self, kit: &Kit, p: &Value, out: &mut Vec<Native>) {
+        self.cut(out);
         self.running = None;
-        // What ended in the background by now has been told to the model.
-        self.background.retain(|_, over| !*over);
+        for work in self.work.values_mut() {
+            work.background = true;
+        }
         if self.ours.as_ref().is_some_and(|o| p["turnId"] == o.turn) {
             let end = self.ended(kit, p);
             if let End::Failed(reason) = &end {
@@ -641,6 +804,9 @@ impl Muse {
             self.close(Native::Ended(end), out);
         } else {
             out.push(Native::Ended(End::Completed));
+            if self.ours.as_ref().is_some_and(|o| o.withdrawn) {
+                self.close(Native::NeverRan, out);
+            }
         }
     }
 
@@ -653,7 +819,11 @@ impl Muse {
                 };
                 if let Some(e) = error {
                     eprintln!("turn/start: {e}");
-                    self.close(Native::Ended(start_refused(e)), out);
+                    let end = start_refused(e);
+                    if matches!(end, End::Busy | End::Unavailable) {
+                        self.never_ran();
+                    }
+                    self.close(Native::Ended(end), out);
                     return;
                 }
                 if let Some(turn) = v["result"]["turnId"].as_str() {
@@ -787,7 +957,7 @@ impl Backend for Muse {
             let ws = self.workspace.clone();
             self.launch(kit, &ws, None, START)?;
         } else {
-            let now = lean::InUse::read(&self.alias(kit), &self.named);
+            let now = lean::InUse::read(&self.alias(kit), &self.named)?;
             (self.before, self.unused) = (now.before, now.unused);
             self.resume(kit, &now.session)?;
         }
@@ -806,22 +976,31 @@ impl Backend for Muse {
         let command = inputs.iter().any(|i| i.text.starts_with('/'));
         if let Some(most) = lean::threshold(&kit.args)?
             && self.last_user.is_some()
-            && self.running.is_none()
             && !command
             && log::prompt_tokens(&self.log) >= most
+            && self.at_rest(kit)
         {
             self.renew(kit)?;
         }
+        self.settle(kit)?;
+        self.asker = Asker::of(inputs);
         self.check_account(kit)?;
         self.check_servers(kit)?;
         self.take_images(kit, inputs)
     }
 
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+        // From here on a turn may run, whatever becomes of this process.
+        let first = std::mem::take(&mut self.unused);
+        if first && let Err(e) = self.in_use().write(&self.alias) {
+            eprintln!("not sent, the session in use cannot be written down: {e}");
+            (self.unused, self.unsent) = (true, true);
+            return Ok(());
+        }
         let command = command();
         let text = format!(
             "{}{text}{}",
-            self.seed.take().unwrap_or_default(),
+            self.seed.as_deref().unwrap_or_default(),
             std::mem::take(&mut self.image_note)
         );
         let mut input = vec![text_input(&text)];
@@ -829,8 +1008,11 @@ impl Backend for Muse {
         self.ours = Some(Ours {
             turn: command.clone(),
             command: command.clone(),
+            asker: self.asker.take(),
+            first,
             started: false,
             stop: false,
+            withdrawn: false,
             held: Vec::new(),
         });
         let params = json!({ "commandId": command, "sessionId": self.session, "input": input });
@@ -896,13 +1078,23 @@ impl Backend for Muse {
             "turn/started" => self.turn_started(p, &mut out),
             "turn/completed" => self.turn_completed(kit, p, &mut out),
             "turn/unqueued" if self.ours.as_ref().is_some_and(|o| p["turnId"] == o.turn) => {
-                self.close(Native::NeverRan, &mut out);
+                self.never_ran();
+                if let Some(ours) = self.ours.as_mut().filter(|_| self.running.is_some()) {
+                    // The stop is done when that turn is over too.
+                    ours.withdrawn = true;
+                } else {
+                    self.close(Native::NeverRan, &mut out);
+                }
             }
             "item/delta" if p["itemId"] == self.draft.0 && !self.draft.0.is_empty() => {
                 self.draft
                     .1
                     .push_str(p["delta"].as_str().unwrap_or_default());
-                out.push(Native::Text(self.draft.1.clone()));
+                out.push(if self.doubt() {
+                    Native::Busy
+                } else {
+                    Native::Text(self.draft.1.clone())
+                });
             }
             "item/started" | "item/updated" | "item/completed" => {
                 self.item(method, &p["item"], &mut out);
@@ -923,8 +1115,19 @@ impl Backend for Muse {
         {
             return Vec::new();
         }
+        let mut out = Vec::new();
+        self.cut(&mut out);
         self.forget();
-        vec![Native::Gone]
+        out.push(Native::Gone);
+        out
+    }
+
+    fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+        let unsent = std::mem::take(&mut self.unsent);
+        unsent
+            .then_some(Native::Ended(End::Unavailable))
+            .into_iter()
+            .collect()
     }
 
     fn relocate(&mut self, kit: &mut Kit, workspace: &str) -> Result<(), String> {
@@ -1019,7 +1222,8 @@ impl Muse {
         self.ours = None;
         self.running = None;
         self.pending.clear();
-        self.background.clear();
+        self.work.clear();
+        self.settled.clear();
     }
 }
 

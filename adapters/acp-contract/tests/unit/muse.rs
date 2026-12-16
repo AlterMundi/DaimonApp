@@ -247,14 +247,18 @@ fn a_lean_resume_is_remembered_under_the_id_the_core_knows() {
         session: "a".into(),
         ..InUse::default()
     };
-    assert_eq!(InUse::read(&path, "a"), first);
+    assert_eq!(InUse::read(&path, "a"), Ok(first));
     let next = InUse {
         session: "b".into(),
         before: Some("a".into()),
         unused: true,
     };
     next.write(&path).unwrap();
-    assert_eq!(InUse::read(&path, "a"), next);
+    assert_eq!(InUse::read(&path, "a"), Ok(next));
+    for damaged in ["", "{\"session\": \"b", "{}", "[]"] {
+        std::fs::write(&path, damaged).unwrap();
+        assert!(InUse::read(&path, "a").is_err(), "{damaged:?}");
+    }
 }
 
 #[test]

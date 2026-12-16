@@ -46,7 +46,11 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits',
         # #1631, Muse's face: the context its last model step reports, and
         # the reset its quota refusal names.
-        'tokens', 'quota_reset'}
+        'tokens', 'quota_reset',
+        # The result of its work in the background is told in the turn that
+        # runs then (wake_joins); an interrupt of its own turn takes effect
+        # late, or is refused (wake_stop=late|refused).
+        'wake_joins', 'wake_stop'}
 
 
 def parse(text):

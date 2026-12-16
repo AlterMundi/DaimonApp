@@ -98,18 +98,21 @@ cannot act out.
    Nothing is granted before the session is set up. Only its exact quota
    sentence, before any activity or grant, is a refusal that may be sent
    again.
-   Muse (#1631) is in the same adapter but not over
-   ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
+   Muse (#1631) is in the same adapter but not over ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
    runs as `muse serve` (MSP v1), one process for the life of the session where
-   the old engine starts one per turn. Its own turns have an id and an end, so
-   nothing is guessed there, and a prompt committed meanwhile waits in Muse's
-   queue. A quota is a refusal before work only where Muse's durable log shows
+   the old engine starts one per turn. Its own turns have an id and an end, and a
+   prompt committed meanwhile waits in Muse's queue; a Stop of that prompt is
+   done when both are. But Muse tells the model the result of work in the
+   background in whatever turn runs then. So the rule is Antigravity's: while
+   another asker has such work, the text of a prompt is kept and the turn counts
+   as unanswered. Muse itself says when nothing is left, a result not yet told
+   included (`quiescent` of `session/read`). A quota is a refusal before work only where Muse's durable log shows
    the provider's 429 and no model step or tool of that turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
-   a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts out the directives
-   in its own native protocol, so the suite checks the real adapter's
-   translation. The `agent-sdk` route runs on a stand-in of the SDK and, in
+   a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts
+   out the directives in its own native protocol, so the suite checks the real
+   adapter's translation. The `agent-sdk` route runs on a stand-in of the SDK and, in
    CI, also on the pinned official one, both over the same fake Claude Code. The worker-crash directives (`crash_before_commit_once`,
    `crash_after_accept_once`) are about the adapter process itself; the kit
    honours them only with `--test-faults`.

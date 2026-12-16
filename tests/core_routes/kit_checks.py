@@ -116,6 +116,16 @@ K46 A Muse session that another process still holds is waited for; what Muse
 K47 A Muse session that never had a turn opens again and moves, though Muse
     itself does not find it any more; one that had a turn and is lost does not
     open (#1631).
+K48 A prompt taken back from Muse's queue is reported stopped when the turn Muse
+    ran meanwhile is over; one that does not stop ends with its process (#1631).
+K49 A lean resume waits while work in the background, or a schedule, can still
+    report. Its account of the topic goes with each prompt until one runs (#1631).
+K50 A session that may have had a prompt is never replaced, and where the file
+    that names the session in use is damaged nothing opens. A prompt whose
+    session cannot be written down as used is not sent (#1631).
+K51 While another asker has work in the background of Muse, or after a schedule
+    fires in it, the text of a prompt is kept and not taken for its answer
+    (#1631).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1708,6 +1718,120 @@ def k47():
         assert 'sessionNotFound' in lost.get('reason', ''), ('a lost session was taken for an empty one', lost)
 
 
+def k48():
+    """A prompt is taken back while Muse runs a turn of its own: the stop is
+    done when that turn is over, or the process is."""
+    def waiting(a, how):
+        a.open()
+        a.run('t1', f'Again [fixture:background=200,wake_slow=6000,wake_stop={how},wake_text=TOO_LATE]')
+        time.sleep(0.5)
+        a.submit('t2', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't2'})
+        return time.time()
+    with Muse() as a:
+        asked = waiting(a, 'late')
+        assert a.outcome('t2', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert time.time() - asked > 1, 'told as stopped while a turn ran'
+        assert 'Go on' in answer(a.run('t3', 'Go on'))[0], a.seen
+    with Muse() as a:
+        waiting(a, 'refused')
+        assert a.w.p.wait(8) == 5, 'the turn that does not stop was left running'
+        a.watch(0.3)
+        assert not [e for e in a.seen if e['event'] == 'outcome' and e['turn'] == 't2'], a.seen
+        assert a.late() == [], a.late()
+
+
+def k49():
+    """The old session is left only when nothing in it can still report."""
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000,background=1200,wake_text=Ready]')
+        assert a.run('t2', 'Second [fixture:tokens=5000]')['result'] == 'completed', a.seen
+        assert a.w.wait('late_text', 5, a.seen) and a.late() == [('t1', 'Ready')], a.seen
+        a.run('t3', 'Third [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed before the report was seen to be over'
+        a.put('muse-schedules.json', [{'jobId': 'j'}])
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed with something planned'
+        (a.state / 'muse-schedules.json').unlink()
+
+        # A refused prompt, or one taken back, uses nothing up.
+        assert a.run('t5', 'Fifth [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert len(a.records()) == 2, 'not renewed'
+        assert a.run('t6', 'Sixth')['result'] == 'completed', a.seen
+        a.run('t7', 'Seventh')
+        refused, sixth, seventh = [h['text'] for h in a.records()[-1]['history']]
+        assert 'Human: human:1: First' in refused and 'Human: human:1: First' in sixth, sixth
+        assert 'continuity block' not in seventh, seventh
+        assert a.open(native)['event'] == 'opened', a.seen
+
+
+def k50():
+    """Which session is in use is never guessed."""
+    def opens(a, native):
+        got = a.open(native)
+        return got['event'] == 'opened' or got['reason']
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        assert a.run('t1', 'A [fixture:busy_once]')['reason'] == 'busy', a.seen
+        assert opens(a, native) is True, 'a session whose one prompt was refused is lost'
+        blocked = a.state / f'muse-session-{native}.tmp'
+        blocked.mkdir()
+        assert a.run('t2', 'Hello') == UNAVAILABLE, a.seen
+        assert not [h for r in a.records() for h in r['history'] if 'Hello' in h['text']], a.records()
+        blocked.rmdir()
+        assert a.run('t3', 'Hello')['result'] == 'completed', a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        assert 'sessionNotFound' in str(opens(a, native)), 'a used session was replaced'
+
+    with Muse(['--option', 'lean-resume-tokens=1024']) as a:
+        native = a.open()['native_session']
+        a.run('t1', 'First [fixture:tokens=5000]')
+        a.run('t2', 'Second')
+        assert len(a.records()) == 2, 'not renewed'
+        kept = a.state / f'muse-session-{native}.json'
+        for broken in ('{"session": "', '{}', '[]'):
+            whole = kept.read_text()
+            kept.write_text(broken)
+            assert kept.name in str(opens(a, native)), 'went on in an older session'
+            assert kept.read_text() == broken, 'written over'
+            kept.write_text(whole)
+        assert opens(a, native) is True, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t3', 'Third'))[0], a.seen
+
+
+def k51():
+    """What another asker has in the background may be told in any turn, so the
+    text of that turn is kept for nobody; once it is over there is no doubt."""
+    for other in ({'author': 'human:2'}, {'place': 'elsewhere'}, {'author': 'module:alert', 'place': 'internal'}):
+        with Muse() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=PRIVATE_A]')
+            got = a.run('t2', 'Other request [fixture:slow=1500]', **other)
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert a.answers('t3', **other), 'no answer when all is over'
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600,wake_joins,wake_text=My report]')
+        got = answer(a.run('t2', 'More [fixture:slow=1500]'))
+        assert 'My report' in got and 'More' in got[-1] and a.late() == [], (got, a.late())
+        a.run('t3', 'Long [fixture:background=600000]')
+        assert a.answers('t4') and not a.answers('t5', author='human:2'), 'answered while the other one has work'
+        (a.state / 'muse-unsettled').touch()
+        a.open(native)
+        assert not a.answers('t6'), 'what a dead process left has no known asker'
+        (a.state / 'muse-unsettled').unlink()
+        assert a.answers('t7', author='human:2'), 'no answer when all is over'
+        (a.state / 'muse-fires').touch()
+        assert not a.answers('t8') and a.answers('t9'), 'what a schedule brings has no known asker'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1758,7 +1882,11 @@ def main():
                      ('K44 images reach Muse and its workspace', k44),
                      ('K45 Muse\'s own turns are published once, and a prompt waits for their end', k45),
                      ('K46 a Muse session still held is waited for, and an approval is denied', k46),
-                     ('K47 a Muse session without a turn opens again, a lost one does not', k47)]:
+                     ('K47 a Muse session without a turn opens again, a lost one does not', k47),
+                     ('K48 a Muse prompt is stopped when nothing runs any more', k48),
+                     ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
+                     ('K50 the Muse session in use is never guessed', k50),
+                     ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51)]:
         if not name.startswith(only):
             continue
         try:
