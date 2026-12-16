@@ -30,8 +30,12 @@ pub struct Sdk {
     steers: Vec<(String, AttemptId)>,
     answered: Vec<String>,
     past: VecDeque<String>,
-    /// A message of the running native turn carried text.
-    spoke: bool,
+    /// The text blocks of the turn's latest message since its latest tool,
+    /// and that message's id: what its end is compared with.
+    last: Vec<String>,
+    last_id: Value,
+    /// Claude said that it cancels queued messages when it is interrupted.
+    cancels: bool,
 }
 
 /// How many messages of earlier turns are remembered.
@@ -39,6 +43,8 @@ const PAST: usize = 256;
 
 impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf, resume: bool) -> Result<(), String> {
+        self.proc = None; // nothing of the process before it is left
+        self.cancels = false;
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -144,7 +150,7 @@ impl Sdk {
 
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
         self.interrupting = false;
-        self.spoke = false;
+        self.last.clear();
         self.past.extend(self.steers.drain(..).map(|(id, _)| id));
         self.past.extend(self.answered.drain(..));
         self.past.push_back(std::mem::take(&mut self.prompt));
@@ -159,6 +165,10 @@ impl Sdk {
         if self.interrupting {
             // It would run after the Stop, as a turn of its own.
             return Err("the turn is being stopped".into());
+        }
+        if !self.cancels {
+            // In Claude's queue no Stop could take it back.
+            return Err("Claude does not cancel queued messages".into());
         }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
@@ -218,7 +228,7 @@ impl Sdk {
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
         if prompt.is_some() {
-            self.spoke = false; // the continuation answers for itself
+            self.last.clear(); // the continuation answers for itself
         }
         let r = prompt.map_or(json!({}), |p| json!({ "decision": "block", "reason": p }));
         self.respond(&json!(token), &r);
@@ -263,6 +273,11 @@ impl Sdk {
             "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
                 out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
+            "system" if v["subtype"] == "init" => {
+                let can = v["capabilities"].as_array();
+                self.cancels =
+                    can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
+            }
             // A subagent's frames say nothing about this turn's answer or
             // end; and a message's end is not the turn's.
             "stream_event" if v["parent_tool_use_id"].is_null() => {
@@ -299,8 +314,16 @@ impl Sdk {
                     }
                     let t = transcript::text(content);
                     if !t.trim().is_empty() {
-                        self.spoke = true;
+                        let id = &v["message"]["id"];
+                        if id.is_null() || *id != self.last_id {
+                            self.last.clear(); // another message
+                            self.last_id = id.clone();
+                        }
+                        self.last.push(t.clone());
                         out.push(Native::Part(t));
+                    }
+                    if tools {
+                        self.last.clear(); // what came before it is not the end
                     }
                 }
             }
@@ -340,7 +363,7 @@ impl Sdk {
                 if end == End::Completed {
                     out.extend(self.said(&v["result"]));
                 }
-                self.spoke = false;
+                self.last.clear();
                 out.push(Native::Ended(end));
             }
             _ => {}
@@ -348,15 +371,16 @@ impl Sdk {
         out
     }
 
-    /// The turn's final text as its end gives it: the answer when no
-    /// message carried one. The drafts were provisional.
+    /// The turn's final text as its end gives it: part of the answer unless
+    /// its last message, or the end of that message, said the same. The
+    /// drafts were provisional.
     fn said(&mut self, last: &Value) -> Vec<Native> {
         let mut out = vec![Native::DraftsOver];
-        if let Some(t) = last.as_str()
-            && !self.spoke
-            && !t.trim().is_empty()
-        {
-            self.spoke = true;
+        let bare = |s: &str| s.split_whitespace().collect::<String>();
+        let t = last.as_str().unwrap_or_default();
+        let given = (0..self.last.len()).any(|i| bare(&self.last[i..].concat()) == bare(t));
+        if !given && !t.trim().is_empty() {
+            self.last = vec![t.to_string()];
             out.push(Native::Part(t.to_string()));
         }
         out
@@ -364,7 +388,9 @@ impl Sdk {
 
     /// The answer to an interrupt: the messages it cancelled never ran (no
     /// result follows for them). When the Stop could not be proven, the
-    /// bridge terminated Claude first (`terminated`).
+    /// bridge terminated Claude first (`terminated`); Claude is terminated
+    /// here when it keeps a message, which would run next. What was neither
+    /// cancelled nor answered stays unanswered: uncertain.
     fn stopped(&mut self, r: &Value) -> Vec<Native> {
         let (id, answer) = (r["request_id"].as_str(), &r["response"]);
         if r["subtype"] != "success" || !id.is_some_and(|i| i.starts_with("interrupt")) {
@@ -378,7 +404,9 @@ impl Sdk {
             .iter()
             .filter_map(|id| self.settled(id, false))
             .collect();
-        if answer["terminated"] == true {
+        let mut kept = answer["still_queued"].as_array().into_iter().flatten();
+        let keeps = !self.steers.is_empty() || kept.any(|id| *id == self.prompt);
+        if answer["terminated"] == true || keeps {
             // Nothing more goes to this process: the next turn starts another.
             self.proc = None;
             out.push(Native::Ended(End::Interrupted));

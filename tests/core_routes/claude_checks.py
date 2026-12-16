@@ -25,7 +25,7 @@ class Worker:
     def __init__(self, target, route, options=(), workspace='ws', native=None, root=None):
         self.root = root or pathlib.Path(tempfile.mkdtemp(prefix='claude-checks-'))
         self.state = self.root / 'state'
-        ws = self.root / workspace
+        ws = self.ws = self.root / workspace
         ws.mkdir(exist_ok=True)
         args = [a.replace('{state_dir}', str(self.state)) for a in adapter_args(route)]
         for o in options:
@@ -175,6 +175,37 @@ def stop_unproven(w):
     assert texts(w.run('t2', 'Next')), 'the session does not serve after the Stop'
 
 
+def stop_queued(w):
+    """A correction waits in Claude's own queue when the Stop comes: Claude
+    cancels it, or said it can and does not (then Claude is terminated and the
+    correction stays uncertain). One that cannot (an older Claude) is never
+    given it. It never runs after the Stop; where Claude broke its word it may
+    have begun in the moment before its end, and got nowhere."""
+    old, keeps = w.ws.name.endswith('#oldqueue'), w.ws.name.endswith('#keepqueue')
+    w.opened()
+    w.send(*turn('t1', 'Long [fixture:hold,queue_steers]'))
+    assert w.wait('accepted', 10)
+    claude = pid_of(w, 'claude.pid')
+    w.send(steer('t1', 'a-s', 'queued correction [fixture:slow=1500]'))
+    if old:
+        assert w.wait('steered', 5, attempt='a-s', ack='declined'), w.seen
+    else:
+        pid_of(w, 'queued')
+    w.send({'op': 'interrupt', 'turn': 't1'})
+    out = w.wait('outcome', 4, turn='t1')
+    assert out and out['result']['result'] == 'interrupted', out
+    assert running(claude) != keeps, f'Claude runs: {running(claude)}'
+    time.sleep(0.5)
+    assert texts(w.run('t2', 'Next')), 'the session does not serve after the Stop'
+    ran = [h for h in w.history() if 'queued correction' in h]
+    assert keeps or not ran, f'it ran after the Stop: {w.history()}'
+    entries = [json.loads(x) for p in w.state.glob('projects/*/*.jsonl') for x in p.read_text().splitlines()]
+    said = [str(e['message']['content']) for e in entries if e['type'] == 'assistant']
+    assert len(said) == 1 and 'Next' in said[0], said
+    acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
+    assert acks == ([] if keeps else [('a-s', 'declined')]), acks
+
+
 # 2. Identical steers ---------------------------------------------------------
 def lost_twin(w):
     """The prompt's own replay never confirms a lost steer with its text."""
@@ -239,6 +270,20 @@ def result_only(w):
     assert got == ['The whole answer'], got
     got = texts(w.run('t2', 'Answer [fixture:parts=2,reply=Two messages]'))
     assert got == ['(1/2) Two messages', '(2/2) Two messages'], got
+
+
+def final_after_text(w):
+    """An intermediate message and a tool, then the answer: it is delivered
+    once, whether its own message came or only the hook and the result."""
+    w.opened()
+    for n, (extra, want) in enumerate([
+            ('result_only,reply=The whole answer', ['I am checking', 'The whole answer']),
+            ('reply=The whole answer', ['I am checking', 'The whole answer']),
+            ('result_only,reply=checking', ['I am checking', 'checking']),
+            ('result_only,reply=I am checking', ['I am checking', 'I am checking']),
+            ('parts=2,reply=Two', ['I am checking', '(1/2) Two', '(2/2) Two'])]):
+        got = texts(w.run(f't{n}', f'Answer [fixture:says_first,{extra}]'))
+        assert got == want, f'{extra}: {got}'
 
 
 def late_result(w):
@@ -308,32 +353,24 @@ def permission_bypass(w):
 
 
 # 8. Ownership of Claude and its tools ----------------------------------------
-def tool_running(w):
+def tool_running(w, extra=''):
     w.opened()
-    w.send(*turn('t1', 'Run it [fixture:tool_sleep=47]'))
+    w.send(*turn('t1', f'Run it [fixture:tool_sleep=47{extra}]'))
     return pid_of(w, 'claude.pid'), pid_of(w, 'tool.pid')
 
 
-def children(pid):
-    out = []
-    for p in pathlib.Path('/proc').glob('[0-9]*/stat'):
-        try:
-            if p.read_text().rsplit(')', 1)[1].split()[1] == str(pid):
-                out.append(int(p.parent.name))
-        except (OSError, IndexError):
-            pass
-    return out
+def parent(pid):
+    return int(pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
 
 
-def bridge_killed(w):
-    """Run several times: the adapter sees the bridge's output close a moment
-    before the kernel ends it, and must find the tool either way."""
-    claude, tool = tool_running(w)
-    bridge = next(p for p in children(w.p.pid) if claude in children(p))
-    os.kill(bridge, signal.SIGKILL)
+def bridge_killed(w, extra='', victim=parent):
+    """Nothing of it is left by the time the outcome is reported."""
+    claude, tool = tool_running(w, extra)
+    os.kill(victim(claude), signal.SIGKILL)
     out = w.wait('outcome', 5, turn='t1')
+    left = [p for p in (claude, tool) if running(p)]
     assert out and out['result']['result'] == 'uncertain', out
-    until(f'Claude {claude} or its tool {tool} outlived the bridge', lambda: not running(claude) and not running(tool), 2)
+    assert not left, f'{left} of Claude {claude} and its tool {tool} outlived the bridge'
     assert texts(w.run('t2', 'Again')), 'the session does not serve again'
 
 
@@ -345,10 +382,33 @@ def adapter_closed(w):
     until(f'the tool {tool} outlived the adapter', lambda: not running(tool), 2)
 
 
-def adapter_killed(w):
-    claude, _ = tool_running(w)
+def bridge_killed_eof(w):
+    """Claude leaves as soon as it loses the bridge, before its tool."""
+    bridge_killed(w, ',eof_exit')
+
+
+def claude_killed(w):
+    bridge_killed(w, victim=lambda claude: claude)
+
+
+def adapter_killed(w, extra=''):
+    claude, tool = tool_running(w, extra)
     w.p.kill()
     until(f'Claude {claude} outlived the adapter', lambda: not running(claude), 12)
+    until(f'the tool {tool} outlived the adapter', lambda: not running(tool), 2)
+
+
+def adapter_killed_eof(w):
+    adapter_killed(w, ',eof_exit')
+
+
+def supervisor_killed(w):
+    """The owner itself is killed, then the turn stopped: nothing is left."""
+    claude, tool = tool_running(w, ',eof_exit')
+    bridge = parent(claude)
+    os.kill(parent(bridge), signal.SIGKILL)
+    w.close()
+    until('something outlived its owner', lambda: not any(map(running, (bridge, claude, tool))), 3)
 
 
 BOTH = ('claude-agent-sdk', 'claude-sdk')
@@ -358,12 +418,16 @@ CHECKS = [
     ('1 a Stop written with its prompt', stop_with_input, BOTH, {}),
     ('1 a Stop written with a steer', stop_with_steer, BOTH, {}),
     ('1 a Stop that Claude does not answer', stop_unproven, BRIDGE, {}),
+    ('1 a Stop cancels a correction in the native queue', stop_queued, BOTH, {}),
+    ('1 a Stop with a Claude that cannot cancel one', stop_queued, BOTH, {'workspace': 'ws#oldqueue'}),
+    ('1 a Stop with one that Claude keeps', stop_queued, BOTH, {'workspace': 'ws#keepqueue'}),
     ('2 a lost steer equal to its prompt stays unconfirmed', lost_twin, BOTH, {}),
     ('2 of two equal steers the received one is confirmed', twins, BOTH, {}),
     ('2 a received steer equal to its prompt is confirmed once', received_twin, BOTH, {}),
     ('2 a steer that runs next ends with the turn', steer_runs_next, BOTH, {}),
     ('3 a subagent neither speaks nor ends the turn', nested, BOTH, {}),
     ('3 the answer in the result only, once', result_only, BOTH, {}),
+    ('3 the final answer after an intermediate text, once', final_after_text, BOTH, {}),
     ('3 a late result stays with its turn', late_result, BOTH, {}),
     ('3 a continuation owns its answer', continuation, BOTH, {}),
     ('4 a refused initialize does not open', init_refused, BOTH, {'workspace': 'ws#refuse'}),
@@ -373,9 +437,12 @@ CHECKS = [
     ('5 default mode grants nothing', permission_default, BOTH, DEFAULT_MODE),
     ('5 bypass stays where it was chosen', permission_bypass, BOTH, {}),
     ('8 a killed bridge takes Claude and its tool', bridge_killed, BRIDGE, {}),
-    *[(f'8 a killed bridge takes Claude and its tool ({i})', bridge_killed, BRIDGE, {}) for i in range(2, 9)],
+    *[(f'8 the same when Claude leaves first ({i})', bridge_killed_eof, BRIDGE, {}) for i in range(1, 9)],
+    ('8 a killed Claude takes its tool', claude_killed, BRIDGE, {}),
     ('8 a closed adapter takes Claude and its tool', adapter_closed, BRIDGE, {}),
-    ('8 a killed adapter takes Claude', adapter_killed, BRIDGE, {}),
+    ('8 a killed adapter takes Claude and its tool', adapter_killed, BRIDGE, {}),
+    ('8 the same when Claude leaves first', adapter_killed_eof, BRIDGE, {}),
+    ('8 a killed supervisor leaves nothing', supervisor_killed, BRIDGE, {}),
 ]
 
 

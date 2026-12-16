@@ -619,6 +619,7 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
             placeholders,
         }) => mcp::main(&socket, &placeholders),
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
+        Ok(Mode::Supervise(program)) => crate::child::supervise(&program),
         Ok(Mode::Adapter(args)) => run(backend, args),
         Err(e) => {
             eprintln!("{e}");

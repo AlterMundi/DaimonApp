@@ -42,13 +42,19 @@ cannot act out.
    stream-JSON. Every message carries an identity of its own; its
    `--replay-user-messages` echo, matched by that identity, is the
    acceptance receipt. `interrupt` is a control request that also cancels
-   what Claude still has queued, and names it. The turn ends at its result,
+   what Claude still has queued, and names it. A steer is written only to a
+   Claude that declared it can do that (`interrupt_cancel_queued_v1`), and
+   one that keeps a message all the same is terminated. The turn ends at its result,
    or at its Stop hook when a goal may continue; a subagent's frames and the
-   drafts decide neither. `agent-sdk` (#1628) reads the same frames from the
+   drafts decide neither. The text its end gives is delivered unless its
+   last message said the same. `agent-sdk` (#1628) reads the same frames from the
    official Agent SDK, run by a Node bridge in standard mode: Claude Code's
    own policy decides every permission, a Stop that cannot be proven
    terminates Claude before it is reported, and the end of the bridge or of
-   the adapter takes Claude and its tools with it. `console` runs the interactive console in its own tmux
+   the adapter takes Claude and its tools with it: the bridge runs under a
+   supervisor (`--supervise`, Linux only) that is the child subreaper of all
+   of them before any exists, and whose own end, the one the adapter sees,
+   comes when none is left. `console` runs the interactive console in its own tmux
    server, which outlives a worker: input is pasted, the transcript is
    followed, hooks reach the adapter through the bridge socket, start-up
    confirmations (folder trust, bypass mode) are accepted, and someone typing

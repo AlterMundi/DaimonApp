@@ -256,6 +256,11 @@ class Sdk(Harness):
         self.said = ''         # the turn's last message
         self.late = 0
         self.latched = False
+        self.queueing = False
+        # What a Claude Code that cannot cancel its queue does (by workspace):
+        # #oldqueue says so and answers as one; #keepqueue claims it can.
+        self.old = self.cwd.endswith('#oldqueue')
+        self.keeps = self.old or self.cwd.endswith('#keepqueue')
         (self.state / 'claude-argv.json').write_text(json.dumps(argv))
         (self.state / 'claude.pid').write_text(str(os.getpid()))
 
@@ -305,7 +310,7 @@ class Sdk(Harness):
                 fresh.append(self.events.get_nowait())
             except queue.Empty:
                 break
-        cancel = ev['request'].get('cancel_queued')
+        cancel = ev['request'].get('cancel_queued') and not self.keeps
         waits = lambda e: isinstance(e, dict) and e.get('type') == 'user'  # noqa: E731
         mine = [e for e in self.deferred + fresh if waits(e)]
         self.deferred = [e for e in self.deferred if not waits(e)] + ([] if cancel else mine)
@@ -324,6 +329,8 @@ class Sdk(Harness):
             while p.poll() is None:  # the turn waits for its tool, whatever its input does
                 ev = self.get(0.05)
                 if ev == 'EOF':
+                    if d.get('eof_exit'):
+                        os._exit(0)  # at once, leaving its tool behind
                     time.sleep(0.05)
                     self.events.put(ev)
                 elif ev is not None and self.is_interrupt(ev):
@@ -366,6 +373,15 @@ class Sdk(Harness):
             self.emit({'type': 'stream_event', 'event': {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}, **child})
             self.emit({'type': 'assistant', **child, 'message': {'model': 'fixture', 'content': [{'type': 'text', 'text': 'child draft'}]}})
         self.said = parts[-1] if parts else ''
+        if d.get('says_first'):
+            # An intermediate message and its tool, as Claude Code sends them:
+            # one frame per block, with the same message id.
+            for block in ({'type': 'text', 'text': 'I am checking'},
+                          {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}):
+                self.emit({'type': 'assistant', 'parent_tool_use_id': None, 'session_id': self.session,
+                           'message': {'id': 'msg-first', 'model': 'fixture', 'content': [block]}})
+            self.emit({'type': 'user', 'parent_tool_use_id': None, 'session_id': self.session, 'message': {
+                'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}})
         if d.get('result_only'):
             # The answer comes in the result only, after half a draft.
             self.entry('assistant', [{'type': 'text', 'text': self.said}])
@@ -378,6 +394,9 @@ class Sdk(Harness):
     def accepted(self, text, steer=False, silent=False):
         ident = self.sent or str(uuid.uuid4())
         self.sent = None
+        if not steer:
+            self.emit({'type': 'system', 'subtype': 'init', 'session_id': self.session, 'capabilities':
+                       ['interrupt_receipt_v1'] + ([] if self.old else ['interrupt_cancel_queued_v1'])})
         if not steer:
             self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
         if not silent:
@@ -432,6 +451,27 @@ class Sdk(Harness):
     def finished(self):
         time.sleep(self.late)
         self.result(subtype='success', is_error=False, result=self.said)
+
+    def get(self, timeout):
+        """With `queue_steers`, what arrives during the turn stays queued."""
+        if not self.queueing:
+            return super().get(timeout)
+        try:
+            ev = self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if isinstance(ev, dict) and ev.get('type') == 'user':
+            self.deferred.append(ev)
+            (self.state / 'queued').write_text('1')
+            return None
+        return ev
+
+    def turn(self, text, continuation=None):
+        self.queueing = bool(parse(text).get('queue_steers'))
+        try:
+            return super().turn(text, continuation)
+        finally:
+            self.queueing = False
 
     def is_steer(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'user':

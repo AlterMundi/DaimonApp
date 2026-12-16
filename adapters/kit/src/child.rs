@@ -6,8 +6,11 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitOptions};
 use serde_json::Value;
 
 use crate::driver::Msg;
@@ -19,91 +22,172 @@ pub struct Proc {
     stdin: Option<ChildStdin>,
     /// Generation: frames of an older process are ignored.
     pub generation: u64,
-    /// The process leads a group of its own, and its end takes everything
-    /// it started with it.
+    /// The process is a supervisor: the end of its program takes everything
+    /// that one started with it.
     tree: bool,
     reaped: bool,
 }
 
-/// A process: its id, parent, group and session.
-type Entry = (i32, [i32; 3]);
+/// How long a killed tree may take to end.
+const END: Duration = Duration::from_secs(10);
 
-/// The running processes (empty where there is no `/proc`).
-fn processes() -> Vec<Entry> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
+/// Supervisors whose tree did not end in time (a tool this user may not
+/// kill, for example). They keep at it; no other tree starts meanwhile.
+static LEFT: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+/// Everything below `root`: its children, theirs, and so on.
+fn below(root: Pid) -> HashSet<i32> {
+    let root = root.as_raw_nonzero().get();
+    let all: Vec<(i32, i32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
         .filter_map(|e| {
-            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
-            let (_, rest) = stat.rsplit_once(')')?;
-            let mut f = rest.split_whitespace().skip(1).map(str::parse::<i32>);
-            let mut next = || f.next()?.ok();
-            Some((pid, [next()?, next()?, next()?]))
+            let pid = e.file_name().to_str()?.parse().ok()?;
+            let line = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            let of = line.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+            Some((pid, of.parse().ok()?))
         })
-        .collect()
-}
-
-/// Adds to `found` what its processes started: their children, and the
-/// members of the groups and sessions they lead (a harness runs its tools in
-/// sessions of their own). True when there was anything new.
-fn spread(found: &mut HashSet<i32>) -> bool {
-    let own = i32::try_from(std::process::id()).unwrap_or(0);
-    let all = processes();
-    let before = found.len();
+        .collect();
+    let mut found = HashSet::new();
     loop {
         let size = found.len();
-        for (pid, of) in &all {
-            if *pid != own && of.iter().any(|x| found.contains(x)) {
+        for (pid, parent) in &all {
+            if *parent == root || found.contains(parent) {
                 found.insert(*pid);
             }
         }
         if found.len() == size {
-            return size > before;
+            return found;
         }
     }
 }
 
-/// Kills `root` and everything it started. `root` may have died already but
-/// must not be reaped yet, so its number still means its group.
-///
-/// The order matters. Everything is listed first, while the parents that
-/// lead to it are there. Then `root` goes, and only once it is gone are the
-/// others stopped (so none starts another while they are listed again): a
-/// group stopped while its leader exits gets a hangup from the kernel, and
-/// the harness would die before its tools are found.
-fn kill_tree(root: Pid) {
-    let signal = |pid: i32, s: Signal| {
-        if let Some(p) = Pid::from_raw(pid) {
-            let _ = rustix::process::kill_process(p, s);
+/// One pass over what is below `root`. What starts or changes parent
+/// meanwhile is there in the next pass: it stays below the subreaper.
+fn kill_below(root: Pid) -> HashSet<i32> {
+    let found = below(root);
+    for pid in found.iter().filter_map(|p| Pid::from_raw(*p)) {
+        let _ = rustix::process::kill_process(pid, Signal::KILL);
+    }
+    found
+}
+
+/// True while this child runs. It is not reaped: its number stays its own.
+fn runs(pid: Pid) -> bool {
+    let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    matches!(rustix::process::waitid(WaitId::Pid(pid), ended), Ok(None))
+}
+
+/// Makes this process the parent of every orphan below it.
+#[cfg(target_os = "linux")]
+fn own_orphans() -> std::io::Result<()> {
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_orphans() -> std::io::Result<()> {
+    Err(std::io::Error::other(
+        "a harness behind a bridge needs Linux (child subreaper)",
+    ))
+}
+
+/// The supervisor of one tree (`--supervise PROGRAM ARGS...`), between the
+/// adapter and `program`. It owns the tree before there is one: as the
+/// subreaper, it becomes the parent of every process whose own parent ends,
+/// in whatever order they end and whatever group or session they are in.
+/// Once `program` ended it kills the rest, and it exits, which ends its
+/// standard output for the adapter, when the kernel says that no child is
+/// left.
+pub fn supervise(command: &[String]) -> i32 {
+    let started = own_orphans().and_then(|()| {
+        let (program, args) = command
+            .split_first()
+            .ok_or_else(|| std::io::Error::other("nothing to supervise"))?;
+        let child = Command::new(program).args(args).process_group(0).spawn()?;
+        i32::try_from(child.id()).map_err(std::io::Error::other)
+    });
+    let child = match started {
+        Ok(pid) => Pid::from_raw(pid),
+        Err(e) => {
+            eprintln!("cannot supervise: {e}");
+            return 1;
         }
     };
-    let root_id = root.as_raw_nonzero().get();
-    let mut found = HashSet::from([root_id]);
-    spread(&mut found);
-    let _ = rustix::process::kill_process(root, Signal::KILL);
-    let ended = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    let _ = rustix::process::waitid(WaitId::Pid(root), ended);
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null");
+    // Only the program reads the input: without it, writing fails.
+    if let Ok(null) = &null {
+        let _ = rustix::stdio::dup2_stdin(null);
+    }
     loop {
-        for pid in found.iter().filter(|p| **p != root_id) {
-            signal(*pid, Signal::STOP);
-        }
-        if !spread(&mut found) {
-            break;
+        match rustix::process::wait(WaitOptions::empty()) {
+            Ok(Some((pid, _))) if Some(pid) == child => break,
+            Err(Errno::CHILD) => return 0,
+            _ => {} // an orphan ended, or a signal came
         }
     }
-    for pid in found.into_iter().filter(|p| *p != root_id) {
-        signal(pid, Signal::KILL);
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(2);
+    loop {
+        kill_below(rustix::process::getpid());
+        loop {
+            match rustix::process::wait(WaitOptions::NOHANG) {
+                Ok(Some(_)) => {}
+                Err(Errno::CHILD) => return 0,
+                _ => break,
+            }
+        }
+        if started.elapsed() > END {
+            // It will not end soon: the adapter learns of the program's end.
+            if let Ok(null) = &null {
+                let _ = rustix::stdio::dup2_stdout(null);
+            }
+            pause = Duration::from_secs(1);
+        }
+        std::thread::sleep(pause);
     }
-    // Where there is no `/proc`, at least the group.
-    let _ = rustix::process::kill_process_group(root, Signal::KILL);
+}
+
+/// Ends the tree of a supervisor: it exits by itself once nothing is below
+/// it. False when something would not end in time.
+fn end_tree(supervisor: Pid) -> bool {
+    let deadline = Instant::now() + END;
+    while runs(supervisor) {
+        if Instant::now() > deadline {
+            return false;
+        }
+        kill_below(supervisor);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Ends what a supervisor that was itself killed left: it came to this
+/// process, the subreaper above it. One harness runs at a time, and nothing
+/// else is started while it does.
+fn end_adopted() {
+    let deadline = Instant::now() + END;
+    while Instant::now() < deadline {
+        let found = kill_below(rustix::process::getpid());
+        if found.is_empty() {
+            return;
+        }
+        for pid in found.into_iter().filter_map(Pid::from_raw) {
+            let _ = rustix::process::waitpid(Some(pid), WaitOptions::NOHANG);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Proc {
     /// Starts `program args` in `cwd` with exactly `env` (F16). Standard
-    /// error goes to `log`. With `tree`, whatever it started ends with it,
-    /// also when it was killed or crashed.
+    /// error goes to `log`. With `tree` it runs under [`supervise`]:
+    /// whatever it started ends with it, also when it was killed or crashed,
+    /// and its end is seen only once nothing of it is left.
     #[expect(clippy::too_many_arguments)]
     pub fn spawn(
         program: &str,
@@ -120,10 +204,22 @@ impl Proc {
             .append(true)
             .open(log)
             .map_or_else(|_| Stdio::null(), Stdio::from);
-        let mut command = Command::new(program);
-        if tree {
-            command.process_group(0);
-        }
+        let mut command = if tree {
+            let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+            left.retain(|pid| runs(*pid));
+            if !left.is_empty() {
+                return Err(std::io::Error::other(
+                    "a process of the harness before it has not ended",
+                ));
+            }
+            own_orphans()?;
+            // This same executable, also when its file was replaced.
+            let mut command = Command::new("/proc/self/exe");
+            command.process_group(0).arg("--supervise").arg(program);
+            command
+        } else {
+            Command::new(program)
+        };
         let mut child = command
             .args(args)
             .env_clear()
@@ -188,13 +284,9 @@ impl Proc {
     }
 
     /// True while the process runs. It is not reaped here: until
-    /// [`Self::kill`], its number still names its group.
+    /// [`Self::kill`], its number is still its own.
     pub fn alive(&mut self) -> bool {
-        let Some(pid) = self.pid() else {
-            return false;
-        };
-        let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-        matches!(rustix::process::waitid(WaitId::Pid(pid), ended), Ok(None))
+        self.pid().is_some_and(runs)
     }
 
     /// Kills the process (and what it started, for a `tree`) and reaps it.
@@ -206,7 +298,15 @@ impl Proc {
         if self.tree
             && let Some(pid) = self.pid()
         {
-            kill_tree(pid);
+            self.reaped = true;
+            if !end_tree(pid) {
+                eprintln!("the harness left a process that does not end");
+                let mut left = LEFT.lock().unwrap_or_else(PoisonError::into_inner);
+                left.push(pid);
+            } else if !self.child.wait().is_ok_and(|s| s.success()) {
+                end_adopted();
+            }
+            return;
         }
         let _ = self.child.kill();
         let _ = self.child.wait();

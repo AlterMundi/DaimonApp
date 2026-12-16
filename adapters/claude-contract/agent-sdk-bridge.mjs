@@ -22,9 +22,9 @@
 // a tool that would need to ask is denied, as in the `sdk` profile.
 //
 // The bridge starts Claude itself (spawnClaudeCodeProcess), so it can stop
-// Claude and everything it started. When the bridge is killed or crashes,
-// the adapter does it: Claude stays in the process group the adapter gave
-// the bridge (adapters/kit/src/child.rs).
+// Claude and everything it started. The bridge itself runs under the
+// adapter's supervisor, which owns whatever it leaves behind, however it
+// ends (adapters/kit/src/child.rs).
 //
 // usage: agent-sdk-bridge.mjs --agent-sdk-module PATH --claude-executable PATH [claude arguments]
 //        agent-sdk-bridge.mjs --version --claude-executable PATH
@@ -277,6 +277,7 @@ async function run(o) {
   const queue = [];
   const unproven = new Set();
   let handing = null;
+  let first = null; // the message that started the latest turn
   let fences = 0;
   let wake = null;
   const stir = () => { if (wake) { wake(); wake = null; } };
@@ -284,6 +285,7 @@ async function run(o) {
     for (;;) {
       if (fences === 0 && queue.length) {
         const m = queue.shift();
+        if (!running && unproven.size === 0) first = m.uuid;
         unproven.add(m.uuid);
         let written;
         handing = new Promise((r) => { written = r; });
@@ -330,7 +332,10 @@ async function run(o) {
   // sent. What was, is written to Claude before the interrupt; Claude then
   // cancels what it still had queued and names it. The answer lists both
   // (`cancelled`), and comes once Claude runs nothing and every other
-  // message is accounted for. If that cannot be established Claude is
+  // message is accounted for. A message that Claude keeps, or does not name,
+  // would run next: waiting for it is too late, so Claude is terminated at
+  // once. Only the interrupted turn's own prompt may still be unnamed: its
+  // result names it. If that cannot be established Claude is
   // terminated, and only then is it answered (`terminated`). Input after the
   // Stop waits for it. Hook answers are served meanwhile.
   const stop = async (id, cancelled) => {
@@ -341,6 +346,9 @@ async function run(o) {
       const receipt = await within(q.interrupt({ cancelQueued: true }), left(), 'interrupt');
       await settle();
       for (const u of receipt?.cancelled ?? []) if (unproven.delete(u)) cancelled.push(u);
+      const named = Array.isArray(receipt?.cancelled);
+      const kept = [...unproven].filter((u) => u !== first || receipt?.still_queued?.includes(u) || (!named && !running));
+      if (kept.length) throw new Error(`Claude did not cancel ${kept.length} queued message(s)`);
       await within(new Promise((yes, no) => {
         quiet = yes;
         broken = no;
