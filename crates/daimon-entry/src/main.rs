@@ -148,7 +148,10 @@ pub(crate) struct Remote {
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_field_names)]
 pub(crate) struct Tunables {
+    /// How long a turn may stay silent.
     turn_deadline_ms: Option<u64>,
+    /// How long a turn may run in all.
+    turn_max_ms: Option<u64>,
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     consultation_deadline_ms: Option<u64>,
@@ -269,6 +272,7 @@ fn core_config(config: &Config) -> CoreConfig {
     let t = &config.core;
     CoreConfig {
         turn_deadline_ms: t.turn_deadline_ms.unwrap_or(d.turn_deadline_ms),
+        turn_max_ms: t.turn_max_ms.unwrap_or(d.turn_max_ms),
         interrupt_grace_ms: t.interrupt_grace_ms.unwrap_or(d.interrupt_grace_ms),
         retry_backoff_ms: t.retry_backoff_ms.unwrap_or(d.retry_backoff_ms),
         consultation_deadline_ms: t

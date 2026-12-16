@@ -436,7 +436,7 @@ impl Core {
             originals: batch.to_vec(),
             state: TurnState::Preparing,
             started_at: self.now,
-            deadline: self.now.plus(self.config.turn_deadline_ms),
+            deadline: self.turn_deadline(self.now),
             interrupt_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
@@ -599,6 +599,7 @@ impl Core {
                 DeliveryState::Pending
             },
             created_at: self.now,
+            late: None,
         });
         self.emit(EventKind::Delivery {
             delivery: id,

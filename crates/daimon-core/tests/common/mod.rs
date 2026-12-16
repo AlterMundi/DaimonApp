@@ -325,6 +325,7 @@ impl Sim {
                 stopped_early: Some(EarlyStop {
                     reason: stop.0.into(),
                     can_continue: stop.1,
+                    ..EarlyStop::default()
                 }),
             },
         );
