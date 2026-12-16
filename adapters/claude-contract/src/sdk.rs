@@ -34,8 +34,10 @@ pub struct Sdk {
     /// and that message's id: what its end is compared with.
     last: Vec<String>,
     last_id: Value,
-    /// Claude said that it cancels queued messages when it is interrupted.
-    cancels: bool,
+    /// Whether Claude cancels queued messages when it is interrupted. It
+    /// says so as its first turn starts; steers wait here until then.
+    cancels: Option<bool>,
+    waiting: Vec<(AttemptId, String)>,
 }
 
 /// How many messages of earlier turns are remembered.
@@ -44,7 +46,7 @@ const PAST: usize = 256;
 impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf, resume: bool) -> Result<(), String> {
         self.proc = None; // nothing of the process before it is left
-        self.cancels = false;
+        self.cancels = None;
         let mut extra = vec![
             "-p".into(),
             "--input-format".into(),
@@ -166,13 +168,32 @@ impl Sdk {
             // It would run after the Stop, as a turn of its own.
             return Err("the turn is being stopped".into());
         }
-        if !self.cancels {
+        match self.cancels {
+            Some(true) => {}
             // In Claude's queue no Stop could take it back.
-            return Err("Claude does not cancel queued messages".into());
+            Some(false) => return Err("Claude does not cancel queued messages".into()),
+            None => {
+                self.waiting.push((attempt.clone(), text.into()));
+                return Ok(());
+            }
         }
         let id = self.write(text)?;
         self.steers.push((id, attempt.clone()));
         Ok(())
+    }
+
+    /// The steers that waited are written, or else they were never sent.
+    fn release(&mut self, write: bool) -> Vec<Native> {
+        let waiting = std::mem::take(&mut self.waiting);
+        let unsent = waiting
+            .into_iter()
+            .filter(|(attempt, text)| !write || self.steer(attempt, text).is_err());
+        unsent
+            .map(|(attempt, _)| Native::SteerAck {
+                attempt,
+                answer: SteerAnswer::Declined,
+            })
+            .collect()
     }
 
     /// The message with this identity reached the model (`ran`) or is proven
@@ -275,8 +296,9 @@ impl Sdk {
             }
             "system" if v["subtype"] == "init" => {
                 let can = v["capabilities"].as_array();
-                self.cancels =
-                    can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
+                let can = can.is_some_and(|c| c.iter().any(|x| x == "interrupt_cancel_queued_v1"));
+                self.cancels = Some(can);
+                out.extend(self.release(can));
             }
             // A subagent's frames say nothing about this turn's answer or
             // end; and a message's end is not the turn's.
@@ -344,6 +366,7 @@ impl Sdk {
                     return out; // the late result of an earlier turn
                 }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
+                out.extend(self.release(false));
                 let end = if v["is_error"] != true && v["subtype"] == "success" {
                     End::Completed
                 } else if self.interrupting {
@@ -400,10 +423,8 @@ impl Sdk {
         let mut ids: Vec<&str> = cancelled.filter_map(Value::as_str).collect();
         // The steers first: the prompt's end closes the turn.
         ids.sort_by_key(|i| *i == self.prompt);
-        let mut out: Vec<Native> = ids
-            .iter()
-            .filter_map(|id| self.settled(id, false))
-            .collect();
+        let mut out = self.release(false);
+        out.extend(ids.iter().filter_map(|id| self.settled(id, false)));
         let mut kept = answer["still_queued"].as_array().into_iter().flatten();
         let keeps = !self.steers.is_empty() || kept.any(|id| *id == self.prompt);
         if answer["terminated"] == true || keeps {
@@ -421,7 +442,9 @@ impl Sdk {
             .is_some_and(|p| p.generation == generation)
         {
             self.proc = None;
-            return vec![Native::Gone];
+            let mut out = self.release(false);
+            out.push(Native::Gone);
+            return out;
         }
         Vec::new()
     }

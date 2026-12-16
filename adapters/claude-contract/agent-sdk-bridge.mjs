@@ -359,7 +359,8 @@ async function run(o) {
       held.forEach(out);
     } catch (e) {
       terminate(`the Stop could not be established (${e.message}); Claude was terminated`);
-      held.forEach(out);
+      // A result held back says nothing more: this answer ends the turn, and
+      // the adapter reports it once nothing of Claude is left.
       respond(id, { still_queued: [], cancelled, terminated: true });
     }
     quiet = null;

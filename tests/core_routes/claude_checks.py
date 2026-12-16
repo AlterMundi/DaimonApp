@@ -175,6 +175,29 @@ def stop_unproven(w):
     assert texts(w.run('t2', 'Next')), 'the session does not serve after the Stop'
 
 
+def early_steer(w):
+    """A correction before Claude said what it can do waits for that. It is
+    given to one that can cancel it, and a Stop meanwhile takes it back."""
+    old = w.ws.name.endswith('#oldqueue')
+    w.opened()
+    w.send(*turn('t1', 'Work [fixture:slow=700]'), steer('t1', 'a-s', 'early correction'))
+    out = w.wait('outcome', 10, turn='t1')
+    acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
+    assert acks == [('a-s', 'declined' if old else 'incorporated')], acks
+    assert out and ('early' in ''.join(texts(out['result']))) != old, out
+
+
+def early_steer_stopped(w):
+    w.opened()
+    w.send(*turn('t1', 'Long [fixture:hold]'), steer('t1', 'a-s', 'early correction'), {'op': 'interrupt', 'turn': 't1'})
+    out = w.wait('outcome', 10, turn='t1')
+    assert out and out['result']['result'] == 'interrupted', out
+    w.run('t2', 'Next')
+    acks = [(e['attempt'], e['ack']) for e in w.seen if e.get('event') == 'steered']
+    assert len(acks) == 1, acks
+    assert ('early correction' in w.history()) == (acks[0][1] == 'incorporated'), (acks, w.history())
+
+
 def stop_queued(w):
     """A correction waits in Claude's own queue when the Stop comes: Claude
     cancels it, or said it can and does not (then Claude is terminated and the
@@ -418,6 +441,9 @@ CHECKS = [
     ('1 a Stop written with its prompt', stop_with_input, BOTH, {}),
     ('1 a Stop written with a steer', stop_with_steer, BOTH, {}),
     ('1 a Stop that Claude does not answer', stop_unproven, BRIDGE, {}),
+    ('1 an early correction', early_steer, BOTH, {}),
+    ('1 an early correction to a Claude that cannot cancel it', early_steer, BOTH, {'workspace': 'ws#oldqueue'}),
+    ('1 an early correction and its Stop', early_steer_stopped, BOTH, {}),
     ('1 a Stop cancels a correction in the native queue', stop_queued, BOTH, {}),
     ('1 a Stop with a Claude that cannot cancel one', stop_queued, BOTH, {'workspace': 'ws#oldqueue'}),
     ('1 a Stop with one that Claude keeps', stop_queued, BOTH, {'workspace': 'ws#keepqueue'}),
