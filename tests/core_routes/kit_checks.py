@@ -42,16 +42,16 @@ K12 With an owner's list, even an empty one, Codex starts no MCP server of its
     profile, its project or its plugins: at start, resume and workspace change.
     Without a list they start as before.
 K13 A topic gets its own Home grant and never another topic's.
-K15 A thread still held by the app-server of a worker that died is waited for
-    (Codex: "already has an active writer"); any other refusal fails the open.
 K14 While one silent tool runs, each adapter keeps telling the core that the
     turn is at work; a turn silent without a tool is not vouched for (#1680).
-K16 An interrupted turn's outcome carries what it had written. What its
+K15 An interrupted turn's outcome carries what it had written. What its
     background work writes later reaches the core under one id with the turn
     that started it, also when the core was away at that moment (#1680).
-K17 Claude streams a message's end before the message itself, after a
+K16 Claude streams a message's end before the message itself, after a
     subagent's own message and end: the answer and the background report are
     each published once, the report with the turn that started it (#1680).
+K17 A thread still held by the app-server of a worker that died is waited for
+    (Codex: "already has an active writer"); any other refusal fails the open.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -664,24 +664,6 @@ def k13():
             shutil.rmtree(root, ignore_errors=True)
 
 
-def k15():
-    def body(w, state, ws, native):
-        for r in turn('t1', 'One'):
-            w.send(r)
-        assert w.wait('outcome', 10), 'no outcome'
-        w.close()
-        held = pathlib.Path(state) / 'writer-held'
-        held.write_text('3')
-        again = Worker('codex', str(state), 'codex')
-        try:
-            again.send(open_req(str(ws), native))
-            got = again.wait('opened', 10)
-            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
-        finally:
-            again.close()
-    codex_turns(body)
-
-
 def submit(w, tid, text):
     prepare, commit = turn(tid, text)
     w.send(prepare)
@@ -712,8 +694,8 @@ def k14():
             shutil.rmtree(root, ignore_errors=True)
 
 
-def k16():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k16-'))
+def k15():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k15-'))
     state, ws = str(root / 'state'), root / 'ws'
     ws.mkdir()
     w = Worker('claude-sdk', state, 'claude')
@@ -745,8 +727,8 @@ def k16():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def k17():
-    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k17-'))
+def k16():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k16-'))
     ws = root / 'ws'
     ws.mkdir()
     w = Worker('claude-sdk', str(root / 'state'), 'claude')
@@ -763,6 +745,24 @@ def k17():
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def k17():
+    def body(w, state, ws, native):
+        for r in turn('t1', 'One'):
+            w.send(r)
+        assert w.wait('outcome', 10), 'no outcome'
+        w.close()
+        held = pathlib.Path(state) / 'writer-held'
+        held.write_text('3')
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send(open_req(str(ws), native))
+            got = again.wait('opened', 10)
+            assert got and held.read_text() == '0', f'{got}, {held.read_text()} refusals left'
+        finally:
+            again.close()
+    codex_turns(body)
 
 
 def main():
@@ -783,10 +783,10 @@ def main():
                      ('K11 the entry\'s health names the MCP servers left out', k11),
                      ('K12 with an owner\'s list Codex starts no MCP server of its own', k12),
                      ('K13 a topic gets its own Home grant only', k13),
-                     ('K15 a thread its last app-server still holds is waited for', k15),
                      ('K14 a silent tool keeps its turn alive, silence alone does not', k14),
-                     ('K16 text written outside any turn reaches the core once, also if it was away', k16),
-                     ('K17 a message whose end is streamed before it is published once', k17)]:
+                     ('K15 text written outside any turn reaches the core once, also if it was away', k15),
+                     ('K16 a message whose end is streamed before it is published once', k16),
+                     ('K17 a thread its last app-server still holds is waited for', k17)]:
         try:
             fn()
             print('PASS', name, flush=True)
