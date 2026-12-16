@@ -67,8 +67,14 @@ pub struct CoreConfig {
     /// Sessions serve only with a passing conformance record (R4).
     pub require_conformance: bool,
     /// Turns a conversation runs on its own, with no human message and no
-    /// new external result, before it pauses (the loop brake, #1636).
+    /// new external result, before it pauses (the loop brake, #1636):
+    /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// The same for continuations of a goal a human set, who leaves it
+    /// working on purpose: a backstop only.
+    pub human_goal_limit: u32,
+    /// Continuations in a row that ran no tool before it pauses.
+    pub idle_limit: u32,
     /// Outbox bound by age.
     pub outbox_max_age_ms: u64,
     /// Outbox bound by rows.
@@ -94,6 +100,8 @@ impl Default for CoreConfig {
             require_binding: false,
             require_conformance: false,
             automatic_limit: 50,
+            human_goal_limit: 500,
+            idle_limit: 5,
             outbox_max_age_ms: 7 * 24 * 3600 * 1000,
             outbox_max_rows: 100_000,
             progress_keep: 8,

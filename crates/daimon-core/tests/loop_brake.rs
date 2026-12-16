@@ -11,7 +11,9 @@ use daimon_core::contract::{
     ControllerReply, Request,
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
-use daimon_core::model::{ConsultScope, DeliveryKind, GoalStatus, Phase, Visibility};
+use daimon_core::model::{
+    ConsultScope, DeliveryKind, GoalStatus, Phase, ResultPart, TurnResult, Visibility,
+};
 use daimon_core::{CoreConfig, Store};
 
 const LIMIT: u32 = 3;
@@ -19,6 +21,7 @@ const LIMIT: u32 = 3;
 fn limited() -> CoreConfig {
     CoreConfig {
         automatic_limit: LIMIT,
+        human_goal_limit: LIMIT,
         ..config()
     }
 }
@@ -82,6 +85,37 @@ fn continue_times(s: &mut Sim, sid: &SessionId, n: u32) {
         let turn = ask(s, sid).unwrap_or_else(|r| panic!("continuation {i} refused: {r:?}"));
         s.complete(sid, &turn, &format!("step {i}"));
     }
+}
+
+/// Continues the goal `n` times with an adapter that says whether a tool ran.
+fn work_times(s: &mut Sim, sid: &SessionId, n: u32, ran_tool: Option<bool>) {
+    for i in 0..n {
+        let turn = ask(s, sid).unwrap_or_else(|r| panic!("continuation {i} refused: {r:?}"));
+        s.event(
+            sid,
+            AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::Completed {
+                    parts: vec![ResultPart {
+                        text: format!("step {i}"),
+                        audience: None,
+                    }],
+                },
+                ran_tool,
+            },
+        );
+    }
+}
+
+/// The session replaces its goal from outside any turn.
+fn set_own_goal(s: &mut Sim) {
+    let token = s.core.controller_token(&c("c1")).unwrap();
+    let t = s.t();
+    let objective = "my own idea".into();
+    s.core
+        .controller(t, &token, ControllerOp::GoalSet { objective })
+        .unwrap();
+    s.drain();
 }
 
 fn paused(s: &Sim) -> Option<String> {
@@ -338,4 +372,70 @@ fn a_new_return_lets_the_goal_go_on_and_a_repeated_one_does_not() {
         s.serve(&sid, "noted");
         assert_eq!(paused(&s).is_none(), lifted, "{answer}");
     }
+}
+
+/// A human leaves a goal working overnight: continuations that run tools go
+/// far past 50, also when one now and then only talks. The backstop is 500.
+#[test]
+fn a_human_goal_that_works_goes_on_past_fifty() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    for _ in 0..100 {
+        work_times(&mut s, &sid, 1, Some(true));
+        work_times(&mut s, &sid, 4, Some(false));
+    }
+    assert_eq!(paused(&s), None);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert!(paused(&s).unwrap().starts_with("500 automatic turns"));
+}
+
+/// Five continuations in a row with no tool are idle, whoever set the goal.
+#[test]
+fn an_idle_goal_is_paused_after_five() {
+    for own in [false, true] {
+        let mut s = Sim::new();
+        let sid = with_goal(&mut s);
+        if own {
+            set_own_goal(&mut s);
+        }
+        work_times(&mut s, &sid, 4, Some(false));
+        work_times(&mut s, &sid, 1, Some(true));
+        work_times(&mut s, &sid, 5, Some(false));
+        assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+        let reason = paused(&s).unwrap();
+        assert!(reason.contains("ran no tool"), "{reason}");
+        assert_eq!(notices(&s), 1);
+        s.say("c1", "go on");
+        s.serve(&sid, "ok");
+        work_times(&mut s, &sid, 5, Some(false));
+    }
+}
+
+/// An adapter that does not say whether a tool ran is unknown, not idle: it
+/// neither adds to the streak nor ends it, and only the backstop applies.
+#[test]
+fn unknown_is_never_idle() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    work_times(&mut s, &sid, 4, Some(false));
+    work_times(&mut s, &sid, 100, None);
+    assert_eq!(paused(&s), None);
+    work_times(&mut s, &sid, 1, Some(false));
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+}
+
+/// A goal the session set itself stops at 50 even while it works, and the
+/// turns it ran for the human's goal before that are not held against it.
+#[test]
+fn a_goal_the_session_set_itself_is_paused_at_fifty() {
+    let mut s = Sim::new();
+    let sid = with_goal(&mut s);
+    work_times(&mut s, &sid, 60, Some(true));
+    for _ in 0..50 {
+        set_own_goal(&mut s);
+        work_times(&mut s, &sid, 1, Some(true));
+    }
+    assert_eq!(paused(&s), None);
+    assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
+    assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
 }

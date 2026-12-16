@@ -986,9 +986,14 @@ pub struct Conversation {
 /// Turns a conversation ran on its own, with no human message and no new
 /// external result since (the loop brake, #1636).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct Automatic {
     /// Goal continuations.
     pub continuations: u32,
+    /// Those of a goal no human set.
+    pub own_goal: u32,
+    /// Continuations in a row reported to have run no tool.
+    pub idle: u32,
     /// Continuations and turns answering a return that consulted again.
     pub consult_rounds: u32,
     /// The pause, until something new arrives.

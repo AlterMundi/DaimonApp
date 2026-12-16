@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 3 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 4 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -465,6 +465,10 @@ pub enum AdapterEvent {
         turn: TurnId,
         /// Result.
         result: TurnResult,
+        /// Whether a tool ran in the turn, when the adapter can tell (1.4,
+        /// #1636). Absent means unknown, never "no".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ran_tool: Option<bool>,
     },
     /// Answer to a steer.
     Steered {

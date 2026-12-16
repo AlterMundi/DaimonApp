@@ -242,6 +242,13 @@
               "const": "outcome",
               "type": "string"
             },
+            "ran_tool": {
+              "description": "Whether a tool ran in the turn, when the adapter can tell (1.4,\n#1636). Absent means unknown, never \"no\".",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "result": {
               "$ref": "#/$defs/TurnResult",
               "description": "Result."

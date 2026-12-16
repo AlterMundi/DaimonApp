@@ -1053,6 +1053,7 @@ fn dissociated_receipts_change_nothing() {
         AdapterEvent::Outcome {
             turn: t2.clone(),
             result: TurnResult::Uncertain,
+            ran_tool: None,
         },
     );
     let after = serde_json::to_string(

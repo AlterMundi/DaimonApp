@@ -143,6 +143,11 @@ pub fn all_cases() -> Vec<Case> {
             run: goal_brakes,
         },
         Case {
+            name: "goal_pauses_when_idle_not_while_it_works",
+            needs: native_goal,
+            run: goal_idle,
+        },
+        Case {
             name: "hold_suppresses_continuation",
             needs: native_goal,
             run: hold_suppresses_continuation,
@@ -845,6 +850,39 @@ fn goal_continues(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
         .filter(|t| t.contains("Continuing goal"))
         .count();
     ensure!(shown == n, "continuations shown {shown} of {n}");
+    Ok(())
+}
+
+/// The adapter says whether a tool ran (#1636): a goal whose continuations
+/// run one goes on, even with the same answer each time, and one whose
+/// continuations only talk is paused after five.
+fn goal_idle(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
+    let mut x = ctx(a, p, c)?;
+    x.say(
+        "c1",
+        "Start a goal [fixture:goal=Watch the build,repeat_continuations,tool_steps,finish_after=8]",
+    )?;
+    x.wait("working goal completed", Duration::from_secs(20), |o| {
+        o.goals.iter().any(|g| g.status == GoalStatus::Complete)
+    })?;
+    let o = x.obs();
+    let n = continuation_turns(&o, "c1");
+    ensure!(n >= 8, "{n} continuations: work was braked");
+    ensure!(
+        o.conversations.iter().all(|v| v.loop_paused.is_none()),
+        "a working goal was paused"
+    );
+
+    let mut x = ctx(a, p, c)?;
+    x.say("c1", "Start a goal [fixture:goal=Think about it]")?;
+    x.wait("idle goal paused", Duration::from_secs(20), |o| {
+        o.conversations.iter().any(|v| v.loop_paused.is_some())
+    })?;
+    let n = continuation_turns(&x.obs(), "c1");
+    ensure!(
+        n == 5,
+        "{n} idle continuations before the pause (expected 5)"
+    );
     Ok(())
 }
 

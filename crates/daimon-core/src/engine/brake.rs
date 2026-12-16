@@ -1,14 +1,17 @@
 //! The loop brake (#1636): no conversation runs on by itself without end,
 //! whatever its harness. The core counts, per conversation, only the turns
 //! nobody outside asked for; time is never counted, so a wait that runs no
-//! turn is never cut. At the bound the conversation pauses, with its reason
-//! stored and shown, and nothing queued is dropped.
+//! turn is never cut. A continuation that ran no tool is idle, and a few in a
+//! row pause the conversation; one that works meets only a backstop, far away
+//! for a goal a human set. The pause has its reason stored and shown, and
+//! nothing queued is dropped.
 
 use super::Core;
 use crate::events::EventKind;
-use crate::ids::{ConversationId, OriginalId};
+use crate::ids::{ConversationId, OriginalId, TurnId};
 use crate::model::{
     Author, Automatic, Brake, Conversation, GoalStatus, LoopPause, Original, Turn, TurnKind,
+    TurnResult,
 };
 
 /// The return of a consultation, in the consulting conversation's queue.
@@ -73,12 +76,42 @@ impl Core {
         }
     }
 
-    /// Counts a continuation the core allowed.
+    /// Counts a continuation the core allowed. The goal's author decides its
+    /// backstop: a goal the session set itself is not a human's order.
     pub(crate) fn count_continuation(&mut self, conversation: &ConversationId) {
+        let human = self
+            .state
+            .goals
+            .get(conversation)
+            .is_some_and(|g| g.updated_by.is_human());
         if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
             c.automatic.continuations += 1;
+            c.automatic.own_goal += u32::from(!human);
             self.put_conversation(c);
         }
+    }
+
+    /// Counts a continuation that completed without running a tool; one that
+    /// ran a tool ends the idle streak. An adapter that does not say is
+    /// unknown, and changes nothing.
+    pub(crate) fn count_idle(&mut self, turn: &TurnId, result: &TurnResult, ran: Option<bool>) {
+        let Some(turn) = self
+            .state
+            .turns
+            .get(turn)
+            .filter(|t| t.is_live() && matches!(t.kind, TurnKind::Continuation { .. }))
+        else {
+            return;
+        };
+        let Some(mut c) = self.state.conversations.get(&turn.conversation).cloned() else {
+            return;
+        };
+        match (ran, result) {
+            (Some(true), _) => c.automatic.idle = 0,
+            (Some(false), TurnResult::Completed { .. }) => c.automatic.idle += 1,
+            _ => return,
+        }
+        self.put_conversation(c);
     }
 
     /// Counts a round of consultations: the first one opened by a turn that
@@ -105,28 +138,42 @@ impl Core {
         conv.automatic.consult_rounds >= self.config.automatic_limit
     }
 
-    /// No further continuation until something new arrives.
-    pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
-        conv.automatic.paused.is_some()
-            || conv.automatic.continuations >= self.config.automatic_limit
-            || self.chain_spent(conv)
+    /// The bound the conversation reached, as the reason of its pause.
+    fn spent(&self, conv: &Conversation) -> Option<String> {
+        let (a, config) = (&conv.automatic, &self.config);
+        if a.idle >= config.idle_limit {
+            return Some(format!(
+                "{} continuations in a row ran no tool",
+                config.idle_limit
+            ));
+        }
+        let limit = if a.own_goal >= config.automatic_limit || self.chain_spent(conv) {
+            config.automatic_limit
+        } else if a.continuations >= config.human_goal_limit {
+            config.human_goal_limit
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{limit} automatic turns with no human message and no new external result"
+        ))
     }
 
-    /// Pauses if the core's own bound is what stops the conversation.
+    /// No further continuation until something new arrives.
+    pub(crate) fn loop_braked(&self, conv: &Conversation) -> bool {
+        conv.automatic.paused.is_some() || self.spent(conv).is_some()
+    }
+
+    /// Pauses if a bound of the core's own is what stops the conversation.
     pub(crate) fn pause_spent(&mut self, conversation: &ConversationId) {
-        let limit = self.config.automatic_limit;
-        let spent = self
+        let reason = self
             .state
             .conversations
             .get(conversation)
-            .is_some_and(|c| c.automatic.continuations >= limit || self.chain_spent(c));
-        if !spent {
-            return;
+            .and_then(|c| self.spent(c));
+        if let Some(reason) = reason {
+            self.pause_loop(conversation, &reason);
         }
-        self.pause_loop(
-            conversation,
-            &format!("{limit} automatic turns with no human message and no new external result"),
-        );
     }
 
     /// Records the pause and its reason, once, and shows it at the

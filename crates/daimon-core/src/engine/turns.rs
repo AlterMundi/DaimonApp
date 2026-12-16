@@ -143,13 +143,18 @@ impl Core {
                     self.put_goal(g);
                 }
             }
-            AdapterEvent::Outcome { turn, result } => {
+            AdapterEvent::Outcome {
+                turn,
+                result,
+                ran_tool,
+            } => {
                 if self
                     .state
                     .turns
                     .get(&turn)
                     .is_some_and(|t| t.session == *sid)
                 {
+                    self.count_idle(&turn, &result, ran_tool);
                     self.finish(&turn, result);
                 }
             }

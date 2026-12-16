@@ -675,15 +675,21 @@ without end, whatever its harness. The core counts, per conversation, the
 turns nobody outside asked for since the last outside input: goal
 continuations, and rounds of consultations opened by a continuation or by the
 turn that answers a return (the only loop of a harness without a native
-goal). At `automatic_limit` (50) of either, the conversation pauses: the
-reason is stored on it (`automatic.paused`) and on its active goal
+goal). Progress is judged by work: the adapter says with each `outcome`
+whether a tool ran (`ran_tool`, optional; absent is unknown, never "no").
+`idle_limit` (5) continuations in a row that ran no tool pause the
+conversation, and one that ran a tool ends the streak. The rest are backstops:
+`human_goal_limit` (500) continuations of a goal a human set, who leaves it
+working on purpose, and `automatic_limit` (50) continuations of goals the
+session set itself, or rounds of consultations. At any of them the
+conversation pauses: the reason is stored on it (`automatic.paused`) and on its active goal
 (`braked`), and told once at its home; continuations are refused `braked`, a
 return waits in the queue, the goal keeps its status and nothing is dropped. A
 human message, a human's decision on the goal or a module's event starts the
 count again and lifts the pause; a consultation's return does so for
 continuations unless it repeats the previous return, and never for the rounds.
 Time is not counted, so a wait that runs no turn is never cut. The adapter,
-which sees the answers, may brake earlier on repetition
+which sees the answers, may brake earlier on repetition with no tool run
 (`continuation_braked`): it is the same pause, lifted the same way.
 *Hold*: a renewable lease on one session or conversation with owner, reason
 and orphan recovery; it never retires standing records. *Controller*: a
