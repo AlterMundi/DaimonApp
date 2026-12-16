@@ -11,6 +11,7 @@ import { closed, frames, privateBytes, UUID, writeFrame } from '../worker-pipes.
 import { CONTROLLER, callController, controllerBridge, controllerCallKey, controllerError } from './controller-bridge.mjs';
 import { SESSION_GOAL, SESSION_GOAL_SCHEMA, sessionGoalCall } from '../session-goal.mjs';
 import { agyCapacityAvailable, readAgyUsage, runAntigravityTurn, validSystemPromptAppend } from './antigravity-turn.mjs';
+import { AgyAccounts, observeAccounts, validAccounts } from './agy-accounts.mjs';
 import { handoffOutcome } from './handoff-acknowledgement.mjs';
 import { runGooseTurn } from './goose-turn.mjs';
 import { retainedImages } from './images.mjs';
@@ -309,6 +310,12 @@ async function main(path) {
         throw new Error('Invalid Antigravity approved MCP tool selection');
       }
     }
+    if (agy && Object.hasOwn(profile, 'accounts')) {
+      // Ordered Google accounts, each its own agy HOME over one shared
+      // conversation store. Only the agy process's HOME follows the account.
+      fields.push('accounts');
+      if (!validAccounts(profile.accounts)) throw new Error('Invalid Antigravity account selection');
+    }
     if (agy && Object.hasOwn(profile, 'bodyGuidanceFile')) {
       fields.push('bodyGuidanceFile');
       if (!absolute(profile.bodyGuidanceFile)) throw new Error('Invalid Antigravity guidance path');
@@ -447,6 +454,7 @@ async function main(path) {
     let reportAcceptance = false;
     let longTurn = false;
     let receipt;
+    let committedSession;
     const controllerGrants = new Map();
     function accept(nativeSessionId) {
       if (!reportAcceptance) return;
@@ -454,9 +462,9 @@ async function main(path) {
       return receipt;
     }
     const run = agy ? runAntigravityTurn : runGooseTurn;
-    let outcome = await run({
-      binary: profile.binary, cwd: topicWorkspace, env, signal: stop.signal,
-      nativeSessionId: first.resumeNativeSessionId ?? undefined,
+    const turn = (turnEnv, nativeSessionId) => run({
+      binary: profile.binary, cwd: topicWorkspace, env: turnEnv, signal: stop.signal,
+      nativeSessionId,
       interruptSignal: topic && !acknowledgement ? interrupt.signal : undefined,
       ...(agy ? { model: profile.model, effort: profile.effort,
         instructions, images, nativeTools: profile.nativeTools, allowLongTurn: () => longTurn,
@@ -487,6 +495,9 @@ async function main(path) {
       text: first.text,
       ...(!agy ? { instructions } : {}),
       async beforeSubmit(nativeSessionId) {
+        // A retry on the next account reuses the journaled submission of the
+        // same native session; nothing is prepared twice.
+        if (committedSession !== undefined) return nativeSessionId === committedSession;
         if ((agy && !UUID.test(nativeSessionId))
             || (first.resumeNativeSessionId && first.resumeNativeSessionId !== nativeSessionId)) return false;
         await observe(binding, stop.signal);
@@ -550,9 +561,25 @@ async function main(path) {
         } else {
           void pendingCommands.next().then(() => stop.abort(), () => stop.abort());
         }
+        committedSession = nativeSessionId;
         return true;
       },
     });
+    let outcome;
+    if (agy && profile.accounts) {
+      const accounts = new AgyAccounts({ binary: profile.binary, accounts: profile.accounts,
+        home: profile.home, model: profile.model });
+      ({ outcome } = await accounts.run({
+        attempt: (account, nativeSessionId) => turn({ ...env, HOME: account.home }, nativeSessionId),
+        nativeSessionId: first.resumeNativeSessionId ?? undefined,
+        committedSession: () => committedSession,
+        interrupted: () => interrupt.signal.aborted,
+        signal: stop.signal,
+        record: { inputId: first.inputId, sessionId: first.sessionId },
+      }));
+    } else {
+      outcome = await turn(env, first.resumeNativeSessionId ?? undefined);
+    }
     if (acknowledgement) outcome = handoffOutcome(outcome, 'goose_acknowledgement_unqualified');
     if (providerUnavailable && outcome.phase === 'not_submitted') {
       outcome.reason = 'goose_provider_unavailable';
@@ -573,8 +600,14 @@ async function main(path) {
 async function observeCapacity(path) {
   const profile = JSON.parse(await privateBytes(path, 16 * 1024));
   if (profile?.adapter !== 'agy' || !isAbsolute(profile.binary ?? '') || !isAbsolute(profile.home ?? '')
-      || profile.home.includes(delimiter) || typeof profile.model !== 'string' || !profile.model) {
+      || profile.home.includes(delimiter) || typeof profile.model !== 'string' || !profile.model
+      || (Object.hasOwn(profile, 'accounts') && !validAccounts(profile.accounts))) {
     throw new Error('Antigravity owner profile required');
+  }
+  if (profile.accounts) {
+    process.stdout.write(JSON.stringify(await observeAccounts({
+      binary: profile.binary, accounts: profile.accounts, model: profile.model })) + '\n');
+    return;
   }
   const usage = await readAgyUsage({ binary: profile.binary,
     env: { HOME: profile.home, PATH: '/usr/bin:/bin' } });
