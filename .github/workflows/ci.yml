@@ -969,10 +969,17 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       # Licences, advisories, bans and sources of the new crates (§7.8).
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
-        with:
-          command: check
-          arguments: --workspace --exclude telecodex
+      # The release binary, not its action: that one builds an image from
+      # Docker Hub, which can refuse the runner.
+      - name: cargo-deny
+        env:
+          DENY: cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          curl -sSfL --retry 5 -o "$RUNNER_TEMP/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$DENY.tar.gz"
+          echo "$DENY_SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$DENY/cargo-deny" --workspace --exclude telecodex check
       # Duplicated blocks of 50 tokens or more are reported, informative and
       # not blocking (§7.2): reviewers act on them.
       - name: Duplication report (informative)
