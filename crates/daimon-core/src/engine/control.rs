@@ -683,6 +683,9 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
+                if self.consult_depth(live.as_ref()) >= self.config.consult_chain_limit {
+                    return refused(ControllerRefusal::ConsultationChainTooLong);
+                }
                 // The loop brake charges the turn that runs; a call made while
                 // none runs is refused once a bound is spent.
                 if live.is_none() && self.loop_braked(&conv) {
@@ -858,6 +861,7 @@ impl Core {
             answer: None,
             goal_revision: goal.map(|(revision, _)| revision),
             chain_revoked: false,
+            depth: self.consult_depth(live),
             stopped_early: None,
         });
         if let Some(h) = original {
