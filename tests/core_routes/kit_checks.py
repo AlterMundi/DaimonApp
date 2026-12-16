@@ -67,6 +67,10 @@ K22 A harness that outlives its killed worker is ended before the next worker
 K23 Codex's requests to approve a command or a file change are declined.
 K24 While no core hears it, nobody can read the first words: a turn that its
     worker keeps is refused no tool for them, none waits, and it is not steered.
+K25 A turn's outcome that the journal cannot take stays with its worker, also
+    when its core is gone: the answer is recovered once the disk writes again.
+    Where it never does, a Stop (or a core that waits for no turn) still ends
+    that worker, which says what is lost.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -881,7 +885,8 @@ def left_turn(route, text, body):
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-left-'))
     state, ws = str(root / 'state'), root / 'ws'
     ws.mkdir()
-    workers = [Worker(route, state, 'h')]
+    log = open(root / 'stderr.txt', 'w')
+    workers = [Worker(route, state, 'h', stderr=log)]
     a = workers[0]
     try:
         a.send(open_req(str(ws)))
@@ -901,6 +906,7 @@ def left_turn(route, text, body):
             return b
         body(a, following, state)
     finally:
+        log.close()
         for w in workers:
             if w.p.poll() is None:
                 w.p.send_signal(signal.SIGCONT)
@@ -998,6 +1004,49 @@ def k24():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k25():
+    def broken(a, state):
+        """The core leaves, the journal cannot be written, the turn ends."""
+        a.p.stdin.close()
+        tmp = next(pathlib.Path(state).glob('adapter-*.json')).with_suffix('.tmp')
+        end = time.time() + 10
+        while not tmp.is_dir():
+            try:
+                tmp.mkdir()
+            except FileExistsError:
+                assert time.time() < end, 'the journal is never at rest'
+        while not ends(state):
+            assert time.time() < end, 'the turn did not end'
+            time.sleep(0.05)
+        time.sleep(1.5)
+        return tmp
+
+    text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+        def restored(a, following, state, route=route):
+            tmp = broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'])
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            result = got and got['recovered'][0]['outcome']
+            assert result and [p['text'] for p in result.get('parts', [])] == ['The kept answer'], f'{route}: {got}'
+            assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
+        left_turn(route, text, restored)
+
+    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
+        def never(a, following, state, route=route, waits=waits):
+            broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'] if waits else [], stop=waits)
+            assert b.wait('opened', 12), f'{route}: nobody can end the worker'
+            assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
+            said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
+            assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
+        left_turn(route, text, never)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1026,7 +1075,8 @@ def main():
                      ('K21 a frozen owner is ended before its session opens again, a live one never', k21),
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K23 a Codex approval request is declined', k23),
-                     ('K24 a turn whose core died is refused no tool and asked for no words', k24)]:
+                     ('K24 a turn whose core died is refused no tool and asked for no words', k24),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25)]:
         try:
             fn()
             print('PASS', name, flush=True)
