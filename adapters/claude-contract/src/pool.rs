@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use daimon_adapter_kit::Args;
 use daimon_core::model::RefusalReason;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const SEAT: &str = include_str!("seat.py");
@@ -44,6 +45,15 @@ pub struct Session<'a> {
     pub human: bool,
 }
 
+/// A seat that is out `until` then (seconds since the epoch).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Out {
+    slot: String,
+    directory: String,
+    until: u64,
+}
+
 pub struct Pool {
     file: String,
     broker: String,
@@ -52,9 +62,8 @@ pub struct Pool {
     seat: Option<(String, String)>,
     /// What the provider said of this seat's windows, not recorded yet.
     windows: Vec<Value>,
-    /// The seat is out `until` then (seconds since the epoch), and the pool
-    /// has not recorded it yet: its `directory`, for `seat.py`.
-    out: Option<Value>,
+    /// The seats that are out and that the pool has not recorded yet.
+    out: Vec<Out>,
     /// Where `out` is kept for the session's next worker.
     kept: PathBuf,
 }
@@ -108,15 +117,13 @@ impl Pool {
         let home = home.ok_or("the account pool needs --env HOME")?.1.clone();
         args.env.retain(|(k, _)| !pays_elsewhere(k));
         let kept = args.state_dir.join(format!("seat-out-{native}.json"));
-        let out = std::fs::read_to_string(&kept).ok();
-        let out = out.and_then(|text| serde_json::from_str(&text).ok());
         Ok(Some(Self {
             file,
             broker,
             home,
             seat: None,
             windows: Vec::new(),
-            out,
+            out: Vec::new(),
             kept,
         }))
     }
@@ -141,13 +148,21 @@ impl Pool {
             seen["status"] = json!("rejected");
             seen["resetsAt"] = json!(until);
         }
-        if let (Some(until), Some((_, directory)), true) =
+        if let (Some(until), Some((slot, directory)), true) =
             (until, &self.seat, paid || info["status"] == "rejected")
         {
-            let before = self.out.as_ref().and_then(|o| o["until"].as_u64());
-            self.out =
-                Some(json!({ "directory": directory, "until": until.max(before.unwrap_or(0)) }));
-            self.keep();
+            if let Some(o) = self.out.iter_mut().find(|o| o.slot == *slot) {
+                o.until = until.max(o.until);
+            } else {
+                self.out.push(Out {
+                    slot: slot.clone(),
+                    directory: directory.clone(),
+                    until,
+                });
+            }
+            if let Err(e) = self.keep() {
+                eprintln!("the limit of the seat: {e}");
+            }
         }
         if self.windows.len() < READINGS {
             self.windows.push(seen);
@@ -155,30 +170,47 @@ impl Pool {
         paid
     }
 
-    /// The next worker of the session must know it too.
-    fn keep(&self) {
-        let kept = match &self.out {
-            Some(out) => {
-                let new = self.kept.with_extension("tmp");
-                std::fs::write(&new, out.to_string())
-                    .and_then(|()| std::fs::rename(&new, &self.kept))
-            }
-            None if self.kept.exists() => std::fs::remove_file(&self.kept),
-            None => Ok(()),
+    /// Takes over what an earlier worker of the session could not tell the
+    /// pool. Only a session that never had a seat has no file.
+    fn recall(&mut self) -> Result<(), String> {
+        let text = match std::fs::read_to_string(&self.kept) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         };
-        if let Err(e) = kept {
-            eprintln!("the limit of the seat: {e}");
+        let kept: Vec<Out> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for o in kept {
+            if self.out.iter().all(|mine| mine.slot != o.slot) {
+                self.out.push(o);
+            }
         }
+        Ok(())
     }
 
-    /// Gives the broker what the provider said, and forgets it only once the
-    /// broker has it. None when the pool did not answer.
+    /// The next worker of the session must know it too. Where the file cannot
+    /// be replaced it is written over: half of it reads as broken, never as
+    /// nothing.
+    fn keep(&self) -> std::io::Result<()> {
+        let out = json!(self.out).to_string();
+        let new = self.kept.with_extension("tmp");
+        std::fs::write(&new, &out)
+            .and_then(|()| std::fs::rename(&new, &self.kept))
+            .or_else(|_| std::fs::write(&self.kept, &out))
+    }
+
+    /// Gives the broker what the provider said, and forgets a seat that is out
+    /// only once the broker has it. None when the pool did not answer.
     fn tell(&mut self, take: &Value) -> Option<Value> {
         let answer = ask(&self.broker, &self.file, &self.request(take))?;
-        let answer = serde_json::from_str(&answer).ok()?;
+        let answer: Value = serde_json::from_str(&answer).ok()?;
         self.windows.clear();
-        if self.out.take().is_some() {
-            self.keep();
+        let recorded = answer["recorded"].as_array().cloned().unwrap_or_default();
+        if !recorded.is_empty() {
+            self.out.retain(|o| !recorded.contains(&json!(o.slot)));
+            if let Err(e) = self.keep() {
+                // It is told once more.
+                eprintln!("the limit of the seat: {e}");
+            }
         }
         Some(answer)
     }
@@ -191,8 +223,9 @@ impl Pool {
     /// Records what the turn showed, without holding up its answer. A seat
     /// that is out is recorded at once: the next turn must know of it.
     pub fn record(&mut self) {
-        if self.out.is_some() {
-            if self.tell(&Value::Null).is_none() {
+        if !self.out.is_empty() {
+            self.tell(&Value::Null);
+            if !self.out.is_empty() {
                 eprintln!("the pool did not record that the seat is out; it is kept");
             }
         } else if !self.windows.is_empty() {
@@ -216,9 +249,15 @@ impl Pool {
             .unwrap_or_else(|_| session.workspace.to_path_buf());
         let take = json!({ "native": session.native, "home": self.home, "workspace": workspace, "started": session.started,
                            "idle": session.idle, "human": session.human });
-        let answer = self
-            .tell(&take)
-            .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" }));
+        let answer = match self.recall() {
+            Ok(()) => self
+                .tell(&take)
+                .unwrap_or_else(|| json!({ "refused": "the account pool does not answer" })),
+            Err(e) => {
+                eprintln!("which seats are out: {}: {e}", self.kept.display());
+                json!({ "refused": "what is known of the seats cannot be read" })
+            }
+        };
         let (Some(slot), Some(directory)) = (answer["slot"].as_str(), answer["directory"].as_str())
         else {
             let why = answer["refused"].as_str().unwrap_or("no directory");
@@ -230,6 +269,16 @@ impl Pool {
                 (RefusalReason::Unavailable, None)
             });
         };
+        // What this seat may report must have where to stay before it runs.
+        let unrecorded = self.out.iter().any(|o| o.slot == slot);
+        if let Err(e) = self.keep() {
+            eprintln!("no Claude seat: {}: {e}", self.kept.display());
+            return Err((RefusalReason::Unavailable, None));
+        }
+        if unrecorded {
+            eprintln!("no Claude seat: the pool did not record that {slot} is out");
+            return Err((RefusalReason::Unavailable, None));
+        }
         let seat = (slot.to_string(), directory.to_string());
         let moved = self.seat.as_ref() != Some(&seat);
         if moved {

@@ -475,6 +475,98 @@ def paid_use_unrecorded(p):
     assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
 
 
+def on_paid_use(p, before=lambda kept: None):
+    """A worker that knows of paid use which the pool did not take, then dies."""
+    w = p.worker()
+    native = w.opened()
+    texts(w.run('t1', 'First'))
+    origin = p.pin(native)
+    w.send(*turn('t2', 'Second [fixture:slow=1500]'))
+    until('the prompt did not arrive', lambda: times(w, 'Second'))
+    p.file.chmod(0o644)
+    before(next(w.state.glob('seat-out-*.json')))
+    p.limit(origin, 600, status='allowed', isUsingOverage=True, serves=True)
+    assert w.wait('outcome', 15, turn='t2')['result']['result'] == 'completed'
+    assert w.run('t3', 'Third')['result'] == 'refused_before_work'
+    w.p.kill()
+    w.p.wait()
+    return native, origin, next(w.state.glob('seat-out-*.json'))
+
+
+def moved_off(p, native, origin, tid):
+    w = p.worker(native)
+    w.opened()
+    texts(w.run(tid, 'Third'))
+    assert p.pin(native) != origin, 'ran on the seat that is on paid use'
+    assert p.rows('SELECT 1 FROM limits WHERE email=?', p.email(origin)), 'not recorded'
+    w.p.kill()
+    w.p.wait()
+
+
+def paid_use_unreadable(p):
+    """What an earlier worker kept cannot be read: no turn runs on a guess."""
+    native, origin, kept = on_paid_use(p)
+    p.file.chmod(0o600)
+    text = kept.read_text()
+    for damage in ('no json', '{}', '[{}]', None):
+        kept.chmod(0) if damage is None else kept.write_text(damage)
+        w = p.worker(native)
+        w.opened()
+        assert w.run('t4', 'Third')['result'] == 'refused_before_work', damage
+        w.p.kill()
+        w.p.wait()
+        kept.chmod(0o600)
+        kept.write_text(text)
+    moved_off(p, native, origin, 't5')
+
+
+def paid_use_no_rename(p):
+    """The report cannot replace the file: it is written over it. With no file
+    to write, the turn before is refused."""
+    blocked = []
+
+    def block(kept):
+        blocked.append(kept.with_suffix('.tmp'))
+        blocked[0].mkdir()
+    native, origin, kept = on_paid_use(p, block)
+    blocked[0].rmdir()
+    p.file.chmod(0o600)
+    moved_off(p, native, origin, 't5')
+    kept.unlink()
+    kept.mkdir()
+    blocked[0].mkdir()
+    w = p.worker(native)
+    w.opened()
+    assert w.run('t6', 'Fourth')['result'] == 'refused_before_work'
+
+
+def paid_use_seat_moved(p):
+    """The seat's directory moves before the pool records it: it stays out."""
+    native, origin, kept = on_paid_use(p)
+    p.file.chmod(0o600)
+    pool = json.loads(p.file.read_text())
+    seat = next(a for a in pool['accounts'] if a['slot'] == origin)
+    old = pathlib.Path(seat['configurationDirectory'])
+    new = old.with_name(old.name + '-moved')
+    for source, target in ((old, new), (new, old)):
+        source.rename(target)
+        seat['configurationDirectory'] = str(target)
+        p.file.write_text(json.dumps(pool))
+        if target == new:  # the pool knows the session's history by its old path
+            w = p.worker(native)
+            w.opened()
+            assert w.run('t4', 'Third')['result'] == 'refused_before_work'
+            w.p.kill()
+            w.p.wait()
+    moved_off(p, native, origin, 't5')
+    # A seat that left the pool keeps its limit for when it is back.
+    kept.write_text(json.dumps([{'slot': 'gone', 'directory': str(new), 'until': int(time.time()) + 600}]))
+    w = p.worker(native)
+    w.opened()
+    texts(w.run('t6', 'Fourth'))
+    assert 'gone' in kept.read_text(), 'forgotten before the pool had it'
+
+
 def asked_to_continue(p, **seat):
     """A session whose goal asks to continue, its seat and how to say yes.
     `seat`: what the seat reports in the turn before."""
@@ -612,6 +704,9 @@ CHECKS = [
     ('a seat on paid use is out', paid_use),
     ('a seat on paid use is out, whatever window it names', paid_use_of_its_own),
     ('paid use counts until the pool has it', paid_use_unrecorded),
+    ('what is known of the seats cannot be read', paid_use_unreadable),
+    ('paid use is kept where no file can be replaced', paid_use_no_rename),
+    ('paid use stays with a seat that moved', paid_use_seat_moved),
     ('a goal leaves a seat that is out', goal_on_a_seat_that_is_out),
     ('a goal leaves a seat on paid use', goal_after_paid_use),
     ('a goal waits for the pool', goal_without_the_pool),
