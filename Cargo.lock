@@ -278,6 +278,7 @@ name = "daimon-adapter-kit"
 version = "0.1.0"
 dependencies = [
  "daimon-core",
+ "rustix",
  "serde",
  "serde_json",
 ]

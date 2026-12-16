@@ -5,6 +5,7 @@ harness in CI. A route is what the parity soak and the M3 journeys run.
 
   python3 -B tests/core_routes/routes.py TARGET_DIR    # list the routes
 """
+import os
 import pathlib
 import shutil
 import sys
@@ -13,6 +14,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = str(HERE.parent / 'native_fixtures' / 'native_fixture.py')
 FIXTURES = HERE.parent / 'native_fixtures'
 BRIDGE = str(HERE.parent.parent / 'adapters' / 'claude-contract' / 'agent-sdk-bridge.mjs')
+
+# The Agent SDK the `agent-sdk` profile runs: the stand-in, or the official
+# one (its sdk.mjs) when this names it. Claude is the fixture either way.
+AGENT_SDK = os.environ.get('CLAUDE_AGENT_SDK_MODULE') or str(FIXTURES / 'fake_agent_sdk.mjs')
 
 # name: (adapter executable, profile, fixture face)
 ROUTES = {
@@ -44,7 +49,7 @@ def adapter_args(route, test_faults=True):
                 '--version-arg', '--claude-executable', '--version-arg', cli,
                 '--version-arg', '--version-key', '--version-arg', '{state_dir}',
                 '--env', 'DAIMON_FIXTURE_STATE={state_dir}',
-                '--option', f'agent-sdk={FIXTURES / "fake_agent_sdk.mjs"}',
+                '--option', f'agent-sdk={AGENT_SDK}',
                 '--option', f'claude={cli}']
     else:
         args = ['--native', FIXTURE, '--native-arg', face, '--native-arg', '{state_dir}',

@@ -24,8 +24,10 @@ CONT = 'Continue working on the goal: '
 
 
 def opts(argv):
-    o = {'resume': None, 'session': None, 'identity': '', 'mcp': None, 'settings': None}
-    it = iter(argv)
+    o = {'resume': None, 'session': None, 'identity': '', 'mcp': None, 'settings': None,
+         'mode': 'default', 'ask': None}
+    # `--key value` or `--key=value` (the Agent SDK writes the second).
+    it = iter([x for a in argv for x in (a.split('=', 1) if re.match(r'--[a-z-]+=', a) else [a])])
     for a in it:
         if a == '--resume':
             o['resume'] = o['session'] = next(it)
@@ -37,6 +39,10 @@ def opts(argv):
             o['mcp'] = next(it)
         elif a == '--settings':
             o['settings'] = next(it)
+        elif a == '--permission-mode':
+            o['mode'] = next(it)
+        elif a == '--permission-prompt-tool':
+            o['ask'] = next(it)
     return o
 
 
@@ -119,6 +125,13 @@ class Harness:
     def client_gone(self):
         return False
 
+    def started(self, d):
+        """The prompt was accepted; true when its turn starts aborted."""
+        return False
+
+    def before_answer(self, d, parts):
+        return parts
+
     # The turn ---------------------------------------------------------
     def turn(self, text, continuation=None):
         d = parse(text)
@@ -136,6 +149,8 @@ class Harness:
             self.accepted(text)
             return self.refused('busy', False)
         self.accepted(text)
+        if self.started(d):
+            return self.interrupted()
         marks = set()
         self.soak = lambda kind: soak_mark(self.state, d, kind, marks)
         self.soak('committed')
@@ -170,7 +185,7 @@ class Harness:
                 self.entry('user', '[Request interrupted by user]')
                 return self.interrupted()
             s = self.is_steer(ev)
-            if s is not None and d.get('steer_drop'):
+            if s is not None and (d.get('steer_drop') or d.pop('steer_drop_first', None)):
                 continue  # the harness loses it: no record, no acknowledgement
             if s is not None:
                 steered.append(s)
@@ -198,6 +213,7 @@ class Harness:
         if hasattr(self, 'soak'):
             self.soak('first_text')
             self.soak('terminal')
+        parts = self.before_answer(d, parts)
         for i, part in enumerate(parts):
             self.draft(part)
             self.answer_part(part, last=i == len(parts) - 1)
@@ -231,6 +247,13 @@ class Sdk(Harness):
         super().__init__(state, argv)
         self.hooks = {}
         self.n = 0
+        self.sent = None       # the uuid of the user message read last
+        self.consumed = []     # the uuids the running turn consumed
+        self.said = ''         # the turn's last message
+        self.late = 0
+        self.latched = False
+        (self.state / 'claude-argv.json').write_text(json.dumps(argv))
+        (self.state / 'claude.pid').write_text(str(os.getpid()))
 
         def reader():
             for line in sys.stdin:
@@ -264,15 +287,98 @@ class Sdk(Harness):
             if ev.get('type') == 'control_response' and ev['response'].get('request_id') == rid:
                 return ev['response'].get('response') or {}
             if ev.get('type') == 'control_request' and ev['request'].get('subtype') == 'interrupt':
-                self.respond(ev['request_id'], {})
+                self.receipt(ev)
+                self.latched = cb == 'UserPromptSubmit'
                 continue
             self.deferred.append(ev)
 
+    def receipt(self, ev):
+        """Answers an interrupt as Claude Code does: what is still queued is
+        cancelled, when asked, or listed as surviving."""
+        fresh = []
+        while True:
+            try:
+                fresh.append(self.events.get_nowait())
+            except queue.Empty:
+                break
+        cancel = ev['request'].get('cancel_queued')
+        waits = lambda e: isinstance(e, dict) and e.get('type') == 'user'  # noqa: E731
+        mine = [e for e in self.deferred + fresh if waits(e)]
+        self.deferred = [e for e in self.deferred if not waits(e)] + ([] if cancel else mine)
+        for e in fresh:  # a hook's answer may be among them
+            if not waits(e):
+                self.events.put(e)
+        ids = [e['uuid'] for e in mine if e.get('uuid')]
+        self.respond(ev['request_id'], {'still_queued': [], 'cancelled': ids} if cancel else {'still_queued': ids})
+
+    def started(self, d):
+        if d.get('tool_sleep'):
+            # A tool in a session of its own, as Claude Code starts its shell.
+            p = subprocess.Popen(['sleep', str(d['tool_sleep'])], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (self.state / 'tool.pid').write_text(str(p.pid))
+            while p.poll() is None:  # the turn waits for its tool, whatever its input does
+                ev = self.get(0.05)
+                if ev == 'EOF':
+                    time.sleep(0.05)
+                    self.events.put(ev)
+                elif ev is not None and self.is_interrupt(ev):
+                    p.kill()
+                    p.wait()
+                    return True
+                elif ev is not None:
+                    self.events.put(ev)
+        aborted, self.latched = self.latched, False
+        return aborted
+
+    def allowed(self):
+        """Whether a tool that needs a permission may run."""
+        if self.o['mode'] == 'bypassPermissions':
+            return True
+        if self.o['ask'] != 'stdio':
+            return False  # nobody to ask
+        self.n += 1
+        rid = f'tool-{self.n}'
+        self.emit({'type': 'control_request', 'request_id': rid, 'request': {
+            'subtype': 'can_use_tool', 'tool_name': 'Bash', 'input': {'command': 'true'}, 'tool_use_id': 't1'}})
+        while True:
+            ev = self.events.get()
+            if ev == 'EOF':
+                return False
+            if ev.get('type') == 'control_response' and ev['response'].get('request_id') == rid:
+                return (ev['response'].get('response') or {}).get('behavior') == 'allow'
+            self.deferred.append(ev)
+
+    def before_answer(self, d, parts):
+        self.late = float(d.get('late_result') or 0) / 1000.0
+        if d.get('ask_tool'):
+            parts = [f'{p} [tool {"ran" if self.allowed() else "denied"}]' for p in parts]
+        if d.get('nested'):
+            # A subagent speaks and ends its own turn, then the parent starts.
+            child = {'parent_tool_use_id': 'toolu_child'}
+            self.emit({'type': 'stream_event', 'event': {'type': 'message_start'}, **child})
+            self.emit({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {
+                'type': 'text_delta', 'text': 'child draft'}}, **child})
+            self.emit({'type': 'stream_event', 'event': {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}, **child})
+            self.emit({'type': 'assistant', **child, 'message': {'model': 'fixture', 'content': [{'type': 'text', 'text': 'child draft'}]}})
+        self.said = parts[-1] if parts else ''
+        if d.get('result_only'):
+            # The answer comes in the result only, after half a draft.
+            self.entry('assistant', [{'type': 'text', 'text': self.said}])
+            self.draft('half a dra')
+            self.emit({'type': 'stream_event', 'parent_tool_use_id': None,
+                       'event': {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}})
+            return []
+        return parts
+
     def accepted(self, text, steer=False, silent=False):
+        ident = self.sent or str(uuid.uuid4())
+        self.sent = None
         if not steer:
             self.call_hook('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit', 'prompt': text})
         if not silent:
-            self.emit({'type': 'user', 'isReplay': True, 'session_id': self.session, 'parent_tool_use_id': None,
+            self.consumed.append(ident)
+            self.emit({'type': 'user', 'isReplay': True, 'uuid': ident, 'session_id': self.session, 'parent_tool_use_id': None,
                        'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}})
 
     def draft(self, text):
@@ -293,33 +399,43 @@ class Sdk(Harness):
                    'message': {'model': 'fixture', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}],
                                'usage': {'input_tokens': 1200, 'output_tokens': 34}}})
 
+    def result(self, **fields):
+        """The turn's result names the user messages it consumed."""
+        ids, self.consumed = self.consumed, []
+        named = {'user_message_uuid': ids[-1], 'user_message_uuids': ids} if ids else {}
+        self.emit({'type': 'result', 'session_id': self.session, **named, **fields})
+
     def refused(self, kind, worked):
         if kind == 'quota':
             self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': int(time.time()) + 1}})
             self.emit({'type': 'assistant', 'error': 'rate_limit', 'parent_tool_use_id': None,
                        'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': 'Claude AI usage limit reached'}]}})
-            self.emit({'type': 'result', 'subtype': 'success', 'is_error': True, 'api_error_status': 429, 'result': 'limit'})
+            self.result(subtype='success', is_error=True, api_error_status=429, result='limit')
         else:
-            self.emit({'type': 'result', 'subtype': 'success', 'is_error': True, 'api_error_status': 529, 'result': 'Overloaded'})
+            self.result(subtype='success', is_error=True, api_error_status=529, result='Overloaded')
 
     def interrupted(self):
-        self.emit({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True})
+        self.result(subtype='error_during_execution', is_error=True, errors=['interrupted'])
 
     def stop_hook(self, continuation):
-        r = self.call_hook('Stop', {'hook_event_name': 'Stop', 'stop_hook_active': continuation})
+        self.sent = None
+        r = self.call_hook('Stop', {'hook_event_name': 'Stop', 'stop_hook_active': continuation,
+                                    'last_assistant_message': self.said})
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
-        self.emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': self.session})
+        time.sleep(self.late)
+        self.result(subtype='success', is_error=False, result=self.said)
 
     def is_steer(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'user':
+            self.sent = ev.get('uuid')
             return ''.join(b.get('text', '') for b in ev['message']['content'])
         return None
 
     def is_interrupt(self, ev):
         if isinstance(ev, dict) and ev.get('type') == 'control_request' and ev['request'].get('subtype') == 'interrupt':
-            self.respond(ev['request_id'], {'still_queued': []})
+            self.receipt(ev)
             return True
         return False
 
@@ -335,11 +451,17 @@ class Sdk(Harness):
                 if req.get('subtype') == 'initialize':
                     if self.cwd.endswith('#silent'):
                         continue  # never confirms in this workspace
+                    if self.cwd.endswith('#refuse'):
+                        self.emit({'type': 'control_response', 'response': {
+                            'subtype': 'error', 'request_id': ev['request_id'], 'error': 'refused to initialize'}})
+                        continue
                     for event, matchers in (req.get('hooks') or {}).items():
                         for m in matchers:
                             for cb in m.get('hookCallbackIds', []):
                                 self.hooks[cb] = event
                     self.respond(ev['request_id'], {'commands': []})
+                elif req.get('subtype') == 'interrupt':
+                    self.receipt(ev)
                 else:
                     self.respond(ev['request_id'], {})
                 continue

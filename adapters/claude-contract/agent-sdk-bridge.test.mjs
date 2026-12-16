@@ -3,9 +3,12 @@
 // and an argument it does not know stops it before anything starts.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { parse, sdkOptions } from './agent-sdk-bridge.mjs';
@@ -13,7 +16,7 @@ import { parse, sdkOptions } from './agent-sdk-bridge.mjs';
 const base = ['--agent-sdk-module', '/sdk/index.mjs', '--claude-executable', '/bin/claude',
   '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
   '--replay-user-messages', '--include-partial-messages'];
-const ctx = { hooks: { Stop: [] }, canUseTool: async () => ({}), cwd: '/work', env: { HOME: '/h' } };
+const ctx = { hooks: { Stop: [] }, cwd: '/work', env: { HOME: '/h' } };
 
 test('a new session in standard mode, with the identity appended', () => {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-'));
@@ -38,6 +41,8 @@ test('a new session in standard mode, with the identity appended', () => {
   assert.deepEqual(o.settingSources, []);
   assert.equal(o.cwd, '/work');
   assert.equal(o.hooks, ctx.hooks);
+  // Nobody but Claude Code's own policy decides a permission.
+  assert.ok(!('canUseTool' in o));
   // Standard mode: nothing of Code Mode is configured.
   assert.ok(!JSON.stringify(o).toLowerCase().includes('code-mode'));
   assert.ok(!JSON.stringify(o).toLowerCase().includes('code_mode'));
@@ -65,3 +70,138 @@ test('the version mode needs only the executable and ignores the cache key', () 
   assert.equal(o.version, true);
   assert.equal(o.executable, '/bin/claude');
 });
+
+// The bridge as a process (review of #1674). The SDK is the stand-in, or the
+// official one when CLAUDE_AGENT_SDK_MODULE names it; Claude is the native
+// fixture. STUB is a fault-injection SDK: no Claude, only frames.
+
+const at = (p) => fileURLToPath(new URL(p, import.meta.url));
+const FIXTURES = '../../tests/native_fixtures/';
+const SDK = process.env.CLAUDE_AGENT_SDK_MODULE || at(`${FIXTURES}fake_agent_sdk.mjs`);
+
+function bridge(sdk = SDK) {
+  const state = mkdtempSync(join(tmpdir(), 'bridge-state-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'bridge-ws-'));
+  const child = spawn(process.execPath, [at('./agent-sdk-bridge.mjs'), '--agent-sdk-module', sdk,
+    '--claude-executable', at(`${FIXTURES}claude_sdk_cli`), '--session-id', '11111111-1111-4111-8111-111111111111',
+    '--permission-mode', 'bypassPermissions'],
+  { cwd, env: { PATH: process.env.PATH, DAIMON_FIXTURE_STATE: state } });
+  const frames = [];
+  let rest = '';
+  let errors = '';
+  child.stdout.setEncoding('utf8').on('data', (d) => {
+    const lines = (rest + d).split('\n');
+    rest = lines.pop();
+    frames.push(...lines.map((l) => JSON.parse(l)));
+  });
+  child.stderr.on('data', (d) => { errors += d; });
+  const exit = new Promise((r) => { child.on('close', (code) => r(code)); });
+  return {
+    child, frames, exit, state,
+    get rest() { return rest; },
+    get errors() { return errors; },
+    send: (...v) => child.stdin.write(v.map((x) => `${JSON.stringify(x)}\n`).join('')),
+    async until(what, find, ms = 15_000) {
+      for (const end = Date.now() + ms; Date.now() < end;) {
+        const f = frames.find(find);
+        if (f) return f;
+        await sleep(10);
+      }
+      throw new Error(`no ${what}; got ${JSON.stringify(frames).slice(-600)} ${errors.slice(-600)}`);
+    },
+    async open() {
+      this.send({ type: 'control_request', request_id: 'init', request: { subtype: 'initialize' } });
+      await this.until('initialize', (f) => f.response?.request_id === 'init');
+    },
+    history: () => JSON.parse(readFileSync(join(state, 'native-11111111-1111-4111-8111-111111111111.json'))).history,
+  };
+}
+const user = (uuid, text) => ({ type: 'user', uuid, message: { role: 'user', content: [{ type: 'text', text }] } });
+const stop = (id) => ({ type: 'control_request', request_id: id, request: { subtype: 'interrupt' } });
+const uuid = (n) => `00000000-0000-4000-8000-00000000000${n}`;
+const answer = (f) => ({ type: 'control_response', response: { subtype: 'success', request_id: f.request_id, response: {} } });
+const isHook = (name) => (f) => f.request?.callback_id === name;
+
+test('a Stop in the same write as a prompt: the prompt never runs, and is named', async () => {
+  const b = bridge();
+  await b.open();
+  b.send(user(uuid(1), 'never [fixture:hold]'), stop('i'));
+  const r = await b.until('the answer to the Stop', (f) => f.response?.request_id === 'i');
+  assert.deepEqual(r.response.response, { still_queued: [], cancelled: [uuid(1)] });
+  // What follows the Stop runs.
+  b.send(user(uuid(2), 'after'));
+  b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+  b.send(answer(await b.until('stop hook', isHook('stop'))));
+  await b.until('result', (f) => f.type === 'result' && f.user_message_uuid === uuid(2));
+  b.child.stdin.end();
+  assert.equal(await b.exit, 0);
+  assert.deepEqual(b.history().map((h) => h.text), ['after']);
+});
+
+test('a Stop with a queued steer answers before the result, and names the steer', async () => {
+  const b = bridge();
+  await b.open();
+  b.send(user(uuid(1), 'work [fixture:hold]'));
+  b.send(answer(await b.until('prompt hook', isHook('prompt'))));
+  await b.until('a draft', (f) => f.type === 'stream_event');
+  b.send(user(uuid(2), 'queued'), stop('i'));
+  await b.until('result', (f) => f.type === 'result');
+  const i = b.frames.findIndex((f) => f.response?.request_id === 'i');
+  assert.deepEqual(b.frames[i].response.response.cancelled, [uuid(2)]);
+  assert.ok(i < b.frames.findIndex((f) => f.type === 'result'));
+  b.child.stdin.end();
+  await b.exit;
+  assert.deepEqual(b.history().map((h) => h.text), ['work [fixture:hold]']);
+});
+
+test('end of input with a hook unanswered: it settles, and the turn gives its result', async () => {
+  const b = bridge();
+  await b.open();
+  b.send(user(uuid(1), 'hello'));
+  await b.until('prompt hook', isHook('prompt'));
+  b.child.stdin.end(); // this hook is unanswered, the stop hook comes after the end
+  assert.equal(await b.exit, 0, b.errors);
+  assert.ok(b.frames.some(isHook('stop')));
+  assert.equal(b.frames.at(-1).type, 'result');
+});
+
+test('a cut last line of input is an error, not silence', async () => {
+  const b = bridge();
+  await b.open();
+  b.child.stdin.end('{"type":"user","mess');
+  assert.equal(await b.exit, 1);
+  assert.match(b.errors, /malformed input/);
+  assert.deepEqual(b.history(), []);
+});
+
+test('SIGTERM to the bridge ends Claude', async () => {
+  const b = bridge();
+  await b.open();
+  const claude = Number(readFileSync(join(b.state, 'claude.pid')));
+  b.child.kill('SIGTERM');
+  await b.exit;
+  await sleep(200);
+  const stat = `/proc/${claude}/stat`;
+  if (existsSync('/proc/self/stat')) assert.ok(!existsSync(stat) || / Z /.test(readFileSync(stat, 'utf8')));
+});
+
+for (const end of ['', 'throw new Error("stub broke");']) {
+  test(`a slow reader gets every frame, whole${end ? ', also when the SDK fails' : ''}`, async () => {
+    const stub = join(mkdtempSync(join(tmpdir(), 'bridge-stub-')), 'sdk.mjs');
+    writeFileSync(stub, `export const query = () => ({
+      initializationResult: async () => ({}),
+      async* [Symbol.asyncIterator]() {
+        yield { type: 'assistant', text: 'x'.repeat(1 << 20) };
+        yield { type: 'result', subtype: 'success' };
+        ${end}
+      } });`);
+    const b = bridge(stub);
+    b.child.stdout.pause();
+    await sleep(1_000);
+    b.child.stdout.resume();
+    assert.equal(await b.exit, end ? 1 : 0);
+    assert.equal(b.rest, '');
+    assert.deepEqual(b.frames.map((f) => f.type), ['assistant', 'result']);
+    assert.equal(b.frames[0].text.length, 1 << 20);
+  });
+}

@@ -1,38 +1,46 @@
-// A stand-in for the Agent SDK (`@anthropic-ai/claude-agent-sdk`) in CI, for
-// the `agent-sdk` profile of the Claude adapter (#1628). Like the real SDK it
-// runs `pathToClaudeCodeExecutable` in stream-JSON mode with the arguments
-// its options imply, registers the hooks with initialize, answers the
-// executable's hook and tool callbacks with the options' callbacks, and
-// yields every other message. The executable is the native fixture
-// (tests/native_fixtures/claude_sdk_cli), so the bridge is checked end to end
-// on the same directives as the `sdk` profile. No model, no network.
+// A stand-in for the Agent SDK (`@anthropic-ai/claude-agent-sdk`) in tests,
+// for the `agent-sdk` profile of the Claude adapter (#1628). It runs the
+// Claude executable with the arguments its options imply, registers the
+// hooks with initialize, answers the executable's hook callbacks and yields
+// every other message. It follows what the real SDK (0.3.332) does where
+// the bridge depends on it:
+//
+// - arguments are `--key=value`;
+// - the executable starts through `spawnClaudeCodeProcess`, when given;
+// - with hooks, the executable's input stays open after the prompt stream
+//   ended, until the running turn gave its result;
+// - interrupt is written at once, whatever the prompt stream still holds,
+//   and resolves to the executable's receipt;
+// - a failed start rejects initializationResult() and the iteration.
+//
+// The same checks run on the real SDK (tests/core_routes/routes.py). No
+// model, no network.
 
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 function cliArgs(o) {
-  const a = ['--output-format', 'stream-json', '--verbose', '--input-format', 'stream-json'];
+  const a = ['--output-format=stream-json', '--verbose', '--input-format=stream-json'];
   if (o.includePartialMessages) a.push('--include-partial-messages');
-  if (o.resume) a.push('--resume', o.resume);
-  else if (o.sessionId) a.push('--session-id', o.sessionId);
-  if (o.model) a.push('--model', o.model);
-  if (o.effort) a.push('--effort', o.effort);
-  if (o.systemPrompt?.append) a.push('--append-system-prompt', o.systemPrompt.append);
-  if (o.mcpServers) a.push('--mcp-config', JSON.stringify({ mcpServers: o.mcpServers }));
+  if (o.resume) a.push(`--resume=${o.resume}`);
+  else if (o.sessionId) a.push(`--session-id=${o.sessionId}`);
+  if (o.model) a.push(`--model=${o.model}`);
+  if (o.effort) a.push(`--effort=${o.effort}`);
+  if (o.canUseTool) a.push('--permission-prompt-tool=stdio');
+  if (o.systemPrompt?.append) a.push(`--append-system-prompt=${o.systemPrompt.append}`);
+  if (o.mcpServers) a.push(`--mcp-config=${JSON.stringify({ mcpServers: o.mcpServers })}`);
   if (o.strictMcpConfig) a.push('--strict-mcp-config');
-  if (o.permissionMode) a.push('--permission-mode', o.permissionMode);
-  for (const [k, v] of Object.entries(o.extraArgs ?? {})) {
-    a.push(`--${k}`);
-    if (v !== null) a.push(v);
-  }
+  if (o.permissionMode) a.push(`--permission-mode=${o.permissionMode}`);
+  for (const [k, v] of Object.entries(o.extraArgs ?? {})) a.push(v === null ? `--${k}` : `--${k}=${v}`);
   return a;
 }
 
 export function query({ prompt, options }) {
-  const child = spawn(options.pathToClaudeCodeExecutable, cliArgs(options), {
-    cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  const send = (v) => { if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(v)}\n`); };
+  const start = { command: options.pathToClaudeCodeExecutable, args: cliArgs(options), cwd: options.cwd, env: options.env };
+  const child = options.spawnClaudeCodeProcess
+    ? options.spawnClaudeCodeProcess({ ...start, signal: new AbortController().signal })
+    : spawn(start.command, start.args, { cwd: start.cwd, env: start.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const send = (v) => { if (child.stdin.writable) child.stdin.write(`${JSON.stringify(v)}\n`); };
   const callbacks = new Map();
   const registered = {};
   let k = 0;
@@ -51,17 +59,21 @@ export function query({ prompt, options }) {
     send({ type: 'control_request', request_id: id, request });
   });
   const init = control({ subtype: 'initialize', hooks: registered });
-  init.catch(() => {});
+  let failure = null;
+  init.catch((e) => { failure = e; });
 
+  let running = false;
+  let runEnded = null;
   (async () => {
-    for await (const m of prompt) send(m);
+    for await (const m of prompt) { running = true; send(m); }
+    if (running && callbacks.size) await new Promise((res) => { runEnded = res; });
     child.stdin.end();
   })().catch(() => child.stdin.end());
 
   const messages = [];
   let wake = null;
   let done = false;
-  const deliver = (m) => { messages.push(m); if (wake) { wake(); wake = null; } };
+  const stir = () => { if (wake) { wake(); wake = null; } };
   const lines = createInterface({ input: child.stdout });
   lines.on('line', async (line) => {
     let m;
@@ -77,26 +89,43 @@ export function query({ prompt, options }) {
     }
     if (m.type === 'control_request') {
       const req = m.request ?? {};
-      let response = {};
-      if (req.subtype === 'hook_callback' && callbacks.has(req.callback_id)) {
-        response = await callbacks.get(req.callback_id)(req.input, undefined, {}) ?? {};
-      } else if (req.subtype === 'can_use_tool' && options.canUseTool) {
-        response = await options.canUseTool(req.tool_name, req.input, {});
+      let response;
+      try {
+        if (req.subtype === 'hook_callback') response = await callbacks.get(req.callback_id)(req.input, undefined, {}) ?? {};
+        else if (req.subtype === 'can_use_tool' && options.canUseTool) response = await options.canUseTool(req.tool_name, req.input, {});
+        else throw new Error(`no answer to ${req.subtype}`);
+        send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
+      } catch (e) {
+        send({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: e.message } });
       }
-      send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
       return;
     }
-    deliver(m);
+    if (m.type === 'result') { running = false; runEnded?.(); }
+    messages.push(m);
+    stir();
   });
-  lines.on('close', () => { done = true; if (wake) { wake(); wake = null; } });
+  lines.on('close', () => {
+    done = true;
+    for (const w of waiting.values()) w.reject(new Error('the executable ended'));
+    waiting.clear();
+    runEnded?.();
+    stir();
+  });
 
   return {
     initializationResult: () => init,
-    interrupt: () => control({ subtype: 'interrupt' }),
+    interrupt: async (o) => {
+      const x = await control({ subtype: 'interrupt', ...(o?.cancelQueued ? { cancel_queued: true } : {}) });
+      if (!Array.isArray(x?.still_queued)) return undefined;
+      return { still_queued: x.still_queued, ...(Array.isArray(x.cancelled) ? { cancelled: x.cancelled } : {}) };
+    },
     async* [Symbol.asyncIterator]() {
       for (;;) {
         if (messages.length) { yield messages.shift(); continue; }
-        if (done) return;
+        if (done) {
+          if (failure) throw failure;
+          return;
+        }
         await new Promise((res) => { wake = res; });
       }
     },

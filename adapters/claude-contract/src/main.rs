@@ -30,6 +30,7 @@ use std::fmt::Write as _;
 
 use daimon_adapter_kit::{Backend, Kit, OpenReq};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
+use daimon_core::ids::AttemptId;
 
 /// Capabilities per profile.
 pub fn capabilities(profile: &str) -> Option<Capabilities> {
@@ -57,8 +58,8 @@ pub fn capabilities(profile: &str) -> Option<Capabilities> {
     }
 }
 
-/// A new native session id (a random UUID, as Claude Code expects).
-pub fn new_session_id() -> String {
+/// A new native session or message id (a random UUID, as Claude Code expects).
+pub fn new_id() -> String {
     let mut b = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut f, &mut b);
@@ -164,7 +165,7 @@ impl Backend for Claude {
         capabilities(profile)
     }
     fn new_native_id(&mut self) -> Option<String> {
-        Some(new_session_id())
+        Some(new_id())
     }
     fn open(&mut self, kit: &mut Kit, req: &OpenReq) -> Result<String, String> {
         each!(self, kit, m => m.open(kit, req))
@@ -187,8 +188,22 @@ impl Backend for Claude {
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
         each!(self, kit, m => m.submit(kit, text))
     }
-    fn steer(&mut self, kit: &mut Kit, text: &str) -> Result<(), String> {
-        each!(self, kit, m => m.submit(kit, text))
+    fn steer_attempt(
+        &mut self,
+        kit: &mut Kit,
+        attempt: &AttemptId,
+        text: &str,
+    ) -> Result<(), String> {
+        match self.mode(kit) {
+            Mode::Sdk(m) => m.steer(attempt, text),
+            Mode::Console(m) => m.submit(kit, text),
+        }
+    }
+    fn answers_steers(&self) -> bool {
+        matches!(self.0, Some(Mode::Sdk(_)))
+    }
+    fn result_follows_stop(&self) -> bool {
+        matches!(self.0, Some(Mode::Sdk(_)))
     }
     fn interrupt(&mut self, kit: &mut Kit) {
         each!(self, kit, m => m.interrupt(kit));

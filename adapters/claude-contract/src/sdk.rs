@@ -1,9 +1,11 @@
 //! SDK mode: Claude Code over stream-JSON.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc};
+use daimon_adapter_kit::{End, Kit, Native, OpenReq, Proc, SteerAnswer};
+use daimon_core::ids::AttemptId;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
 
@@ -20,7 +22,20 @@ pub struct Sdk {
     limited: bool,
     limit_reset: Option<u64>,
     interrupting: bool,
+    /// The identities of the messages written: the latest turn's prompt, its
+    /// steers without and with an answer, and everything of the turns before it.
+    /// Claude Code gives a message's identity back in its replay and in the
+    /// result of the turn that consumed it, so equal texts stay apart.
+    prompt: String,
+    steers: Vec<(String, AttemptId)>,
+    answered: Vec<String>,
+    past: VecDeque<String>,
+    /// A message of the running native turn carried text.
+    spoke: bool,
 }
+
+/// How many messages of earlier turns are remembered.
+const PAST: usize = 256;
 
 impl Sdk {
     fn start(&mut self, kit: &mut Kit, workspace: &PathBuf, resume: bool) -> Result<(), String> {
@@ -36,7 +51,8 @@ impl Sdk {
         ];
         // The Agent SDK profile: the bridge takes the same lines and
         // arguments, plus where the SDK and the Claude executable are.
-        if kit.args.profile == "agent-sdk" {
+        let bridged = kit.args.profile == "agent-sdk";
+        if bridged {
             let module = kit
                 .args
                 .option("agent-sdk")
@@ -62,7 +78,12 @@ impl Sdk {
         if let Some(i) = at {
             extra[i] = if resume { "--resume" } else { "--session-id" }.into();
         }
-        let mut p = kit.spawn(&extra, workspace)?;
+        // The bridge runs Claude as its child: its end takes Claude with it.
+        let mut p = if bridged {
+            kit.spawn_tree(&extra, workspace)?
+        } else {
+            kit.spawn(&extra, workspace)?
+        };
         let init = json!({ "type": "control_request", "request_id": "init",
             "request": { "subtype": "initialize", "hooks": {
                 "Stop": [{ "matcher": null, "hookCallbackIds": ["stop"] }],
@@ -89,6 +110,13 @@ impl Sdk {
             }
             .into());
         }
+        if let Some(v) = ok.filter(|v| v["response"]["subtype"] != "success") {
+            p.kill();
+            return Err(format!(
+                "the harness did not initialize: {}",
+                v["response"]["error"].as_str().unwrap_or("no reason given")
+            ));
+        }
         self.proc = Some(p);
         self.workspace.clone_from(workspace);
         Ok(())
@@ -99,7 +127,7 @@ impl Sdk {
             .native
             .clone()
             .or_else(|| req.fresh.clone())
-            .unwrap_or_else(crate::new_session_id);
+            .unwrap_or_else(crate::new_id);
         self.native.clone_from(&native);
         self.args = crate::common_args(kit, req, &native, req.started)?;
         self.start(kit, &PathBuf::from(&req.workspace), req.started)?;
@@ -115,10 +143,56 @@ impl Sdk {
     }
 
     pub fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
-        let m = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        self.interrupting = false;
+        self.spoke = false;
+        self.past.extend(self.steers.drain(..).map(|(id, _)| id));
+        self.past.extend(self.answered.drain(..));
+        self.past.push_back(std::mem::take(&mut self.prompt));
+        while self.past.len() > PAST {
+            self.past.pop_front();
+        }
+        self.prompt = self.write(text)?;
+        Ok(())
+    }
+
+    pub fn steer(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
+        if self.interrupting {
+            // It would run after the Stop, as a turn of its own.
+            return Err("the turn is being stopped".into());
+        }
+        let id = self.write(text)?;
+        self.steers.push((id, attempt.clone()));
+        Ok(())
+    }
+
+    /// The message with this identity reached the model (`ran`) or is proven
+    /// never to have run. Each counts once.
+    fn settled(&mut self, id: &str, ran: bool) -> Option<Native> {
+        if id == self.prompt {
+            return Some(if ran {
+                Native::Echoed
+            } else {
+                Native::NeverRan
+            });
+        }
+        let i = self.steers.iter().position(|(s, _)| s == id)?;
+        let (id, attempt) = self.steers.remove(i);
+        self.answered.push(id);
+        let answer = if ran {
+            SteerAnswer::Queued
+        } else {
+            SteerAnswer::Declined
+        };
+        Some(Native::SteerAck { attempt, answer })
+    }
+
+    /// Writes a user message; its identity.
+    fn write(&mut self, text: &str) -> Result<String, String> {
+        let id = crate::new_id();
+        let m = json!({ "type": "user", "uuid": id, "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
                         "parent_tool_use_id": null, "session_id": self.native });
         if self.proc.as_mut().is_some_and(|p| p.send(&m)) {
-            Ok(())
+            Ok(id)
         } else {
             Err("the harness does not read".into())
         }
@@ -128,7 +202,10 @@ impl Sdk {
         self.interrupting = true;
         let id = kit.next_id("interrupt");
         if let Some(p) = self.proc.as_mut() {
-            p.send(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": "interrupt" } }));
+            p.send(
+                &json!({ "type": "control_request", "request_id": id, "request": {
+                "subtype": "interrupt", "cancel_queued": true } }),
+            );
         }
     }
 
@@ -140,6 +217,9 @@ impl Sdk {
     }
 
     pub fn answer_stop(&mut self, token: &str, prompt: Option<&str>) {
+        if prompt.is_some() {
+            self.spoke = false; // the continuation answers for itself
+        }
         let r = prompt.map_or(json!({}), |p| json!({ "decision": "block", "reason": p }));
         self.respond(&json!(token), &r);
     }
@@ -161,35 +241,34 @@ impl Sdk {
                 }
                 match (r["subtype"].as_str(), r["callback_id"].as_str()) {
                     (Some("hook_callback"), Some("stop")) => {
+                        out.extend(self.said(&r["input"]["last_assistant_message"]));
                         if let Some(id) = v["request_id"].as_str() {
                             out.push(Native::StopHook(id.to_string()));
                         }
                     }
-                    (Some("hook_callback"), Some("prompt")) => {
-                        out.push(Native::Prompted(
-                            r["input"]["prompt"].as_str().unwrap_or_default().into(),
-                        ));
-                        self.respond(&v["request_id"], &json!({}));
-                    }
+                    // Claude Code's own policy decides; nobody here can
+                    // grant more than it does.
                     (Some("can_use_tool"), _) => {
                         self.respond(
                             &v["request_id"],
-                            &json!({ "behavior": "allow", "updatedInput": r["input"] }),
+                            &json!({ "behavior": "deny", "message": "no one can grant this here" }),
                         );
                     }
+                    // The prompt hook names no message: its replay is the
+                    // evidence, and follows before any answer.
                     _ => self.respond(&v["request_id"], &json!({})),
                 }
             }
-            "user" if v["isReplay"] == true => {
-                out.push(Native::Prompted(transcript::text(&v["message"]["content"])));
+            "control_response" => out.extend(self.stopped(&v["response"])),
+            "user" if v["isReplay"] == true && v["parent_tool_use_id"].is_null() => {
+                out.extend(v["uuid"].as_str().and_then(|id| self.settled(id, true)));
             }
-            "stream_event" => {
+            // A subagent's frames say nothing about this turn's answer or
+            // end; and a message's end is not the turn's.
+            "stream_event" if v["parent_tool_use_id"].is_null() => {
                 let e = &v["event"];
                 if e["type"] == "message_start" {
                     self.draft.clear();
-                }
-                if e["type"] == "message_delta" && e["delta"]["stop_reason"] == "end_turn" {
-                    out.push(Native::Ended(End::Completed));
                 }
                 if e["type"] == "content_block_delta" && e["delta"]["type"] == "text_delta" {
                     self.draft
@@ -220,6 +299,7 @@ impl Sdk {
                     }
                     let t = transcript::text(content);
                     if !t.trim().is_empty() {
+                        self.spoke = true;
                         out.push(Native::Part(t));
                     }
                 }
@@ -230,6 +310,17 @@ impl Sdk {
                 self.limit_reset = i["resetsAt"].as_u64().map(|s| s * 1000);
             }
             "result" => {
+                let ids: Vec<&str> = v["user_message_uuids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain([&v["user_message_uuid"]])
+                    .filter_map(Value::as_str)
+                    .collect();
+                if !ids.is_empty() && ids.iter().all(|i| self.past.iter().any(|p| p == i)) {
+                    return out; // the late result of an earlier turn
+                }
+                out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
                 let end = if v["is_error"] != true && v["subtype"] == "success" {
                     End::Completed
                 } else if self.interrupting {
@@ -246,9 +337,51 @@ impl Sdk {
                 };
                 self.interrupting = false;
                 self.limited = false;
+                if end == End::Completed {
+                    out.extend(self.said(&v["result"]));
+                }
+                self.spoke = false;
                 out.push(Native::Ended(end));
             }
             _ => {}
+        }
+        out
+    }
+
+    /// The turn's final text as its end gives it: the answer when no
+    /// message carried one. The drafts were provisional.
+    fn said(&mut self, last: &Value) -> Vec<Native> {
+        let mut out = vec![Native::DraftsOver];
+        if let Some(t) = last.as_str()
+            && !self.spoke
+            && !t.trim().is_empty()
+        {
+            self.spoke = true;
+            out.push(Native::Part(t.to_string()));
+        }
+        out
+    }
+
+    /// The answer to an interrupt: the messages it cancelled never ran (no
+    /// result follows for them). When the Stop could not be proven, the
+    /// bridge terminated Claude first (`terminated`).
+    fn stopped(&mut self, r: &Value) -> Vec<Native> {
+        let (id, answer) = (r["request_id"].as_str(), &r["response"]);
+        if r["subtype"] != "success" || !id.is_some_and(|i| i.starts_with("interrupt")) {
+            return Vec::new();
+        }
+        let cancelled = answer["cancelled"].as_array().into_iter().flatten();
+        let mut ids: Vec<&str> = cancelled.filter_map(Value::as_str).collect();
+        // The steers first: the prompt's end closes the turn.
+        ids.sort_by_key(|i| *i == self.prompt);
+        let mut out: Vec<Native> = ids
+            .iter()
+            .filter_map(|id| self.settled(id, false))
+            .collect();
+        if answer["terminated"] == true {
+            // Nothing more goes to this process: the next turn starts another.
+            self.proc = None;
+            out.push(Native::Ended(End::Interrupted));
         }
         out
     }
