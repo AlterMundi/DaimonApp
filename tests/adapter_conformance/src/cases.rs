@@ -644,7 +644,8 @@ fn lost_steer_ack(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    // The held turn shows nothing for 2 s: the deadline must not be the same.
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "Holding [fixture:hold,steer_silent]")?;
     x.wait("turn running", Duration::from_secs(5), |o| {
         o.turns.iter().any(|t| t.state == "running")
@@ -680,7 +681,7 @@ fn lost_steer_identical(a: &AdapterSpec, p: &str, c: &Capabilities) -> Outcome {
     if p == "steer-declines" {
         return Ok(());
     }
-    let mut x = ctx(a, p, c)?;
+    let mut x = Ctx::new(a, p, c.clone(), |config| config.turn_deadline_ms = 6_000)?;
     let first = x.say("c1", "seguí")?;
     x.wait_outcome(&first, "settled")?;
     let hold = x.say("c1", "Holding [fixture:hold,steer_drop]")?;
