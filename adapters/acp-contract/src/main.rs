@@ -34,7 +34,6 @@ use daimon_adapter_kit::{
 use daimon_core::contract::{Capabilities, InterruptSupport, TurnInput};
 use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::{EarlyStop, Spend};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use antigravity::Asker;
@@ -62,7 +61,7 @@ enum Origin {
     Nothing,
     /// One turn did: its first tool.
     Turn(String),
-    /// Several did, or turns of an earlier process may have.
+    /// Several did.
     Unknown,
 }
 
@@ -87,15 +86,12 @@ enum Grants {
     Listed(Vec<Server>),
 }
 
-/// What a prompt may have at work in the session.
-#[derive(Serialize, Deserialize)]
+/// What a prompt may have at work in the session. It ends with the process of
+/// the agent: a session loaded in a new one has no daemon or schedule left
+/// (seen with agy 1.5.32, killed and closed).
 struct Left {
     /// None when it is not known.
     asker: Option<Asker>,
-    /// Its prompt is open. Where a worker finds this in the file, the one that
-    /// wrote it did not see the end, or could not write it.
-    #[serde(default)]
-    open: bool,
     /// It did not end in order, so its work in the background may go on.
     unfinished: bool,
     /// Its tool calls that outlive any prompt.
@@ -119,12 +115,9 @@ struct Acp {
     withdrawn: bool,
     origin: Origin,
     turn_ran_tool: bool,
-    /// Of the turn in hand, and of those before it. Kept in `left_path`.
+    /// Of the turn in hand, and of those before it.
     now: Option<Left>,
     left: Vec<Left>,
-    left_path: PathBuf,
-    /// The file could not be written since they changed.
-    left_unsaved: bool,
     /// The messages of the agent's own turns, each with the tool its turn is of.
     own_messages: HashMap<String, Option<String>>,
     images: Vec<Value>,
@@ -142,11 +135,6 @@ struct Acp {
     started: bool,
     history: Vec<String>,
     user_count: u64,
-}
-
-/// Beside the journal of the session.
-fn left_path(kit: &Kit, session: &str) -> PathBuf {
-    Journal::path(&kit.args.state_dir, session).with_extension("left")
 }
 
 fn quota(error: &Value) -> Option<End> {
@@ -401,20 +389,14 @@ impl Acp {
 
     /// Loads the session in a new process.
     fn reload(&mut self, kit: &mut Kit, cwd: &str) -> Result<(), Value> {
-        self.origin = Origin::Unknown;
+        self.origin = Origin::Nothing;
+        self.left.clear();
         self.outside = None;
         self.own_messages.clear();
         self.load(kit, cwd, START)
     }
 
     fn send_prompt(&mut self, text: &str) -> Result<(), String> {
-        if let Some(now) = &mut self.now {
-            now.open = true;
-            if let Err(e) = self.save_left() {
-                self.now = None;
-                return Err(e);
-            }
-        }
         self.user_count += 1;
         let id = self.next("p");
         self.prompt = Some((id.clone(), text.to_string()));
@@ -499,13 +481,14 @@ impl Acp {
             return;
         };
         let id = call["toolCallId"].as_str().unwrap_or_default();
-        let changed = match antigravity::is_daemon(call) {
-            Some(true) => now.daemons.insert(id.into()),
-            Some(false) => now.daemons.remove(id),
-            None => false,
-        };
-        if changed {
-            let _ = self.save_left();
+        match antigravity::is_daemon(call) {
+            Some(true) => {
+                now.daemons.insert(id.into());
+            }
+            Some(false) => {
+                now.daemons.remove(id);
+            }
+            None => {}
         }
     }
 
@@ -514,54 +497,9 @@ impl Acp {
     fn prompt_over(&mut self, unfinished: bool) {
         self.prompt = None;
         if let Some(now) = self.now.take() {
-            self.left.push(Left {
-                open: false,
-                unfinished,
-                ..now
-            });
+            self.left.push(Left { unfinished, ..now });
             self.left.retain(|l| l.unfinished || !l.daemons.is_empty());
-            let _ = self.save_left();
         }
-    }
-
-    /// Writes it whole. Where that fails the last one stays, and it says no
-    /// less than there is: it was written before the prompt it has open was
-    /// sent. This worker tries again (`tick`).
-    fn save_left(&mut self) -> Result<(), String> {
-        let left: Vec<&Left> = self.left.iter().chain(&self.now).collect();
-        let tmp = self.left_path.with_extension("left-tmp");
-        let saved = std::fs::write(&tmp, json!(left).to_string())
-            .and_then(|()| std::fs::rename(&tmp, &self.left_path))
-            .map_err(|e| format!("{}: {e}", self.left_path.display()));
-        if let Err(e) = &saved
-            && !self.left_unsaved
-        {
-            eprintln!("{e}");
-        }
-        self.left_unsaved = saved.is_err();
-        saved
-    }
-
-    /// Every session has this file from its start. Without it nobody knows
-    /// whose daemon may report here, so no text could be given to anyone.
-    fn read_left(&mut self) -> Result<(), String> {
-        self.left = std::fs::read(&self.left_path)
-            .map_err(|e| e.to_string())
-            .and_then(|left| serde_json::from_slice(&left).map_err(|e| e.to_string()))
-            .map_err(|e| {
-                format!(
-                    "nobody knows whose background work this session has: {}: {e}; once it has none, \
-                     its owner can write [] there",
-                    self.left_path.display()
-                )
-            })?;
-        for l in self.left.iter_mut().filter(|l| l.open) {
-            // It may have started a daemon that nobody could write down.
-            l.open = false;
-            l.unfinished = true;
-            l.daemons.insert("unknown".into());
-        }
-        Ok(())
     }
 
     /// The message being written, as text of the turn it is proven to be of.
@@ -696,10 +634,6 @@ impl Backend for Acp {
         self.workspace = PathBuf::from(&req.workspace);
         self.mcp.clone_from(&req.mcp);
         let ws = self.workspace.clone();
-        if let Some(id) = req.native.as_ref().filter(|_| self.antigravity) {
-            self.left_path = left_path(kit, id);
-            self.read_left()?;
-        }
         self.start(kit, &ws, Some(&req.identity))?;
         if let Some(id) = &req.native {
             if !self.can_load {
@@ -718,11 +652,6 @@ impl Backend for Acp {
                 .ok_or("session/new returned no session")?
                 .to_string();
             self.serving(kit, &offer, r)?;
-            if self.antigravity {
-                self.left_path = left_path(kit, &self.session);
-                self.left.clear();
-                self.save_left()?;
-            }
         }
         Ok(self.session.clone())
     }
@@ -749,12 +678,9 @@ impl Backend for Acp {
             self.images = antigravity::images(&kit.args, attached)?;
             self.now = Some(Left {
                 asker: Asker::of(inputs),
-                open: false,
                 unfinished: false,
                 daemons: HashSet::new(),
             });
-            // No prompt whose daemons could not be told later.
-            self.save_left()?;
         }
         Ok(())
     }
@@ -925,9 +851,6 @@ impl Backend for Acp {
     }
 
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
-        if self.left_unsaved {
-            let _ = self.save_left();
-        }
         let mut out = Vec::new();
         let over = self
             .outside

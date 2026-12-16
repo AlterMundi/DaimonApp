@@ -265,6 +265,7 @@ version = "0.1.0"
 dependencies = [
  "daimon-adapter-kit",
  "daimon-core",
+ "serde",
  "serde_json",
 ]
 

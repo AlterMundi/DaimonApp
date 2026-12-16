@@ -22,7 +22,7 @@ from routes import ROUTES, adapter_args, program
 
 
 class Worker:
-    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None):
+    def __init__(self, target, route, options=(), workspace='ws', native=None, root=None, env=()):
         self.root = root or pathlib.Path(tempfile.mkdtemp(prefix='claude-checks-'))
         self.state = self.root / 'state'
         ws = self.ws = self.root / workspace
@@ -30,9 +30,12 @@ class Worker:
         args = [a.replace('{state_dir}', str(self.state)) for a in adapter_args(route)]
         for o in options:
             args += ['--option', o]
+        for e in env:
+            args += ['--env', e]
         self.p = subprocess.Popen([program(target, route), '--harness', 'claude', '--profile', ROUTES[route][1],
                                    '--state-dir', str(self.state), *args],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={},
+                                  restore_signals=False)  # a write over a size limit fails, and kills nobody
         self.seen, self.q = [], queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
         self.send({'op': 'open', 'session': 's~1', 'conversation': 'c', 'workspace': str(ws), 'identity': 'k@body',
