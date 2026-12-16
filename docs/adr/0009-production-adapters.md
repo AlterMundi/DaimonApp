@@ -106,7 +106,8 @@ cannot act out.
    background in whatever turn runs then. So the rule is Antigravity's: while
    another asker has such work, the text of a prompt is kept and the turn counts
    as unanswered. Muse itself says when nothing is left, a result not yet told
-   included (`quiescent` of `session/read`). A quota is a refusal before work only where Muse's durable log shows
+   included (`quiescent` of `session/read`); who may have work is on disk before a
+   prompt is sent, and after a restart that word counts only once a turn ran. A quota is a refusal before work only where Muse's durable log shows
    the provider's 429 and no model step or tool of that turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),

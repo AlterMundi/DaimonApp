@@ -125,8 +125,9 @@ K50 A session that may have had a prompt is never replaced, and where the file
     that names the session in use is damaged nothing opens. A prompt whose
     session cannot be written down as used is not sent (#1631).
 K51 While another asker has work in the background of Muse, or after a schedule
-    fires in it, the text of a prompt is kept and not taken for its answer
-    (#1631).
+    fires in it, the text of a prompt is kept and not taken for its answer.
+    Who may have work there is written before a prompt is sent and outlives the
+    process; only Muse, once it ran a turn, ends that doubt (#1631).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1903,6 +1904,65 @@ def k51():
         assert not a.answers('t8') and a.answers('t9'), 'what a schedule brings has no known asker'
 
 
+def k51_restart():
+    """Who may have work in the session is on disk before a prompt is sent. The
+    next worker doubts until a turn has run, for what became of that work is
+    told to the model then, and Muse says that nothing is left."""
+    def files(a):
+        return next(a.state.glob('muse-session-*.json')), next(a.state.glob('muse-session-*.json')).with_suffix('.tmp')
+
+    with Muse() as a:
+        native = a.open()['native_session']
+        assert a.answers('t0') and a.open(native) and a.answers('t1', author='human:2'), 'doubted with nothing left'
+        a.run('t2', 'Mine [fixture:background=600000]')
+        a.open(native)
+        assert a.answers('t3'), 'its own asker may be told'
+        a.open(native)
+        assert not a.answers('t4', author='human:2'), 'forgotten with the process'
+        assert a.answers('t5', author='human:2'), 'no answer when all is over'
+
+        # What Muse does not say is over stays, whatever runs meanwhile.
+        a.run('t6', 'Mine [fixture:background=600000]')
+        (a.state / 'muse-unsettled').touch()
+        for n in (7, 9):
+            a.open(native)
+            assert not a.answers(f't{n}', author='human:2') and not a.answers(f't{n + 1}', author='human:3'), n
+        (a.state / 'muse-unsettled').unlink()
+        assert a.answers('t11', author='human:2'), 'no answer when all is over'
+
+    # The disk takes nothing more once the prompt is sent, and the worker dies.
+    with Muse() as a:
+        native = a.open()['native_session']
+        assert a.answers('t1', author='human:2')
+        kept, blocked = files(a)
+        a.submit('t2', 'Mine [fixture:slow=1200,background=600000]')
+        time.sleep(0.6)
+        blocked.mkdir()
+        assert a.outcome('t2')['result'] == 'completed', a.seen
+        assert a.run('t3', 'Not sent', author='human:2') == UNAVAILABLE, a.seen
+        a.w.p.kill()
+        a.w.p.wait()
+        assert 'human:1' in kept.read_text(), kept.read_text()
+        blocked.rmdir()
+        a.open(native)
+        assert not a.answers('t4', author='human:2'), 'the file said less than there was'
+        assert a.answers('t5', author='human:2'), 'no answer when all is over'
+
+        # Without the file nobody knows; a worker that can write again does.
+        a.w.close()
+        kept.unlink()
+        a.open(native)
+        assert not a.answers('t6') and a.answers('t7'), 'a lost file is not an empty one'
+        a.submit('t8', 'Mine [fixture:slow=1200]')
+        time.sleep(0.6)
+        blocked.mkdir()
+        a.outcome('t8')
+        blocked.rmdir()
+        a.watch(0.5)
+        a.open(native)
+        assert a.answers('t9', author='human:2'), 'not written once it could be'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1959,7 +2019,8 @@ def main():
                      ('K48 a Muse prompt is stopped when nothing runs any more', k48),
                      ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
                      ('K50 the Muse session in use is never guessed', k50),
-                     ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51)]:
+                     ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
+                     ('K51 who may have work in a Muse session is known after a restart', k51_restart)]:
         if not name.startswith(only):
             continue
         try:

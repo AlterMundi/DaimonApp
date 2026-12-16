@@ -245,6 +245,7 @@ fn a_lean_resume_is_remembered_under_the_id_the_core_knows() {
     let path = dir.path().join("muse-session-a.json");
     let first = InUse {
         session: "a".into(),
+        left: vec![None],
         ..InUse::default()
     };
     assert_eq!(InUse::read(&path, "a"), Ok(first));
@@ -252,10 +253,18 @@ fn a_lean_resume_is_remembered_under_the_id_the_core_knows() {
         session: "b".into(),
         before: Some("a".into()),
         unused: true,
+        left: Vec::new(),
     };
     next.write(&path).unwrap();
     assert_eq!(InUse::read(&path, "a"), Ok(next));
-    for damaged in ["", "{\"session\": \"b", "{}", "[]"] {
+    for damaged in [
+        "",
+        "{\"session\": \"b",
+        "{}",
+        "[]",
+        // It does not say who has work there.
+        "{\"session\": \"b\", \"before\": null, \"unused\": false}",
+    ] {
         std::fs::write(&path, damaged).unwrap();
         assert!(InUse::read(&path, "a").is_err(), "{damaged:?}");
     }

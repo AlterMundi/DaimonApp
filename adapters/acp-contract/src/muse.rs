@@ -86,6 +86,13 @@ pub(crate) struct Muse {
     /// wrote reaches the model in any later turn, so an entry stays until Muse
     /// says that nothing is left.
     work: HashMap<String, Work>,
+    /// The model has spoken in this process. What became of the work of an
+    /// earlier one is told to it in the first turn, and Muse counts only live
+    /// work, so before that its word settles nothing.
+    spoke: bool,
+    /// What the file says, and whether that is less than it should.
+    kept: Option<lean::InUse>,
+    unsaved: bool,
     /// Those of `work` that Muse was done with before the prompt in hand.
     settled: Vec<String>,
     /// Who asks for the prompt in hand.
@@ -114,8 +121,16 @@ struct Work {
 
 impl Work {
     fn unknown() -> Self {
+        Self::left(None)
+    }
+
+    /// Of a process that is gone.
+    fn left(asker: Option<Asker>) -> Self {
         Self {
-            of: Whose::default(),
+            of: Whose {
+                turn: String::new(),
+                asker,
+            },
             background: true,
             over: true,
         }
@@ -289,7 +304,10 @@ impl Muse {
         self.proc = Some(p);
         let names = offer.servers.iter().map(|s| s.name.clone());
         self.granted = kit.args.servers.is_some().then(|| names.collect());
-        self.unused |= session.is_none();
+        if session.is_none() {
+            self.unused = true;
+            self.work.clear();
+        }
         if opened["quiescent"] == false {
             // Left by a process that is gone; whose it is, is not known.
             self.work.insert(String::new(), Work::unknown());
@@ -308,12 +326,48 @@ impl Muse {
             self.named.clone_from(&self.session);
         }
         self.alias = self.alias(kit);
+        self.kept = None;
+        self.save()
+    }
+
+    /// Where it fails the last file stays. It names the asker of the prompt
+    /// that is open, so it says no less than there is; `tick` tries again.
+    fn save(&mut self) -> Result<(), String> {
         let now = self.in_use();
-        if lean::InUse::read(&self.alias, &self.named).is_ok_and(|kept| kept == now) {
+        if self.kept.as_ref() == Some(&now) {
+            self.unsaved = false;
             return Ok(());
         }
-        now.write(&self.alias)
-            .map_err(|e| format!("the session in use cannot be written down: {e}"))
+        let saved = now
+            .write(&self.alias)
+            .map_err(|e| format!("the session in use cannot be written down: {e}"));
+        match &saved {
+            Ok(()) => self.kept = Some(now),
+            Err(e) if !self.unsaved => eprintln!("{e}"),
+            Err(_) => {}
+        }
+        self.unsaved = saved.is_err();
+        saved
+    }
+
+    /// Who may have work in the session.
+    fn left(&self) -> Vec<Option<Asker>> {
+        let open = self.ours.iter().map(|o| &o.asker);
+        let mut left = Vec::new();
+        for asker in self.work.values().map(|w| &w.of.asker).chain(open) {
+            if !left.contains(asker) {
+                left.push(asker.clone());
+            }
+        }
+        left.sort();
+        left
+    }
+
+    fn set_left(&mut self, left: Vec<Option<Asker>>) {
+        let left = left.into_iter().enumerate();
+        self.work = left
+            .map(|(n, asker)| (format!("left-{n}"), Work::left(asker)))
+            .collect();
     }
 
     fn in_use(&self) -> lean::InUse {
@@ -321,6 +375,7 @@ impl Muse {
             session: self.session.clone(),
             before: self.before.clone(),
             unused: self.unused,
+            left: self.left(),
         }
     }
 
@@ -500,7 +555,9 @@ impl Muse {
             let params = json!({ "sessionId": self.session });
             let read = self.call(kit, "session/read", &params)?;
             if read["session"]["quiescent"] == true {
-                self.settled = self.work.keys().cloned().collect();
+                if self.spoke {
+                    self.settled = self.work.keys().cloned().collect();
+                }
                 return Ok(());
             }
             // It may still be putting away the turn that just ended.
@@ -706,11 +763,13 @@ impl Muse {
             }
             self.draft = Default::default();
             let text = item["text"].as_str().unwrap_or_default().to_string();
+            self.spoke = true;
             let aside = item["messagePhase"] == "commentary";
             out.extend(self.told(text, if aside { Native::Aside } else { Native::Part }));
         } else if matches!(item["kind"].as_str(), Some("scheduledFire" | "peerMessage")) {
             // It brings what somebody asked for another time, or elsewhere.
             self.work.insert(id.into(), Work::unknown());
+            let _ = self.save();
             out.push(if self.ours.as_ref().is_some_and(|o| o.started) {
                 Native::DraftsOver
             } else {
@@ -743,6 +802,7 @@ impl Muse {
             let of = self.origin().map(|(id, w)| (id.clone(), w.of.clone()));
             let (tool, of) = of.unzip();
             self.of = of.unwrap_or_default();
+            let tool = tool.filter(|_| !self.of.turn.is_empty());
             out.push(Native::Woken(tool));
             return;
         };
@@ -774,9 +834,6 @@ impl Muse {
     fn never_ran(&mut self) {
         if self.ours.as_ref().is_some_and(|o| o.first) {
             self.unused = true;
-            if let Err(e) = self.in_use().write(&self.alias) {
-                eprintln!("the session in use cannot be written down: {e}");
-            }
         }
     }
 
@@ -788,6 +845,7 @@ impl Muse {
             answer: SteerAnswer::Declined,
         }));
         out.push(end);
+        let _ = self.save();
     }
 
     fn turn_completed(&mut self, kit: &Kit, p: &Value, out: &mut Vec<Native>) {
@@ -959,6 +1017,7 @@ impl Backend for Muse {
         } else {
             let now = lean::InUse::read(&self.alias(kit), &self.named)?;
             (self.before, self.unused) = (now.before, now.unused);
+            self.set_left(now.left);
             self.resume(kit, &now.session)?;
         }
         Ok(self.named.clone())
@@ -990,21 +1049,8 @@ impl Backend for Muse {
     }
 
     fn submit(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
-        // From here on a turn may run, whatever becomes of this process.
-        let first = std::mem::take(&mut self.unused);
-        if first && let Err(e) = self.in_use().write(&self.alias) {
-            eprintln!("not sent, the session in use cannot be written down: {e}");
-            (self.unused, self.unsent) = (true, true);
-            return Ok(());
-        }
         let command = command();
-        let text = format!(
-            "{}{text}{}",
-            self.seed.as_deref().unwrap_or_default(),
-            std::mem::take(&mut self.image_note)
-        );
-        let mut input = vec![text_input(&text)];
-        input.append(&mut self.images);
+        let first = std::mem::take(&mut self.unused);
         self.ours = Some(Ours {
             turn: command.clone(),
             command: command.clone(),
@@ -1015,6 +1061,20 @@ impl Backend for Muse {
             withdrawn: false,
             held: Vec::new(),
         });
+        // From here on a turn may run, and leave work behind, whatever becomes
+        // of this process.
+        if self.save().is_err() {
+            self.ours = None;
+            (self.unused, self.unsent) = (first, true);
+            return Ok(());
+        }
+        let text = format!(
+            "{}{text}{}",
+            self.seed.as_deref().unwrap_or_default(),
+            std::mem::take(&mut self.image_note)
+        );
+        let mut input = vec![text_input(&text)];
+        input.append(&mut self.images);
         let params = json!({ "commandId": command, "sessionId": self.session, "input": input });
         if self.send("turn/start", &params, Some(Pending::Start(command))) {
             Ok(())
@@ -1123,6 +1183,9 @@ impl Backend for Muse {
     }
 
     fn tick(&mut self, _kit: &mut Kit) -> Vec<Native> {
+        if self.unsaved {
+            let _ = self.save();
+        }
         let unsent = std::mem::take(&mut self.unsent);
         unsent
             .then_some(Native::Ended(End::Unavailable))
@@ -1216,13 +1279,14 @@ impl Backend for Muse {
 }
 
 impl Muse {
-    /// What was known of a process that is gone.
+    /// What was known of a process that is gone, but for who had work in it.
     fn forget(&mut self) {
+        self.set_left(self.left());
+        self.spoke = false;
         self.proc = None;
         self.ours = None;
         self.running = None;
         self.pending.clear();
-        self.work.clear();
         self.settled.clear();
     }
 }

@@ -62,7 +62,7 @@ fn is_quota(message: &str) -> bool {
 }
 
 /// Who asked for a turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Asker {
     /// The one person, conversation or module who wrote it.
     author: String,

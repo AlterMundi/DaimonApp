@@ -9,8 +9,11 @@ use std::path::Path;
 
 use daimon_adapter_kit::{Args, render};
 use daimon_core::contract::GoalView;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+
+use crate::antigravity::Asker;
 
 const EXCHANGES: usize = 6;
 const MAX_TEXT: usize = 2400;
@@ -34,40 +37,40 @@ pub(super) fn threshold(args: &Args) -> Result<Option<u64>, String> {
 }
 
 /// The session in use for the one the core knows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InUse {
     pub session: String,
     /// The one a lean resume left for it.
     pub before: Option<String>,
     /// No prompt was ever sent to it, or Muse proved that it ran none.
     pub unused: bool,
+    /// Who may have work in it: the asker of each prompt that is open, or whose
+    /// work went on after it; None where that is not known.
+    pub left: Vec<Option<Asker>>,
 }
 
 impl InUse {
     pub(super) fn write(&self, path: &Path) -> std::io::Result<()> {
         let tmp = path.with_extension("tmp");
-        let kept = json!({ "session": self.session, "before": self.before, "unused": self.unused });
-        std::fs::write(&tmp, kept.to_string())?;
+        std::fs::write(&tmp, json!(self).to_string())?;
         std::fs::rename(&tmp, path)
     }
 
-    /// Without the file it is the one the core names; a file that cannot be
-    /// read says nothing, and then no session is in use for certain.
+    /// Without the file it is the one the core names, and who has work in it is
+    /// not known; a file that cannot be read says nothing, and then no session
+    /// is in use for certain.
     pub(super) fn read(path: &Path, named: &str) -> Result<Self, String> {
-        let damaged = |e: &str| format!("{} does not say the session in use: {e}", path.display());
-        let kept: Value = match std::fs::read(path) {
-            Ok(kept) => serde_json::from_slice(&kept).map_err(|e| damaged(&e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({ "session": named }),
-            Err(e) => return Err(damaged(&e.to_string())),
-        };
-        Ok(Self {
-            session: kept["session"]
-                .as_str()
-                .ok_or_else(|| damaged("it names none"))?
-                .into(),
-            before: kept["before"].as_str().map(str::to_string),
-            unused: kept["unused"] == true,
-        })
+        let damaged =
+            |e: String| format!("{} does not say the session in use: {e}", path.display());
+        match std::fs::read(path) {
+            Ok(kept) => serde_json::from_slice(&kept).map_err(|e| damaged(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                session: named.into(),
+                left: vec![None],
+                ..Self::default()
+            }),
+            Err(e) => Err(damaged(e.to_string())),
+        }
     }
 }
 
