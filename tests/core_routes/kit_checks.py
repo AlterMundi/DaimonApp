@@ -11,6 +11,17 @@ K2  A journal that cannot be written before the prompt is sent leaves zero
 K3  A native goal state Codex has not confirmed (answer delayed, or refused
     once) is never reported as synced and grants no continuation until Codex
     confirms it (review M3 r2, point 4).
+K5  A steer that reaches Codex after its turn ended is declined and the turn
+    still reports its outcome; so does one sent after that end, before the
+    first is answered (J4 codex -> claude lost the outcome this way).
+K6  Codex took one of two identical corrections (it answers and echoes that
+    one, in either order) and refused the other: one is incorporated, the
+    other declined. After a restart, one native entry does not confirm a
+    correction identical to the turn's own prompt either.
+K7  Codex accepts a steer after it reported the turn's end: that end is the
+    turn's outcome, once, whatever the order of the answers and of the idle
+    status, and the goal is asked about after it.
+K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -243,12 +254,146 @@ def k3():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def steer(turn_id, attempt, text):
+    return {'op': 'steer', 'turn': turn_id, 'input': {'original': 'o-' + attempt, 'attempt': attempt, 'author': 'human:1',
+                                                      'kind': {'kind': 'text'}, 'text': text, 'attachments': []}}
+
+
+def k5():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k5-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30), 'did not open'
+        # The fixture ends its turn with the steer unread, and reads (and
+        # refuses) it only 1.5 s later.
+        prepare, commit = turn('t1', 'Busy [fixture:hold,steer_late,hook_delay=1500]')
+        w.send(prepare)
+        w.send(commit)
+        assert w.wait('accepted', 20), 'the turn did not start'
+        w.send(steer('t1', 'late-1', 'A correction'))
+        end = time.time() + 10
+        while '"status": "completed"' not in threads_text(state) and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(0.3)
+        w.send(steer('t1', 'late-2', 'Another correction'))
+        seen = []
+        out = w.wait('outcome', 10, seen)
+        acks = {e['attempt']: e['ack'] for e in seen if e.get('event') == 'steered'}
+        assert acks == {'late-1': 'declined', 'late-2': 'declined'}, f'late steers: {acks}, outcome {out}'
+        assert out and out['result']['result'] == 'completed', f'the end of the turn was lost: {out}'
+        # The session serves the next turn.
+        prepare, commit = turn('t2', 'A correction, again')
+        w.send(prepare)
+        w.send(commit)
+        out = w.wait('outcome', 20)
+        assert out and out['turn'] == 't2' and out['result']['result'] == 'completed', out
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def codex_turns(body):
+    """Runs body(worker, state, workspace) on an open Codex session."""
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-codex-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('codex', str(state), 'codex')
+    try:
+        w.send(open_req(str(ws)))
+        opened = w.wait('opened', 30)
+        assert opened, 'did not open'
+        body(w, state, ws, opened['native_session'])
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def steered_turn(w, tid, order, texts):
+    """One turn whose steers Codex handles in `order` (the fixture's
+    steer_order); returns their acknowledgements and the single outcome."""
+    for r in turn(tid, f'Busy [fixture:hold,steer_order={order}]'):
+        w.send(r)
+    assert w.wait('accepted', 20), 'the turn did not start'
+    for name, text in zip('ab', texts):
+        w.send(steer(tid, f'{tid}-{name}', text))
+    seen = []
+    out = w.wait('outcome', 5, seen)
+    acks = {e['attempt'][-1]: e['ack'] for e in seen if e.get('event') == 'steered'}
+    assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{order}: acks {acks}, outcome {out}'
+    assert out['result']['parts'][0]['text'].startswith('Reply: human:1: Busy'), out
+    return acks, out
+
+
+SAME = 'The split is 60/40'
+
+
+def k6():
+    def body(w, state, ws, native):
+        for n, order in enumerate(('ra+ea+end+xb+idle', 'ea+ra+end+xb+idle')):
+            acks, _ = steered_turn(w, f't{n}', order, [SAME, SAME])
+            assert acks == {'a': 'incorporated', 'b': 'declined'}, f'{order}: {acks}'
+
+    codex_turns(body)
+
+
+def k6_restart():
+    def body(w, state, ws, native):
+        text = SAME + ' [fixture:hold,steer_drop]'
+        w.p.stdin.write(''.join(json.dumps(r) + '\n' for r in [*turn('t1', text), steer('t1', 'lost', text)]))
+        w.p.stdin.flush()
+        assert w.wait('accepted', 20), 'the turn did not start'
+        w.close()
+        again = Worker('codex', str(state), 'codex')
+        try:
+            again.send({**open_req(str(ws), native), 'recovering': ['t1']})
+            opened = again.wait('opened', 30)
+            got = dict(opened['recovered'][0]['attempts'])
+            assert got.get('a-t1') == 'incorporated' and 'lost' not in got, f'one native entry confirmed both: {got}'
+        finally:
+            again.close()
+    codex_turns(body)
+
+
+def k7():
+    def body(w, state, ws, native):
+        w.send(goal(1))
+        assert w.wait('goal_synced', 10), 'the goal was not synced'
+        for n, (order, two) in enumerate([('end+idle+ra', False), ('end+ra+idle', False), ('end+idle+ra+ea', False),
+                                          ('end+idle+ra+xb', True), ('end+idle+xb+ra', True), ('end+ra+idle+xb', True)]):
+            acks, out = steered_turn(w, f't{n}', order, ['First', 'Second'][:1 + two])
+            assert acks == {'a': 'incorporated', **({'b': 'declined'} if two else {})}, f'{order}: {acks}'
+            assert 'Also incorporated: "human:1: First"' in out['result']['parts'][0]['text'], out
+            seen = []
+            w.wait('never', 0.5, seen)
+            kinds = [e['event'] for e in seen if e['event'] in ('outcome', 'continuation_request')]
+            assert kinds == ['continuation_request'], f'{order}: after the outcome {kinds}'
+    codex_turns(body)
+
+
+def k8():
+    def body(w, state, ws, native):
+        for tid, text in (('t1', 'One [fixture:start_reply_late]'), ('t2', 'Two [fixture:slow=300]'), ('t3', 'Three')):
+            for r in turn(tid, text):
+                w.send(r)
+            out = w.wait('outcome', 10)
+            assert out and out['turn'] == tid and out['result']['result'] == 'completed', f'{tid}: {out}'
+    codex_turns(body)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
                      ('K2 a journal write failure before sending exposes nothing', k2),
                      ('K2 a journal write failure before a continuation exposes nothing', k2_continuation),
-                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3)]:
+                     ('K3 an unconfirmed Codex goal pause is not synced and grants nothing', k3),
+                     ('K5 a steer after the native end is declined and the outcome is kept', k5),
+                     ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
+                     ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
+                     ('K7 a steer accepted after the native end keeps the one outcome', k7),
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8)]:
         try:
             fn()
             print('PASS', name, flush=True)

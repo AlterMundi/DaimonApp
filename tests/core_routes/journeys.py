@@ -169,6 +169,25 @@ def j5_codex_runner():
         e.close()
 
 
+# ---- J3 on Codex: two identical corrections, one of them too late ------------
+def j3_codex_identical():
+    e = entry('codex')
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Busy [fixture:hold,steer_order=ra+ea+end+xb+idle]')
+        e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']))
+        ups = [e.bot.send(*TOPIC, 'The split is 60/40')[0] for _ in range(2)]
+        for x in (u, *ups):
+            obs = tg_settled(e, x)
+        a, b = (e.telegram_original(obs, x) for x in ups)
+        assert a['answers'] == 1 and b['answers'] == 1, (a['answers'], b['answers'])
+        assert [[(t['via'], t['state']) for t in o['attempts']] for o in (a, b)] == [
+            [('steer', 'incorporated')], [('steer', 'not_sent'), ('submit', 'incorporated')]], (a['attempts'], b['attempts'])
+        assert received(e, 'The split is 60/40') == 2, 'Codex did not receive each correction once'
+        check_j1_invariants(e, obs)
+    finally:
+        e.close()
+
+
 # ---- J6: attention returns offered, settled, never stuck ---------------------
 def j6(route):
     att = {'heartbeat': ['topic'], 'heartbeat_ms': 1000, 'stuck_after_ms': 4000}
@@ -456,6 +475,7 @@ def main():
                   ('J4 codex -> claude-console', lambda: j4_cross('codex', 'claude-console'))]
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
+        cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
     for r in ('claude-sdk', 'claude-agent-sdk', 'claude-console', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
