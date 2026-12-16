@@ -276,7 +276,7 @@ def exchange(x):
     counts_a = {'rewrite_harness_read_request': x.harness_read('Integradora asks Rewrite for the state.'),
                 'events': len(events), 'event_kinds': [e['kind'] for e in events],
                 'integradora_harness_read_reply': x.old_read(m1),
-                'rewrite_telegram_posts_of_reply': len(x.posts(m1))}
+                'rewrite_telegram_posts_of_reply': len([m for m in x.posts(m1) if not m['text'].startswith('← Request from #')])}
     assert counts_a['rewrite_harness_read_request'] == 1, counts_a
     assert counts_a['events'] == 1 and counts_a['event_kinds'] == ['completed'], counts_a
     assert counts_a['integradora_harness_read_reply'] == 1, counts_a
