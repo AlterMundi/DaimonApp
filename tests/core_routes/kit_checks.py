@@ -79,8 +79,7 @@ K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
 K28 What comes while a prompt is open is its answer, unless another asker has
     work left in the session: a daemon, or what a turn that did not end in order
-    left running. Then it is kept. A session whose record of that is lost or
-    unreadable does not open, and a prompt it cannot be written for is not sent.
+    left running. Then it is kept. All of that ends with the agent's process.
     What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
@@ -1314,13 +1313,13 @@ def k28():
         a.outcome('t6', 5)
         assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
 
-        # After a restart the session may still wake for an earlier turn.
+        # After a restart only a new turn can have started what wakes it.
         a.open(native)
         a.watch(0.5)  # what the journal kept is told again
         a.seen.clear()
         a.run('t7', 'Last [fixture:background=200,wake_text=Unknown]')
         a.watch(4.5)
-        assert a.late() == [(None, 'Looking'), (None, 'Unknown')], a.late()
+        assert a.late() == [('t7', 'Looking'), ('t7', 'Unknown')], a.late()
 
     with Agy() as a:
         # The agent dies in its own turn, with a prompt waiting: not sent, said so.
@@ -1369,64 +1368,45 @@ def k28_private():
             assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
 
     with Agy() as a:
-        native = a.open()['native_session']
+        a.open()
         a.run('t1', 'My alarm [fixture:background=600000]')
-        for round in ('a', 'b'):  # and after a restart
+        for round in ('a', 'b'):  # and in another workspace, with the same process
             assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
             assert not a.answers(round + '2', author='human:2'), 'answered to another person'
             assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
             assert not a.answers(round + '4', place=None), 'answered to who knows where'
             assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
-            a.open(native)
+            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+            assert a.w.wait('relocated', 10), 'not relocated'
         a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
         assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
 
 
-def k28_unknown():
-    """Nobody knows who left a daemon: the session does not open, rather than
-    give its report to whoever asks."""
-    def refused(a, native):
-        got = a.open(native)
-        assert got['event'] == 'open_failed' and 'nobody knows whose' in got['reason'], got
+def k28_restarted():
+    """Whatever worked in the background ended with the agent's process: after
+    a restart, and after either of them dies, everybody is answered."""
+    def restart(a, native):
+        a.open(native)
 
-    with Agy() as a:
-        native = a.open()['native_session']
-        a.run('t1', 'My alarm [fixture:background=600000]')
-        a.w.close()
-        left = next(a.state.glob('*.left'))
-        kept = left.read_text()
-        for damage in (lambda: left.write_text('?'), lambda: left.chmod(0), left.unlink):
-            damage()
-            refused(a, native)
-            left.unlink(missing_ok=True)
-            left.write_text(kept)
-        assert a.open(native)['event'] == 'opened'
-        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
-
-    with Agy() as a:
-        native = a.open()['native_session']
-        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
-        blocked.mkdir()
-        got = a.run('t1', 'Not told [fixture:background=600000]')
-        assert got['result'] == 'refused_before_work' and not a.record().get('prompts'), (got, a.record())
-        blocked.rmdir()
-        a.submit('t2', 'My alarm [fixture:slow=1500,background=600000]')
+    def worker_dies(a, native):
+        a.submit('t2', 'More [fixture:slow=5000,background=600000]', author='module:alert', place='internal')
         time.sleep(0.7)
-        blocked.mkdir()
-        assert a.outcome('t2')['result'] == 'completed'
-        refused(a, native)
+        a.w.p.kill()
+        a.w.p.wait(5)
+        a.open(native)
 
-    with Agy() as a:
-        native = a.open()['native_session']
-        blocked = next(a.state.glob('*.left')).with_suffix('.left-tmp')
-        a.submit('t1', 'My alarm [fixture:slow=1500,background=600000]')
-        time.sleep(0.7)
-        blocked.mkdir()
-        assert a.outcome('t1')['result'] == 'completed'
-        blocked.rmdir()
-        a.watch(1)
-        assert a.open(native)['event'] == 'opened', 'not written once it could be'
-        assert not a.answers('t2', author='human:2') and not a.answers('t3', author='human:2'), 'the daemon was forgotten'
+    def agent_dies(a, native):
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+
+    for then in (restart, worker_dies, agent_dies):
+        with Agy() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'My alarm [fixture:background=600000]')
+            assert not a.answers('b1', author='human:2'), 'answered while the daemon may report'
+            then(a, native)
+            assert a.answers('b2', author='human:2') and a.answers('b3', author='module:alert', place='internal'), then.__name__
+            assert a.answers('b4'), then.__name__
 
 
 def k28_answered():
@@ -1451,23 +1431,13 @@ def k28_answered():
 
 
 def k28_failed():
-    """A turn that fails, or whose agent dies, may leave its work running. The
-    agent ends the next prompt only when all of that is over."""
-    def dies(a):
-        a.submit('t1', 'Build it [fixture:hold,work_first=mute]')
-        time.sleep(1.5)
-        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
-        return a.outcome('t1')
-
-    for fail in (lambda a: a.run('t1', 'Build it [fixture:quota_after_work=tool]'), dies):
-        for again in (False, True):
-            with Agy() as a:
-                native = a.open()['native_session']
-                assert fail(a)['result'] != 'completed', a.seen
-                if again:
-                    a.open(native)
-                assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
-                assert a.answers('t3', author='human:2'), 'no answer once it is over'
+    """A turn that fails may leave its work running. The agent ends the next
+    prompt only when all of that is over."""
+    with Agy() as a:
+        a.open()
+        assert a.run('t1', 'Build it [fixture:quota_after_work=tool]')['result'] != 'completed', a.seen
+        assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
+        assert a.answers('t3', author='human:2'), 'no answer once it is over'
 
 
 def k28_gap():
@@ -1989,7 +1959,7 @@ def main():
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
                      ('K28 what may be another person\'s report is kept, not answered', k28_private),
-                     ('K28 a session does not open when nobody knows whose daemon it has', k28_unknown),
+                     ('K28 a daemon is forgotten with the process it ran in', k28_restarted),
                      ('K28 what ended with its turn keeps no later answer back', k28_answered),
                      ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
                      ('K28 a message of its own that pauses stays with its turn', k28_gap),
