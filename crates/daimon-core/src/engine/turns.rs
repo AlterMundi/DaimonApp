@@ -85,7 +85,7 @@ impl Core {
                 s.native_session = Some(native_session);
                 s.identity = Some(format!("{kind}:{reported}"));
                 if s.state == SessionState::Opening {
-                    s.state = self.served(&s.conversation);
+                    s.state = SessionState::Open;
                 }
                 let relocating = s.relocating_to.clone();
                 self.put_session(s);
@@ -93,11 +93,13 @@ impl Core {
                     session: sid.clone(),
                     state: "open".into(),
                 });
+                self.failures.remove(sid);
+                // Before the session serves: what this worker reports as lost
+                // ran in an earlier one, and ends nothing here.
+                self.apply_recovered(sid, recovered);
                 if let Some(link) = self.links.get_mut(sid) {
                     link.opened = true;
                 }
-                self.failures.remove(sid);
-                self.apply_recovered(sid, recovered);
                 if let Some(workspace) = relocating {
                     self.send(sid, Request::Relocate { workspace });
                 }
@@ -278,6 +280,7 @@ impl Core {
                 reason: FenceReason::IdentityMismatch { .. }
                     | FenceReason::HarnessMismatch { .. }
                     | FenceReason::OpenFailed { .. }
+                    | FenceReason::Uncertain { .. }
             }
         ) {
             s.state = SessionState::Opening;
@@ -434,7 +437,6 @@ impl Core {
             {
                 self.force_phase(&oid, Phase::Queued);
             }
-            self.refresh_fence(&turn.session);
             return;
         }
         // Incorporated.
@@ -462,7 +464,6 @@ impl Core {
                 TurnResult::Interrupted { .. } => self.force_phase(&oid, Phase::Interrupted),
                 TurnResult::RefusedBeforeWork { .. } | TurnResult::Uncertain => {}
             }
-            self.refresh_fence(&turn.session);
         } else if via == AttemptVia::Steer || o.phase == Phase::Submitting {
             self.set_phase(&oid, Phase::Accepted);
         }
@@ -662,7 +663,7 @@ impl Core {
                     self.deliver_last_draft(&turn, &exposed);
                 }
                 for oid in &exposed {
-                    self.mark_uncertain(&turn.session, oid, past_deadline.as_ref());
+                    self.mark_uncertain(oid, past_deadline.as_ref());
                 }
                 for oid in &not_sent {
                     self.force_phase(oid, Phase::Queued);
@@ -671,7 +672,7 @@ impl Core {
                     self.notice_home(
                         &turn.conversation,
                         Vec::new(),
-                        "A step of the goal was cut, and I cannot confirm how far it got. It is not run again by itself; the goal goes on after your next message.".into(),
+                        "A step of the goal was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on; the goal goes on after your next message.".into(),
                     );
                 }
             }
@@ -690,7 +691,13 @@ impl Core {
             }
         }
         for oid in &unacknowledged_steers {
-            self.mark_uncertain(&turn.session, oid, None);
+            self.mark_uncertain(oid, None);
+        }
+        // A native turn may still run in the worker that lost it: it is ended,
+        // and nothing else is served until a new one opened.
+        let lost = *result == TurnResult::Uncertain || !unacknowledged_steers.is_empty();
+        if lost && self.link(&turn.session).opened {
+            self.end_worker(&turn.session);
         }
     }
 
@@ -705,19 +712,13 @@ impl Core {
         }
     }
 
-    /// An exposed original with no outcome: uncertain, fences its session,
-    /// shown to the human with a resolve action. `past`: its turn was asked
-    /// to stop at its deadline and never confirmed it.
-    fn mark_uncertain(&mut self, sid: &SessionId, oid: &OriginalId, past: Option<&EarlyStop>) {
+    /// An exposed original with no outcome: uncertain, told once and never
+    /// sent again by itself. `past`: its turn was asked to stop at its
+    /// deadline and never confirmed it.
+    fn mark_uncertain(&mut self, oid: &OriginalId, past: Option<&EarlyStop>) {
         if !self.set_phase(oid, Phase::Uncertain { since: self.now }) {
             return;
         }
-        self.fence(
-            sid,
-            FenceReason::Uncertain {
-                original: oid.clone(),
-            },
-        );
         let Ok(o) = self.original(oid) else { return };
         if !o.author.is_human() {
             self.tell_uncertain(&o);
@@ -731,21 +732,18 @@ impl Core {
             o.return_address.clone(),
             vec![oid.clone()],
             format!(
-                "{why}I cannot confirm whether this message was answered. Resolve {oid}: settled, send again or dismiss."
+                "{why}The work on this message was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on. Send it again if it is still needed."
             ),
         );
     }
 
-    /// An item no human wrote here (a request, a question, a module's) holds
-    /// its conversation as a message does, until a human resolves it (#1667).
+    /// An item no human wrote here (a request, a question, a module's) is told
+    /// where its conversation is read (#1667).
     fn tell_uncertain(&mut self, o: &Original) {
         self.notice_home(
             &o.conversation,
             vec![o.id.clone()],
-            format!(
-                "I cannot confirm whether an item that no person wrote here was done, and nothing else runs in this conversation until it is resolved. Resolve {}: settled, send again or dismiss.",
-                o.id
-            ),
+            "The work on an item that no person wrote here was cut, and I cannot confirm how far it got. I do not repeat it by myself, and the conversation goes on.".into(),
         );
     }
 
@@ -774,28 +772,30 @@ impl Core {
         {
             *at = now;
         }
-        let Some(SessionState::Fenced {
-            reason: FenceReason::Uncertain { original },
-        }) = self.state.sessions.get(&sid).map(|s| &s.state)
-        else {
+        // Where a person wrote before, it was told when it happened.
+        let Ok(written) = self.original(message) else {
             return;
         };
-        let told = self
-            .state
-            .idx
-            .covering
-            .get(original)
-            .into_iter()
-            .flatten()
-            .filter_map(|d| self.state.deliveries.get(d))
-            .any(|d| d.kind == DeliveryKind::Notice);
-        if let Some(o) = self
+        let of_this = |o: &&Original| o.conversation == written.conversation;
+        let mut people = self.state.originals.values().filter(of_this);
+        if people.any(|o| o.author.is_human() && o.id != written.id) {
+            return;
+        }
+        let told = |id: &OriginalId| {
+            let covering = self.state.idx.covering.get(id).into_iter().flatten();
+            covering
+                .filter_map(|d| self.state.deliveries.get(d))
+                .any(|d| d.kind == DeliveryKind::Notice)
+        };
+        let untold: Vec<Original> = self
             .state
             .originals
-            .get(original)
-            .filter(|_| !told)
+            .values()
+            .filter(of_this)
+            .filter(|o| matches!(o.phase, Phase::Uncertain { .. }) && !told(&o.id))
             .cloned()
-        {
+            .collect();
+        for o in untold {
             self.tell_uncertain(&o);
         }
     }
@@ -1224,8 +1224,7 @@ impl Core {
                 o.return_address.clone(),
                 vec![o.id.clone()],
                 format!(
-                    "{why} message stays open. Resolve {}: settled, send again or dismiss.",
-                    o.id
+                    "{why} message has no answer. The conversation goes on: ask again if you still need it."
                 ),
             );
         }

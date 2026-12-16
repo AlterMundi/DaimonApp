@@ -423,6 +423,7 @@ impl Core {
             .ok_or(ContinuationRefusal::Held)?;
         if conv.stop.is_some()
             || session.state != SessionState::Open
+            || self.link(sid).ending
             || conv.session.as_ref() != Some(sid)
             || self.held(&conv.id, sid)
         {
@@ -1149,9 +1150,9 @@ impl Core {
 
     // ---- resolve actions ------------------------------------------------
 
-    /// The human resolves an uncertain original. `send_again` queues it
-    /// again by the human's explicit decision; nothing is ever replayed
-    /// automatically.
+    /// A human settles an uncertain original, where the entry offers it: no
+    /// conversation waits for it. `send_again` queues it again by the human's
+    /// explicit decision; nothing is ever replayed automatically.
     pub fn resolve(
         &mut self,
         now: Timestamp,
@@ -1172,14 +1173,6 @@ impl Core {
                 Phase::Resolved { action }
             };
             core.force_phase(original, phase);
-            let session = core
-                .state
-                .conversations
-                .get(&o.conversation)
-                .and_then(|c| c.session.clone());
-            if let Some(sid) = session {
-                core.refresh_fence(&sid);
-            }
             Ok(())
         })
     }

@@ -13,7 +13,7 @@ use crate::model::{
     Attachment, Attempt, AttemptState, AttemptVia, Audience, Author, BindingState, Delivery,
     DeliveryKind, DeliveryState, Evidence, EvidenceKind, FenceReason, InputKind, Obligation,
     ObligationState, Original, Phase, Receipts, ReturnAddress, Session, SessionState, Surface,
-    SurfaceEnvelope, Turn, TurnKind, TurnState,
+    SurfaceEnvelope, Turn, TurnKind, TurnResult, TurnState,
 };
 
 /// An original as a transport hands it to the core.
@@ -50,6 +50,10 @@ pub struct Received {
     /// True when the surface delivered it again; nothing new was queued.
     pub duplicate: bool,
 }
+
+/// What the model reads after the input of the turn that follows one that was
+/// cut: only the harness's own history, if it kept it, says how far that got.
+const CUT_BEFORE: &str = "\n[The turn before this one was cut and may be partly done. It is not repeated for you: check before you repeat anything that has effects.]";
 
 /// Scheduling class: human originals and consultation returns (which carry
 /// a human obligation) go first.
@@ -212,7 +216,10 @@ impl Core {
         if !self.ensure_open(&conv, &session) {
             return;
         }
-        if session.state != SessionState::Open || !self.link(&sid).opened {
+        // A worker that is being ended takes nothing more: what it ran may go
+        // on until it is gone.
+        let link = self.link(&sid);
+        if session.state != SessionState::Open || !link.opened || link.ending {
             return;
         }
         if let Some(turn) = self.live_turn(&sid) {
@@ -239,11 +246,7 @@ impl Core {
     fn ensure_open(&mut self, conv: &crate::model::Conversation, session: &Session) -> bool {
         let link = self.link(&session.id);
         match &session.state {
-            SessionState::Archived => return false,
-            SessionState::Fenced { reason } => match reason {
-                FenceReason::Uncertain { .. } => {}
-                _ => return false,
-            },
+            SessionState::Archived | SessionState::Fenced { .. } => return false,
             SessionState::Opening | SessionState::Open => {}
         }
         if link.descriptor.is_none() || link.open_sent {
@@ -309,41 +312,6 @@ impl Core {
                 state: "fenced".into(),
             });
         }
-    }
-
-    /// Lifts an `uncertain` fence once no original of the conversation is
-    /// uncertain any more.
-    pub(crate) fn refresh_fence(&mut self, sid: &SessionId) {
-        let Some(mut s) = self.state.sessions.get(sid).cloned() else {
-            return;
-        };
-        if !matches!(
-            s.state,
-            SessionState::Fenced {
-                reason: FenceReason::Uncertain { .. }
-            }
-        ) {
-            return;
-        }
-        s.state = self.served(&s.conversation);
-        self.put_session(s);
-        self.emit(EventKind::SessionState {
-            session: sid.clone(),
-            state: "refreshed".into(),
-        });
-    }
-
-    /// The state of a conversation's session that its harness opened: an
-    /// original left uncertain holds it.
-    pub(crate) fn served(&self, conversation: &ConversationId) -> SessionState {
-        let left = self.state.originals.values().find(|o| {
-            &o.conversation == conversation && matches!(o.phase, Phase::Uncertain { .. })
-        });
-        left.map_or(SessionState::Open, |o| SessionState::Fenced {
-            reason: FenceReason::Uncertain {
-                original: o.id.clone(),
-            },
-        })
     }
 
     pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
@@ -446,6 +414,7 @@ impl Core {
     }
 
     fn start_turn(&mut self, sid: &SessionId, conv: &ConversationId, batch: &[OriginalId]) {
+        let cut = self.last_was_cut(conv);
         let turn_id = TurnId::new(self.next_id("t"));
         let mut inputs = Vec::new();
         for oid in batch {
@@ -465,6 +434,9 @@ impl Core {
             o.attempts.push(aid);
             self.put_original(o);
             self.set_phase(oid, Phase::Submitting);
+        }
+        if cut && let Some(last) = inputs.last_mut() {
+            last.text.push_str(CUT_BEFORE);
         }
         self.put_turn(Turn {
             id: turn_id.clone(),
@@ -491,6 +463,31 @@ impl Core {
                 inputs,
             },
         );
+    }
+
+    /// The last turn that reached the harness here was left uncertain.
+    fn last_was_cut(&self, conv: &ConversationId) -> bool {
+        let reached = |t: &&Turn| match &t.state {
+            TurnState::Finished { result, .. } => {
+                !matches!(result, TurnResult::RefusedBeforeWork { .. })
+            }
+            _ => false,
+        };
+        self.state
+            .turns
+            .values()
+            .filter(|t| &t.conversation == conv)
+            .filter(reached)
+            .max_by_key(|t| (t.started_at, &t.id))
+            .is_some_and(|t| {
+                matches!(
+                    t.state,
+                    TurnState::Finished {
+                        result: TurnResult::Uncertain,
+                        ..
+                    }
+                )
+            })
     }
 
     /// The one steer rule (F13): a first-class original for a session with a

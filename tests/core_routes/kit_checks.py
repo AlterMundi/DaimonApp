@@ -139,6 +139,9 @@ K54 The owner's standing identity reaches the harness whole, and the adapter
 K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
     answer follow. Once the calls beside it are over the turn is reported as
     stopped early, and the same session goes on (#1665).
+K56 A console that may still run what its last worker could not account for (a
+    turn with no proven end, a steer nobody answered) is started again before
+    the next worker opens; one whose last turn is proven is kept.
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -2122,6 +2125,42 @@ def k55():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def k56():
+    def console(state):
+        found = subprocess.run(['pgrep', '-f', f'native_fixture.py claude-console {state}'], capture_output=True, text=True)
+        return {(p, started_at(p)) for p in found.stdout.split()}
+    unanswered = {'attempt': 'a-x', 'text': 'x', 'steer': True, 'ack': None}
+    for case, change, kept in (('proven', {}, True), ('no end', {'outcome': {'result': 'uncertain'}}, False),
+                               ('a steer', {'attempts': [unanswered]}, False)):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k56-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        a, b = Worker('claude-console', state, 'h'), None
+        try:
+            a.send(open_req(str(ws)))
+            native = a.wait('opened', 30)['native_session']
+            submit(a, 't1', 'First')
+            assert a.wait('outcome', 20), 'no answer'
+            a.close()
+            before = console(state)
+            assert before, 'the console went with its worker: the case proves nothing'
+            [journal] = (root / 'state').glob('adapter-*.json')
+            record = json.loads(journal.read_text())
+            record['turns'][-1].update(change)
+            journal.write_text(json.dumps(record))
+            b = Worker('claude-console', state, 'h')
+            b.send(open_req(str(ws), native))
+            assert b.wait('opened', 30), f'{case}: did not open'
+            after = console(state)
+            assert after and (after == before) == kept and (kept or not after & before), f'{case}: {before} then {after}'
+        finally:
+            for w in (a, b):
+                if w and w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -2184,7 +2223,8 @@ def main():
                      ('K53 the turn of a console whose worker died is followed to its end', k53),
                      ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
                      ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
-                     ('K55 a console turn that a tool hook ends stopped early', k55)]:
+                     ('K55 a console turn that a tool hook ends stopped early', k55),
+                     ('K56 a console with something unproven is started again', k56)]:
         if not name.startswith(only):
             continue
         try:

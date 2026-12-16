@@ -81,7 +81,7 @@ pub enum Author {
         /// How the adapter attributes the writer.
         label: String,
     },
-    /// The core itself (notices, resolve actions).
+    /// The core itself.
     Core,
 }
 
@@ -245,8 +245,9 @@ pub enum Phase {
         /// Why it was not sent.
         reason: RefusalReason,
     },
-    /// Exposed to the harness with no outcome. Fences its session and is shown
-    /// to the human with a resolve action; never replayed automatically.
+    /// Exposed to the harness with no outcome. Told once and never replayed
+    /// automatically; its conversation goes on once the worker that ran it is
+    /// gone and another one opened.
     Uncertain {
         /// When it became uncertain.
         since: Timestamp,
@@ -260,7 +261,7 @@ pub enum Phase {
     /// Its turn was interrupted by the human or a hold.
     Interrupted,
     /// A result covered it but no part of it was authorized for its
-    /// audience: the obligation stays open and visible (resolve action).
+    /// audience: the obligation stays open and visible, and holds nothing.
     Unanswered {
         /// The turn whose result had nothing for it.
         turn: TurnId,
@@ -684,7 +685,7 @@ pub enum DeliveryKind {
     Answer,
     /// Interim text while the answer waits (for example on a consultation).
     Progress,
-    /// A core notice (quota, uncertain with resolve action, stop).
+    /// A core notice (quota, uncertain, stop).
     Notice,
 }
 
@@ -967,7 +968,9 @@ pub struct Hold {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "fence", rename_all = "snake_case")]
 pub enum FenceReason {
-    /// An original is uncertain; the human resolves it.
+    /// An original is uncertain. No longer written: the session is held by
+    /// the worker that ran it, not by a fence. A stored one ends at the next
+    /// open.
     Uncertain {
         /// The original.
         original: OriginalId,

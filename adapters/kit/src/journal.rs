@@ -49,6 +49,15 @@ pub struct JTurn {
     pub stopped_early: Option<EarlyStop>,
 }
 
+impl JTurn {
+    /// It was given up with something of it perhaps still running: no proven
+    /// end, or a steer nobody answered, which runs as a turn of its own.
+    pub fn unproven(&self) -> bool {
+        self.outcome == Some(TurnResult::Uncertain)
+            || self.attempts.iter().any(|a| a.steer && a.ack.is_none())
+    }
+}
+
 /// A text the native session wrote outside any turn (#1680), kept so that a
 /// core that missed it gets it at the next open.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1450,6 +1450,8 @@ impl<B: Backend> Driver<B> {
             .turns
             .iter()
             .any(|t| Some(&t.turn) == busy.as_ref() && t.outcome.is_none())
+            || (self.journal.turns.last().is_some_and(JTurn::unproven)
+                && self.b.busy(&mut self.kit))
         {
             // A turn the core no longer waits for may still hold the native session.
             self.b.reset(&mut self.kit);
