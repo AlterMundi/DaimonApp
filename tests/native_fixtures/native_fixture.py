@@ -10,6 +10,7 @@ usage: native_fixture.py FACE STATE_DIR [native arguments...]
 FACE: claude-sdk | claude-console | codex | acp | agy
 """
 import pathlib
+import resource
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -20,6 +21,9 @@ from directives import version  # noqa: E402
 
 def main():
     face, state, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+    # A check may limit what its adapter can write; the harness is not meant.
+    hard = resource.getrlimit(resource.RLIMIT_FSIZE)[1]
+    resource.setrlimit(resource.RLIMIT_FSIZE, (hard, hard))
     if face == 'version' or '--version' in rest:
         print(version(state))
         return

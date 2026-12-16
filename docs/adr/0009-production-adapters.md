@@ -120,7 +120,7 @@ cannot act out.
    worker keeps the turn until its outcome is in the journal, and then it
    leaves. The next worker waits for the lock; meanwhile it tells the core
    that the turn shows work, so the silence deadline stands for it, and it
-   passes a Stop or a deadline on through the socket the lock file names, for
+   passes a Stop or a deadline on through the socket named beside the lock, for
    that session and turn only. A harness that does not stop in 4 s is ended by
    its owner. An owner that does not answer is ended by the next worker with
    everything below it: that exact process (number, start time and boot), seen
