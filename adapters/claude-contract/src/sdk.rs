@@ -9,15 +9,21 @@ use serde_json::{Value, json};
 
 use crate::transcript;
 
-/// The tool call whose background work a prompt of the harness's own reports
-/// (`<task-notification>`).
-fn woken_by(prompt: &str) -> Option<Native> {
-    let (_, rest) = prompt
+/// The background work a prompt of the harness's own reports: one wake for
+/// each `<task-notification>`, by its tool call where it names one.
+fn woken_by(prompt: &str) -> impl Iterator<Item = Native> {
+    const TAG: &str = "<task-notification>";
+    prompt
         .trim_start()
-        .strip_prefix("<task-notification>")?
-        .split_once("<tool-use-id>")?;
-    let (tool, _) = rest.split_once("</tool-use-id>")?;
-    Some(Native::Woken(tool.trim().to_string()))
+        .strip_prefix(TAG)
+        .into_iter()
+        .flat_map(|all| all.split(TAG))
+        .map(|one| {
+            let tool = one
+                .split_once("<tool-use-id>")
+                .and_then(|(_, rest)| rest.split_once("</tool-use-id>"));
+            Native::Woken(tool.map(|(id, _)| id.trim().to_string()))
+        })
 }
 
 #[derive(Default)]
@@ -186,8 +192,7 @@ impl Sdk {
             }
             "tool_progress" => out.push(Native::Busy),
             "system" if v["subtype"] == "task_notification" => {
-                let tool = v["tool_use_id"].as_str();
-                out.extend(tool.map(|t| Native::Woken(t.to_string())));
+                out.push(Native::Woken(v["tool_use_id"].as_str().map(Into::into)));
             }
             "stream_event" => {
                 out.push(Native::Busy);

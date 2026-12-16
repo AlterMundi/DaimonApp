@@ -251,6 +251,7 @@ class Sdk(Harness):
         self.n = 0
         self.wakes = []
         self.end_first = False
+        self.early = None
 
         def reader():
             for line in sys.stdin:
@@ -332,15 +333,25 @@ class Sdk(Harness):
         self.end_first = bool(d.get('end_first'))
         self.tool(tool, started=True)
         self.tool(tool, started=False)
-        self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+        if d.get('wake') == 'early':
+            self.early = (tool, d)
+        else:
+            self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+
+    def notified(self, tool, d):
+        named = {} if d.get('wake_anon') else {'tool_use_id': tool}
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
+                   'task_id': 'task-' + tool, **named, 'status': 'completed'})
 
     def wake(self, tool, d):
         """Its end wakes the session: a native turn nobody submitted."""
-        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
-                   'task_id': 'task-' + tool, 'tool_use_id': tool, 'status': 'completed'})
-        self.draft('Reading the result')
-        time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
-        self.answer_part('Background report')
+        self.notified(tool, d)
+        if d.get('wake') == 'notice':
+            return
+        if d.get('wake') != 'silent':
+            self.draft('Reading the result')
+            time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
+            self.answer_part(d.get('wake_text') or 'Background report')
         self.stop_hook(False)
         self.finished()
 
@@ -363,6 +374,9 @@ class Sdk(Harness):
         return r.get('reason') if r.get('decision') == 'block' else None
 
     def finished(self):
+        if self.early:
+            self.notified(*self.early)
+            self.early = None
         self.emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': self.session})
 
     def is_steer(self, ev):

@@ -125,8 +125,9 @@ pub enum Native {
     ToolEnd(String),
     /// The model or a tool is at work, with nothing to show for it yet.
     Busy,
-    /// Background work started by this tool woke the native session.
-    Woken(String),
+    /// Background work woke the native session: the tool that started it,
+    /// where the harness names it.
+    Woken(Option<String>),
     /// The last message of the native turn ended; [`Native::Ended`] follows.
     MessageOver,
     /// The native turn ended.
@@ -632,8 +633,12 @@ struct Driver<B: Backend> {
     /// woke it), and what it writes there.
     outside: bool,
     outside_draft: String,
-    /// The turns whose background work woke it (None: not known).
+    /// The turn behind each wake since the last native result outside a turn
+    /// (None: not known).
     woken: Vec<Option<TurnId>>,
+    /// The turn ended before the native result it is due (at its last message
+    /// or its stop hook).
+    result_due: bool,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -731,6 +736,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         outside: false,
         outside_draft: String::new(),
         woken: Vec::new(),
+        result_due: false,
     };
     d.run()
 }
@@ -1555,9 +1561,7 @@ impl<B: Backend> Driver<B> {
     fn outside_over(&mut self) {
         let draft = std::mem::take(&mut self.outside_draft);
         self.late(draft);
-        if std::mem::take(&mut self.outside) {
-            self.woken.clear();
-        }
+        self.outside = false;
     }
 
     fn native(&mut self, e: Native) {
@@ -1590,7 +1594,10 @@ impl<B: Backend> Driver<B> {
                 self.busy = true;
             }
             Native::Busy => self.busy = true,
-            Native::Woken(tool) => self.woken.push(self.started_by.get(&tool).cloned()),
+            Native::Woken(tool) => {
+                let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
+                self.woken.push(turn);
+            }
             Native::Prompted(text) => self.prompted(&text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
             Native::Text(draft) => {
@@ -1643,7 +1650,14 @@ impl<B: Backend> Driver<B> {
                     self.ended(&End::Completed);
                 }
             }
-            Native::Ended(end) => self.ended(&end),
+            Native::Ended(end) => {
+                let of_a_turn = self.in_turn() || self.result_due;
+                self.ended(&end);
+                self.result_due = false;
+                if !of_a_turn {
+                    self.woken.clear();
+                }
+            }
             Native::StopHook(token) => self.stop_hook(token),
             Native::Gone => {
                 if self.turn.as_ref().is_some_and(|a| a.committed) {
@@ -1651,6 +1665,8 @@ impl<B: Backend> Driver<B> {
                 }
                 self.tools.clear();
                 self.outside_over();
+                self.woken.clear();
+                self.result_due = false;
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -1837,8 +1853,7 @@ impl<B: Backend> Driver<B> {
 
     fn end_turn(&mut self, result: TurnResult) {
         let Some(a) = self.turn.take() else { return };
-        // What woke the session during a turn was that turn's to report.
-        self.woken.clear();
+        self.result_due = a.echoed;
         let silent = a.recovering || self.closing.is_some();
         let stopped_early = a
             .stopped_early

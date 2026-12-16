@@ -400,6 +400,32 @@ def j16(route):
         e.close()
 
 
+def j16_wakes(route):
+    """Two people's background work wakes the session: its report reaches the
+    one it is certain to be of, or is kept and shown to nobody."""
+    for first, second, certain in (('wake=silent', 'wake_anon', False), ('wake=silent,wake_anon', '', True),
+                                   ('wake=notice', 'wake_anon', False), ('wake=notice,wake_anon', '', False),
+                                   ('wake=early', '', False)):
+        e = entry(route)
+        try:
+            for i, (who, how) in enumerate((('200', first), ('300', second))):
+                how = ',' + how if how else ''
+                e.web_send('topic', f'Job [fixture:background=1500,wake_text=Only B{how}]', f'w{i}', audience=who)
+                e.wait_outcome(lambda o, c=f'w{i}': e.web_original(o, c), 'settled')
+
+            def found(obs):
+                late = [(d['text'], d['audience'].get('id')) for d in obs['deliveries'] if d.get('late')]
+                kept = [k['text'] for c in obs['conversations'] for k in c['kept_texts']]
+                return (late, kept) if late or kept else None
+
+            e.wait('the report', found)
+            time.sleep(0.5)
+            expected = ([('Only B', '300')], []) if certain else ([], ['Only B'])
+            assert found(e.observe()) == expected, f'{first} then {second}: {found(e.observe())}'
+        finally:
+            e.close()
+
+
 # ---- M4: the console's evidence that its external writer yielded ------------
 def console_socket(e, conv):
     """The conversation's console tmux socket, named as the adapter kit
@@ -523,6 +549,8 @@ def main():
     if 'codex' in SELECTED:
         cases.append(('J5 codex: the native goal runner is held by the core', j5_codex_runner))
         cases.append(('J3 codex: of two identical corrections, the one sent too late is submitted once next', j3_codex_identical))
+    if 'claude-sdk' in SELECTED:
+        cases.append(('J16 claude-sdk: a background report goes to a certain request or is kept', lambda: j16_wakes('claude-sdk')))
     for r in ('claude-sdk', 'claude-console', 'codex'):
         if r in SELECTED:
             cases.append((f'J4 {r}: audiences kept apart, an empty result answers nobody', lambda r=r: j4_audiences(r)))
