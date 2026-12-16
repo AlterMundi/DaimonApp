@@ -107,18 +107,6 @@ pub(crate) fn refuse_request(flag: &Flag, obligation: &str, payload: &Value) -> 
     }
 }
 
-/// The obligation an attributed original answers, from its author
-/// (`session_request <obligation> from <title> (<chat:thread>)`).
-pub(crate) fn obligation_of(author: &str) -> Option<(String, String)> {
-    let rest = author.strip_prefix("session_request ")?;
-    let (id, from) = rest.split_once(" from ")?;
-    let requester = match (from.rfind('('), from.ends_with(')')) {
-        (Some(open), true) => from[open + 1..from.len() - 1].to_string(),
-        _ => from.to_string(),
-    };
-    Some((id.to_string(), requester))
-}
-
 /// The disposition of an answer by the shared rule, and the answer without
 /// its declaration; `None`: a declaration that does not cover it returns
 /// nothing.
@@ -183,15 +171,17 @@ fn emit_answers(view: &Observation, flag: &Flag) {
         else {
             continue;
         };
-        let Author::Module { name } = &original.author else {
-            continue;
-        };
-        let Some((obligation, requester)) = obligation_of(name) else {
+        let Author::Session {
+            id: requester,
+            request: obligation,
+            ..
+        } = &original.author
+        else {
             continue;
         };
         let o = Obligation {
             id: obligation.clone(),
-            requester: ConversationKey::new(&requester),
+            requester: ConversationKey::new(requester),
             executor: ConversationKey::new(original.conversation.as_str()),
             instruction: instruction.to_string(),
             author: json!({"kind": "session_request", "from": requester}),
@@ -200,14 +190,14 @@ fn emit_answers(view: &Observation, flag: &Flag) {
         };
         for answer in view.logical_answers(&original.id) {
             let Some((kind, suffix, body)) =
-                event(&answer, &obligation, instruction, original.id.as_str())
+                event(&answer, obligation, instruction, original.id.as_str())
             else {
                 continue;
             };
             let event = format!("{obligation}:{suffix}");
             if let Some(Err(e)) = flag.with(|s| {
                 s.register_obligation(&o, now())?;
-                s.emit(&obligation, &event, kind, &body, Engine::New, now())
+                s.emit(obligation, &event, kind, &body, Engine::New, now())
             }) {
                 eprintln!("daimon-entry: event {event} not emitted: {e}");
             }
@@ -411,19 +401,6 @@ mod tests {
     use daimon_engine_flag::FlagStore;
 
     #[test]
-    fn the_obligation_and_its_requester_come_from_the_author() {
-        assert_eq!(
-            obligation_of("session_request r1 from Integradora (100:7)"),
-            Some(("r1".into(), "100:7".into()))
-        );
-        assert_eq!(
-            obligation_of("session_request r1 from 100:7"),
-            Some(("r1".into(), "100:7".into()))
-        );
-        assert_eq!(obligation_of("return"), None);
-    }
-
-    #[test]
     fn the_shared_rule_classifies_an_answer() {
         assert_eq!(
             disposition("plain", "r1", "i1", "o1"),
@@ -446,7 +423,16 @@ mod tests {
         for (authored, kind, text) in early_stop_cases::CASES {
             let mut s = sim::Sim::new();
             let sid = s.conversation("100:8", "h");
-            s.session_request("100:8", "what do you know?");
+            s.request_from(
+                "100:8",
+                "what do you know?",
+                Author::Session {
+                    id: "100:7".into(),
+                    name: None,
+                    request: "r1".into(),
+                    parent: None,
+                },
+            );
             let (turn, _) = s.start(&sid);
             s.stop_early(&sid, &turn, *authored, early_stop_cases::STOP);
             let Ok(store) = FlagStore::memory() else {

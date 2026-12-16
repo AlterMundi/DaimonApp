@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::brake::is_return;
+use super::brake::waits_on_brake;
 use super::{Core, Effect, binding_key};
 use crate::contract::{Request, TurnInput};
 use crate::error::CoreError;
@@ -216,7 +216,7 @@ impl Core {
         if conv.stop.is_some() || self.held(&conv.id, &sid) {
             return;
         }
-        if self.chain_spent(&conv) && self.queued_of(id).any(is_return) {
+        if self.chain_spent(&conv) && self.queued_of(id).any(waits_on_brake) {
             self.pause_spent(id);
         }
         let separate = !self.link(&sid).caps().part_audiences;
@@ -340,9 +340,10 @@ impl Core {
         })
     }
 
-    /// A return kept in the queue by the loop brake (#1636).
+    /// A return, or a request of another engine's conversation, kept in the
+    /// queue by the loop brake (#1636, #1694).
     fn waits_for_input(&self, o: &Original) -> bool {
-        is_return(o)
+        waits_on_brake(o)
             && self
                 .state
                 .conversations
@@ -394,6 +395,20 @@ impl Core {
             Author::Human { id } => format!("human:{id}"),
             Author::Module { name } => format!("module:{name}"),
             Author::Conversation { id } => format!("conversation:{id}"),
+            Author::Session {
+                id,
+                name,
+                request,
+                parent,
+            } => {
+                let from = name
+                    .as_ref()
+                    .map_or_else(|| id.clone(), |name| format!("{name} ({id})"));
+                let parent = parent.as_ref().map_or_else(String::new, |p| {
+                    format!(", on human:{}'s original {}", p.human, p.instruction)
+                });
+                format!("session_request {request} from {from}{parent}")
+            }
             Author::ExternalWriter { label } => format!("external:{label}"),
             Author::Core => "core".into(),
         };

@@ -62,6 +62,20 @@ pub enum Author {
         /// The conversation.
         id: ConversationId,
     },
+    /// A conversation this core does not serve, through its own engine
+    /// (#1694). Never a human, and nothing from outside for the loop brake.
+    Session {
+        /// The conversation's key.
+        id: String,
+        /// Its title.
+        name: Option<String>,
+        /// Its request: what its answer returns to.
+        request: String,
+        /// The human original the request stands on, as the sender's engine
+        /// read it from its own record. Shown and kept; it gives the
+        /// receiver no authority of a human's (#1634).
+        parent: Option<HumanParent>,
+    },
     /// Someone who wrote into the native session directly (`external_writer`).
     ExternalWriter {
         /// How the adapter attributes the writer.
@@ -76,6 +90,20 @@ impl Author {
     pub fn is_human(&self) -> bool {
         matches!(self, Author::Human { .. })
     }
+}
+
+/// A human original kept by another engine.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HumanParent {
+    /// Its id there.
+    pub instruction: String,
+    /// The human.
+    pub human: HumanId,
+    /// The surface it came from.
+    pub channel: String,
 }
 
 /// Who may see an answer, or a part of one.

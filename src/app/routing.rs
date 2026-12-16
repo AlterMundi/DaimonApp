@@ -2316,6 +2316,76 @@ pub(super) async fn recover_retained_telegram(
     Ok((recovered, current.phase.as_str()))
 }
 
+/// Hands a session request to the conversation that serves it on the new
+/// engine, through its local door (#1694). The instruction stays queued here:
+/// one the door did not take is sent again by `resend_through_doors`, and its
+/// result comes back as an event of the obligation ledger.
+async fn hand_through_door(
+    app: &App,
+    i: &Instruction,
+    door: &std::path::Path,
+    obligation: &str,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    use crate::engine_flag::Handed;
+    let store = &app.shared.store;
+    let flag = &app.shared.engine_flag;
+    // A Stop since the request was admitted withdraws it.
+    if !flag.door_due(&i.id)
+        || i.admission_epoch.as_deref() != Some(store.stop_admission_epoch(i.target)?.as_str())
+    {
+        return Ok(());
+    }
+    let sent = async {
+        request["to"] = serde_json::json!(crate::engine_flag::key(i.target).as_str());
+        request["parent"] = store
+            .engine_flag_human_parent(obligation)?
+            .context("The request stands on no human original of this engine")?;
+        crate::engine_door::submit(door, &request).await
+    }
+    .await;
+    match sent {
+        Ok(original) => {
+            flag.door_answered(&i.id, Handed::Accepted(original));
+            Ok(())
+        }
+        Err(error) => {
+            if flag.door_answered(&i.id, Handed::Waiting(format!("{error:#}"))) {
+                tracing::warn!(instruction = %i.id, "Request to the new engine kept, to send again: {error:#}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The open requests a door has not taken yet: those it refused or missed,
+/// and after a restart of this engine each one once more.
+pub(super) async fn resend_through_doors(app: &App) {
+    let flag = &app.shared.engine_flag;
+    if !flag.has_doors() {
+        return;
+    }
+    let Ok(open) = app.shared.store.engine_flag_open_requests(None) else {
+        return;
+    };
+    for o in open {
+        let Some(target) = super::telegram_ingress::conversation_key(o.executor.as_str()) else {
+            continue;
+        };
+        if !matches!(flag.door(target), Ok(Some(_))) || !flag.door_due(&o.instruction) {
+            continue;
+        }
+        if let Ok(Some(human)) = app
+            .shared
+            .store
+            .engine_flag_instruction_human(&o.instruction)
+        {
+            // Its reason is recorded, and logged once.
+            let _ = dispatch(app, &o.instruction, human).await;
+        }
+    }
+}
+
 pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     let mut i = app
         .shared
@@ -2348,11 +2418,12 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
     // new engine never receives an instruction routed by a human from another
     // surface (DaimonApp, another topic): the new engine has no path to answer
     // at that origin, and an answer anywhere else is the wrong destination.
-    // Nor, while cross-engine coordination is off, a session request. The
+    // Nor, with no door and cross-engine coordination off, a session request. The
     // instruction is cancelled before it is journaled (its card shows it), so
     // nothing reaches the other engine.
+    let door = app.shared.engine_flag.door(i.target)?;
     if app.shared.engine_flag.foreign(i.target)?
-        && (request.is_none() || !app.shared.engine_flag.cross_engine())
+        && (request.is_none() || (door.is_none() && !app.shared.engine_flag.cross_engine()))
     {
         tracing::info!(instruction = %i.id, "Routed instruction to a topic on the new engine cancelled before admission");
         app.shared
@@ -2382,33 +2453,36 @@ pub(super) async fn dispatch(app: &App, id: &str, human: i64) -> Result<()> {
             return Ok(());
         }
     }
+    // The text travels with the item: the new engine serves it from the
+    // journal (M5 finding: without it the new engine received an empty
+    // original).
+    let payload = || {
+        let mut payload = serde_json::json!({
+            "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
+        });
+        if let Some((caller, obligation)) = &request {
+            let title = app
+                .shared
+                .store
+                .get_session(*caller)
+                .ok()
+                .flatten()
+                .and_then(|s| s.session_title);
+            payload["from"] = serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
+            payload["from_name"] = serde_json::json!(title);
+            payload["obligation"] = serde_json::json!(obligation);
+        }
+        payload
+    };
+    if let (Some(door), Some((_, obligation))) = (door, &request) {
+        return hand_through_door(app, &i, door, obligation, payload()).await;
+    }
     let route = app.shared.engine_flag.admit(
         i.target,
         crate::engine_flag::EntryPoint::SessionRequest,
         crate::engine_flag::IngressKind::Return,
         &format!("instruction:{}", i.id),
-        // The text travels with the item: the new engine serves it from the
-        // journal (M5 finding: without it the new engine received an empty
-        // original).
-        || {
-            let mut payload = serde_json::json!({
-                "instruction": i.id, "dedup": format!("instruction:{}", i.id), "text": i.text,
-            });
-            if let Some((caller, obligation)) = &request {
-                let title = app
-                    .shared
-                    .store
-                    .get_session(*caller)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.session_title);
-                payload["from"] =
-                    serde_json::json!(format!("{}:{}", caller.chat_id, caller.thread_id));
-                payload["from_name"] = serde_json::json!(title);
-                payload["obligation"] = serde_json::json!(obligation);
-            }
-            payload
-        },
+        payload,
     )?;
     // Installed before anything fallible (review r11): an error below still
     // confirms the direct admission, so this conversation's handover is

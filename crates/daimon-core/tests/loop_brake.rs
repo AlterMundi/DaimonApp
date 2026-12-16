@@ -12,7 +12,7 @@ use daimon_core::contract::{
 };
 use daimon_core::ids::{RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Surface,
+    Author, ConsultScope, ConsultationState, DeliveryKind, GoalStatus, Phase, ResultPart, Surface,
     TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
@@ -961,4 +961,84 @@ fn a_goal_the_session_set_itself_is_paused_at_fifty() {
     assert_eq!(paused(&s), None);
     assert_eq!(ask(&mut s, &sid), Err(ContinuationRefusal::Braked));
     assert!(paused(&s).unwrap().starts_with("50 automatic turns"));
+}
+
+fn session() -> Author {
+    Author::Session {
+        id: "100:7".into(),
+        name: Some("Integradora".into()),
+        request: "r1".into(),
+        parent: None,
+    }
+}
+
+/// #1694: a request of another engine's conversation is nothing from
+/// outside. It lifts no pause and waits behind it; a human message lifts it,
+/// is served first, and the request follows in its own turn.
+#[test]
+fn another_engines_request_waits_for_the_pause_and_after_the_human() {
+    let mut s = sim(caps());
+    let sid = with_goal(&mut s);
+    continue_times(&mut s, &sid, LIMIT);
+    assert!(ask(&mut s, &sid).is_err());
+    assert!(paused(&s).is_some());
+    let request = s.request_from("c1", "the request", session());
+    assert!(paused(&s).is_some(), "the request lifted the pause");
+    assert!(s.take_prepare(&sid).is_none(), "served while paused");
+
+    let message = s.say("c1", "go on");
+    assert!(paused(&s).is_none());
+    let (turn, inputs) = s.start(&sid);
+    let of = |inputs: &[daimon_core::contract::TurnInput]| {
+        inputs
+            .iter()
+            .map(|i| i.original.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(&inputs), [message]);
+    s.complete(&sid, &turn, "going on");
+    let (turn, inputs) = s.start(&sid);
+    assert_eq!(of(&inputs), [request]);
+    assert_eq!(
+        inputs[0].author,
+        "session_request r1 from Integradora (100:7)"
+    );
+    s.complete(&sid, &turn, "done");
+}
+
+/// A Stop holds it, and it keeps its place until Resume.
+#[test]
+fn another_engines_request_waits_for_resume() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.drain();
+    let request = s.request_from("c1", "the request", session());
+    assert!(s.take_prepare(&sid).is_none(), "served while stopped");
+    let t = s.t();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    let (_, inputs) = s.start(&sid);
+    assert_eq!(inputs[0].original, request);
+}
+
+/// It is a step of a chain, and gives no human authority: named, its turn
+/// cannot consult; unnamed, the consultation counts one step more.
+#[test]
+fn another_engines_request_is_a_step_with_no_human_authority() {
+    let mut s = sim(caps());
+    let sid = s.conversation("c1", "alpha");
+    consultable(&mut s);
+    s.request_from("c1", "the request", session());
+    let (turn, _) = s.start(&sid);
+    assert!(matches!(
+        op(&mut s, &sid, &turn, consult_c2()),
+        ControllerReply::Refused {
+            reason: ControllerRefusal::NoOriginal
+        }
+    ));
+    let reply = by_token(&mut s, consult_c2());
+    assert!(matches!(reply, ControllerReply::Ok { .. }), "{reply:?}");
+    assert_eq!(s.obs().consultations[0].depth, 1);
 }

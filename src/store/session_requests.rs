@@ -1760,6 +1760,46 @@ impl Store {
             hold,
             claude_goal,
             None,
+            false,
+        )
+    }
+
+    /// A request to a conversation the new engine serves (#1694), admitted
+    /// as any other and always visible in the sender's topic. Only the new
+    /// engine writes in the receiving one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interaction_session_request_across(
+        &self,
+        caller: SessionKey,
+        human: i64,
+        native: &str,
+        turn: &str,
+        parent: &str,
+        client: &str,
+        target: SessionKey,
+        text: &str,
+        closed: &tokio_util::sync::CancellationToken,
+        portable_local: Option<i64>,
+        config: &crate::interaction::InteractionConfig,
+        hold: Option<HoldSpec>,
+    ) -> Result<(SessionRequest, Instruction, bool)> {
+        self.session_request_admission(
+            caller,
+            human,
+            native,
+            turn,
+            parent,
+            client,
+            target,
+            text,
+            closed,
+            portable_local,
+            Some(config),
+            None,
+            hold,
+            false,
+            None,
+            true,
         )
     }
 
@@ -1804,6 +1844,7 @@ impl Store {
             hold,
             false,
             Some(arbiter),
+            false,
         )
     }
 
@@ -1825,6 +1866,7 @@ impl Store {
         hold: Option<HoldSpec>,
         claude_goal: bool,
         arbiter: Option<&crate::interaction::arbiter::ArbiterRequest>,
+        across: bool,
     ) -> Result<(SessionRequest, Instruction, bool)> {
         // Consult-only arbiter topics: refuse before any durable effect.
         let arbiter_policy = config.and_then(|cfg| cfg.arbiter(target));
@@ -2020,6 +2062,7 @@ impl Store {
                 true
             }
             Some(false) => false,
+            None if across => true,
             None => {
                 !claude_goal
                     && !onward
@@ -2232,7 +2275,7 @@ impl Store {
         )?;
         if report_to_topic {
             // A portable destination shows the request through its own report.
-            super::topic_publications::handoff_admitted_on(&tx, &call, route.is_none())?;
+            super::topic_publications::handoff_admitted_on(&tx, &call, route.is_none() && !across)?;
         }
         if closed.is_cancelled() {
             return Err(anyhow!("Local request closed before commit"));
@@ -2813,6 +2856,51 @@ impl Store {
         Ok(phase.is_none_or(|p| p == "requested"))
     }
 
+    /// The human authority a request stands on (#1694), read from this
+    /// store's own record, never from what the session wrote: the human
+    /// original where its handoffs began, or the goal or general delivery
+    /// the human authorized. None when there is none, or it was withdrawn.
+    pub(crate) fn engine_flag_human_parent(&self, request: &str) -> Result<Option<Value>> {
+        const PARENT: &str = "SELECT c.parent_instruction, c.human_id
+             FROM interaction_session_requests c
+             JOIN users u ON u.tg_user_id=c.human_id AND u.allowed=1
+             WHERE c.phase IN ('requested','returned')
+             AND NOT EXISTS(SELECT 1 FROM interaction_session_withdrawals w
+                            WHERE w.parent_instruction=c.parent_instruction)";
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let of = |column: &str, id: &str| -> Result<Option<(String, i64)>> {
+            Ok(conn
+                .query_row(&format!("{PARENT} AND c.{column}=?1"), [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?)
+        };
+        let mut next = of("id", request)?;
+        // A helper hands on once: the original is at most two steps away.
+        for _ in 0..3 {
+            let Some((id, human)) = next else {
+                return Ok(None);
+            };
+            let parent = instruction_on(&conn, &id, human)?;
+            let authorized = match author_on(&conn, &parent.input_id)? {
+                None => true,
+                Some(a) if a["kind"] == "session_request" => {
+                    next = of("target_instruction", &id)?;
+                    continue;
+                }
+                Some(a) => {
+                    (a["kind"] == "goal_continuation" || a["kind"] == GENERAL_DELIVERY_AUTHOR)
+                        && a["authorized_human"].as_i64() == Some(human)
+                }
+            };
+            let source = super::routing::source_on(&conn, &id, human)?;
+            return Ok((authorized && source.tribu_source.is_none()).then(|| {
+                json!({"instruction": id, "human": human.to_string(), "channel": source.channel})
+            }));
+        }
+        Ok(None)
+    }
+
     /// Core M4 (review r10): `reconcile_requests_on` in one transaction.
     pub(crate) fn engine_flag_reconcile_requests(
         &self,
@@ -2939,6 +3027,8 @@ pub(crate) enum CrossReturn {
     Unknown,
 }
 
+const CROSS_SHORTENED: &str = "\n\n[Shortened to fit one delivery. Read the whole result with session_receive for the local request named above.]";
+
 /// The requester's return instruction for a cross-session event, if any:
 /// admitted under `cross:<event>` by the live receiver or R3's import.
 pub(crate) fn cross_instruction_on(tx: &Connection, event: &str) -> Result<Option<Instruction>> {
@@ -3015,6 +3105,21 @@ pub(crate) fn cross_return_on(
     }
     let parent = instruction_on(tx, &call.parent_instruction, human)?;
     let route = local_portable_route(config, call.caller)?;
+    // A longer handoff than the receiving adapter takes would never be
+    // dispatched: it carries the start, and where the whole result is.
+    let limit = route
+        .and_then(|(engine, _, agy_cli)| engine.attributed_handoff_text_limit(agy_cli))
+        .filter(|limit| text.len() > *limit);
+    let (text, rest) = match limit {
+        Some(limit) => {
+            let mut end = limit - CROSS_SHORTENED.len();
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            (&text[..end], CROSS_SHORTENED)
+        }
+        None => (text, ""),
+    };
     let source = SourceInput {
         telegram_files: vec![],
         telegram_album_members: Vec::new(),
@@ -3027,7 +3132,7 @@ pub(crate) fn cross_return_on(
         target_sessions: vec![parent.target_session],
         origin: parent.origin.clone(),
         text: format!(
-            "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}",
+            "Selected local session dependency returned from the session's other engine. This is session-authored evidence, not a new human instruction or independent proof of completion. Local request: {}. Helper instruction: {}. Event: {event}. {status}\n\n{text}{rest}",
             call.id, call.target_instruction
         ),
     };
@@ -5451,6 +5556,151 @@ mod tests {
                 .to_string()
                 .contains("not an arbiter topic")
         );
+    }
+
+    /// #1694: a request to a conversation the new engine serves is shown in
+    /// the sender's topic, by this engine, and only there, and its human parent is this store's own record of the
+    /// original where its handoffs began.
+    #[test]
+    fn a_request_to_the_new_engine_names_its_human_original_from_this_record() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, helper, parent, profile) = paired_codex_handoff_fixture(&store);
+        let rewrite = SessionKey::new(100, Some(10));
+        store
+            .ensure_session(rewrite, 100, &super::super::tests::defaults())
+            .unwrap();
+        let across = |from: &SessionRecord, native: &str, turn: &str, parent: &str| {
+            store.interaction_session_request_across(
+                from.key,
+                100,
+                native,
+                turn,
+                parent,
+                "to-rewrite",
+                rewrite,
+                "Check the pull request.",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+            )
+        };
+        let (call, sent, fresh) = across(&caller, "native-7", "parent-turn", &parent.id).unwrap();
+        assert!(fresh && call.report_to_topic);
+        let (again, same, fresh) = across(&caller, "native-7", "parent-turn", &parent.id).unwrap();
+        assert!(!fresh);
+        assert_eq!((again.id, same.id), (call.id.clone(), sent.id));
+        let notices = handoff_notices(&store);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            (notices[0].0, notices[0].1.as_str()),
+            (7, "handoff_request")
+        );
+        assert!(notices[0].2.ends_with("Check the pull request."));
+
+        let original = json!({"instruction":parent.id,"human":"100","channel":"conversation"});
+        let human_parent = |id: &str| store.engine_flag_human_parent(id).unwrap();
+        assert_eq!(human_parent(&call.id), Some(original.clone()));
+        assert_eq!(human_parent("invented"), None);
+
+        // A helper hands on: the same human original, not the helper's input.
+        let (_, child, _) = store
+            .interaction_session_request_scoped(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "helper",
+                helper.key,
+                "Ask Rewrite to check it.",
+                &Default::default(),
+                None,
+                Some(&profile),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        accept(&store, &helper, &child, "helper-turn");
+        let (onward, _, _) = across(&helper, "native-8", "helper-turn", &child.id).unwrap();
+        assert_eq!(human_parent(&onward.id), Some(original));
+        assert!(
+            handoff_notices(&store)
+                .iter()
+                .any(|(topic, kind, body)| *topic == 8
+                    && kind == "handoff_request"
+                    && body.ends_with("Check the pull request."))
+        );
+
+        // The human withdrew the original: nothing stands on it.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO interaction_session_withdrawals VALUES(?)",
+                [&parent.id],
+            )
+            .unwrap();
+        assert_eq!(human_parent(&call.id), None);
+        assert_eq!(human_parent(&onward.id), None);
+    }
+
+    /// #1694: a result longer than the sender's adapter takes in one handoff
+    /// arrives with its start and where the whole is, never as a return that
+    /// cannot be dispatched.
+    #[test]
+    fn a_long_result_of_the_new_engine_fits_the_senders_adapter() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(file.path(), &[100], &super::super::tests::defaults()).unwrap();
+        let (caller, _, parent, mut profile) = paired_codex_handoff_fixture(&store);
+        let rewrite = SessionKey::new(100, Some(10));
+        store
+            .ensure_session(rewrite, 100, &super::super::tests::defaults())
+            .unwrap();
+        let (call, _, _) = store
+            .interaction_session_request_across(
+                caller.key,
+                100,
+                "native-7",
+                "parent-turn",
+                &parent.id,
+                "to-rewrite",
+                rewrite,
+                "Check the pull request.",
+                &Default::default(),
+                None,
+                &profile,
+                None,
+            )
+            .unwrap();
+        let long = format!("start {} end", "ñ".repeat(9_000));
+        let result = |event: &str, profile: &crate::interaction::InteractionConfig| {
+            let applied = store
+                .engine_flag_cross_return(
+                    &call.id,
+                    event,
+                    false,
+                    "Status.",
+                    &long,
+                    rewrite,
+                    profile,
+                    Some(true),
+                )
+                .unwrap();
+            let CrossReturn::Applied(i, _) = applied else {
+                panic!("{applied:?}");
+            };
+            *i
+        };
+        assert!(result("codex", &profile).text.ends_with(" end"));
+        profile.targets[0].harness = Some(crate::execution::Harness::Claude);
+        let i = result("claude", &profile);
+        assert!(i.text.contains("\n\nstart ñ") && i.text.ends_with(CROSS_SHORTENED));
+        let author = json!({"kind":"session_result","local_request":call.id});
+        assert!(crate::interaction::portable_handoff_packet(&i, &author).is_ok());
     }
 
     #[test]

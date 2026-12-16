@@ -19,12 +19,22 @@ pub(crate) fn is_return(o: &Original) -> bool {
     o.consultation.is_some() && o.obligation.is_none()
 }
 
+/// An original that waits while the brake holds its conversation: only
+/// something from outside goes on.
+pub(crate) fn waits_on_brake(o: &Original) -> bool {
+    is_return(o) || matches!(o.author, Author::Session { .. })
+}
+
 impl Core {
     /// Something from outside arrived: a human, a module's event, a writer
     /// in the native session. The count starts again and a pause is lifted.
-    /// A message from another conversation is not outside evidence.
+    /// A message from another conversation, of either engine, is not outside
+    /// evidence.
     pub(crate) fn outside_input(&mut self, conversation: &ConversationId, author: &Author) {
-        if matches!(author, Author::Conversation { .. } | Author::Core) {
+        if matches!(
+            author,
+            Author::Conversation { .. } | Author::Session { .. } | Author::Core
+        ) {
             return;
         }
         self.set_automatic(conversation, Automatic::default());
@@ -121,12 +131,16 @@ impl Core {
 
     /// How many consultations led to one opened now (#1679): one more than
     /// led to the question the turn serves; as many as led to the one whose
-    /// return it takes, which is the same step asked again.
+    /// return it takes, which is the same step asked again. A request of
+    /// another engine's conversation is a step (#1694).
     pub(crate) fn consult_depth(&self, live: Option<&Turn>) -> u32 {
         live.into_iter()
             .flat_map(|turn| &turn.originals)
             .filter_map(|o| self.state.originals.get(o))
             .filter_map(|o| {
+                if matches!(o.author, Author::Session { .. }) {
+                    return Some(1);
+                }
                 let led = self.state.consultations.get(o.consultation.as_ref()?)?;
                 Some(led.depth + u32::from(!is_return(o)))
             })

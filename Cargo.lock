@@ -356,6 +356,7 @@ version = "0.1.0"
 dependencies = [
  "daimon-core",
  "daimon-engine-flag",
+ "rustix",
  "serde",
  "serde_json",
 ]

@@ -2703,6 +2703,7 @@ async fn flagged_claude_topic(fixture: &mut Fixture, text: &str) -> (App, Sessio
         store: fixture.state.join("flag.sqlite"),
         topics: vec!["*".into()],
         cross_engine: true,
+        doors: Default::default(),
     });
     let app = App::bootstrap(fixture.config.clone()).await.unwrap();
     let work = SessionKey::new(HUMAN, Some(5));
