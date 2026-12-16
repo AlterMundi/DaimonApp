@@ -184,43 +184,59 @@ answer before the main conversation runs another tool.
 After a paired human's message no turn goes to work in silence (#1687): the
 first thing the human sees is what was understood and what will be done.
 
-- **Record (console worker).** For a turn opened by a paired human original
-  (`humanOriginal`, or a routed original whose provenance names the human and
-  no session author) the worker writes, before it types the message,
-  `steers-owed.json` with `"opening":"<turn>"` and, when the words go where
-  the turn's answer goes, the opening itself: `first-words-<turn>.json`
-  (transcript, offset, phase). The opening outlives the worker and the turn.
-  Goal continuations, session requests and results, notifications and
-  heartbeats write neither.
-- **Publish at once (forwarder).** While an opening is owed the forwarder looks
-  for it in the transcript every 0.3 s. The first visible text beside a tool
-  call is posted as its own message, with the native message uuid as source.
-  Each part is done only with Gateway's receipt; otherwise it is offered again
-  under the same source. `topics console-output` answers `receipt`: `new`,
-  `same` (already retained under that source), `suppressed`, `empty` (only
-  protocol metadata) or `none` (not retained). An exit status alone is no
-  receipt. Nothing depends on the worker, so its death or a forwarder restart
-  neither loses nor repeats the words, and the turn's answer does not contain
-  them. An unsettled opening is given up after a day.
-- **Enforce (PreToolUse).** A main-conversation tool is refused until the
-  opening is settled; where the words are not posted on their own, until the
-  transcript holds visible text after the original. An original the transcript
-  does not show yet is still owed. Without text the refusal asks for what was
-  understood and what will be done, in the human's language; text in the same
-  message as the tool call works. The hook waits up to 1 s for that message to
-  be recorded and up to 5 s for the receipt (normally well under a second);
-  without it the refusal says that the words are written and only asks to call
-  the tool again. After two refusals (parallel calls of one message count once)
-  tools run, so neither a silent model nor a stalled sender holds the turn
-  longer. Refusals are logged as `first_words`. Subagents are exempt.
-- **No silence.** When the tools then run, or when Gateway suppressed the
-  words, the worker posts one short system notice: the message arrived and has
-  no answer yet. Three attempts at most, under one source.
+- **Record.** For a turn opened by a paired human original (`humanOriginal`, or
+  a routed original whose provenance names the human and no session author) the
+  console worker writes, before it types the message, `steers-owed.json` with
+  `"opening":"<turn>"` and, when the words go where the turn's answer goes, the
+  opening itself: `first-words-<turn>.json`. From then on only the forwarder
+  writes it; it outlives the worker and the turn. It holds three facts:
+  `answered` (`words`, `reply`, `answer`), `audience` (`human` or `withheld`,
+  with the `pieces` still to post) and `notice` (`owed`, then `told`). Goal
+  continuations, session requests and results, notifications and heartbeats
+  write no opening.
+- **Publish at once (forwarder).** While an opening has no answer the forwarder
+  follows the transcript every 0.3 s, row by row whatever their size. The first
+  visible text beside a tool call is posted as its own message, with the native
+  message uuid as source. Each part is done only with Gateway's receipt;
+  otherwise it is offered again under the same source. `topics console-output`
+  answers `receipt`: `new`, `same` (already retained under that source),
+  `suppressed`, `empty` (only protocol metadata) or `none` (not retained). An
+  exit status alone is no receipt. Nothing depends on the worker, so its death
+  or a forwarder restart neither loses nor repeats the words, and the turn's
+  answer does not contain them.
+- **Enforce (PreToolUse).** A main-conversation tool is refused until the human
+  has the words, the answer or the system notice; where the words are not posted
+  on their own, until the transcript holds visible text after the original. An
+  original the transcript does not show yet is still owed. Without text the
+  refusal asks for what was understood and what will be done, in the human's
+  language; text in the same message as the tool call works. The hook waits up
+  to 1 s for that message to be recorded and up to 5 s for the receipt (normally
+  well under a second); without it the refusal says that the words are written
+  and only asks to call the tool again. After two refusals (parallel calls of
+  one message count once) tools run, so neither a silent model nor a stalled
+  sender holds the turn longer. Refusals are logged as `first_words`. Subagents
+  are exempt.
+- **No silence.** When the tools then run the hook leaves
+  `first-words-<turn>.unheard`, which the forwarder moves into the record as an
+  owed notice; words that Gateway suppressed owe it too. The forwarder posts one
+  short system notice under one source: the message arrived and has no answer
+  yet. It is offered until Gateway's receipt, also after the worker died, or
+  until the session answered the human, which makes it obsolete. Words written
+  later are still posted.
+- **Retire.** A record goes once it owes nothing and its turn is no longer the
+  running one. Unposted pieces and an owed notice never expire; an opening that
+  holds neither is given up after a day.
 - **Audience.** An original written in another conversation writes no opening
   record: its words stay in the console, and the answer goes where it always
   went. A session's input the model read before its first words leaves their
-  audience undecided (`withheld`): they stay in the console too, also when
-  they are recovered later.
+  audience undecided (`withheld`): they stay in the console, also when they are
+  recovered later, and they answer nothing. The refusal then asks for a
+  `[Gateway update]` block, which is explicitly for the human.
+
+Every reader of `[Gateway original <id>]` (guard, forwarder, worker and
+receipts) uses `gateway_packets` in `human-waiting-hook.py`: the first line of a
+prompt, or of each `<pasted_content>` block when Claude Code submitted several
+pastes as one prompt, names the packet. A marker that a body quotes never does.
 
 ## The session's own goal, in any circumstance
 

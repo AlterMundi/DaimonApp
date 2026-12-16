@@ -404,7 +404,16 @@ def receipt(result):
 
 
 OPENING_TTL_SECONDS = 24 * 3600
-OPENING_PASS_BYTES = 4 * 1024 * 1024
+UNHEARD_NOTICE = "[Sistema] Tu mensaje llegó y la sesión está trabajando, pero todavía no respondió."
+
+
+def complete_rows(stream, budget):
+    """The complete lines from the stream's position, until `budget` bytes are
+    read: at least the next one, whatever its size, so a cursor never stalls.
+    A line still being written is left for later."""
+    while budget > 0 and (line := stream.readline()).endswith(b"\n"):
+        budget -= len(line)
+        yield line
 
 
 def save_opening(path, record):
@@ -415,114 +424,165 @@ def save_opening(path, record):
     os.replace(temporary, path)
 
 
-def find_first_words(state, record):
+def find_first_words(state, record, running=None):
     """Follow an opening's transcript from its prompt to its first visible text.
 
-    Sets `pieces` ([source, first source, text], to post) or a settled `phase`.
-    Everything comes from the transcript, so it does not matter whether the
-    console worker that opened the turn still lives. A session's input that the
-    model read before its first words leaves their audience undecided: they
-    then stay in the console."""
-    guard = _guard()
+    Sets `pieces` ([source, first source, text], to post), `answered` (the
+    human gets the text another way) or `superseded` (a later message of the
+    human opened its own turn). A session's input read before the first words
+    leaves their audience undecided: `audience` becomes "withheld", and from
+    then on only an explicit progress update is for the human. Text withheld
+    this way answers nothing, so the search goes on. Everything comes from the
+    transcript: it does not matter whether the console worker still lives."""
+    guard, turn = _guard(), record["turn"]
     try:
-        with open(record["transcript"], "rb") as stream:
-            stream.seek(record["offset"])
-            raw = stream.read(OPENING_PASS_BYTES)
+        stream = open(record["transcript"], "rb")
     except OSError:
         return
-    marker = f"[Gateway original {record['turn']}]"
-    for line in raw[:raw.rfind(b"\n") + 1].splitlines(keepends=True):
-        try:
-            row = json.loads(line)
-        except ValueError:
-            row = None
-        start, record["offset"] = record["offset"], record["offset"] + len(line)
-        if not isinstance(row, dict) or row.get("isSidechain"):
-            continue
-        prompt = guard._prompt_text(row)
-        if prompt and marker in prompt:
-            record["root"] = True
-        elif not record.get("root"):
-            continue
-        elif prompt and prompt.strip():
-            found = re.search(r"\A\s*(?:<pasted_content\b[^>]*>\s*)?\[Gateway original ([^\]\n]+)\]", prompt)
-            if found and not guard.human_prompt(row):
-                record["phase"] = "withheld"
+    with stream:
+        stream.seek(record["offset"])
+        for line in complete_rows(stream, float("inf")):
+            record["offset"] += len(line)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("isSidechain"):
+                continue
+            prompt = guard._prompt_text(row)
+            if prompt and prompt.strip():
+                packets = guard.gateway_packets(prompt)
+                ours = next((index for index, (sid, _) in enumerate(packets) if sid == turn), None)
+                if ours is not None:
+                    record["root"] = True
+                if not record.get("root"):
+                    continue
+                for index, (sid, body) in enumerate(packets):
+                    if index == ours:
+                        continue
+                    if not guard.human_body(body):
+                        record["audience"] = "withheld"
+                    elif guard.opening_path(state, sid).exists() and (ours is None or index > ours):
+                        record["superseded"] = True
+                    else:
+                        record.setdefault("steers", []).append(sid)
+                if (not packets and row.get("type") == "user" and running != turn
+                        and (guard.human_prompt(row) or prompt.lstrip().startswith("<command-"))):
+                    record["superseded"] = True  # Typed in the console after this turn.
+                if record.get("superseded"):
+                    return
+                continue
+            text = guard.visible_text(row) if record.get("root") and not row.get("error") else ""
+            if not text or not row.get("uuid"):
+                continue
+            withheld = record.get("audience") == "withheld"
+            updates, rest = update_blocks(text)
+            if guard.MARKED_OPEN.match(rest):
+                if any(guard.closed_marked_reply(rest, sid) for sid in record.get("steers", ())):
+                    record["answered"] = "reply"  # The worker publishes a human steer's marked reply.
+                    record["notice"] = None if record.get("notice") == "owed" else record.get("notice")
+                    return
+                rest = ""  # An answer to another session.
+            elif (row.get("message") or {}).get("stop_reason") == "end_turn":
+                record["answered"] = "answer"  # Published as the turn's answer.
+                if not withheld and record.get("notice") == "owed":
+                    record["notice"] = None  # Undecided, it may answer the session: the notice stays owed.
                 return
-            if ((found and guard.opening_path(state, found.group(1)).exists())
-                    or (not found and (guard.human_prompt(row) or prompt.lstrip().startswith("<command-")))):
-                record["phase"] = "superseded"  # Another turn; this one said nothing.
+            pieces = [[row["uuid"], rest]] if rest and not withheld else []
+            pieces += [[source, update] for source, update in zip(update_sources(row["uuid"], len(updates)), updates)]
+            if pieces:
+                record["pieces"] = [[source, first, part] for first, whole in pieces
+                                    for parts in [split_reply(whole)]
+                                    for source, part in zip(part_sources(first, len(parts)), parts)]
+                record.update(at=produced_at(row), done=0, seen=False, suppressed=False)
                 return
-        text = "" if row.get("error") else guard.visible_text(row)
-        if not text or not row.get("uuid"):
-            continue
-        if (row.get("message") or {}).get("stop_reason") != "tool_use":
-            record["phase"] = "answer"  # A finished reply is published as the turn's answer.
-            return
-        updates, rest = update_blocks(text)
-        if guard.MARKED_OPEN.match(rest):
-            record["phase"] = "reply"  # The worker publishes a steer's marked reply.
-            return
-        pieces = [[row["uuid"], rest]] if rest else []
-        pieces += [[source, update] for source, update in zip(update_sources(row["uuid"], len(updates)), updates)]
-        record["pieces"] = [[source, first, part] for first, whole in pieces
-                            for parts in [split_reply(whole)]
-                            for source, part in zip(part_sources(first, len(parts)), parts)]
-        record.update(offset=start, at=produced_at(row), done=0)
-        return
 
 
 def first_words_step(state, chat, thread, gateway, config, send=post, now=None):
-    """Post the first words of each turn a paired human opened, once.
+    """Give the human the first words of each turn a paired human opened, or
+    say once, as the system, that there are none yet.
 
     The worker records the opening (first-words-<turn>.json) before it types
-    the original, only when the words go where the turn's answer goes. Each
-    part is done only with Gateway's receipt and is otherwise offered again
-    under the same source, which Gateway deduplicates, so a restart on either
-    side neither loses nor repeats it. Returns True when nothing is left, None
-    while an opening waits for its words, False when Gateway did not take them."""
+    the original, only when the words go where the turn's answer goes; from
+    then on only this forwarder writes it. It holds three facts: `answered`,
+    `audience` (and the `pieces` still to post) and `notice` ("owed", then
+    "told"). Each part, and the notice, is done only with Gateway's receipt and
+    is otherwise offered again under the same source, which Gateway
+    deduplicates, so a restart on either side neither loses nor repeats it.
+    Pieces and an owed notice never expire. Returns True when nothing is left,
+    None while an opening waits for its words, False when Gateway did not take
+    something."""
     now = time.time() if now is None else now
-    guard, result, pending = None, True, []
+    result, openings = True, []
+    try:
+        running = (Path(state) / "turn-active").read_text().strip()
+    except OSError:
+        running = None
     for path in Path(state).glob("first-words-*.json"):
         try:
             record = json.loads(path.read_text())
-            pending.append((record["createdAt"], path, record))
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-    for _, path, record in sorted(pending, key=lambda item: item[0]):
-        guard = guard or _guard()
-        if record["phase"] in guard.OPENING_SETTLED:
-            try:
-                running = (Path(state) / "turn-active").read_text().strip()
-            except OSError:
-                running = None
-            if running != record["turn"]:
-                path.unlink(missing_ok=True)
-            continue
-        before = json.dumps(record)
-        if "pieces" not in record:
-            find_first_words(state, record)
-        pieces = record.get("pieces") or []
-        while record["phase"] == "owed" and pieces:
-            source, first, part = pieces[record["done"]]
+            openings.append((float(record["createdAt"]), path, record))
+            uuid.UUID(record["turn"]), Path(record["transcript"]), int(record["offset"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            openings = [item for item in openings if item[1] != path]
+    openings.sort(key=lambda item: item[0])
+
+    def offer(source, text, *meta):
+        return receipt(send(gateway, config, chat, thread, source, text, ",".join(meta)))
+
+    for position, (created, path, record) in enumerate(openings):
+        guard, before = _guard(), json.dumps(record)
+        unheard = guard.opening_unheard(state, record["turn"])
+        said = unheard.exists()
+        if said and not record.get("notice") and not guard.opening_released(record):
+            record["notice"] = "owed"
+        if not (record.get("pieces") or record.get("answered") or record.get("superseded")):
+            find_first_words(state, record, running)
+        if json.dumps(record) != before:
+            save_opening(path, record)
+        if said:
+            unheard.unlink(missing_ok=True)
+        while record.get("pieces"):
+            source, first, part = record["pieces"][record["done"]]
             at = [f"at={record['at']}"] if record.get("at") is not None else []
-            got = receipt(send(gateway, config, chat, thread, source, part, ",".join([*at, f"first={first}", "prompt=1"])))
+            got = offer(source, part, *at, f"first={first}", "prompt=1")
             if got is None:
                 result = False
                 break
             record["done"] += 1
-            if got == "suppressed":
-                record["phase"] = "suppressed"
-            elif record["done"] == len(pieces):
-                record["phase"] = "sent"
+            record["seen"] |= got in RETAINED
+            record["suppressed"] |= got == "suppressed"
+            if record["done"] == len(record["pieces"]):
+                if record["seen"]:
+                    record.update(answered="words", notice=None)
+                elif record["suppressed"]:
+                    record["notice"] = record.get("notice") or "owed"
+                del record["pieces"]
             save_opening(path, record)
-            before = json.dumps(record)
-        if record["phase"] == "owed" and now - record["createdAt"] > OPENING_TTL_SECONDS:
-            record["phase"] = "expired"
-        if json.dumps(record) != before:
-            save_opening(path, record)
-        if record["phase"] == "owed" and result is True:
+        if record.get("notice") == "owed" and not record.get("pieces"):
+            source = str(uuid.uuid5(uuid.UUID(record["turn"]), "unheard"))
+            if offer(source, UNHEARD_NOTICE, f"first={source}", "notice=1") is None:
+                result = False
+            else:
+                record["notice"] = "told"
+                save_opening(path, record)
+        if record.get("answered") in ("words", "reply") or (
+                record.get("answered") and record.get("audience") != "withheld"):
+            # The session has answered since: an earlier turn's notice is obsolete.
+            for _, earlier_path, earlier in openings[:position]:
+                if earlier.get("notice") == "owed":
+                    earlier["notice"] = None
+                    save_opening(earlier_path, earlier)
+        if record.get("pieces") or record.get("notice") == "owed":
+            continue
+        over = record.get("answered") or record.get("superseded")
+        if (over and running != record["turn"]) or now - created > OPENING_TTL_SECONDS:
+            path.unlink(missing_ok=True)
+        elif not over and result is True:
             result = None
+    for unheard in Path(state).glob("first-words-*.unheard"):
+        if not unheard.with_suffix(".json").exists():
+            unheard.unlink(missing_ok=True)  # Its opening was settled and is gone.
     return result
 
 
@@ -560,11 +620,9 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
     cursor["offset"] = min(cursor["offset"], size)
     with open(path, "rb") as stream:
         stream.seek(cursor["offset"])
-        raw = stream.read(8 * 1024 * 1024)
-    end = raw.rfind(b"\n") + 1
-    if not end:
+        lines = list(complete_rows(stream, 8 * 1024 * 1024))
+    if not lines:
         return cursor["pending"] is None
-    lines = raw[:end].splitlines(keepends=True)
     rows = []
     for line in lines:
         try:
@@ -578,7 +636,7 @@ def step(state, chat, thread, gateway, config, pool_file, cursor, path, send=pos
             fresh.append(row)
         position += len(line)
     record_limits(pool_file, path, fresh)
-    cursor["scanned"] = max(cursor["scanned"], cursor["offset"] + end)
+    cursor["scanned"] = max(cursor["scanned"], cursor["offset"] + sum(map(len, lines)))
     position = cursor["offset"]
     for line, row in zip(lines, rows):
         start, position = position, position + len(line)

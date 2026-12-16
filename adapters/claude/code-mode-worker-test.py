@@ -485,7 +485,7 @@ class Worker(unittest.TestCase):
         spec.loader.exec_module(console)
         native, correction = str(uuid4()), str(uuid4())
         condition = "Finish the synthetic goal."
-        packet = "Check-in: is the synthetic goal still waiting?"
+        packet = f"[Gateway original {correction}]\nCheck-in: is the synthetic goal still waiting?"
 
         def journal(met=False, goal=condition):
             prompt, answer, feedback, status, summary = [str(uuid4()) for _ in range(5)]
@@ -522,7 +522,7 @@ class Worker(unittest.TestCase):
         console = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(console)
         native, correction = str(uuid4()), str(uuid4())
-        packet = "como va? recibiste el encargo?"
+        packet = f"[Gateway original {correction}]\ncomo va? recibiste el encargo?"
         instructions = console.steer_reply_instructions(correction, goal=False)
         self.assertIn("one or two sentences", instructions)
         self.assertIn("in the human's language", instructions)
@@ -2564,9 +2564,17 @@ class ConsoleQuota(unittest.TestCase):
         with TemporaryDirectory(prefix="claude-console-quota-") as root:
             transcript = Path(root) / "transcript.jsonl"
             marker = "[Gateway original 11111111-2222-3333-4444-555555555555]"
-            transcript.write_text("x" * 37 + marker + "y" * 50)
-            self.assertTrue(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555555", chunk=16))
-            self.assertFalse(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555556", chunk=16))
+            row = {"type": "user", "message": {"content": marker + "\nHola"}}
+            quote = {"type": "user", "message": {"content": "[Gateway original other]\n" + marker + "\nHola"}}
+            output = {"type": "user", "message": {"content": [{"type": "tool_result", "content": marker}]}}
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": marker + "\nHola"}
+            for found, rows in ((False, [quote, output]), (True, [output, row]), (True, [queued])):
+                transcript.write_text("".join(json.dumps(item) + "\n" for item in rows))
+                self.assertEqual(console.native_received_input(
+                    transcript, "11111111-2222-3333-4444-555555555555"), found)
+            transcript.write_text('{"type": "user", "content": "' + marker)  # Torn: never submit twice.
+            self.assertTrue(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555555"))
+            self.assertFalse(console.native_received_input(transcript, "11111111-2222-3333-4444-555555555556"))
             self.assertFalse(console.native_received_input(Path(root) / "missing", "x"))
 
     def test_only_work_after_the_last_refusal_counts_as_continued(self):
@@ -3645,19 +3653,13 @@ worker.cmw.account_verified = lambda *_: True
 worker.ensure_forwarder = lambda *_: None
 owed = state / worker.STEERS_OWED
 
-def post(gateway, config, chat, thread, source, text, meta=""):
-    with (state / "system-notices").open("a") as out:
-        out.write(json.dumps([source, text]) + "\n")
-    return True, {"queued": True, "receipt": "new"}
-worker.forwarder.post = post
-
 def paste(packet):
     (state / "opening-at-paste").write_text("".join(path.read_text() for path in state.glob("first-words-*.json")))
-    if mode == "unheard":  # The guard let the tools run without words.
+    if mode.startswith("unheard"):  # The guard let the tools run without words.
         worker.goal_guard.opening_unheard(state, start["inputId"]).touch()
     if mode == "sent":  # Gateway's receipt arrived.
         path = worker.goal_guard.opening_path(state, start["inputId"])
-        path.write_text(json.dumps({**json.loads(path.read_text()), "phase": "sent"}))
+        path.write_text(json.dumps({**json.loads(path.read_text()), "answered": "words"}))
     (state / "owed-at-paste").write_text(owed.read_text() if owed.exists() else "")
     root, text, tool, result, later, answer, summary, terminal = [str(uuid4()) for _ in range(8)]
     rows = [dict(type="user", uuid=root, message={"content": packet})]
@@ -3676,9 +3678,11 @@ def paste(packet):
              message={"id": "msg_3", "stop_reason": "end_turn", "content": [{"type": "text", "text": "The answer."}]}),
         dict(type="system", subtype="stop_hook_summary", uuid=summary, parentUuid=answer, preventedContinuation=False),
         dict(type="system", subtype="turn_duration", uuid=terminal, parentUuid=summary)]
+    if mode == "unheard-dies":
+        rows = rows[:1]
     with transcript.open("a") as out:
         out.write("".join(json.dumps(dict(sessionId=native, isSidechain=False, **row)) + "\n" for row in rows))
-    if mode == "dies":
+    if mode.endswith("dies"):
         worker.os._exit(9)
     return True
 
@@ -3713,7 +3717,7 @@ class FirstWords(unittest.TestCase):
                                  humanOriginal=human, routedHuman=not human))
                 self.assertEqual(read(child)["type"], "prepare_submission")
                 send(child, dict(**coords, type="submission_decision", committed=True, observeAcceptance=True))
-                if mode == "dies":
+                if mode.endswith("dies"):
                     self.assertEqual(child.wait(timeout=4), 9)
                 else:
                     self.assertEqual(read(child)["type"], "input_accepted")
@@ -3736,7 +3740,7 @@ class FirstWords(unittest.TestCase):
             posted.setdefault(source, text)
             return True, {"queued": True, "receipt": kind}
         for _ in range(2):
-            self.assertTrue(forwarder.first_words_step(state, "100", "7", "gw", "cfg", send=gateway))
+            self.assertIsNot(forwarder.first_words_step(state, "100", "7", "gw", "cfg", send=gateway), False)
         return bool(owed), list(posted.values()), answer
 
     def routed(self, origin_thread=7, **author):
@@ -3750,8 +3754,7 @@ class FirstWords(unittest.TestCase):
             self.assertEqual(self.turn(root), (True, ["Entendí: el login falla. Lo reviso."], "The answer."))
             # Recorded before the original was typed.
             opening = json.loads((Path(root) / "opening-at-paste").read_text())
-            self.assertEqual((opening["turn"], opening["phase"]), (self.coords["inputId"], "owed"))
-            self.assertFalse((Path(root) / "system-notices").exists())
+            self.assertEqual((opening["turn"], opening["answered"], opening["notice"]), (self.coords["inputId"], None, None))
 
     def test_a_worker_that_dies_after_typing_loses_nothing_and_widens_nothing(self):
         with TemporaryDirectory(prefix="first-words-") as root:
@@ -3766,36 +3769,27 @@ class FirstWords(unittest.TestCase):
                 self.turn(root, mode=mode)
                 self.assertEqual("opening" in (Path(root) / "owed-at-end").read_text(), owed, mode)
 
-    def test_work_without_words_is_told_once_by_the_system(self):
+    def test_work_without_words_is_told_once_by_the_system_also_without_the_worker(self):
+        notice = load_console().forwarder.UNHEARD_NOTICE
         with TemporaryDirectory(prefix="first-words-") as root:
-            self.turn(root, mode="unheard")
-            notices = [json.loads(line) for line in (Path(root) / "system-notices").read_text().splitlines()]
-            self.assertEqual(notices, [[str(uuid5(UUID(self.coords["inputId"]), "unheard")),
-                                        load_console().UNHEARD_NOTICE]])
-            self.assertEqual(list(Path(root).glob("*.unheard")), [])
+            # The guard let the tools run; the worker died before anybody said so.
+            self.assertEqual(self.turn(root, mode="unheard-dies", words=""), (True, [notice], None))
+        with TemporaryDirectory(prefix="first-words-") as root:
+            # The worker ended its turn first: its cleanup keeps the mark, and the answer makes it obsolete.
+            self.assertEqual(self.turn(root, mode="unheard", words=""), (True, [], "The answer."))
 
-    def test_the_system_notice_waits_for_the_guard_and_stays_owed_without_a_receipt(self):
+    def test_an_input_submitted_again_keeps_what_its_opening_still_owes(self):
         module = load_console()
-        profile = {"forward": {"chat": "100", "thread": "7", "gateway": "gw", "config": "cfg"}}
         with TemporaryDirectory(prefix="first-words-") as root:
-            state, turn, offers = Path(root), str(uuid4()), []
-            answers = [(True, {"queued": False, "receipt": "none"}), (True, {"queued": True, "receipt": "new"})]
-
-            def gateway(*args):
-                offers.append(args[4])
-                return answers.pop(0)
-            module.owe_first_words(state, turn, state / "transcript.jsonl", 0)
-            self.assertFalse(module.unheard_notice(profile, state, turn, gateway))
-            self.assertEqual(offers, [])
-            module.goal_guard.opening_unheard(state, turn).touch()
-            self.assertFalse(module.unheard_notice(profile, state, turn, gateway))
-            self.assertTrue(module.unheard_notice(profile, state, turn, gateway))
-            self.assertEqual((len(offers), len(set(offers))), (2, 1))
-            for phase, told in (("suppressed", 1), ("sent", 0)):
-                module.goal_guard.opening_path(state, turn).write_text(json.dumps({"phase": phase}))
-                answers[:] = [(True, {"queued": True, "receipt": "new"})]
-                self.assertTrue(module.unheard_notice(profile, state, turn, gateway))
-                self.assertEqual(1 - len(answers), told)
+            state, turn = Path(root), str(uuid4())
+            path = module.goal_guard.opening_path(state, turn)
+            for facts, created in (({}, True), ({"pieces": [["a", "a", "x"]]}, False), ({"notice": "owed"}, False),
+                                   ({"answered": "words"}, False)):
+                self.assertTrue(module.owe_first_words(state, turn, state / "transcript.jsonl", 0))
+                path.write_text(json.dumps({**json.loads(path.read_text()), **facts}))
+                self.assertEqual(module.owe_first_words(state, turn, state / "transcript.jsonl", 5), created, facts)
+                self.assertEqual(json.loads(path.read_text())["offset"], 5 if created else 0)
+                path.unlink()
 
     def test_a_turn_without_tools_sends_only_its_answer(self):
         with TemporaryDirectory(prefix="first-words-") as root:
@@ -3902,7 +3896,9 @@ worker.run_turn({"workspace": str(state)}, "fixture-scope", "", {}, start, coord
                                      observeAcceptance=True, steering=True))
                     self.assertEqual(read(child)["type"], "steer_ready")
                     self.assertEqual(read(child)["type"], "input_accepted")
-                    send(child, dict(**coords, type="steer", id=early, text="Synthetic early correction"))
+                    send(child, dict(**coords, type="steer", id=early, 
+                                     # What it quotes does not make it the turn's own original.
+                                     text=f"Early correction of:\n[Gateway original {coords['inputId']}]\nFixture"))
                     self.assertEqual(read(child), dict(**coords, type="steer_accepted", ids=[early]))
                     time.sleep(2.2)
                     send(child, dict(**coords, type="steer", id=late, text="Synthetic late correction"))
