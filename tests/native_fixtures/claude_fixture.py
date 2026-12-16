@@ -296,7 +296,9 @@ class Sdk(Harness):
 
     def refused(self, kind, worked):
         if kind == 'quota':
-            self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': int(time.time()) + 1}})
+            # In whole seconds, as Claude sends it. With + 1 it could be a few
+            # milliseconds away, and the refusal over before anyone saw it.
+            self.emit({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'rejected', 'resetsAt': int(time.time()) + 2}})
             self.emit({'type': 'assistant', 'error': 'rate_limit', 'parent_tool_use_id': None,
                        'message': {'model': '<synthetic>', 'content': [{'type': 'text', 'text': 'Claude AI usage limit reached'}]}})
             self.emit({'type': 'result', 'subtype': 'success', 'is_error': True, 'api_error_status': 429, 'result': 'limit'})
