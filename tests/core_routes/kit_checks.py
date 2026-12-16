@@ -33,7 +33,7 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
-    (K25) and Muse's (K41) refuses to start with a list, even an empty one, the entry's check
+    (K31) and Muse's (K41) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and

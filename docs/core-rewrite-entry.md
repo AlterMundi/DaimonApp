@@ -314,6 +314,9 @@ or today's quota refusal with its reset.
   the refusal is recorded, the session moves and the prompt runs there. The
   core sees one turn. If that seat refuses too, the next one is taken. Each
   refused try leaves its prompt and the refusal in the native history.
+- **A goal's continuation** asks for the seat too, before Claude gets it. If
+  the seat is out, or the pool does not answer, Claude's turn ends and the
+  continuation runs on another seat or is refused.
 - **After work** nothing runs again (`quota_after_work`). The next turn moves.
 - **No seat left:** the turn is refused with the earliest reset the pool knows.
   The person gets one notice with that time and the message waits.
@@ -330,7 +333,10 @@ or today's quota refusal with its reset.
   verified. With a pool the adapter removes every `ANTHROPIC_*`,
   `CLAUDE_CODE_USE_*` and `CLAUDE_CODE_OAUTH_TOKEN` variable from Claude's
   environment, and `CLAUDE_CONFIG_DIR` is the seat's. A seat that reports paid
-  use past its plan is recorded as out. No billing setting is read or changed:
+  use is out for both engines as soon as it says so: until its plan window
+  resets, or for seven days (the longest window) when it names none. Until the
+  pool has recorded that, the adapter keeps it in its state directory and the
+  session does not run, also after a restart. No billing setting is read or changed:
   whether a seat may go past its plan is set in the organization.
 - **Nothing to read:** the adapter's log and the core name a seat by its slot.
   The account behind it stays inside the broker's process.
