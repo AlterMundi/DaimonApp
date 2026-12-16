@@ -232,7 +232,8 @@ pub enum ControllerReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerRefusal {
-    /// The capability belongs to an older session revision.
+    /// The capability belongs to an older session revision, or the call
+    /// names a turn of the session that already ended.
     StaleCapability,
     /// The adapter did not declare `controller_tools`.
     NotDeclared,
@@ -247,8 +248,8 @@ pub enum ControllerRefusal {
     /// human stopped the conversation after the chain began, or the goal
     /// that authorized it was withdrawn or changed (#1634).
     ChainRevoked,
-    /// The conversation is paused by the loop brake, or its goal is paused:
-    /// a human message or decision comes first (1.4, #1636).
+    /// The human stopped the conversation, the loop brake paused it, or its
+    /// goal is paused: a human message or decision comes first (1.4, #1636).
     Paused,
 }
 

@@ -320,3 +320,105 @@ fn a_consultation_request_lends_no_authority_at_the_destination() {
     let next = opened(&consult(&mut s, &alpha, &ret, "c3"));
     assert_eq!(consultation(&s, &next).from, c("c1"));
 }
+
+/// A call of c's session: with its capability (no turn), or naming a turn.
+fn call(
+    s: &mut Sim,
+    conv: &str,
+    sid: &SessionId,
+    turn: Option<&TurnId>,
+    op: ControllerOp,
+) -> ControllerReply {
+    if turn.is_none() {
+        let token = s.core.controller_token(&c(conv)).unwrap();
+        let t = s.t();
+        let reply = s.core.controller(t, &token, op).unwrap();
+        s.drain();
+        return reply;
+    }
+    s.event(
+        sid,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k-call"),
+            turn: turn.cloned(),
+            op,
+        },
+    );
+    match s.take_request(sid, |r| matches!(r, Request::Controller { .. })) {
+        Some(Request::Controller { reply, .. }) => reply,
+        other => panic!("no controller reply: {other:?}"),
+    }
+}
+
+fn ask_gamma(scope: ConsultScope) -> ControllerOp {
+    ControllerOp::Consult {
+        to: c("c3"),
+        question: "and you?".into(),
+        scope,
+        visibility: Visibility::Private,
+    }
+}
+
+/// While a session answers an arbiter request it neither forwards nor
+/// touches a goal, whether its call names the turn, none or an unknown one.
+#[test]
+fn an_arbiter_request_limits_every_call_of_the_session() {
+    let (mut s, alpha, beta) = rig();
+    let t = s.t();
+    s.core.set_reachable(t, &c("c2"), vec![c("c3")]).unwrap();
+    s.say("c1", "let Beta decide");
+    let (asking, _) = s.start(&alpha);
+    let to_beta = ControllerOp::Consult {
+        to: c("c2"),
+        question: "decide".into(),
+        scope: ConsultScope::Arbiter,
+        visibility: Visibility::Private,
+    };
+    opened(&call(&mut s, "c1", &alpha, Some(&asking), to_beta));
+    let (turn, _) = s.start(&beta);
+    let unknown = TurnId::new("t-unknown");
+    for named in [Some(&turn), None, Some(&unknown)] {
+        for op in [
+            ask_gamma(ConsultScope::Conversation),
+            ControllerOp::GoalSet {
+                objective: "mine".into(),
+            },
+            ControllerOp::GoalClear,
+        ] {
+            assert_eq!(
+                call(&mut s, "c2", &beta, named, op),
+                ControllerReply::Refused {
+                    reason: ControllerRefusal::OutOfScope
+                },
+                "{named:?}"
+            );
+        }
+    }
+    assert_eq!(to_gamma(&s), 0);
+    assert!(s.obs().goals.is_empty());
+}
+
+/// A finished human turn gives no authority, neither between turns nor
+/// while a later human turn runs after a stop and a resume; that later turn
+/// gives its own.
+#[test]
+fn an_ended_turn_gives_no_authority() {
+    let (mut s, alpha, _) = rig();
+    s.say("c1", "first");
+    let old = s.serve(&alpha, "done");
+    let t = s.t();
+    s.core.stop(t, &c("c1"), &human()).unwrap();
+    s.core.resume(t, &c("c1")).unwrap();
+    s.drain();
+    let stale = ControllerReply::Refused {
+        reason: ControllerRefusal::StaleCapability,
+    };
+    let op = || ask_gamma(ConsultScope::Conversation);
+    assert_eq!(call(&mut s, "c1", &alpha, Some(&old), op()), stale);
+    let second = s.say("c1", "second");
+    let (turn, _) = s.start(&alpha);
+    assert_eq!(call(&mut s, "c1", &alpha, Some(&old), op()), stale);
+    assert_eq!(to_gamma(&s), 0);
+    let cid = opened(&call(&mut s, "c1", &alpha, Some(&turn), op()));
+    assert_eq!(consultation(&s, &cid).original, Some(second));
+}

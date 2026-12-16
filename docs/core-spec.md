@@ -695,7 +695,11 @@ a consultation opened while none runs is a round of its own, refused
 `paused` once a bound is spent. The outcome of a continuation that began
 before the count started again (a correction reached it) is not counted. A
 session neither replaces nor clears a paused goal (`paused`): the human
-resumes it first. Time is not counted, so a wait that runs no turn is never
+resumes it first. In a stopped or stopping conversation it neither consults
+nor changes the goal at all (`paused`). The limits of the turn that runs (an
+arbiter's) hold for every call of its session; its authority only for a call
+that names it, and one that names an ended turn is refused
+`stale_capability`. Time is not counted, so a wait that runs no turn is never
 cut. A turn that waits inside is another matter: its deadline
 (`turn_deadline_ms`, 10 minutes) is independent of the brake, so a long wait
 ends its turn and is woken by an event. The adapter,

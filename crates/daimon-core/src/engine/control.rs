@@ -586,13 +586,18 @@ impl Core {
         let Some(conv) = self.state.conversations.get(&session.conversation).cloned() else {
             return refused(ControllerRefusal::StaleCapability);
         };
-        let turn = turn
-            .and_then(|t| self.state.turns.get(t).cloned())
-            .filter(|t| t.session == *sid);
+        // The turn that runs sets the limits of every call, whatever turn the
+        // call names; only a call that names it has its authority.
+        let live = self.live_turn(sid);
+        let named = live.as_ref().filter(|t| turn == Some(&t.id));
+        let ended = named.is_none()
+            && turn
+                .and_then(|t| self.state.turns.get(t))
+                .is_some_and(|t| t.session == *sid);
         // An arbiter (or a turn answering an arbiter consultation) answers
         // once: no goal and no forwarding.
         let arbiter_turn = conv.arbiter
-            || turn.as_ref().is_some_and(|t| {
+            || live.as_ref().is_some_and(|t| {
                 t.originals.iter().any(|o| {
                     self.state
                         .originals
@@ -602,6 +607,18 @@ impl Core {
                         .is_some_and(|c| c.scope == ConsultScope::Arbiter && c.to == conv.id)
                 })
             });
+        if op != ControllerOp::GoalGet {
+            if ended {
+                return refused(ControllerRefusal::StaleCapability);
+            }
+            if arbiter_turn {
+                return refused(ControllerRefusal::OutOfScope);
+            }
+            // Stopped, or stopping: only the human's controls act.
+            if conv.stop.is_some() {
+                return refused(ControllerRefusal::Paused);
+            }
+        }
         // A pause is the human's: the session neither replaces nor closes a
         // paused goal, it waits for the decision to resume it.
         let goal_paused = self
@@ -615,9 +632,6 @@ impl Core {
         match op {
             ControllerOp::GoalGet => ok(Some(goal_view(self.state.goals.get(&conv.id))), None),
             ControllerOp::GoalSet { objective } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
-                }
                 if goal_paused {
                     return refused(ControllerRefusal::Paused);
                 }
@@ -633,9 +647,6 @@ impl Core {
                 }
             }
             ControllerOp::GoalClear => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
-                }
                 if goal_paused {
                     return refused(ControllerRefusal::Paused);
                 }
@@ -653,18 +664,15 @@ impl Core {
                 scope,
                 visibility,
             } => {
-                if arbiter_turn {
-                    return refused(ControllerRefusal::OutOfScope);
-                }
                 if !conv.reachable.contains(&to) || !self.state.conversations.contains_key(&to) {
                     return refused(ControllerRefusal::Unreachable);
                 }
-                let (original, goal) = match turn.as_ref().map(|t| self.chain_authority(&conv, t)) {
+                let (original, goal) = match named.map(|t| self.chain_authority(&conv, t)) {
                     Some(Authority::Revoked) => {
                         return refused(ControllerRefusal::ChainRevoked);
                     }
                     Some(Authority::None) => {
-                        if turn.as_ref().is_some_and(|t| t.kind == TurnKind::Originals) {
+                        if named.is_some_and(|t| t.kind == TurnKind::Originals) {
                             return refused(ControllerRefusal::NoOriginal);
                         }
                         (None, None)
@@ -673,10 +681,8 @@ impl Core {
                     Some(Authority::Goal(revision, author)) => (None, Some((revision, author))),
                     None => (None, None),
                 };
-                // The named turn only gives authority. The loop brake charges
-                // the turn that runs, whatever the call says of itself; one
-                // made while none runs is refused once a bound is spent.
-                let live = self.live_turn(sid);
+                // The loop brake charges the turn that runs; a call made while
+                // none runs is refused once a bound is spent.
                 if live.is_none() && self.loop_braked(&conv) {
                     self.pause_spent(&conv.id);
                     return refused(ControllerRefusal::Paused);

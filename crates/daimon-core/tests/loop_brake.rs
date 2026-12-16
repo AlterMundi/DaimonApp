@@ -649,6 +649,57 @@ fn a_session_does_not_undo_the_humans_pause() {
     set_own_goal(&mut s);
 }
 
+/// A stopped conversation starts nothing and sets no goal by itself, with or
+/// without an earlier goal, also while the stop waits for the running turn.
+/// It can still read its goal.
+#[test]
+fn a_stopped_session_changes_nothing() {
+    for (goal, running) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = sim(caps());
+        let sid = s.conversation("c1", "alpha");
+        let beta = consultable(&mut s);
+        s.say("c1", "start");
+        s.serve(&sid, "started");
+        if goal {
+            let t = s.t();
+            s.core
+                .set_goal(t, &c("c1"), "write".into(), human())
+                .unwrap();
+            s.drain();
+        }
+        let turn = running.then(|| {
+            s.say("c1", "work");
+            s.start(&sid).0
+        });
+        let t = s.t();
+        s.core.stop(t, &c("c1"), &human()).unwrap();
+        s.drain();
+        let set = || ControllerOp::GoalSet {
+            objective: "my own idea".into(),
+        };
+        for what in [consult_c2(), set(), ControllerOp::GoalClear] {
+            let refused = ControllerReply::Refused {
+                reason: ControllerRefusal::Paused,
+            };
+            assert_eq!(by_token(&mut s, what.clone()), refused);
+            if let Some(turn) = &turn {
+                assert_eq!(op(&mut s, &sid, turn, what), refused);
+            }
+        }
+        let read = by_token(&mut s, ControllerOp::GoalGet);
+        assert!(matches!(read, ControllerReply::Ok { .. }), "{read:?}");
+        assert!(s.obs().consultations.is_empty());
+        assert!(s.take_prepare(&beta).is_none());
+        let goals = s.obs().goals;
+        assert_eq!(goals.len(), usize::from(goal));
+        assert!(
+            goals
+                .iter()
+                .all(|g| g.objective == "write" && g.status == GoalStatus::Paused)
+        );
+    }
+}
+
 /// A human's correction arrives during a continuation, which then ends
 /// without a tool: whether the harness took the correction or not, that
 /// turn began before it and is not the first idle one after it.

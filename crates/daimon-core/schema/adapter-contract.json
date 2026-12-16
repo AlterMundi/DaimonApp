@@ -851,7 +851,7 @@
       "oneOf": [
         {
           "const": "stale_capability",
-          "description": "The capability belongs to an older session revision.",
+          "description": "The capability belongs to an older session revision, or the call\nnames a turn of the session that already ended.",
           "type": "string"
         },
         {
@@ -881,7 +881,7 @@
         },
         {
           "const": "paused",
-          "description": "The conversation is paused by the loop brake, or its goal is paused:\na human message or decision comes first (1.4, #1636).",
+          "description": "The human stopped the conversation, the loop brake paused it, or its\ngoal is paused: a human message or decision comes first (1.4, #1636).",
           "type": "string"
         }
       ]
