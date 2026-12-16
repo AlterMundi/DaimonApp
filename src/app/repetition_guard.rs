@@ -459,6 +459,25 @@ mod tests {
         )
     }
 
+    /// A correction's marked reply never becomes a message of its own: without
+    /// that correction's record Gateway retains nothing.
+    #[tokio::test]
+    async fn a_correction_s_reply_is_not_ordinary_console_output() {
+        let (app, _db, _key) = console_app().await;
+        let offer = async |meta: String| {
+            let source = uuid::Uuid::new_v4().to_string();
+            let command = post_meta("Sí.", &source, &meta);
+            super::super::stopping::command(&app, 100, &command, None).await
+        };
+        let steer = format!("steer={}", uuid::Uuid::new_v4());
+        assert!(offer(steer.clone()).await.is_err());
+        let reply = offer(format!("{steer},session={}", uuid::Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({"queued":false,"receipt":"none"}));
+        assert_eq!(offer(String::new()).await.unwrap()["receipt"], "new");
+    }
+
     #[tokio::test]
     async fn human_input_between_the_trip_and_the_stop_skips_every_action() {
         let (app, db, key) = console_app().await;
