@@ -15,7 +15,8 @@ use daimon_core::contract::{
 use daimon_core::ids::{AttemptId, HumanId, OriginalId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
     Audience, ConsultScope, ConsultationState, Delivery, DeliveryKind, EarlyStop, InputKind,
-    InterruptCause, Phase, RefusalReason, ResultPart, Surface, TurnResult, Visibility,
+    InterruptCause, Phase, RefusalReason, ResultPart, ReturnAddress, Surface, TurnResult,
+    Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -117,11 +118,16 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
 
 /// Alpha `c1` consults Beta `c2` for a human's message and ends its turn.
 fn consulted(s: &mut Sim) -> (SessionId, SessionId) {
+    consulted_for(s, |s| s.say("c1", "ask beta"))
+}
+
+/// The same for a message the caller sends to Alpha.
+fn consulted_for(s: &mut Sim, ask: impl FnOnce(&mut Sim) -> OriginalId) -> (SessionId, SessionId) {
     let alpha = s.conversation("c1", "alpha");
     let beta = s.conversation("c2", "alpha");
     let t = s.t();
     s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
-    s.say("c1", "ask beta");
+    ask(s);
     let (turn, _) = s.start(&alpha);
     s.event(
         &alpha,
@@ -403,4 +409,55 @@ fn every_notice_about_a_private_original_stays_private() {
         s.outcome(&sid, &turn, result);
         told_in_private(&s, &own, case);
     }
+}
+
+/// Review of #1675, round 3: the return of a private question is an
+/// original by a conversation, but still private. A quota notice about it
+/// goes where the question was asked, not to a later public message's chat.
+#[test]
+fn a_quota_notice_about_a_private_return_goes_where_the_question_was_asked() {
+    let mut s = Sim::new();
+    let only = Audience::Human {
+        id: HumanId::new("200"),
+    };
+    let mut question = None;
+    let (alpha, beta) = consulted_for(&mut s, |s| {
+        let id = s.say_as(
+            "c1",
+            "ask beta",
+            Surface::Web,
+            InputKind::Text,
+            human(),
+            only.clone(),
+        );
+        question = Some(id.clone());
+        id
+    });
+    s.serve(&beta, "Beta's answer");
+    let (turn, inputs) = s.start(&alpha);
+    let returned = inputs[0].original.clone();
+    assert_ne!(Some(&returned), question.as_ref());
+    s.say("c1", "public");
+    s.outcome(
+        &alpha,
+        &turn,
+        TurnResult::Interrupted {
+            cause: InterruptCause::QuotaAfterWork { observed_spend: 7 },
+        },
+    );
+    let about = |d: &Delivery| d.covers.contains(&returned);
+    let told: Vec<Delivery> = s.obs().deliveries.into_iter().filter(about).collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].kind, DeliveryKind::Notice);
+    assert_eq!(told[0].audience, only);
+    assert_eq!(
+        told[0].destination,
+        ReturnAddress {
+            surface: Surface::Web,
+            conversation: "c1@Web".into(),
+            message: Some("m1".into()),
+        }
+    );
+    let telegram = s.core.pending_deliveries(Surface::Telegram);
+    assert!(!telegram.iter().any(about), "{telegram:?}");
 }

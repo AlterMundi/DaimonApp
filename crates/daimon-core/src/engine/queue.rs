@@ -539,8 +539,8 @@ impl Core {
     }
 
     /// Queues a core notice at the conversation's home, or about a private
-    /// original where it was asked, not where someone wrote last. False: it
-    /// has no address.
+    /// item (a message, or the return of one's question) at that item's own
+    /// address, not where someone wrote last. False: it has no address.
     pub(crate) fn notice_home(
         &mut self,
         conversation: &ConversationId,
@@ -550,7 +550,7 @@ impl Core {
         let private = covers
             .iter()
             .filter_map(|o| self.state.originals.get(o))
-            .find(|o| o.author.is_human() && matches!(o.audience, Audience::Human { .. }))
+            .find(|o| matches!(o.audience, Audience::Human { .. }))
             .map(|o| o.return_address.clone());
         let Some(home) = private.or_else(|| self.home_address(conversation)) else {
             return false;
