@@ -2,7 +2,7 @@
 //! server, which outlives any one worker. Hooks reach the adapter through
 //! the bridge socket; the transcript is followed for drafts and answers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::Sender;
@@ -30,6 +30,10 @@ pub struct Console {
     since_prompt: String,
     /// The answer a stop hook gave before the transcript did.
     from_stop: Option<String>,
+    /// The tool calls without a result yet, and whether a tool's hook ended
+    /// the turn: it is over once they are.
+    calls: HashSet<String>,
+    hook_stopped: bool,
     seq: u64,
     ticks: u32,
 }
@@ -461,6 +465,9 @@ impl Console {
                 Some("user") if e["message"]["content"][0]["type"] == "tool_result" => {
                     let ended =
                         transcript::tools(&e["message"]["content"], "tool_result", "tool_use_id");
+                    for id in &ended {
+                        self.calls.remove(id);
+                    }
                     out.extend(ended.into_iter().map(Native::ToolEnd));
                 }
                 Some("user") if text.starts_with("[Request interrupted") => {
@@ -468,7 +475,17 @@ impl Console {
                 }
                 Some("user") if !text.trim().is_empty() => {
                     self.since_prompt.clear();
+                    self.calls.clear();
+                    self.hook_stopped = false;
                     out.push(Native::Prompted(text));
+                }
+                // A Stop hook leaves the same record, after the answer.
+                Some("attachment") => {
+                    let a = &e["attachment"];
+                    let of_a_tool = a["hookEvent"]
+                        .as_str()
+                        .is_some_and(|h| h.contains("ToolUse"));
+                    self.hook_stopped |= of_a_tool && a["type"] == "hook_stopped_continuation";
                 }
                 Some("assistant") if e["isApiErrorMessage"] == true => {
                     let low = text.to_lowercase();
@@ -490,6 +507,7 @@ impl Console {
                     if !tools.is_empty() {
                         let tokens = e["message"]["usage"]["output_tokens"].as_u64().unwrap_or(0);
                         out.push(Native::Work(Spend { tokens, seconds: 0 }));
+                        self.calls.extend(tools.iter().cloned());
                         out.extend(tools.into_iter().map(Native::ToolStart));
                     }
                     let has_text = !text.trim().is_empty();
@@ -507,6 +525,10 @@ impl Console {
                     }
                 }
                 _ => {}
+            }
+            if self.hook_stopped && self.calls.is_empty() {
+                self.hook_stopped = false;
+                out.push(Native::Ended(transcript::hook_stopped()));
             }
         }
         out

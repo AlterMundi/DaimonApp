@@ -386,7 +386,7 @@ impl Fixture {
                 identity,
                 native_session,
                 seed,
-                config,
+                *config,
                 &recovering,
             ),
             Request::Prepare { turn, inputs } => self.prepare(turn, inputs),

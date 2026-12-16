@@ -148,6 +148,7 @@ impl Core {
             conversation: incoming.conversation.clone(),
         });
         self.tell_missed_pause(&incoming.conversation);
+        self.human_waits(&id);
         Ok(Received {
             original: id,
             duplicate: false,
@@ -300,10 +301,10 @@ impl Core {
                 identity: format!("{}@{}", conv.embodiment.being, conv.embodiment.embodiment),
                 native_session: session.native_session.clone(),
                 seed: session.seed.clone(),
-                config: crate::contract::AdapterConfig {
+                config: Box::new(crate::contract::AdapterConfig {
                     outputs: self.outputs(&session.id),
                     ..self.config.adapter.clone()
-                },
+                }),
                 recovering,
             },
         );
@@ -344,25 +345,25 @@ impl Core {
         ) {
             return;
         }
-        let still = self
-            .state
-            .originals
-            .values()
-            .find(|o| {
-                o.conversation == s.conversation && matches!(o.phase, Phase::Uncertain { .. })
-            })
-            .map(|o| o.id.clone());
-        s.state = match still {
-            Some(original) => SessionState::Fenced {
-                reason: FenceReason::Uncertain { original },
-            },
-            None => SessionState::Open,
-        };
+        s.state = self.served(&s.conversation);
         self.put_session(s);
         self.emit(EventKind::SessionState {
             session: sid.clone(),
             state: "refreshed".into(),
         });
+    }
+
+    /// The state of a conversation's session that its harness opened: an
+    /// original left uncertain holds it.
+    pub(crate) fn served(&self, conversation: &ConversationId) -> SessionState {
+        let left = self.state.originals.values().find(|o| {
+            &o.conversation == conversation && matches!(o.phase, Phase::Uncertain { .. })
+        });
+        left.map_or(SessionState::Open, |o| SessionState::Fenced {
+            reason: FenceReason::Uncertain {
+                original: o.id.clone(),
+            },
+        })
     }
 
     pub(crate) fn held(&self, conv: &ConversationId, sid: &SessionId) -> bool {
@@ -495,7 +496,7 @@ impl Core {
             originals: batch.to_vec(),
             state: TurnState::Preparing,
             started_at: self.now,
-            deadline: self.turn_deadline(self.now),
+            deadline: self.now.plus(self.config.prepare_deadline_ms),
             interrupt_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),

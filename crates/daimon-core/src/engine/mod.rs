@@ -58,6 +58,11 @@ pub struct CoreConfig {
     pub turn_max_ms: u64,
     /// How long after an interrupt request the core ends the worker.
     pub interrupt_grace_ms: u64,
+    /// How long a worker may take to get a turn ready. One that does not is
+    /// ended, and the turn, which nobody has seen, is given back: its
+    /// originals are retained and sent again (#1667). A committed turn is
+    /// never bounded by it.
+    pub prepare_deadline_ms: u64,
     /// Retry delay of a `retained_unsent` original without a reset time,
     /// after its first refusal. It doubles with each further refusal of the
     /// same original, up to `retry_backoff_max_ms`, so a cause that never
@@ -105,6 +110,7 @@ impl Default for CoreConfig {
             turn_deadline_ms: 30 * 60 * 1000,
             turn_max_ms: 12 * 60 * 60 * 1000,
             interrupt_grace_ms: 5_000,
+            prepare_deadline_ms: 3 * 60 * 1000,
             retry_backoff_ms: 30_000,
             retry_backoff_max_ms: 60 * 60 * 1000,
             consultation_deadline_ms: 30 * 60 * 1000,
@@ -279,6 +285,16 @@ pub(crate) struct Link {
     pub ending: bool,
 }
 
+/// A session that does not open (#1665).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Failures {
+    pub count: u32,
+    /// When it is tried again, with a new worker.
+    pub retry_at: Option<Timestamp>,
+    /// Its human was told.
+    pub told: bool,
+}
+
 impl Link {
     pub fn caps(&self) -> Capabilities {
         self.descriptor
@@ -294,6 +310,8 @@ pub struct Core {
     store: Store,
     pub(crate) config: CoreConfig,
     pub(crate) links: BTreeMap<SessionId, Link>,
+    /// The sessions that did not open, and how often in a row (not stored).
+    pub(crate) failures: BTreeMap<SessionId, Failures>,
     /// Writer evidence taken by [`Core::end_writer`] for a handover in
     /// progress (not stored: a restart takes it again).
     pub(crate) handover_evidence: BTreeMap<ConversationId, handover::WriterYield>,
@@ -446,6 +464,7 @@ impl Core {
             store,
             config,
             links: BTreeMap::new(),
+            failures: BTreeMap::new(),
             handover_evidence: BTreeMap::new(),
             yield_requested: BTreeMap::new(),
             effects: Vec::new(),
@@ -530,6 +549,7 @@ impl Core {
         }
         let mark = self.effects.len();
         let links = self.links.clone();
+        let failures = self.failures.clone();
         let evidence = self.handover_evidence.clone();
         let requested = self.yield_requested.clone();
         self.depth = 1;
@@ -557,6 +577,7 @@ impl Core {
             self.events.clear();
             self.dirty.clear();
             self.links = links;
+            self.failures = failures;
             self.handover_evidence = evidence;
             self.yield_requested = requested;
             self.state = State::load(&self.store)?;

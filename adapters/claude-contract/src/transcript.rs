@@ -4,8 +4,19 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
-use daimon_adapter_kit::Journal;
+use daimon_adapter_kit::{End, Journal};
+use daimon_core::model::EarlyStop;
 use serde_json::Value;
+
+/// A tool's hook ended the turn (`continue: false`, as a loop guard does):
+/// no Stop hook and no last word follow, and the session can go on (#1665).
+pub fn hook_stopped() -> End {
+    End::Incomplete(EarlyStop {
+        reason: "hook_stopped".into(),
+        can_continue: true,
+        ..EarlyStop::default()
+    })
+}
 
 /// The text of a message's content (a string or text blocks).
 pub fn text(content: &Value) -> String {

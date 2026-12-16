@@ -129,6 +129,16 @@ K51 While another asker has work in the background of Muse, or after a schedule
     (#1631).
 K52 Without the subscription account no Muse session opens, starts or moves:
     what is left in one can run before any prompt (#1631).
+K53 A console outlives its killed worker: the next one follows its turn for as
+    long as it shows work, answers its tools, tells the core, and reports the
+    answer of that turn and not of an earlier one. A Stop reaches it, and a core
+    that goes away meanwhile does not cut it (#1667).
+K54 The owner's standing identity reaches the harness whole, and the adapter
+    attests the name. A revision that is not valid fences no session: the last
+    valid one is served, with one notice, and one when it is valid (#1605).
+K55 A tool's hook ends the console's turn (a loop guard): no Stop hook and no
+    answer follow. Once the calls beside it are over the turn is reported as
+    stopped early, and the same session goes on (#1665).
 K60 The 3D package a Muse turn saved goes out with its outcome, each file as it
     was and once, though the workspace is gone or another process recovers the
     turn (#1555).
@@ -1689,7 +1699,7 @@ def k43():
         assert [len(r['history']) for r in a.records()] == [4, 2], a.records()
 
         # A new session whose first prompt never came is not gone on with.
-        a.put('muse-account.json', {'state': 'apiKey'})
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
         assert renewed('t7', 'Seventh') == UNAVAILABLE, a.seen
         (a.state / 'muse-account.json').unlink()
         a.open(native, plain)
@@ -1697,7 +1707,7 @@ def k43():
         assert sorted(len(r['history']) for r in a.records()) == [0, 3, 4], a.records()
         (a.state / 'muse-finds-empty').touch()
         a.open(native, lean)
-        a.put('muse-account.json', {'state': 'apiKey'})
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
         assert renewed('t9', 'Ninth') == UNAVAILABLE, a.seen
         (a.state / 'muse-account.json').unlink()
         a.open(native, plain)
@@ -1975,6 +1985,165 @@ def k52():
         assert a.record()['opened'] == opened, 'opened in another workspace'
 
 
+def k53():
+    def followed(text, body, wait=2000):
+        """A console answered t1 and runs t2 when its worker is killed."""
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k53-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        workers = []
+
+        def worker(**request):
+            w = Worker('claude-console', state, 'h', ['--option', f'recover-wait-ms={wait}', '--option', 'alive-every-ms=200'])
+            workers.append(w)
+            w.send({**open_req(str(ws)), **request})
+            return w
+        try:
+            a = worker()
+            native = a.wait('opened', 30)['native_session']
+            submit(a, 't1', 'First [fixture:reply=The first answer]')
+            assert a.wait('outcome', 20), 'no first answer'
+            submit(a, 't2', text)
+            end = time.time() + 10
+            while not (root / 'state' / 'soak-events.jsonl').exists():
+                assert time.time() < end, 'the turn did not start'
+                time.sleep(0.05)
+            a.p.kill()
+            a.p.wait()
+            body(lambda: worker(native_session=native, recovering=['t2']), state)
+        finally:
+            for w in workers:
+                if w.p.poll() is None:
+                    w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+    def answer(got, state):
+        outcome = got and got['recovered'][0]['outcome']
+        assert outcome and outcome['result'] == 'completed', f'cut: {got}'
+        assert len(ends(state)) == 1, f'run twice: {ends(state)}'
+        return [p['text'] for p in outcome['parts']]
+
+    def works(following, state):
+        b, seen = following(), []
+        got = b.wait('opened', 30, seen)
+        said = answer(got, state)
+        assert said[-1] == 'The second answer' and 'The first answer' not in said, said
+        assert [e for e in seen if e.get('event') == 'work' and e['turn'] == 't2'], 'its work was not told'
+        assert not [e for e in seen if e.get('event') == 'external_original'], seen
+    followed('Second [fixture:soak=k53,work_first=speak,work_after=1200,tool_ms=4000,reply=The second answer]', works)
+
+    def stopped(following, state):
+        b = following()
+        b.send({'op': 'interrupt', 'turn': 't2'})
+        assert b.wait('opened', 15), 'a Stop waits for the turn it stops'
+        assert not ends(state)
+    followed('Second [fixture:soak=k53,slow=25000]', stopped, wait=30000)
+
+    def core_again(following, state):
+        b = following()
+        time.sleep(1)
+        b.p.stdin.close()
+        assert answer(following().wait('opened', 30), state) == ['The second answer']
+    followed('Second [fixture:soak=k53,slow=5000,reply=The second answer]', core_again, wait=15000)
+
+
+def k54():
+    words = 'I am Kit.\nI keep "quotes" and $(signs) as they are.'
+    for route in ('codex', 'claude-sdk', 'claude-console', 'acp-qwen'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, 'h')
+        try:
+            w.send({**open_req(str(ws)), 'config': {'routes': [], 'placeholders': [], 'standing_identity': words}})
+            got = w.wait('opened', 30)
+            assert got and got['identity']['identity'] == 'k@body', f'{route}: {got}'
+            runs(w, 't1')
+            record = json.loads(next(pathlib.Path(state).glob('native-*.json')).read_text())
+            given = record['history'][0]['text'] if route == 'acp-qwen' else record['identity']
+            assert words in given, f'{route}: {given}'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k54_entry():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k54-'))
+    cmd, file = entry_config(root, []), root / 'identity.md'
+    config = json.loads((root / 'entry.json').read_text())
+    (root / 'entry.json').write_text(json.dumps({**config, 'standing_identity': str(file)}))
+    file.write_text('I am Kit.')
+    file.chmod(0o600)
+    subprocess.run([str(pathlib.Path(TARGET) / 'daimon-engine-flag'), str(root / 'flag.sqlite'), 'assign', '100:8', 'new'],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    def served(check):
+        """Starts the entry; `check` gets its health and its core's view."""
+        (root / 'ready.json').unlink(missing_ok=True)
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end, seen = time.time() + 40, None
+            while time.time() < end:
+                time.sleep(0.2)
+                if (root / 'ready.json').exists() and (root / 'ready.json').read_text().endswith('\n'):
+                    url = 'http://' + json.loads((root / 'ready.json').read_text())['status'] + '/v1/'
+                    seen = [json.load(urllib.request.urlopen(url + v, timeout=5)) for v in ('health', 'observe')]
+                    if check(*seen):
+                        return
+            raise AssertionError(f'not reached: {seen}')
+        finally:
+            p.kill()
+            p.wait()
+
+    def told(view):
+        return [d['text'] for d in view['deliveries'] if 'standing identity' in d['text']]
+
+    def open_now(view):
+        return view['conversations'][0]['session_state'] == 'open'
+
+    def given():
+        return json.loads(next((root / 'entry' / 'adapter').glob('native-*.json')).read_text())['identity']
+
+    try:
+        served(lambda health, view: health['standing_identity'] == 'valid' and open_now(view) and not told(view))
+        file.write_text('x' * (16 * 1024 + 1))
+        for _ in range(2):  # one notice, also after a restart
+            served(lambda health, view: 'over the limit' in health['standing_identity'] and open_now(view)
+                   and len(told(view)) == 1)
+        file.write_text('I am Kit again.')
+        served(lambda health, view: health['standing_identity'] == 'valid' and len(told(view)) == 2
+               and given() == 'I am Kit again.')
+    finally:
+        subprocess.run(['pkill', '-f', str(root)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def k55():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k55-'))
+    state, ws = root / 'state', root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-console', str(state), 'h')
+    try:
+        w.send(open_req(str(ws)))
+        assert w.wait('opened', 30)
+        submit(w, 't1', 'Try it [fixture:hook_stop]')
+        out = w.wait('outcome', 15)
+        assert out, 'the turn never ends'
+        assert (state / 'hook-stopped').exists(), 'it ended while a tool ran'
+        assert [p['text'] for p in out['result']['parts']] == ['I try once more'], out
+        assert out.get('stopped_early') == {'reason': 'hook_stopped', 'can_continue': True}, out
+        submit(w, 't2', 'Go on')
+        out = w.wait('outcome', 15)
+        assert out and out['turn'] == 't2' and 'remember 1 earlier' in out['result']['parts'][0]['text'], out
+        assert not out.get('stopped_early'), out
+    finally:
+        w.close()
+        subprocess.run(['pkill', '-f', str(state)], check=False)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def package(job):
     """What the person gets of a job: name, type and content."""
     return [(f'muse-3d-{job}.glb', 'model/gltf-binary', f'model.glb of {job}'),
@@ -2225,6 +2394,10 @@ def main():
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
                      ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
                      ('K52 Muse opens nothing without the subscription account', k52),
+                     ('K53 the turn of a console whose worker died is followed to its end', k53),
+                     ('K54 a harness gets its owner\'s standing identity, the core its name', k54),
+                     ('K54 an invalid standing identity holds nothing and is told once', k54_entry),
+                     ('K55 a console turn that a tool hook ends stopped early', k55),
                      ('K60 the 3D package of a Muse turn goes out with its outcome', k60),
                      ('K61 a Muse package no outcome can carry is told', k61),
                      ('K62 a message with a picture is not steered', k62),

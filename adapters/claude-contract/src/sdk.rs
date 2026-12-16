@@ -608,7 +608,9 @@ impl Sdk {
                 }
                 out.extend(ids.into_iter().filter_map(|id| self.settled(id, true)));
                 out.extend(self.release(false));
-                let end = if v["is_error"] != true && v["subtype"] == "success" {
+                let end = if v["terminal_reason"] == "hook_stopped" && !self.interrupting {
+                    transcript::hook_stopped()
+                } else if v["is_error"] != true && v["subtype"] == "success" {
                     End::Completed
                 } else if self.interrupting {
                     End::Interrupted
@@ -632,7 +634,7 @@ impl Sdk {
                 if let Some(pool) = self.pool.as_mut() {
                     pool.record();
                 }
-                if end == End::Completed {
+                if matches!(end, End::Completed | End::Incomplete(_)) {
                     out.extend(self.said(&v["result"]));
                 }
                 self.last.clear();
