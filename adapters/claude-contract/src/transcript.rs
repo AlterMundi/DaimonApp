@@ -21,6 +21,17 @@ pub fn text(content: &Value) -> String {
     }
 }
 
+/// The ids of a message's tool calls (`tool_use`, `id`) or of the calls its
+/// results answer (`tool_result`, `tool_use_id`).
+pub fn tools(content: &Value, kind: &str, id: &str) -> Vec<String> {
+    let blocks = content.as_array().map_or(&[][..], Vec::as_slice);
+    blocks
+        .iter()
+        .filter(|b| b["type"] == kind)
+        .filter_map(|b| b[id].as_str().map(str::to_string))
+        .collect()
+}
+
 /// New complete entries of a transcript since `offset` (updated).
 pub fn read_new(path: &str, offset: &mut u64) -> Vec<Value> {
     let Ok(mut f) = std::fs::File::open(path) else {

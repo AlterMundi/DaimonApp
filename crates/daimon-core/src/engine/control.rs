@@ -76,6 +76,7 @@ impl Core {
                 arbiter: new.arbiter,
                 automatic: crate::model::Automatic::default(),
                 untold_pause: None,
+                kept_texts: Vec::new(),
             });
             Ok(())
         })
@@ -504,7 +505,7 @@ impl Core {
                     originals: Vec::new(),
                     state: TurnState::Running,
                     started_at: self.now,
-                    deadline: self.now.plus(self.config.turn_deadline_ms),
+                    deadline: self.turn_deadline(self.now),
                     interrupt_requested: None,
                     progress: Vec::new(),
                     consultations: Vec::new(),
@@ -1217,7 +1218,8 @@ impl Core {
         })
     }
 
-    /// Deliveries a surface should publish, oldest first.
+    /// Deliveries a surface should publish, oldest first. A late text of a
+    /// stopped or paused conversation waits for the human (#1680).
     pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
         let mut out: Vec<Delivery> = self
             .state
@@ -1226,6 +1228,7 @@ impl Core {
             .iter()
             .filter_map(|id| self.state.deliveries.get(id))
             .filter(|d| d.destination.surface == surface && d.state == DeliveryState::Pending)
+            .filter(|d| !self.late_text_waits(d))
             .cloned()
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
@@ -1233,8 +1236,17 @@ impl Core {
     }
 
     /// Records that a delivery is being handed to the surface. Must be
-    /// committed before the surface call.
+    /// committed before the surface call. Refused for a late text that must
+    /// wait: a Stop may have come after the surface read it.
     pub fn delivery_sending(&mut self, now: Timestamp, id: &DeliveryId) -> Result<(), CoreError> {
+        if self
+            .state
+            .deliveries
+            .get(id)
+            .is_some_and(|d| self.late_text_waits(d))
+        {
+            return Err(CoreError::DeliveryTransition(id.clone()));
+        }
         self.delivery_transition(now, id, |d, now| match d.state {
             DeliveryState::Pending => Some(DeliveryState::Sending { since: now }),
             _ => None,

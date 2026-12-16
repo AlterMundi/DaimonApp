@@ -1,6 +1,6 @@
 //! The contract loop shared by every production adapter.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +20,7 @@ use daimon_core::model::{
 use serde_json::{Value, json};
 
 use crate::args::{self, Args, Mode};
-use crate::journal::{JAttempt, JTurn, Journal};
+use crate::journal::{JAttempt, JLate, JTurn, Journal};
 use crate::{bridge, launch, mcp, render};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
@@ -30,6 +30,9 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// client is gone.
 const CLOSE_SIGNAL: Duration = Duration::from_millis(800);
 const RECOVER_WAIT: Duration = Duration::from_secs(8);
+/// How often a turn that works in silence is told to the core as alive
+/// (`--option alive-every-ms`): well below any turn deadline.
+const ALIVE_EVERY: Duration = Duration::from_secs(30);
 
 /// A message to the adapter loop.
 pub enum Msg {
@@ -116,6 +119,17 @@ pub enum Native {
     /// Work happened (a tool ran) with this spend. Every backend reports it:
     /// a turn without it is told to the core as one that ran no tool.
     Work(Spend),
+    /// A tool started: until its end, its turn is at work however silent.
+    ToolStart(String),
+    /// That tool ended.
+    ToolEnd(String),
+    /// The model or a tool is at work, with nothing to show for it yet.
+    Busy,
+    /// Background work woke the native session: the tool that started it,
+    /// where the harness names it.
+    Woken(Option<String>),
+    /// The last message of the native turn ended; [`Native::Ended`] follows.
+    MessageOver,
     /// The native turn ended.
     Ended(End),
     /// The native turn is ending and asks whether to continue; answer with
@@ -300,6 +314,11 @@ pub trait Backend {
     /// Mirrors the core goal natively. True when it is in effect now; false
     /// when the harness must confirm it first ([`Native::GoalSync`]).
     fn goal_sync(&mut self, _kit: &mut Kit, _goal: &GoalView) -> bool {
+        true
+    }
+    /// A message of the native session outside any turn is new text, to be
+    /// published (#1680). False where it may be old text read again.
+    fn late_text(&self) -> bool {
         true
     }
     /// Called about every 100 ms (harnesses observed by polling).
@@ -565,6 +584,28 @@ impl Active {
             stopped_early: None,
         }
     }
+
+    /// What it had written when it was stopped: the complete messages and
+    /// the unfinished one (a draft may repeat the message it continues).
+    fn written(&self) -> Vec<ResultPart> {
+        let last = self.parts.last().map_or("", String::as_str);
+        let rest = self.draft.strip_prefix(last).unwrap_or(&self.draft);
+        result_parts(
+            self.parts
+                .iter()
+                .map(String::as_str)
+                .chain((!rest.trim().is_empty()).then_some(rest)),
+        )
+    }
+}
+
+fn result_parts<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<ResultPart> {
+    texts
+        .map(|text| ResultPart {
+            text: text.to_string(),
+            audience: None,
+        })
+        .collect()
 }
 
 struct Driver<B: Backend> {
@@ -587,6 +628,23 @@ struct Driver<B: Backend> {
     hook: Option<(String, RequestId)>,
     closing: Option<Instant>,
     gone_told: bool,
+    /// Tools the harness runs now, and whether it showed other activity
+    /// since the core was last told (`alive`).
+    tools: HashSet<String>,
+    busy: bool,
+    alive_at: Instant,
+    /// The turn that started each tool, for the work it leaves behind.
+    started_by: HashMap<String, TurnId>,
+    /// The native session works outside any turn (its own background work
+    /// woke it), and what it writes there.
+    outside: bool,
+    outside_draft: String,
+    /// The turn behind each wake since the last native result outside a turn
+    /// (None: not known).
+    woken: Vec<Option<TurnId>>,
+    /// The turn ended before the native result it is due (at its last message
+    /// or its stop hook).
+    result_due: bool,
 }
 
 /// Runs an adapter (or one of its helpers) with this backend; returns the
@@ -693,6 +751,14 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         hook: None,
         closing: None,
         gone_told: false,
+        tools: HashSet::new(),
+        busy: false,
+        alive_at: Instant::now(),
+        started_by: HashMap::new(),
+        outside: false,
+        outside_draft: String::new(),
+        woken: Vec::new(),
+        result_due: false,
     };
     d.run()
 }
@@ -773,6 +839,14 @@ pub fn credit(
     }
 }
 
+fn emit_late(late: &JLate) {
+    Kit::emit(&AdapterEvent::LateText {
+        id: late.id.clone(),
+        turn: late.turn.clone(),
+        text: late.text.clone(),
+    });
+}
+
 /// The version cache's key for an executable and its configuration: None
 /// when the executable cannot be identified (then the version is asked).
 fn version_key(program: &str, args: &[String], env: &[(String, String)]) -> Option<String> {
@@ -832,7 +906,7 @@ impl<B: Backend> Driver<B> {
     fn run(&mut self) -> i32 {
         loop {
             if let Some(at) = self.closing {
-                let done = self.turn.as_ref().is_none_or(|a| !a.committed);
+                let done = !self.outside && self.turn.as_ref().is_none_or(|a| !a.committed);
                 if done || at.elapsed() > CLOSE_GRACE {
                     return self.finish_close();
                 }
@@ -872,6 +946,30 @@ impl<B: Backend> Driver<B> {
                 }
             }
             self.flush_progress(false);
+            self.alive();
+        }
+    }
+
+    /// Tells the core that a silent turn is at work, or waits for the native
+    /// session's own: a tool runs, or the harness showed activity since the
+    /// last time. A harness that shows neither is left to the core's deadline.
+    fn alive(&mut self) {
+        let every = self
+            .kit
+            .args
+            .option("alive-every-ms")
+            .and_then(|v| v.parse().ok())
+            .map_or(ALIVE_EVERY, Duration::from_millis);
+        if (self.busy || !self.tools.is_empty())
+            && self.alive_at.elapsed() >= every
+            && let Some(a) = self.turn.as_ref().filter(|a| a.committed && !a.recovering)
+        {
+            self.busy = false;
+            self.alive_at = Instant::now();
+            Kit::emit(&AdapterEvent::Work {
+                turn: a.id.clone(),
+                spend: Spend::default(),
+            });
         }
     }
 
@@ -1122,6 +1220,7 @@ impl<B: Backend> Driver<B> {
             },
             recovered,
         });
+        self.journal.late.iter().for_each(emit_late);
     }
 
     /// Late evidence for the turns the core is recovering: a turn the
@@ -1454,8 +1553,73 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    fn in_turn(&self) -> bool {
+        self.turn.as_ref().is_some_and(|a| a.committed && a.echoed)
+    }
+
+    /// The one turn whose background work runs outside any turn, if known.
+    fn origin(&self) -> Option<TurnId> {
+        let first = self.woken.first()?;
+        let one = self.woken.iter().all(|t| t == first);
+        first.clone().filter(|_| one)
+    }
+
+    /// Text outside any turn: it goes to the journal, then to the core.
+    fn late(&mut self, text: String) {
+        if !self.b.late_text() || text.trim().is_empty() {
+            return;
+        }
+        let late = JLate {
+            id: self.kit.next_id("late"),
+            turn: self.origin(),
+            text,
+        };
+        self.journal.push_late(late.clone());
+        self.save();
+        emit_late(&late);
+    }
+
+    /// What the native session did outside any turn is over.
+    fn outside_over(&mut self) {
+        let draft = std::mem::take(&mut self.outside_draft);
+        self.late(draft);
+        self.outside = false;
+    }
+
     fn native(&mut self, e: Native) {
         match e {
+            Native::Text(draft) if !self.in_turn() => {
+                self.seen();
+                self.outside = self.b.late_text();
+                self.outside_draft = draft;
+            }
+            Native::Part(text) if !self.in_turn() => {
+                self.seen();
+                self.outside = self.b.late_text();
+                self.outside_draft.clear();
+                self.late(text);
+            }
+            Native::ToolStart(id) => {
+                self.tools.insert(id.clone());
+                let turn = if self.in_turn() {
+                    self.turn.as_ref().map(|a| a.id.clone())
+                } else {
+                    self.outside = self.b.late_text();
+                    self.origin()
+                };
+                if let Some(turn) = turn {
+                    self.started_by.insert(id, turn);
+                }
+            }
+            Native::ToolEnd(id) => {
+                self.tools.remove(&id);
+                self.busy = true;
+            }
+            Native::Busy => self.busy = true,
+            Native::Woken(tool) => {
+                let turn = tool.and_then(|t| self.started_by.get(&t).cloned());
+                self.woken.push(turn);
+            }
             Native::Prompted(text) => self.prompted(&text),
             Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
             Native::Text(draft) => {
@@ -1499,12 +1663,32 @@ impl<B: Backend> Driver<B> {
                     }
                 }
             }
-            Native::Ended(end) => self.ended(&end),
+            // It ends a turn whose answer is complete. A draft may still be
+            // followed by its whole message, and outside a turn only the
+            // native turn's own end closes what was written.
+            Native::MessageOver => {
+                let complete = |a: &Active| a.draft.is_empty() || a.parts.last() == Some(&a.draft);
+                if self.in_turn() && self.turn.as_ref().is_some_and(complete) {
+                    self.ended(&End::Completed);
+                }
+            }
+            Native::Ended(end) => {
+                let of_a_turn = self.in_turn() || self.result_due;
+                self.ended(&end);
+                self.result_due = false;
+                if !of_a_turn {
+                    self.woken.clear();
+                }
+            }
             Native::StopHook(token) => self.stop_hook(token),
             Native::Gone => {
                 if self.turn.as_ref().is_some_and(|a| a.committed) {
                     self.end_turn(TurnResult::Uncertain);
                 }
+                self.tools.clear();
+                self.outside_over();
+                self.woken.clear();
+                self.result_due = false;
             }
             // An answer for another revision than the current goal's says
             // nothing about it: the current one stays pending.
@@ -1615,20 +1799,15 @@ impl<B: Backend> Driver<B> {
 
     fn completed(&self) -> TurnResult {
         let a = self.turn.as_ref();
-        let mut parts: Vec<String> = a.map(|a| a.parts.clone()).unwrap_or_default();
+        let mut parts: Vec<&str> =
+            a.map_or_else(Vec::new, |a| a.parts.iter().map(String::as_str).collect());
         if parts.is_empty() {
             // No message: the draft, if any. Nothing at all is zero parts, and
             // the core keeps the obligation open (no answer without a part).
-            parts.extend(a.map(|a| a.draft.clone()).filter(|d| !d.trim().is_empty()));
+            parts.extend(a.map(|a| a.draft.as_str()).filter(|d| !d.trim().is_empty()));
         }
         TurnResult::Completed {
-            parts: parts
-                .into_iter()
-                .map(|text| ResultPart {
-                    text,
-                    audience: None,
-                })
-                .collect(),
+            parts: result_parts(parts.into_iter()),
         }
     }
 
@@ -1639,6 +1818,10 @@ impl<B: Backend> Driver<B> {
                 a.stopped_early = Some(stopped.clone());
             }
             return self.ended(&End::Completed);
+        }
+        self.tools.clear();
+        if !self.in_turn() {
+            self.outside_over();
         }
         let Some(a) = self.turn.as_mut() else { return };
         if !a.committed {
@@ -1664,12 +1847,13 @@ impl<B: Backend> Driver<B> {
             }
             End::Interrupted => TurnResult::Interrupted {
                 cause: InterruptCause::Requested,
+                parts: a.written(),
             },
-            End::Quota { worked: w, .. } if *w || worked => TurnResult::Interrupted {
-                cause: InterruptCause::QuotaAfterWork {
+            End::Quota { worked: w, .. } if *w || worked => {
+                TurnResult::interrupted(InterruptCause::QuotaAfterWork {
                     observed_spend: spend,
-                },
-            },
+                })
+            }
             End::Quota { reset, .. } => TurnResult::RefusedBeforeWork {
                 reason: RefusalReason::Quota,
                 reset: reset.map(daimon_core::ids::Timestamp),
@@ -1691,6 +1875,7 @@ impl<B: Backend> Driver<B> {
 
     fn end_turn(&mut self, result: TurnResult) {
         let Some(a) = self.turn.take() else { return };
+        self.result_due = a.echoed;
         let silent = a.recovering || self.closing.is_some();
         let stopped_early = a
             .stopped_early

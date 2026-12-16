@@ -145,6 +145,16 @@ impl Core {
         }
     }
 
+    /// Counts a text written outside any turn. Past the bound the
+    /// conversation pauses, and its later ones wait for the next message.
+    pub(crate) fn count_late_text(&mut self, conversation: &ConversationId) {
+        self.pause_spent(conversation);
+        if let Some(mut c) = self.state.conversations.get(conversation).cloned() {
+            c.automatic.late_texts += 1;
+            self.put_conversation(c);
+        }
+    }
+
     /// The conversation consulted on its own up to the bound: its returns
     /// wait in the queue.
     pub(crate) fn chain_spent(&self, conv: &Conversation) -> bool {
@@ -160,7 +170,10 @@ impl Core {
                 config.idle_limit
             ));
         }
-        let limit = if a.own_goal >= config.automatic_limit || self.chain_spent(conv) {
+        let limit = if a.own_goal >= config.automatic_limit
+            || a.late_texts >= config.automatic_limit
+            || self.chain_spent(conv)
+        {
             config.automatic_limit
         } else if a.continuations >= config.human_goal_limit {
             config.human_goal_limit

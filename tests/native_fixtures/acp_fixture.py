@@ -138,6 +138,8 @@ class Agent:
         delay = float(d.get('slow') or 40) / 1000.0
         start = time.monotonic()
         self.update(sessionUpdate='agent_thought_chunk', content={'type': 'text', 'text': 'Working'})
+        if d.get('long_tool'):
+            self.update(sessionUpdate='tool_call', toolCallId='long', title='sleep', status='in_progress')
         final = False
         while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
@@ -160,6 +162,8 @@ class Agent:
                     self.ok(ev, {'accepted': True})
                 continue
             self.deferred.append(ev)
+        if d.get('long_tool'):
+            self.update(sessionUpdate='tool_call_update', toolCallId='long', status='completed')
         soak_mark(self.state, d, 'first_text')
         soak_mark(self.state, d, 'terminal')
         for i, part in enumerate(compose(text, d, consulted, steered, hook, earlier, memory=self.native.record['history'])):

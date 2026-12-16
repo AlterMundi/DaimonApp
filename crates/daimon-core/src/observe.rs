@@ -10,7 +10,8 @@ use crate::engine::Core;
 use crate::ids::{ConversationId, OriginalId, SessionId, TurnId};
 use crate::model::{
     Attempt, Author, Consultation, Delivery, DeliveryKind, EarlyStop, Goal, Hold, InputKind,
-    LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult, TurnState,
+    KeptText, LoopPause, Obligation, Phase, Receipts, SessionState, Surface, TurnKind, TurnResult,
+    TurnState,
 };
 
 /// Everything observable about the core's state.
@@ -65,6 +66,9 @@ pub struct ConversationView {
     /// Paused by the loop brake, with its reason, until a human message or
     /// a new external result (#1636).
     pub loop_paused: Option<LoopPause>,
+    /// Texts written outside any turn and kept, unpublished, because the
+    /// request that started the work is not certain (#1680).
+    pub kept_texts: Vec<KeptText>,
 }
 
 /// One original.
@@ -147,16 +151,23 @@ impl Observation {
                 found.entry(result.clone()).or_default().push(d);
             }
         }
-        // Left unanswered by a turn the harness stopped before any text.
+        // Left without an answer by a turn stopped before any text.
         let left = self.originals.iter().find(|o| &o.id == original);
-        if let Some(Phase::Unanswered { turn }) = left.map(|o| &o.phase)
-            && self.turns.iter().any(|t| {
-                &t.id == turn
-                    && t.stopped_early.is_some()
-                    && matches!(&t.result, Some(TurnResult::Completed { parts }) if parts.is_empty())
-            })
-        {
-            found.entry(turn.0.clone()).or_default();
+        let stopped = self
+            .turns
+            .iter()
+            .filter(|t| t.stopped_early.is_some())
+            .find(|t| match (left.map(|o| &o.phase), &t.result) {
+                (Some(Phase::Unanswered { turn }), Some(TurnResult::Completed { parts })) => {
+                    &t.id == turn && parts.is_empty()
+                }
+                (Some(Phase::Interrupted), Some(TurnResult::Interrupted { .. })) => {
+                    t.originals.contains(original)
+                }
+                _ => false,
+            });
+        if let Some(t) = stopped {
+            found.entry(t.id.0.clone()).or_default();
         }
         found
             .into_iter()
@@ -319,6 +330,7 @@ impl Core {
                     identity: session.and_then(|s| s.identity.clone()),
                     external_writes: session.is_some_and(|s| s.external_writes),
                     loop_paused: c.automatic.paused.clone(),
+                    kept_texts: c.kept_texts.clone(),
                 }
             })
             .collect();

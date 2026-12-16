@@ -155,6 +155,7 @@ struct ConversationConfig {
 #[allow(clippy::struct_field_names)] // every tunable is a duration in milliseconds
 struct CoreTunables {
     turn_deadline_ms: Option<u64>,
+    turn_max_ms: Option<u64>,
     interrupt_grace_ms: Option<u64>,
     retry_backoff_ms: Option<u64>,
     retry_backoff_max_ms: Option<u64>,
@@ -228,6 +229,7 @@ fn run(config: &Config) -> Result<(), String> {
             .core
             .turn_deadline_ms
             .unwrap_or(defaults.turn_deadline_ms),
+        turn_max_ms: config.core.turn_max_ms.unwrap_or(defaults.turn_max_ms),
         interrupt_grace_ms: config
             .core
             .interrupt_grace_ms
@@ -835,8 +837,10 @@ fn web_delivery_loop(handle: &HostHandle, history: &Mutex<Vec<WebMessage>>, dir:
         };
         for d in pending {
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let message = web_message(&d);
             let line = serde_json::to_string(&message).unwrap_or_default();
@@ -1273,8 +1277,10 @@ fn telegram_send(
                 break;
             }
             let id = d.id.clone();
-            if call(handle, move |core, now| core.delivery_sending(now, &id)).is_none() {
-                return;
+            match call(handle, move |core, now| core.delivery_sending(now, &id)) {
+                Some(Ok(())) => {}
+                Some(Err(_)) => continue,
+                None => return,
             }
             let (chat, thread) = d
                 .destination
