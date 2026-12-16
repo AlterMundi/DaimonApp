@@ -371,17 +371,18 @@ pub(super) async fn command(
         let loop_stop = guard.open.map(|trip| serde_json::json!({"trip": trip}));
         if guard.suppress {
             return Ok(
-                serde_json::json!({"queued": false, "suppressed": true, "loop_stop": loop_stop}),
+                serde_json::json!({"queued": false, "suppressed": true, "receipt": "suppressed", "loop_stop": loop_stop}),
             );
         }
-        let queued = app
+        let receipt = app
             .shared
             .store
             .topic_console_output(key, human, source, &text)?;
-        if queued {
+        if receipt.retained() {
             super::topic_publications::wake(app.shared.clone(), key);
         }
-        let mut reply = serde_json::json!({"queued": queued});
+        let mut reply =
+            serde_json::json!({"queued": receipt.retained(), "receipt": receipt.name()});
         if let Some(loop_stop) = loop_stop {
             reply["loop_stop"] = loop_stop;
         }
