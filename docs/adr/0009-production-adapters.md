@@ -86,8 +86,18 @@ cannot act out.
    anything (20 s after a tool or a thought), and a prompt committed meanwhile
    waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
-   owner. Only its exact quota sentence, before any activity, is a refusal
-   that may be sent again.
+   owner. ACP does not say what a text answers either. But since 1.5.15 agy
+   ends a prompt only when its commands, timers and subagents in the background
+   are over, so what a turn left behind is no more than its daemons
+   (`IsDaemon` in a tool call), or its work if it did not end in order (an
+   error after a tool, a dead process), until the next prompt that does. While
+   another asker (author and `place` of the input, contract 1.8) has any of
+   that in the session, also after a restart, the text of a prompt is kept and
+   the turn counts as unanswered; otherwise it is the answer. An older agy is
+   not opened.
+   Nothing is granted before the session is set up. Only its exact quota
+   sentence, before any activity or grant, is a refusal that may be sent
+   again.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
    a fake Codex app-server and a fake ACP agent. Each acts out the directives
@@ -113,7 +123,7 @@ cannot act out.
    worker keeps the turn until its outcome is in the journal, and then it
    leaves. The next worker waits for the lock; meanwhile it tells the core
    that the turn shows work, so the silence deadline stands for it, and it
-   passes a Stop or a deadline on through the socket the lock file names, for
+   passes a Stop or a deadline on through the socket named beside the lock, for
    that session and turn only. A harness that does not stop in 4 s is ended by
    its owner. An owner that does not answer is ended by the next worker with
    everything below it: that exact process (number, start time and boot), seen

@@ -68,15 +68,19 @@ K22 A harness that outlives its killed worker is ended before the next worker
 K23 Codex's requests to approve a command or a file change are declined.
 K24 While no core hears it, nobody can read the first words: a turn that its
     worker keeps is refused no tool for them, none waits, and it is not steered.
-K25 With an owner's list Antigravity gets the servers of it, and permission for
-    their tools only, whether it calls them by name or through call_mcp_tool;
-    where it would start servers of its own it is not started (#1629, #1620).
+K25 A turn's outcome that the journal cannot take stays with its worker, also
+    when its core is gone: the answer is recovered once the disk writes again.
+    Where it never does, a Stop (or a core that waits for no turn) still ends
+    that worker, which says what is lost.
 K26 Antigravity gets the standing identity at system rank at every start, resume
     and workspace change, never in a prompt; one that cannot take it there is
     not opened (#1629).
 K27 The model and the effort chosen for Antigravity are selected at start,
     resume and restart; a choice it does not apply opens nothing (#1629).
-K28 What Antigravity does with no prompt open is published once, with the one
+K28 What comes while a prompt is open is its answer, unless another asker has
+    work left in the session: a daemon, or what a turn that did not end in order
+    left running. Then it is kept. All of that ends with the agent's process.
+    What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
     that prompt back; text cut by the end of the adapter is kept. Goose and Muse
@@ -86,10 +90,9 @@ K29 Antigravity's quota refusal is told with its reset, from the refusal or from
     again by itself (#1629).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
-K31 A turn's outcome that the journal cannot take stays with its worker, also
-    when its core is gone: the answer is recovered once the disk writes again.
-    Where it never does, a Stop (or a core that waits for no turn) still ends
-    that worker, which says what is lost.
+K31 With an owner's list Antigravity gets the servers of it, and permission for
+    their tools only, whether it calls them by name or through call_mcp_tool;
+    where it would start servers of its own it is not started (#1629, #1620).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -98,6 +101,7 @@ import json
 import os
 import pathlib
 import queue
+import resource
 import shutil
 import signal
 import stat
@@ -114,10 +118,11 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL):
+    def __init__(self, route, state, harness, extra=(), stderr=subprocess.DEVNULL, before=None):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTES[route][1],
                                    '--state-dir', state, *adapter_args(route), *extra],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={})
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True, env={},
+                                  preexec_fn=before)
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
 
@@ -916,8 +921,8 @@ def left_turn(route, text, body):
             assert time.time() < end, f'{route}: the turn did not start'
             time.sleep(0.05)
 
-        def following(recovering, stop=False):
-            b = Worker(route, state, 'h')
+        def following(recovering, stop=False, before=None):
+            b = Worker(route, state, 'h', before=before)
             workers.append(b)
             b.send({**open_req(str(ws), native), 'recovering': recovering})
             if stop:
@@ -1023,6 +1028,73 @@ def k24():
             shutil.rmtree(root, ignore_errors=True)
 
 
+def k25():
+    def broken(a, state):
+        """The core leaves, the journal cannot be written, the turn ends."""
+        a.p.stdin.close()
+        tmp = next(pathlib.Path(state).glob('adapter-*.json')).with_suffix('.tmp')
+        end = time.time() + 10
+        while not tmp.is_dir():
+            try:
+                tmp.mkdir()
+            except FileExistsError:
+                assert time.time() < end, 'the journal is never at rest'
+        while not ends(state):
+            assert time.time() < end, 'the turn did not end'
+            time.sleep(0.05)
+        time.sleep(1.5)
+        return tmp
+
+    text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
+    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
+        def restored(a, following, state, route=route):
+            tmp = broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'])
+            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
+            tmp.rmdir()
+            got = b.wait('opened', 20)
+            result = got and got['recovered'][0]['outcome']
+            assert result and [p['text'] for p in result.get('parts', [])] == ['The kept answer'], f'{route}: {got}'
+            assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
+        left_turn(route, text, restored)
+
+    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
+        def never(a, following, state, route=route, waits=waits):
+            broken(a, state)
+            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
+            b = following(['t1'] if waits else [], stop=waits)
+            assert b.wait('opened', 12), f'{route}: nobody can end the worker'
+            assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
+            said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
+            assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
+        left_turn(route, text, never)
+
+
+def k25_short():
+    """A worker that can write only the start of what names it, and nothing
+    of its journal, is still found by the next one."""
+    def short(a, following, state, waits):
+        record = json.loads(next(pathlib.Path(state).glob('adapter-*.owner')).read_text())
+        size = len(json.dumps({**record, 'natives': []}, separators=(',', ':'))) + 8
+        assert a.wait('outcome', 20), 'the turn did not end'
+        a.close()
+
+        def limit():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+        b = following(['t1'], before=limit)
+        assert b.wait('opened', 20), 'the limited worker did not open'
+        b.p.stdin.close()
+        c = following(['t1'] if waits else [], stop=waits)
+        assert c.wait('opened', 12), f'nobody can end the worker (waits: {waits})'
+        assert b.p.wait(1) == 5, f'it did not leave by itself: {b.p.returncode}'
+
+    for waits in (True, False):
+        left_turn('codex', 'Work [fixture:slow=300,soak=journal]',
+                  lambda a, following, state, waits=waits: short(a, following, state, waits))
+
+
 class Agy:
     """One adapter of the route with its state, and what its agent recorded."""
 
@@ -1056,9 +1128,9 @@ class Agy:
         self.seen += got
         return next(e for e in got if e['event'] in ('opened', 'open_failed'))
 
-    def submit(self, tid, text, attachments=()):
+    def submit(self, tid, text, attachments=(), author='human:1', place='room'):
         prepare, commit = turn(tid, text)
-        prepare['inputs'][0]['attachments'] = list(attachments)
+        prepare['inputs'][0].update(attachments=list(attachments), author=author, place=place)
         self.w.send(prepare)
         self.w.send(commit)
 
@@ -1070,9 +1142,12 @@ class Agy:
                 return got['result']
         raise AssertionError(f'no outcome of {tid}: {self.seen}')
 
-    def run(self, tid, text, attachments=()):
-        self.submit(tid, text, attachments)
+    def run(self, tid, text, attachments=(), **asked):
+        self.submit(tid, text, attachments, **asked)
         return self.outcome(tid)
+
+    def answers(self, tid, **asked):
+        return bool(answer(self.run(tid, 'A question', **asked)))
 
     def watch(self, seconds):
         self.w.wait('never', seconds, self.seen)
@@ -1088,7 +1163,7 @@ def answer(result):
     return [p['text'] for p in result.get('parts', [])]
 
 
-def k25():
+def k31():
     with Agy() as a:
         servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
         servers[0]['harnesses'] = ['antigravity']
@@ -1116,6 +1191,26 @@ def k25():
         assert a.open(native, [])['event'] == 'opened'
         a.run('t2', 'Work [fixture:asks=mine/x]')
         assert a.record()['asked']['mine/x'] == yes, a.record()['asked']
+
+
+def k31_early():
+    """What the agent asks before its session is set up gets no grant."""
+    with Agy(['--native-arg', '--asks-early']) as a:
+        listed_none = ['--mcp-servers', owner_list(a.root, []), '--env', f'HOME={a.root}', *a.extra]
+        for extra in (listed_none, a.extra):
+            no = ['reject_once'] * 2
+            native = a.open(None, extra)['native_session']
+            assert a.record()['early'] == [['initialize', *no], ['session/new', *no]], a.record()['early']
+            a.open(native, extra)
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+            time.sleep(0.5)
+            a.run('t1', 'After its process died [fixture:asks=unlisted/other]')
+            assert a.record()['early'] == [['initialize', *no], ['session/load', *no]], a.record()['early']
+            then = [['reject_once'] * 2, ['allow_once'] * 2][extra is a.extra]
+            assert a.record()['asked'] == {'run_command': 'allow_once', 'malformed': then[0], 'unlisted/other': then}, a.record()['asked']
+            for old in a.state.glob('native-*.json'):
+                old.unlink()
 
 
 def k26():
@@ -1184,13 +1279,13 @@ def k28():
         a.outcome('t6', 5)
         assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
 
-        # After a restart the session may still wake for an earlier turn.
+        # After a restart only a new turn can have started what wakes it.
         a.open(native)
         a.watch(0.5)  # what the journal kept is told again
         a.seen.clear()
         a.run('t7', 'Last [fixture:background=200,wake_text=Unknown]')
         a.watch(4.5)
-        assert a.late() == [(None, 'Looking'), (None, 'Unknown')], a.late()
+        assert a.late() == [('t7', 'Looking'), ('t7', 'Unknown')], a.late()
 
     with Agy() as a:
         # The agent dies in its own turn, with a prompt waiting: not sent, said so.
@@ -1223,6 +1318,105 @@ def k28_cut():
         a.open(native)
         a.watch(0.5)
         assert a.late() == [('t1', 'Looking'), ('t1', 'Cut')], a.late()
+
+
+def k28_private():
+    """A daemon of one asker reports while another one's prompt is open: nobody
+    can tell the report from the answer, so both are kept. The one whose daemon
+    it is gets an answer, in the same place only."""
+    for asker in ({}, {'author': 'module:alert', 'place': 'internal'}):
+        with Agy() as a:
+            a.open()
+            a.run('t1', 'My alarm [fixture:background=350,wake_text=PRIVATE_A]', **asker)
+            got = a.run('t2', 'Other request [fixture:slow=1800]', author='human:2')
+            told = json.dumps([e for e in a.seen if e['event'] != 'late_text'])
+            assert got['result'] == 'completed' and answer(got) == [] and 'PRIVATE_A' not in told, (got, told)
+            assert (None, 'PRIVATE_A') in a.late() and {t for t, _ in a.late()} == {None}, a.late()
+            assert any('Reply: human:2: Other request' in text for _, text in a.late()), a.late()
+
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=600000]')
+        for round in ('a', 'b'):  # and in another workspace, with the same process
+            assert a.answers(round + '1'), 'the one whose daemon it is has no answer'
+            assert not a.answers(round + '2', author='human:2'), 'answered to another person'
+            assert not a.answers(round + '3', place='elsewhere'), 'answered in another place'
+            assert not a.answers(round + '4', place=None), 'answered to who knows where'
+            assert not a.answers(round + '5', author='module:alert', place='internal'), 'given to a module'
+            a.w.send({'op': 'relocate', 'workspace': str(a.ws)})
+            assert a.w.wait('relocated', 10), 'not relocated'
+        a.run('t2', 'Mine too [fixture:background=600000]', author='human:2')
+        assert not a.answers('t3') and not a.answers('t4', author='human:2'), 'two have a daemon'
+
+
+def k28_restarted():
+    """Whatever worked in the background ended with the agent's process: after
+    a restart, and after either of them dies, everybody is answered."""
+    def restart(a, native):
+        a.open(native)
+
+    def worker_dies(a, native):
+        a.submit('t2', 'More [fixture:slow=5000,background=600000]', author='module:alert', place='internal')
+        time.sleep(0.7)
+        a.w.p.kill()
+        a.w.p.wait(5)
+        a.open(native)
+
+    def agent_dies(a, native):
+        subprocess.run(['pkill', '-f', f'agy {a.state}'], check=False)
+        time.sleep(0.5)
+
+    for then in (restart, worker_dies, agent_dies):
+        with Agy() as a:
+            native = a.open()['native_session']
+            a.run('t1', 'My alarm [fixture:background=600000]')
+            assert not a.answers('b1', author='human:2'), 'answered while the daemon may report'
+            then(a, native)
+            assert a.answers('b2', author='human:2') and a.answers('b3', author='module:alert', place='internal'), then.__name__
+            assert a.answers('b4'), then.__name__
+
+
+def k28_answered():
+    """What ended with its turn leaves no doubt: whoever asks next is answered."""
+    others = {'request': {'author': 'module:session_request o-1 from Other', 'place': 'internal'},
+              'alert': {'author': 'module:alert', 'place': 'internal'},
+              'person': {'author': 'human:2'}, 'place': {'place': 'elsewhere'}}
+    with Agy() as a:
+        native = a.open()['native_session']
+        for n, work in enumerate(('work_first=mute', 'awaits=300', 'asks=any/tool')):
+            got = a.run(f't{n}', f'Build it [fixture:{work}]')
+            assert 'Reply: human:1: Build it' in answer(got)[-1], got
+            assert ('Background report' in answer(got)) == ('awaits' in work), got
+            for who, asked in others.items():
+                assert a.answers(f't{n}-{who}', **asked), f'{who} has no answer after {work}'
+        a.open(native)
+        assert a.answers('t3', author='human:2'), 'no answer after a restart'
+        # No tool ran: nothing is left.
+        assert a.run('t4', 'Hello [fixture:quota_after_work=thought]')['result'] != 'completed'
+        assert a.answers('t5', author='human:2'), 'no answer after a failure without tools'
+        assert a.late() == [], a.late()
+
+
+def k28_failed():
+    """A turn that fails may leave its work running. The agent ends the next
+    prompt only when all of that is over."""
+    with Agy() as a:
+        a.open()
+        assert a.run('t1', 'Build it [fixture:quota_after_work=tool]')['result'] != 'completed', a.seen
+        assert not a.answers('t2', author='human:2'), 'answered while the work may go on'
+        assert a.answers('t3', author='human:2'), 'no answer once it is over'
+
+
+def k28_gap():
+    """A message of the agent's own goes on after a silence, when the next
+    prompt is open already: it stays with its turn."""
+    with Agy() as a:
+        a.open()
+        a.run('t1', 'My alarm [fixture:background=200,wake_gap=4500,wake_text=PRIVATE_A]')
+        assert a.w.wait('late_text', 10, a.seen), 'nothing published'
+        got = a.run('t2', 'Another thing [fixture:slow=3000]')
+        assert len(answer(got)) == 1 and 'Another thing' in answer(got)[0] and 'VATE_A' not in answer(got)[0], got
+        assert a.late() == [('t1', 'Looking'), ('t1', 'PRI'), ('t1', 'VATE_A')], a.late()
 
 
 def k28_kept():
@@ -1277,6 +1471,11 @@ def k29():
             got = a.run(tid, f'{tid} [fixture:{how}]')
             assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
         assert a.run('t6', 'D [fixture:refuse=Rate limit reached (429)]') == {'result': 'uncertain'}, a.seen
+        quoted = f'The log says: {said}'
+        assert a.run('t7', f'E [fixture:refuse={quoted}]') == {'result': 'uncertain'}, a.seen
+        # It may have run the command it was allowed.
+        got = a.run('t8', 'F [fixture:asked_quota]')
+        assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
 
 
 def k30():
@@ -1296,49 +1495,6 @@ def k30():
         assert a.run('t3', 'Lost', attached('0' * 64)) == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
         r = a.record()
         assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
-
-
-def k31():
-    def broken(a, state):
-        """The core leaves, the journal cannot be written, the turn ends."""
-        a.p.stdin.close()
-        tmp = next(pathlib.Path(state).glob('adapter-*.json')).with_suffix('.tmp')
-        end = time.time() + 10
-        while not tmp.is_dir():
-            try:
-                tmp.mkdir()
-            except FileExistsError:
-                assert time.time() < end, 'the journal is never at rest'
-        while not ends(state):
-            assert time.time() < end, 'the turn did not end'
-            time.sleep(0.05)
-        time.sleep(1.5)
-        return tmp
-
-    text = 'Work [fixture:slow=1600,soak=journal,reply=The kept answer]'
-    for route in ('codex', 'claude-sdk', 'claude-agent-sdk', 'claude-console', 'acp-qwen'):
-        def restored(a, following, state, route=route):
-            tmp = broken(a, state)
-            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
-            b = following(['t1'])
-            assert b.wait('opened', 1.5) is None, f'{route}: opened beside its owner'
-            tmp.rmdir()
-            got = b.wait('opened', 20)
-            result = got and got['recovered'][0]['outcome']
-            assert result and [p['text'] for p in result.get('parts', [])] == ['The kept answer'], f'{route}: {got}'
-            assert a.p.wait(5) == 0 and len(ends(state)) == 1, f'{route}: {a.p.returncode}, {ends(state)}'
-        left_turn(route, text, restored)
-
-    for route, waits in (('codex', True), ('claude-agent-sdk', True), ('codex', False)):
-        def never(a, following, state, route=route, waits=waits):
-            broken(a, state)
-            assert a.p.poll() is None, f'{route}: left with the answer unwritten: {a.p.poll()}'
-            b = following(['t1'] if waits else [], stop=waits)
-            assert b.wait('opened', 12), f'{route}: nobody can end the worker'
-            assert a.p.wait(1) == 5, f'{route}: did not leave by itself: {a.p.returncode}'
-            said = (pathlib.Path(state).parent / 'stderr.txt').read_text()
-            assert 'journal: ' in said and 'is lost' in said, f'{route}: {said}'
-        left_turn(route, text, never)
 
 
 def main():
@@ -1370,15 +1526,22 @@ def main():
                      ('K22 nothing a dead worker or core left works beside the next worker', k22),
                      ('K23 a Codex approval request is declined', k23),
                      ('K24 a turn whose core died is refused no tool and asked for no words', k24),
-                     ('K25 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k25),
+                     ('K25 an answer the journal cannot take stays with its worker until it can, or a Stop', k25),
+                     ('K25 a worker that could not finish writing who it is can still be ended', k25_short),
+                     ('K31 the owner\'s MCP servers reach Antigravity, and no other\'s tools are allowed', k31),
+                     ('K31 nothing is granted before the session is set up', k31_early),
                      ('K26 Antigravity has its identity at system rank, also after a resume', k26),
                      ('K27 Antigravity runs the chosen model and effort', k27),
                      ('K28 Antigravity\'s own turns are published once, with their owner or none', k28),
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
+                     ('K28 what may be another person\'s report is kept, not answered', k28_private),
+                     ('K28 a daemon is forgotten with the process it ran in', k28_restarted),
+                     ('K28 what ended with its turn keeps no later answer back', k28_answered),
+                     ('K28 what a failed turn left is in doubt until the agent is done with it', k28_failed),
+                     ('K28 a message of its own that pauses stays with its turn', k28_gap),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
-                     ('K30 images reach Antigravity', k30),
-                     ('K31 an answer the journal cannot take stays with its worker until it can, or a Stop', k31)]:
+                     ('K30 images reach Antigravity', k30)]:
         if not name.startswith(only):
             continue
         try:

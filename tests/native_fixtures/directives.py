@@ -38,8 +38,12 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # #1629, Antigravity's face: `asks` asks permission for these MCP
         # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
         # `refuse` refuses the prompt once with this message; with
-        # wake_stall the work in the background never ends by itself.
-        'asks', 'refuse', 'wake_stall'}
+        # wake_stall the work in the background never ends by itself, and
+        # wake_gap is the time between the two pieces of its report;
+        # asked_quota runs out of quota once, right after asking to run a
+        # command and before it reports that it did.
+        # awaits is background work, for MS, whose end the prompt waits for.
+        'asks', 'refuse', 'wake_stall', 'wake_gap', 'asked_quota', 'awaits'}
 
 
 def parse(text):

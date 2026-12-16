@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 daimon-adapter-kit = { path = "../kit" }
 daimon-core = { path = "../../crates/daimon-core" }
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 # Antigravity: image content blocks and their digests.
 base64 = "0.22.1"
