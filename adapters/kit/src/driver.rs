@@ -29,6 +29,10 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// After the core went away, what the session writes outside any turn has
 /// this long to end; a running turn is kept until it ends (`owner`).
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// A journal that could not be written is tried again after this, then after
+/// twice that, up to the longest wait.
+const SAVE_AGAIN: Duration = Duration::from_millis(200);
+const SAVE_AGAIN_MAX: Duration = Duration::from_secs(5);
 const RECOVER_WAIT: Duration = Duration::from_secs(8);
 /// How often a turn that works in silence is told to the core as alive
 /// (`--option alive-every-ms`): well below any turn deadline.
@@ -693,6 +697,9 @@ pub(crate) struct Driver<B: Backend> {
     stop_by: Option<Instant>,
     /// The last sign of the turn, or of a core that waits for it.
     sign_at: Instant,
+    /// The journal could not be written: when to try again, and the wait
+    /// after that.
+    unsaved: Option<(Instant, Duration)>,
     /// Tools the harness runs now, and whether it showed other activity
     /// since the core was last told (`alive`).
     tools: HashSet<String>,
@@ -823,6 +830,7 @@ fn run<B: Backend>(b: B, args: Args) -> i32 {
         closing: None,
         stop_by: None,
         sign_at: Instant::now(),
+        unsaved: None,
         tools: HashSet::new(),
         busy: false,
         alive_at: Instant::now(),
@@ -1076,19 +1084,30 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    /// Persists the journal; false when it could not be written.
+    /// Persists the journal; false when it could not be written. It is then
+    /// tried again (`over`), and a worker whose core is gone stays for it.
     fn save(&mut self) -> bool {
         if let Some(t) = self.b.transcript() {
             self.journal.transcript = Some(t);
         }
         let recorded = self.record_natives();
-        match &self.jpath {
-            Some(p) => recorded
-                .and_then(|()| self.journal.save(p))
-                .map_err(|e| eprintln!("journal: {e}"))
-                .is_ok(),
-            None => true,
+        let Some(p) = &self.jpath else { return true };
+        match (recorded.and_then(|()| self.journal.save(p)), self.unsaved) {
+            (Ok(()), failed) => {
+                if failed.is_some() {
+                    eprintln!("journal: written again");
+                }
+                self.unsaved = None;
+            }
+            (Err(e), failed) => {
+                if failed.is_none() {
+                    eprintln!("journal: {e}; trying again");
+                }
+                let wait = failed.map_or(SAVE_AGAIN, |(_, wait)| wait);
+                self.unsaved = Some((Instant::now() + wait, (wait * 2).min(SAVE_AGAIN_MAX)));
+            }
         }
+        self.unsaved.is_none()
     }
 
     fn on_closed(&mut self) {
@@ -1118,13 +1137,16 @@ impl<B: Backend> Driver<B> {
         }
     }
 
-    fn finish_close(&mut self) -> i32 {
+    /// Leaves in order, once the journal holds everything.
+    fn finish_close(&mut self) -> Option<i32> {
         // What the session was still writing outside any turn is kept.
         self.outside_over();
-        self.save();
+        if !self.save() {
+            return None;
+        }
         self.b.shutdown(&mut self.kit);
         drop(self.lock.take());
-        0
+        Some(0)
     }
 
     fn request(&mut self, r: Request) {

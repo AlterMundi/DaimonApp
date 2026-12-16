@@ -6,6 +6,8 @@
 //! socket the owner left in the lock file, for that session and that turn
 //! only. An owner that cannot be asked, or does not obey, is ended, and only
 //! its end gives up the lock: the core hears nothing of the turn before.
+//! An outcome the journal cannot take keeps its worker too, which tries again
+//! until it can or a stop comes.
 
 use std::fs::{File, TryLockError};
 use std::io::{Read as _, Seek as _, Write as _};
@@ -55,14 +57,21 @@ impl Record {
 pub(super) struct Lock {
     file: File,
     record: Record,
+    /// The file may not say what the record does.
+    stale: bool,
 }
 
 impl Lock {
+    /// In place and cut only after: on a full disk the file still names its
+    /// holder, who could not be asked to stop otherwise.
     fn write(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
+        self.stale = true;
+        let body = serde_json::to_vec(&self.record).map_err(std::io::Error::other)?;
         self.file.rewind()?;
-        self.file
-            .write_all(&serde_json::to_vec(&self.record).map_err(std::io::Error::other)?)
+        self.file.write_all(&body)?;
+        self.file.set_len(body.len() as u64)?;
+        self.stale = false;
+        Ok(())
     }
 }
 
@@ -85,6 +94,7 @@ impl<B: Backend> Driver<B> {
         let awaited = recovering.first();
         let mut stop: Option<Instant> = None;
         let mut answered: Option<Instant> = None;
+        let mut unsaved = false;
         let mut kept = VecDeque::new();
         let taken = loop {
             match file.try_lock() {
@@ -97,8 +107,8 @@ impl<B: Backend> Driver<B> {
                 Err(TryLockError::WouldBlock) => {
                     let owner = Record::read(&file);
                     let left = Journal::load(&Journal::path(&state, native)).and_then(|j| j.busy);
-                    if awaited.is_none() && left.is_some() {
-                        // Nobody waits for the turn it runs.
+                    if awaited.is_none() && (left.is_some() || unsaved) {
+                        // Nobody waits for the turn it runs, or ran.
                         stop.get_or_insert_with(Instant::now);
                     }
                     let ask = json!({ "kind": "writer", "session": session,
@@ -108,6 +118,7 @@ impl<B: Backend> Driver<B> {
                         answered = Some(Instant::now());
                         attached = said["attached"] == true;
                         self.busy |= said["working"] == true;
+                        unsaved = said["unsaved"] == true;
                     }
                     if let Some(since) = stop.filter(|_| !attached)
                         && let Some(worker) = &owner.worker
@@ -149,6 +160,7 @@ impl<B: Backend> Driver<B> {
                     worker: ProcessId::of(std::process::id()),
                     ..Record::default()
                 },
+                stale: true,
             };
             lock.write()?;
             self.lock = Some(lock);
@@ -168,7 +180,8 @@ impl<B: Backend> Driver<B> {
     /// Writes down the harness processes started since the last time; done
     /// with the journal, so before anything is sent to them.
     pub(super) fn record_natives(&mut self) -> std::io::Result<()> {
-        let Some(lock) = self.lock.as_mut().filter(|_| !self.kit.started.is_empty()) else {
+        let new = !self.kit.started.is_empty();
+        let Some(lock) = self.lock.as_mut().filter(|l| new || l.stale) else {
             return Ok(());
         };
         let started = self.kit.started.drain(..).filter_map(ProcessId::of);
@@ -177,44 +190,57 @@ impl<B: Backend> Driver<B> {
         lock.write()
     }
 
-    /// The next worker asks about the turn this one kept from the last core.
+    /// The next worker asks about the turn this one kept from the last core,
+    /// running or ended and not written yet.
     pub(super) fn writer(&mut self, request: &Value, reply: &Sender<Value>) {
         let orphan = self.closing.is_some();
         let ours = orphan
             && request["session"].as_str() == self.session.as_ref().map(|s| s.0.as_str())
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|a| a.committed && request["turn"].as_str() == Some(a.id.0.as_str()));
+            && match self.turn.as_ref().filter(|a| a.committed) {
+                Some(a) => request["turn"].as_str() == Some(a.id.0.as_str()),
+                None => self.unsaved.is_some(),
+            };
+        let unsaved = orphan && self.unsaved.is_some();
         let mut working = false;
         if ours {
             self.sign_at = Instant::now();
-            working = std::mem::take(&mut self.busy) || !self.tools.is_empty();
+            working = std::mem::take(&mut self.busy) || !self.tools.is_empty() || unsaved;
             if request["stop"] == true && self.stop_by.is_none() {
                 self.stop_turn();
             }
         }
-        let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working }));
+        let _ = reply.send(json!({ "ok": ours, "attached": !orphan, "working": working,
+            "unsaved": unsaved }));
     }
 
-    /// Asks the harness to stop the running turn, and bounds the wait.
+    /// Asks the harness to stop the running turn, if any, and bounds the wait
+    /// for it and for the journal.
     pub(super) fn stop_turn(&mut self) {
-        self.b.interrupt(&mut self.kit);
+        if self.turn.is_some() {
+            self.b.interrupt(&mut self.kit);
+        }
         self.stop_by
             .get_or_insert_with(|| Instant::now() + STOP_WAIT);
     }
 
     /// What ends a worker besides the end of its turn: the exit status.
     pub(super) fn over(&mut self) -> Option<i32> {
+        if self.unsaved.is_some_and(|(at, _)| Instant::now() >= at) {
+            self.save();
+        }
         if let Some(at) = self.closing {
             let running = self.turn.as_ref().is_some_and(|a| a.committed);
-            if !running && (!self.outside || at.elapsed() > super::CLOSE_GRACE) {
-                return Some(self.finish_close());
+            if !running
+                && self.unsaved.is_none()
+                && (!self.outside || at.elapsed() > super::CLOSE_GRACE)
+                && let Some(status) = self.finish_close()
+            {
+                return Some(status);
             }
             if !self.kit.args.state_dir.exists() {
                 return Some(self.fence());
             }
-            if self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
+            if running && self.sign_at.elapsed() > ORPHAN && self.stop_by.is_none() {
                 self.stop_turn();
             }
         }
@@ -223,10 +249,11 @@ impl<B: Backend> Driver<B> {
             .then(|| self.fence())
     }
 
-    /// The harness does not stop: it is ended, and this worker with it. The
-    /// next one reports what the journal and the native history show.
+    /// The harness does not stop, or the journal still fails at a stop: the
+    /// harness is ended, and this worker with it. The next one reports what
+    /// the journal and the native history show.
     fn fence(&mut self) -> i32 {
-        eprintln!("the harness did not stop: ending it");
+        eprintln!("the turn did not stop in time, or could not be written: ending the harness");
         if let Some(lock) = &self.lock {
             for p in &lock.record.natives {
                 let _ = p.terminate(END);
@@ -234,7 +261,9 @@ impl<B: Backend> Driver<B> {
         }
         self.b.kill(&mut self.kit);
         self.journal.busy = None;
-        self.save();
+        if !self.save() {
+            eprintln!("the journal cannot be written: what it does not hold is lost");
+        }
         5
     }
 
