@@ -1667,7 +1667,7 @@ def k43():
         assert [len(r['history']) for r in a.records()] == [4, 2], a.records()
 
         # A new session whose first prompt never came is not gone on with.
-        a.put('muse-account.json', {'state': 'apiKey'})
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
         assert renewed('t7', 'Seventh') == UNAVAILABLE, a.seen
         (a.state / 'muse-account.json').unlink()
         a.open(native, plain)
@@ -1675,7 +1675,7 @@ def k43():
         assert sorted(len(r['history']) for r in a.records()) == [0, 3, 4], a.records()
         (a.state / 'muse-finds-empty').touch()
         a.open(native, lean)
-        a.put('muse-account.json', {'state': 'apiKey'})
+        a.put('muse-account.json', {'state': 'apiKey', 'once_open': True})
         assert renewed('t9', 'Ninth') == UNAVAILABLE, a.seen
         (a.state / 'muse-account.json').unlink()
         a.open(native, plain)
