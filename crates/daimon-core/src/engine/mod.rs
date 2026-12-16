@@ -75,6 +75,9 @@ pub struct CoreConfig {
     /// new external result, before it pauses (the loop brake, #1636):
     /// continuations of a goal no human set, and rounds of consultations.
     pub automatic_limit: u32,
+    /// Consultations in one chain, each opened while serving the one before
+    /// (#1679). The next one is refused; the questions are still answered.
+    pub consult_chain_limit: u32,
     /// The same for continuations of a goal a human set, who leaves it
     /// working on purpose: a backstop only.
     pub human_goal_limit: u32,
@@ -106,6 +109,7 @@ impl Default for CoreConfig {
             require_binding: false,
             require_conformance: false,
             automatic_limit: 50,
+            consult_chain_limit: 5,
             human_goal_limit: 500,
             idle_limit: 5,
             outbox_max_age_ms: 7 * 24 * 3600 * 1000,
