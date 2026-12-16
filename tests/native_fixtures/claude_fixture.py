@@ -158,6 +158,10 @@ class Harness:
             self.soak('first_text')
         if not d.get('reply_empty'):
             self.draft(working(d))
+        if d.get('long_tool'):
+            self.tool('long', started=True)
+        if d.get('background'):
+            self.background(d)
         while hold or time.monotonic() - start < delay:
             ev = self.get(0.02)
             if ev is None:
@@ -180,9 +184,22 @@ class Harness:
                 self.accepted(s, steer=True, silent=bool(d.get('steer_silent')))
                 continue
             self.deferred.append(ev)
+        if d.get('long_tool'):
+            self.tool('long', started=False)
         return self.complete(text, d, consulted, steered, hook, earlier, continuation)
 
     def work(self):
+        pass
+
+    def tool(self, tool, started):
+        """A tool call starts, or its result arrives."""
+        kind, content = ('assistant', {'type': 'tool_use', 'id': tool, 'name': 'Bash', 'input': {}}) if started \
+            else ('user', {'type': 'tool_result', 'tool_use_id': tool, 'content': 'done'})
+        self.entry(kind, [content])
+        return {'type': kind, 'parent_tool_use_id': None, 'session_id': self.session,
+                'message': {'role': kind, 'content': [content]}}
+
+    def background(self, d):
         pass
 
     def complete(self, text, d, consulted, steered, hook, earlier, continuation, final=False):
@@ -232,6 +249,7 @@ class Sdk(Harness):
         super().__init__(state, argv)
         self.hooks = {}
         self.n = 0
+        self.wakes = []
 
         def reader():
             for line in sys.stdin:
@@ -294,6 +312,26 @@ class Sdk(Harness):
                    'message': {'model': 'fixture', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}],
                                'usage': {'input_tokens': 1200, 'output_tokens': 34}}})
 
+    def tool(self, tool, started):
+        self.emit(super().tool(tool, started))
+
+    def background(self, d):
+        """A command left in the background: its tool call returns at once."""
+        tool = f'bg-{uuid.uuid4()}'
+        self.tool(tool, started=True)
+        self.tool(tool, started=False)
+        self.wakes.append((time.monotonic() + float(d['background']) / 1000.0, tool, d))
+
+    def wake(self, tool, d):
+        """Its end wakes the session: a native turn nobody submitted."""
+        self.emit({'type': 'system', 'subtype': 'task_notification', 'session_id': self.session,
+                   'task_id': 'task-' + tool, 'tool_use_id': tool, 'status': 'completed'})
+        self.draft('Reading the result')
+        time.sleep(float(d.get('wake_slow') or 0) / 1000.0)
+        self.answer_part('Background report')
+        self.stop_hook(False)
+        self.finished()
+
     def refused(self, kind, worked):
         if kind == 'quota':
             # In whole seconds, as Claude sends it. With + 1 it could be a few
@@ -328,7 +366,11 @@ class Sdk(Harness):
 
     def run(self):
         while True:
-            ev = self.get(1.0)
+            due = [w for w in self.wakes if w[0] <= time.monotonic()]
+            for w in due:
+                self.wakes.remove(w)
+                self.wake(*w[1:])
+            ev = self.get(0.05 if self.wakes else 1.0)
             if ev is None:
                 continue
             if ev == 'EOF':

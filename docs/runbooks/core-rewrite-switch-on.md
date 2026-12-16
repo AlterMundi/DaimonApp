@@ -105,7 +105,7 @@ cat > $ST/entry.json <<EOF
   "status": "127.0.0.1:18798",
   "ready_file": "$ST/ready.json",
   "human": "$CHAT", "being": "CompAII", "embodiment": "ITACA",
-  "core": {"turn_deadline_ms": 3600000, "consultation_deadline_ms": 7200000}
+  "core": {"consultation_deadline_ms": 7200000}
 }
 EOF
 export XDG_RUNTIME_DIR=/run/user/$(id -u)
@@ -114,6 +114,11 @@ systemd-run --user --unit=daimon-rewrite-relay --collect /usr/bin/python3 -I $PK
 systemd-run --user --unit=daimon-rewrite --collect -p Restart=on-failure $PKG/bin/daimon-entry $ST/entry.json
 curl -s http://127.0.0.1:18798/v1/health                  # {"ok":true}
 ```
+
+`core` also takes `turn_deadline_ms` (how long a turn may stay silent, 30
+minutes by default) and `turn_max_ms` (how long it may run in all, 12 hours).
+From #1680 the first no longer bounds a turn that works: leave it out unless
+a hung turn should be found sooner or later than that.
 
 The seed is read only when the conversation is created in the entry's store,
 i.e. on the first start. A second entry for the same key refuses to start

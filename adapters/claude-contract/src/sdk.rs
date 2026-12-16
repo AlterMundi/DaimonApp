@@ -9,6 +9,17 @@ use serde_json::{Value, json};
 
 use crate::transcript;
 
+/// The tool call whose background work a prompt of the harness's own reports
+/// (`<task-notification>`).
+fn woken_by(prompt: &str) -> Option<Native> {
+    let (_, rest) = prompt
+        .trim_start()
+        .strip_prefix("<task-notification>")?
+        .split_once("<tool-use-id>")?;
+    let (tool, _) = rest.split_once("</tool-use-id>")?;
+    Some(Native::Woken(tool.trim().to_string()))
+}
+
 #[derive(Default)]
 pub struct Sdk {
     proc: Option<Proc>,
@@ -145,9 +156,9 @@ impl Sdk {
                         }
                     }
                     (Some("hook_callback"), Some("prompt")) => {
-                        out.push(Native::Prompted(
-                            r["input"]["prompt"].as_str().unwrap_or_default().into(),
-                        ));
+                        let prompt = r["input"]["prompt"].as_str().unwrap_or_default();
+                        out.extend(woken_by(prompt));
+                        out.push(Native::Prompted(prompt.into()));
                         self.respond(&v["request_id"], &json!({}));
                     }
                     (Some("can_use_tool"), _) => {
@@ -160,9 +171,24 @@ impl Sdk {
                 }
             }
             "user" if v["isReplay"] == true => {
-                out.push(Native::Prompted(transcript::text(&v["message"]["content"])));
+                let prompt = transcript::text(&v["message"]["content"]);
+                out.extend(woken_by(&prompt));
+                out.push(Native::Prompted(prompt));
+            }
+            // A subagent works: only its own tool call shows that.
+            "user" | "assistant" if !v["parent_tool_use_id"].is_null() => out.push(Native::Busy),
+            "user" => {
+                let ended =
+                    transcript::tools(&v["message"]["content"], "tool_result", "tool_use_id");
+                out.extend(ended.into_iter().map(Native::ToolEnd));
+            }
+            "tool_progress" => out.push(Native::Busy),
+            "system" if v["subtype"] == "task_notification" => {
+                let tool = v["tool_use_id"].as_str();
+                out.extend(tool.map(|t| Native::Woken(t.to_string())));
             }
             "stream_event" => {
+                out.push(Native::Busy);
                 let e = &v["event"];
                 if e["type"] == "message_start" {
                     self.draft.clear();
@@ -176,7 +202,7 @@ impl Sdk {
                     out.push(Native::Text(self.draft.clone()));
                 }
             }
-            "assistant" if v["parent_tool_use_id"].is_null() => {
+            "assistant" => {
                 let error = v["error"]
                     .as_str()
                     .or_else(|| (v["message"]["model"] == "<synthetic>").then_some("synthetic"));
@@ -186,16 +212,15 @@ impl Sdk {
                     }
                 } else {
                     let content = &v["message"]["content"];
-                    let tools = content
-                        .as_array()
-                        .is_some_and(|b| b.iter().any(|x| x["type"] == "tool_use"));
-                    if tools {
+                    let tools = transcript::tools(content, "tool_use", "id");
+                    if !tools.is_empty() {
                         let u = &v["message"]["usage"];
                         out.push(Native::Work(Spend {
                             tokens: u["output_tokens"].as_u64().unwrap_or(0)
                                 + u["input_tokens"].as_u64().unwrap_or(0),
                             seconds: 0,
                         }));
+                        out.extend(tools.into_iter().map(Native::ToolStart));
                     }
                     let t = transcript::text(content);
                     if !t.trim().is_empty() {

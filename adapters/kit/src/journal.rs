@@ -50,6 +50,18 @@ pub struct JTurn {
     pub stopped_early: Option<EarlyStop>,
 }
 
+/// A text the native session wrote outside any turn (#1680), kept so that a
+/// core that missed it gets it at the next open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JLate {
+    /// Its id for the core.
+    pub id: String,
+    /// The turn that started the work, when known.
+    pub turn: Option<TurnId>,
+    /// Text.
+    pub text: String,
+}
+
 /// The journal.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Journal {
@@ -86,9 +98,13 @@ pub struct Journal {
     pub faults: Vec<String>,
     /// A turn was running when the last adapter left.
     pub busy: Option<TurnId>,
+    /// Texts written outside any turn, oldest first (bounded).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub late: Vec<JLate>,
 }
 
 const KEEP_TURNS: usize = 64;
+const KEEP_LATE: usize = 64;
 
 /// A file name for a native session.
 pub fn safe(id: &str) -> String {
@@ -142,6 +158,13 @@ impl Journal {
             let cut = self.turns.len() - KEEP_TURNS;
             self.turns.drain(..cut);
         }
+    }
+
+    /// Adds a late text.
+    pub fn push_late(&mut self, l: JLate) {
+        self.late.push(l);
+        let cut = self.late.len().saturating_sub(KEEP_LATE);
+        self.late.drain(..cut);
     }
 
     /// Evidence for one turn.

@@ -695,9 +695,7 @@ fn stop_is_stopped_only_on_confirmation() {
     s.outcome(
         &s1,
         &turn,
-        TurnResult::Interrupted {
-            cause: daimon_core::model::InterruptCause::Requested,
-        },
+        TurnResult::interrupted(daimon_core::model::InterruptCause::Requested),
     );
     assert_eq!(stop_state(&s, "c1").as_deref(), Some("stopped"));
     assert_eq!(stopped_notices(&s), 1);

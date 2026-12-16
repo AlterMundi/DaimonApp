@@ -25,6 +25,11 @@ K7  Codex accepts a steer after it reported the turn's end: that end is the
     turn's outcome, once, whatever the order of the answers and of the idle
     status, and the goal is asked about after it.
 K8  Codex's answer to an earlier turn/start, late, does not touch the next turn.
+K9  While one silent tool runs, each adapter keeps telling the core that the
+    turn is at work; a turn silent without a tool is not vouched for (#1680).
+K10 An interrupted turn's outcome carries what it had written. What its
+    background work writes later reaches the core under one id with the turn
+    that started it, also when the core was away at that moment (#1680).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -46,9 +51,9 @@ TARGET = sys.argv[1]
 
 
 class Worker:
-    def __init__(self, route, state, harness):
+    def __init__(self, route, state, harness, *options):
         self.p = subprocess.Popen([program(TARGET, route), '--harness', harness, '--profile', ROUTE_PROFILE[route],
-                                   '--state-dir', state, *adapter_args(route)],
+                                   '--state-dir', state, *adapter_args(route), *options],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={})
         self.q = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
@@ -85,7 +90,7 @@ class Worker:
             self.p.kill()
 
 
-ROUTE_PROFILE = {'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
+ROUTE_PROFILE = {'claude-sdk': 'sdk', 'claude-console': 'console', 'codex': 'app-server', 'acp-antigravity': 'antigravity'}
 
 
 def open_req(ws, native=None):
@@ -415,6 +420,69 @@ def k8():
     codex_turns(body)
 
 
+def submit(w, tid, text):
+    prepare, commit = turn(tid, text)
+    w.send(prepare)
+    assert w.wait('prepared', 10), 'not prepared'
+    w.send(commit)
+
+
+def k9():
+    for route in ('claude-sdk', 'claude-console', 'codex', 'acp-antigravity'):
+        root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9-'))
+        state, ws = str(root / 'state'), root / 'ws'
+        ws.mkdir()
+        w = Worker(route, state, route, '--option', 'alive-every-ms=200')
+        try:
+            w.send(open_req(str(ws)))
+            assert w.wait('opened', 30), f'{route}: did not open'
+            for tid, text, alive in (('t1', 'Build [fixture:long_tool,slow=2000]', True),
+                                     ('t2', 'Hang [fixture:slow=2000]', False)):
+                submit(w, tid, text)
+                seen = []
+                assert w.wait('outcome', 20, seen), f'{route}: no outcome'
+                beats = [e for e in seen if e['event'] == 'work' and e['turn'] == tid]
+                # Two at most are not the tool's: its own receipts, the first draft's.
+                assert (len(beats) >= 5) if alive else (len(beats) <= 2), f'{route} {text}: {len(beats)} receipts'
+        finally:
+            w.close()
+            subprocess.run(['pkill', '-f', state], check=False)
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def k10():
+    root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k10-'))
+    state, ws = str(root / 'state'), root / 'ws'
+    ws.mkdir()
+    w = Worker('claude-sdk', state, 'claude')
+    try:
+        w.send(open_req(str(ws)))
+        native = w.wait('opened', 30)['native_session']
+        submit(w, 't1', 'Long work [fixture:hold,background=600,wake_slow=700]')
+        assert w.wait('progress', 10), 'no draft'
+        time.sleep(0.3)
+        w.send({'op': 'interrupt', 'turn': 't1'})
+        out = w.wait('outcome', 10)
+        assert out and out['result']['result'] == 'interrupted', out
+        assert [p['text'] for p in out['result'].get('parts', [])] == ['Working'], out
+        time.sleep(0.6)  # the session woke and is still writing
+        w.close()
+        ids = []
+        for _ in range(2):
+            w = Worker('claude-sdk', state, 'claude')
+            w.send(open_req(str(ws), native))
+            seen = []
+            w.wait('never', 2, seen)
+            late = [e for e in seen if e['event'] == 'late_text']
+            assert [(e['turn'], e['text']) for e in late] == [('t1', 'Background report')], seen
+            ids.append(late[0]['id'])
+            w.close()
+        assert ids[0] == ids[1], 'the same text under two ids'
+    finally:
+        w.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     failed = []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -426,7 +494,9 @@ def main():
                      ('K6 one of two identical corrections reached Codex: only that one is credited', k6),
                      ('K6 after a restart one native entry does not confirm the prompt and its twin', k6_restart),
                      ('K7 a steer accepted after the native end keeps the one outcome', k7),
-                     ('K8 a late answer to an earlier start leaves the next turn alone', k8)]:
+                     ('K8 a late answer to an earlier start leaves the next turn alone', k8),
+                     ('K9 a silent tool keeps its turn alive, silence alone does not', k9),
+                     ('K10 text written outside any turn reaches the core once, also if it was away', k10)]:
         try:
             fn()
             print('PASS', name, flush=True)

@@ -712,8 +712,28 @@ arbiter's) hold for every call of its session; its authority only for a call
 that names it, and one that names an ended turn is refused
 `stale_capability`. Time is not counted, so a wait that runs no turn is never
 cut. A turn that waits inside is another matter: its deadline
-(`turn_deadline_ms`, 10 minutes) is independent of the brake, so a long wait
-ends its turn and is woken by an event. The adapter,
+(#1680) is independent of the brake and measures silence. Any evidence of work
+(text, a tool, an acknowledgement, a controller call) moves it
+`turn_deadline_ms` (30 minutes) forward, up to `turn_max_ms` (12 hours; never
+below the first) for the whole turn. The adapter repeats `work`, with no spend,
+about every 30 seconds while a tool runs or the model works without writing, so
+one silent tool of an hour is healthy; a dead worker is seen at once, a hung one
+or a harness silent with no tool running at the deadline, and a harness hung
+inside a tool only at `turn_max_ms`. A turn stopped at its deadline delivers
+what it had written (`interrupted {parts}`) and one notice per original, at its
+own address and for its audience, that says why and that it can be continued; a
+consultation or a session request returns the same. One that never confirms the
+stop stays `uncertain`, and its one notice says both. A human's Stop and a hold
+keep their own words.
+*Late text* (#1680): what a native session writes outside any turn, after an
+interrupt or woken by its own background work, is published as its own text
+(`late_text {id, turn?, text}`), once per id, where the request that started the
+work is answered and for its audience; when the adapter cannot name that turn,
+the session's latest private one is assumed, else its latest. It answers
+nothing and starts no turn. While the conversation is stopped or paused by the
+brake it waits for the human, and `automatic_limit` of them with no outside
+input pause the conversation. The adapter keeps them in its journal and sends
+them again at each open. The adapter,
 which sees the answers, may brake earlier on repetition with no tool run
 (`continuation_braked`): it is the same pause, lifted the same way.
 *Hold*: a renewable lease on one session or conversation with owner, reason
@@ -751,7 +771,8 @@ or the adapter's configuration, never from the harness's ambient environment
 | `probe()` | yes | Model-free health, identity readback, and quota state where `quota_probe` is declared; rerun, with the adapter's conformance profile, whenever the harness version changes (F16) |
 
 **Events, adapter → Gateway:** `accepted(original)`, `progress(text|draft)`,
-`controller_call(op, args)`, `outcome(result)`. `outcome` is the only terminal
+`work(spend)`, `controller_call(op, args)`, `outcome(result)`,
+`late_text(id, turn?, text)` (1.6). `outcome` is the only terminal
 event; a missing outcome after exposure is `uncertain`. Quota is an `outcome` of
 kind `refused_before_work` or a `probe` field; the adapter never chooses another
 provider.

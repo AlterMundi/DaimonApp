@@ -263,6 +263,9 @@ class AppServer:
         soak_mark(self.state, d, 'first_text')
         if not d.get('reply_empty'):
             self.note('item/agentMessage/delta', {'turnId': tid, 'itemId': 'draft', 'delta': working(d)})
+        command = {'type': 'commandExecution', 'id': 'long', 'command': 'sleep', 'status': 'inProgress'}
+        if d.get('long_tool'):
+            self.note('item/started', {'turnId': tid, 'item': command})
         final = False
         while hold or time.monotonic() - start < delay:
             msg = self.get(0.02)
@@ -303,6 +306,8 @@ class AppServer:
                     self.ok(msg, {'turnId': tid})
                 continue
             self.deferred.append(msg)
+        if d.get('long_tool'):
+            self.item(turn, {**command, 'status': 'completed'})
         soak_mark(self.state, d, 'terminal')
         cont = None
         if d.get('repeat_continuations'):

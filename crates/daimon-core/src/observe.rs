@@ -147,16 +147,23 @@ impl Observation {
                 found.entry(result.clone()).or_default().push(d);
             }
         }
-        // Left unanswered by a turn the harness stopped before any text.
+        // Left without an answer by a turn stopped before any text.
         let left = self.originals.iter().find(|o| &o.id == original);
-        if let Some(Phase::Unanswered { turn }) = left.map(|o| &o.phase)
-            && self.turns.iter().any(|t| {
-                &t.id == turn
-                    && t.stopped_early.is_some()
-                    && matches!(&t.result, Some(TurnResult::Completed { parts }) if parts.is_empty())
-            })
-        {
-            found.entry(turn.0.clone()).or_default();
+        let stopped = self
+            .turns
+            .iter()
+            .filter(|t| t.stopped_early.is_some())
+            .find(|t| match (left.map(|o| &o.phase), &t.result) {
+                (Some(Phase::Unanswered { turn }), Some(TurnResult::Completed { parts })) => {
+                    &t.id == turn && parts.is_empty()
+                }
+                (Some(Phase::Interrupted), Some(TurnResult::Interrupted { .. })) => {
+                    t.originals.contains(original)
+                }
+                _ => false,
+            });
+        if let Some(t) = stopped {
+            found.entry(t.id.0.clone()).or_default();
         }
         found
             .into_iter()

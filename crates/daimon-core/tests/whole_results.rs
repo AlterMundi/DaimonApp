@@ -251,6 +251,7 @@ fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &AttemptId)
                 stopped_early: Some(EarlyStop {
                     reason: "refusal".into(),
                     can_continue: false,
+                    ..EarlyStop::default()
                 }),
             }],
         },
@@ -296,6 +297,7 @@ fn the_status_goes_only_to_those_who_receive_the_answer() {
                 stopped_early: Some(EarlyStop {
                     reason: "max_tokens".into(),
                     can_continue: true,
+                    ..EarlyStop::default()
                 }),
             },
         );
@@ -397,9 +399,7 @@ fn every_notice_about_a_private_original_stays_private() {
         ),
         (
             "quota after work",
-            TurnResult::Interrupted {
-                cause: InterruptCause::QuotaAfterWork { observed_spend: 7 },
-            },
+            TurnResult::interrupted(InterruptCause::QuotaAfterWork { observed_spend: 7 }),
         ),
         ("uncertain", TurnResult::Uncertain),
     ];
@@ -441,9 +441,7 @@ fn a_quota_notice_about_a_private_return_goes_where_the_question_was_asked() {
     s.outcome(
         &alpha,
         &turn,
-        TurnResult::Interrupted {
-            cause: InterruptCause::QuotaAfterWork { observed_spend: 7 },
-        },
+        TurnResult::interrupted(InterruptCause::QuotaAfterWork { observed_spend: 7 }),
     );
     let about = |d: &Delivery| d.covers.contains(&returned);
     let told: Vec<Delivery> = s.obs().deliveries.into_iter().filter(about).collect();

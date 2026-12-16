@@ -357,6 +357,49 @@ def j15(route):
         e.close()
 
 
+# ---- J16: the deadline measures silence; nothing written is lost (#1680) -----
+def j16(route):
+    def notices(text):
+        return [m for m in e.bot.messages(*TOPIC) if text in m.get('text', '')]
+
+    adapter = entry_adapter(TARGET, route)
+    adapter['args'] += ['--option', 'alive-every-ms=300']
+    e = Entry(str(pathlib.Path(TARGET) / 'daimon-test-entry'), adapter['program'], profile=adapter['profile'],
+              adapter_args=adapter['args'], adapters={route: adapter}, conversations=conversations(route),
+              core={'turn_deadline_ms': 3000, 'interrupt_grace_ms': 1000, 'retry_backoff_ms': 400})
+    try:
+        u, _ = e.bot.send(*TOPIC, 'Build it [fixture:long_tool,slow=7000]')
+        tg_settled(e, u)
+        assert not notices('no sign of work'), 'a working turn was cut'
+        background = route == 'claude-sdk'
+        hang = 'Hang [fixture:hold' + (',background=4500]' if background else ']')
+        u, m = e.bot.send(*TOPIC, hang)
+        e.wait_outcome(lambda o: e.telegram_original(o, u), 'interrupted', timeout=20)
+        assert shown(e, TOPIC, 'no sign of work for 3 seconds'), 'the human was not told'
+        if background:
+            assert shown(e, TOPIC, 'Background report'), 'the late text is lost'
+            e.restart()
+            e.bot.send(*TOPIC, 'Stop me [fixture:hold,background=1500]')
+            e.wait('running', lambda o: any(t['state'] == 'running' for t in o['turns']), timeout=20)
+            time.sleep(0.5)
+            e.bot.send(*TOPIC, '/stop')
+            time.sleep(3)
+            assert len(notices('Background report')) == 1, 'late text while stopped'
+            e.bot.send(*TOPIC, '/resume')
+            deadline = time.time() + 10
+            while len(notices('Background report')) < 2 and time.time() < deadline:
+                time.sleep(0.1)
+            assert len(notices('Background report')) == 2, 'the late text of a stopped turn is lost'
+        v, _ = e.bot.send(*TOPIC, 'Continue')
+        tg_settled(e, v)
+        told = notices('no sign of work')
+        assert len(told) == 1, f'{len(told)} notices'
+        assert told[0]['reply_parameters']['message_id'] == m, told
+        check_j1_invariants(e, e.observe())
+    finally:
+        e.close()
+
+
 # ---- M4: the console's evidence that its external writer yielded ------------
 def console_socket(e, conv):
     """The conversation's console tmux socket, named as the adapter kit
@@ -490,7 +533,7 @@ def main():
                   (f'J9 {r}', lambda r=r: j9(r)), (f'J10 {r}', lambda r=r: j10(r)),
                   (f'J11 {r}', lambda r=r: j11(r)), (f'J12 {r}', lambda r=r: j12(r)),
                   (f'J13 {r}', lambda r=r: j13(r)), (f'J14 {r}', lambda r=r: j14(r)),
-                  (f'J15 {r}', lambda r=r: j15(r))]
+                  (f'J15 {r}', lambda r=r: j15(r)), (f'J16 {r}', lambda r=r: j16(r))]
     failed = []
     results = {}
     for name, fn in cases:

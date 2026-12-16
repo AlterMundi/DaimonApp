@@ -339,10 +339,21 @@ impl Backend for Acp {
                         .push_str(u["content"]["text"].as_str().unwrap_or_default());
                     out.push(Native::Text(self.message.clone()));
                 }
-                "tool_call" | "tool_call_update" => out.push(Native::Work(Spend {
-                    tokens: 0,
-                    seconds: 0,
-                })),
+                "tool_call" | "tool_call_update" => {
+                    out.push(Native::Work(Spend {
+                        tokens: 0,
+                        seconds: 0,
+                    }));
+                    let id = u["toolCallId"].as_str().unwrap_or_default().to_string();
+                    out.push(
+                        if matches!(u["status"].as_str(), Some("completed" | "failed")) {
+                            Native::ToolEnd(id)
+                        } else {
+                            Native::ToolStart(id)
+                        },
+                    );
+                }
+                "agent_thought_chunk" | "plan" => out.push(Native::Busy),
                 "user_message_chunk" => out.push(Native::Prompted(
                     u["content"]["text"].as_str().unwrap_or_default().into(),
                 )),
@@ -389,6 +400,7 @@ impl Backend for Acp {
                 Some(reason) => End::Incomplete(EarlyStop {
                     reason: reason.into(),
                     can_continue: matches!(reason, "max_tokens" | "max_turn_requests"),
+                    ..EarlyStop::default()
                 }),
                 None => End::Failed("no stop reason".into()),
             }));

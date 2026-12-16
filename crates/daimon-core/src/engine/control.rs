@@ -504,7 +504,7 @@ impl Core {
                     originals: Vec::new(),
                     state: TurnState::Running,
                     started_at: self.now,
-                    deadline: self.now.plus(self.config.turn_deadline_ms),
+                    deadline: self.turn_deadline(self.now),
                     interrupt_requested: None,
                     progress: Vec::new(),
                     consultations: Vec::new(),
@@ -1217,7 +1217,8 @@ impl Core {
         })
     }
 
-    /// Deliveries a surface should publish, oldest first.
+    /// Deliveries a surface should publish, oldest first. A late text of a
+    /// stopped or paused conversation waits for the human (#1680).
     pub fn pending_deliveries(&self, surface: Surface) -> Vec<Delivery> {
         let mut out: Vec<Delivery> = self
             .state
@@ -1226,6 +1227,7 @@ impl Core {
             .iter()
             .filter_map(|id| self.state.deliveries.get(id))
             .filter(|d| d.destination.surface == surface && d.state == DeliveryState::Pending)
+            .filter(|d| !self.late_text_waits(d))
             .cloned()
             .collect();
         out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
