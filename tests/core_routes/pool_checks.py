@@ -61,10 +61,10 @@ class Pool:
     def options(self):
         return [f'account-pool={self.file}', f'account-pool-broker={BROKER}']
 
-    def worker(self, native=None, options=None, env=()):
+    def worker(self, native=None, options=None, env=(), extra=()):
         options = self.options() if options is None else options
         w = Worker(self.target, self.route, options=options, native=native, root=self.root,
-                   env=[f'HOME={self.root}', *env])
+                   env=[f'HOME={self.root}', *env], extra=extra)
         self.workers.append(w)
         return w
 

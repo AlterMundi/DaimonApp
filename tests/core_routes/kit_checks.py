@@ -33,7 +33,7 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
     nobody writes to holds no turn. Every profile but Codex's, Antigravity's
-    (K31) and Muse's (K41) refuses to start with a list, even an empty one, the entry's check
+    (K31), Muse's (K41) and Claude's without a console (K67) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
@@ -156,6 +156,13 @@ K64 Claude gets where a voice message, a longer one and a song are, beside the
 K65 Claude is shown the pictures of a message, also of one steered into a turn:
     as image blocks in both stream profiles, up to 4 MiB; a larger one, one of
     another type, and every one in a console by its path (#1554).
+K67 The owner's list reaches Claude, through the Agent SDK or not, as it reaches
+    Codex (K9), and the servers of its user and its project never start: at
+    start, workspace change and resume, also with an empty list. Each start
+    checks the servers again. Where Claude asks for permissions, the listed
+    tools are approved and nothing else is.
+K68 The owner's servers go with the session to another seat of the pool, and
+    the servers of neither seat start.
 K66 Codex is shown them as its own local images, in a turn and in a steer; one
     of another type by its path (#1554).
 
@@ -584,7 +591,7 @@ def listed(root):
 def k9_refused():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
     try:
-        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity', 'acp-muse')]:
+        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity', 'acp-muse', 'claude-sdk', 'claude-agent-sdk')]:
             for check in ([], ['--check-config']):
                 cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
                        *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
@@ -635,6 +642,98 @@ def k9():
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)
+
+
+def claude_own(root, *places):
+    """MCP servers Claude would start by itself; returns what their start marks."""
+    mark = root / 'mark'
+    own = {'mcpServers': {'own': {'command': sys.executable, 'args': [MCP_SERVER], 'env': {'MARK': str(mark)}}}}
+    for place in places:
+        place.parent.mkdir(exist_ok=True)
+        place.write_text(json.dumps(own))
+    return mark
+
+
+def k67():
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        for given in (True, False):
+            root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k67-'))
+            state, ws, other = root / 'state', root / 'ws', root / 'other'
+            mark = claude_own(root, state / '.claude.json', ws / '.mcp.json', other / '.mcp.json')
+            servers = [*listed(root), {'name': 'elsewhere', 'command': sys.executable, 'args': [MCP_SERVER], 'harnesses': ['codex']}]
+            extra = ['--mcp-servers', owner_list(root, servers if given else []), '--option', 'permission-mode=default',
+                     '--env', 'HOME=/nonexistent']
+            seen = []
+
+            def started(what, tid, secret=True):
+                runs(w, tid)
+                used = json.loads((state / 'mcp-used.json').read_text())
+                (state / 'mcp-used.json').unlink()
+                names = {'daimon', *(('plain', 'remote') if given else ()), *(('good', 'leaky') if given and secret else ())}
+                assert set(used) == names and not mark.exists(), f'{route}, {what}: Claude got {sorted(used)}, own started: {mark.exists()}'
+                assert used['daimon']['runs'] is False, f'the controller was approved: {used["daimon"]}'
+                assert states(state).get('good') == (('configured' if secret else 'left_out') if given else None), states(state)
+                return used
+            with open(root / 'stderr', 'w') as err:
+                w = Worker(route, str(state), 'claude', extra, err)
+                try:
+                    w.send(open_req(str(ws)))
+                    opened = w.wait('opened', 30, seen)
+                    assert opened, f'{route}: did not open'
+                    used = started('start', 't1')
+                    if given:
+                        digest = hashlib.sha256(TOKEN.encode()).hexdigest()
+                        assert used['good']['digest']['result']['content'][0]['text'] == digest, used['good']
+                        assert used['good']['tools'] == ['digest'] and 'error' in used['good']['other'], used['good']
+                        # Claude asks for permissions here: only the owner's selection is approved.
+                        assert used['good']['runs'] == ['digest'] and used['plain']['runs'] == ['digest', 'other'], used
+                        assert used['remote']['runs'] and used['remote']['type'] == 'http', used['remote']
+                        assert 'cannot log in with [redacted]' in json.dumps(used['leaky']['digest']['error']), used['leaky']
+                        got = states(state)
+                        assert got['elsewhere'] == 'not_selected' and {n for n, s in got.items() if s == 'left_out'} == {
+                            'exposed', 'secretless', 'stuck', 'gone'}, got
+                    kept = [p for p in [*state.rglob('*'), root / 'stderr'] if p.is_file() and TOKEN in p.read_text(errors='replace')]
+                    assert not kept and TOKEN not in json.dumps(seen), f'the secret was written: {kept}'
+                    # The secret goes away: the next start leaves its servers out.
+                    (root / 'token').rename(root / 'taken')
+                    w.send({'op': 'relocate', 'workspace': str(other)})
+                    assert w.wait('relocated', 20), 'did not move'
+                    started('workspace change', 't2', secret=False)
+                    (root / 'taken').rename(root / 'token')
+                    w.close()
+                    w = Worker(route, str(state), 'claude', extra, err)
+                    w.send(open_req(str(other), opened['native_session']))
+                    assert w.wait('opened', 30), 'did not resume'
+                    started('resume', 't3')
+                finally:
+                    w.close()
+                    shutil.rmtree(root, ignore_errors=True)
+
+
+def k68():
+    from pool_checks import Pool, texts
+    for route in ('claude-sdk', 'claude-agent-sdk'):
+        p = Pool(TARGET, route, seats=('s1', 's2'))
+        try:
+            mark = claude_own(p.root, *(p.seat(s) / '.claude.json' for s in ('s1', 's2')))
+            w = p.worker(extra=['--mcp-servers', owner_list(p.root, listed(p.root))])
+            native = w.opened()
+
+            def given(what):
+                used = json.loads((w.state / 'mcp-used.json').read_text())
+                (w.state / 'mcp-used.json').unlink()
+                assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, f'{route}, {what}: Claude got {sorted(used)}'
+                assert not mark.exists(), f'{route}, {what}: a seat\'s own server started'
+                assert states(w.state)['good'] == 'configured', states(w.state)
+            texts(w.run('t1', 'First'))
+            origin = p.pin(native)
+            given('first seat')
+            (w.state / 'mcp-servers.json').unlink()
+            p.limit(origin, 600)
+            assert texts(w.run('t2', 'Second [fixture:reply=Served]')) == ['Served'] and p.pin(native) != origin, 'it did not move'
+            given('second seat')
+        finally:
+            p.done()
 
 
 def entry_config(root, servers):
@@ -2404,7 +2503,9 @@ def main():
                      ('K63 a harness gets of a message only what it declares', k63),
                      ('K64 Claude gets where the sound of a message is', k64),
                      ('K65 Claude is shown the pictures of a message', k65),
-                     ('K66 Codex is shown the pictures of a message', k66)]:
+                     ('K66 Codex is shown the pictures of a message', k66),
+                     ("K67 Claude runs the owner's MCP servers and no other", k67),
+                     ("K68 the owner's MCP servers go with Claude to another seat", k68)]:
         if not name.startswith(only):
             continue
         try:

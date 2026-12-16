@@ -133,7 +133,8 @@ cannot act out.
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
    (Antigravity and Muse: refuse to start where they would find any; Muse is
-   also asked what it runs)
+   also asked what it runs; Claude without a console has a switch that leaves
+   its own out, its console takes no list)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
 9. **The worker that holds a session's lock owns its live turn, also when the
    core restarts** (#1633, `adapters/kit/src/driver/owner.rs`). It is the one

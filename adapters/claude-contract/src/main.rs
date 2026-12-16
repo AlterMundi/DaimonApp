@@ -32,11 +32,13 @@ mod sdk;
 mod transcript;
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
-use daimon_adapter_kit::{Backend, Kit, OpenReq, Picture};
+use daimon_adapter_kit::{Backend, Kit, Offer, OpenReq, Picture, Server, Transport};
 use daimon_core::contract::{Capabilities, InterruptSupport, NativeGoal};
-use daimon_core::ids::AttemptId;
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::RefusalReason;
+use serde_json::json;
 
 /// Capabilities per profile.
 pub fn capabilities(profile: &str) -> Option<Capabilities> {
@@ -87,16 +89,61 @@ pub fn new_id() -> String {
     )
 }
 
-/// Writes the MCP configuration with the controller helper.
-pub fn mcp_config(kit: &Kit, req: &OpenReq, native: &str) -> Result<String, String> {
-    let path = kit.args.state_dir.join(format!(
+fn mcp_path(kit: &Kit, native: &str) -> PathBuf {
+    kit.args.state_dir.join(format!(
         "mcp-{}.json",
         daimon_adapter_kit::journal::safe(native)
-    ));
-    let body = serde_json::json!({ "mcpServers": { "daimon": {
-        "type": "stdio", "command": req.mcp[0], "args": &req.mcp[1..], "env": {} } } });
-    std::fs::write(&path, body.to_string()).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+    ))
+}
+
+/// Writes the MCP configuration of a start: the controller and the owner's
+/// servers. It holds paths and no secret.
+pub fn mcp_config(
+    kit: &Kit,
+    controller: &[String],
+    conversation: &ConversationId,
+    native: &str,
+) -> Result<Offer, String> {
+    let offer = kit.mcp_servers("claude", controller, conversation);
+    let servers: serde_json::Map<_, _> = offer
+        .servers
+        .iter()
+        .map(|s| {
+            let config = match &s.transport {
+                Transport::Stdio { command, args } => {
+                    json!({ "type": "stdio", "command": command, "args": args, "env": {} })
+                }
+                Transport::Http { url } => json!({ "type": "http", "url": url }),
+            };
+            (s.name.clone(), config)
+        })
+        .collect();
+    let body = json!({ "mcpServers": servers });
+    std::fs::write(mcp_path(kit, native), body.to_string()).map_err(|e| e.to_string())?;
+    Ok(offer)
+}
+
+/// The permission rules for the owner's servers: the selection is the approval
+/// a permission mode other than the default would ask for. The controller's
+/// own tools are not the owner's to approve.
+pub fn approved(servers: &[Server]) -> Vec<String> {
+    let rules = servers.iter().flat_map(|s| {
+        let server = format!("mcp__{}", s.name);
+        if s.tools.is_empty() {
+            return vec![server];
+        }
+        // As Claude names a tool; nothing of a name can end its rule.
+        let plain = |c: char| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        };
+        let named = |t: &String| format!("{server}__{}", t.chars().map(plain).collect::<String>());
+        s.tools.iter().map(named).collect()
+    });
+    rules.collect()
 }
 
 /// The arguments shared by both modes.
@@ -111,7 +158,7 @@ pub fn common_args(
         native.to_string(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
-        mcp_config(kit, req, native)?,
+        mcp_path(kit, native).display().to_string(),
         "--permission-mode".into(),
         kit.args
             .option("permission-mode")
@@ -170,6 +217,11 @@ impl Backend for Claude {
     }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         capabilities(profile)
+    }
+    /// `--strict-mcp-config` keeps out every server of Claude's own. The
+    /// console, where a person can add one, is not proven.
+    fn takes_mcp_servers(&self, profile: &str) -> bool {
+        profile != "console"
     }
     fn new_native_id(&mut self) -> Option<String> {
         Some(new_id())
@@ -350,4 +402,31 @@ fn main() {
         None,
         transcript::Cursor::default(),
     )));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_listed_tools_are_approved() {
+        let server = |name: &str, tools: &[&str]| Server {
+            name: name.into(),
+            transport: Transport::Http { url: String::new() },
+            tools: tools.iter().map(ToString::to_string).collect(),
+        };
+        let servers = [
+            server("docs", &[]),
+            server("drive", &["drive_search", "files.read", "x,Bash(*)"]),
+        ];
+        assert_eq!(
+            approved(&servers),
+            [
+                "mcp__docs",
+                "mcp__drive__drive_search",
+                "mcp__drive__files_read",
+                "mcp__drive__x_Bash___"
+            ]
+        );
+    }
 }

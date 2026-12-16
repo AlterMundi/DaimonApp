@@ -349,13 +349,24 @@ subscription account (`account/read`): with an API key it is refused before work
 `--native` must be a fixed release of Muse, not its launcher, which updates
 itself.
 
-**Only Codex, Antigravity and Muse take a list today.** A profile whose harness is not proven to
+**Claude**, profiles `agent-sdk` and `sdk`, always runs with
+`--strict-mcp-config`, list or none: it starts the servers it is given and no
+other. Checked on 2.1.346: without it Claude starts the servers of the user,
+of the project, of the project's local settings, of a plugin, of an agent's
+file and the account's claude.ai connectors; with it, none of them, also on a
+seat of the pool that has plugins and connectors. A plugin's skills stay. The
+configuration is written and the servers are checked at each start of Claude:
+the first turn on a seat, a resume, a workspace change and a move to another
+seat. With an account pool Claude starts with the first turn, so the report is
+there from then on. The owner's selection approves the listed tools
+(`--allowedTools`), which matters where the option `permission-mode` is not its
+default, `bypassPermissions`; the controller's own tools are not approved by it.
+Claude loads the tools of its servers on demand (`ToolSearch`).
+
+**The other profiles take no list.** A profile whose harness is not proven to
 start only the listed servers refuses to start with one, even an empty one:
 
-- Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
-  to take it: `Backend::takes_mcp_servers` answers true for that profile, and
-  its MCP configuration is built from `Kit::mcp_servers`, reported with
-  `Kit::mcp_applied`.
+- Claude's `console`, where a person at the terminal can change its servers.
 - `qwen` and `minimax`, which the rewrite does not keep.
 - `goose` was not available to test; it needs the same proof with its real
   program.

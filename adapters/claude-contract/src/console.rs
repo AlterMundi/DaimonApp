@@ -326,6 +326,7 @@ impl Console {
         ));
         std::fs::write(&path, settings.to_string()).map_err(|e| e.to_string())?;
         self.args = crate::common_args(kit, req, &native, req.started)?;
+        crate::mcp_config(kit, &req.mcp, &req.conversation, &native)?;
         self.args.push("--settings".into());
         self.args.push(path.display().to_string());
         self.workspace = PathBuf::from(&req.workspace);
