@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("forwarder", Path(__file__).with_name("console-forwarder.py"))
 forwarder = importlib.util.module_from_spec(spec)
@@ -262,7 +263,7 @@ class FirstWords(unittest.TestCase):
         turn = str(uuid.uuid4())
         (self.state / f"first-words-{turn}.json").write_text(json.dumps({
             "turn": turn, "transcript": str(self.transcript), "offset": self.transcript.stat().st_size,
-            "createdAt": created, "phase": "owed"}))
+            "createdAt": created, "answered": None, "audience": "human", "notice": None}))
         (self.state / "turn-active").write_text(turn)
         return turn
 
@@ -270,9 +271,11 @@ class FirstWords(unittest.TestCase):
         self.append({"type": "user", "uuid": str(uuid.uuid4()),
                      "message": {"content": f"[Gateway original {turn or self.turn}]\n{text}"}, **row})
 
-    def queued(self, text):
-        self.append({"type": "attachment", "attachment": {
-            "type": "queued_command", "prompt": f"[Gateway original {uuid.uuid4()}]\n{text}"}})
+    def queued(self, text, sid=None, wrapped=False):
+        packet = f"[Gateway original {sid or uuid.uuid4()}]\n{text}"
+        if wrapped:
+            packet = f'\n\n<pasted_content id="e8e6">\n{packet}\n</pasted_content id="e8e6">'
+        self.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt": packet}})
 
     def send(self, gateway, config, chat, thread, source, text, meta=""):
         """Gateway's owner control: `answers` holds what it does next; by default
@@ -288,9 +291,22 @@ class FirstWords(unittest.TestCase):
     def words(self, now=1001):
         return forwarder.first_words_step(self.state, "100", "7", "gw", "cfg", send=self.send, now=now)
 
-    def phase(self, turn=None):
+    def record(self, turn=None):
         path = self.state / f"first-words-{turn or self.turn}.json"
-        return json.loads(path.read_text())["phase"] if path.exists() else None
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def answered(self, turn=None):
+        return self.record(turn)["answered"]
+
+    def silent(self, turn=None):
+        """The guard let the tools run although the human has seen nothing."""
+        (self.state / f"first-words-{turn or self.turn}.unheard").touch()
+
+    def told(self, turn=None):
+        """How often the system notice of this turn was offered."""
+        source = str(uuid.uuid5(uuid.UUID(turn or self.turn), "unheard"))
+        self.assertEqual({text for offered, text, _ in self.offers if offered == source} - {forwarder.UNHEARD_NOTICE}, set())
+        return [offered for offered, _, _ in self.offers].count(source)
 
     def test_they_are_posted_once_also_when_the_acknowledgement_was_lost(self):
         self.assertIsNone(self.words())  # Nothing in the transcript yet.
@@ -301,9 +317,9 @@ class FirstWords(unittest.TestCase):
         self.answers = [(False, {}), "lost"]
         self.assertIs(self.words(), False)
         self.assertIs(self.words(), False)
-        self.assertEqual(self.phase(), "owed")
+        self.assertIsNone(self.answered())
         self.assertTrue(self.words())  # "same": it was retained the second time.
-        self.assertEqual(self.phase(), "sent")
+        self.assertEqual(self.answered(), "words")
         self.assertTrue(self.words())
         self.assertEqual(self.held, {row["uuid"]: "Entendí. Lo reviso."})
         self.assertEqual(len(self.offers), 3)
@@ -315,7 +331,7 @@ class FirstWords(unittest.TestCase):
         # The record is kept for the running turn and goes with it.
         (self.state / "turn-active").unlink()
         self.assertTrue(self.words())
-        self.assertIsNone(self.phase())
+        self.assertIsNone(self.record())
 
     def test_an_exit_status_without_a_receipt_keeps_the_words(self):
         self.prompt()
@@ -323,9 +339,9 @@ class FirstWords(unittest.TestCase):
         self.answers = [(True, {"queued": False, "receipt": "none"}), (True, {"queued": False}), (True, {}), True]
         for _ in range(4):
             self.assertIs(self.words(), False)
-            self.assertEqual(self.phase(), "owed")
+            self.assertIsNone(self.answered())
         self.assertTrue(self.words())
-        self.assertEqual((self.phase(), len(self.held)), ("sent", 1))
+        self.assertEqual((self.answered(), len(self.held)), ("words", 1))
         self.assertEqual(len({source for source, _, _ in self.offers}), 1)
 
     def test_only_the_unresolved_parts_of_long_words_are_offered_again(self):
@@ -340,14 +356,16 @@ class FirstWords(unittest.TestCase):
         self.assertEqual(list(self.held), forwarder.part_sources(row["uuid"], len(self.held)))
         self.assertEqual(sources.count(row["uuid"]), 1)
 
-    def test_suppressed_words_are_settled_as_suppressed(self):
+    def test_suppressed_words_answer_nothing_and_the_system_says_so(self):
         self.prompt()
         self.append(self.calls_tool("Entendí. Lo reviso."))
         self.answers = [(True, {"queued": False, "suppressed": True, "receipt": "suppressed"})]
+        self.assertIsNone(self.words())
+        self.assertEqual((self.answered(), self.record()["notice"], self.told()), (None, "told", 1))
+        self.append(self.calls_tool("Encontré la causa."))  # Later words still reach the human, once.
         self.assertTrue(self.words())
-        self.assertEqual(self.phase(), "suppressed")
         self.assertTrue(self.words())
-        self.assertEqual(len(self.offers), 1)
+        self.assertEqual((self.answered(), len(self.offers)), ("words", 3))
 
     def test_they_are_recovered_from_the_transcript_after_the_worker_died(self):
         # The worker died right after it typed the original; the next turn of
@@ -358,12 +376,57 @@ class FirstWords(unittest.TestCase):
         self.assertTrue(self.words())
         self.assertEqual(list(self.held.values()), ["Entendí. Lo reviso."])
 
+    SESSION = "[attributed session context]\n[Interaction controller]\nA session's request"
+
     def test_a_session_input_read_before_them_keeps_them_in_the_console(self):
+        for quote in ("", "\n[Gateway original {turn}]\nArreglá el login.",
+                      '\n<pasted_content id="e8e6">\n[Gateway original {turn}]\nx\n</pasted_content id="e8e6">'):
+            for wrapped in (False, True):
+                turn = self.open()
+                self.prompt(turn)
+                self.queued(self.SESSION + quote.format(turn=turn), wrapped=wrapped)
+                self.append(self.calls_tool("For the session."))
+                self.assertIsNone(self.words(), (quote, wrapped))
+                record = self.record(turn)
+                self.assertEqual((record["audience"], record["answered"], self.offers), ("withheld", None, []))
+
+    def test_withheld_text_is_no_answer_and_the_system_says_so_once(self):
         self.prompt()
-        self.queued("[attributed session context]\n[Interaction controller]\nA session's request")
+        self.queued(self.SESSION)
         self.append(self.calls_tool("For the session."))
+        self.assertIsNone(self.words())
+        self.silent()
+        self.assertIsNone(self.words())
+        self.assertIsNone(self.words())
+        self.assertEqual((self.record()["notice"], self.told(), len(self.offers)), ("told", 1, 1))
+        # What the model writes for the human explicitly still reaches the human.
+        self.append(self.calls_tool("Private.\n[Gateway update]\nEntendí: login.\n[Gateway end update]"))
         self.assertTrue(self.words())
-        self.assertEqual((self.phase(), self.offers), ("withheld", []))
+        self.assertEqual((self.answered(), self.offers[-1][1], len(self.offers)), ("words", "Entendí: login.", 2))
+
+    def test_a_human_steer_that_quotes_a_session_s_packet_changes_no_audience(self):
+        self.prompt()
+        self.queued(f"Mirá esto:\n[Gateway original {uuid.uuid4()}]\n{self.SESSION}")
+        self.queued(f"[Gateway original {self.turn}]\nY esto", wrapped=True)
+        self.append(self.calls_tool("Entendí."))
+        self.assertTrue(self.words())
+        self.assertEqual((self.record()["audience"], self.answered()), ("human", "words"))
+
+    def test_packets_claude_code_submits_as_one_prompt_are_all_read(self):
+        block = '\n\n<pasted_content id="e8e6">\n[Gateway original {}]\n{}\n</pasted_content id="e8e6">'
+        self.append({"type": "user", "uuid": str(uuid.uuid4()), "message": {
+            "content": block.format(uuid.uuid4(), self.SESSION) + block.format(self.turn, "Arreglá el login.")}})
+        self.append(self.calls_tool("For whom?"))
+        self.assertIsNone(self.words())
+        self.assertEqual((self.record()["root"], self.record()["audience"], self.offers), (True, "withheld", []))
+        # An original of the human that stayed in the composer goes in with the next one.
+        first, second = self.open(created=1001), self.open(created=1002)
+        self.append({"type": "user", "uuid": str(uuid.uuid4()), "message": {
+            "content": block.format(first, "Uno.") + block.format(second, "Dos.")}})
+        self.append(self.calls_tool("Entendí los dos."))
+        self.words()
+        self.assertEqual((self.record(first), self.answered(second)), (None, "words"))
+        self.assertEqual([text for _, text, _ in self.offers], ["Entendí los dos."])
 
     def test_a_human_steer_or_a_background_notice_before_them_changes_nothing(self):
         self.prompt()
@@ -379,12 +442,23 @@ class FirstWords(unittest.TestCase):
         self.prompt()
         self.append(reply("The answer."))
         self.assertTrue(self.words())
-        self.assertEqual(self.phase(), "answer")
-        second = self.open()
-        self.prompt(second)
-        self.append(self.calls_tool(f"[Gateway reply {uuid.uuid4()}]\nSí.\n[Gateway end reply x]"))
+        self.assertEqual(self.answered(), "answer")
+        for human in (True, False):
+            turn, steer = self.open(), str(uuid.uuid4())
+            self.prompt(turn)
+            self.queued("¿Y?" if human else self.SESSION, steer)
+            self.append(self.calls_tool(f"[Gateway reply {steer}]\nSí.\n[Gateway end reply {steer}]"))
+            self.words()
+            # A marked reply to another session says nothing to the human.
+            self.assertEqual((self.answered(turn), self.offers), ("reply" if human else None, []))
+
+    def test_text_before_a_code_mode_call_is_words_not_the_turn_s_answer(self):
+        self.prompt()
+        row = self.calls_tool("Entendí. Lo reviso.")
+        row["message"]["stop_reason"] = "stop_sequence"  # How Claude Code records some calls.
+        self.append(row)
         self.assertTrue(self.words())
-        self.assertEqual((self.phase(second), self.offers), ("reply", []))
+        self.assertEqual((self.answered(), list(self.held)), ("words", [row["uuid"]]))
 
     def test_words_written_as_an_update_are_the_first_words_and_go_once(self):
         self.prompt()
@@ -401,14 +475,114 @@ class FirstWords(unittest.TestCase):
         self.prompt(second)
         self.append(self.calls_tool("Second turn."))
         self.assertTrue(self.words())
-        self.assertEqual(self.phase(), "superseded")
-        self.assertEqual(self.phase(second), "sent")
+        self.assertIsNone(self.record())
+        self.assertEqual(self.answered(second), "words")
         self.assertEqual(list(self.held.values()), ["Second turn."])
 
-    def test_an_opening_is_given_up_after_a_day(self):
-        self.assertIsNone(self.words(now=1000 + forwarder.OPENING_TTL_SECONDS))
-        self.words(now=1001 + forwarder.OPENING_TTL_SECONDS)
-        self.assertEqual(self.phase(), "expired")
+    def test_the_notice_survives_the_worker_the_turn_and_a_lost_acknowledgement(self):
+        # The guard let a silent model work; worker and forwarder died.
+        self.prompt()
+        self.append(self.calls_tool("", ))
+        self.silent()
+        (self.state / "turn-active").write_text(str(uuid.uuid4()))
+        self.answers = [(False, {}), "lost", (True, {"queued": False, "receipt": "none"})]
+        for _ in range(3):
+            self.assertIs(self.words(), False)
+            self.assertEqual(self.record()["notice"], "owed")
+            self.assertEqual(list(self.state.glob("*.unheard")), [])
+        self.assertIs(self.words(now=1000 + 3 * forwarder.OPENING_TTL_SECONDS), True)
+        self.assertEqual((self.told(), list(self.held.values())), (4, [forwarder.UNHEARD_NOTICE]))
+        self.assertIsNone(self.record())
+
+    def test_a_forwarder_that_dies_between_two_writes_neither_loses_nor_repeats_the_notice(self):
+        self.prompt()
+        self.silent()
+        with mock.patch.object(Path, "unlink", side_effect=OSError("killed")), self.assertRaises(OSError):
+            self.words()
+        self.assertEqual((self.record()["notice"], self.told()), ("owed", 0))
+        with mock.patch.object(forwarder, "save_opening", side_effect=OSError("killed")), self.assertRaises(OSError):
+            self.words()
+        self.assertEqual((self.record()["notice"], self.told()), ("owed", 1))
+        self.assertIsNone(self.words())
+        self.assertIsNone(self.words())
+        self.assertEqual((self.record()["notice"], self.told(), len(self.held)), ("told", 2, 1))
+
+    def test_a_real_answer_makes_the_notice_obsolete(self):
+        for rows, answered in (([self.calls_tool("Entendí.")], "words"), ([reply("Listo.")], "answer")):
+            turn = self.open()
+            self.prompt(turn)
+            self.append(*rows)
+            self.silent(turn)
+            self.words()
+            self.assertEqual((self.answered(turn), self.told(turn)), (answered, 0))
+        # Also when only a later turn of the human was answered.
+        first = self.open(created=1001)
+        self.prompt(first)
+        self.silent(first)
+        self.answers = [(False, {})]
+        self.words()
+        second = self.open(created=1002)
+        self.prompt(second)
+        self.append(self.calls_tool("Entendí todo."))
+        self.answers = [(False, {})]
+        self.words()
+        self.words()
+        self.assertEqual((self.told(first), self.record(first), self.answered(second)), (2, None, "words"))
+
+    def test_a_reply_that_may_be_for_the_session_keeps_the_owed_notice(self):
+        self.prompt()
+        self.silent()
+        self.queued(self.SESSION)
+        self.append(reply("For the session."))
+        self.assertTrue(self.words())
+        self.assertEqual((self.answered(), self.told()), ("answer", 1))
+
+    def test_a_notice_mark_without_an_opening_is_removed(self):
+        self.silent(str(uuid.uuid4()))
+        self.words()
+        self.assertEqual(list(self.state.glob("*.unheard")), [])
+
+    def test_only_an_opening_that_holds_nothing_is_given_up_after_a_day(self):
+        late = 1001 + forwarder.OPENING_TTL_SECONDS
+        self.assertIsNone(self.words(now=late - 1))
+        self.assertIsNotNone(self.record())
+        self.words(now=late)
+        self.assertIsNone(self.record())
+        turn = self.open()
+        self.prompt(turn)
+        self.append(self.calls_tool("\n".join(f"line {index} " + "x" * 90 for index in range(120))))
+        self.answers = ["ok", (False, {}), (False, {})]
+        for _ in range(2):
+            self.assertIs(self.words(now=late), False)
+        self.assertEqual(self.record(turn)["done"], 1)
+        self.assertTrue(self.words(now=2 * late))  # The rest, under its own sources.
+        self.assertEqual(len(self.held), len({source for source, _, _ in self.offers}))
+        self.assertGreater(len(self.held), 2)
+
+    def test_rows_larger_than_a_pass_never_stop_the_search(self):
+        big = "x" * 9_000_000
+        self.prompt()
+        self.append({"type": "user", "uuid": "big", "message": {"content": [{"type": "tool_result", "content": big}]}})
+        self.queued(self.SESSION + big)
+        self.append(self.calls_tool("For the session."), reply("The answer."))
+        self.assertTrue(self.words())
+        self.assertEqual((self.record()["audience"], self.answered()), ("withheld", "answer"))
+        (self.state / "turn-active").unlink()
+        gateway = Gateway()
+        for _ in range(4):
+            self.assertTrue(self.step(gateway))
+        self.assertEqual(list(gateway.published.values()), ["The answer."])
+
+    def test_a_row_still_being_written_is_left_for_later(self):
+        self.prompt()
+        line = json.dumps(self.calls_tool("Entendí."))
+        with self.transcript.open("a") as stream:
+            stream.write(line[:40])
+        self.assertIsNone(self.words())
+        with self.transcript.open("a") as stream:
+            stream.write(line[40:] + "\n")
+        self.assertTrue(self.words())
+        self.assertEqual(list(self.held.values()), ["Entendí."])
 
     def test_the_wait_between_passes_looks_for_words_often_and_backs_off_on_refusals(self):
         for left, naps in ((None, 7), (True, 7), (False, 1)):

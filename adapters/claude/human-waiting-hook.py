@@ -17,7 +17,7 @@ waiting; a human one owes a visible answer instead: while the console
 worker's steers-owed.json lists it, the main thread's tools are refused until
 the transcript shows that answer (see owed_decision). A turn opened by a
 paired human original owes its first words too: its tools are refused, at most
-twice, until the turn holds visible text (see opening_decision).
+twice, until the human has words from it (see opening_decision).
 
 The Stop side (`stop_decision`) runs inside the console's one Stop hook,
 console-hook.py: it never blocks, and ends a native /goal continuation with
@@ -142,6 +142,36 @@ def _prompt_text(row):
     return None
 
 
+PASTED = re.compile(r"(?m)^[ \t]*<(/?)pasted_content\b([^>\n]*)>")
+ORIGINAL = re.compile(r"\s*\[Gateway original ([^\]\n]+)\][ \t\r]*(?:\n|\Z)")
+
+
+def gateway_packets(prompt):
+    """[(original ID, body)] of the Gateway packets that a prompt is.
+
+    A packet is named by its own first line. Claude Code stores a long paste
+    between <pasted_content …> lines, and sometimes submits several pastes as
+    one prompt. Whatever a body quotes, a marker or a wrapper, is no packet.
+    This is the only reader of that marker: never search for it in a text."""
+    blocks, depth, start, outer = [], 0, 0, None
+    if not ORIGINAL.match(prompt) or re.search(r"</pasted_content\b[^>\n]*>\s*\Z", prompt):
+        for tag in PASTED.finditer(prompt):
+            if tag[2] != outer if depth else tag[1]:
+                continue  # Quoted inside a paste, or closing none.
+            outer = tag[2]
+            depth += -1 if tag[1] else 1
+            if depth == (0 if tag[1] else 1):
+                blocks.append(prompt[start:tag.start()])
+                start = tag.end()
+    blocks.append(prompt[start:])
+    return [(found[1], block[found.end():]) for block in blocks if (found := ORIGINAL.match(block))]
+
+
+def names_original(prompt, sid):
+    """Whether the prompt is (or holds) the Gateway packet of this original."""
+    return any(original == sid for original, _ in gateway_packets(prompt or ""))
+
+
 def visible_text(row):
     """The visible text of a main-thread assistant row; thinking never counts."""
     if row.get("type") != "assistant" or row.get("isSidechain"):
@@ -184,11 +214,9 @@ def closed_marked_reply(text, sid):
 def steer_answered(rows, sid, live):
     """True when the main thread answered the steer visibly after its original;
     None while the original is not in the transcript (the model has not seen it)."""
-    original = f"[Gateway original {sid}]"
     start = None
     for index, (_, row) in enumerate(rows):
-        prompt = _prompt_text(row)
-        if prompt and original in prompt:
+        if names_original(_prompt_text(row), sid):
             start = index
     if start is None:
         return None
@@ -319,10 +347,6 @@ FIRST_WORDS_WAIT = 1.0
 # waits at most this long, and only once its words are in the transcript.
 FIRST_WORDS_RECEIPT_WAIT = 5.0
 FIRST_WORDS = "first-words-"
-# How an opening ended: Gateway holds its words, or they are not to be posted
-# (the turn's own answer, an answer to a steer, an undecided audience, words
-# Gateway suppressed, a later prompt, too old).
-OPENING_SETTLED = {"sent", "answer", "reply", "withheld", "suppressed", "superseded", "expired"}
 
 
 def opening_path(state_dir, turn):
@@ -330,27 +354,46 @@ def opening_path(state_dir, turn):
 
 
 def opening_unheard(state_dir, turn):
-    """Exists once tools ran although the human has seen no words."""
+    """This guard's only word to the forwarder: tools ran although the human has
+    seen nothing. The forwarder moves it into the opening's record."""
     return Path(state_dir) / f"{FIRST_WORDS}{turn}.unheard"
 
 
-def opening_phase(state_dir, turn):
-    """The phase of an opening whose words go to the human at once, or None:
-    no such record (the turn's answer goes elsewhere, or nothing posts here)."""
+def opening_record(state_dir, turn):
+    """The record of an opening whose words go to the human at once, or None:
+    the turn's answer goes elsewhere, or nothing posts here."""
     try:
-        return json.loads(opening_path(state_dir, turn).read_text())["phase"]
-    except (OSError, ValueError, KeyError, TypeError):
+        record = json.loads(opening_path(state_dir, turn).read_text())
+    except (OSError, ValueError):
         return None
+    return record if isinstance(record, dict) else None
+
+
+def opening_released(record):
+    """Whether an opening holds no tools any more: the human has words or the
+    turn's answer, was told by the system that there are none yet, or wrote
+    again and that turn owes its own."""
+    return bool(record.get("answered") or record.get("superseded") or record.get("notice") == "told")
+
+
+def words_written(record, rows, turn):
+    """Whether the transcript holds words that are still on their way: found by
+    the forwarder, or in rows it did not read yet."""
+    if record is None or not record.get("root"):
+        return steer_answered(rows, turn, False) is True
+    return bool(record.get("pieces")) or any(
+        visible_text(row) for here, row in rows if here >= record.get("offset", 0))
 
 
 def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait=FIRST_WORDS_RECEIPT_WAIT):
     """Refuse a main-thread tool of a turn a paired human original opened until
-    the turn's first words were handed over: Gateway holds them for the human
-    (console-forwarder.py first_words_step), or, where they are not posted on
-    their own, the transcript holds them. An original the transcript does not
+    the human has something from it: Gateway holds its first words
+    (console-forwarder.py first_words_step) or, where they are not posted on
+    their own, the transcript holds them. Text kept in the console because its
+    audience is undecided is no answer. An original the transcript does not
     show yet is still owed. At most FIRST_WORDS_REFUSALS refusals (parallel
-    calls of one message count once); then tools run and the console worker
-    tells the human once that nothing was said yet."""
+    calls of one message count once); then tools run and the forwarder tells
+    the human once that nothing was said yet."""
     turn = (owed_record(state["dir"], now) or {}).get("opening")
     if not isinstance(turn, str) or not turn:
         return None
@@ -359,32 +402,35 @@ def opening_decision(event, state, now=None, wait=FIRST_WORDS_WAIT, receipt_wait
     spent = len(refused) >= FIRST_WORDS_REFUSALS
     began = time.monotonic()
     while True:
-        phase = opening_phase(state["dir"], turn)
-        rows, _ = tail_rows(event.get("transcript_path"))
+        record = opening_record(state["dir"], turn)
         # The original itself can be recorded a moment after a fast first call.
-        answered = steer_answered(rows, turn, False) is True
-        if phase in OPENING_SETTLED or (phase is None and answered):
+        rows, _ = tail_rows(event.get("transcript_path"))
+        written = words_written(record, rows, turn)
+        if written if record is None else opening_released(record):
             return None
         message = next(iter(message_of_call(rows, {call}) - {None}), None) if call else None
-        limit = 0 if spent else receipt_wait if answered else wait
-        if (message and not answered) or time.monotonic() - began >= limit:
+        limit = 0 if spent else receipt_wait if written else wait
+        if (message and not written) or time.monotonic() - began >= limit:
             break
         time.sleep(0.05)
     if spent and message not in refused:
-        if phase is not None:
+        if record is not None:
             try:
                 opening_unheard(state["dir"], turn).touch(mode=0o600)
             except OSError:
                 pass
         return None
     who = human_name(state["marker"]) or "the human"
-    if answered:
+    if written:
         return {"decision": "first_words", "tool": event.get("tool_name") or "", "steer": turn, "call": call,
                 "message": message, "undelivered": True,
                 "reason": (f"{GUARD_PREFIX} Your first words are written, but they have not reached {who} yet. "
                            "Do not write them again: call the tool again unchanged.")}
+    where = ("visible text" if record is None or record.get("audience") != "withheld" else
+             "a [Gateway update] … [Gateway end update] block (another session's input arrived before your first "
+             "words, so your other text stays in the console)")
     reason = (f"{GUARD_PREFIX} {who[0].upper() + who[1:]} has seen nothing from you since the message that opened "
-              f"this turn. First write in visible text, in {who}'s language, what you understood and what you will "
+              f"this turn. First write in {where}, in {who}'s language, what you understood and what you will "
               "do, then call the tool again; writing it in the same message as the tool call works. "
               "Thinking is not visible.")
     if not message:
@@ -551,24 +597,26 @@ def typed_prompt(row):
     return isinstance(content, str) and bool(content.strip()) and not content.lstrip().startswith(COMMAND_PREFIXES)
 
 
+def human_body(body):
+    """Whether the paired human wrote this Gateway packet's body."""
+    if body.startswith("[Gateway continuity block"):
+        _, end, body = body.partition("\n[end Gateway continuity block]\n")
+        if not end:
+            return False
+    return not body.startswith("[attributed session context]") and bool(body.strip())
+
+
 def human_prompt(row):
     """A prompt of the human: typed, pasted, or queued while Claude worked.
     Input another session authored, notifications and commands are not."""
     content = _prompt_text(row) if isinstance(row, dict) else None
     if not content or not content.strip():
         return False
+    packets = gateway_packets(content)
+    if packets:
+        return any(human_body(body) for _, body in packets)
     content = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", content, count=1).lstrip()
-    if content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message")):
-        return False
-    if not content.startswith("[Gateway original "):
-        return True
-    body = content.partition("\n")[2]
-    if body.startswith("[Gateway continuity block"):
-        end = body.partition("\n[end Gateway continuity block]\n")
-        if not end[1]:
-            return False
-        body = end[2]
-    return not body.startswith("[attributed session context]") and bool(body.strip())
+    return not content.startswith(COMMAND_PREFIXES + ("<task-notification>", "<teammate-message"))
 
 
 def background_work(screen):

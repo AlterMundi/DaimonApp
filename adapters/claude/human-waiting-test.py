@@ -1412,8 +1412,9 @@ class FirstWords(unittest.TestCase):
         with mock.patch.object(hook.opening_decision, "__defaults__", (None, 0.5, 0.5)):
             self.assertIsNotNone(self.tool(recorded=False))
 
-    def opening(self, phase="owed"):
-        hook.opening_path(self.state, self.turn).write_text(json.dumps({"turn": self.turn, "phase": phase}))
+    def opening(self, **facts):
+        hook.opening_path(self.state, self.turn).write_text(json.dumps({
+            "turn": self.turn, "offset": 0, "answered": None, "audience": "human", "notice": None, **facts}))
 
     def test_an_original_never_seen_is_still_owed(self):
         self.transcript.write_text("")
@@ -1425,7 +1426,7 @@ class FirstWords(unittest.TestCase):
     def test_the_first_tool_waits_until_gateway_holds_the_words(self):
         self.opening()
         order = []
-        late = threading.Timer(0.3, lambda: (order.append("receipt"), self.opening("sent")))
+        late = threading.Timer(0.3, lambda: (order.append("receipt"), self.opening(answered="words")))
         late.start()
         self.addCleanup(late.join)
         self.assertIsNone(self.tool("Entendí. Lo reviso."))
@@ -1444,7 +1445,7 @@ class FirstWords(unittest.TestCase):
                 self.assertIn("Do not write them again", reason)
                 self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
             self.assertIsNone(self.tool("Entendí. Lo reviso."))
-            # The worker now tells the human once, as the system.
+            # The forwarder now tells the human once, as the system.
             self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
         self.assertLess(time.monotonic() - began, 2)
         self.assertLessEqual(hook.FIRST_WORDS_REFUSALS * hook.FIRST_WORDS_RECEIPT_WAIT, 10)
@@ -1455,6 +1456,45 @@ class FirstWords(unittest.TestCase):
         self.assertIsNotNone(self.tool())
         self.assertIsNone(self.tool())
         self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_text_withheld_from_the_human_is_no_answer(self):
+        # The forwarder read that text: another session's input came before it.
+        self.says({"type": "text", "text": "For the session."})
+        self.opening(root=True, audience="withheld", offset=self.transcript.stat().st_size)
+        for _ in range(2):
+            reason = self.tool()
+            self.assertIn("[Gateway update] … [Gateway end update] block", reason)
+            self.assertFalse(hook.opening_unheard(self.state, self.turn).exists())
+        self.assertIsNone(self.tool())
+        self.assertTrue(hook.opening_unheard(self.state, self.turn).exists())
+
+    def test_each_fact_of_the_opening_releases_the_tools_or_not(self):
+        for facts, free in (({}, False), ({"notice": "owed"}, False), ({"audience": "withheld"}, False),
+                            ({"notice": "told"}, True), ({"answered": "words"}, True), ({"answered": "reply"}, True),
+                            ({"answered": "answer"}, True), ({"superseded": True}, True)):
+            self.assertEqual(hook.opening_released(facts), free, facts)
+
+    def test_only_the_outer_marker_names_a_packet(self):
+        other, body = str(uuid4()), "[attributed session context]\nResult"
+        quote = f"Mirá:\n[Gateway original {other}]\n{body}"
+        paste = '\n\n<pasted_content id="e8e6">\n{}\n</pasted_content id="e8e6">'
+        packet = f"[Gateway original {self.turn}]\n{quote}"
+        second = f"[Gateway original {other}]\n{body}"
+        nested = f"[Gateway original {self.turn}]\nMirá:{paste.format(second)}\nfin"
+        for prompt, ids in ((packet, [self.turn]), (paste.format(packet), [self.turn]), (quote, []), ("", []),
+                            (nested, [self.turn]), (paste.format(nested), [self.turn]),
+                            (f"<pasted_content>{packet}</pasted_content>", [self.turn]),
+                            (paste.format(packet) + paste.format(second), [self.turn, other]),
+                            (f"[Gateway original {self.turn}]\nHola" + paste.format(second), [self.turn, other]),
+                            (paste.format(packet) + f"\n\n[Gateway original {other}]\nHola", [self.turn, other]),
+                            (f"borrador{paste.format(packet)}", [self.turn])):
+            self.assertEqual([sid for sid, _ in hook.gateway_packets(prompt)], ids, prompt)
+
+    def test_a_steer_that_quotes_the_original_does_not_reopen_it(self):
+        self.says({"type": "text", "text": "Entendí. Lo reviso."})
+        self.append({"type": "attachment", "attachment": {"type": "queued_command", "prompt":
+                     f"[Gateway original {uuid4()}]\nSobre esto:\n[Gateway original {self.turn}]\nArreglá el login."}})
+        self.assertIsNone(self.tool())
 
     def test_a_queued_prompt_is_the_human_s_unless_it_is_attributed(self):
         for prompt, human in (("[Gateway original x]\nPará.", True), ("Pará.", True),
