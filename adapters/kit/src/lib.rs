@@ -25,5 +25,5 @@ pub mod render;
 
 pub use args::{Args, Mode};
 pub use child::Proc;
-pub use driver::{Backend, End, Kit, Msg, Native, OpenReq, main_with};
+pub use driver::{Backend, End, Kit, Msg, Native, OpenReq, SteerAnswer, main_with};
 pub use journal::{JTurn, Journal};

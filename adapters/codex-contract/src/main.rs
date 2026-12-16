@@ -23,8 +23,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc};
+use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc, SteerAnswer};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
+use daimon_core::ids::AttemptId;
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -42,9 +43,12 @@ struct Codex {
     draft: String,
     worked: bool,
     error: Option<Value>,
-    held: Vec<String>,
+    held: Vec<(AttemptId, String)>,
     open_req: Option<OpenParams>,
+    /// The last `turn/start` has no native turn id yet.
     starting: bool,
+    /// The request id of that `turn/start`.
+    start_id: String,
     after_turn: bool,
     idle: u64,
     mirrored: Option<String>,
@@ -66,7 +70,8 @@ struct OpenParams {
 
 enum Pending {
     Start(String),
-    Steer(String),
+    /// A steer of the running turn (`expectedTurnId`: never of another).
+    Steer(AttemptId),
     /// A native goal change (paused mirror or clear) awaiting its answer,
     /// for this thread and core goal revision.
     Goal {
@@ -93,25 +98,21 @@ fn user_text(item: &Value) -> String {
 
 impl Codex {
     fn flush_held(&mut self, out: &mut Vec<Native>) {
-        for text in std::mem::take(&mut self.held) {
-            if let Err(_e) = self.steer_now(&text) {
+        for (attempt, text) in std::mem::take(&mut self.held) {
+            if self.steer_now(&attempt, &text).is_err() {
                 out.push(Native::SteerAck {
-                    text,
-                    incorporated: false,
+                    attempt,
+                    answer: SteerAnswer::Declined,
                 });
             }
         }
     }
 
-    fn steer_now(&mut self, text: &str) -> Result<(), String> {
+    fn steer_now(&mut self, attempt: &AttemptId, text: &str) -> Result<(), String> {
         let turn = self.turn.clone().unwrap_or_default();
         let params =
             json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(text) });
-        self.send(
-            "turn/steer",
-            &params,
-            Some(Pending::Steer(text.to_string())),
-        )
+        self.send("turn/steer", &params, Some(Pending::Steer(attempt.clone())))
     }
 
     fn reopen_req(&self) -> OpenReq {
@@ -324,23 +325,34 @@ impl Backend for Codex {
         self.held.clear();
         self.starting = true;
         let params = json!({ "threadId": self.thread, "input": text_input(text) });
-        self.send(
+        let sent = self.send(
             "turn/start",
             &params,
             Some(Pending::Start(text.to_string())),
-        )
+        );
+        self.start_id = format!("a{}", self.seq);
+        sent
     }
 
-    fn steer(&mut self, _kit: &mut Kit, text: &str) -> Result<(), String> {
+    fn answers_steers(&self) -> bool {
+        true
+    }
+
+    fn steer_attempt(
+        &mut self,
+        _kit: &mut Kit,
+        attempt: &AttemptId,
+        text: &str,
+    ) -> Result<(), String> {
         if self.turn.is_none() && !self.starting {
             return Err("the native turn already ended".into());
         }
         if self.turn.is_none() {
             // The native turn id is not known yet: the steer waits for it.
-            self.held.push(text.to_string());
+            self.held.push((attempt.clone(), text.to_string()));
             return Ok(());
         }
-        self.steer_now(text)
+        self.steer_now(attempt, text)
     }
 
     fn interrupt(&mut self, _kit: &mut Kit) {
@@ -366,9 +378,12 @@ impl Backend for Codex {
         if method.is_empty() {
             let id = v["id"].as_str().unwrap_or_default();
             match self.pending.remove(id) {
+                // An earlier turn's start, answered late.
+                Some(Pending::Start(_)) if id != self.start_id => {}
                 Some(Pending::Start(text)) => {
                     if v.get("error").is_some() {
                         let e = v["error"].to_string().to_lowercase();
+                        self.starting = false;
                         out.push(Native::Prompted(text));
                         out.push(Native::Ended(if e.contains("limit") {
                             End::Quota {
@@ -378,15 +393,22 @@ impl Backend for Codex {
                         } else {
                             End::Unavailable
                         }));
-                    } else if let Some(t) = v["result"]["turn"]["id"].as_str() {
+                    } else if let Some(t) = v["result"]["turn"]["id"].as_str()
+                        && self.starting
+                    {
+                        // Not known yet from `turn/started`, nor over.
                         self.starting = false;
                         self.turn = Some(t.to_string());
                         self.flush_held(&mut out);
                     }
                 }
-                Some(Pending::Steer(text)) => out.push(Native::SteerAck {
-                    text,
-                    incorporated: v.get("error").is_none(),
+                Some(Pending::Steer(attempt)) => out.push(Native::SteerAck {
+                    attempt,
+                    answer: if v.get("error").is_none() {
+                        SteerAnswer::Joined
+                    } else {
+                        SteerAnswer::Declined
+                    },
                 }),
                 Some(Pending::Goal { thread, revision }) => {
                     self.goal_inflight = false;
@@ -537,10 +559,11 @@ impl Backend for Codex {
                 }
                 self.after_turn = end == End::Completed;
                 self.turn = None;
-                for text in self.held.drain(..) {
+                self.starting = false;
+                for (attempt, _) in self.held.drain(..) {
                     out.push(Native::SteerAck {
-                        text,
-                        incorporated: false,
+                        attempt,
+                        answer: SteerAnswer::Declined,
                     });
                 }
                 out.push(Native::Ended(end));

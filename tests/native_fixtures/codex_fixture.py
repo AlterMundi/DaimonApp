@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from directives import Native, compose, controller, parse, soak_mark, working
+from directives import Native, compose, controller, parse, soak_mark, strip, working
 
 
 class AppServer:
@@ -23,6 +23,7 @@ class AppServer:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.events = queue.Queue()
         self.deferred = []
+        self.late = None
         self.thread = None
         self.mcp = None
         self.cwd = os.getcwd()
@@ -129,8 +130,12 @@ class AppServer:
             elif method == 'turn/start':
                 text = ''.join(i.get('text', '') for i in p.get('input', []))
                 tid = str(uuid.uuid4())
-                self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
-                self.turn(tid, text)
+                late, self.late = self.late, None
+                if parse(text).get('start_reply_late'):
+                    self.late = (msg, tid)  # answered only once the next turn has started
+                else:
+                    self.ok(msg, {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+                self.turn(tid, text, late=late)
             elif self.goal_control(msg):
                 pass
             elif method == 'turn/interrupt':
@@ -197,13 +202,40 @@ class AppServer:
         self.save()
         self.note('turn/completed', {'turn': {'id': turn['id'], 'status': status, 'items': [], 'error': error}})
 
-    def turn(self, tid, text, automatic=False):
+    def scripted(self, turn, steps, steers, answer):
+        """The steers of one turn, a, b... in order of arrival, acted out
+        step by step: rX answers X as incorporated, eX echoes it as a user
+        item, xX refuses it, end completes the turn, idle rests."""
+        echo = {}
+        for x, (_, s) in steers.items():
+            if {'r' + x, 'e' + x} & set(steps):
+                self.native.received('steer', s)
+                echo[x] = {'type': 'userMessage', 'id': str(uuid.uuid4()), 'content': [{'type': 'text', 'text': s}]}
+                turn['items'].append(echo[x])
+                answer += f' Also incorporated: "{strip(s)}".'
+        self.save()
+        for step in steps:
+            if step == 'end':
+                self.item(turn, {'type': 'agentMessage', 'id': str(uuid.uuid4()), 'text': answer, 'phase': 'final_answer'})
+                self.finish(turn, 'completed')
+            elif step == 'idle':
+                self.note('thread/status/changed', {'status': {'type': 'idle'}})
+            elif step[0] == 'r':
+                self.ok(steers[step[1]][0], {'turnId': turn['id']})
+            elif step[0] == 'e':
+                self.note('item/completed', {'turnId': turn['id'], 'item': echo[step[1]]})
+            else:
+                self.fail(steers[step[1]][0], 'no active turn')
+
+    def turn(self, tid, text, automatic=False, late=None):
         turn = {'id': tid, 'status': 'inProgress', 'items': [], 'automatic': automatic}
         self.thread['turns'].append(turn)
         d = parse(text)
         earlier = len(self.native.record['history'])
         self.native.received('submit', text)
         self.note('turn/started', {'turn': {'id': tid, 'status': 'inProgress', 'items': []}})
+        if late:
+            self.ok(late[0], {'turn': {'id': late[1], 'status': 'inProgress', 'items': []}})
         for kind, info in (('quota_once', 'usageLimitExceeded'), ('busy_once', 'serverOverloaded')):
             if d.get(kind) and self.native.once(kind, text):
                 err = {'message': 'refused', 'codexErrorInfo': info}
@@ -222,7 +254,7 @@ class AppServer:
             self.note('error', {'turnId': tid, 'error': err, 'willRetry': False})
             return self.finish(turn, 'failed', err)
         consulted, hook = controller(self.mcp, d, text)
-        steered = []
+        steered, scripted = [], []
         hold = bool(d.get('hold'))
         # The runner's own turn lasts long enough for a client's interrupt to
         # land on a loaded machine; one never interrupted still completes.
@@ -248,6 +280,13 @@ class AppServer:
                 return self.finish(turn, 'interrupted')
             if m == 'turn/steer' and d.get('steer_drop'):
                 continue  # lost: no record, no answer
+            if m == 'turn/steer' and d.get('steer_order'):
+                steps = d['steer_order'].split('+')
+                names = sorted({s[1] for s in steps if s not in ('end', 'idle')})
+                scripted.append((msg, ''.join(i.get('text', '') for i in p.get('input', []))))
+                if len(scripted) == len(names):
+                    return self.scripted(turn, steps, dict(zip(names, scripted)), f'Reply: {strip(text)}')
+                continue
             if m == 'turn/steer' and d.get('steer_late'):
                 self.deferred.append(msg)  # read only after the turn ended: refused then
                 break

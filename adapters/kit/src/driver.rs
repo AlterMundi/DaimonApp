@@ -85,17 +85,30 @@ pub enum End {
     Failed(String),
 }
 
+/// What became of a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerAnswer {
+    /// It joined the running native turn: that turn's end is its end, even
+    /// when the end was seen before this answer.
+    Joined,
+    /// It reached the model as a queued prompt, which brings its own end.
+    Queued,
+    /// Proven not sent.
+    Declined,
+}
+
 /// Normalized native events.
 #[derive(Debug, Clone)]
 pub enum Native {
     /// A prompt reached the model (an echo or a prompt hook), by its text.
     Prompted(String),
-    /// The answer to a steer, by its text.
+    /// The answer to a steer, by its attempt: equal texts are different
+    /// messages.
     SteerAck {
-        /// The steered text.
-        text: String,
-        /// Incorporated (true) or proven not sent.
-        incorporated: bool,
+        /// The steer.
+        attempt: AttemptId,
+        /// What became of it.
+        answer: SteerAnswer,
     },
     /// A draft of the current answer (the text so far).
     Text(String),
@@ -185,7 +198,25 @@ pub trait Backend {
     /// Writes a committed prompt.
     fn submit(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
     /// Writes a steer; `Err` means proven not sent.
-    fn steer(&mut self, kit: &mut Kit, text: &str) -> Result<(), String>;
+    fn steer(&mut self, _kit: &mut Kit, _text: &str) -> Result<(), String> {
+        Err("no steer".into())
+    }
+    /// Writes a steer under its attempt, for backends whose answers name it
+    /// (see [`Backend::answers_steers`]).
+    fn steer_attempt(
+        &mut self,
+        kit: &mut Kit,
+        _attempt: &AttemptId,
+        text: &str,
+    ) -> Result<(), String> {
+        self.steer(kit, text)
+    }
+    /// The harness answers each steer ([`Native::SteerAck`]): an echo of a
+    /// user message then never credits one. Otherwise the echo of its text
+    /// is the only answer.
+    fn answers_steers(&self) -> bool {
+        false
+    }
     /// Asks the native turn to stop.
     fn interrupt(&mut self, kit: &mut Kit);
     /// Translates one native frame.
@@ -489,6 +520,8 @@ struct Active {
     steers: Vec<TurnInput>,
     /// The native turn completed while steers were unanswered.
     ended: bool,
+    /// Its stop hook, which came before those answers.
+    stop: Option<String>,
     parts: Vec<String>,
     draft: String,
     worked: bool,
@@ -510,6 +543,7 @@ impl Active {
             accepted: continuation,
             steers: Vec::new(),
             ended: false,
+            stop: None,
             parts: Vec::new(),
             draft: String::new(),
             worked: false,
@@ -1142,8 +1176,12 @@ impl<B: Backend> Driver<B> {
             .journal
             .turns
             .iter()
-            .flat_map(|t| &t.attempts)
-            .filter(|a| a.steer && a.ack != Some(SteerAck::Declined))
+            .flat_map(|t| {
+                // A prompt of one input is a native entry with that text too.
+                let single = t.attempts.iter().filter(|a| !a.steer).count() == 1;
+                t.attempts.iter().filter(move |a| a.steer || single)
+            })
+            .filter(|a| a.ack != Some(SteerAck::Declined))
             .map(|a| (render::norm(&a.text), anchor_of(a), a.attempt.clone()))
             .collect();
         let mut out = Vec::new();
@@ -1303,7 +1341,8 @@ impl<B: Backend> Driver<B> {
             decline(input.attempt);
             return;
         }
-        if self.b.steer(&mut self.kit, &text).is_ok() {
+        let sent = self.b.steer_attempt(&mut self.kit, &input.attempt, &text);
+        if sent.is_ok() {
             if let Some(a) = self.turn.as_mut() {
                 a.steers.push(input);
             }
@@ -1379,37 +1418,7 @@ impl<B: Backend> Driver<B> {
     fn native(&mut self, e: Native) {
         match e {
             Native::Prompted(text) => self.prompted(&text),
-            Native::SteerAck { text, incorporated } => {
-                let key = render::norm(&text);
-                let found = self.turn.as_mut().and_then(|a| {
-                    let i = a
-                        .steers
-                        .iter()
-                        .position(|s| render::norm(&render::input(s)) == key)?;
-                    Some(a.steers.remove(i))
-                });
-                if let Some(s) = found {
-                    let ack = if incorporated {
-                        SteerAck::Incorporated
-                    } else {
-                        SteerAck::Declined
-                    };
-                    self.ack(&s.attempt, ack);
-                    Kit::emit(&AdapterEvent::Steered {
-                        attempt: s.attempt,
-                        ack,
-                    });
-                    if let Some(a) = self.turn.as_mut().filter(|a| a.ended) {
-                        if incorporated {
-                            a.ended = false; // it runs next: another end follows
-                        } else if a.steers.is_empty() {
-                            // Every steer came too late: no other end will
-                            // come, the one already seen is the turn's.
-                            self.ended(&End::Completed);
-                        }
-                    }
-                }
-            }
+            Native::SteerAck { attempt, answer } => self.steer_answered(&attempt, answer),
             Native::Text(draft) => {
                 self.seen();
                 // An empty chunk is no evidence that the model started.
@@ -1478,6 +1487,35 @@ impl<B: Backend> Driver<B> {
         }
     }
 
+    fn steer_answered(&mut self, attempt: &AttemptId, answer: SteerAnswer) {
+        let Some(a) = self.turn.as_mut() else { return };
+        let Some(i) = a.steers.iter().position(|s| &s.attempt == attempt) else {
+            return;
+        };
+        a.steers.remove(i);
+        if answer == SteerAnswer::Queued {
+            a.ended = false; // it runs next: another end follows
+        }
+        // With the last answer in, an end already seen is the turn's.
+        let over = a.ended && a.steers.is_empty();
+        let stop = a.stop.take_if(|_| over);
+        let ack = if answer == SteerAnswer::Declined {
+            SteerAck::Declined
+        } else {
+            SteerAck::Incorporated
+        };
+        self.ack(attempt, ack);
+        Kit::emit(&AdapterEvent::Steered {
+            attempt: attempt.clone(),
+            ack,
+        });
+        if let Some(token) = stop {
+            self.stop_hook(token);
+        } else if over {
+            self.ended(&End::Completed);
+        }
+    }
+
     /// A prompt reached the model: ours (submitted or steered), or someone
     /// else's (the external writer).
     fn prompted(&mut self, text: &str) {
@@ -1490,16 +1528,16 @@ impl<B: Backend> Driver<B> {
             a.echoed = true;
             return;
         }
-        let steered = self.turn.as_ref().is_some_and(|a| {
+        let steered = self.turn.as_ref().and_then(|a| {
             a.steers
                 .iter()
-                .any(|s| render::norm(&render::input(s)) == key)
+                .find(|s| render::norm(&render::input(s)) == key)
+                .map(|s| s.attempt.clone())
         });
-        if steered {
-            self.native(Native::SteerAck {
-                text: text.into(),
-                incorporated: true,
-            });
+        if let Some(attempt) = steered {
+            if !self.b.answers_steers() {
+                self.steer_answered(&attempt, SteerAnswer::Queued);
+            }
             return;
         }
         let ours = self
@@ -1565,8 +1603,8 @@ impl<B: Backend> Driver<B> {
             return;
         }
         if *end == End::Completed && !a.steers.is_empty() && self.closing.is_none() {
-            // Queued steers run next in the same native session, unless the
-            // harness declines them (see `Native::SteerAck`).
+            // Kept until every steer is answered (see `steer_answered`): a
+            // queued one runs next in the same native session.
             a.ended = true;
             return;
         }
@@ -1638,8 +1676,13 @@ impl<B: Backend> Driver<B> {
     /// then the core is asked before any native continuation (J5/J7).
     fn stop_hook(&mut self, token: String) {
         // Queued steers run next in this native session: let it stop.
-        if self.turn.as_ref().is_some_and(|a| !a.steers.is_empty()) {
-            self.b.answer_stop(&mut self.kit, &token, None);
+        // Where the harness answers steers, the hook waits for the answers.
+        if let Some(a) = self.turn.as_mut().filter(|a| !a.steers.is_empty()) {
+            if a.ended && self.b.answers_steers() {
+                a.stop = Some(token);
+            } else {
+                self.b.answer_stop(&mut self.kit, &token, None);
+            }
             return;
         }
         // A turn whose prompt has not reached the model yet is the next one;
