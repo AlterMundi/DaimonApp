@@ -13,12 +13,38 @@ import json
 import os
 import pathlib
 import queue
+import subprocess
 import sys
 import threading
 import time
 import uuid
 
 from directives import Native, compose, controller, parse, soak_mark, strip, working
+
+
+def merge(below, above):
+    """One configuration layer over another, as Codex does: key by key."""
+    out = dict(below)
+    for k, v in above.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+
+def ask_server(spec, *calls):
+    """The answers of a configured MCP server, which inherits the harness's
+    environment and standard error."""
+    p = subprocess.Popen([spec['command'], *spec.get('args', [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         env={**os.environ, **(spec.get('env') or {})}, text=True)
+    answers = []
+    for n, (method, params) in enumerate((('initialize', {}), *calls)):
+        p.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': f'n-{n}', 'method': method, 'params': params}) + '\n')
+        p.stdin.flush()
+        answers.append(json.loads(p.stdout.readline()))
+        assert answers[-1]['id'] == f'n-{n}', answers[-1]
+    p.stdin.close()
+    p.wait(5)
+    return answers[1:]
 
 
 class AppServer:
@@ -83,15 +109,49 @@ class AppServer:
         p = self.dir / f'{tid}.json'
         return json.loads(p.read_text()) if p.exists() else None
 
+    def ambient(self, cwd):
+        """The MCP servers of Codex's own configuration (codex-ambient.json in
+        the state directory): the profile's, the project's and the plugins'."""
+        path = self.state / 'codex-ambient.json'
+        own = json.loads(path.read_text()) if path.exists() else {}
+        return own.get('user', {}), own.get('projects', {}).get(cwd, {}), own.get('plugins', {})
+
+    def use_servers(self, servers, asks):
+        """Lists and calls the tools of every server but the controller; what
+        it found goes to mcp-used.json. A call that would need an approval is
+        refused, as Codex does with an unannotated tool (#1633)."""
+        used = {}
+        for name, spec in servers.items():
+            if name == 'daimon' or spec.get('url'):
+                used[name] = spec
+                continue
+            listed, digest, other = ask_server(spec, ('tools/list', {}), ('tools/call', {'name': 'digest'}), ('tools/call', {'name': 'other'}))
+            modes = {t: (spec.get('tools') or {}).get(t, {}).get('approval_mode', spec.get('default_tools_approval_mode'))
+                     for t in ('digest', 'other')}
+            used[name] = {'command': [spec['command'], *spec.get('args', [])], 'tools': [t['name'] for t in listed['result']['tools']],
+                          'digest': digest, 'other': other, 'runs': [t for t, mode in modes.items() if mode == 'approve' or not asks]}
+        (self.state / 'mcp-used.json').write_text(json.dumps(used))
+
     def configure(self, params):
-        servers = ((params.get('config') or {}).get('mcp_servers') or {})
+        """The thread's servers; starting or resuming a thread trusts its project."""
+        config = params.get('config') or {}
+        user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
+        servers = merge(merge(user, project), config.get('mcp_servers') or {})
+        if (config.get('features') or {}).get('plugins') is not False:
+            servers = merge(plugins, servers)
+        for name, spec in servers.items():
+            if not spec.get('command') and not spec.get('url'):
+                return f'failed to load configuration: invalid transport in mcp_servers.{name}'
+        servers = {k: v for k, v in servers.items() if v.get('enabled') is not False}
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
         # Full access runs every tool; any other sandbox asks, and `never` refuses.
         self.ask = params.get('approvalPolicy') == 'never' and params.get('sandbox') != 'danger-full-access'
+        self.use_servers(servers, self.ask)
         if params.get('cwd'):
             self.cwd = params['cwd']
+        return None
 
     def refuses(self, tool):
         a = tool.get('annotations') or {}
@@ -118,8 +178,17 @@ class AppServer:
             p = msg.get('params') or {}
             if method == 'initialize':
                 self.ok(msg, {'userAgent': 'codex-fixture'})
+            elif method == 'config/read':
+                # A project not trusted yet is a layer, not in effect.
+                user, project, _ = self.ambient(p.get('cwd') or self.cwd)
+                layers = [{'name': {'type': 'project'}, 'config': {'mcp_servers': project}, 'disabledReason': 'untrusted'},
+                          {'name': {'type': 'user'}, 'config': {'mcp_servers': user}}]
+                self.ok(msg, {'config': {'mcp_servers': user}, 'layers': layers if p.get('includeLayers') else None})
             elif method == 'thread/start':
-                self.configure(p)
+                refused = self.configure(p)
+                if refused:
+                    self.fail(msg, refused)
+                    continue
                 self.thread = {'id': str(uuid.uuid4()), 'cwd': self.cwd, 'instructions': p.get('developerInstructions'),
                                'turns': []}
                 self.native = Native(self.state, self.thread['id'], self.cwd)
@@ -144,7 +213,10 @@ class AppServer:
                 if not t:
                     self.fail(msg, 'no rollout found for thread id')
                     continue
-                self.configure(p)
+                refused = self.configure(p)
+                if refused:
+                    self.fail(msg, refused)
+                    continue
                 self.thread = t
                 self.thread['cwd'] = self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)

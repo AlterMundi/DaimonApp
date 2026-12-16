@@ -23,9 +23,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use daimon_adapter_kit::{Backend, End, Journal, Kit, Native, OpenReq, Proc, SteerAnswer};
+use daimon_adapter_kit::{
+    Backend, CONTROLLER, End, Journal, Kit, Native, Offer, OpenReq, Proc, SteerAnswer, Transport,
+};
 use daimon_core::contract::{Capabilities, ControllerOp, GoalView, InterruptSupport, NativeGoal};
-use daimon_core::ids::AttemptId;
+use daimon_core::ids::{AttemptId, ConversationId};
 use daimon_core::model::GoalStatus;
 use daimon_core::model::Spend;
 use serde_json::{Value, json};
@@ -70,6 +72,7 @@ struct Codex {
 }
 
 struct OpenParams {
+    conversation: ConversationId,
     identity: String,
     mcp: Vec<String>,
 }
@@ -102,6 +105,32 @@ fn user_text(item: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// The MCP servers Codex's own configuration defines, each as the override
+/// that turns it off. An untrusted project's layer counts too: starting a
+/// thread there trusts it. Codex refuses an override of a server it does not
+/// know, so one of such a layer is repeated whole.
+fn ambient(read: &Value) -> serde_json::Map<String, Value> {
+    let servers = |config: &Value| {
+        config["mcp_servers"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut off: serde_json::Map<String, Value> = servers(&read["config"])
+        .into_iter()
+        .map(|(name, _)| (name, json!({ "enabled": false })))
+        .collect();
+    for layer in read["layers"].as_array().into_iter().flatten() {
+        for (name, mut server) in servers(&layer["config"]) {
+            if !off.contains_key(&name) && server.is_object() {
+                server["enabled"] = json!(false);
+                off.insert(name, server);
+            }
+        }
+    }
+    off
+}
+
 impl Codex {
     fn flush_held(&mut self, out: &mut Vec<Native>) {
         for (attempt, text) in std::mem::take(&mut self.held) {
@@ -125,7 +154,7 @@ impl Codex {
         let o = self.open_req.as_ref();
         OpenReq {
             session: daimon_core::ids::SessionId::new(""),
-            conversation: daimon_core::ids::ConversationId::new(""),
+            conversation: o.map_or_else(|| ConversationId::new(""), |o| o.conversation.clone()),
             workspace: self.workspace.display().to_string(),
             identity: o.map(|o| o.identity.clone()).unwrap_or_default(),
             native: Some(self.thread.clone()),
@@ -243,12 +272,63 @@ impl Codex {
         }
     }
 
-    fn thread_params(kit: &Kit, req: &OpenReq, cwd: &str) -> Value {
+    /// The thread's parameters and the MCP servers they give it. With an
+    /// owner's list, no other server starts: Codex merges a thread's servers
+    /// into those of its profile and project, so each of these is turned off
+    /// here, and so are the plugins and apps, which bring servers of their own.
+    fn thread_params(
+        &mut self,
+        kit: &mut Kit,
+        req: &OpenReq,
+        cwd: &str,
+        timeout: Duration,
+    ) -> Result<(Value, Offer), Value> {
+        const TAKEN: &str = "Codex's own configuration defines an MCP server with this name";
+        let mut offer = kit.mcp_servers("codex", &req.mcp, &req.conversation);
+        let mut config = json!({});
+        let mut servers = serde_json::Map::new();
+        if kit.args.servers.is_some() {
+            let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
+            let params = json!({ "cwd": cwd, "includeLayers": true });
+            let read = kit.rpc(&mut p, "config/read", &params, timeout);
+            self.proc = Some(p);
+            servers = ambient(&read?);
+            // The two definitions would be merged, the other's variables too.
+            for s in offer.servers.clone() {
+                if servers.contains_key(&s.name) {
+                    if offer.selected().contains(&s) {
+                        offer.leave_out(&s.name, TAKEN);
+                    } else {
+                        return Err(json!({ "message": format!("{}: {TAKEN}", s.name) }));
+                    }
+                }
+            }
+            config["features"] = json!({ "plugins": false, "apps": false });
+        }
+        servers.extend(offer.servers.iter().cloned().map(|s| {
+            let mut config = match s.transport {
+                Transport::Stdio { command, args } => json!({ "command": command, "args": args }),
+                Transport::Http { url } => json!({ "url": url }),
+            };
+            // The owner's choice is the approval Codex would ask for: under
+            // `never` it refuses a tool with no annotations. The controller's
+            // own tools are not the owner's to approve.
+            if s.name != CONTROLLER {
+                if s.tools.is_empty() {
+                    config["default_tools_approval_mode"] = json!("approve");
+                } else {
+                    let approve = |t| (t, json!({ "approval_mode": "approve" }));
+                    config["tools"] = s.tools.into_iter().map(approve).collect();
+                }
+            }
+            (s.name, config)
+        }));
+        config["mcp_servers"] = json!(servers);
         let mut p = json!({
             "cwd": cwd,
             "approvalPolicy": kit.args.option("approval-policy").unwrap_or("never"),
             "sandbox": kit.args.option("sandbox").unwrap_or("workspace-write"),
-            "config": { "mcp_servers": { "daimon": { "command": req.mcp[0], "args": &req.mcp[1..] } } },
+            "config": config,
         });
         if !req.identity.is_empty() {
             p["developerInstructions"] = json!(req.identity);
@@ -256,7 +336,7 @@ impl Codex {
         if let Some(m) = kit.args.option("model") {
             p["model"] = json!(m);
         }
-        p
+        Ok((p, offer))
     }
 
     fn start(&mut self, kit: &mut Kit, cwd: &Path) -> Result<(), String> {
@@ -277,12 +357,12 @@ impl Codex {
         cwd: &str,
         timeout: Duration,
     ) -> Result<(), Value> {
-        let mut params = Self::thread_params(kit, req, cwd);
+        let (mut params, offer) = self.thread_params(kit, req, cwd, timeout)?;
         params["threadId"] = json!(self.thread);
         let mut p = self.proc.take().ok_or(json!("app-server not running"))?;
         let r = kit.rpc(&mut p, "thread/resume", &params, timeout);
         self.proc = Some(p);
-        r.map(|_| ())
+        r.map(|_| kit.mcp_applied(&offer))
     }
 }
 
@@ -291,6 +371,9 @@ impl Backend for Codex {
         "codex"
     }
 
+    fn takes_mcp_servers(&self, _profile: &str) -> bool {
+        true
+    }
     fn capabilities(&self, profile: &str) -> Option<Capabilities> {
         (profile == "app-server").then(|| Capabilities {
             resume: true,
@@ -313,6 +396,7 @@ impl Backend for Codex {
         let ws = self.workspace.clone();
         self.start(kit, &ws)?;
         self.open_req = Some(OpenParams {
+            conversation: req.conversation.clone(),
             identity: req.identity.clone(),
             mcp: req.mcp.clone(),
         });
@@ -324,7 +408,9 @@ impl Backend for Codex {
             self.user_items = self.user_messages(kit).map(|m| m.len() as u64);
         } else {
             self.user_items = Some(0);
-            let params = Self::thread_params(kit, req, &req.workspace);
+            let (params, offer) = self
+                .thread_params(kit, req, &req.workspace, START)
+                .map_err(|e| format!("thread/start: {e}"))?;
             let mut p = self.proc.take().ok_or("app-server not running")?;
             let r = kit.rpc(&mut p, "thread/start", &params, START);
             self.proc = Some(p);
@@ -333,6 +419,7 @@ impl Backend for Codex {
                 .as_str()
                 .ok_or("thread/start returned no thread")?
                 .to_string();
+            kit.mcp_applied(&offer);
         }
         Ok(self.thread.clone())
     }

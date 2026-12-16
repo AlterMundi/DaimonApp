@@ -80,6 +80,99 @@ review must be done before it is switched on in production:
   redelivery in the entry, after #1580 (which corrects that decision) is on
   master, in its own PR.
 
+## MCP servers of the owner (#1630)
+
+`adapter.mcp_servers` in the entry's configuration names one list of MCP
+servers for the harness that serves the conversation; without the entry, the
+adapter takes it as `--mcp-servers FILE`. Only the owner's configuration
+selects them: no session, message or model can. The kit
+(`adapters/kit/src/servers.rs`) reads the list and each adapter only writes the
+result in its harness's own format. The file is JSON, private to the user
+(mode 0600):
+
+```json
+{"servers": [
+  {"name": "daimon_drive", "command": "/opt/daimon/bin/daimon-drive", "args": ["mcp"],
+   "env": {"DRIVE_TOKEN": {"file": "/opt/daimon/private/drive-token"}},
+   "tools": ["drive_whoami", "drive_search"], "harnesses": ["claude", "codex"]},
+  {"name": "dmk_recall", "command": "/opt/daimon/bin/recall-mcp",
+   "custody": {"kind": "dmk_recall", "binding": "/opt/daimon/private/dmk.json",
+               "being_ref": "BEING", "body_ref": "BODY"}},
+  {"name": "home_publisher", "command": "/usr/bin/python3",
+   "args": ["/opt/daimon/adapters/home/home_publisher_mcp.py"],
+   "custody": {"kind": "home_publisher", "chat_id": 100, "base": "https://home.example.org",
+               "grants": "/opt/daimon/private/home-grants"}},
+  {"name": "docs", "url": "https://mcp.example.org/mcp"}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | Letters, digits, `_` and `-`, no `__`, used once. `daimon` is the controller's and is refused |
+| `command`, `args` | A stdio server; the command is an absolute path. Arguments are visible on the host: no secrets there |
+| `url` | Instead of `command`: an HTTP server, `https` or loopback `http`, with no credentials. It takes none of the fields below except `harnesses` |
+| `env` | Variable → `{"file": PATH}`, never a value. The file is the user's own, mode 0600, with one name and no link |
+| `tools` | Only these tools exist for the harness (default: all) |
+| `harnesses` | `claude`, `codex`, `goose`, `antigravity`, `muse` (default: all) |
+| `custody` | A check that must hold, below. The kit writes what it checked into the command line itself; `args` that select the same thing are refused |
+
+| `custody.kind` | Fields | Adds to the command |
+|---|---|---|
+| `private_file` | `path` | the path, last |
+| `shared_skills` | `directory` | the directory, last |
+| `dmk_recall` | `binding`, `being_ref`, `body_ref` | `--binding` |
+| `home_publisher` | `chat_id`, `base`, `grants` | `--base`, and `--credential GRANTS/TOPIC.json` for the conversation's own topic. Another chat does not get the server; a topic without a current grant is left out |
+| `matrix_chat` | `connection`, `observation`, `being_ref`, `embodiment_id`, `incarnation_id`, `object_tool_schemas` (default false) | the connection is the whole command, plus `mcp`: give no `command` |
+
+They are the checks the old engine makes when it registers the server. For
+`shared_skills` and `dmk_recall` that is all: the old engine also checks each
+skill file and each memory answer as it serves them, and here that is the
+server's own task.
+
+Every stdio server starts through the adapter's own helper (`--mcp-exec`). Its
+environment is `PATH=/usr/bin:/bin`, the harness's `HOME` and the variables of
+`env`, nothing else of the harness's. The helper reads the files, filters the
+tools, replaces the configured values by `[redacted]` in what the server
+answers (an answer with one in an object's key or a protocol field becomes a
+fixed error; request ids are never changed) and discards its standard error, so the harness, its configuration and
+every command line hold only paths. A reference is a file and not the name of a
+variable: the adapter's own environment is empty, and the harness's is readable
+by the model's tools.
+
+A malformed list refuses the start. Afterwards the servers are checked at each
+native start; one whose program, secret or custody is missing, or whose name
+the harness already uses, is left out and the conversation goes on. Reasons name
+fields and positions, never a configured value. `GET /v1/health` gives in
+`mcp_servers` what the running harness was started with (the adapter writes it
+to `mcp-servers.json` in its state directory): `configured`, `left_out` with
+its `reason`, or `not_selected` for this harness or conversation. `configured`
+means the harness was given the server, not that it loaded it.
+
+**Codex** merges a thread's servers into those of its profile and project. With
+a list, even an empty one, the adapter reads that configuration before it
+starts or resumes a thread and turns every server of it off, and the plugins
+and apps with them. A listed server whose name Codex's configuration also
+defines is left out (the two would be merged); the controller's name there
+refuses the start. Without a list nothing changes. The owner's selection also
+approves the listed tools (`approval_mode`): under `never`, the default, stock
+Codex refuses every tool that declares no annotations (#1633).
+
+**Only Codex takes a list today.** A profile whose harness is not proven to
+start only the listed servers refuses to start with one, even an empty one:
+
+- Claude's `console` and `sdk`. The Agent SDK profile (#1674) is the one meant
+  to take it: `Backend::takes_mcp_servers` answers true for that profile, and
+  its MCP configuration is built from `Kit::mcp_servers`, reported with
+  `Kit::mcp_applied`.
+- `qwen` and `minimax`, which the rewrite does not keep.
+- `antigravity` (#1629). In `agy` 1.5.30, `--gemini-dir DIR` hides the user's
+  servers and plugins, but the first turn still starts those of the workspace
+  (`.agents/mcp_config.json`, `.agents/plugins/`), also with
+  `--include-default-customizations=false`. Missing: a supported way to turn
+  those off, and a login inside the isolated directory.
+- `muse` refuses servers given per session, and `goose` was not available to
+  test; each needs the same proof with its real program.
+
 ## Telegram writes
 
 The POST is made only after `sending` is durable (`Some(Ok(()))`). Only a
