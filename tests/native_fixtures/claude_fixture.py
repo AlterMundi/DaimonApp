@@ -490,6 +490,16 @@ class Console(Harness):
     def external(self, text):
         self.turn(text)
 
+    def turn(self, text, continuation=None):
+        """The status line above the edit field says that a turn runs."""
+        if continuation is None:
+            sys.stdout.write('\r\x1b[2KWorking (esc to interrupt)\r\n> ')
+            sys.stdout.flush()
+        super().turn(text, continuation)
+        if continuation is None:
+            sys.stdout.write('\x1b[A\r\x1b[2K\r\n\x1b[2K> ')
+            sys.stdout.flush()
+
     def run(self):
         if self.cwd.endswith('#silent'):
             while True:

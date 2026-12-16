@@ -595,8 +595,9 @@ pub fn main_with<B: Backend>(backend: B) -> i32 {
         Ok(Mode::McpExec {
             command,
             env,
+            secrets,
             tools,
-        }) => launch::main(&command, &env, &tools),
+        }) => launch::main(&command, &env, &secrets, &tools),
         Ok(Mode::Checked) => 0,
         Ok(Mode::Hook { socket, event }) => bridge::hook_main(&socket, &event),
         Ok(Mode::Adapter(args)) => run(backend, args),
@@ -1098,6 +1099,13 @@ impl<B: Backend> Driver<B> {
         }
         self.jpath = Some(Journal::path(&state, &native));
         let recovered = self.recover(recovering);
+        // A native session that outlived the last worker may still run with
+        // what that worker configured: renewed now that its turn is settled.
+        if self.b.busy(&mut self.kit)
+            && let Err(e) = self.b.revive(&mut self.kit)
+        {
+            eprintln!("native unavailable: {e}");
+        }
         self.save();
         Kit::emit(&AdapterEvent::Opened {
             native_session: native,

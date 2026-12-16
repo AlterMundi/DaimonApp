@@ -16,6 +16,14 @@ import uuid
 from directives import Native, compose, controller, owner_servers, parse, soak_mark, strip, working
 
 
+def merge(below, above):
+    """One configuration layer over another, as Codex does: key by key."""
+    out = dict(below)
+    for k, v in above.items():
+        out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
 class AppServer:
     def __init__(self, state, argv):
         self.state = pathlib.Path(state)
@@ -76,14 +84,31 @@ class AppServer:
         p = self.dir / f'{tid}.json'
         return json.loads(p.read_text()) if p.exists() else None
 
+    def ambient(self, cwd):
+        """The MCP servers of Codex's own configuration (codex-ambient.json in
+        the state directory): the profile's, the project's and the plugins'."""
+        path = self.state / 'codex-ambient.json'
+        own = json.loads(path.read_text()) if path.exists() else {}
+        return own.get('user', {}), own.get('projects', {}).get(cwd, {}), own.get('plugins', {})
+
     def configure(self, params):
-        servers = ((params.get('config') or {}).get('mcp_servers') or {})
+        """The thread's servers; starting or resuming a thread trusts its project."""
+        config = params.get('config') or {}
+        user, project, plugins = self.ambient(params.get('cwd') or self.cwd)
+        servers = merge(merge(user, project), config.get('mcp_servers') or {})
+        if (config.get('features') or {}).get('plugins') is not False:
+            servers = merge(plugins, servers)
+        for name, spec in servers.items():
+            if not spec.get('command') and not spec.get('url'):
+                return f'failed to load configuration: invalid transport in mcp_servers.{name}'
+        servers = {k: v for k, v in servers.items() if v.get('enabled') is not False}
         spec = servers.get('daimon')
         if spec:
             self.mcp = (spec['command'], spec.get('args', []))
         owner_servers(self.state, servers)
         if params.get('cwd'):
             self.cwd = params['cwd']
+        return None
 
     # ---- the session --------------------------------------------------
     def run(self):
@@ -99,8 +124,17 @@ class AppServer:
             p = msg.get('params') or {}
             if method == 'initialize':
                 self.ok(msg, {'userAgent': 'codex-fixture'})
+            elif method == 'config/read':
+                # A project not trusted yet is a layer, not in effect.
+                user, project, _ = self.ambient(p.get('cwd') or self.cwd)
+                layers = [{'name': {'type': 'project'}, 'config': {'mcp_servers': project}, 'disabledReason': 'untrusted'},
+                          {'name': {'type': 'user'}, 'config': {'mcp_servers': user}}]
+                self.ok(msg, {'config': {'mcp_servers': user}, 'layers': layers if p.get('includeLayers') else None})
             elif method == 'thread/start':
-                self.configure(p)
+                refused = self.configure(p)
+                if refused:
+                    self.fail(msg, refused)
+                    continue
                 self.thread = {'id': str(uuid.uuid4()), 'cwd': self.cwd, 'instructions': p.get('developerInstructions'),
                                'turns': []}
                 self.native = Native(self.state, self.thread['id'], self.cwd)
@@ -119,7 +153,10 @@ class AppServer:
                 if not t:
                     self.fail(msg, 'no rollout found for thread id')
                     continue
-                self.configure(p)
+                refused = self.configure(p)
+                if refused:
+                    self.fail(msg, refused)
+                    continue
                 self.thread = t
                 self.thread['cwd'] = self.cwd
                 self.native = Native(self.state, t['id'], self.cwd)

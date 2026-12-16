@@ -24,11 +24,22 @@ fn private(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
-/// One server whose custody is checked against `args`.
-fn custody(custody: &Value, args: &[String]) -> Result<Server, String> {
-    let list =
-        parse(&json!([{ "name": "s", "command": "/bin/sh", "args": args, "custody": custody }]));
-    list.expect("valid list").0[0].ready(true, "/helper")
+fn ready(list: &Servers, conversation: &str) -> Result<Option<Server>, String> {
+    list.0[0].ready(true, "/helper", None, &ConversationId::new(conversation))
+}
+
+/// The command line of a server with this custody, after `--mcp-exec`.
+fn custody(custody: &Value) -> Result<Vec<String>, String> {
+    let mut server = json!({ "name": "s", "custody": custody });
+    if custody["kind"] != "matrix_chat" {
+        server["command"] = json!("/bin/sh");
+        server["args"] = json!(["tool"]);
+    }
+    let list = parse(&json!([server])).expect("valid list");
+    match ready(&list, "100:8")?.expect("selected").transport {
+        Transport::Stdio { args, .. } => Ok(args[1..].to_vec()),
+        Transport::Http { .. } => Err("not a program".into()),
+    }
 }
 
 #[test]
@@ -52,7 +63,7 @@ fn a_malformed_list_is_refused_naming_the_server() {
         ),
         (
             json!({ "name": "a", "command": "/x", "harnesses": ["cdoex"] }),
-            "unknown harness cdoex",
+            "unknown harness (known: claude",
         ),
         (
             json!({ "name": "a", "command": "/x", "env": { "T": {} } }),
@@ -61,6 +72,21 @@ fn a_malformed_list_is_refused_naming_the_server() {
         (
             json!({ "name": "a", "command": "/x", "custody": { "kind": "other" } }),
             "unknown variant",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "custody": { "kind": "private_file", "path": "key" } }),
+            "must be absolute",
+        ),
+        (
+            json!({ "name": "a", "command": "/x", "args": ["--bind", "/other"],
+                    "custody": { "kind": "dmk_recall", "binding": "/b", "being_ref": "b", "body_ref": "c" } }),
+            "custody sets",
+        ),
+        (
+            json!({ "name": "a", "command": "/x",
+                    "custody": { "kind": "matrix_chat", "connection": "/c", "observation": "/o", "being_ref": "b",
+                                 "embodiment_id": "e", "incarnation_id": "i" } }),
+            "is the command",
         ),
         (
             json!({ "name": "a", "url": "http://example.org/mcp" }),
@@ -100,6 +126,10 @@ fn a_value_written_in_place_of_its_reference_is_not_repeated() {
         json!({ "name": "a", "command": "/x", "env": { "T": { "file": value } } }),
         json!({ "name": "a", "url": format!("https://u:{value}@h/") }),
         json!({ "name": "a", "url": format!("https://h/?t={value}") }),
+        json!({ "name": "a", "command": "/x", value: 1 }),
+        json!({ "name": value, "command": "/x" }),
+        json!({ "name": "a", "command": "/x", "harnesses": [value] }),
+        json!({ "name": "a", "command": "/x", "custody": { "kind": value } }),
     ] {
         let error = refused(&server);
         assert!(!error.contains("hunter2"), "{error}");
@@ -112,7 +142,7 @@ fn secrets_stay_references_and_a_missing_one_leaves_the_server_out() {
     let ready = |file: &Path| {
         let list = parse(&json!([{ "name": "s", "command": "/bin/sh", "args": ["-c"],
                                    "env": { "T": { "file": file } }, "tools": ["read"] }]));
-        list.expect("valid list").0[0].ready(true, "/helper")
+        ready(&list.expect("valid list"), "c").map(|s| s.expect("selected"))
     };
     let token = private(dir.path(), "token", "hunter2\n");
     let variable = format!("T={}", token.display());
@@ -132,7 +162,7 @@ fn secrets_stay_references_and_a_missing_one_leaves_the_server_out() {
     };
     assert_eq!(ready(&token).expect("ready").transport, expected);
     let gone = ready(&dir.path().join("gone")).unwrap_err();
-    assert!(gone.contains("env T") && gone.contains("gone"), "{gone}");
+    assert!(gone.contains("env") && !gone.contains("gone"), "{gone}");
     let empty = private(dir.path(), "empty", "\n");
     assert!(ready(&empty).unwrap_err().contains("holds no value"));
 }
@@ -142,44 +172,24 @@ fn file_custody_checks_owner_mode_and_links() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().expect("dir");
     let path = private(dir.path(), "binding", "x");
-    let check = |p: &Path, arg: &Path| {
-        custody(
-            &json!({ "kind": "private_file", "path": p }),
-            &[arg.display().to_string()],
-        )
-    };
-    assert!(check(&path, &path).is_ok());
-    assert!(
-        check(&path, Path::new("/other"))
-            .unwrap_err()
-            .contains("not given")
-    );
+    let check = |p: &Path| custody(&json!({ "kind": "private_file", "path": p }));
+    let given = check(&path).expect("private");
+    assert_eq!(given, ["/bin/sh", "tool", &path.display().to_string()]);
     let link = dir.path().join("link");
     std::os::unix::fs::symlink(&path, &link).expect("link");
-    assert!(check(&link, &link).is_err());
+    assert!(check(&link).is_err());
     let second = dir.path().join("second");
     std::fs::hard_link(&path, &second).expect("hard link");
-    assert!(
-        check(&path, &path)
-            .unwrap_err()
-            .contains("not a private file")
-    );
+    assert!(check(&path).unwrap_err().contains("not a private file"));
     std::fs::remove_file(&second).expect("remove");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("mode");
-    assert!(
-        check(&path, &path)
-            .unwrap_err()
-            .contains("not a private file")
-    );
+    assert!(check(&path).unwrap_err().contains("not a private file"));
 
     let skills = dir.path().join("skills");
     std::fs::create_dir(&skills).expect("dir");
     let check = |mode| {
         std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(mode)).expect("mode");
-        custody(
-            &json!({ "kind": "shared_skills", "directory": skills }),
-            &[skills.display().to_string()],
-        )
+        custody(&json!({ "kind": "shared_skills", "directory": skills }))
     };
     assert!(check(0o755).is_ok());
     assert!(
@@ -202,31 +212,42 @@ fn memory_and_home_custody_check_the_binding() {
     let check = |body: &str| {
         custody(
             &json!({ "kind": "dmk_recall", "binding": binding, "being_ref": "b", "body_ref": body }),
-            &["--binding".into(), binding.display().to_string()],
         )
     };
-    assert!(check("body-1").is_ok());
+    assert_eq!(
+        check("body-1").expect("this body")[2..],
+        ["--binding", &binding.display().to_string()]
+    );
     assert!(
         check("body-2")
             .unwrap_err()
             .contains("selected being and body")
     );
 
-    let grant = |name: &str, expires: i64| {
-        let path = private(
+    let grant = |topic: &str, expires: i64| {
+        private(
             dir.path(),
-            name,
+            &format!("{topic}.json"),
             &json!({ "schema": "daimon.home-topic-publisher/v1", "topic": "0123456789abcdef01234567",
                      "authorization": "hunter2", "expires": expires })
             .to_string(),
-        );
-        custody(
-            &json!({ "kind": "home_publisher", "credential": path }),
-            &["--credential".into(), path.display().to_string()],
         )
     };
-    assert!(grant("live", 4_000_000_000).is_ok());
-    assert!(grant("old", 1).unwrap_err().contains("expired"));
+    let live = grant("8", 4_000_000_000).display().to_string();
+    grant("7", 1);
+    let home = json!({ "kind": "home_publisher", "chat_id": 100, "base": "https://h", "grants": dir.path() });
+    let list = parse(&json!([{ "name": "s", "command": "/bin/sh", "custody": home }]));
+    let list = list.expect("valid list");
+    let own = ready(&list, "100:8").expect("current").expect("selected");
+    let Transport::Stdio { args, .. } = own.transport else {
+        panic!("not a program")
+    };
+    assert_eq!(args[2..], ["--base", "https://h", "--credential", &live]);
+    assert!(ready(&list, "100:7").unwrap_err().contains("expired"));
+    assert!(ready(&list, "100:9").is_err(), "a topic with no grant");
+    for other in ["200:8", "100:0", "100", "100:8:1", ""] {
+        assert_eq!(ready(&list, other), Ok(None), "{other}");
+    }
 }
 
 #[test]
@@ -279,32 +300,24 @@ fn matrix_custody_binds_the_grant_to_this_body() {
         let file = private(dir.path(), name, &json!({ "command": command }).to_string());
         (file, command.to_vec())
     };
-    let check = |connection: &Path, command: &[String], incarnation: &str| {
-        let mut args = command.to_vec();
-        args.push("mcp".into());
+    let check = |connection: &Path, incarnation: &str| {
         custody(
             &json!({ "kind": "matrix_chat", "connection": connection, "observation": observation,
-                     "being_ref": "b", "embodiment_id": "e", "incarnation_id": incarnation }),
-            &args,
+                     "being_ref": "b", "embodiment_id": "e", "incarnation_id": incarnation,
+                     "object_tool_schemas": true }),
         )
     };
-    let (own, command) = connect("own", &methods);
-    check(&own, &command, "i").expect("this body's grant");
+    let (own, mut command) = connect("own", &methods);
+    command.extend(["mcp".into(), "--object-tool-schemas".into()]);
+    assert_eq!(check(&own, "i").expect("this body's grant"), command);
     assert!(
-        check(&own, &command, "other")
+        check(&own, "other")
             .unwrap_err()
             .contains("not of the selected body")
     );
-    // Another body's server behind this body's validated connection.
-    let (_, foreign) = connect("foreign", &methods);
+    let (wide, _) = connect("wide", &json!(["messaging.send", "admin.all"]));
     assert!(
-        check(&own, &foreign, "i")
-            .unwrap_err()
-            .contains("does not run the validated")
-    );
-    let (wide, command) = connect("wide", &json!(["messaging.send", "admin.all"]));
-    assert!(
-        check(&wide, &command, "i")
+        check(&wide, "i")
             .unwrap_err()
             .contains("exactly the messaging methods")
     );

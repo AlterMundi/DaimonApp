@@ -5,17 +5,19 @@
 //!
 //! `{state_dir}` in a native argument, a version argument or an environment
 //! value is replaced by the state directory. The harness gets exactly the
-//! environment given with `--env` (F16).
+//! environment given with `--env` and `--env-file` (F16); the file is private
+//! to this user (mode 0600).
 //!
 //! `--check-config` reads the configuration and exits: 0, or 2 with the reason.
 //!
 //! Helpers the harness launches (stripped of any environment):
 //! `ADAPTER --mcp SOCKET [--placeholder K=V]...`, `ADAPTER --hook SOCKET EVENT`
-//! and `ADAPTER [--env-file K=PATH]... [--tool T]... --mcp-exec COMMAND [ARG]...`
+//! and `ADAPTER [--env K=V]... [--env-file K=PATH]... [--tool T]... --mcp-exec COMMAND [ARG]...`
 //! (an MCP server the owner selected, see [`crate::servers`]).
 
 use std::path::PathBuf;
 
+use crate::custody::secret;
 use crate::servers::Servers;
 
 /// The adapter's configuration.
@@ -72,8 +74,10 @@ pub enum Mode {
     McpExec {
         /// Its command line.
         command: Vec<String>,
-        /// Its secrets.
+        /// Its environment.
         env: Vec<(String, String)>,
+        /// The values of it that are secret.
+        secrets: Vec<String>,
         /// Its allowed tools; all when empty.
         tools: Vec<String>,
     },
@@ -89,7 +93,7 @@ pub enum Mode {
 fn pair(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
-        .ok_or_else(|| format!("expected K=V, got {s}"))
+        .ok_or_else(|| "expected K=V".to_string())
 }
 
 /// Parses the process arguments (without the program name).
@@ -107,6 +111,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
     let mut hook = None;
     let mut check = false;
     let mut tools = Vec::new();
+    let mut secrets = Vec::new();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -120,11 +125,12 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 a.version_args.push(value()?);
             }
             "--env" => a.env.push(pair(&value()?)?),
-            // A secret read from a file, so it never appears in any argv.
+            // A secret read from a private file, so it never appears in any argv.
             "--env-file" => {
                 let (k, path) = pair(&value()?)?;
-                let v = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-                a.env.push((k, v.trim().to_string()));
+                let v = secret(&PathBuf::from(path)).map_err(|e| format!("{arg}: {e}"))?;
+                secrets.push(v.clone());
+                a.env.push((k, v));
             }
             "--mcp-servers" => a.servers = Some(Servers::load(&PathBuf::from(value()?))?),
             "--check-config" => check = true,
@@ -133,6 +139,7 @@ pub fn parse(argv: &[String]) -> Result<Mode, String> {
                 return Ok(Mode::McpExec {
                     command: it.cloned().collect(),
                     env: a.env,
+                    secrets,
                     tools,
                 });
             }

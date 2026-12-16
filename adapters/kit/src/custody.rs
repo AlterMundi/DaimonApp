@@ -1,12 +1,13 @@
 //! Custody validators of owner-selected MCP servers ([`crate::servers`]): the
 //! checks the old engine makes before it registers the same server, no more.
-//! Each also requires the server's command line to use exactly what was
-//! validated, which the old engine ensures by building that command itself.
+//! Like the old engine, each writes the validated selector into the server's
+//! command line itself, so the server cannot be started with another.
 
 use std::io::Read as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use daimon_core::ids::ConversationId;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -22,18 +23,19 @@ const MATRIX_METHODS: [&str; 4] = [
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Custody {
-    /// A file only its owner can read (`adapters/worker-pipes.mjs`).
+    /// A file only its owner can read (`adapters/worker-pipes.mjs`); the
+    /// server's last argument.
     PrivateFile {
         /// The file.
         path: PathBuf,
     },
     /// The skills catalog: the owner's directory, writable by nobody else
-    /// (`adapters/acp/shared-skills.mjs`).
+    /// (`adapters/acp/shared-skills.mjs`); the server's last argument.
     SharedSkills {
         /// The catalog.
         directory: PathBuf,
     },
-    /// A DMK recall binding of this being and body
+    /// A DMK recall binding of this being and body, as `--binding`
     /// (`adapters/acp/shared-memory.mjs`).
     DmkRecall {
         /// The binding file.
@@ -43,13 +45,18 @@ pub enum Custody {
         /// The body it must name.
         body_ref: String,
     },
-    /// A current Home publisher grant (the old engine's `registration.mjs`).
+    /// The current Home publisher grant of the conversation's own topic, as
+    /// `--base` and `--credential` (`src/home_publisher.rs`).
     HomePublisher {
-        /// The topic's credential.
-        credential: PathBuf,
+        /// The chat whose topics may hold grants.
+        chat_id: i64,
+        /// The receiving Gateway's origin.
+        base: String,
+        /// The directory of credentials, `TOPIC.json` each.
+        grants: PathBuf,
     },
     /// The messaging grant of this body, on the runtime that observes it
-    /// (`adapters/acp/matrix-messaging.mjs`).
+    /// (`adapters/acp/matrix-messaging.mjs`). The connection is the command.
     MatrixChat {
         /// The connection file.
         connection: PathBuf,
@@ -61,13 +68,17 @@ pub enum Custody {
         embodiment_id: String,
         /// Its incarnation.
         incarnation_id: String,
+        /// Tool schemas as plain objects, for the harnesses that need them.
+        #[serde(default)]
+        object_tool_schemas: bool,
     },
 }
 
 /// The bytes of a regular file of this user that nobody else can read,
-/// reached by no symbolic link and having no other name.
+/// reached by no symbolic link and having no other name. It never waits for a
+/// writer, and the error does not name the path.
 pub(crate) fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    let at = |e: std::io::Error| format!("the file cannot be read: {e}");
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -76,17 +87,21 @@ pub(crate) fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, String> 
         .map_err(at)?;
     let info = file.metadata().map_err(at)?;
     if !info.is_file() || !own(&info) || info.mode() & 0o077 != 0 || info.nlink() != 1 {
-        return Err(format!(
-            "{} is not a private file of this user (its own, mode 0600, one name)",
-            path.display()
-        ));
+        return Err("not a private file of this user (its own, mode 0600, one name)".into());
     }
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(at)?;
     if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds {limit} bytes", path.display()));
+        return Err(format!("the file exceeds {limit} bytes"));
     }
     Ok(bytes)
+}
+
+/// The value a secret's file holds.
+pub(crate) fn secret(path: &Path) -> Result<String, String> {
+    String::from_utf8(private_bytes(path, 64 * 1024)?)
+        .map(|v| v.trim().to_string())
+        .map_err(|_| "the file is not text".into())
 }
 
 fn own(info: &std::fs::Metadata) -> bool {
@@ -95,21 +110,18 @@ fn own(info: &std::fs::Metadata) -> bool {
 
 /// A private JSON file. Its content never reaches the error.
 fn private_json(path: &Path, limit: u64) -> Result<Value, String> {
-    serde_json::from_slice(&private_bytes(path, limit)?)
-        .map_err(|_| format!("{} is not JSON", path.display()))
+    serde_json::from_slice(&private_bytes(path, limit)?).map_err(|_| "the file is not JSON".into())
 }
 
 fn require(ok: bool, reason: &str) -> Result<(), String> {
     ok.then_some(()).ok_or_else(|| reason.to_string())
 }
 
-/// The server's command line passes `path` as the value of `flag`.
-fn uses(argv: &[String], flag: &str, path: &Path) -> Result<(), String> {
-    require(
-        argv.windows(2)
-            .any(|w| w[0] == flag && Path::new(&w[1]) == path),
-        &format!("the server is not given {flag} {}", path.display()),
-    )
+/// `arg` could be read as the option `flag`: itself, `flag=...` or an
+/// abbreviation (`--`, which would hide the options after it, is one).
+fn selects(arg: &str, flag: &str) -> bool {
+    let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+    key.len() >= 2 && flag.starts_with(key)
 }
 
 fn now_ms() -> i64 {
@@ -126,30 +138,75 @@ fn absolute<'a>(v: &'a Value, reason: &str) -> Result<&'a Path, String> {
 }
 
 impl Custody {
-    /// Checks custody for the server started by `argv`; the reason if not.
-    pub fn check(&self, argv: &[String]) -> Result<(), String> {
-        match self {
+    /// The connection file is the server's whole command.
+    pub(crate) fn brings_command(&self) -> bool {
+        matches!(self, Self::MatrixChat { .. })
+    }
+
+    /// Refuses what the owner's list cannot mean: a relative path, or
+    /// arguments that select what custody selects.
+    pub(crate) fn well_formed(&self, args: &[String]) -> Result<(), String> {
+        let (paths, flags): (Vec<&PathBuf>, &[&str]) = match self {
+            Self::PrivateFile { path } => (vec![path], &[]),
+            Self::SharedSkills { directory } => (vec![directory], &[]),
+            Self::DmkRecall { binding, .. } => (vec![binding], &["--binding"]),
+            Self::HomePublisher { base, grants, .. } => {
+                require(
+                    crate::servers::endpoint(base),
+                    "custody: base must be https, or http on the loopback",
+                )?;
+                (vec![grants], &["--base", "--credential"])
+            }
+            Self::MatrixChat {
+                connection,
+                observation,
+                ..
+            } => (vec![connection, observation], &[]),
+        };
+        require(
+            paths.iter().all(|p| p.is_absolute()),
+            "custody: paths must be absolute",
+        )?;
+        require(
+            !args.iter().any(|a| flags.iter().any(|f| selects(a, f))),
+            "args must not give an option that custody sets",
+        )
+    }
+
+    /// Checks custody and returns the server's whole command line, built here
+    /// from what was checked; none when the conversation has no such server.
+    pub(crate) fn command_line(
+        &self,
+        command: &str,
+        args: &[String],
+        conversation: &ConversationId,
+    ) -> Result<Option<Vec<String>>, String> {
+        let with = |selector: &[&str]| {
+            let own = std::iter::once(command).chain(args.iter().map(String::as_str));
+            Some(
+                own.chain(selector.iter().copied())
+                    .map(String::from)
+                    .collect(),
+            )
+        };
+        let text = |p: &Path| -> Result<String, String> {
+            p.to_str()
+                .map(String::from)
+                .ok_or_else(|| "the path is not text".into())
+        };
+        Ok(match self {
             Self::PrivateFile { path } => {
                 private_bytes(path, 1024 * 1024)?;
-                require(
-                    argv.iter().any(|a| Path::new(a) == path),
-                    &format!("the server is not given {}", path.display()),
-                )
+                with(&[&text(path)?])
             }
             Self::SharedSkills { directory } => {
                 let info = std::fs::metadata(directory)
-                    .map_err(|e| format!("{}: {e}", directory.display()))?;
+                    .map_err(|e| format!("the directory cannot be read: {e}"))?;
                 require(
                     info.is_dir() && own(&info) && info.mode() & 0o022 == 0,
-                    &format!(
-                        "{} is not a directory only this user can write",
-                        directory.display()
-                    ),
+                    "not a directory only this user can write",
                 )?;
-                require(
-                    argv.iter().any(|a| Path::new(a) == directory),
-                    &format!("the server is not given {}", directory.display()),
-                )
+                with(&[&text(directory)?])
             }
             Self::DmkRecall {
                 binding,
@@ -157,11 +214,19 @@ impl Custody {
                 body_ref,
             } => {
                 dmk(&private_json(binding, 16 * 1024)?, being_ref, body_ref)?;
-                uses(argv, "--binding", binding)
+                with(&["--binding", &text(binding)?])
             }
-            Self::HomePublisher { credential } => {
-                home(&private_json(credential, 4096)?)?;
-                uses(argv, "--credential", credential)
+            Self::HomePublisher {
+                chat_id,
+                base,
+                grants,
+            } => {
+                let Some(topic) = topic(conversation, *chat_id) else {
+                    return Ok(None);
+                };
+                let credential = grants.join(format!("{topic}.json"));
+                home(&private_json(&credential, 4096)?)?;
+                with(&["--base", base, "--credential", &text(&credential)?])
             }
             Self::MatrixChat {
                 connection,
@@ -169,14 +234,29 @@ impl Custody {
                 being_ref,
                 embodiment_id,
                 incarnation_id,
-            } => matrix(
-                argv,
-                connection,
-                observation,
-                [being_ref, embodiment_id, incarnation_id],
-            ),
-        }
+                object_tool_schemas,
+            } => {
+                let mut line = matrix(
+                    connection,
+                    observation,
+                    [being_ref, embodiment_id, incarnation_id],
+                )?;
+                line.push("mcp".into());
+                if *object_tool_schemas {
+                    line.push("--object-tool-schemas".into());
+                }
+                Some(line)
+            }
+        })
     }
+}
+
+/// The topic of a conversation (`CHAT:TOPIC`, the core's own name for it) in
+/// this chat.
+fn topic(conversation: &ConversationId, chat_id: i64) -> Option<i64> {
+    let (chat, topic) = conversation.as_str().split_once(':')?;
+    (chat.parse() == Ok(chat_id)).then_some(())?;
+    topic.parse().ok().filter(|t| *t > 0)
 }
 
 fn dmk(v: &Value, being_ref: &str, body_ref: &str) -> Result<(), String> {
@@ -219,12 +299,12 @@ fn home(v: &Value) -> Result<(), String> {
     )
 }
 
+/// The validated connection's command.
 fn matrix(
-    argv: &[String],
     connection: &Path,
     observation: &Path,
     [being_ref, embodiment_id, incarnation_id]: [&String; 3],
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     const CONNECTION: &str = "the Matrix messaging connection is malformed";
     const BINDING: &str = "the Matrix messaging binding is malformed";
     const OBSERVATION: &str = "the Matrix observation binding is malformed";
@@ -238,11 +318,6 @@ fn matrix(
             && command[1..5] == MATRIX_MODULE
             && Path::new(&command[5]).is_absolute(),
         CONNECTION,
-    )?;
-    require(
-        argv.windows(7)
-            .any(|w| w[..6] == command[..] && w[6] == "mcp"),
-        "the server does not run the validated Matrix connection",
     )?;
 
     let binding = private_json(Path::new(&command[5]), 16 * 1024)?;
@@ -299,7 +374,8 @@ fn matrix(
     require(
         current(capability) && capability["status"] == "active" && methods == MATRIX_METHODS,
         "the Matrix messaging grant is not active for exactly the messaging methods",
-    )
+    )?;
+    Ok(command)
 }
 
 /// The capability is within its validity, in either schema.

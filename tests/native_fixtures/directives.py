@@ -84,10 +84,10 @@ class Mcp:
     """An MCP client of the controller helper the adapter configured. Every
     launch strips the environment, as a harness may (F16)."""
 
-    def __init__(self, command, args):
+    def __init__(self, command, args, stderr=subprocess.DEVNULL, env=None):
         self.proc = subprocess.Popen([command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env={}, text=True)
-        self.n = 0
+                                     stderr=stderr, env=env or {}, text=True)
+        self.n, self.error = 0, None
         self.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
                                  'clientInfo': {'name': 'native-fixture', 'version': '1'}})
 
@@ -101,6 +101,7 @@ class Mcp:
                 return None
             msg = json.loads(line)
             if msg.get('id') == self.n:
+                self.error = msg.get('error')
                 return msg.get('result')
 
     def tool(self, name, arguments):
@@ -118,7 +119,8 @@ class Mcp:
 
 def owner_servers(state, servers):
     """Uses every MCP server of the configuration the harness got, besides the
-    controller, as a harness would; what it found goes to mcp-used.json."""
+    controller, as a harness would: they inherit its environment and its
+    standard error. What it found goes to mcp-used.json."""
     used = {}
     for name, spec in servers.items():
         if name == 'daimon':
@@ -126,14 +128,15 @@ def owner_servers(state, servers):
         if spec.get('url'):
             used[name] = {'url': spec['url']}
             continue
-        m = Mcp(spec['command'], spec.get('args', []))
+        m = Mcp(spec['command'], spec.get('args', []), None, {**os.environ, **(spec.get('env') or {})})
         try:
             used[name] = {'command': [spec['command'], *spec.get('args', [])],
                           'tools': [t['name'] for t in (m.call('tools/list', {}) or {}).get('tools', [])],
-                          'digest': m.tool('digest', {}), 'other': m.call('tools/call', {'name': 'other', 'arguments': {}})}
+                          'digest': m.tool('digest', {}), 'other': m.call('tools/call', {'name': 'other', 'arguments': {}}),
+                          'error': m.error}
         finally:
             m.close()
-    if used:
+    if used or (pathlib.Path(state) / 'mcp-used.json').exists():
         (pathlib.Path(state) / 'mcp-used.json').write_text(json.dumps(used))
 
 

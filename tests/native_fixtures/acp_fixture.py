@@ -65,7 +65,7 @@ class Agent:
         for s in p.get('mcpServers') or []:
             if s.get('name') == 'daimon':
                 self.mcp = (s['command'], s.get('args', []))
-        owner_servers(self.state, {s['name']: s for s in p.get('mcpServers') or []})
+        owner_servers(self.state, {s['name']: {**s, 'env': {}} for s in p.get('mcpServers') or []})
 
     def run(self):
         while True:
