@@ -13,7 +13,7 @@ process (core rewrite #1635, failure class F17, journey J17).
 A lease is one transient systemd user service, <namespace>-<random id>.service,
 plus one small JSON record. The unit has its own cgroup, so restarting the
 service that asked for the work does not end it, and ending it touches nothing
-else. Its environment carries the lease too, so a lost record is rebuilt.
+else. Its environment names the lease and the record directory it belongs to.
 The namespace (DAIMON_LEASE_NAMESPACE, default daimon-lease) names both the
 units and the record directory under $XDG_STATE_HOME. docs/process-leases.md.
 """
@@ -38,10 +38,16 @@ STOP_SECONDS = 10  # SIGTERM to SIGKILL, for the unit's own cgroup
 LOCK_SECONDS = 60
 OWNER = re.compile(r'(conversation|service):[A-Za-z0-9_.@:/+-]{1,200}')
 ENDED = ('inactive', 'failed')
+LIVE = ('active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance')
+BOOT = re.compile(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 
 
 class LeaseError(Exception):
     """A refusal or a failure the caller can act on."""
+
+
+class OtherStore(LeaseError):
+    """The lease is recorded in another directory, which alone can decide it."""
 
 
 def seconds(text):
@@ -95,18 +101,29 @@ class Host:
     def units(self):
         """Every running user service and scope."""
         return [u for u in self.show(('Id', 'Transient', 'ActiveState', 'MainPID'), '*.service', '*.scope')
-                if u.get('ActiveState') not in ENDED]
+                if 'Id' in u and u.get('ActiveState') not in ENDED]
 
-    def environment(self, unit):
-        """The DAIMON_LEASE_* values of a running transient unit, else None."""
-        for u in self.show(('ActiveState', 'Transient', 'Environment'), unit):
-            if u.get('Transient') == 'yes' and u.get('ActiveState') not in ENDED:
-                pairs = (token.split('=', 1) for token in u.get('Environment', '').split(' ') if '=' in token)
-                return {k: unquote(v) for k, v in pairs if k.startswith('DAIMON_LEASE_')}
-        return None
+    def state(self, unit, *props):
+        """What the manager says about one unit. An answer that is not a
+        complete one is an error, never an ended unit."""
+        found = self.show(('ActiveState', *props), unit)
+        if len(found) != 1 or found[0].get('ActiveState') not in ENDED + LIVE:
+            raise LeaseError(f'systemd gave no clear state for {unit}')
+        return found[0]
+
+    def lease(self, unit):
+        """The invocation and the DAIMON_LEASE_* values of a running unit,
+        from one answer; None when the unit ended."""
+        u = self.state(unit, 'InvocationID', 'Environment')
+        if u['ActiveState'] in ENDED:
+            return None
+        if not re.fullmatch('[0-9a-f]{32}', u.get('InvocationID', '')) or 'Environment' not in u:
+            raise LeaseError(f'systemd gave no identity for {unit}')
+        pairs = (token.split('=', 1) for token in u['Environment'].split(' ') if '=' in token)
+        return {'invocation': u['InvocationID'], **{k: unquote(v) for k, v in pairs if k.startswith('DAIMON_LEASE_')}}
 
     def unit_running(self, unit):
-        return any(u.get('ActiveState') not in ENDED for u in self.show(('ActiveState',), unit))
+        return self.state(unit)['ActiveState'] in LIVE
 
     def start(self, unit, description, lease_env, names, cwd, argv):
         self.run('systemd-run', '--user', '--quiet', '--collect', '--service-type=exec', '--expand-environment=no',
@@ -115,21 +132,42 @@ class Host:
                  *(f'--setenv={k}={quote(v, safe="/:@+")}' for k, v in lease_env.items()),
                  *(f'--setenv={name}' for name in names), '--', *argv)
 
-    def stop(self, unit):
-        self.run('systemctl', '--user', 'stop', '--', unit)
+    def stop(self, invocation):
+        """Asks the manager to stop one invocation. The manager itself looks it
+        up by that id, so a unit that took the name meanwhile is not touched."""
+        # D-Bus object paths escape a leading digit.
+        label = f'_3{invocation}' if invocation[0].isdigit() else invocation
+        self.run('busctl', '--user', 'call', 'org.freedesktop.systemd1', f'/org/freedesktop/systemd1/unit/{label}',
+                 'org.freedesktop.systemd1.Unit', 'Stop', 's', 'replace')
+
+    def exists(self, pid):
+        try:
+            os.kill(pid, 0)  # signal 0 only asks; it needs no /proc
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        return True
 
     def process(self, pid):
-        """A process's identity: boot and start time, so a reused pid differs.
-        None when it is gone (or a zombie)."""
+        """A process's identity: the boot, the pid namespace and its start
+        time there, None when it is gone (or a zombie). Unless all of it can
+        be read, or the kernel confirms that the pid is free, it is an error."""
         try:
-            stat = (self.proc / str(pid) / 'stat').read_text(errors='replace').rpartition(')')[2].split()
-            if stat[0] in 'ZX':
-                return None
-            return (self.proc / 'sys/kernel/random/boot_id').read_text().strip() + ':' + stat[19]
-        except (FileNotFoundError, ProcessLookupError):
-            return None
-        except (OSError, IndexError) as e:
+            boot = (self.proc / 'sys/kernel/random/boot_id').read_text().strip()
+            namespace = os.readlink(self.proc / 'self/ns/pid')
+            try:
+                stat = (self.proc / str(pid) / 'stat').read_text(errors='replace').rpartition(')')[2].split()
+                start = None if stat[0] in 'ZX' else str(int(stat[19]))
+            except (FileNotFoundError, ProcessLookupError):
+                if self.exists(pid):
+                    raise
+                start = None
+        except (OSError, ValueError, IndexError) as e:
             raise LeaseError(f'cannot read process {pid}') from e
+        if not BOOT.fullmatch(boot):
+            raise LeaseError('cannot read the boot id')
+        return {'boot': boot, 'namespace': namespace, 'start': start}
 
     def strays(self, units):
         """This user's processes that lost their parent inside one of units
@@ -163,6 +201,7 @@ class Leases:
         self.host, self.namespace = host, namespace
         self.dir = Path(root) / namespace
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.store = str(self.dir.resolve())  # stamped in every unit
 
     @contextlib.contextmanager
     def lock(self):
@@ -196,7 +235,8 @@ class Leases:
             if lease['owner_gone_since'] is not None:
                 epoch(lease['owner_gone_since'])
             process = lease['owner_process']
-            if process is not None and not (isinstance(process['pid'], int) and isinstance(process['identity'], str)):
+            if process is not None and not (isinstance(process['pid'], int)
+                                            and all(isinstance(process[k], str) for k in ('boot', 'namespace', 'start'))):
                 return None
             valid = lease['id'] == lid and OWNER.fullmatch(lease['owner']) and isinstance(lease['purpose'], str)
             return lease if valid else None
@@ -215,10 +255,13 @@ class Leases:
         (self.dir / f'{lid}.json').unlink(missing_ok=True)
 
     def running(self, lid):
-        """The lease values in the unit's environment when the unit runs and
-        is the one this lease started, else None."""
-        env = self.host.environment(self.unit(lid))
-        return env if env and env.get('DAIMON_LEASE_ID') == lid else None
+        """The unit of this lease while it runs (Host.lease), else None."""
+        unit = self.host.lease(self.unit(lid))
+        if unit is None or unit.get('DAIMON_LEASE_ID') != lid:
+            return None
+        if unit.get('DAIMON_LEASE_STORE') != self.store:
+            raise OtherStore('the lease belongs to another record directory')
+        return unit
 
     def ids(self, units=()):
         return sorted({p.stem for p in self.dir.glob('*.json') if self.lid(p.stem)}
@@ -229,18 +272,25 @@ class Leases:
     def bind(self, pid):
         if pid is None:
             return None
-        identity = self.host.process(pid)
-        if identity is None:
+        found = self.host.process(pid)
+        if found['start'] is None:
             raise LeaseError(f'owner process {pid} is not running')
-        return {'pid': pid, 'identity': identity}
+        return {'pid': pid, **found}
 
     def owner_gone(self, lease):
         """True only when it is verified: the bound process ended, or the
-        owning service is not running. A conversation without a bound process
-        cannot be verified, so only its expiry ends the lease."""
-        process = lease['owner_process']
-        if process and self.host.process(process['pid']) != process['identity']:
-            return True
+        owning service is not running. What cannot be verified raises. A
+        conversation without a bound process is never gone: only its expiry
+        ends the lease."""
+        bound = lease['owner_process']
+        if bound:
+            found = self.host.process(bound['pid'])
+            if found['boot'] != bound['boot']:
+                return True
+            if found['namespace'] != bound['namespace']:
+                raise LeaseError('the owner process is in another pid namespace')
+            if found['start'] != bound['start']:
+                return True
         kind, name = lease['owner'].split(':', 1)
         return kind == 'service' and not self.host.unit_running(name)
 
@@ -269,7 +319,7 @@ class Leases:
             if self.owner_gone(lease):
                 raise LeaseError('the owner service is not running')
             self.save(lease)  # first: a crash leaves a record the reaper clears, never an unrecorded unit
-            env = {'DAIMON_LEASE_ID': lid, 'DAIMON_LEASE_OWNER': owner, 'DAIMON_LEASE_PURPOSE': purpose,
+            env = {'DAIMON_LEASE_ID': lid, 'DAIMON_LEASE_STORE': self.store, 'DAIMON_LEASE_OWNER': owner, 'DAIMON_LEASE_PURPOSE': purpose,
                    'DAIMON_LEASE_EXPIRES': lease['expires_at']}
             try:
                 self.host.start(lease['unit'], f'{purpose} [{owner}]', env, names, os.path.abspath(cwd),
@@ -289,10 +339,10 @@ class Leases:
     def renew(self, name, ttl, owner_pid=None):
         lid = self.known(name)
         with self.lock():
-            env = self.running(lid)
-            if env is None:
+            unit = self.running(lid)
+            if unit is None:
                 raise LeaseError('the leased process is not running')
-            lease = self.load(lid) or self.rebuild(lid, env)
+            lease = self.load(lid) or self.unrecorded(lid, unit)
             if owner_pid is not None:
                 lease['owner_process'] = self.bind(owner_pid)
             if self.owner_gone(lease):
@@ -301,69 +351,77 @@ class Leases:
             self.save(lease)
             return lease
 
-    def end(self, lid):
-        """Stops the lease's unit, and drops the record once it is down."""
+    def end(self, lid, unit):
+        """Stops the invocation that was inspected, and drops the record once
+        it is down."""
+        error = 'the unit is still running after stop'
         try:
-            self.host.stop(self.unit(lid))
-        except LeaseError:
-            if self.running(lid) is not None:  # it may have ended by itself
-                raise
+            self.host.stop(unit['invocation'])
+        except LeaseError as e:
+            error = str(e)  # it may have ended by itself
+        else:
+            deadline = time.monotonic() + 3 * STOP_SECONDS
+            while self.running(lid) == unit and time.monotonic() < deadline:
+                time.sleep(.1)
         if self.running(lid) is not None:
-            raise LeaseError('the unit is still running after stop')
+            raise LeaseError(error)
         self.drop(lid)
 
     def stop(self, name):
         lid = self.known(name)
         with self.lock():
-            if self.running(lid) is None:
+            unit = self.running(lid)
+            if unit is None:
                 if self.load(lid) is None:
                     raise LeaseError('no such lease')
                 self.drop(lid)
                 return {'id': lid, 'unit': self.unit(lid), 'result': 'already ended'}
-            self.end(lid)
+            self.end(lid, unit)
             return {'id': lid, 'unit': self.unit(lid), 'result': 'stopped'}
 
     def list(self):
         with self.lock():
             rows = []
             for lid in self.ids(self.host.units()):
-                env, lease = self.running(lid), self.load(lid)
-                if lease is None:
-                    if env is None:
+                lease, state = self.load(lid), 'ended'
+                try:
+                    unit = self.running(lid)
+                except OtherStore:
+                    if lease is None:
                         continue
-                    lease = self.rebuild(lid, env)
-                expired = epoch(lease['expires_at']) <= self.host.now()
-                rows.append({**lease, 'state': 'ended' if env is None else 'expired' if expired else 'running'})
+                    state = 'unknown'
+                else:
+                    if unit and lease is None:
+                        lease, state = self.unrecorded(lid, unit), 'unknown'
+                    elif unit:
+                        state = 'expired' if epoch(lease['expires_at']) <= self.host.now() else 'running'
+                if lease:
+                    rows.append({**lease, 'state': state})
             return rows
 
     # The reaper.
 
-    def rebuild(self, lid, env):
-        """The lease of a running unit whose record was lost. It may have been
-        renewed, so it ends no earlier than now: the grace period applies."""
-        now = self.host.now()
-        try:
-            expires = max(now, epoch(env['DAIMON_LEASE_EXPIRES']))
-        except (KeyError, ValueError):
-            expires = now
-        owner = env.get('DAIMON_LEASE_OWNER', '')
+    def unrecorded(self, lid, unit):
+        """What a running unit says about a lease whose record was lost. Its
+        renewals and owner process are not known, so nobody but a person or
+        its owner may end it: renew writes a new record, stop ends it."""
+        owner = unit.get('DAIMON_LEASE_OWNER', '')
         return {'id': lid, 'unit': self.unit(lid), 'owner': owner if OWNER.fullmatch(owner) else 'conversation:unknown',
-                'owner_process': None, 'purpose': env.get('DAIMON_LEASE_PURPOSE', 'unknown'), 'created_at': None,
-                'expires_at': iso(expires), 'owner_gone_since': None}
+                'owner_process': None, 'purpose': unit.get('DAIMON_LEASE_PURPOSE', 'unknown'), 'created_at': None,
+                'expires_at': None, 'owner_gone_since': None}
 
     def settle(self, lid, now, grace, dry):
-        """Decides one lease under the lock, from what is true at that moment."""
-        env, lease = self.running(lid), self.load(lid)
+        """Decides one lease under the lock, from what is true at that moment.
+        Whatever it cannot establish raises, and nothing ends."""
+        unit, lease = self.running(lid), self.load(lid)
         row = {'id': lid, 'unit': self.unit(lid)}
-        if env is None:
+        if unit is None:
             if not dry:
                 self.drop(lid)
             return 'ended', row
         if lease is None:
-            lease = self.rebuild(lid, env)
-            row['record_rebuilt'] = True
-            if not dry:
-                self.save(lease)
+            lease = self.unrecorded(lid, unit)
+            return 'unknown', {**row, 'owner': lease['owner'], 'purpose': lease['purpose'], 'error': 'its record was lost'}
         row.update({k: lease[k] for k in ('owner', 'purpose', 'expires_at')})
         gone = self.owner_gone(lease)
         if gone != (lease['owner_gone_since'] is not None):
@@ -381,23 +439,27 @@ class Leases:
             return 'in_grace', row
         if dry:
             return 'would_stop', row
-        self.end(lid)
+        try:
+            self.end(lid, unit)
+        except LeaseError as e:
+            return 'failed', {**row, 'error': str(e)}
         return 'stopped', row
 
     def reap(self, grace, dry=False):
         now = int(self.host.now())
         units = self.host.units()
         report = {'at': iso(now), 'dry_run': dry, 'stopped': [], 'would_stop': [], 'in_grace': [], 'kept': [],
-                  'ended': [], 'failed': []}
+                  'ended': [], 'failed': [], 'unknown': []}
         ours = set()
         for lid in self.ids(units):
             try:
                 with self.lock():
                     outcome, row = self.settle(lid, now, grace, dry)
-                if outcome != 'ended':
-                    ours.add(self.unit(lid))
             except (LeaseError, OSError) as e:
-                outcome, row = 'failed', {'id': lid, 'unit': self.unit(lid), 'error': str(e)}
+                if isinstance(e, OtherStore) and self.load(lid) is None:
+                    continue
+                outcome, row = 'unknown', {'id': lid, 'unit': self.unit(lid), 'error': str(e)}
+            if outcome != 'ended':
                 ours.add(self.unit(lid))
             report[outcome].append(row)
         others = [u for u in units if u['Id'] not in ours and u['Id'] != 'init.scope']
@@ -451,7 +513,7 @@ def main(args):
         print(f'process_lease: {e}', file=sys.stderr)
         return 1
     print(json.dumps(out))
-    return 1 if a.command == 'reap' and out['failed'] else 0
+    return 1 if a.command == 'reap' and (out['failed'] or out['unknown']) else 0
 
 
 if __name__ == '__main__':
