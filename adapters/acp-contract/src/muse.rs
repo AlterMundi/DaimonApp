@@ -258,6 +258,13 @@ impl Muse {
             return Err("a durable MSP v1 host with its experimental methods is required".into());
         }
         p.send(&json!({ "jsonrpc": "2.0", "method": "initialized" }));
+        if Self::meta(kit) {
+            // Before a session opens: what is left in one can run at once.
+            let account = kit
+                .rpc(&mut p, "account/read", &json!({}), START)
+                .map_err(|e| format!("account/read: {e}"))?;
+            Self::subscribed(&account)?;
+        }
         let mut session = session.map(str::to_string);
         let mut opened = Self::open_session(kit, &mut p, cwd, session.as_deref(), timeout);
         if self.unused && opened.as_ref().is_err_and(|e| e.contains(NOT_FOUND)) {
@@ -397,7 +404,10 @@ impl Muse {
         if !Self::meta(kit) {
             return Ok(());
         }
-        let account = self.call(kit, "account/read", &json!({}))?;
+        Self::subscribed(&self.call(kit, "account/read", &json!({}))?)
+    }
+
+    fn subscribed(account: &Value) -> Result<(), String> {
         if account["state"] == "accountLogin" && account["credentialRequired"] == true {
             Ok(())
         } else {

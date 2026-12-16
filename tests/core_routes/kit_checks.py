@@ -127,6 +127,8 @@ K51 While another asker has work in the background of Muse, or after a schedule
     fires in it, the text of a prompt is kept and not taken for its answer.
     That work ends with its process; what Muse still tells of it goes to nobody
     (#1631).
+K52 Without the subscription account no Muse session opens, starts or moves:
+    what is left in one can run before any prompt (#1631).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -1921,6 +1923,36 @@ def k51_restart():
         assert a.answers('t2', author='human:2'), 'no answer after a worker that died'
 
 
+def k52():
+    """Work that is left can run as soon as its session opens: on another way
+    to pay nothing opens, and with the subscription it goes on."""
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Mine [fixture:background=600000,monitor]')
+        (a.state / 'muse-fires').write_text('idle')
+        assert a.w.wait('late_text', 5, a.seen), a.seen
+        a.w.close()
+        before = a.record()
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        (a.state / 'muse-fires').write_text('idle')
+        a.seen.clear()
+        for start in (native, None):
+            refused = a.open(start)
+            assert 'subscription' in refused.get('reason', ''), refused
+        a.watch(1)
+        assert a.late() == [] and a.record() == {**before, 'argv': a.record()['argv']}, (a.seen, a.record())
+        (a.state / 'muse-account.json').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        assert a.w.wait('late_text', 5, a.seen), 'what was left did not go on'
+
+        a.put('muse-account.json', {'state': 'apiKey', 'credentialRequired': True})
+        a.watch(1)
+        opened = a.record()['opened']
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        a.watch(1)
+        assert a.record()['opened'] == opened, 'opened in another workspace'
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1978,7 +2010,8 @@ def main():
                      ('K49 a Muse session is renewed at rest, and its account is kept until it is taken', k49),
                      ('K50 the Muse session in use is never guessed', k50),
                      ('K51 what may be another person\'s report is not a Muse prompt\'s answer', k51),
-                     ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart)]:
+                     ('K51 what Muse still tells after a restart goes to nobody, and then all get answers', k51_restart),
+                     ('K52 Muse opens nothing without the subscription account', k52)]:
         if not name.startswith(only):
             continue
         try:
