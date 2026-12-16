@@ -99,7 +99,7 @@ Each production adapter runs the suite with its native fixture harness
 | `claude-sdk` | `daimon-claude-adapter` | `sdk` | `claude-sdk` |
 | `claude-console` | `daimon-claude-adapter` | `console` | `claude-console` (needs tmux) |
 | `codex` | `daimon-codex-adapter` | `app-server` | `codex` |
-| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp` |
+| `acp-qwen`, `acp-goose`, `acp-antigravity`, `acp-muse`, `acp-minimax` | `daimon-acp-adapter` | the agent's name | `acp`; `agy` for Antigravity, `muse` for Muse (`muse serve`) |
 
 ```
 python3 -B tests/core_routes/conformance.py target/debug --json conformance-routes.json

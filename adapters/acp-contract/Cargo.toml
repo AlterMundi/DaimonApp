@@ -21,6 +21,8 @@ serde_json = "1.0.145"
 # Antigravity: image content blocks and their digests.
 base64 = "0.22.1"
 sha2 = "0.10.9"
+# Muse: every command of its protocol is named by a UUIDv7.
+uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 tempfile = "3.23.0"

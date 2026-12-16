@@ -49,7 +49,7 @@ pub(crate) fn refusal(error: &Value, worked: bool, args: &Args, model: &str) -> 
 }
 
 /// The milliseconds since the epoch of `YYYY-MM-DDTHH:MM:SS[.FRACTION]Z`.
-fn utc(time: &str) -> Option<u64> {
+pub(crate) fn utc(time: &str) -> Option<u64> {
     fn fields(text: &str, by: char, widths: [usize; 3]) -> Option<[u64; 3]> {
         let mut parts = text.split(by);
         let mut out = [0; 3];

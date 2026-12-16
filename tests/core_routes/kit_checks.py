@@ -32,8 +32,8 @@ K9  One owner's list of MCP servers (#1630) reaches Codex: a listed server is
     name, the turn runs, and the secret is in no file, output or command line.
     A server gets none of the harness's environment, one that repeats its secret
     in its errors and diagnostics does not expose it, and a reference to a pipe
-    nobody writes to holds no turn. Every profile but Codex's and Antigravity's
-    (K25) refuses to start with a list, even an empty one, the entry's check
+    nobody writes to holds no turn. Every profile but Codex's, Antigravity's
+    (K25) and Muse's (K41) refuses to start with a list, even an empty one, the entry's check
     included.
 K10 A malformed list, or one that takes the controller's name, refuses the
     start of the adapter and of the production entry, with the reason and
@@ -79,13 +79,36 @@ K27 The model and the effort chosen for Antigravity are selected at start,
 K28 What Antigravity does with no prompt open is published once, with the one
     turn that can have started it, or with none. A prompt committed meanwhile
     waits for its end, also when the core died meanwhile, and an interrupt takes
-    that prompt back; text cut by the end of the adapter is kept. Goose and Muse
-    are as before (#1629).
+    that prompt back; text cut by the end of the adapter is kept. Goose is as
+    before (#1629).
 K29 Antigravity's quota refusal is told with its reset, from the refusal or from
     `agy usage`; after any activity, or with another error, nothing is sent
     again by itself (#1629).
 K30 The images of a message reach Antigravity; one that is not at hand refuses
     the turn before work (#1629).
+K40 Muse gets the standing identity at system rank at every start, resume and
+    workspace change, never in a prompt, and a turn whose log does not show it
+    is uncertain. Without the subscription account no prompt is sent (#1631).
+K41 With an owner's list Muse gets the servers of it and no others: where it
+    would start servers of its own it is not started, and one it runs anyway
+    ends it (#1631, #1630).
+K42 Muse's quota refusal is told with its reset only where its log proves that
+    nothing ran; any other failure, and a quota after work, is never sent again
+    by itself (#1631).
+K43 With lean-resume-tokens, a Muse session that reached them is left as history
+    and the next turn goes on in a new one, with the checkpoint, the goal and
+    the last exchanges, also after a restart; below them, for a command, and
+    without the option it is resumed (#1631).
+K44 The images of a message reach Muse and its workspace, where its tools take
+    them by their path; one that is not at hand refuses the turn (#1631).
+K45 What Muse does with no prompt open is published once, with the turn that
+    started it. A prompt committed meanwhile waits in Muse's queue, and an
+    interrupt takes it back (#1631).
+K46 A Muse session that another process still holds is waited for; what Muse
+    asks of a person is denied (#1631).
+K47 A Muse session that never had a turn opens again and moves, though Muse
+    itself does not find it any more; one that had a turn and is lost does not
+    open (#1631).
 
 usage: kit_checks.py TARGET_DIR
 """
@@ -510,7 +533,7 @@ def listed(root):
 def k9_refused():
     root = pathlib.Path(tempfile.mkdtemp(prefix='kit-k9r-'))
     try:
-        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity')]:
+        for route in [r for r in ROUTES if r not in ('codex', 'acp-antigravity', 'acp-muse')]:
             for check in ([], ['--check-config']):
                 cmd = [program(TARGET, route), '--profile', ROUTES[route][1], '--state-dir', str(root / 'state'),
                        *adapter_args(route), '--mcp-servers', owner_list(root, []), *check]
@@ -1197,12 +1220,11 @@ def k28():
         assert a.outcome('t2') == {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}, a.seen
         assert 'Reply' in answer(a.run('t3', 'Another thing'))[0] and a.late() == [('t1', 'Looking')], a.late()
 
-    for route in ('acp-goose', 'acp-muse'):
-        with Agy(route=route) as a:
-            a.open()
-            a.run('t1', 'Hello [fixture:background=200]')
-            a.watch(1)
-            assert a.late() == [], a.late()
+    with Agy(route='acp-goose') as a:
+        a.open()
+        a.run('t1', 'Hello [fixture:background=200]')
+        a.watch(1)
+        assert a.late() == [], a.late()
 
 
 def k28_cut():
@@ -1292,6 +1314,236 @@ def k30():
         assert [p['images'] for p in r['prompts']] == [[['image/png', digest]], []], r['prompts']
 
 
+class Muse(Agy):
+    """One adapter of the Muse route; its sessions, oldest first."""
+
+    def __init__(self, extra=()):
+        super().__init__(extra, 'acp-muse')
+        self.extra = [*extra, '--env', f'HOME={self.root}']
+        self.state.mkdir()
+
+    def put(self, name, value):
+        (self.state / name).write_text(json.dumps(value))
+
+    def records(self):
+        found = [json.loads(p.read_text()) for p in self.state.glob('native-*.json')]
+        return sorted(found, key=lambda r: r['history'][0]['t'] if r['history'] else time.time())
+
+
+UNAVAILABLE = {'result': 'refused_before_work', 'reason': 'unavailable', 'reset': None}
+
+
+def k40():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        a.w.send({'op': 'relocate', 'workspace': str(a.root)})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        subprocess.run(['pkill', '-f', f'muse {a.state}'], check=False)
+        time.sleep(0.5)
+        assert a.run('t2', 'After its process died')['result'] == 'completed', a.seen
+        a.open(native)
+        a.run('t3', 'After a restart')
+        r = a.record()
+        start, resume = 'session/start', 'session/resume'
+        assert r['opened'] == [[start, str(a.ws), 'k@body'], [resume, str(a.root), 'k@body'],
+                               [resume, str(a.root), 'k@body'], [resume, str(a.ws), 'k@body']], r['opened']
+        assert not [h for h in r['history'] if 'k@body' in h['text']], r['history']
+        assert '--contributor-mode on' in ' '.join(r['argv']), r['argv']
+
+        # An API key is another way to pay: no prompt reaches Muse.
+        for account in ({'state': 'apiKey', 'credentialRequired': True}, {'state': 'accountLogin', 'credentialRequired': False}):
+            a.put('muse-account.json', account)
+            assert a.run('t4', 'Not this way') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        assert len(a.record()['history']) == 3, a.record()['history']
+        assert a.run('t5', 'Now')['result'] == 'completed', a.seen
+
+        a.put('muse-forgets', True)
+        a.open(native)
+        assert a.run('t6', 'Who are you') == {'result': 'uncertain'}, a.seen
+
+
+def k41():
+    with Muse() as a:
+        servers = [*listed(a.root), {'name': 'elsewhere', 'command': sys.executable, 'harnesses': ['claude']}]
+        servers[0]['harnesses'] = ['muse']
+        none, a.extra = a.extra, [*a.extra, '--mcp-servers', owner_list(a.root, servers)]
+        native = a.open()['native_session']
+        a.run('t1', 'Hello')
+        used = json.loads((a.state / 'mcp-used.json').read_text())
+        assert set(used) == {'daimon', 'good', 'plain', 'leaky', 'remote'}, sorted(used)
+        good = used['good']
+        assert good['digest']['result']['content'][0]['text'] == hashlib.sha256(TOKEN.encode()).hexdigest(), good
+        assert good['tools'] == ['digest'] and 'error' in good['other'], f'a tool outside the list: {good}'
+        assert used['remote'] == {'url': 'http://127.0.0.1:9/mcp'}, used['remote']
+        assert TOKEN not in json.dumps(a.record()), 'the secret is in the command line'
+        assert states(a.state)['good'] == 'configured' and states(a.state)['elsewhere'] == 'not_selected', states(a.state)
+
+        mine = {'mine': {'command': 'true'}}
+        for own in (a.ws / '.mcp.json', a.root / '.config' / 'muse' / 'settings.json'):
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(json.dumps({'mcpServers': mine}))
+            refused = a.open(native)
+            assert str(own) in refused.get('reason', ''), refused
+            assert a.open(native, none)['event'] == 'opened', 'without a list Muse runs as it is configured'
+            own.unlink()
+        a.open(native)
+        a.put('muse-plugins.json', mine)
+        assert a.run('t2', 'With a plugin') == UNAVAILABLE, a.seen
+        refused = a.open(native)
+        assert 'outside the owner\'s list: "mine"' in refused.get('reason', ''), refused
+        assert len(a.record()['history']) == 1, a.record()['history']
+
+
+def k42():
+    later = (int(time.time()) + 7200) * 1000
+    with Muse() as a:
+        a.open()
+        quota = {'result': 'refused_before_work', 'reason': 'quota'}
+        assert a.run('t1', f'A [fixture:quota_once,quota_reset={later}]') == {**quota, 'reset': later}, a.seen
+        assert a.run('t2', 'B [fixture:quota_once]') == {**quota, 'reset': None}, a.seen
+        for tid, how in (('t3', 'quota_after_work'), ('t4', 'quota_after_work=log')):
+            got = a.run(tid, f'{tid} [fixture:{how},quota_reset={later}]')
+            assert got['result'] == 'interrupted' and got['cause']['cause'] == 'quota_after_work', got
+        assert a.run('t5', 'C [fixture:refuse=API error 429: slow down]') == {'result': 'uncertain'}, a.seen
+        assert a.run('t6', 'D [fixture:busy_once]') == {'result': 'refused_before_work', 'reason': 'busy', 'reset': None}, a.seen
+
+
+def k43():
+    with Muse() as a:
+        plain, lean = a.extra, [*a.extra, '--option', 'lean-resume-tokens=5000']
+        (a.ws / 'CONTINUITY.md').write_text('We build a bridge.')
+        native = a.open(None, lean)['native_session']
+        a.run('t1', 'First [fixture:tokens=4999]')
+        a.run('t2', 'Second [fixture:tokens=5000]')
+        a.run('t3', '/status [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed below the threshold, or for a command'
+        a.open(native, plain)
+        a.run('t4', 'Fourth [fixture:tokens=5000]')
+        assert len(a.records()) == 1, 'renewed without the option'
+
+        def renewed(tid, text):
+            a.submit(tid, text)
+            call = a.w.wait('controller_call', 10, a.seen)
+            assert call and call['turn'] is None and call['op']['op'] == 'goal_get', a.seen
+            goal = {'objective': 'Reach the other side', 'revision': 1, 'status': 'active'}
+            a.w.send({'op': 'controller', 'call': call['call'], 'reply': {'reply': 'ok', 'goal': goal, 'consultation': None}})
+            return a.outcome(tid)
+        assert a.open(native, lean)['native_session'] == native
+        assert renewed('t5', 'Fifth')['result'] == 'completed', a.seen
+        old, new = a.records()
+        assert old['id'] == native and len(old['history']) == 4, old['history']
+        assert (a.state / 'muse-sessions' / native / 'view.json').exists(), 'the history is gone'
+        seed, _, said = new['history'][0]['text'].partition('[end Gateway continuity block]\n\n')
+        assert said.startswith('human:1: Fifth') and seed.startswith('[Gateway continuity block sha256:'), new['history']
+        for part in ('(CONTINUITY.md):\nWe build a bridge.', 'goal (active):\nReach the other side', 'Human: human:1: First',
+                     'Daimon: Reply: human:1: Fourth'):
+            assert part in seed, (part, seed)
+        assert new['identity'] == 'k@body', new
+
+        # The core knows one id; the new session goes on after a restart.
+        got = a.open(native, lean, recovering=['t5'])
+        assert got['native_session'] == native and got['recovered'][0]['outcome']['result'] == 'completed', got
+        a.run('t6', 'Sixth [fixture:tokens=5000]')
+        assert [len(r['history']) for r in a.records()] == [4, 2], a.records()
+
+        # A new session whose first prompt never came is not gone on with.
+        a.put('muse-account.json', {'state': 'apiKey'})
+        assert renewed('t7', 'Seventh') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t8', 'Eighth [fixture:tokens=5000]')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 3, 4], a.records()
+        (a.state / 'muse-finds-empty').touch()
+        a.open(native, lean)
+        a.put('muse-account.json', {'state': 'apiKey'})
+        assert renewed('t9', 'Ninth') == UNAVAILABLE, a.seen
+        (a.state / 'muse-account.json').unlink()
+        a.open(native, plain)
+        a.run('t10', 'Tenth')
+        assert sorted(len(r['history']) for r in a.records()) == [0, 0, 4, 4], a.records()
+        refused = a.open(native, [*plain, '--option', 'lean-resume-tokens=1000'])
+        assert 'between 1024 and 4000000' in refused.get('reason', ''), refused
+
+
+def k44():
+    with Muse() as a:
+        originals = a.root / 'originals'
+        originals.mkdir()
+        a.extra += ['--option', f'attachments={originals}']
+        a.open()
+        picture = b'\x89PNG not really'
+        digest = hashlib.sha256(picture).hexdigest()
+        (originals / digest).write_bytes(picture)
+
+        def attached(d):
+            return [{'name': 'p.png', 'media_type': 'image/png', 'bytes': len(picture), 'digest': 'sha256:' + d}]
+        assert a.run('t1', 'Look', attached(digest))['result'] == 'completed'
+        a.run('t2', 'And without')
+        assert a.run('t3', 'Lost', attached('0' * 64)) == UNAVAILABLE, a.seen
+        r, kept = a.record(), f'telegram_images/{digest}.png'
+        assert r['images'] == [[['image/png', digest]], []], r['images']
+        assert (a.ws / kept).read_bytes() == picture
+        assert [kept in h['text'] for h in r['history']] == [True, False], r['history']
+
+
+def k45():
+    with Muse() as a:
+        a.open()
+        first = a.run('t1', 'Remind me [fixture:background=300,wake_slow=1200,wake_text=Time is up]')
+        time.sleep(0.6)
+        second = a.run('t2', 'Another thing')
+        assert a.late() == [('t1', 'Time is up')], a.late()
+        for text, got in (('Remind me', first), ('Another thing', second)):
+            assert len(answer(got)) == 1 and f'Reply: human:1: {text}' in answer(got)[0], got
+
+        a.run('t3', 'Again [fixture:background=200,wake_slow=20000]')
+        time.sleep(0.5)
+        a.submit('t4', 'Never mind')
+        time.sleep(0.3)
+        a.w.send({'op': 'interrupt', 'turn': 't4'})
+        assert a.outcome('t4', 5) == {'result': 'interrupted', 'cause': {'cause': 'requested'}}, a.seen
+        assert 'Go on' in answer(a.run('t5', 'Go on'))[0]
+        assert not [h for h in a.record()['history'] if 'Never mind' in h['text']], a.record()['history']
+        assert a.late() == [('t1', 'Time is up')], a.late()
+
+
+def k46():
+    with Muse() as a:
+        native = a.open()['native_session']
+        a.run('t1', 'Write [fixture:approval]')
+        said = json.loads((a.state / 'approval.json').read_text())
+        assert (said['approvalId'], said['choiceId'], said['requirementId']) == ('ap-1', 'c-no', {'stage': 1}), said
+        a.w.close()
+        holder = subprocess.Popen(['flock', str(a.state / 'muse-sessions' / native / 'lock'), 'sleep', '1.5'])
+        try:
+            time.sleep(0.3)
+            assert a.open(native)['event'] == 'opened', a.seen
+        finally:
+            holder.wait()
+        assert a.run('t2', 'Hello')['result'] == 'completed', a.seen
+
+
+def k47():
+    with Muse() as a:
+        native = a.open()['native_session']
+        (a.state / 'muse-finds-empty').touch()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.state / 'muse-finds-empty').unlink()
+        assert a.open(native)['event'] == 'opened', a.seen
+        (a.root / 'moved').mkdir()
+        a.w.send({'op': 'relocate', 'workspace': str(a.root / 'moved')})
+        assert a.w.wait('relocated', 10), 'not relocated'
+        assert a.run('t1', 'Hello')['result'] == 'completed', a.seen
+        assert a.open(native, recovering=['t1'])['native_session'] == native, a.seen
+        assert 'I remember 1 earlier' in answer(a.run('t2', 'Again'))[0], a.seen
+        for held in a.state.glob('muse-sessions/*/view.json'):
+            held.unlink()
+        lost = a.open(native)
+        assert 'sessionNotFound' in lost.get('reason', ''), ('a lost session was taken for an empty one', lost)
+
+
 def main():
     only, failed = os.environ.get('KIT_CHECK', ''), []
     for name, fn in [('K1 a second worker waits for the owner before taking its hooks', k1),
@@ -1328,7 +1580,15 @@ def main():
                      ('K28 a text of its own cut by the adapter\'s end is kept', k28_cut),
                      ('K28 a prompt that waits when the core dies is kept by its worker', k28_kept),
                      ('K29 Antigravity\'s quota refusal is told with its reset', k29),
-                     ('K30 images reach Antigravity', k30)]:
+                     ('K30 images reach Antigravity', k30),
+                     ('K40 Muse has its identity at system rank and runs on the subscription only', k40),
+                     ('K41 the owner\'s MCP servers reach Muse, and no others', k41),
+                     ('K42 Muse\'s quota refusal is told with its reset only when nothing ran', k42),
+                     ('K43 a Muse session past the threshold goes on in a new one', k43),
+                     ('K44 images reach Muse and its workspace', k44),
+                     ('K45 Muse\'s own turns are published once, and a prompt waits for their end', k45),
+                     ('K46 a Muse session still held is waited for, and an approval is denied', k46),
+                     ('K47 a Muse session without a turn opens again, a lost one does not', k47)]:
         if not name.startswith(only):
             continue
         try:

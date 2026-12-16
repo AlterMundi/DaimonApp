@@ -39,7 +39,10 @@ KEYS = {'steer_late', 'steer_order', 'start_reply_late', 'reply', 'slow', 'hold'
         # tools (SERVER/TOOL+SERVER/TOOL) in every shape it has for one;
         # `refuse` refuses the prompt once with this message; with
         # wake_stall the work in the background never ends by itself.
-        'asks', 'refuse', 'wake_stall'}
+        'asks', 'refuse', 'wake_stall',
+        # #1631, Muse's face: the context its last model step reports, and
+        # the reset its quota refusal names.
+        'tokens', 'quota_reset'}
 
 
 def parse(text):

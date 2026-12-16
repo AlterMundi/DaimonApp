@@ -21,7 +21,7 @@ pub fn input(i: &TurnInput) -> String {
 }
 
 /// What a person's message asks first (#1687).
-const WORDS_FIRST: &str = "[Before any tool call, tell this person in one or two sentences what you understood and what you will do. They read it at once.]";
+pub const WORDS_FIRST: &str = "[Before any tool call, tell this person in one or two sentences what you understood and what you will do. They read it at once.]";
 
 /// Why a tool call is refused, or a turn steered, while a person has no
 /// words yet (#1687).

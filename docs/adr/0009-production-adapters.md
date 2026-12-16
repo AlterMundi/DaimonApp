@@ -87,10 +87,16 @@ cannot act out.
    waits, as a live turn of its worker (point 9). Its text belongs to the one turn that ran tools since the process
    started; with none or several, or after a resume, it is kept without an
    owner. Only its exact quota sentence, before any activity, is a refusal
-   that may be sent again.
+   that may be sent again. Muse (#1631) is in the same adapter but not over
+   ACP: `muse acp` has no steer, no system rank, no account and no reset, so it
+   runs as `muse serve` (MSP v1), one process for the life of the session where
+   the old engine starts one per turn. Its own turns have an id and an end, so
+   nothing is guessed there, and a prompt committed meanwhile waits in Muse's
+   queue. A quota is a refusal before work only where Muse's durable log shows
+   the provider's 429 and no model step or tool of that turn.
 6. **Native fixture harnesses** (`tests/native_fixtures`) stand in for the
    harnesses in CI: a fake Claude Code (stream-JSON and the console in tmux),
-   a fake Codex app-server and a fake ACP agent. Each acts out the directives
+   a fake Codex app-server, a fake ACP agent and a fake `muse serve`. Each acts out the directives
    in its own native protocol, so the suite checks the real adapter's
    translation. The `agent-sdk` route runs on a stand-in of the SDK and, in
    CI, also on the pinned official one, both over the same fake Claude Code. The worker-crash directives (`crash_before_commit_once`,
@@ -103,7 +109,8 @@ cannot act out.
 8. **One list of extra MCP servers** (#1630): the owner's, read by the kit with
    its custody checks; an adapter only writes it in its harness's format. A
    profile whose harness may also start servers of its own refuses the list
-   (Antigravity: refuses to start where it would find any)
+   (Antigravity and Muse: refuse to start where they would find any; Muse is
+   also asked what it runs)
    ([core-rewrite-entry](../core-rewrite-entry.md)).
 9. **The worker that holds a session's lock owns its live turn, also when the
    core restarts** (#1633, `adapters/kit/src/driver/owner.rs`). It is the one
