@@ -46,13 +46,6 @@ pub fn continuation(objective: &str) -> String {
     format!("Continue working on the goal: {objective}")
 }
 
-/// What the receiver of an answer the harness stopped early reads after it.
-pub fn incomplete(reason: &str) -> String {
-    format!(
-        "[Incomplete answer: the harness stopped it before its end ({reason}). All it produced is above. To get the rest, ask this conversation to continue.]"
-    )
-}
-
 /// Text normalized for matching an echo of a prompt.
 pub fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")

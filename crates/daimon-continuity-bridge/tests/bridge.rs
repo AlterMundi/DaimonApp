@@ -150,12 +150,28 @@ fn core_to_old_carries_the_new_engines_answers_and_queued_originals() {
         .insert("o-n9".into(), later);
     docs.entry("delivery".into()).or_default().insert(
         "d-n1".into(),
-        json!({"kind": "answer", "covers": ["o-tg2"], "text": "done"}),
+        json!({"kind": "answer", "covers": ["o-tg2"], "text": "done", "turn": "t-n1"}),
+    );
+    let whole = core_bundle.clone();
+    // The same answer, stopped early by the harness (#1637): history says so.
+    core_bundle.docs.entry("turn".into()).or_default().insert(
+        "t-n1".into(),
+        json!({"stopped_early": {"reason": "max_tokens", "can_continue": true}}),
     );
     let core_bundle = daimon_core::engine::ConversationBundle::new(
         core_bundle.conversation.clone(),
         core_bundle.docs.clone(),
     );
+    let stopped = core_to_old(&core_bundle, &base, "now").unwrap();
+    let turns = stopped.bundle["tables"]["turns"]["rows"]
+        .as_array()
+        .unwrap();
+    assert!(turns.iter().any(|t| {
+        t[3].as_str()
+            .is_some_and(|a| a.starts_with("done\n\n[") && a.contains("max_tokens"))
+    }));
+    let core_bundle =
+        daimon_core::engine::ConversationBundle::new(whole.conversation.clone(), whole.docs);
     let back = core_to_old(&core_bundle, &base, "now").unwrap();
     let rows = back.bundle["tables"]["incoming_updates"]["rows"]
         .as_array()

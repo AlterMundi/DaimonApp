@@ -29,6 +29,7 @@ use daimon_core::engine::{ConversationBundle, Incoming};
 use daimon_core::host::HostHandle;
 use daimon_core::ids::{ConsultationId, ConversationId, Timestamp};
 use daimon_core::model::{Audience, Author, InputKind, ReturnAddress, Surface};
+use daimon_core::observe::Observation;
 use daimon_engine_flag::{Admission, ConversationKey, Engine, FlagStore, JournalEntry};
 pub(crate) use daimon_engine_flag::{EntryPoint, IngressKind};
 use serde::Deserialize;
@@ -621,71 +622,51 @@ fn disposition(
 /// (idempotent; the ledger, not memory, holds what is pending). Its
 /// disposition is computed once, by the native rule both engines share.
 fn emit_obligation_events(handle: &HostHandle, flag: &Flag) {
-    type Parts = std::collections::BTreeMap<String, Vec<(u32, u32, String, String)>>;
-    let answered = call(handle, |core, _| {
-        let view = core.observe();
-        view.originals
-            .iter()
-            .filter_map(|o| {
-                let instruction = o
-                    .dedup
-                    .as_deref()?
-                    .strip_prefix("instruction:")?
-                    .to_string();
-                let daimon_core::model::Author::Module { name } = &o.author else {
-                    return None;
-                };
-                let (obligation, requester) = obligation_of(name)?;
-                let mut results = Parts::new();
-                for d in view.deliveries.iter().filter(|d| {
-                    d.kind == daimon_core::model::DeliveryKind::Answer && d.covers.contains(&o.id)
-                }) {
-                    let result = d.turn.as_ref().map_or(&d.id.0, |t| &t.0).clone();
-                    let part = (d.part, d.parts, d.id.0.clone(), d.text.clone());
-                    results.entry(result).or_default().push(part);
-                }
-                Some((
-                    obligation,
-                    requester,
-                    o.conversation.0.clone(),
-                    instruction,
-                    o.id.0.clone(),
-                    results,
-                ))
-            })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for (obligation, requester, executor, instruction, original, results) in answered {
+    if let Some(view) = call(handle, |core, _| core.observe()) {
+        emit_answers(&view, flag);
+    }
+}
+
+/// As the production entry's: the disposition comes from the authored text
+/// alone, and the harness's status (#1637) is rendered after it.
+fn emit_answers(view: &Observation, flag: &Flag) {
+    for original in &view.originals {
+        let instruction = original
+            .dedup
+            .as_deref()
+            .and_then(|d| d.strip_prefix("instruction:"));
+        let request = match &original.author {
+            Author::Module { name } => obligation_of(name),
+            _ => None,
+        };
+        let (Some(instruction), Some((obligation, requester))) = (instruction, request) else {
+            continue;
+        };
         let o = Obligation {
             id: obligation.clone(),
             requester: key(&requester),
-            executor: key(&executor),
-            instruction: instruction.clone(),
+            executor: key(original.conversation.as_str()),
+            instruction: instruction.to_string(),
             author: json!({"kind": "session_request", "from": requester}),
             state: "open".into(),
             epoch: String::new(),
         };
-        for (result, mut parts) in results {
-            parts.sort();
-            if parts.len() != parts[0].1 as usize {
-                continue;
-            }
-            let joined = parts
-                .iter()
-                .map(|p| p.3.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let Some((kind, body)) = disposition(&joined, &obligation, &instruction, &original)
+        let id = original.id.as_str();
+        for answer in view.logical_answers(&original.id) {
+            let Some((kind, body)) = disposition(&answer.text(), &obligation, instruction, id)
             else {
                 continue;
             };
-            let event = format!("{obligation}:{}:{result}", kind.as_str());
-            let parts: Vec<Value> = parts
+            let event = format!("{obligation}:{}:{}", kind.as_str(), answer.result);
+            let parts: Vec<Value> = answer
+                .parts
                 .iter()
-                .map(|p| json!({"delivery": p.2, "text": p.3}))
+                .map(|(delivery, text)| json!({"delivery": delivery, "text": text}))
                 .collect();
-            let body = json!({"text": body, "parts": parts, "history": format!("core:{original}")});
+            let mut body = json!({"text": answer.rendered(&body), "parts": parts, "history": format!("core:{id}")});
+            if let Some(stopped) = &answer.stopped_early {
+                body["stopped_early"] = json!(stopped);
+            }
             let r = flag.with(|s| {
                 s.register_obligation(&o, now())?;
                 s.emit(&obligation, &event, kind, &body, flag.me, now())
@@ -999,8 +980,17 @@ pub(crate) fn handover(handle: &HostHandle, op: &str, body: &Value) -> (u16, Str
 mod declaration_cases;
 
 #[cfg(test)]
+#[path = "../../daimon-core/tests/common/early_stop_cases.rs"]
+mod early_stop_cases;
+
+#[cfg(test)]
+#[path = "../../daimon-core/tests/common/mod.rs"]
+mod sim;
+
+#[cfg(test)]
 mod tests {
     use super::declaration_cases::{CASES, NAMES, REQUESTS};
+    use super::*;
 
     /// The emitter classifies every shared case as the core and the ledger
     /// do (cross-check item 8), with the instruction and original as names
@@ -1020,6 +1010,39 @@ mod tests {
             if let Some((_, body)) = got {
                 assert_eq!(body, case.visible.trim(), "{}", case.name);
             }
+        }
+    }
+
+    /// #1637: each case goes from the core's outcome to the shared ledger;
+    /// the status never changes the authored answer's disposition, and the
+    /// raw parts stay as evidence.
+    #[test]
+    fn an_early_stop_keeps_the_authored_disposition_through_the_ledger() {
+        for (authored, kind, text) in early_stop_cases::CASES {
+            let mut s = sim::Sim::new();
+            let sid = s.conversation("100:8", "h");
+            s.session_request("100:8", "what do you know?");
+            let (turn, _) = s.start(&sid);
+            s.stop_early(&sid, &turn, *authored, early_stop_cases::STOP);
+            let Ok(store) = FlagStore::memory() else {
+                panic!("no flag store");
+            };
+            let flag = Flag {
+                store: Mutex::new(store),
+                me: Engine::New,
+                counter: AtomicU64::new(0),
+            };
+            emit_answers(&s.obs(), &flag);
+            emit_answers(&s.obs(), &flag);
+            let Some(Ok(events)) = flag.with(|s| s.pending_events(Engine::Old)) else {
+                panic!("the ledger cannot be read");
+            };
+            assert_eq!(events.len(), usize::from(kind.is_some()), "{authored:?}");
+            let Some(e) = events.first() else { continue };
+            assert_eq!(Some(e.kind.as_str()), *kind, "{authored:?}");
+            assert_eq!(e.body["text"].as_str(), *text);
+            assert_eq!(e.body["stopped_early"]["reason"], early_stop_cases::STOP.0);
+            assert_eq!(e.body["parts"][0]["text"].as_str(), *authored);
         }
     }
 }

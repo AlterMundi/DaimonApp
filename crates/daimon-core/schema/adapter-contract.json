@@ -253,6 +253,17 @@
               "$ref": "#/$defs/TurnResult",
               "description": "Result."
             },
+            "stopped_early": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EarlyStop"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The harness ended a completed result before the answer's own end\n(1.5, #1637). Absent: nothing to report."
+            },
             "turn": {
               "$ref": "#/$defs/TurnId",
               "description": "Turn."
@@ -981,6 +992,24 @@
       ],
       "type": "object"
     },
+    "EarlyStop": {
+      "description": "The harness ended a completed turn before its answer's own end (an\noutput or request limit, a refusal), as the adapter reports it (#1637).\nIt is the harness's status, never part of the authored answer: what the\nworker declared is read without it, and [`EarlyStop::notice`] renders it\nfor whoever receives the answer.",
+      "properties": {
+        "can_continue": {
+          "default": false,
+          "description": "The same conversation can continue the answer. False when unknown,\nand for a refusal.",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "The harness's own reason.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
     "GoalStatus": {
       "description": "Goal status.",
       "oneOf": [
@@ -1340,6 +1369,17 @@
             }
           ],
           "description": "The outcome the native record holds, if any."
+        },
+        "stopped_early": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EarlyStop"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As in [`AdapterEvent::Outcome`] (1.5)."
         },
         "turn": {
           "$ref": "#/$defs/TurnId",

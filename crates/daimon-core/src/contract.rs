@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AttemptId, ConversationId, RequestId, SessionId, Timestamp, TurnId};
 use crate::model::{
-    Attachment, ConsultScope, GoalStatus, InputKind, Spend, TurnResult, Visibility,
+    Attachment, ConsultScope, EarlyStop, GoalStatus, InputKind, Spend, TurnResult, Visibility,
 };
 
 /// A semantic version of the contract.
@@ -26,7 +26,7 @@ pub struct ContractVersion {
 }
 
 /// The contract version this core implements.
-pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 4 };
+pub const CONTRACT_VERSION: ContractVersion = ContractVersion { major: 1, minor: 5 };
 
 impl ContractVersion {
     /// True when an adapter declaring `self` can serve this core.
@@ -288,6 +288,9 @@ pub struct RecoveredTurn {
     pub attempts: Vec<(AttemptId, SteerAck)>,
     /// The outcome the native record holds, if any.
     pub outcome: Option<TurnResult>,
+    /// As in [`AdapterEvent::Outcome`] (1.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_early: Option<EarlyStop>,
 }
 
 /// Quota state reported by `probe`.
@@ -473,6 +476,10 @@ pub enum AdapterEvent {
         /// #1636). Absent means unknown, never "no".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ran_tool: Option<bool>,
+        /// The harness ended a completed result before the answer's own end
+        /// (1.5, #1637). Absent: nothing to report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped_early: Option<EarlyStop>,
     },
     /// Answer to a steer.
     Steered {

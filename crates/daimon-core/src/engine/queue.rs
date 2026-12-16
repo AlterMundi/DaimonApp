@@ -440,6 +440,7 @@ impl Core {
             interrupt_requested: None,
             progress: Vec::new(),
             consultations: Vec::new(),
+            stopped_early: None,
         });
         self.emit(EventKind::TurnStarted {
             turn: turn_id.clone(),

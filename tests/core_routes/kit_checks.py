@@ -11,9 +11,9 @@ K2  A journal that cannot be written before the prompt is sent leaves zero
 K3  A native goal state Codex has not confirmed (answer delayed, or refused
     once) is never reported as synced and grants no continuation until Codex
     confirms it (review M3 r2, point 4).
-K4  A long ACP answer arrives whole and unmarked; one the agent stopped early
-    (max_tokens, max_turn_requests, refusal) keeps all its text and ends with
-    an explicit notice that says how to get the rest (#1637).
+K4  A long ACP answer arrives whole with no status; one the agent stopped early
+    (max_tokens, max_turn_requests, refusal), with text or with none, keeps
+    its authored parts as they are and tells the core why beside them (#1637).
 K5  A steer that reaches Codex after its turn ended is declined and the turn
     still reports its outcome; so does one sent after that end, before the
     first is answered (J4 codex -> claude lost the outcome this way).
@@ -266,20 +266,21 @@ def k4():
     try:
         w.send(open_req(str(ws)))
         assert w.wait('opened', 30), 'did not open'
-        for n, reason in enumerate(('end_turn', 'max_tokens', 'max_turn_requests', 'refusal')):
-            prepare, commit = turn(f't{n}', f'[fixture:stop_reason={reason}] {long}END')
+        cases = [(reason, empty) for reason in ('end_turn', 'max_tokens', 'max_turn_requests', 'refusal') for empty in ('', ',reply_empty')]
+        for n, (reason, empty) in enumerate(cases):
+            prepare, commit = turn(f't{n}', f'[fixture:stop_reason={reason}{empty}] {long}END')
             w.send(prepare)
             assert w.wait('prepared', 10)
             w.send(commit)
             out = w.wait('outcome', 30)
             assert out and out['result']['result'] == 'completed', f'{reason}: {str(out)[:300]}'
             parts = [p['text'] for p in out['result']['parts']]
-            assert f'{long}END' in parts[0], f'{reason}: the answer lost text ({len(parts[0])} characters)'
-            if reason == 'end_turn':
-                assert len(parts) == 1, f'a whole answer was marked: {parts[1:]}'
+            if empty:
+                assert parts == [], f'{reason}: text the agent never wrote: {parts}'
             else:
-                assert len(parts) == 2 and f'({reason})' in parts[1] and 'ask this conversation to continue' in parts[1], \
-                    f'{reason}: the cut is silent: {parts[1:]}'
+                assert len(parts) == 1 and f'{long}END' in parts[0], f'{reason}: the answer is not as authored'
+            want = None if reason == 'end_turn' else {'reason': reason, 'can_continue': reason != 'refusal'}
+            assert out.get('stopped_early') == want, f'{reason}{empty}: {out.get("stopped_early")}'
     finally:
         w.close()
         shutil.rmtree(root, ignore_errors=True)

@@ -2,15 +2,20 @@
 //! over the old engine's 4,000-character page keeps every character in the
 //! store, in the return, across a restart and a move to another core, and in
 //! the turn that reads it; a surface without a length limit gets the final
-//! answer in one piece.
+//! answer in one piece. When the harness stopped the answer early, its reason
+//! reaches whoever receives the answer, beside the authored text, also when
+//! there is no text at all.
 
 mod common;
 
 use common::{Sim, c, caps, config, human};
-use daimon_core::contract::{AdapterEvent, ControllerOp, Request};
-use daimon_core::ids::RequestId;
+use daimon_core::contract::{
+    AdapterEvent, ControllerOp, IdentityCheck, RecoveredTurn, Request, SteerAck,
+};
+use daimon_core::ids::{HumanId, RequestId, SessionId, TurnId};
 use daimon_core::model::{
-    Audience, ConsultScope, ConsultationState, DeliveryKind, InputKind, Surface, Visibility,
+    Audience, ConsultScope, ConsultationState, Delivery, DeliveryKind, EarlyStop, InputKind, Phase,
+    ResultPart, Surface, TurnResult, Visibility,
 };
 use daimon_core::{CoreConfig, Store};
 
@@ -108,4 +113,203 @@ fn a_long_consulted_answer_is_whole_at_every_hop() {
         .collect();
     assert_eq!(delivered.len(), 1);
     assert!(delivered[0] == last, "the delivered answer was cut");
+}
+
+/// Alpha `c1` consults Beta `c2` for a human's message and ends its turn.
+fn consulted(s: &mut Sim) -> (SessionId, SessionId) {
+    let alpha = s.conversation("c1", "alpha");
+    let beta = s.conversation("c2", "alpha");
+    let t = s.t();
+    s.core.set_reachable(t, &c("c1"), vec![c("c2")]).unwrap();
+    s.say("c1", "ask beta");
+    let (turn, _) = s.start(&alpha);
+    s.event(
+        &alpha,
+        AdapterEvent::ControllerCall {
+            call: RequestId::new("k"),
+            turn: Some(turn.clone()),
+            op: ControllerOp::Consult {
+                to: c("c2"),
+                question: "what does beta know?".into(),
+                scope: ConsultScope::Conversation,
+                visibility: Visibility::Private,
+            },
+        },
+    );
+    s.complete(&alpha, &turn, "consulting");
+    (alpha, beta)
+}
+
+fn notices(s: &Sim) -> Vec<Delivery> {
+    s.obs()
+        .deliveries
+        .into_iter()
+        .filter(|d| d.kind == DeliveryKind::Notice)
+        .collect()
+}
+
+/// Review of #1675, point 1: Beta's harness stopped before any text. Alpha's
+/// actual next input says so with the reason, and only a limit, never a
+/// refusal, is said to have more.
+#[test]
+fn an_early_stop_without_text_reaches_the_requester_of_a_consultation() {
+    for (reason, more) in [("refusal", false), ("max_tokens", true)] {
+        let mut s = Sim::new();
+        let (alpha, beta) = consulted(&mut s);
+        let (turn, _) = s.start(&beta);
+        s.stop_early(&beta, &turn, None, (reason, more));
+        let kept = s.obs().consultations[0].clone();
+        assert!(matches!(kept.state, ConsultationState::Returned { .. }));
+        assert_eq!(kept.stopped_early.unwrap().reason, reason);
+        assert!(kept.result.is_empty());
+        let (_, inputs) = s.start(&alpha);
+        assert_eq!(inputs.len(), 1);
+        let text = &inputs[0].text;
+        assert!(
+            text.contains("No answer") && text.contains(reason),
+            "{text}"
+        );
+        assert_eq!(text.contains("continue"), more, "{text}");
+    }
+}
+
+/// The same with text: the authored answer is kept apart from the status.
+#[test]
+fn a_consulted_answer_stopped_early_returns_its_text_and_the_status() {
+    let mut s = Sim::new();
+    let (alpha, beta) = consulted(&mut s);
+    let (turn, _) = s.start(&beta);
+    s.stop_early(&beta, &turn, Some("Beta's half"), ("max_tokens", true));
+    let kept = s.obs().consultations[0].clone();
+    assert_eq!(kept.answer.as_deref(), Some("Beta's half"));
+    assert_eq!(kept.result.len(), 1);
+    let (_, inputs) = s.start(&alpha);
+    let text = &inputs[0].text;
+    assert!(text.starts_with("Beta's half\n\n[This answer may be incomplete"));
+    assert!(text.contains("max_tokens"), "{text}");
+}
+
+/// Review of #1675, point 1: a direct human original is not answered by an
+/// early stop without text; its human is told why. Also when the outcome is
+/// recovered after the worker's end.
+#[test]
+fn an_early_stop_without_text_leaves_a_human_original_open_with_its_reason() {
+    for recovered in [false, true] {
+        let mut s = Sim::new();
+        let sid = s.conversation("c1", "alpha");
+        let ask = s.say("c1", "hello");
+        let (turn, inputs) = s.start(&sid);
+        if recovered {
+            s.exit(&sid);
+            reopen_with(&mut s, &sid, &turn, &inputs[0].attempt);
+        } else {
+            s.stop_early(&sid, &turn, None, ("refusal", false));
+        }
+        let o = s.original(&ask);
+        assert!(matches!(o.phase, Phase::Unanswered { .. }), "{:?}", o.phase);
+        assert_eq!(o.answers, 0);
+        assert!(o.receipts.publication.is_none());
+        let told = notices(&s);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("(refusal)") && told[0].text.contains("stays open"));
+        assert!(!told[0].text.contains("continue"), "{}", told[0].text);
+    }
+}
+
+/// The worker comes back with the outcome it could not report.
+fn reopen_with(s: &mut Sim, sid: &SessionId, turn: &TurnId, attempt: &daimon_core::ids::AttemptId) {
+    s.event(
+        sid,
+        AdapterEvent::Descriptor {
+            descriptor: daimon_core::contract::Descriptor {
+                contract: daimon_core::contract::CONTRACT_VERSION,
+                harness: "alpha".into(),
+                version: "v1".into(),
+                profile: "sim".into(),
+                capabilities: caps(),
+            },
+        },
+    );
+    assert!(s.take_open(sid));
+    s.event(
+        sid,
+        AdapterEvent::Opened {
+            native_session: format!("native-{sid}"),
+            identity: IdentityCheck::Attestation {
+                identity: "b@e".into(),
+            },
+            recovered: vec![RecoveredTurn {
+                turn: turn.clone(),
+                attempts: vec![(attempt.clone(), SteerAck::Incorporated)],
+                outcome: Some(TurnResult::Completed { parts: Vec::new() }),
+                stopped_early: Some(EarlyStop {
+                    reason: "refusal".into(),
+                    can_continue: false,
+                }),
+            }],
+        },
+    );
+}
+
+/// Review of #1675, point 2: the status is a notice of its own, for the
+/// audience that received the answer; the authored parts are untouched, and
+/// someone who may see no part is not told the reason.
+#[test]
+fn the_status_goes_only_to_those_who_receive_the_answer() {
+    let mut s = Sim::new();
+    let sid = s.conversation("c1", "alpha");
+    let only = |id: &str| Audience::Human {
+        id: HumanId::new(id),
+    };
+    let mut ask = |id: &str| {
+        s.say_as(
+            "c1",
+            "a question",
+            Surface::Web,
+            InputKind::Text,
+            human(),
+            only(id),
+        )
+    };
+    let (seen, unseen) = (ask("100"), ask("200"));
+    let mut turns = 0;
+    while let Some((turn, _)) = s.take_prepare(&sid) {
+        turns += 1;
+        s.event(&sid, AdapterEvent::Prepared { turn: turn.clone() });
+        s.event(
+            &sid,
+            AdapterEvent::Outcome {
+                turn,
+                result: TurnResult::Completed {
+                    parts: vec![ResultPart {
+                        text: "half".into(),
+                        audience: Some(only("100")),
+                    }],
+                },
+                ran_tool: None,
+                stopped_early: Some(EarlyStop {
+                    reason: "max_tokens".into(),
+                    can_continue: true,
+                }),
+            },
+        );
+    }
+    assert!(turns > 0);
+    let answers: Vec<Delivery> = s
+        .obs()
+        .deliveries
+        .into_iter()
+        .filter(|d| d.kind == DeliveryKind::Answer)
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!((answers[0].text.as_str(), answers[0].parts), ("half", 1));
+    for d in notices(&s) {
+        assert_eq!(d.text.contains("max_tokens"), d.covers.contains(&seen));
+        assert_eq!(d.covers.contains(&seen), d.audience == only("100"));
+    }
+    assert_eq!(notices(&s).len(), 2);
+    assert!(matches!(
+        s.original(&unseen).phase,
+        Phase::Unanswered { .. }
+    ));
 }

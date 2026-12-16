@@ -14,7 +14,8 @@ use daimon_core::ids::{
     ConversationId, HarnessName, HumanId, OriginalId, SessionId, Timestamp, TurnId,
 };
 use daimon_core::model::{
-    Audience, Author, Embodiment, InputKind, ResultPart, ReturnAddress, Surface, TurnResult,
+    Audience, Author, EarlyStop, Embodiment, InputKind, ResultPart, ReturnAddress, Surface,
+    TurnResult,
 };
 use daimon_core::observe::{Observation, OriginalView};
 use daimon_core::{Core, CoreConfig, Effect, Store};
@@ -269,6 +270,66 @@ impl Sim {
         r.original
     }
 
+    /// A session request of another engine's conversation `100:7`, as the
+    /// entries receive it: obligation `r1`, instruction `i1`.
+    pub fn session_request(&mut self, conv: &str, text: &str) -> OriginalId {
+        let t = self.t();
+        let received = self.core.receive(
+            t,
+            Incoming {
+                conversation: c(conv),
+                author: Author::Module {
+                    name: "session_request r1 from 100:7".into(),
+                },
+                surface: Surface::Internal,
+                kind: InputKind::Text,
+                text: text.into(),
+                attachments: Vec::new(),
+                return_address: ReturnAddress {
+                    surface: Surface::Internal,
+                    conversation: conv.into(),
+                    message: None,
+                },
+                audience: Audience::Everyone,
+                dedup: Some("instruction:i1".into()),
+                envelope: None,
+            },
+        );
+        self.drain();
+        received.unwrap().original
+    }
+
+    /// Ends a turn whose harness stopped early (#1637): `text` as its one
+    /// part, or no part at all.
+    pub fn stop_early(
+        &mut self,
+        sid: &SessionId,
+        turn: &TurnId,
+        text: Option<&str>,
+        stop: (&str, bool),
+    ) {
+        self.event(
+            sid,
+            AdapterEvent::Outcome {
+                turn: turn.clone(),
+                result: TurnResult::Completed {
+                    parts: text
+                        .map(|text| ResultPart {
+                            text: text.into(),
+                            audience: None,
+                        })
+                        .into_iter()
+                        .collect(),
+                },
+                ran_tool: None,
+                stopped_early: Some(EarlyStop {
+                    reason: stop.0.into(),
+                    can_continue: stop.1,
+                }),
+            },
+        );
+    }
+
     pub fn module(&mut self, conv: &str, text: &str) -> OriginalId {
         self.say_as(
             conv,
@@ -344,6 +405,7 @@ impl Sim {
                 turn: turn.clone(),
                 result,
                 ran_tool: None,
+                stopped_early: None,
             },
         );
     }
