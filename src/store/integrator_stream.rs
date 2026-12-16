@@ -1439,6 +1439,7 @@ mod tests {
             store
                 .topic_console_output(claude.key, 100, "agent-1", "Console reply")
                 .unwrap()
+                .retained()
         );
         // 6. A session result returned to its caller.
         let result = source(

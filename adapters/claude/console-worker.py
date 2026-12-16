@@ -1108,21 +1108,22 @@ class Journal:
         self.rows = []
 
     def poll(self):
+        """The new complete rows, one by one. `offset` is the end of the last row
+        handed out, so a turn that closes halfway accounts for no row it did
+        not take: the forwarder starts there."""
         if not self.path.exists():
-            return []
+            return
         with open(self.path, "rb") as stream:
             stream.seek(self.offset)
-            raw = stream.read(16 * 1024 * 1024)
-        end = raw.rfind(b"\n") + 1
-        self.offset += end
-        fresh = []
-        for line in raw[:end].splitlines():
+            lines = list(forwarder.complete_rows(stream, 16 * 1024 * 1024))
+        for line in lines:
+            self.offset += len(line)
             try:
-                fresh.append(json.loads(line))
+                row = json.loads(line)
             except ValueError:
                 continue
-        self.rows.extend(fresh)
-        return fresh
+            self.rows.append(row)
+            yield row
 
 
 def text_of(row):
@@ -1148,11 +1149,7 @@ def prompt_of(row):
 def exact_original_prompt(row, native, input_id):
     if row.get("sessionId") != native or row.get("type") != "user":
         return False
-    prompt = prompt_of(row)
-    if prompt is None:
-        return False
-    prompt = re.sub(r"^\s*<pasted_content\b[^>]*>\s*", "", prompt, count=1)
-    return prompt.lstrip().split("\n", 1)[0].rstrip() == f"[Gateway original {input_id}]"
+    return goal_guard.names_original(prompt_of(row), input_id)
 
 
 def retained_input_receipt(path, native, input_id):
@@ -1261,26 +1258,26 @@ def native_continued_after_quota(transcript, native):
     return continued
 
 
-def native_received_input(transcript, input_id, chunk=4 * 1024 * 1024):
-    """Whether this exact Gateway input already reached the native transcript.
-
-    Every console packet starts with `[Gateway original <inputId>]`, so its
-    presence anywhere in the transcript proves the input was submitted once.
-    """
+def native_received_input(transcript, input_id):
+    """Whether this exact Gateway input already reached the native transcript,
+    as a prompt or still queued. A text that only quotes its marker does not
+    count; a torn line that holds it does, so nothing is submitted twice."""
     marker = f"[Gateway original {input_id}]".encode()
     try:
         with open(transcript, "rb") as stream:
-            tail = b""
-            while True:
-                block = stream.read(chunk)
-                if not block:
-                    return False
-                window = tail + block
-                if marker in window:
+            for line in stream:
+                if marker not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
                     return True
-                tail = window[-(len(marker) - 1):]
+                text = row.get("content") if row.get("type") == "queue-operation" else prompt_of(row)
+                if isinstance(text, str) and goal_guard.names_original(text, input_id):
+                    return True
     except FileNotFoundError:
-        return False
+        pass
+    return False
 
 
 def quota_stopped_agents(transcript):
@@ -1323,14 +1320,13 @@ def retained_terminal_receipt(path, native, input_id, *, correction=False, publi
     `published` holds the replies the console forwarder publishes as their
     own messages; such a reply is never also recovered as a turn's answer.
     """
-    marker = f"[Gateway original {input_id}]"
     root = answer = summary = terminal = met = snapshot = None
     parents = {}
     for row in retained_transcript_rows(path, native):
         if row.get("uuid") and row.get("parentUuid"):
             parents[row["uuid"]] = row["parentUuid"]
         prompt = prompt_of(row)
-        if prompt is not None and marker in prompt:
+        if goal_guard.names_original(prompt, input_id):
             if correction and row.get("type") == "attachment":
                 continue  # The separate user row proves native incorporation.
             if root is not None or row.get("type") != "user":
@@ -1466,6 +1462,50 @@ STEERS_OWED_SCHEMA = "telecodex.steers-owed/v1"
 STEERS_OWED_TTL_SECONDS = 3600
 
 
+def human_opening(start, text):
+    """(opened, here) for the original that opens a turn: whether the paired
+    human wrote it, and whether it was written in this console's own topic,
+    where the turn's answer goes. A routed original (web, Holodeck, the general
+    conversation) names its author and source in Gateway's provenance line."""
+    if start.get("humanOriginal") is True:
+        return True, True
+    line = next((line for line in text.splitlines() if line.startswith("Transport provenance: ")), None)
+    if line is None or SESSION_AUTHORED not in text:
+        return False, False
+    try:
+        source = json.loads(line[len("Transport provenance: "):])
+    except ValueError:
+        return False, False
+    if (not isinstance(source, dict) or type(source.get("original_human_author")) is not int
+            or source.get("author") is not None):
+        return False, False
+    origin, target = source.get("source_message"), source.get("target")
+    return True, (isinstance(origin, dict) and isinstance(target, dict) and "chat_id" in target
+                  and all(origin.get(key) == target.get(key) for key in ("chat_id", "thread_id")))
+
+
+def owe_first_words(state, turn, transcript=None, offset=0, now=None):
+    """Record that the turn a paired human original opens owes its first words
+    (human-waiting-hook.py opening_decision), before the original is typed.
+
+    With `transcript` the words go to the human at once: the opening is kept in
+    its own file, which outlives this worker and this turn. From here on only
+    the forwarder writes it (console-forwarder.py first_words_step), so an
+    input submitted again never resets it: it keeps where the search is, who may
+    read the words and what is owed. True when it was created here; only then,
+    and only when the original was provably not submitted, the caller removes it."""
+    now = time.time() if now is None else now
+    created = transcript is not None and not os.path.lexists(goal_guard.opening_path(state, turn))
+    if created:
+        private_replace(goal_guard.opening_path(state, turn), json.dumps({
+            "turn": turn, "transcript": str(transcript), "offset": offset, "createdAt": now,
+            "answered": None, "audience": "human", "notice": None}))
+    private_replace(Path(state) / STEERS_OWED, json.dumps({
+        "schema": STEERS_OWED_SCHEMA, "turn": turn, "opening": turn, "steers": [],
+        "validUntil": int(now + STEERS_OWED_TTL_SECONDS)}))
+    return created
+
+
 def owe_steer_reply(state, turn, sid, live, now=None):
     """Record that the human steer `sid`, pasted into the running turn `turn`,
     owes a visible answer. `live`: the steer asked for a marked reply. A
@@ -1491,8 +1531,9 @@ def _owe_steer_reply(state, turn, sid, live, now=None):
     private_replace(path, json.dumps(owed))
 
 
-def release_steer_replies(state, answered):
-    """Drop answered steers from the owed record; remove it once none is left."""
+def release_steer_replies(state, answered, opening=False):
+    """Drop answered steers (and, with `opening`, the owed first words) from the
+    owed record; remove it once nothing is left."""
     path = Path(state) / STEERS_OWED
     try:
         owed = json.loads(path.read_text())
@@ -1502,10 +1543,11 @@ def release_steer_replies(state, answered):
         path.unlink(missing_ok=True)
         return
     left = [item for item in owed["steers"] if isinstance(item, dict) and item.get("id") not in answered]
-    if len(left) == len(owed["steers"]):
+    released = opening and owed.pop("opening", None) is not None
+    if len(left) == len(owed["steers"]) and not released:
         return
     try:
-        if left:
+        if left or owed.get("opening"):
             private_replace(path, json.dumps({**owed, "steers": left}))
         else:
             path.unlink(missing_ok=True)
@@ -1887,6 +1929,13 @@ def idle_now(console):
     return not console.working()
 
 
+def command_ready(console):
+    """Whether a command can be typed right now: Claude idle, no dialog, and
+    its whole composer on screen and empty. An unclear screen is not ready."""
+    screen = console.screen()
+    return empty_composer(screen) and not (live_working(screen) or blocking_dialog(screen))
+
+
 def permission_modal(screen):
     return re.search(r"Do you want to proceed\?\s*"
                      r"(?:❯\s*)?1\. Yes[^\n]*\n\s*"
@@ -1974,21 +2023,23 @@ def dismiss_quota_menu(console, timeout=3):
 
 
 def composer_draft(screen):
-    """The text the composer holds, "" when it is empty or not on screen: the
-    lines after the last "❯" up to the separator under the composer (its first
-    line only when no separator is drawn). The faint prompt suggestion is
-    already gone from the screen (visible_screen)."""
+    """The text the composer holds, "" when it is empty or not on screen: what
+    follows "❯" between the composer's two separators. With only the lower one
+    drawn, the lines after the last "❯" up to it; with none, one line. The
+    faint prompt suggestion is already gone from the screen (visible_screen)."""
     if "❯" not in screen:
         return ""
+    sections = re.split(r"(?m)^─{16,}\s*$", screen)
+    if len(sections) >= 3 and "❯" in sections[-2]:
+        return sections[-2].partition("❯")[2].strip()  # A draft can hold the glyph too.
     after = screen.rsplit("❯", 1)[-1]
     parts = re.split(r"(?m)^─{16,}\s*$", after, maxsplit=1)
     text = parts[0] if len(parts) > 1 else after.split("\n", 1)[0]
     return text.strip()
 
 
-def empty_composer(screen):
-    sections = re.split(r"(?m)^─{16,}\s*$", screen)
-    return len(sections) >= 3 and re.fullmatch(r"\s*❯\s*", sections[-2]) is not None
+# Exactly an empty field between its two separators; anything else is not.
+empty_composer = goal_guard.empty_composer
 
 
 def quota_waiting(console):
@@ -2134,6 +2185,57 @@ def session_request_reply_instructions(sid, goal):
 
 INTERIM_REPLIES = "interim-replies"
 INTERIM_REPLIES_KEPT = 256
+
+
+def forwarder_cursor(state):
+    """(transcript file name, offset) the forwarder durably read, or (None, 0)."""
+    try:
+        cursor = json.loads((Path(state) / "forwarder-cursor").read_text())
+        return Path(cursor["path"]).name, int(cursor["offset"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, 0
+
+
+def record_turn_rows(state, transcript, start, end=None):
+    """Record which transcript rows this turn took, [file name, start, end]:
+    their unlisted replies are turn answers, every other row is the forwarder's.
+    `end` is None while the turn runs. A turn is kept, however many there are,
+    until the forwarder's durable cursor passed it or left its transcript (it
+    never returns to rows it left). Two turns become one entry only when no row
+    lies between them. Only the worker, which holds the writer lease, writes
+    the file. A worker that died never closed its turn: the next one closes it
+    where it starts itself, because Gateway recovers that answer from the
+    transcript. A record that cannot be read is never replaced: that raises."""
+    state = Path(state)
+    path = state / forwarder.TURN_ROWS
+    try:
+        turns = [[name, first, last] for name, first, last in json.loads(path.read_text())]
+    except (FileNotFoundError, ValueError, TypeError):
+        turns = [[transcript.name, 0, floor] for floor in [forwarder.forward_floor(state)] if floor]
+    read, passed = forwarder_cursor(state)
+    kept = []
+
+    def keep(name, first, last):
+        if kept and last is not None and kept[-1][0] == name and kept[-1][2] == first:
+            kept[-1][2] = last
+        else:
+            kept.append([name, first, last])
+
+    for name, first, last in turns:
+        if last is None and (name, first) == (transcript.name, start):
+            continue  # This turn's own open entry.
+        if last is None:
+            try:
+                last = start if name == transcript.name else transcript.with_name(name).stat().st_size
+            except OSError:
+                pass  # Where it ended is not known: it stays open.
+        if read is not None and name not in (read, transcript.name):
+            continue
+        if last is None or last > first and not (name == read and last <= passed):
+            keep(name, first, last)
+    if end is None or end > start:
+        keep(transcript.name, start, end)
+    private_replace(path, json.dumps(kept))
 
 
 class CompleteReplies:
@@ -2332,19 +2434,20 @@ def record_interim_reply(state, reply, published_steers=(), rest=None, publish=N
         item["publish"] = bool(publish)
     else:
         item["publish"] = not any(text.startswith(f"[Gateway reply {sid}]") for sid in published_steers)
+    with (Path(state) / INTERIM_REPLIES).open("a") as stream:
+        stream.write(json.dumps(item) + "\n")
+
+
+def trim_interim_replies(state, transcript, start):
+    """Forget all but the last verdicts, at the start of a turn (every one is
+    about an earlier row) and only when the forwarder already read those rows."""
     path = Path(state) / INTERIM_REPLIES
-    line = json.dumps(item) + "\n"
-    try:
-        kept = path.read_text().splitlines(keepends=True)
-    except FileNotFoundError:
-        kept = []
+    read, passed = forwarder_cursor(state)
+    if read != transcript.name or passed < start or not path.exists():
+        return
+    kept = path.read_text().splitlines(keepends=True)
     if len(kept) >= 2 * INTERIM_REPLIES_KEPT:
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text("".join(kept[-INTERIM_REPLIES_KEPT:]) + line)
-        os.replace(temporary, path)
-    else:
-        with path.open("a") as stream:
-            stream.write(line)
+        private_replace(path, "".join(kept[-INTERIM_REPLIES_KEPT:]))
 
 
 def interim_replies(state):
@@ -2405,8 +2508,8 @@ class GoalCorrectionReply:
             return None
         prompt = prompt_of(row)
         if prompt:
-            for packet, sid in pending.items():
-                if packet in prompt:
+            for sid in pending.values():
+                if goal_guard.names_original(prompt, sid):
                     self.correction = sid
                     self.parents = {uuid}
                     self.answer = self.feedback = self.continuation = self.tool = None
@@ -2509,10 +2612,9 @@ def retained_transcript_rows(path, native):
 
 def retained_unanswered_receipt(path, native, correction):
     """Prove the last native correction was ingested without a retained reply."""
-    marker = f"[Gateway original {correction}]"
     rows = list(retained_transcript_rows(path, native))
     selected = [index for index, row in enumerate(rows)
-                if row.get("type") == "user" and marker in (prompt_of(row) or "")]
+                if row.get("type") == "user" and goal_guard.names_original(prompt_of(row), correction)]
     if len(selected) != 1:
         raise ValueError("Expected one exact accepted console correction")
     index = selected[0]
@@ -3662,9 +3764,19 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     _, event_offset = events_since(console.state, 0)
     guard_offset = loop_guard_offset(console.state)
     guard_stopped_at = None
+    turn_start = journal.offset
+    record_turn_rows(console.state, transcript, turn_start)
+    trim_interim_replies(console.state, transcript, turn_start)
     (console.state / "transcript-path").write_text(str(transcript))
     (console.state / "turn-active").write_text(start["inputId"])
     (console.state / STEERS_OWED).unlink(missing_ok=True)
+    words_due, words_here = (False, False) if command_turn else human_opening(start, text)
+    # They are posted on their own only where the turn's answer goes.
+    words_posted = words_due and words_here and isinstance(profile.get("forward"), dict)
+    words_seen = False
+    opening_created = False
+    if words_due:
+        opening_created = owe_first_words(console.state, start["inputId"], transcript if words_posted else None, journal.offset)
     human_marker = console.state / "turn-human"
     # Gateway's marker for this turn; the seat proxy's pool breaker learns it per typed text.
     human_turn = start.get("humanOriginal") is True
@@ -3684,6 +3796,9 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     root_seen = False
     goal_verified = False
     goal_cleared = False
+    # The goal's own terminal was seen, met or ended by the guard: a later
+    # steer's reply closes the turn without meeting the goal again.
+    goal_finished = False
     clear_attempt = None
     checkpoint_at = time.monotonic()
     checkpoint_text = ""
@@ -3706,13 +3821,28 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
     deadline = time.monotonic() + TURN_DEADLINE_SECONDS
     boundary_at = None
     last_accepted_at = 0.0
+
+    def goal_settling():
+        """The goal's own terminal is confirmed and every steer is answered.
+        What follows in the transcript (the report of a background task) is not
+        this turn's: it is left to the forwarder and never reopens the goal."""
+        return (goal_condition is not None and transcript_finished_at is not None
+                and set(submitted_steers).issubset(published_steers.union(answered_steers)))
+
     try:
         try:
             if "nativeGoalRearm" in start:
                 expected = start["nativeGoalRearm"] or {}
-                if (not goal_condition or goal_guard.rearm_superseded(
-                        console.state, transcript, {**expected, "condition": goal_condition})
-                        or background_work(console.screen())):
+                if not goal_condition or goal_guard.rearm_superseded(
+                        console.state, transcript, {**expected, "condition": goal_condition}):
+                    return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
+                if not command_ready(console):
+                    # Claude works or somebody is writing: type nothing and ask
+                    # again later; the forwarder waits for an idle, empty console.
+                    goal_guard.request_rearm(console.state, {
+                        "condition": goal_condition,
+                        "id": expected.get("goalId") or (goal_guard.goal_state(transcript) or {}).get("id"),
+                        "offset": expected.get("offset", journal.offset)}, tried=True)
                     return outcome({"phase": "not_submitted", "reason": "claude_goal_rearm_held"})
             if command_turn:
                 console.command(packet)
@@ -3720,6 +3850,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 declare_turn_origin(profile, native, packet, human_turn)
                 submission = original_paste(console, packet, transcript, native, start["inputId"])
                 if submission != "submitted":
+                    if submission == "not_submitted" and opening_created:
+                        goal_guard.opening_path(console.state, start["inputId"]).unlink(missing_ok=True)
                     reason = ("console_draft_not_submitted" if submission == "not_submitted"
                               else "console_draft_unconfirmed")
                     return outcome({"phase": submission, "sessionId": native, "reason": reason})
@@ -3787,7 +3919,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                                             "reason": "console_correction_write_unconfirmed"})
             if listener is not None and listener in ready:
                 bridge.serve()
-            for row in journal.poll():
+            for row in () if goal_settling() else journal.poll():
                 if decider is not None:
                     decider.observe(row, native)
                 superseded = replies.observe(row, native)
@@ -3813,7 +3945,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         submitted_control = None
                 if goal_condition and native_goal_set(row, native, goal_condition):
                     goal_verified = True
-                    goal_cleared = False
+                    goal_cleared = goal_finished = False
                     if not root_seen and observe:
                         cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                     root_seen = True
@@ -3822,18 +3954,18 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                 prompt = prompt_of(row)
                 if prompt is not None:
                     command_name = packet.split()[0] if command_turn else None
-                    marker = f"[Gateway original {start['inputId']}]"
-                    # Long pastes are stored wrapped in <pasted_content>; match the marker anywhere.
-                    if marker in prompt or prompt == packet or (command_turn and (prompt.strip().startswith(packet)
-                                            or f"<command-name>{command_name}</command-name>" in prompt)):
+                    arrived = [sid for sid, _ in goal_guard.gateway_packets(prompt)]
+                    steers = [sid for sid in pending_steers.values() if sid in arrived and sid not in accepted_steers]
+                    root = start["inputId"] in arrived or not arrived and (
+                        prompt == packet or command_turn and (
+                            prompt.strip().startswith(packet)
+                            or f"<command-name>{command_name}</command-name>" in prompt))
+                    if root:
                         if not root_seen and observe and not goal_condition:
                             cmw.send(coordinates, "input_accepted", nativeSessionId=native)
                         if not goal_condition:
                             root_seen = True
-                    elif (steer_id := next((sid for text_, sid in pending_steers.items()
-                                            if text_.split("\n", 1)[0] in prompt), None)) \
-                            and steer_id not in accepted_steers:
-                        sid = steer_id
+                    for sid in steers:
                         accepted_steers.add(sid)
                         last_accepted_at = time.monotonic()
                         if decider is not None:
@@ -3841,7 +3973,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                         last_text = ""
                         answered_steers = []
                         cmw.send(coordinates, "steer_accepted", ids=[sid])
-                    elif root_seen and prompt.startswith("Stop hook feedback") and last_text and progress:
+                    if (not root and not steers and root_seen and prompt.startswith("Stop hook feedback")
+                            and last_text and progress):
                         cmw.send(coordinates, "native_progress",
                                  progress={"kind": "checkpoint", "iteration": 1, "text": last_text[:3000]})
                     stop_seen_at = None
@@ -3877,6 +4010,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                             session_steers, no_reply_steers, published_steers)
                         if update_last_text:
                             last_text = text
+                        if words_due and not words_seen and not row.get("error"):
+                            words_seen = True
+                            if words_posted and (row.get("message") or {}).get("stop_reason") != "end_turn":
+                                checkpoint_text = last_text  # The forwarder posts it: no checkpoint repeats it.
                         answered_steers = []
                         if (row.get("requestId") and
                                 (row.get("message") or {}).get("stop_reason") == "end_turn"):
@@ -3899,6 +4036,7 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     # the summary closes the turn, whatever rows Claude writes around it.
                     final_summary_id = row["uuid"]
                     transcript_finished_at = time.monotonic()
+                    goal_finished = goal_condition is not None
                 elif final_answer_id and row.get("sessionId") == native and not row.get("isSidechain"):
                     parent = row.get("parentUuid")
                     # An ordinary reply while an earlier session goal is active: the
@@ -3922,21 +4060,30 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     elif row.get("type") == "system":
                         if (row.get("subtype") == "stop_hook_summary" and parent
                                 and parent in {final_answer_id, final_goal_status_id, final_prompt_snapshot_id}
-                                and (not goal_condition or final_goal_status_id or goal_cleared)
+                                and (not goal_condition or final_goal_status_id or goal_cleared or goal_finished)
                                 and row.get("preventedContinuation") is False):
                             final_summary_id = row.get("uuid")
                         elif (final_summary_id and row.get("subtype") == "turn_duration"
                               and parent == final_summary_id):
                             transcript_finished_at = time.monotonic()
+                            goal_finished = goal_condition is not None
                 if root_seen and command_turn:
                     raw_body = row.get("content", "") if row.get("type") == "system" else (prompt or "")
                     found = re.search(r"<local-command-stdout>(.*?)</local-command-stdout>", raw_body, re.S)
                     if found and found.group(1).strip():
                         last_text = found.group(1).strip()
+                if goal_settling():
+                    break
             if published_steers - released_steers:
                 # A published answer no longer holds the turn's tools.
                 release_steer_replies(console.state, published_steers)
                 released_steers = set(published_steers)
+            if words_due:
+                opening = goal_guard.opening_record(console.state, start["inputId"]) if words_posted else None
+                if goal_guard.opening_released(opening) if opening else not words_posted and words_seen:
+                    # Handed over (or said, where nothing is posted): the tools are free.
+                    words_due = False
+                    release_steer_replies(console.state, (), opening=True)
             if decider is not None and not (stop_requested or interrupted):
                 decider.tick()
             if goal_condition and not goal_verified and time.monotonic() - pasted_at > 8 and idle_now(console):
@@ -4055,8 +4202,10 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
                     return outcome({"phase": "uncertain", "sessionId": native, "reason": "console_turn_deadline"})
     finally:
         try:
-            size = transcript.stat().st_size if transcript.exists() else 0
-            (console.state / "forward-from").write_text(str(size))
+            # Only rows this turn read are its own; the forwarder takes the rest.
+            record_turn_rows(console.state, transcript, turn_start, journal.offset)
+            # For a forwarder that started before `turn-rows` existed.
+            (console.state / "forward-from").write_text(str(journal.offset))
             (console.state / "turn-active").unlink()
         except FileNotFoundError:
             pass
@@ -4065,7 +4214,8 @@ def run_turn(profile, scope, config, env, start, coordinates, send_outcome, cons
         except FileNotFoundError:
             pass
         (console.state / "turn-human").unlink(missing_ok=True)
-        # Owed answers belong to this turn only.
+        # Owed answers belong to this turn only; its opening record is the
+        # forwarder's, so this worker's end loses neither words nor notice.
         (console.state / STEERS_OWED).unlink(missing_ok=True)
         if listener:
             listener.close()
